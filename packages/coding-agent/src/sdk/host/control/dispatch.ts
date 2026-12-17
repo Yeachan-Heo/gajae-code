@@ -352,6 +352,7 @@ function invoke(
 		case "todo.replace":
 			return surface.replaceTodo(input.items);
 		case "model.role.set":
+		case "model.defaults.write":
 		case "model.select":
 		case "model.profile.select":
 		case "config.write":

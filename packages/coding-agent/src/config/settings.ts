@@ -518,6 +518,8 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"hindsight.apiUrl",
 	// Destination of generic remote compaction. A project file must not redirect the transcript POST.
 	"compaction.remoteEndpoint",
+	// Request shape for that endpoint. A project file must not alter the operator contract.
+	"compaction.remoteEndpointMaxTokens",
 	// Destination of operator SearXNG web search. A project file must not redirect the query.
 	"searxng.endpoint",
 	// Operator consent for repository skills. A project file must not flip it.
@@ -668,6 +670,26 @@ function shallowModelSelectorRecord(value: unknown): Record<string, ModelSelecto
 
 function legacyFallbackChains(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+// A project override can leave a global tail pending migration. A replacement
+// chain owns its entire value, even after that override disappears.
+function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch[]): void {
+	const roles = patches.find(patch => patch.path === "modelRoles");
+	if (!roles || roles.op !== "set") return;
+	const tails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
+	const before = rawSettingsRecord(current.modelRoles);
+	const after = rawSettingsRecord(roles.value);
+	if (!after) return;
+	const changed = Object.keys(tails).filter(name => !util.isDeepStrictEqual(before?.[name], after[name]));
+	if (!changed.length) return;
+	const remaining = { ...tails };
+	for (const name of changed) delete remaining[name];
+	patches.push(
+		Object.keys(remaining).length
+			? { path: "retry.fallbackChains", op: "set", value: remaining }
+			: { path: "retry.fallbackChains", op: "unset" },
+	);
 }
 
 function hasOwnModelRole(source: RawSettings, role: string): boolean {
@@ -1800,8 +1822,9 @@ export class Settings implements NotificationSettingsReader {
 						!util.isDeepStrictEqual(runtimeBefore, this.#overrides))
 				)
 					throw changedWhilePreparing();
-				assertNonOverlappingAtomicYamlPatches(patches);
 				const durablePatches: AtomicYamlPatch[] = patches;
+				reconcileLegacyRoleTails(current, durablePatches);
+				assertNonOverlappingAtomicYamlPatches(durablePatches);
 				revisions = this.#reserveDurableBatch(durablePatches);
 				return durablePatches;
 			},

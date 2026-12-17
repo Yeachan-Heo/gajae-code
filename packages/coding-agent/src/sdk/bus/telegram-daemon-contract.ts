@@ -325,6 +325,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * SDK notification-authority bindings.
  * Generation 242 starts the daemon outside the project and without the `.env` of
  * the session that starts it.
+ * Generation 243 lets a session host learn when its notification runtime is ready.
  */
 export const DAEMON_GENERATION = 243;
 

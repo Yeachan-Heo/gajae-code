@@ -809,7 +809,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		h.goal.scheduleContinuation();
 		timer.mockRestore();
 		expect(continuation).toBeDefined();
-		await writePendingGoalModeRequest({
+		const request = await writePendingGoalModeRequest({
 			cwd: h.root.path(),
 			sessionId: h.manager.getSessionId(),
 			objective: "stale create",
@@ -818,7 +818,63 @@ describe("human-authoritative Ultragoal stop", () => {
 		continuation!();
 		expect(h.submissions).toEqual([]);
 		expect(await consumePendingGoalModeRequest(h.root.path(), h.manager.getSessionId())).toBeNull();
-		await expect(h.session.goalRuntime.createGoal({ objective: "recreate" })).rejects.toThrow("held");
+		await expect(
+			h.session.goalRuntime.createGoal({ objective: "recreate", provenance: request.provenance }),
+		).rejects.toThrow("held");
+	});
+
+	test("/goal creates a fresh ordinary goal after force-dropping an unfinished Ultragoal", async () => {
+		const h = await harness();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		await h.goal.handleCommand("Fresh ordinary goal");
+		expect(h.errors).toEqual([]);
+		expect(h.session.getGoalModeState()?.goal).toMatchObject({
+			objective: "Fresh ordinary goal",
+			provenance: { source: "user" },
+		});
+	});
+
+	test("force drop of an unfinished Ultragoal permits a fresh ordinary goal in the same session", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+		await expect(
+			h.session.goalRuntime.createGoal({
+				objective: "Revive the cancelled run",
+				provenance: { source: "ultragoal", runId: sessionId, goalId: "aggregate" },
+			}),
+		).rejects.toThrow("held");
+		await h.session.goalRuntime.createGoal({ objective: "Fresh ordinary goal" });
+		const created = h.session.getGoalModeState();
+		expect(created?.enabled).toBe(true);
+		expect(created?.goal).toMatchObject({
+			objective: "Fresh ordinary goal",
+			provenance: { source: "user" },
+		});
+		expect(h.session.goalRuntime.buildContinuationPrompt()).toBeDefined();
+		expect(await h.session.isGoalRunCancelled()).toBe(false);
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+
+		const reloaded = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await Bun.sleep(50);
+			expect(reloaded.getGoalModeState()).toMatchObject({
+				enabled: true,
+				goal: { objective: "Fresh ordinary goal", provenance: { source: "user" } },
+			});
+		} finally {
+			await h.session.goalRuntime.dropGoal();
+			await reloaded.dispose();
+		}
 	});
 
 	test("writes without a session return the CLI session hint", async () => {
@@ -899,7 +955,9 @@ describe("human-authoritative Ultragoal stop", () => {
 		});
 		try {
 			expect(await consumePendingGoalModeRequest(cwd, sessionId)).toBeNull();
-			await expect(restarted.goalRuntime.createGoal({ objective: request.objective })).rejects.toThrow("held");
+			await expect(
+				restarted.goalRuntime.createGoal({ objective: request.objective, provenance: request.provenance }),
+			).rejects.toThrow("held");
 			expect(restarted.getGoalModeState()).toBeUndefined();
 			expect(await projectUltragoalRun({ cwd, sessionId })).toBeUndefined();
 			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");

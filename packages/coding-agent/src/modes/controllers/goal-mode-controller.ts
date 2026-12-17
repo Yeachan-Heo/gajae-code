@@ -314,13 +314,14 @@ export class GoalModeController {
 		options?: { recoveryHydration?: boolean },
 	): Promise<boolean> {
 		const recoveryHydration = options?.recoveryHydration === true;
-		if (await this.ctx.session.isGoalRunCancelled()) {
+		const savedGoal = normalizeGoal(sessionContext.modeData?.goal) ?? undefined;
+		if (await this.ctx.session.isGoalRunCancelled({ goal: savedGoal })) {
 			this.cancelContinuation();
 			if (sessionContext.mode !== "goal" && sessionContext.mode !== "goal_paused") return false;
 			this.#enabled = false;
 			this.#paused = false;
-			if (!(await this.ctx.session.isGoalRunCancelled({ confirmedOnly: true }))) {
-				const goal = normalizeGoal(sessionContext.modeData?.goal);
+			if (!(await this.ctx.session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal }))) {
+				const goal = savedGoal;
 				if (goal && (goal.status === "active" || goal.status === "paused")) {
 					this.ctx.session.setGoalModeState({ enabled: false, mode: "active", goal });
 				}

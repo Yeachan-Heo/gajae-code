@@ -134,6 +134,9 @@ describe("generic artifact continuation without owner publication", () => {
 		const session = SessionManager.create(root, SessionManager.managedDestination(root, root));
 		session.appendMessage({ role: "user", content: "real managed transcript", timestamp: 1 });
 		await session.ensureOnDisk();
+		// A managed store hands out no writable path, so allocation reserves nothing
+		// there; path allocation is fenced on a pathname-backed manager.
+		if (operation === "allocate") session.adoptArtifactManager(new ArtifactManager(path.join(root, "artifacts")));
 		const manager = session.getArtifactManager();
 		if (!manager) throw new Error("Expected live artifact manager");
 		let targetFile: string | undefined;

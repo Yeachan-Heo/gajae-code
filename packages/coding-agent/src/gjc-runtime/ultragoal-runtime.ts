@@ -4,8 +4,15 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
-import type { WorkflowHudSummary } from "../skill-state/active-state";
+import {
+	isCanonicalGjcWorkflowSkill,
+	listActiveSkills,
+	readVisibleSkillActiveStateWithStatus,
+	type SkillActiveEntry,
+	type WorkflowHudSummary,
+} from "../skill-state/active-state";
 import { buildUltragoalHudSummary as buildWorkflowUltragoalHudSummary } from "../skill-state/workflow-hud";
+import { WORKFLOW_STATE_RECEIPT_VERSION } from "../skill-state/workflow-state-version";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goal-mode-request";
 import { humanCancellationPath, inlineGoalCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
@@ -53,7 +60,7 @@ export {
 } from "./ultragoal-receipt-freshness";
 
 import { isSettingsInitialized, Settings } from "../config/settings";
-import { gjcRoot, sessionUltragoalDir } from "./session-layout";
+import { activeSnapshotPath, gjcRoot, modeStatePath, sessionUltragoalDir } from "./session-layout";
 import {
 	resolveGjcSessionForRead,
 	resolveGjcSessionForWrite,
@@ -61,12 +68,22 @@ import {
 	writeSessionActivityMarker,
 } from "./session-resolution";
 import { renderUltragoalStatusMarkdown } from "./state-renderer";
-import { reconcileWorkflowSkillState } from "./state-runtime";
+import {
+	ABSENT_MODE_STATE_DIGEST,
+	isUltragoalPlanningAfterPlan,
+	modeStateDigest,
+	reconcileWorkflowSkillState,
+	ultragoalProjectionDigest,
+} from "./state-runtime";
+import { RequiredOnWriteEnvelopeSchema } from "./state-schema";
 import {
 	appendAuditEntry,
 	appendJsonl,
+	isSamePathIdentity,
 	persistedStateRevision,
+	readExistingStateForMutation,
 	withWorkflowStateLock,
+	workflowEnvelopeChecksumStatus,
 	writeArtifact,
 	writeGuardedJsonAtomic,
 	writeJsonAtomic,
@@ -191,6 +208,10 @@ export interface UltragoalPlan {
 	repositoryBinding?: RepositoryBinding;
 	createdAt: string;
 	updatedAt: string;
+	/** The pre-retirement plan digest; binds retries to the run that was superseded. */
+	supersededPlanSha256?: string;
+	/** The activation and mutation of the entry observed at retirement, or null for a plan-only run. */
+	supersededProjectionSha256?: string | null;
 	[key: string]: unknown;
 }
 
@@ -300,7 +321,16 @@ export interface UltragoalPaths {
 
 export interface UltragoalStatusSummary {
 	exists: boolean;
-	status: "missing" | "pending" | "active" | "complete" | "blocked" | "failed" | "held";
+	status:
+		| "missing"
+		| "goal-planning"
+		| "pending"
+		| "active"
+		| "complete"
+		| "blocked"
+		| "failed"
+		| "held"
+		| "superseded";
 	paths: UltragoalPaths;
 	gjcObjective?: string;
 	currentGoal?: UltragoalGoal;
@@ -491,6 +521,7 @@ export function selectUltragoalNudgeTarget(
 	plan: UltragoalPlan,
 	options: { currentGoalObjective?: string; retryFailed?: boolean; excludedGoalIds?: readonly string[] } = {},
 ): UltragoalNudgeTarget | null {
+	if (plan.supersededPlanSha256) return null;
 	const objective = options.currentGoalObjective?.trim();
 	const isExcluded = (goalId: string): boolean => options.excludedGoalIds?.includes(goalId) ?? false;
 	if (objective) {
@@ -730,7 +761,7 @@ export async function writePlan(
 	plan: UltragoalPlan,
 	sessionId?: string | null,
 	/** Set by callers already inside {@link withUltragoalPlanOwnership} for this plan. */
-	options: { lockHeld?: boolean } = {},
+	options: { lockHeld?: boolean; startNewRun?: boolean } = {},
 ): Promise<void> {
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
@@ -740,25 +771,46 @@ export async function writePlan(
 			if (generation !== publicationGeneration(cwd, resolvedSessionId)) {
 				throw new Error("Goal stopped before Ultragoal publication. Start a new run.");
 			}
-			return writePlan(cwd, plan, resolvedSessionId, { lockHeld: true });
+			return writePlan(cwd, plan, resolvedSessionId, { ...options, lockHeld: true });
 		});
 	}
 	if (isUltragoalRunHeld(cwd, resolvedSessionId)) {
 		throw new Error("Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.");
 	}
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
-	await writeArtifact(paths.briefPath, `${plan.brief.trim()}\n`, {
-		cwd,
-		audit: { category: "artifact", verb: "write", owner: "gjc-runtime", sessionId: resolvedSessionId },
-	});
-	await writeGuardedJsonAtomic(paths.goalsPath, plan, {
-		cwd,
-		policy: "source",
-		lockHeld: options.lockHeld === true,
-		expectedRevision: typeof plan.state_revision === "number" ? persistedStateRevision(plan) : undefined,
-		audit: { category: "state", verb: "write", owner: "gjc-runtime", sessionId: resolvedSessionId },
-	});
-	await writeSessionActivityMarker(cwd, resolvedSessionId, { writer: "ultragoal-runtime", path: paths.goalsPath });
+	const publish = async () => {
+		await writeArtifact(paths.briefPath, `${plan.brief.trim()}\n`, {
+			cwd,
+			audit: { category: "artifact", verb: "write", owner: "gjc-runtime", sessionId: resolvedSessionId },
+		});
+		await writeGuardedJsonAtomic(paths.goalsPath, plan, {
+			cwd,
+			policy: "source",
+			lockHeld: true,
+			expectedRevision: options.startNewRun ? undefined : persistedStateRevision(plan),
+			audit: { category: "state", verb: "write", owner: "gjc-runtime", sessionId: resolvedSessionId },
+		});
+		await writeSessionActivityMarker(cwd, resolvedSessionId, { writer: "ultragoal-runtime", path: paths.goalsPath });
+	};
+	if (options.startNewRun) return publish();
+	const snapshot = await readUltragoalPlanSnapshot(cwd, resolvedSessionId);
+	const current = snapshot?.plan ?? null;
+	assertUltragoalPlanNotSuperseded(current);
+	// Reject stale continuations before writing even the companion brief.
+	if (!current || persistedStateRevision(current) !== persistedStateRevision(plan)) {
+		throw new Error("Ultragoal plan changed before publication");
+	}
+	if (!completedUltragoalPlanSnapshot(snapshot)) return publish();
+	// Planning publishers lock the mode but not the plan. Hold both until
+	// publication so they cannot bind the old history between check and write.
+	return withWorkflowStateLock(
+		modeStatePath(cwd, resolvedSessionId, "ultragoal"),
+		async () => {
+			await assertUltragoalPlanNotPlanningHistory(cwd, resolvedSessionId, snapshot);
+			await publish();
+		},
+		{ cwd },
+	);
 }
 
 /**
@@ -782,6 +834,108 @@ export async function writePlan(
  */
 export async function withUltragoalPlanOwnership<T>(cwd: string, sessionId: string, fn: () => Promise<T>): Promise<T> {
 	return withWorkflowStateLock(getUltragoalPaths(cwd, sessionId).goalsPath, fn, { cwd });
+}
+
+/** Pass an absent plan directory through without creating a lock parent that the guards treat as state. */
+export async function withExistingUltragoalPlanOwnership<T>(
+	cwd: string,
+	sessionId: string,
+	fn: (goalsPath: string | undefined) => Promise<T>,
+): Promise<T> {
+	const paths = getUltragoalPaths(cwd, sessionId);
+	try {
+		await fs.lstat(paths.dir);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		return fn(undefined);
+	}
+	return withUltragoalPlanOwnership(cwd, sessionId, () => fn(paths.goalsPath));
+}
+
+function assertUltragoalPlanNotSuperseded(plan: UltragoalPlan | null): void {
+	if (plan?.supersededPlanSha256) {
+		throw new Error(
+			"This ultragoal plan was superseded by an audit restart. Use `gjc ultragoal create-goals` to start a new run.",
+		);
+	}
+}
+
+export function isRetiredUltragoalProjection(plan: UltragoalPlan, entry: SkillActiveEntry): boolean {
+	return entry.skill === "ultragoal" && plan.supersededProjectionSha256 === ultragoalProjectionDigest(entry);
+}
+
+/**
+ * A plan's retirement marker is authority only when it matches the checksummed
+ * durable retirement (including the captured projection identity) recorded by
+ * the mode-state clear. A workspace write that merely injects marker fields
+ * into an active plan authenticates with no durable retirement record.
+ */
+export async function isUltragoalPlanRetirementAuthenticated(
+	cwd: string,
+	sessionId: string,
+	plan: UltragoalPlan,
+): Promise<boolean> {
+	if (!plan.supersededPlanSha256) return false;
+	const modePath = modeStatePath(cwd, sessionId, "ultragoal");
+	const mode = await readExistingStateForMutation(modePath);
+	if (mode.kind !== "valid" || workflowEnvelopeChecksumStatus(mode.value) !== "match") return false;
+	const retirement = mode.value.ultragoal_retirement_from;
+	return (
+		retirement !== null &&
+		typeof retirement === "object" &&
+		!Array.isArray(retirement) &&
+		(retirement as Record<string, unknown>).plan_sha256 === plan.supersededPlanSha256 &&
+		Object.hasOwn(retirement, "projection_sha256") &&
+		(retirement as Record<string, unknown>).projection_sha256 === plan.supersededProjectionSha256
+	);
+}
+
+/** Retire only this exact unfinished plan, with its ownership lock held by the caller. */
+export async function retireUltragoalPlan(
+	cwd: string,
+	sessionId: string,
+	expectedSha256: string,
+	/** The entry or its absence just checked under the mode-state lock. */
+	checkedProjection?: SkillActiveEntry | null,
+): Promise<boolean | "projection-changed"> {
+	const { goalsPath } = getUltragoalPaths(cwd, sessionId);
+	const bytes = await fs.readFile(goalsPath);
+	const raw = JSON.parse(bytes.toString()) as UltragoalPlan;
+	const plan = normalizePlan(raw);
+	if (plan.supersededPlanSha256 === expectedSha256) {
+		// The old mode may still match the captured bytes even after another entry
+		// replaces its projection. Only the marker's own entry can resume the clear.
+		if (checkedProjection && !isRetiredUltragoalProjection(plan, checkedProjection)) return "projection-changed";
+		return true;
+	}
+	if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedSha256) {
+		throw new Error("the ultragoal plan changed since the restart began");
+	}
+	// An exact completed plan or pre-existing archive is only a guard for
+	// clearing a mode. Neither receives a new marker or adopts that projection.
+	if (plan.supersededPlanSha256 || getUltragoalRunCompletionState(plan).allComplete) return false;
+	let projection = checkedProjection;
+	if (projection === undefined) {
+		const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+		if (read.status === "failed") throw new Error("the retiring ultragoal projection could not be read");
+		projection = listActiveSkills(read.state).find(entry => entry.skill === "ultragoal");
+	}
+	await writeGuardedJsonAtomic(
+		goalsPath,
+		{
+			...raw,
+			supersededPlanSha256: expectedSha256,
+			supersededProjectionSha256: projection ? ultragoalProjectionDigest(projection) : null,
+		},
+		{
+			cwd,
+			policy: "source",
+			lockHeld: true,
+			expectedRevision: persistedStateRevision(raw),
+			audit: { category: "state", verb: "supersede", owner: "gjc-runtime", sessionId },
+		},
+	);
+	return true;
 }
 
 /**
@@ -1199,6 +1353,22 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 	const gjcGoalMode = record.gjcGoalMode === "per-story" ? "per-story" : "aggregate";
 	const gjcObjective = nonEmptyString(record.gjcObjective) ?? DEFAULT_ULTRAGOAL_OBJECTIVE;
 	const rawGoals = Array.isArray(record.goals) ? record.goals : [];
+	let supersededPlanSha256: string | undefined;
+	let supersededProjectionSha256: string | null | undefined;
+	if (Object.hasOwn(record, "supersededPlanSha256") || Object.hasOwn(record, "supersededProjectionSha256")) {
+		const marker = record.supersededPlanSha256;
+		if (typeof marker !== "string" || !/^[0-9a-f]{64}$/.test(marker)) {
+			throw new Error("Invalid ultragoal plan: supersededPlanSha256 must be a lowercase SHA-256 hex digest");
+		}
+		supersededPlanSha256 = marker;
+		const projection = record.supersededProjectionSha256;
+		if (projection !== null && (typeof projection !== "string" || !/^[0-9a-f]{64}$/.test(projection))) {
+			throw new Error(
+				"Invalid ultragoal plan: supersededProjectionSha256 must be a lowercase SHA-256 hex digest or null",
+			);
+		}
+		supersededProjectionSha256 = projection;
+	}
 	const goals: UltragoalGoal[] = rawGoals.map((item, index) => {
 		const goalRecord = typeof item === "object" && item !== null ? (item as JsonObject) : {};
 		const id = nonEmptyString(goalRecord.id) ?? `G${String(index + 1).padStart(3, "0")}`;
@@ -1206,12 +1376,13 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 		const objective = nonEmptyString(goalRecord.objective) ?? title;
 		const goalCreatedAt = nonEmptyString(goalRecord.createdAt) ?? createdAt;
 		const validationBatch = normalizeSavedValidationBatch(goalRecord.validationBatch, id);
+		const status = normalizeGoalStatus(goalRecord.status);
 		return {
 			...goalRecord,
 			id,
 			title,
 			objective,
-			status: normalizeGoalStatus(goalRecord.status),
+			status: supersededPlanSha256 && status !== "complete" ? "superseded" : status,
 			createdAt: goalCreatedAt,
 			updatedAt: nonEmptyString(goalRecord.updatedAt) ?? goalCreatedAt,
 			startedAt: nonEmptyString(goalRecord.startedAt) ?? undefined,
@@ -1246,6 +1417,7 @@ function normalizePlan(raw: unknown): UltragoalPlan {
 		goals,
 		createdAt,
 		updatedAt,
+		...(supersededPlanSha256 ? { supersededPlanSha256, supersededProjectionSha256 } : {}),
 		...(repositoryBinding ? { repositoryBinding } : {}),
 		...(typeof record.state_revision === "number" && Number.isFinite(record.state_revision)
 			? { state_revision: record.state_revision }
@@ -1347,6 +1519,141 @@ export async function cancelUltragoalRun(
 	return committed;
 }
 
+interface UltragoalPlanSnapshot {
+	plan: UltragoalPlan;
+	sha256: string;
+	persistedUpdatedAt: string | undefined;
+}
+
+/** Read plan content and identity from one atomic file image. Do not acquire plan ownership here. */
+export async function readUltragoalPlanSnapshot(cwd: string, sessionId: string): Promise<UltragoalPlanSnapshot | null> {
+	try {
+		const bytes = await fs.readFile(getUltragoalPaths(cwd, sessionId).goalsPath);
+		const raw = JSON.parse(bytes.toString()) as JsonObject;
+		const plan = normalizePlan(raw);
+		if (isUltragoalRunHeld(cwd, sessionId)) plan.stopHeld = true;
+		return {
+			plan,
+			sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+			persistedUpdatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
+		};
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+}
+
+function completedUltragoalPlanSnapshot(snapshot: UltragoalPlanSnapshot | null): UltragoalPlanSnapshot | null {
+	if (!snapshot || snapshot.plan.supersededPlanSha256) return null;
+	const { goals } = snapshot.plan;
+	return goals.length > 0 && goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status)) ? snapshot : null;
+}
+
+/** Replace any caller-supplied proof with the completed plan actually observed by the producer. */
+export function bindUltragoalPlanningToCompletedPlan(
+	state: Record<string, unknown>,
+	snapshot: UltragoalPlanSnapshot | null,
+): void {
+	const completed = completedUltragoalPlanSnapshot(snapshot);
+	if (completed) state.ultragoal_planning_after_plan_sha256 = completed.sha256;
+	else delete state.ultragoal_planning_after_plan_sha256;
+}
+
+async function planningAfterCompletion(
+	cwd: string,
+	sessionId: string,
+	snapshot: UltragoalPlanSnapshot,
+): Promise<boolean> {
+	const file = modeStatePath(cwd, sessionId, "ultragoal");
+	const mode = await readExistingStateForMutation(file);
+	if (mode.kind !== "valid") return false;
+	const state = mode.value;
+	// A present binding is authoritative even when malformed or for another plan.
+	if (Object.hasOwn(state, "ultragoal_planning_after_plan_sha256")) {
+		return isUltragoalPlanningAfterPlan(state, sessionId, snapshot.sha256);
+	}
+
+	// Base handoffs didn't bind a plan digest. Recognize only the checksummed
+	// callee receipt, and only when it postdates the persisted plan timestamp.
+	const caller = state.handoff_from;
+	const at = state.handoff_at;
+	if (
+		state.session_id !== sessionId ||
+		state.skill !== "ultragoal" ||
+		state.active !== true ||
+		state.current_phase !== "goal-planning" ||
+		typeof caller !== "string" ||
+		!isCanonicalGjcWorkflowSkill(caller) ||
+		caller === "ultragoal" ||
+		typeof at !== "string" ||
+		state.updated_at !== at
+	) {
+		return false;
+	}
+	const planTime = Date.parse(snapshot.persistedUpdatedAt ?? "");
+	const handoffTime = Date.parse(at);
+	if (
+		!(planTime < handoffTime) ||
+		new Date(planTime).toISOString() !== snapshot.persistedUpdatedAt ||
+		new Date(handoffTime).toISOString() !== at
+	) {
+		return false;
+	}
+	const parsed = RequiredOnWriteEnvelopeSchema.safeParse(state);
+	if (!parsed.success || workflowEnvelopeChecksumStatus(state) !== "match") return false;
+	const { receipt } = parsed.data;
+	if (
+		receipt.version !== WORKFLOW_STATE_RECEIPT_VERSION ||
+		receipt.skill !== "ultragoal" ||
+		receipt.owner !== "gjc-state-cli" ||
+		receipt.command !== `gjc state ${caller} handoff --to ultragoal` ||
+		receipt.mutation_id !== `${caller}:handoff:ultragoal:${at}` ||
+		receipt.mutated_at !== at ||
+		(receipt.verb !== undefined && receipt.verb !== "handoff") ||
+		(receipt.to_phase !== undefined && receipt.to_phase !== "goal-planning")
+	) {
+		return false;
+	}
+	return Promise.all([
+		isSamePathIdentity(receipt.state_path, activeSnapshotPath(cwd, sessionId)),
+		isSamePathIdentity(receipt.storage_path, file),
+		isSamePathIdentity(receipt.content_sha256.covered_path, file),
+	]).then(
+		matches => matches.every(Boolean),
+		() => false,
+	);
+}
+
+/** A completed plan remains history while a new activation is planning its goals. */
+export async function readProjectedUltragoalPlan(cwd: string, sessionId: string): Promise<UltragoalPlan | null> {
+	const snapshot = await readUltragoalPlanSnapshot(cwd, sessionId);
+	const completed = completedUltragoalPlanSnapshot(snapshot);
+	if (completed && (await planningAfterCompletion(cwd, sessionId, completed))) return null;
+	return snapshot?.plan ?? null;
+}
+
+class UltragoalPlanningHistoryError extends Error {}
+
+async function assertUltragoalPlanNotPlanningHistory(
+	cwd: string,
+	sessionId: string,
+	snapshot: UltragoalPlanSnapshot | null,
+): Promise<void> {
+	const completed = completedUltragoalPlanSnapshot(snapshot);
+	if (completed && (await planningAfterCompletion(cwd, sessionId, completed))) {
+		throw new UltragoalPlanningHistoryError(
+			"Ultragoal is planning a new run. Run `gjc ultragoal create-goals --brief ...` first.",
+		);
+	}
+}
+
+async function readOperationalUltragoalPlan(cwd: string, sessionId?: string): Promise<UltragoalPlan | null> {
+	const resolved = await resolveUltragoalOwnershipSession(cwd, sessionId);
+	const snapshot = await readUltragoalPlanSnapshot(cwd, resolved);
+	await assertUltragoalPlanNotPlanningHistory(cwd, resolved, snapshot);
+	return snapshot?.plan ?? null;
+}
+
 function emptyCounts(): Record<UltragoalGoalStatus, number> {
 	return {
 		pending: 0,
@@ -1368,21 +1675,40 @@ export async function getUltragoalStatus(
 		sessionId?.trim() ||
 		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
-	const plan = await readUltragoalPlan(cwd, resolvedSessionId);
+	const snapshot = await readUltragoalPlanSnapshot(cwd, resolvedSessionId);
 	const counts = emptyCounts();
-	if (!plan)
+	const held = isUltragoalRunHeld(cwd, resolvedSessionId);
+	if (!snapshot)
 		return {
 			exists: false,
-			status: isUltragoalRunHeld(cwd, resolvedSessionId) ? "held" : "missing",
+			status: held ? "held" : "missing",
 			paths,
 			counts,
 			goals: [],
 		};
+	const { plan } = snapshot;
+	if (held) plan.stopHeld = true;
+	if (plan.supersededPlanSha256) {
+		const projection = await readVisibleSkillActiveStateWithStatus(cwd, resolvedSessionId).catch(() => undefined);
+		const laterPlanning = listActiveSkills(projection?.state).some(
+			entry =>
+				entry.skill === "ultragoal" &&
+				entry.phase === "goal-planning" &&
+				!isRetiredUltragoalProjection(plan, entry),
+		);
+		if (laterPlanning) return { exists: true, status: "goal-planning", paths, counts, goals: [] };
+		for (const goal of plan.goals) counts[goal.status] += 1;
+		return { exists: true, status: "superseded", paths, counts, goals: [] };
+	}
 	for (const goal of plan.goals) counts[goal.status] += 1;
 	const currentGoal = plan.stopHeld ? undefined : plan.goals.find(goal => SCHEDULABLE_STATUSES.has(goal.status));
 	let status: UltragoalStatusSummary["status"] = "pending";
-	if (isCompletePlan(plan)) status = "complete";
-	else if (counts.active > 0) status = "active";
+	if (completedUltragoalPlanSnapshot(snapshot)) {
+		if (await planningAfterCompletion(cwd, resolvedSessionId, snapshot)) {
+			return { exists: true, status: "goal-planning", paths, counts: emptyCounts(), goals: [] };
+		}
+		status = "complete";
+	} else if (counts.active > 0) status = "active";
 	else if (counts.failed > 0) status = "failed";
 	else if (counts.blocked > 0 || counts.review_blocked > 0) status = "blocked";
 	if (plan.stopHeld) status = "held";
@@ -1539,7 +1865,7 @@ export async function createUltragoalPlan(input: {
 		createdAt: now,
 		updatedAt: now,
 	};
-	await publicationFence.run(generation, () => writePlan(input.cwd, plan, sessionId));
+	await publicationFence.run(generation, () => writePlan(input.cwd, plan, sessionId, { startNewRun: true }));
 	await appendLedger(input.cwd, { event: "plan_created", goalIds: plan.goals.map(goal => goal.id) }, sessionId);
 	return plan;
 }
@@ -1575,6 +1901,15 @@ export function getUltragoalRunCompletionState(
 	plan: UltragoalPlan,
 	options: { retryFailed?: boolean } = {},
 ): UltragoalRunCompletionState {
+	if (plan.supersededPlanSha256) {
+		return {
+			requiredGoals: [],
+			incompleteGoals: [],
+			allComplete: false,
+			hasBlockers: false,
+			needsFinalAggregateReceipt: false,
+		};
+	}
 	const requiredGoals = requiredUltragoalGoals(plan);
 	const incompleteGoals = requiredGoals.filter(goal => !TERMINAL_OR_SKIPPED_STATUSES.has(goal.status));
 	const nextGoal = chooseNextGoal(plan, options.retryFailed === true);
@@ -1615,6 +1950,7 @@ export function resolveUltragoalCompleteNextAction(
 	plan: UltragoalPlan,
 	options: { retryFailed?: boolean; selectedGoal?: UltragoalGoal } = {},
 ): UltragoalCompleteNextAction {
+	assertUltragoalPlanNotSuperseded(plan);
 	const state = getUltragoalRunCompletionState(plan, { retryFailed: options.retryFailed });
 	// Genuine completion keeps next_action=`none` (historical complete-goals contract).
 	// final-aggregate-receipt is reserved for a future dedicated handoff; do not remap
@@ -1636,6 +1972,7 @@ export async function startNextUltragoalGoal(input: {
 	cwd: string;
 	retryFailed?: boolean;
 	sessionId?: string | null;
+	expectedRevision?: number;
 }): Promise<{
 	plan: UltragoalPlan;
 	goal?: UltragoalGoal;
@@ -1647,8 +1984,12 @@ export async function startNextUltragoalGoal(input: {
 	// plan-ownership exclusion so a succession offer cannot observe this run as
 	// idle between the fence check and the commit of `active` (#5353).
 	return withUltragoalPlanOwnership(input.cwd, sessionId, async () => {
-		const plan = await readUltragoalPlan(input.cwd, sessionId);
+		const plan = await readOperationalUltragoalPlan(input.cwd, sessionId);
 		if (!plan) throw new Error("No ultragoal plan found. Run `gjc ultragoal create-goals --brief ...` first.");
+		assertUltragoalPlanNotSuperseded(plan);
+		if (input.expectedRevision !== undefined && input.expectedRevision !== plan.state_revision) {
+			throw new Error("Ultragoal plan changed after checkpoint");
+		}
 		// Fail closed: delegated execution requires stamped repository authority (#2901).
 		if (!plan.repositoryBinding) {
 			throw new Error(
@@ -3707,7 +4048,7 @@ export async function validateUltragoalQualityGateReadOnly(input: {
 	sessionId?: string | null;
 }): Promise<{ valid: boolean; errors: readonly UltragoalQualityGateDiagnostic[] }> {
 	const sessionId = input.sessionId?.trim() || currentUltragoalSessionId(input.cwd);
-	const plan = await readUltragoalPlan(input.cwd, sessionId);
+	const plan = await readProjectedUltragoalPlan(input.cwd, sessionId);
 	const goal = input.goalId
 		? plan?.goals.find(item => item.id === input.goalId)
 		: plan?.goals.find(item => SCHEDULABLE_STATUSES.has(item.status));
@@ -3860,8 +4201,11 @@ export async function checkpointUltragoalGoal(input: UltragoalCheckpointInput): 
 async function checkpointUltragoalGoalForSession(
 	input: UltragoalCheckpointInput,
 	sessionId: string,
+	expectedPlan?: UltragoalPlan,
 ): Promise<UltragoalPlan> {
-	const plan = await readUltragoalPlan(input.cwd, sessionId);
+	const plan = await readOperationalUltragoalPlan(input.cwd, sessionId);
+	if (expectedPlan && expectedPlan.state_revision !== plan?.state_revision)
+		throw new Error("Ultragoal plan changed before checkpoint");
 	if (!plan) throw new Error("No ultragoal plan found. Run `gjc ultragoal create-goals --brief ...` first.");
 	const goal = plan.goals.find(item => item.id === input.goalId);
 	if (!goal) throw new Error(`No ultragoal goal found for ${input.goalId}.`);
@@ -3979,6 +4323,12 @@ async function checkpointUltragoalGoalForSession(
 		// would corrupt (mirrors the ralplan #638 guard). Requiring a matching ledger row means an
 		// interrupted prior write (plan persisted, ledger append lost) still re-appends the event
 		// instead of silently dropping it.
+		await withUltragoalPlanOwnership(input.cwd, sessionId, async () => {
+			const current = await readOperationalUltragoalPlan(input.cwd, sessionId);
+			if (!current || current.state_revision !== plan.state_revision) {
+				throw new Error("Ultragoal plan changed before checkpoint");
+			}
+		});
 		return plan;
 	}
 	const changeSet = input.status === "complete" ? await computeCheckpointChangeSet(input.cwd) : undefined;
@@ -4089,13 +4439,20 @@ export async function checkpointAndContinueUltragoalGoal(input: {
 	advanceNext?: boolean;
 	retryFailed?: boolean;
 }): Promise<UltragoalCheckpointContinuation> {
-	let plan = await checkpointUltragoalGoal(input);
+	const sessionId = await resolveUltragoalOwnershipSession(input.cwd, null);
+	let plan = await checkpointUltragoalGoalForSession(input, sessionId);
 	const checkpointedGoal = plan.goals.find(goal => goal.id === input.goalId);
 	if (!checkpointedGoal) throw new Error(`No ultragoal goal found for ${input.goalId}.`);
 	if (input.status === "complete" && input.advanceNext === true) {
 		const beforeAdvance = getUltragoalRunCompletionState(plan, { retryFailed: input.retryFailed });
 		if (beforeAdvance.nextGoal && beforeAdvance.nextGoal.status !== "active") {
-			const started = await startNextUltragoalGoal({ cwd: input.cwd, retryFailed: input.retryFailed });
+			if (typeof plan.state_revision !== "number") throw new Error("Ultragoal checkpoint revision unavailable");
+			const started = await startNextUltragoalGoal({
+				cwd: input.cwd,
+				retryFailed: input.retryFailed,
+				sessionId,
+				expectedRevision: plan.state_revision,
+			});
 			plan = started.plan;
 			const afterAdvance = getUltragoalRunCompletionState(plan, { retryFailed: input.retryFailed });
 			return {
@@ -4288,7 +4645,7 @@ export async function addUltragoalSubgoal(input: {
 	evidence: string;
 	rationale: string;
 }): Promise<UltragoalPlan> {
-	const plan = await readUltragoalPlan(input.cwd);
+	const plan = await readOperationalUltragoalPlan(input.cwd);
 	if (!plan) throw new Error("No ultragoal plan found. Run `gjc ultragoal create-goals --brief ...` first.");
 	return (await addUltragoalSubgoalToPlan({ ...input, plan })).plan;
 }
@@ -4452,7 +4809,21 @@ async function annotateUltragoalLedger(input: {
 		evidence: input.evidence,
 		rationale: input.rationale,
 	});
-	await appendLedger(input.cwd, { event: "steering_accepted", kind, evidence, rationale });
+	const sessionId = await resolveUltragoalOwnershipSession(input.cwd);
+	await withUltragoalPlanOwnership(input.cwd, sessionId, async () => {
+		const snapshot = await readUltragoalPlanSnapshot(input.cwd, sessionId);
+		if (!snapshot || snapshot.plan.state_revision !== input.plan.state_revision) {
+			throw new Error("Ultragoal plan changed before steering");
+		}
+		await withWorkflowStateLock(
+			modeStatePath(input.cwd, sessionId, "ultragoal"),
+			async () => {
+				await assertUltragoalPlanNotPlanningHistory(input.cwd, sessionId, snapshot);
+				await appendLedger(input.cwd, { event: "steering_accepted", kind, evidence, rationale }, sessionId);
+			},
+			{ cwd: input.cwd },
+		);
+	});
 	return { plan: input.plan };
 }
 
@@ -4509,7 +4880,8 @@ export async function recordUltragoalReviewBlockers(input: {
 	// evaluated against the durable state so a dedup-hit is a pure idempotent return
 	// (no checkpoint, no writePlan, no appendLedger) and a cap-hit throws before any
 	// partial write corrupts goals.json/ledger. Read-check-then-write on this snapshot.
-	const prePlan = await readUltragoalPlan(input.cwd);
+	const sessionId = await resolveUltragoalOwnershipSession(input.cwd, null);
+	const prePlan = await readOperationalUltragoalPlan(input.cwd, sessionId);
 	if (!prePlan) throw new Error("No ultragoal plan found. Run `gjc ultragoal create-goals --brief ...` first.");
 	// Dedup BEFORE the budget check: an identical-objective open review_blocker already
 	// descending from this blocked goal is returned idempotently — mirroring
@@ -4529,14 +4901,17 @@ export async function recordUltragoalReviewBlockers(input: {
 	if (unresolvedDescents >= MAX_REVIEW_BLOCKER_DESCENTS)
 		throw new UltragoalReviewBlockerRecursionCapError(input.goalId, unresolvedDescents);
 	// Only now transition the blocked goal to review_blocked and record the new descent.
-	const plan = await checkpointUltragoalGoal({
-		cwd: input.cwd,
-		goalId: input.goalId,
-		status: "review_blocked",
-		evidence: input.evidence,
-	});
-	const persistedPlan = await readUltragoalPlan(input.cwd);
-	if (persistedPlan?.state_revision !== undefined) plan.state_revision = persistedPlan.state_revision;
+	const plan = await checkpointUltragoalGoalForSession(
+		{
+			cwd: input.cwd,
+			goalId: input.goalId,
+			status: "review_blocked",
+			evidence: input.evidence,
+		},
+		sessionId,
+		prePlan,
+	);
+	if (typeof plan.state_revision !== "number") throw new Error("Ultragoal checkpoint revision unavailable");
 	const now = new Date().toISOString();
 	const nextId = nextUltragoalGoalId(plan);
 	plan.goals.push({
@@ -4549,7 +4924,7 @@ export async function recordUltragoalReviewBlockers(input: {
 		steering: { kind: "review_blocker", blockedGoalId: input.goalId },
 	});
 	plan.updatedAt = now;
-	await writePlan(input.cwd, plan);
+	await writePlan(input.cwd, plan, sessionId);
 	await appendLedger(input.cwd, { event: "review_blockers_recorded", goalId: input.goalId, blockerGoalId: nextId });
 	return { plan, blockerGoalId: nextId };
 }
@@ -4628,7 +5003,7 @@ export async function recordUltragoalCriticVerdict(input: {
 	return withWorkflowStateLock(
 		paths.ledgerPath,
 		async () => {
-			const plan = await readUltragoalPlan(input.cwd, resolvedSessionId);
+			const plan = await readOperationalUltragoalPlan(input.cwd, resolvedSessionId);
 			if (!plan) throw new Error("record-critic-verdict requires an active ultragoal plan");
 			const ledger = await readUltragoalLedger(input.cwd, resolvedSessionId);
 			if (input.terminus === "pause") {
@@ -4985,50 +5360,55 @@ function countUnresolvedReviewBlockerDescents(plan: UltragoalPlan, goalId: strin
 }
 
 async function recordReviewFindingGoals(cwd: string, findings: readonly UltragoalReviewFinding[]): Promise<string[]> {
-	let plan = await readUltragoalPlan(cwd);
-	const now = new Date().toISOString();
-	if (!plan) {
-		plan = {
-			version: 1,
-			gjcObjective: DEFAULT_ULTRAGOAL_OBJECTIVE,
-			brief: "Ultragoal review-start findings",
-			gjcGoalMode: "aggregate",
-			createdAt: now,
-			updatedAt: now,
-			goals: [],
-		};
-	}
-	const blockerGoalIds: string[] = [];
-	const createdGoalIds: string[] = [];
-	for (const finding of findings) {
-		const existing = findOpenReviewBlockerGoal(plan, finding.message);
-		if (existing) {
-			if (!blockerGoalIds.includes(existing.id)) blockerGoalIds.push(existing.id);
-			continue;
+	const sessionId = await resolveUltragoalOwnershipSession(cwd, null);
+	return withUltragoalPlanOwnership(cwd, sessionId, async () => {
+		let plan = await readOperationalUltragoalPlan(cwd, sessionId);
+		const creating = !plan;
+		assertUltragoalPlanNotSuperseded(plan);
+		const now = new Date().toISOString();
+		if (!plan) {
+			plan = {
+				version: 1,
+				gjcObjective: DEFAULT_ULTRAGOAL_OBJECTIVE,
+				brief: "Ultragoal review-start findings",
+				gjcGoalMode: "aggregate",
+				createdAt: now,
+				updatedAt: now,
+				goals: [],
+			};
 		}
-		const id = nextUltragoalGoalId(plan);
-		plan.goals.push({
-			id,
-			title: "Resolve ultragoal review finding",
-			objective: finding.message,
-			status: "pending",
-			createdAt: now,
-			updatedAt: now,
-			steering: { kind: "review_blocker" },
-		});
-		blockerGoalIds.push(id);
-		createdGoalIds.push(id);
-	}
-	if (createdGoalIds.length > 0) {
-		plan.updatedAt = now;
-		await writePlan(cwd, plan);
-		await appendLedger(cwd, {
-			event: "review_blockers_recorded",
-			blockerGoalIds: createdGoalIds,
-			findings: findings.map(finding => finding.message),
-		});
-	}
-	return blockerGoalIds;
+		const blockerGoalIds: string[] = [];
+		const createdGoalIds: string[] = [];
+		for (const finding of findings) {
+			const existing = findOpenReviewBlockerGoal(plan, finding.message);
+			if (existing) {
+				if (!blockerGoalIds.includes(existing.id)) blockerGoalIds.push(existing.id);
+				continue;
+			}
+			const id = nextUltragoalGoalId(plan);
+			plan.goals.push({
+				id,
+				title: "Resolve ultragoal review finding",
+				objective: finding.message,
+				status: "pending",
+				createdAt: now,
+				updatedAt: now,
+				steering: { kind: "review_blocker" },
+			});
+			blockerGoalIds.push(id);
+			createdGoalIds.push(id);
+		}
+		if (createdGoalIds.length > 0) {
+			plan.updatedAt = now;
+			await writePlan(cwd, plan, sessionId, { lockHeld: true, startNewRun: creating });
+			await appendLedger(cwd, {
+				event: "review_blockers_recorded",
+				blockerGoalIds: createdGoalIds,
+				findings: findings.map(finding => finding.message),
+			});
+		}
+		return blockerGoalIds;
+	});
 }
 
 export async function runUltragoalReview(cwd: string, args: readonly string[]): Promise<UltragoalReviewResult> {
@@ -5528,7 +5908,7 @@ function renderCheckpointContinuation(
 
 async function executeUltragoalSteeringCommand(args: readonly string[], cwd: string): Promise<SteeringCommandResult> {
 	const kind = parseNativeSteeringKind(flagValue(args, "--kind"));
-	const plan = await readUltragoalPlan(cwd);
+	const plan = await readOperationalUltragoalPlan(cwd);
 	if (!plan) throw new Error("No ultragoal plan found. Run `gjc ultragoal create-goals --brief ...` first.");
 	const evidence = flagValue(args, "--evidence") ?? "";
 	const rationale = flagValue(args, "--rationale") ?? "";
@@ -5650,6 +6030,7 @@ async function executeUltragoalSteeringCommand(args: readonly string[], cwd: str
 			}
 		}
 	} catch (error) {
+		if (error instanceof UltragoalPlanningHistoryError) throw error;
 		const reason = error instanceof Error ? error.message : String(error);
 		await appendSteeringRejected({
 			cwd,
@@ -5791,7 +6172,7 @@ async function dispatchResolvedUltragoalCommand(
 					// very lanes the selection may omit.
 					const sessionId = currentUltragoalSessionId(cwd);
 					const changeSet = await computeCheckpointChangeSet(cwd);
-					const plan = await readUltragoalPlan(cwd, sessionId).catch(() => null);
+					const plan = await readProjectedUltragoalPlan(cwd, sessionId).catch(() => null);
 					const ledger = await readUltragoalLedger(cwd, sessionId).catch(() => null);
 					const authoritativeSourceHash = computeUltragoalReviewSourceHash(changeSet);
 					const applicability = resolveUltragoalValidationApplicability({
@@ -6003,15 +6384,20 @@ async function reconcileUltragoalState(
 	confirmedStop = false,
 ): Promise<void> {
 	const sessionId = explicitSessionId ?? currentUltragoalSessionId(cwd);
-	try {
+	const reconcile = async (goalsPath: string) => {
+		const plan = await readUltragoalPlan(cwd, sessionId);
+		// The receipt-bound clear owns retirement, including retry after a partial write.
+		// Status must neither erase its evidence nor project an archived plan over a later mode.
+		if (plan?.supersededPlanSha256) return;
 		const summary = await getUltragoalStatus(cwd, sessionId, agentDir);
 		if (!confirmedStop && summary.status === "held") return;
-		const status = confirmedStop ? "cancelled" : summary.status;
-		const active = summary.exists && status !== "complete" && status !== "cancelled";
+		const phase = confirmedStop ? "cancelled" : summary.status;
+		if (phase === "goal-planning") return;
+		const active = summary.exists && phase !== "complete" && phase !== "cancelled";
 		const payload: Record<string, unknown> = {
 			skill: "ultragoal",
-			status,
-			current_phase: status,
+			status: phase,
+			current_phase: phase,
 			active,
 			goals: summary.goals.map(goal => ({ id: goal.id, title: goal.title, status: goal.status })),
 			counts: summary.counts,
@@ -6044,7 +6430,8 @@ async function reconcileUltragoalState(
 					return undefined;
 				}
 			})
-			.find((row): row is Record<string, unknown> & { event: string } => Boolean(row));
+			// Failed projection attempts are diagnostics, not changes to the plan being projected.
+			.find((row): row is Record<string, unknown> & { event: string } => !!row && row.event !== "reconcile_failed");
 		if (latestLedger) {
 			payload.latestLedgerEvent = {
 				event: latestLedger.event,
@@ -6054,18 +6441,63 @@ async function reconcileUltragoalState(
 				...(typeof latestLedger.evidence === "string" ? { evidence: latestLedger.evidence } : {}),
 			};
 		}
-		const sourceRevision = Math.max(
-			persistedStateRevision(await readUltragoalPlan(cwd, sessionId)),
-			ledgerText.split(/\r?\n/).filter(line => line.trim().length > 0).length,
-		);
+		// Any native command can publish the first projection of a captured plan.
+		const planSha256 = await modeStateDigest(goalsPath);
 		await reconcileWorkflowSkillState({
 			cwd,
 			mode: "ultragoal",
 			sessionId,
 			active,
-			phase: status,
+			phase,
 			payload,
-			...(sourceRevision > 0 ? { sourceRevision } : {}),
+			...(planSha256 !== ABSENT_MODE_STATE_DIGEST ? { ultragoalPlanSha256: planSha256 } : {}),
+		});
+	};
+	try {
+		// Hold ownership through publication: a status that read the plan before retirement
+		// must not publish an active projection after the guarded clear.
+		await withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath => {
+			if (goalsPath !== undefined) return reconcile(goalsPath);
+			// Taking plan ownership here would create a directory the guards treat as
+			// durable state. Repair only an existing mode, rechecking absence under its lock.
+			const modeFile = Bun.file(modeStatePath(cwd, sessionId, "ultragoal"));
+			const paths = getUltragoalPaths(cwd, sessionId);
+			try {
+				if (!(await modeFile.exists())) return;
+				const summary = confirmedStop ? await getUltragoalStatus(cwd, sessionId, agentDir) : undefined;
+				const phase = confirmedStop ? "cancelled" : "missing";
+				await reconcileWorkflowSkillState({
+					cwd,
+					mode: "ultragoal",
+					sessionId,
+					active: false,
+					phase,
+					payload: {
+						status: phase,
+						goals: [],
+						counts: summary?.counts ?? emptyCounts(),
+						active_goal_id: null,
+						ledger_path: paths.ledgerPath,
+						brief_path: paths.briefPath,
+						goals_path: paths.goalsPath,
+					},
+					verifyUltragoalPlanAbsent: async () => {
+						if (!(await modeFile.exists())) return false;
+						try {
+							await fs.lstat(paths.dir);
+							return false;
+						} catch (error) {
+							if (!isEnoent(error)) throw error;
+							return true;
+						}
+					},
+				});
+			} catch (error) {
+				// Do not append a ledger event for a plan that was never observed; it would
+				// create the same durable state directory the repair is avoiding.
+				const message = error instanceof Error ? error.message : String(error);
+				process.stderr.write(`ultragoal state reconciliation failed: ${message}\n`);
+			}
 		});
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);

@@ -298,6 +298,8 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Writer> = {
 			await m.stageDefaultModelSelection("anthropic/claude-sonnet-4-5", "high", { appendThinkingLevel: true }),
 		),
 	setSessionMemoryMode: m => m.setSessionMemoryMode("shadow"),
+	// Swaps the in-memory restart-seed receipts root and mask; the transcript is only re-projected.
+	setRestartSeedProjectionPolicy: (m, { file }) => m.setRestartSeedProjectionPolicy(path.dirname(file)),
 	stageAdoptedArtifactManagerForTransition: m => m.stageAdoptedArtifactManagerForTransition(),
 	ensureArtifactManager: m => m.ensureArtifactManager(),
 	sanitizeLoadedOpenAIResponsesReplayMetadata: m => m.sanitizeLoadedOpenAIResponsesReplayMetadata(),
