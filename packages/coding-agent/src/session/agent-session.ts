@@ -264,7 +264,11 @@ import { formatAsyncResultForFollowUp } from "../async/result-formatting";
 import { reset as resetCapabilities } from "../capability";
 import type { Rule } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
-import type { ConfigHotReloadCandidate, ConfigHotReloadPaths } from "../config/config-hot-reload";
+import {
+	type ConfigHotReloadCandidate,
+	type ConfigHotReloadPaths,
+	isTransientConfigReloadFailure,
+} from "../config/config-hot-reload";
 import {
 	applyModelProfileRuntimeBindings,
 	applyPreparedModelProfileActivation,
@@ -3381,6 +3385,10 @@ export class ConfigurationReloadError extends Error {
 		this.code = code;
 		this.retryable = options?.retryable === true;
 	}
+}
+
+function configurationReloadError(code: ConfigurationReloadErrorCode, cause: unknown): ConfigurationReloadError {
+	return new ConfigurationReloadError(code, cause, { retryable: isTransientConfigReloadFailure(cause) });
 }
 
 /**
@@ -25828,13 +25836,13 @@ export class AgentSession {
 				try {
 					settingsCandidate = await this.settings.stageGlobalConfigReload(candidate.config);
 				} catch (error) {
-					throw new ConfigurationReloadError("SETTINGS_INVALID", error);
+					throw configurationReloadError("SETTINGS_INVALID", error);
 				}
 				if (!settingsCandidate.diagnostics.valid) throw new ConfigurationReloadError("SETTINGS_INVALID");
 				try {
 					modelsCandidate = await this.#modelRegistry.stageModelsConfigReload(candidate.models, settingsCandidate);
 				} catch (error) {
-					throw new ConfigurationReloadError("MODELS_INVALID", error);
+					throw configurationReloadError("MODELS_INVALID", error);
 				}
 				if (!modelsCandidate.valid || !modelsCandidate.diagnostics.valid) {
 					throw new ConfigurationReloadError("MODELS_INVALID");
@@ -25942,13 +25950,13 @@ export class AgentSession {
 						// Stage after admission and idle drain so settings written by the prior turn are rebased.
 						stagedSettings = await this.settings.stageGlobalConfigReload(candidate.config);
 					} catch (error) {
-						throw new ConfigurationReloadError("SETTINGS_INVALID", error);
+						throw configurationReloadError("SETTINGS_INVALID", error);
 					}
 					if (!stagedSettings.diagnostics.valid) throw new ConfigurationReloadError("SETTINGS_INVALID");
 					try {
 						stagedModels = await this.#modelRegistry.stageModelsConfigReload(candidate.models, stagedSettings);
 					} catch (error) {
-						throw new ConfigurationReloadError("MODELS_INVALID", error);
+						throw configurationReloadError("MODELS_INVALID", error);
 					}
 					if (!stagedModels.valid || !stagedModels.diagnostics.valid) {
 						throw new ConfigurationReloadError("MODELS_INVALID");
@@ -26088,7 +26096,7 @@ export class AgentSession {
 									stagedSettings,
 								);
 							} catch (error) {
-								throw new ConfigurationReloadError("MODELS_INVALID", error);
+								throw configurationReloadError("MODELS_INVALID", error);
 							}
 							stagedModels = restagedModels;
 							if (!restagedModels.valid || !restagedModels.diagnostics.valid) {
