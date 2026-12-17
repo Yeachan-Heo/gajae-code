@@ -14,6 +14,7 @@ import {
 	type SubsessionTranscriptPage,
 	type SubsessionTurn,
 } from "../src/sdk/subsession-service";
+import type { TurnResultPage } from "../src/sdk/turn-result";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 
@@ -438,5 +439,165 @@ test("long CJK labels keep source and state badges inside narrow width", async (
 	const line = narrow.split("\n").find(row => row.includes("[Task] [Running]"));
 	expect(line).toBeDefined();
 	expect(visibleWidth(line!)).toBeLessThanOrEqual(48);
+	await f.dispose();
+});
+
+test("short terminals collapse hub chrome so focused session content remains visible", async () => {
+	const f = await fixture({ withTasks: false });
+	f.focus(f.alpha.handle);
+	await flush();
+	const five = f.view(80, 5);
+	expect(five.split("\n")).toHaveLength(5);
+	expect(five).toContain("alpha line");
+	await f.dispose();
+});
+
+test("uncertain prompt delivery keeps its identity across conflict and uncertain-send errors", async () => {
+	for (const code of ["client_ref_conflict", "uncertain_after_send"] as const) {
+		const f = await fixture({ withTasks: false });
+		f.focus(f.beta.handle);
+		await flush();
+		const refs: string[] = [];
+		f.children.get("beta")!.prompt = async (_text, clientRef) => {
+			refs.push(clientRef);
+			if (refs.length === 1) throw Object.assign(new Error("delivery uncertain"), { code });
+			return { clientRef, turnId: "next", commandId: "next" };
+		};
+		f.keys("i");
+		for (const char of "summarize") f.keys(char);
+		f.keys("\r");
+		await flush();
+		expect(f.view(120, 36)).toContain("Delivery unconfirmed; retry the same draft.");
+		expect(f.view(120, 36)).toContain("summarize");
+		f.keys("\r");
+		await flush();
+		expect(refs).toHaveLength(2);
+		expect(refs[0]).toBe(refs[1]);
+		expect(f.view(120, 36)).toContain("Prompt accepted for beta");
+		await f.dispose();
+	}
+});
+
+test("a definite pre-effect prompt rejection releases the retry identity", async () => {
+	const f = await fixture({ withTasks: false });
+	f.focus(f.beta.handle);
+	await flush();
+	const refs: string[] = [];
+	f.children.get("beta")!.prompt = async (_text, clientRef) => {
+		refs.push(clientRef);
+		if (refs.length === 1) throw Object.assign(new Error("invalid prompt"), { code: "invalid_input" });
+		return { clientRef, turnId: "next", commandId: "next" };
+	};
+	f.keys("i");
+	for (const char of "summarize") f.keys(char);
+	f.keys("\r");
+	await flush();
+	expect(f.view(120, 36)).toContain("invalid prompt");
+	expect(f.view(120, 36)).not.toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).not.toBe(refs[0]);
+	await f.dispose();
+});
+
+test("hosted target is not promptable until the result query confirms idle state", async () => {
+	const f = await fixture({ withTasks: false });
+	const pending = Promise.withResolvers<TurnResultPage>();
+	f.children.get("alpha")!.result = () => pending.promise;
+	f.focus(f.alpha.handle);
+	f.keys("i");
+	const loading = f.view(120, 36);
+	expect(loading).toContain("Waiting for target state; draft retained.");
+	expect(loading).not.toContain("Steer Review · GJC");
+	pending.resolve({ status: "in_flight" });
+	await flush();
+	f.keys("i");
+	expect(f.view(120, 36)).toContain("Steer Review · GJC");
+	await f.dispose();
+});
+
+test("submitting a prompt re-evaluates the hosted target and steers once running", async () => {
+	const f = await fixture({ withTasks: false });
+	f.focus(f.beta.handle);
+	await flush();
+	f.keys("i");
+	for (const char of "check") f.keys(char);
+	f.children.get("beta")!.result = async () => ({ status: "in_flight" });
+	f.listeners.get("beta")?.({ type: "agent_end", messages: [] });
+	await flush();
+	f.keys("\r");
+	await flush();
+	expect(f.steerCalls).toHaveLength(1);
+	expect(f.promptCalls).toHaveLength(0);
+	await f.dispose();
+});
+
+test("Jobs keeps failed task delivery rows visible and counted", async () => {
+	const f = await fixture({
+		withTasks: false,
+		jobs: {
+			...EMPTY_JOBS_SNAPSHOT,
+			jobs: [
+				{
+					id: "task-failed",
+					kind: "task",
+					label: "Hosted turn alpha",
+					status: "failed",
+					generation: "one",
+					backgrounded: true,
+					deliveryState: "failed-visible",
+				},
+				{
+					id: "task-running",
+					kind: "task",
+					label: "Hosted turn beta",
+					status: "running",
+					generation: "two",
+					backgrounded: true,
+					deliveryState: "pending",
+				},
+			],
+			foldedJobs: [
+				{
+					id: "folded-task-failed",
+					kind: "task",
+					label: "Folded task failure",
+					generation: "three",
+					status: "failed",
+					backgrounded: true,
+					deliveryState: "failed-visible",
+					errorText: "delivery failed",
+				},
+			],
+		},
+	});
+	f.keys("\t");
+	const jobsView = f.view(120, 36);
+	expect(jobsView).toContain("Hosted turn alpha");
+	expect(jobsView).not.toContain("Hosted turn beta");
+	expect(jobsView).toContain("Folded task failure");
+	expect(jobsView).toContain("Failed 2");
+	expect(f.jobs.acked).toBe(true);
+	await f.dispose();
+});
+
+test("untrusted labels flatten in hub detail and preview and drop bidi controls", async () => {
+	const f = await fixture({ withTasks: false });
+	const child = await f.service.spawn({
+		requestKey: "evil",
+		prompt: "seed",
+		label: "safe\nFAKE ROW\t\u202Eevil",
+	});
+	await flush();
+	f.focus(child.handle);
+	await flush();
+	const detail = f.view(120, 24);
+	expect(detail).not.toContain("\u202E");
+	expect(detail.split("\n").some(line => line.trimStart().startsWith("FAKE ROW"))).toBe(false);
+	expect(detail).toContain("safe FAKE ROW");
+	const preview = Bun.stripANSI(f.sessions.renderHubDetail(80, 10, { previewKey: `GJC:${child.handle}` }).join("\n"));
+	expect(preview).not.toContain("\u202E");
+	expect(preview).toContain("safe FAKE ROW");
 	await f.dispose();
 });

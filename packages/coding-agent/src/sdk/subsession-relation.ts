@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 
 /** Versioned durable parent→child spawn relation. Fork provenance remains separate. */
@@ -135,4 +136,9 @@ export function readSubsessionLinks(
 
 export function relationMatchesChild(relation: SpawnRelationV1, childSessionId: string): boolean {
 	return relation.childSessionId === childSessionId;
+}
+
+/** Deterministic relation identity derived from the durable spawn lifecycle identity. */
+export function spawnRelationId(lifecycleIdentity: string): string {
+	return createHash("sha256").update("gjc-spawn-relation-v1\0").update(lifecycleIdentity).digest("hex").slice(0, 32);
 }

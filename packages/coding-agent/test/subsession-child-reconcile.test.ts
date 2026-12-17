@@ -1,0 +1,139 @@
+import { expect, test } from "bun:test";
+import { SdkClientError } from "../src/sdk/client/client";
+import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
+
+const pin = {
+	sessionId: "child",
+	endpointGeneration: 1,
+	pid: 123,
+	processIncarnation: "incarnation",
+	cwd: "/repo",
+	stateRoot: "/state",
+};
+const seedTurn = { clientRef: "seed", commandId: "seed-command", turnId: "seed-turn" };
+
+function fixture(handler: (frame: Record<string, unknown>) => Record<string, unknown>) {
+	const attachment = { generation: 1, connectionId: "connection", isCurrent: () => true };
+	const frames: Record<string, unknown>[] = [];
+	let prepares = 0;
+	const parent = {
+		assertCurrent() {},
+		async spawn() {
+			return { ok: true, result: { sessionId: pin.sessionId, seed: seedTurn } };
+		},
+		async childAuthority() {
+			return { ok: true, result: { pin } };
+		},
+		async prepareTurn() {
+			prepares++;
+			return { ok: true, result: { pin, clientRef: "wire-ref" } };
+		},
+	};
+	const router = {
+		async reconcile() {},
+		pinnedAttachment(value: { sessionId?: string }) {
+			return value.sessionId === pin.sessionId ? attachment : null;
+		},
+		async request(_sessionId: string, frame: Record<string, unknown>) {
+			frames.push(frame);
+			return handler(frame);
+		},
+	};
+	const authority = new RouterSubsessionParentAuthority(parent as never, router as never, "/repo");
+	return {
+		authority,
+		frames,
+		get prepares() {
+			return prepares;
+		},
+	};
+}
+
+test("retrying an uncertain prompt reconciles the reserved turn without resending", async () => {
+	let prompts = 0;
+	let queries = 0;
+	const f = fixture(frame => {
+		if (frame.operation === "turn.prompt") {
+			prompts++;
+			throw new SdkClientError("uncertain_after_send", "delivery uncertain");
+		}
+		if (frame.query === "turn.result") {
+			queries++;
+			return {
+				ok: true,
+				result: {
+					status: "accepted",
+					clientRef: "wire-ref",
+					commandId: "command",
+					turnId: "turn",
+					receiptState: "absent",
+				},
+			};
+		}
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
+	const turn = await child.prompt("continue", "request-key");
+	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
+	expect(prompts).toBe(1);
+	expect(queries).toBe(1);
+	expect(f.prepares).toBe(1);
+});
+
+test("client_ref_conflict reconciles an accepted turn without a second dispatch", async () => {
+	let prompts = 0;
+	let queries = 0;
+	const f = fixture(frame => {
+		if (frame.operation === "turn.prompt") {
+			prompts++;
+			throw new SdkClientError("client_ref_conflict", "already retained");
+		}
+		if (frame.query === "turn.result") {
+			queries++;
+			return {
+				ok: true,
+				result: {
+					status: "in_flight",
+					clientRef: "wire-ref",
+					commandId: "command",
+					turnId: "turn",
+					receiptState: "absent",
+				},
+			};
+		}
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	const turn = await child.prompt("continue", "request-key");
+	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
+	expect(prompts).toBe(1);
+	expect(queries).toBe(1);
+});
+
+test("retry resends the same reserved identity when the host has no record yet", async () => {
+	let prompts = 0;
+	let queries = 0;
+	const promptRefs: string[] = [];
+	const f = fixture(frame => {
+		if (frame.operation === "turn.prompt") {
+			prompts++;
+			promptRefs.push((frame.input as { clientRef: string }).clientRef);
+			if (prompts === 1) throw new SdkClientError("uncertain_after_send", "delivery uncertain");
+			return { ok: true, result: { commandId: "command", turnId: "turn", accepted: true } };
+		}
+		if (frame.query === "turn.result") {
+			queries++;
+			return { ok: true, result: { status: "unknown", receiptState: "unknown" } };
+		}
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
+	const turn = await child.prompt("continue", "request-key");
+	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
+	expect(prompts).toBe(2);
+	expect(queries).toBe(1);
+	expect(promptRefs).toEqual(["wire-ref", "wire-ref"]);
+	expect(f.prepares).toBe(1);
+});

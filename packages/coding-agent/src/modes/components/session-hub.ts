@@ -4,7 +4,7 @@ import { theme } from "../theme/theme";
 import { DynamicBorder } from "./dynamic-border";
 import { getIrcHistorySemanticProjection } from "./irc-history";
 import { type JobsOverlayCallbacks, JobsOverlayComponent, type JobsOverlayController } from "./jobs-overlay";
-import { buildJobsListItems } from "./jobs-overlay-model";
+import { buildJobsListItems, isJobFailure } from "./jobs-overlay-model";
 import type { SessionObserverOverlayComponent } from "./session-observer-overlay";
 
 const tabs = ["Sessions", "Jobs", "IRC"] as const;
@@ -114,15 +114,9 @@ export class SessionHub extends Container {
 		if (!snapshot) return { count: 0, attention: 0, summary: "Jobs unavailable", running: 0, failed: 0 };
 		const items = buildJobsListItems(snapshot, { includeSessionBacked: false });
 		const failedKeys = new Set<string>();
-		for (const job of snapshot.jobs ?? []) {
-			if (job.kind === "task") continue;
-			if (job.status === "failed" || job.deliveryState === "failed-visible")
-				failedKeys.add(`${job.id}\u0000${job.generation}`);
-		}
-		for (const job of snapshot.foldedJobs ?? []) {
-			if (job.kind === "task") continue;
-			if (job.status === "failed" || job.deliveryState === "failed-visible")
-				failedKeys.add(`${job.id}\u0000${job.generation}`);
+		for (const job of [...(snapshot.jobs ?? []), ...(snapshot.foldedJobs ?? [])]) {
+			if (job.kind === "task" && !isJobFailure(job)) continue;
+			if (isJobFailure(job)) failedKeys.add(`${job.id}\u0000${job.generation}`);
 		}
 		const running =
 			snapshot.monitors.filter(monitor => monitor.status === "running" && !monitor.backgrounded).length +
@@ -289,10 +283,22 @@ export class SessionHub extends Container {
 		];
 	}
 	override render(width: number) {
-		const terminalRows = process.stdout.rows || 40;
-		const height = Math.max(10, terminalRows);
+		const height = Math.max(1, process.stdout.rows || 40);
+		const bordered = height >= 10;
 		const bannerLines = (this.#banner?.() ?? []).length;
-		const bodyHeight = Math.max(1, height - 7 - bannerLines);
+		let header: string[];
+		let bodyHeight: number;
+		let hint: string | undefined;
+		if (bordered) {
+			header = this.#headerLines(width);
+			bodyHeight = Math.max(1, height - 7 - bannerLines);
+			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width);
+		} else {
+			const tabsLine = this.#headerLines(width)[1] ?? "";
+			header = height >= 4 ? [tabsLine] : [];
+			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width) : undefined;
+			bodyHeight = Math.max(1, height - header.length - (hint ? 1 : 0));
+		}
 		let body: string[];
 		if (this.#tab === "Sessions") body = this.#renderSessions(width, bodyHeight);
 		else if (this.#tab === "Jobs") body = this.#renderJobs(width, bodyHeight);
@@ -304,15 +310,13 @@ export class SessionHub extends Container {
 			];
 		}
 		body = Array.from({ length: bodyHeight }, (_, index) => truncateToWidth(body[index] ?? "", width));
-		const header = this.#headerLines(width);
-		const hint = truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width);
 		const lines = [
-			...new DynamicBorder().render(width),
+			...(bordered ? new DynamicBorder().render(width) : []),
 			...header,
-			...new DynamicBorder().render(width),
+			...(bordered ? new DynamicBorder().render(width) : []),
 			...body,
-			hint,
-			...new DynamicBorder().render(width),
+			...(hint ? [hint] : []),
+			...(bordered ? new DynamicBorder().render(width) : []),
 		];
 		return lines.slice(0, height).map(line => truncateToWidth(line, width));
 	}

@@ -148,6 +148,9 @@ async function spawnProcessGroup(
 	}
 }
 
+/** Worktree preparation must never run repository hooks before child restrictions apply. */
+const GIT_HOOK_SUPPRESSION_ARGS = ["-c", "core.hooksPath="] as const;
+
 function runGit(cwd: string, args: string[]): string {
 	const result = Bun.spawnSync(["git", ...args], { env: projectSafeSpawnEnv(), cwd, stdout: "pipe", stderr: "pipe" });
 	if (result.exitCode === 0) return result.stdout.toString().trim();
@@ -540,7 +543,7 @@ function reuseDetachedLaunchHead(plan: GjcLaunchWorktreePlan, existingHead: stri
 	if (!isCommitAncestor(plan.worktreePath, existingHead, plan.baseRef)) {
 		throw new Error(formatWorktreeDiverged(plan.worktreePath, existingHead, plan.baseRef));
 	}
-	runGit(plan.worktreePath, ["checkout", "--detach", plan.baseRef]);
+	runGit(plan.worktreePath, [...GIT_HOOK_SUPPRESSION_ARGS, "checkout", "--detach", plan.baseRef]);
 }
 
 function resolveOptionalWorktreeName(args: string[], index: number): { name: string | null; nextIndex: number } {
@@ -974,7 +977,7 @@ function ensureLaunchWorktreeSync(
 		const args = buildWorktreeAddArgs(plan, branchAlreadyExisted);
 		const evacuation = evacuatePreWorktreeTarget(plan.worktreePath);
 		try {
-			const result = Bun.spawnSync(["git", ...args], {
+			const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
 				env: projectSafeSpawnEnv(),
 				cwd: plan.repoRoot,
 				stdout: "pipe",
@@ -1075,7 +1078,12 @@ export async function ensureLaunchWorktreeCancellable(
 		const args = buildWorktreeAddArgs(plan, branchAlreadyExisted);
 		const evacuation = evacuatePreWorktreeTarget(plan.worktreePath);
 		try {
-			const result = await spawnProcessGroup(["git", ...args], plan.repoRoot, options, timeout);
+			const result = await spawnProcessGroup(
+				["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args],
+				plan.repoRoot,
+				options,
+				timeout,
+			);
 			if (result.exitCode !== 0) {
 				throw classifyWorktreeAddFailure(plan, args, sanitizeWorktreeDiagnostic(result.stderr.trim()));
 			}
@@ -1360,4 +1368,43 @@ export function removeOwnedLaunchWorktree(
 			// Owned-branch delete is best-effort; collisions keep the pre-existing branch.
 		}
 	}
+}
+
+/** Durable pre-effect ownership facts captured before worktree preparation. */
+export interface LaunchWorktreeOwnership {
+	readonly existedBefore: boolean;
+	readonly branchExistedBefore: boolean;
+}
+
+/** Capture whether preparation could reuse an existing worktree or branch. */
+export function inspectLaunchWorktreeOwnership(plan: GjcLaunchWorktreePlan): LaunchWorktreeOwnership {
+	const listedAtPath = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
+	const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+	return {
+		existedBefore: listedAtPath !== null && existingAtPath !== null,
+		branchExistedBefore: plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false,
+	};
+}
+
+/**
+ * Remove the exact worktree effect an interrupted preparation could leave behind.
+ * Only a registered worktree matching the intended target is removed: an
+ * unrelated directory, or a worktree that existed before preparation, is untouched.
+ */
+export function removeInterruptedLaunchWorktree(
+	plan: GjcLaunchWorktreePlan,
+	ownership: LaunchWorktreeOwnership,
+): boolean {
+	if (ownership.existedBefore) return false;
+	const listedAtPath = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
+	const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+	if (!listedAtPath || !existingAtPath) return false;
+	const expectedBranchRef = plan.branchName ? `refs/heads/${plan.branchName}` : null;
+	if (plan.detached ? !existingAtPath.detached : existingAtPath.branchRef !== expectedBranchRef) return false;
+	removeOwnedLaunchWorktree(plan, {
+		created: true,
+		reused: false,
+		createdBranch: Boolean(plan.branchName && !ownership.branchExistedBefore),
+	});
+	return true;
 }
