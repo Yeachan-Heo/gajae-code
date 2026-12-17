@@ -333,7 +333,7 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 		const { sessionManager, file } = await prompted("observe");
 		vi.spyOn(ManagedSessionDescendantStore.prototype, method).mockImplementationOnce(() => {
 			if (busy === "transcript_busy") throw new Error(busy);
-			throw new ManagedReplaceError({ ok: false, code: busy.split(":")[1] }, "receipt");
+			throw new ManagedReplaceError({ ok: false, code: busy.split(":")[1] }, "receipt", "replacement");
 		});
 		const before = await Bun.file(file).text();
 		if (method === "appendExpectedSync") {
@@ -359,7 +359,24 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 		const { sessionManager, file } = await prompted("observe");
 		const before = await Bun.file(file).text();
 		vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync").mockImplementationOnce(() => {
-			throw new ManagedReplaceError({ ok: false, code: "sharing_violation", [field]: "leftover" }, "receipt");
+			throw new ManagedReplaceError(
+				{ ok: false, code: "sharing_violation", [field]: "leftover" },
+				"receipt",
+				"replacement",
+			);
+		});
+		await expect(sessionManager.rewriteEntries()).rejects.toThrow("sharing_violation");
+		expect(() => sessionManager.appendMessage({ role: "user", content: "blocked", timestamp: Date.now() })).toThrow(
+			SessionAppendPersistenceError,
+		);
+		expect(await Bun.file(file).text()).toBe(before);
+	});
+
+	it("a post-publication receipt cleanup sharing violation latches the persistence failure", async () => {
+		const { sessionManager, file } = await prompted("observe");
+		const before = await Bun.file(file).text();
+		vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync").mockImplementationOnce(() => {
+			throw new ManagedReplaceError({ ok: false, code: "sharing_violation" }, "receipt", "receipt_cleanup");
 		});
 		await expect(sessionManager.rewriteEntries()).rejects.toThrow("sharing_violation");
 		expect(() => sessionManager.appendMessage({ role: "user", content: "blocked", timestamp: Date.now() })).toThrow(

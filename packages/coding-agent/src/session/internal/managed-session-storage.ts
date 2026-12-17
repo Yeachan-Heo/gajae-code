@@ -115,9 +115,13 @@ export class ManagedPublishError extends Error {
 		this.stagingCleanupSafe = mayCleanCurrentStaging(outcome);
 	}
 }
+export type ManagedReplaceFailureStage = "replacement" | "receipt_cleanup";
+
 export class ManagedReplaceError extends Error {
 	readonly code: string;
 	readonly cleanupReceiptPath: string;
+	/** Which operation failed: the bounded replacement itself, or cleanup of its receipt after publication. */
+	readonly stage: ManagedReplaceFailureStage;
 	readonly detachedPath: string | undefined;
 	readonly retainedSuccessorPath: string | undefined;
 	readonly retainedPlaceholderPath: string | undefined;
@@ -133,12 +137,18 @@ export class ManagedReplaceError extends Error {
 	readonly aclFailureInherited: boolean | undefined;
 	readonly replacementCause: unknown;
 
-	constructor(result: NativeExactUnlinkResult, cleanupReceiptPath: string, replacementCause?: unknown) {
+	constructor(
+		result: NativeExactUnlinkResult,
+		cleanupReceiptPath: string,
+		stage: ManagedReplaceFailureStage,
+		replacementCause?: unknown,
+	) {
 		const code = result.code ?? "unknown";
 		super(`managed_replace_failed:${code}`, replacementCause === undefined ? undefined : { cause: replacementCause });
 		this.name = "ManagedReplaceError";
 		this.code = code;
 		this.cleanupReceiptPath = cleanupReceiptPath;
+		this.stage = stage;
 		this.detachedPath = result.detachedPath;
 		this.retainedSuccessorPath = result.retainedSuccessorPath;
 		this.retainedPlaceholderPath = result.retainedPlaceholderPath;
@@ -4480,7 +4490,7 @@ function replaceManagedFileGeneratedSync(
 							replaced.retainedUnknownPath,
 					);
 				refusedAtLock = !publicationCommitted && REFUSED_AT_DESTINATION_LOCK.has(replaced.code ?? "");
-				throw new ManagedReplaceError(replaced, receiptCleanup.path);
+				throw new ManagedReplaceError(replaced, receiptCleanup.path, "replacement");
 			}
 			publicationCommitted = true;
 			fsyncDirectory(parent);
@@ -4519,13 +4529,14 @@ function replaceManagedFileGeneratedSync(
 					quarantineName: replacementReceiptRetirementName(receiptCleanup.identity, receiptCleanup.predecessor),
 				});
 				if (!exactUnlinkCompleted(removed) && removed.code !== "not_found")
-					throw new ManagedReplaceError(removed, receiptCleanup.path);
+					throw new ManagedReplaceError(removed, receiptCleanup.path, "receipt_cleanup");
 				try {
 					fsyncDirectory(parent);
 				} catch (error) {
 					throw new ManagedReplaceError(
 						{ ...removed, ok: false, code: "durability_failed" },
 						receiptCleanup.path,
+						"receipt_cleanup",
 						error,
 					);
 				}

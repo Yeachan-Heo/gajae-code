@@ -2032,13 +2032,19 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
  * A detached or retained path means we cannot assume nothing changed.
  */
 function isTranscriptBusy(error: unknown): boolean {
-	if (error instanceof ManagedReplaceError && error.code === "sharing_violation") {
-		return (
-			error.detachedPath === undefined &&
-			error.retainedSuccessorPath === undefined &&
-			error.retainedPlaceholderPath === undefined &&
-			error.retainedUnknownPath === undefined
-		);
+	if (error instanceof ManagedReplaceError) {
+		// Only a refusal from the replacement itself can prove nothing was published. A receipt
+		// cleanup failure happens after the new transcript is durable, so the manager must latch it
+		// rather than retry later with its old expected identity.
+		if (error.stage !== "replacement") return false;
+		if (error.code === "sharing_violation") {
+			return (
+				error.detachedPath === undefined &&
+				error.retainedSuccessorPath === undefined &&
+				error.retainedPlaceholderPath === undefined &&
+				error.retainedUnknownPath === undefined
+			);
+		}
 	}
 	return (
 		error instanceof Error &&
