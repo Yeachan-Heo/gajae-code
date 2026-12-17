@@ -75,7 +75,7 @@ import type {
 	AskSettlementResult,
 	ToolSession,
 } from ".";
-import { GJC_ASK_TIMEOUT_CODE } from "./ask-answer-registry";
+import { GJC_ASK_TIMEOUT_CODE, isWorkflowGateBridgingAskSource } from "./ask-answer-registry";
 import {
 	type AskParametersSchema,
 	type AskToolInput,
@@ -1302,6 +1302,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		);
 		let activeRemoteReceipt: AskRemoteReceipt | undefined;
 		let activeRemoteRequest: AskAnswerRequest | undefined;
+		let activeAskRoute: "workflow_gate" | "remote" | undefined;
 		let remoteGeneration = 0;
 		type RemoteRaceResult = {
 			winner: "remote";
@@ -1336,8 +1337,22 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		if (context?.isHumanBlockedAsk === true && initialAnswerSource) {
 			initialAnswerSource = undefined;
 		}
+		// Only sources that explicitly bridge workflow gates are answered through the
+		// durable gate instead of their own interactive path. Protocol bridges own
+		// their answers instead.
 		const canUseWorkflowGate =
-			!hasInteractiveUi && !initialAnswerSource && gateEmitter?.supportsRemoteGateAnswers() === true;
+			!hasInteractiveUi &&
+			(!initialAnswerSource ||
+				isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), initialAnswerSource)) &&
+			gateEmitter?.supportsRemoteGateAnswers() === true;
+		// Routing can change while an ask is suspended (e.g. an earlier question or
+		// an approval preflight is awaiting): a newly registered protocol source
+		// takes priority over the durable gate and owns the answer.
+		const shouldUseWorkflowGate = (): boolean => {
+			if (!gateEmitter || hasInteractiveUi || gateEmitter.supportsRemoteGateAnswers() !== true) return false;
+			const source = this.session.getAskAnswerSource?.();
+			return !source || isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), source);
+		};
 		// Headless fallback: an SDK answer source or workflow gate is the non-TUI answer path.
 		// Human-blocked asks cannot use headless mode; they require interactive UI.
 		if (!hasInteractiveUi && !initialAnswerSource && !canUseWorkflowGate) {
@@ -1371,12 +1386,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				if (settled !== askDeadlineExpired) return settled;
 				logger.warn("ask_answer_deadline_exceeded", {
 					sessionId: this.session.getSessionId?.() ?? null,
-					// Re-derive the routed channel at expiry: the answer source can be
-					// registered or removed after the ask entered `execute`.
-					answerSource:
-						!this.session.getAskAnswerSource?.() && gateEmitter?.supportsRemoteGateAnswers() === true
-							? "workflow_gate"
-							: "remote",
+					answerSource: activeAskRoute ?? (shouldUseWorkflowGate() ? "workflow_gate" : "remote"),
 					deadlineMs: askAnswerDeadlineMs,
 				});
 				await settleActiveRemote({ kind: "resolve_without_commit", reason: "aborted" });
@@ -1781,30 +1791,27 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			const isExecutionApprovalQuestion =
 				(q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution") ||
 				(q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval");
-			// Route headless asks through the SDK workflow-gate emitter; a connected
-			// SDK responder supplies the durable answer instead of an interactive UI.
-			if (gateEmitter && canUseWorkflowGate) {
-				let executionGateId: string | undefined = isExecutionApprovalQuestion
-					? `interactive-${randomUUID()}`
-					: undefined;
-				let executionPresentation: ExecutionApprovalPresentation | undefined;
-				if (isExecutionApprovalQuestion) {
-					const sessionId = this.session.getSessionId?.();
-					if (!sessionId) throw new ToolAbortError("Execution approval requires a session");
-					try {
-						executionPresentation = await captureExecutionApprovalPresentation(
-							this.session.cwd,
-							sessionId,
-							q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview",
-						);
-					} catch (error) {
-						throw new ToolAbortError(
-							error instanceof Error
-								? `Execution approval publication could not be authenticated: ${error.message}`
-								: "Execution approval publication could not be authenticated",
-						);
-					}
+			const captureApprovalPresentation = async (): Promise<ExecutionApprovalPresentation | undefined> => {
+				if (!isExecutionApprovalQuestion) return undefined;
+				const sessionId = this.session.getSessionId?.();
+				if (!sessionId) throw new ToolAbortError("Execution approval requires a session");
+				try {
+					return await captureExecutionApprovalPresentation(
+						this.session.cwd,
+						sessionId,
+						q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview",
+					);
+				} catch (error) {
+					throw new ToolAbortError(
+						error instanceof Error
+							? `Execution approval publication could not be authenticated: ${error.message}`
+							: "Execution approval publication could not be authenticated",
+					);
 				}
+			};
+			const emitWorkflowGate = async (executionPresentation: ExecutionApprovalPresentation | undefined) => {
+				if (!gateEmitter) throw new ToolError("Workflow gate emitter is unavailable");
+				activeAskRoute = "workflow_gate";
 				const gateOptions = isExecutionApprovalQuestion
 					? withExecutionApprovalOptionLabel(q.options, approvalStageOf(q), executionPresentation)
 					: q.options;
@@ -1820,9 +1827,9 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					allowEmpty: q.multi === true && params.questions.length > 1,
 					navigationLabel: questionIndex === params.questions.length - 1 ? "Done" : "Next",
 				};
-				// Cancellation can land during an awaited preflight; never publish a gate
-				// that would be revoked as soon as it opens.
-				if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
+				let executionGateId: string | undefined = isExecutionApprovalQuestion
+					? `interactive-${randomUUID()}`
+					: undefined;
 				const stopGateObservation = gateEmitter.onGateEmitted?.(gate => {
 					const stageState = gate.context?.stage_state;
 					if (
@@ -1864,25 +1871,29 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					cancelled: false,
 					timedOut: false,
 				};
+			};
+			// Route headless asks through the SDK workflow-gate emitter; a connected
+			// SDK responder supplies the durable answer instead of an interactive UI.
+			const useWorkflowGate = shouldUseWorkflowGate();
+			activeAskRoute = useWorkflowGate ? "workflow_gate" : "remote";
+			if (gateEmitter && useWorkflowGate) {
+				const executionPresentation = await captureApprovalPresentation();
+				// Cancellation can land during an awaited preflight; never publish a gate
+				// that would be revoked as soon as it opens. Re-check the selected answer
+				// source too: a protocol bridge may have registered during the preflight.
+				if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
+				if (shouldUseWorkflowGate()) return await emitWorkflowGate(executionPresentation);
+				activeAskRoute = "remote";
 			}
 			try {
-				let executionPresentation: ExecutionApprovalPresentation | undefined;
-				if (isExecutionApprovalQuestion) {
-					const sessionId = this.session.getSessionId?.();
-					if (!sessionId) throw new ToolAbortError("Execution approval requires a session");
-					try {
-						executionPresentation = await captureExecutionApprovalPresentation(
-							this.session.cwd,
-							sessionId,
-							q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview",
-						);
-					} catch (error) {
-						throw new ToolAbortError(
-							error instanceof Error
-								? `Execution approval publication could not be authenticated: ${error.message}`
-								: "Execution approval publication could not be authenticated",
-						);
-					}
+				const executionPresentation = await captureApprovalPresentation();
+				// A protocol source that registered during the first preflight can be
+				// disposed before the remote path uses it; a re-evaluation after this
+				// await keeps the ask on the still-available durable gate, reusing the
+				// already captured presentation instead of stranding headless callers.
+				if (shouldUseWorkflowGate() && gateEmitter) {
+					if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
+					return await emitWorkflowGate(executionPresentation);
 				}
 				if (isExecutionApprovalQuestion)
 					rawOptionLabels = withExecutionApprovalOptionLabel(
