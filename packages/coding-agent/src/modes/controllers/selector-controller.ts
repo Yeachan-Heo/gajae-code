@@ -2495,6 +2495,18 @@ export class SelectorController {
 			);
 			selector.setOnRequestRender(() => this.ctx.ui.requestRender());
 			if (held) selector.setHeldSessions(held);
+			const manager = this.ctx.sessionManager;
+			if (manager.isManagedDestination()) {
+				selector.setAllSessionsLoader(async () => {
+					const all = await manager.listForResumePickerReadOnly("all");
+					const markers = await probeHeldSessions(
+						resolveSessionOwnership(),
+						all.map(session => session.id),
+					);
+					if (markers) selector.setHeldSessions(markers);
+					return all;
+				});
+			}
 			return { component: selector, focus: selector };
 		});
 	}

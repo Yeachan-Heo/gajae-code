@@ -702,6 +702,44 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("requesty-ai")?.id).toBe("requesty");
 	});
 
+	it("adds Hopscotch with a seeded provider/model list and max_tokens", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "hopscotch", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					compat?: unknown;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.hopscotch;
+		const seeded = [
+			"z-ai/glm-5.3",
+			"moonshot-kimi/kimi-k3.1-pro",
+			"anthropic/claude-sonnet-5-5",
+			"anthropic/claude-opus-5-5",
+		];
+
+		expect(result.providerId).toBe("hopscotch");
+		expect(result.presetName).toBe("Hopscotch");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.hopscotchlabs.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "HOPSCOTCH_API_KEY",
+			compat: { maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
+		expect(findProviderPreset("hopscotch-labs")?.id).toBe("hopscotch");
+	});
+
 	it("adds LLMTR with automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "llmtr", modelsPath });
