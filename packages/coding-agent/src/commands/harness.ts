@@ -28,6 +28,7 @@ import {
 	resolveGjcTmuxCommand,
 	sanitizeTmuxToken,
 	tmuxClientFlags,
+	tmuxPaneModeEnvironment,
 } from "../gjc-runtime/tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
@@ -1036,6 +1037,8 @@ export default class Harness extends Command {
 			envAssignments.push(`GJC_HARNESS_TEST_NODE_MODULES=${shellQuote(process.env.GJC_HARNESS_TEST_NODE_MODULES)}`);
 		if (process.env.GJC_SDK_DISABLE)
 			envAssignments.push(`GJC_SDK_DISABLE=${shellQuote(process.env.GJC_SDK_DISABLE)}`);
+		for (const [name, value] of Object.entries(tmuxPaneModeEnvironment(process.env)))
+			envAssignments.push(`${name}=${shellQuote(value)}`);
 		const shellCommand = `exec env ${envAssignments.join(" ")} ${this.#buildOwnerCommand(sessionId).map(shellQuote).join(" ")}`;
 		const probe = await this.#harnessOwnerIsolationProbe(tmuxCommand);
 		const probeServer = probe.probeServer;

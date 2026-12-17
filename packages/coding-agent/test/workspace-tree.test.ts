@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { buildDirectoryTree, buildWorkspaceTree } from "@gajae-code/coding-agent/workspace-tree";
+import { buildDirectoryTree, buildWorkspaceTree, type WorkspaceTree } from "@gajae-code/coding-agent/workspace-tree";
 
 const tempDirs: string[] = [];
 
@@ -152,6 +152,57 @@ describe("buildWorkspaceTree", () => {
 		expect(tree.rendered).not.toContain("child-01.txt");
 		expect(tree.rendered).toContain("child-00.txt");
 		expect(tree.rendered).toContain("… 1 more");
+	});
+
+	it("keys a tree by its entries so elapsed time alone does not change the key", async () => {
+		const cwd = await makeTempDir();
+		const base = Date.now() - 60_000;
+		await writeFileWithMtime(path.join(cwd, "a.txt"), "a", base);
+		await writeFileWithMtime(path.join(cwd, "b.txt"), "b", base + 1_000);
+
+		const first = await buildWorkspaceTree(cwd);
+		expect(first.contentKey).toContain("a.txt");
+		const realNow = Date.now;
+		const now = spyOn(Date, "now").mockImplementation(() => realNow() + 3 * 60 * 60_000);
+		let later: WorkspaceTree;
+		try {
+			later = await buildWorkspaceTree(cwd);
+		} finally {
+			now.mockRestore();
+		}
+		expect(later.rendered).not.toBe(first.rendered);
+		expect(later.contentKey).toBe(first.contentKey);
+
+		await writeFileWithMtime(path.join(cwd, "a.txt"), "a", base + 2_000);
+		expect((await buildWorkspaceTree(cwd)).contentKey).not.toBe(first.contentKey);
+		await writeFileWithMtime(path.join(cwd, "a.txt"), "a changed", base);
+		expect((await buildWorkspaceTree(cwd)).contentKey).not.toBe(first.contentKey);
+	});
+
+	it("changes the key when a rescan shows a column the previous scan left out", async () => {
+		const cwd = await makeTempDir();
+		await writeFileWithMtime(path.join(cwd, "notes.txt"), "x".repeat(42), Date.now());
+
+		const realNow = Date.now;
+		const scanShiftedBy = async (offsetMs: number): Promise<WorkspaceTree> => {
+			const now = spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
+			try {
+				return await buildWorkspaceTree(cwd);
+			} finally {
+				now.mockRestore();
+			}
+		};
+		// With the clock shifted back, the computed age clamps to zero, so the size
+		// column is left out; two minutes later it is shown.
+		const fresh = await scanShiftedBy(-60_000);
+		const later = await scanShiftedBy(120_000);
+		const muchLater = await scanShiftedBy(3 * 60 * 60_000);
+
+		expect(fresh.rendered).toContain("notes.txt");
+		expect(fresh.rendered).not.toContain("42B");
+		expect(later.rendered).toContain("42B");
+		expect(later.contentKey).not.toBe(fresh.contentKey);
+		expect(muchLater.contentKey).toBe(later.contentKey);
 	});
 
 	it("returns AGENTS.md files at directory depths one through four", async () => {

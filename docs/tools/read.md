@@ -169,6 +169,8 @@ URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts
 - Rendering caps in `packages/coding-agent/src/tools/sqlite-reader.ts`:
   - ASCII table width `120` (`MAX_RENDER_WIDTH`)
   - per-column width `40` (`MAX_COLUMN_WIDTH`)
+  - when a table cuts any cell, a hint line says how to see full values; a query/raw result of exactly one row whose cells do not fit is rendered as a record instead (one `column: value` line per column)
+  - records (`db.sqlite:table:key` and the one-row case above) show full, untruncated values; the record payload is capped at `DEFAULT_MAX_BYTES` (50 KiB, `MAX_RECORD_BYTES`), and when it is cut a truncation notice pointing at `substr()` is appended after that payload (so the full output can be slightly over 50 KiB)
 - `#readSqlite()` opens Bun SQLite in `{ readonly: true, strict: true }`, enables and verifies `PRAGMA query_only = ON`, then sets `PRAGMA busy_timeout = 3000`. Readonly and query-only modes are defense in depth behind query validation.
 
 ### Documents
@@ -280,6 +282,7 @@ Notes: ...
   - max query limit `500`
   - table list cap `500`
   - render width `120`, column width `40`
+  - single-row record payload `50 KiB` (the truncation notice is appended after it)
   - busy timeout `3000` ms
 - URL output caps are 300 lines / 50 KiB. For URL `last` / `both`, those caps describe body bytes/lines only; the preamble is always reattached. URL `head` keeps the historical whole-output accounting for byte-identical compatibility. SQLite row/schema/query/raw reads ignore `truncation` and use their own query/sample limits.
 - Inline fetched URL images:

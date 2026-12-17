@@ -156,8 +156,9 @@ For a protocol method:
 3. If the method has a capability, advertise it in `initialize`.
 
 For a GJC extension request, add its name to `ACP_EXTENSION_METHODS` and handle it in
-`AcpAgent.extMethod`. The handler validates its own params and reports failures as
-`{ ok: false, error }`. Cover it in `packages/coding-agent/test/acp-extension-methods.test.ts`.
+`AcpAgent.extMethod`. `_gjc/sdk/*` handlers validate their own params and report failures as
+`{ ok: false, error }`; `session/set_model` is a standard ACP request whose failures reject and
+reach the client as JSON-RPC errors. Cover it in `packages/coding-agent/test/acp-extension-methods.test.ts`.
 
 In both cases, update the
 [connection contract](./external-control-readiness.md#acp-connection-contract).
