@@ -179,6 +179,65 @@ describe("agentLoop with Anthropic truncated tool calls", () => {
 		expect(toolResults[1]).toEqual({ isError: false, text: "wrote" });
 	});
 
+	async function rejectionTextFor(json: string, stopReason: "max_tokens" | "tool_use"): Promise<string> {
+		const responses = [toolResponse("tool_invalid", json, stopReason), textResponse("done")];
+		let responseIndex = 0;
+		vi.spyOn(Messages.prototype, "create").mockImplementation(() => {
+			const events = responses[responseIndex];
+			if (!events) throw new Error(`Unexpected Anthropic request ${responseIndex + 1}`);
+			responseIndex++;
+			return createMockRequest(events) as never;
+		});
+		const executed: Array<Record<string, unknown>> = [];
+		const toolSchema = z.object({ path: z.string(), content: z.string() });
+		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
+			name: "write_file",
+			label: "Write",
+			description: "Write a file",
+			parameters: toolSchema,
+			async execute(_id, params) {
+				executed.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "wrote" }], details: {} };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model, convertToLlm: identityConverter, fallbackManaged: true };
+		const streamFn: StreamFn = (providerModel, providerContext, options) =>
+			streamAnthropic(
+				providerModel as unknown as LocalModel<"anthropic-messages">,
+				providerContext as unknown as LocalContext,
+				{ apiKey: "sk-ant-test", signal: options?.signal, fallbackManaged: options?.fallbackManaged },
+			) as unknown as AssistantMessageEventStream;
+		const texts: string[] = [];
+		const initialMessage: AgentMessage = { role: "user", content: "write the file", timestamp: Date.now() };
+		for await (const event of agentLoop([initialMessage], context, config, undefined, streamFn)) {
+			if (event.type === "tool_execution_end") {
+				expect(event.isError).toBe(true);
+				const first = event.result.content?.[0];
+				texts.push(first?.type === "text" ? first.text : "");
+			}
+		}
+		expect(executed).toHaveLength(0);
+		expect(texts).toHaveLength(1);
+		return texts[0];
+	}
+
+	it("reports identical invalid JSON as invalid JSON on tool_use and as a token-limit cutoff only on max_tokens", async () => {
+		const invalidJson = '{"path":"a.ts","content":"line1';
+		const onToolUse = await rejectionTextFor(invalidJson, "tool_use");
+		vi.restoreAllMocks();
+		const onMaxTokens = await rejectionTextFor(invalidJson, "max_tokens");
+
+		expect(onToolUse).toContain("did not decode to a valid JSON object");
+		expect(onToolUse).not.toContain("output token limit");
+		expect(onToolUse).not.toContain("cut off");
+		expect(onToolUse.toLowerCase()).toContain("re-issue");
+
+		expect(onMaxTokens).toContain("output token limit");
+		expect(onMaxTokens).toContain("cut off");
+		expect(onMaxTokens.toLowerCase()).toContain("re-issue");
+	});
+
 	it("fails closed before executing a malformed duplicate index", async () => {
 		const responses = [duplicateToolResponse("tool_shared"), textResponse("done")];
 		let responseIndex = 0;

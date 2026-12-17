@@ -2591,6 +2591,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			const blocks = output.content as Block[];
 			const blocksByAnthropicIndex = new Map<number, Block>();
 			const truncatedToolCalls = new Set<ToolCall>();
+			const closedIncompleteToolCalls = new Set<ToolCall>();
 			// Bounded diagnostic for degraded primitive increments: at most one
 			// warning per delta type per stream invocation, naming only the
 			// envelope shape (delta type and received typeof) — never the payload.
@@ -2646,6 +2647,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				output.stopReason = "stop";
 				firstTokenTime = undefined;
 				truncatedToolCalls.clear();
+				closedIncompleteToolCalls.clear();
 			};
 			const firstEventFallbackMs = getProviderFirstEventTimeoutFallbackMs(model.provider);
 			const firstEventTimeoutMs =
@@ -2677,6 +2679,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				// Retries reset output.content; drop stale block correlations from the aborted attempt.
 				blocksByAnthropicIndex.clear();
 				truncatedToolCalls.clear();
+				closedIncompleteToolCalls.clear();
 				activeAbortTracker = createAbortSourceTracker(options?.signal);
 				let firstEventTimeoutAbortError: FirstEventTimeoutError | undefined;
 				const idleTimeoutAbortError = new Error("Anthropic stream stalled while waiting for the next event");
@@ -2976,9 +2979,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 									});
 								} else if (block.type === "toolCall") {
 									if (!isCompleteJson(block.partialJson)) {
-										truncatedToolCalls.add(block);
+										// The cause is only known once message_delta reports the
+										// stop reason: max_tokens means a cutoff, any other stop
+										// means the model emitted invalid JSON. Type it after the
+										// stream ends.
+										closedIncompleteToolCalls.add(block);
 										block.incompleteArguments = true;
-										block.incompleteArgumentsReason = "truncated";
 									}
 									if (block.partialJson.trim()) {
 										const parsedArguments: unknown = parseStreamingJson(block.partialJson);
@@ -3562,6 +3568,10 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				}
 			}
 			blocksByAnthropicIndex.clear();
+			for (const block of closedIncompleteToolCalls) {
+				block.incompleteArguments = true;
+				block.incompleteArgumentsReason = output.stopReason === "length" ? "truncated" : "malformed";
+			}
 			for (const block of output.content) {
 				if (block.type === "toolCall" && truncatedToolCalls.has(block)) {
 					block.incompleteArguments = true;
