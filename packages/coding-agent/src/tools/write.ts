@@ -26,7 +26,7 @@ import {
 } from "./conflict-detect";
 import { invalidateFsScanAfterWrite } from "./fs-cache-invalidation";
 import { type OutputMeta, outputMeta } from "./output-meta";
-import { formatPathRelativeToCwd } from "./path-utils";
+import { formatPathRelativeToCwd, specialFileKind } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import {
 	formatDiagnostics,
@@ -241,6 +241,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				if (stat.isDirectory()) {
 					continue;
 				}
+				const kind = specialFileKind(stat);
+				if (kind) {
+					throw new ToolError(
+						`Cannot open '${candidate.archivePath}': it is a ${kind}, not a regular file or directory.`,
+					);
+				}
 
 				return {
 					absolutePath,
@@ -356,6 +362,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				const stat = await Bun.file(absolutePath).stat();
 				if (stat.isDirectory()) {
 					continue;
+				}
+				const kind = specialFileKind(stat);
+				if (kind) {
+					throw new ToolError(
+						`Cannot open '${candidate.sqlitePath}': it is a ${kind}, not a regular file or directory.`,
+					);
 				}
 				if (!(await isSqliteFile(absolutePath))) {
 					sawExistingNonSqlite = true;
