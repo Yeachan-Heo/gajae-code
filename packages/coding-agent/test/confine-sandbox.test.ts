@@ -399,6 +399,22 @@ describe("--confine shell sandbox", () => {
 		},
 	);
 	it.skipIf(process.platform !== "darwin")(
+		"applies the command's variables inside the sandbox and never to sandbox-exec itself",
+		async () => {
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-launcher-")));
+			try {
+				const command = sandboxedShellCommand("true", root, { DYLD_INSERT_LIBRARIES: "/x.dylib" });
+				const launcher = command.indexOf("/usr/bin/sandbox-exec");
+				// sandbox-exec runs unsandboxed until it applies the profile, so dyld and
+				// libmalloc must not see a variable the model chose before then.
+				expect(command.slice(0, launcher)).toBe("/usr/bin/env -i ");
+				expect(command.indexOf("'DYLD_INSERT_LIBRARIES=/x.dylib'")).toBeGreaterThan(launcher);
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform !== "darwin")(
 		"keeps the root and the container directories in place, so no command can swap one for a link",
 		async () => {
 			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-pinned-")));

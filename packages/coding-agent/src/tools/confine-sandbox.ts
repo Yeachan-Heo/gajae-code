@@ -450,7 +450,10 @@ export function sandboxExecAvailable(): boolean {
  * the sandboxed process instead of being parsed by the outer shell.
  *
  * The profile names the root {@link WorkspaceConfinement} pinned for `root`, checked
- * to still be that directory, and the container created for it.
+ * to still be that directory, and the container created for it. `sandbox-exec` itself
+ * starts with an empty environment: it runs unsandboxed until it applies the profile,
+ * so variables the model chose (`DYLD_*`, `Malloc*`) are set by a second `env -i`
+ * inside the sandbox.
  */
 export function sandboxedShellCommand(
 	command: string,
@@ -472,10 +475,12 @@ export function sandboxedShellCommand(
 	return [
 		TRUSTED_ENV,
 		"-i",
-		...assignments,
 		TRUSTED_SANDBOX_EXEC,
 		"-p",
 		shellQuote(confineSandboxProfile(pinnedRoot, container)),
+		TRUSTED_ENV,
+		"-i",
+		...assignments,
 		"/bin/sh",
 		"-c",
 		shellQuote(command),
