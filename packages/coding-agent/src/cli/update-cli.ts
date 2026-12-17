@@ -1892,7 +1892,7 @@ async function updateViaBinaryAt(
 	targetPath: string,
 	expectedVersion: string,
 	registry?: string,
-	recoverBeforeReplace: (runtimePath: string) => Promise<void> = runPostUpdateRecovery,
+	retireBeforeReplace: (runtimePath: string) => Promise<void> = runPreReplaceRetirement,
 ): Promise<InstalledVersionVerification> {
 	const linuxLibc = process.platform === "linux" ? detectLinuxLibc() : undefined;
 	if (linuxLibc !== undefined) assertSupportedLinuxLibc(linuxLibc);
@@ -1912,8 +1912,10 @@ async function updateViaBinaryAt(
 			console.log(chalk.dim("Installing update..."));
 			// Retire old-generation daemons before the replacement rename so an
 			// interruption after publication cannot leave an opt-out-blind daemon
-			// attached to a resumed opted-out session.
-			await recoverBeforeReplace(tempPath);
+			// attached to a resumed opted-out session. Retirement only: never start
+			// a staged-candidate daemon before the replacement is verified, or a
+			// rollback could leave a newer daemon unmanageable by the restored binary.
+			await retireBeforeReplace(tempPath);
 		},
 	});
 
@@ -1942,6 +1944,7 @@ export interface UpdateCommandDependencies {
 	restartDaemon?: (settings: Settings) => Promise<void>;
 	recoverNotifications?: (settings: Settings) => Promise<void>;
 	runPostUpdateRecovery?: (runtimePath: string) => Promise<void>;
+	runPreReplaceRetirement?: (runtimePath: string) => Promise<void>;
 	platform?: NodeJS.Platform;
 	recordTelemetryEvent?: (event: TelemetryEventName, details: TelemetryDetails) => unknown;
 	exit?: (code: number) => never;
@@ -2052,18 +2055,46 @@ async function runPostUpdateRecovery(runtimePath: string): Promise<void> {
 	await runPostUpdateRecoveryForTest(runtimePath);
 }
 
+async function supportsUpdateRetireOnly(runtimePath: string): Promise<boolean> {
+	const child = Bun.spawn([runtimePath, "update", "--help"], { stdout: "pipe", stderr: "pipe" });
+	const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+	return exitCode === 0 && stdout.includes("update-recovery") && stdout.includes("retire-only");
+}
+
+/** Retire daemons only; never restart one from a staged candidate before replacement. */
+export async function runPreReplaceRetirementForTest(
+	runtimePath: string,
+	spawn: PostUpdateRecoverySpawn = spawnPostUpdateRecovery,
+	supportsRetirement: PostUpdateRecoverySupportCheck = supportsUpdateRetireOnly,
+): Promise<void> {
+	if (await supportsRetirement(runtimePath)) {
+		const exitCode = await spawn([runtimePath, "update", "update-recovery", "--retire-only"]);
+		if (exitCode !== 0) throw new Error(`pre-update daemon retirement exited ${exitCode}`);
+		return;
+	}
+	// Older candidates predate --retire-only: stop every persisted daemon owner
+	// without invoking full recovery (which could restart from this candidate).
+	const exitCode = await spawn([runtimePath, "daemon", "stop", "--all", "--force"]);
+	if (exitCode !== 0) throw new Error(`pre-update daemon stop exited ${exitCode}`);
+}
+
+async function runPreReplaceRetirement(runtimePath: string): Promise<void> {
+	await runPreReplaceRetirementForTest(runtimePath);
+}
+
 export async function runManagedNotifyRecovery(
 	deps: Pick<UpdateCommandDependencies, "settings" | "stopDaemon" | "restartDaemon" | "recoverNotifications">,
+	options: { retireOnly?: boolean } = {},
 ): Promise<void> {
 	const settings = await (deps.settings ?? (() => Settings.init()))();
 	// Always retire stale daemons and recover dead locks; only restart daemons
 	// that still have a complete, unquarantined managed setup.
-	const restartManaged = hasManagedNotifySetup(settings);
+	const restartManaged = !options.retireOnly && hasManagedNotifySetup(settings);
 	const stages: [string, (settings: Settings) => Promise<void>][] = [
 		["daemon stop --force", deps.stopDaemon ?? stopManagedDaemon],
 	];
 	if (restartManaged) stages.push(["daemon restart", deps.restartDaemon ?? restartManagedDaemon]);
-	stages.push(["notify recovery", deps.recoverNotifications ?? recoverManagedNotifications]);
+	if (!options.retireOnly) stages.push(["notify recovery", deps.recoverNotifications ?? recoverManagedNotifications]);
 	for (const [name, run] of stages) {
 		try {
 			await run(settings);
@@ -2077,7 +2108,7 @@ async function performUpdate(
 	target: UpdateTarget,
 	expectedVersion: string,
 	registry?: string,
-	recoverBeforeReplace?: (runtimePath: string) => Promise<void>,
+	retireBeforeReplace?: (runtimePath: string) => Promise<void>,
 ): Promise<InstalledVersionVerification> {
 	if (target.method === "migrate") {
 		if (target.previousPath) {
@@ -2087,10 +2118,10 @@ async function performUpdate(
 				),
 			);
 		}
-		return await updateViaBinaryAt(target.path, expectedVersion, registry, recoverBeforeReplace);
+		return await updateViaBinaryAt(target.path, expectedVersion, registry, retireBeforeReplace);
 	}
 	if (target.method === "binary") {
-		return await updateViaBinaryAt(target.path, expectedVersion, registry, recoverBeforeReplace);
+		return await updateViaBinaryAt(target.path, expectedVersion, registry, retireBeforeReplace);
 	}
 	const fallbackPath = defaultUserBinaryPath();
 	console.log(
@@ -2098,7 +2129,7 @@ async function performUpdate(
 			`Package-manager updates are no longer the default. Installing a standalone binary at ${fallbackPath}.`,
 		),
 	);
-	return await updateViaBinaryAt(fallbackPath, expectedVersion, registry, recoverBeforeReplace);
+	return await updateViaBinaryAt(fallbackPath, expectedVersion, registry, retireBeforeReplace);
 }
 
 /** How the update command should proceed after comparing versions. */
@@ -2185,10 +2216,11 @@ export async function runUpdateCommand(
 	const resolveTarget = deps.resolveUpdateTarget ?? resolveUpdateTarget;
 	const verifyTarget = deps.verifyMigrationTarget ?? verifyMigrationTarget;
 	const recoverPostUpdate = deps.runPostUpdateRecovery ?? runPostUpdateRecovery;
+	const retireBeforeReplace = deps.runPreReplaceRetirement ?? runPreReplaceRetirement;
 	const update =
 		deps.performUpdate ??
 		((target: UpdateTarget, expectedVersion: string, registry?: string) =>
-			performUpdate(target, expectedVersion, registry, recoverPostUpdate));
+			performUpdate(target, expectedVersion, registry, retireBeforeReplace));
 	const refreshDefaults = deps.refreshInstalledDefaultSkills ?? refreshInstalledDefaultSkills;
 	const exit = deps.exit ?? process.exit;
 	const writeStdout = deps.writeStdout ?? (text => process.stdout.write(text));

@@ -588,6 +588,41 @@ function Invoke-PostInstallRecovery {
     try { & $ExePath notify recovery | Out-Null } catch {}
 }
 
+# Retire daemons with a staged candidate without starting any daemon from that
+# candidate generation. Starting before the candidate is installed and verified
+# would leave a newer daemon behind if replacement verification rolls back.
+function Invoke-PrePublishRetirement {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    if ($helpExit -eq 0 -and $help -match "retire-only") {
+        & $ExePath update update-recovery --retire-only
+        if ($LASTEXITCODE -eq 0) { return }
+        throw "Pre-publish daemon retirement failed (exit $LASTEXITCODE). Run '$ExePath update update-recovery --retire-only' after resolving the reported problem."
+    }
+    try {
+        $stopOutput = (& $ExePath daemon stop --all --force 2>&1 | Out-String)
+        $stopExit = $LASTEXITCODE
+        if ($stopExit -ne 0) {
+            $lines = @($stopOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+            $unexpected = @($lines | Where-Object { $_ -notmatch 'notifications are not configured' })
+            if ($lines.Count -eq 0 -or $unexpected.Count -gt 0) {
+                throw "daemon stop exited $stopExit`n$stopOutput"
+            }
+        }
+    } catch {
+        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. $($_.Exception.Message)"
+    }
+}
+
 function Restore-PreviousBinary {
     param(
         [string]$BackupPath,
@@ -842,10 +877,12 @@ function Install-Binary {
 
         # Retire old-generation notification daemons before publishing the new
         # binary so interruption after publication cannot leave a stale daemon
-        # attached to a resumed opted-out session.
-        Invoke-PostInstallRecovery -ExePath $DownloadTmp -ExpectedVersion $ExpectedVersion
+        # attached to a resumed opted-out session. Retirement only: the verified
+        # installed binary runs full recovery only after verification succeeds.
+        Invoke-PrePublishRetirement -ExePath $DownloadTmp
 
         Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion
+        Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion
 
         Write-Host ""
         Write-Host "Installed gjc $ExpectedVersion to $OutPath" -ForegroundColor Green

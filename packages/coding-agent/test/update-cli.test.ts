@@ -50,6 +50,7 @@ import {
 	runManagedNotifyRecovery,
 	runPackageManagerUpdateForTest,
 	runPostUpdateRecoveryForTest,
+	runPreReplaceRetirementForTest,
 	runUpdateCommand,
 	sanitizeVerificationOutputForTest,
 	smokeTestPinnedCandidate,
@@ -120,6 +121,7 @@ describe("update-cli recovery command surface", () => {
 		});
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout.toString()).toContain("update-recovery");
+		expect(result.stdout.toString()).toContain("retire-only");
 	});
 });
 
@@ -1549,6 +1551,39 @@ describe("update-cli managed notification recovery", () => {
 		]);
 	});
 
+	it("retires daemons only with the staged candidate and starts daemons only after the replacement verifies", async () => {
+		const argv: string[][] = [];
+		await runPreReplaceRetirementForTest(
+			"/staged/candidate",
+			async args => {
+				argv.push(args);
+				return 0;
+			},
+			async () => true,
+		);
+		expect(argv).toEqual([["/staged/candidate", "update", "update-recovery", "--retire-only"]]);
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/verified/gjc",
+				async () => 29,
+				async () => true,
+			),
+		).rejects.toThrow("pre-update daemon retirement exited 29");
+	});
+
+	it("falls back to a retirement-only daemon stop when the candidate predates --retire-only", async () => {
+		const argv: string[][] = [];
+		await runPreReplaceRetirementForTest(
+			"/older/gjc",
+			async args => {
+				argv.push(args);
+				return 0;
+			},
+			async () => false,
+		);
+		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force"]]);
+	});
+
 	it("uses canonical global provider completeness, including globally disabled configured credentials", () => {
 		expect(hasManagedNotifySetup(Settings.isolated())).toBe(false);
 		expect(hasManagedNotifySetup(configuredSettings({ "notifications.enabled": false }))).toBe(true);
@@ -1795,6 +1830,26 @@ describe("update-cli managed notification recovery", () => {
 		expect(calls[0]).toMatchObject({ action: "stop", all: true, force: true });
 	});
 
+	it("retire-only recovery stops daemons without restarting or running notify recovery", async () => {
+		const calls: string[] = [];
+		await runManagedNotifyRecovery(
+			{
+				settings: async () => configuredSettings(),
+				stopDaemon: async () => {
+					calls.push("stop");
+				},
+				restartDaemon: async () => {
+					calls.push("restart");
+				},
+				recoverNotifications: async () => {
+					calls.push("recovery");
+				},
+			},
+			{ retireOnly: true },
+		);
+		expect(calls).toEqual(["stop"]);
+	});
+
 	it("stops quarantined or disabled configured daemons without restarting them", async () => {
 		const calls: string[] = [];
 		await runManagedNotifyRecovery({
@@ -1812,7 +1867,7 @@ describe("update-cli managed notification recovery", () => {
 		expect(calls).toEqual(["stop", "recovery"]);
 	});
 
-	it("runs post-update recovery on the staged candidate before replacing the binary", async () => {
+	it("retires daemons with the staged candidate before replacing and starts them only after installed verification", async () => {
 		const root = await makeTempDir();
 		const targetPath = path.join(root, "gjc");
 		const oldBinary = "#!/bin/sh\nexit 0\n";
@@ -1830,7 +1885,8 @@ describe("update-cli managed notification recovery", () => {
 		}) as unknown as typeof fetch);
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-		const recovery: Array<{ path: string; target: string; candidate: string }> = [];
+		const retirement: Array<{ path: string; target: string; candidate: string }> = [];
+		const recovery: Array<{ path: string; target: string }> = [];
 		try {
 			await runUpdateCommand(
 				{ force: true, check: false },
@@ -1842,12 +1898,15 @@ describe("update-cli managed notification recovery", () => {
 						warnings: [],
 					}),
 					resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
-					runPostUpdateRecovery: async runtimePath => {
-						recovery.push({
+					runPreReplaceRetirement: async runtimePath => {
+						retirement.push({
 							path: runtimePath,
 							target: await fs.readFile(targetPath, "utf8"),
 							candidate: await fs.readFile(runtimePath, "utf8"),
 						});
+					},
+					runPostUpdateRecovery: async runtimePath => {
+						recovery.push({ path: runtimePath, target: await fs.readFile(targetPath, "utf8") });
 					},
 					refreshInstalledDefaultSkills: async () => {},
 				},
@@ -1858,17 +1917,16 @@ describe("update-cli managed notification recovery", () => {
 			errorSpy.mockRestore();
 		}
 
-		expect(recovery).toHaveLength(2);
-		expect(recovery[0]!.path).not.toBe(targetPath);
-		expect(recovery[0]!.path).toMatch(/\.new\./u);
-		expect(recovery[0]!.target).toBe(oldBinary);
-		expect(recovery[0]!.candidate).toBe(newBinary);
-		expect(recovery[1]!.path).toBe(targetPath);
-		expect(recovery[1]!.target).toBe(newBinary);
+		expect(retirement).toHaveLength(1);
+		expect(retirement[0]!.path).not.toBe(targetPath);
+		expect(retirement[0]!.path).toMatch(/\.new\./u);
+		expect(retirement[0]!.target).toBe(oldBinary);
+		expect(retirement[0]!.candidate).toBe(newBinary);
+		expect(recovery).toEqual([{ path: targetPath, target: newBinary }]);
 		expect(await fs.readFile(targetPath, "utf8")).toBe(newBinary);
 	});
 
-	it("keeps the existing binary when pre-replace recovery fails", async () => {
+	it("keeps the existing binary when pre-replace retirement fails", async () => {
 		const root = await makeTempDir();
 		const targetPath = path.join(root, "gjc");
 		const oldBinary = "#!/bin/sh\nexit 0\n";
@@ -1888,6 +1946,7 @@ describe("update-cli managed notification recovery", () => {
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		const priorExitCode = process.exitCode;
 		process.exitCode = 0;
+		let recoveryCalls = 0;
 		try {
 			await expect(
 				runUpdateCommand(
@@ -1900,8 +1959,11 @@ describe("update-cli managed notification recovery", () => {
 							warnings: [],
 						}),
 						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+						runPreReplaceRetirement: async () => {
+							throw new Error("daemon retirement blocked");
+						},
 						runPostUpdateRecovery: async () => {
-							throw new Error("daemon recovery blocked");
+							recoveryCalls += 1;
 						},
 						refreshInstalledDefaultSkills: async () => {},
 						recordTelemetryEvent: () => {},
@@ -1911,7 +1973,67 @@ describe("update-cli managed notification recovery", () => {
 					},
 				),
 			).rejects.toThrow("exit called");
-			expect(errorSpy.mock.calls.flat().join("\n")).toContain("daemon recovery blocked");
+			expect(errorSpy.mock.calls.flat().join("\n")).toContain("daemon retirement blocked");
+			expect(recoveryCalls).toBe(0);
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+			process.exitCode = priorExitCode ?? 0;
+		}
+		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
+	});
+
+	it("does not start a staged-candidate daemon when replacement verification rolls back", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/1.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await writeFixtureFile(targetPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const priorExitCode = process.exitCode;
+		process.exitCode = 0;
+		let retirementCalls = 0;
+		let recoveryCalls = 0;
+		try {
+			await expect(
+				runUpdateCommand(
+					{ force: true, check: false },
+					{
+						getLatestRelease: async () => ({
+							tag: "v999.0.0",
+							version: "999.0.0",
+							registry: DEFAULT_NPM_REGISTRY,
+							warnings: [],
+						}),
+						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+						runPreReplaceRetirement: async () => {
+							retirementCalls += 1;
+						},
+						runPostUpdateRecovery: async () => {
+							recoveryCalls += 1;
+						},
+						refreshInstalledDefaultSkills: async () => {},
+						recordTelemetryEvent: () => {},
+						exit: () => {
+							throw new Error("exit called");
+						},
+					},
+				),
+			).rejects.toThrow("exit called");
+			expect(retirementCalls).toBe(1);
+			expect(recoveryCalls).toBe(0);
 		} finally {
 			fetchSpy.mockRestore();
 			logSpy.mockRestore();

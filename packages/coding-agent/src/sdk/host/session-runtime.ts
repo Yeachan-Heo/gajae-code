@@ -5376,7 +5376,7 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 }
 
 /** Refuse inbound control/query dispatch from a notification adapter on an opted-out host. */
-function notificationOptOutFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
+export function notificationOptOutFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
 	const error = {
 		code: "operation_prohibited",
 		message: "Notification adapters cannot dispatch controls to an opted-out session.",

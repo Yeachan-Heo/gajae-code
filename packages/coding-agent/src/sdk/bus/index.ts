@@ -121,6 +121,7 @@ import {
 	createSdkSurfaceFactory,
 	masterAttestationForEffectiveHost,
 	NOTIFICATION_ROUTER_CAPABILITY,
+	notificationOptOutFrame,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	reattestMasterSessionIdentity,
 	SESSION_HOST_OBSERVER_CAPABILITY,
@@ -8840,6 +8841,10 @@ export function createNotificationsExtension(
 				}),
 			connectionCapabilities: liveHostCapabilities,
 			connectionEventBlocked: connectionId => notificationRouterDeliveryBlocked(connectionId),
+			onFrameAdmission: (connectionId, frame) => {
+				if (!notificationRouterDeliveryBlocked(connectionId)) return undefined;
+				return notificationOptOutFrame(frame as Record<string, unknown>);
+			},
 			installProviderDefinitions,
 			onProviderDefinitionsRemoved: removeProviderDefinitions,
 			onRequest: options.onSdkRequest,

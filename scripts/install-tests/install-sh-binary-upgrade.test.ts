@@ -27,19 +27,22 @@ function fakeGjcScript(options: {
 	smokeFails?: boolean;
 	truncated?: boolean;
 	recoveryFails?: boolean;
+	retireFails?: boolean;
 	supportsRecovery?: boolean;
 }): string {
 	if (options.truncated) return "truncated";
 	const smoke = options.smokeFails ? "exit 1" : "exit 0";
 	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
-	const help = options.supportsRecovery === false ? "usage" : "update-recovery";
+	const retirement = options.retireFails ? "exit 1" : "exit 0";
+	const help = options.supportsRecovery === false ? "usage" : "update-recovery retire-only";
 	return [
 		"#!/bin/sh",
 		`if [ -n "\${GJC_FAKE_GJC_LOG:-}" ]; then printf '%s\\n' "$*" >> "$GJC_FAKE_GJC_LOG"; fi`,
 		`if [ "$1" = "--version" ]; then echo "gjc/${options.version}"; exit 0; fi`,
 		`if [ "$1" = "--smoke-test" ]; then ${smoke}; fi`,
 		`if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "${help}"; exit 0; fi`,
-		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ]; then ${recovery}; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" = "--retire-only" ]; then ${retirement}; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" != "--retire-only" ]; then ${recovery}; fi`,
 		"echo new-binary",
 		"exit 0",
 		"",
@@ -570,7 +573,7 @@ describe("install.sh binary-first contract", () => {
 		expect(leftover).toEqual([]);
 	});
 
-	test("a successful binary replacement runs post-install daemon recovery", async () => {
+	test("a successful binary replacement retires before publishing and recovers after verification", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const payload = fakeGjcScript({ version: VERSION });
 		writeCurlShim(sandbox.shimDir, {
@@ -582,10 +585,32 @@ describe("install.sh binary-first contract", () => {
 
 		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
 		expect(result.exitCode).toBe(0);
-		expect(fs.readFileSync(invocationLog, "utf8").trim().split("\n")).toContain("update update-recovery");
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const retirementIndex = calls.indexOf("update update-recovery --retire-only");
+		const recoveryIndex = calls.lastIndexOf("update update-recovery");
+		expect(retirementIndex).toBeGreaterThan(-1);
+		expect(recoveryIndex).toBeGreaterThan(retirementIndex);
 	});
 
-	test("a failed post-install daemon recovery fails closed before publishing the binary", async () => {
+	test("a failed pre-publish daemon retirement fails closed before publishing the binary", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		fs.writeFileSync(existingPath, EXISTING_BINARY);
+		fs.chmodSync(existingPath, 0o755);
+		const payload = fakeGjcScript({ version: VERSION, retireFails: true });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(EXISTING_BINARY);
+	});
+
+	test("a failed post-install daemon recovery reports failure after verified replacement", async () => {
 		const existingPath = path.join(sandbox.installDir, "gjc");
 		fs.writeFileSync(existingPath, EXISTING_BINARY);
 		fs.chmodSync(existingPath, 0o755);
@@ -600,7 +625,7 @@ describe("install.sh binary-first contract", () => {
 		const result = await runInstaller(["--binary"]);
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("post-update daemon recovery failed");
-		expect(fs.readFileSync(existingPath, "utf8")).toBe(EXISTING_BINARY);
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(payload);
 	});
 
 	test("installed runtimes without update-recovery retire old daemon owners without running update", async () => {

@@ -596,6 +596,43 @@ describe("notification opt-out suppression (#8383)", () => {
 						frame => frame.type === "event_replay_result" && frame.id === "router-replay-after-failure",
 					);
 					expect(blockedReplay?.events).toEqual([]);
+					reattachedRouter.ws.send(
+						JSON.stringify({
+							type: "control_request",
+							id: "router-control-after-failure",
+							operation: "turn.prompt",
+							input: { text: "should not dispatch after failed opt-out" },
+						}),
+					);
+					reattachedRouter.ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "router-query-after-failure",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					await waitFor(
+						() =>
+							reattachedRouter.frames.some(
+								frame => frame.type === "control_response" && frame.id === "router-control-after-failure",
+							) &&
+							reattachedRouter.frames.some(
+								frame => frame.type === "query_response" && frame.id === "router-query-after-failure",
+							),
+						4_000,
+						"re-attached adapter control rejection after failed opt-out",
+					);
+					const blockedControl = reattachedRouter.frames.find(
+						frame => frame.type === "control_response" && frame.id === "router-control-after-failure",
+					) as { ok?: boolean; error?: { code?: string } } | undefined;
+					const blockedQuery = reattachedRouter.frames.find(
+						frame => frame.type === "query_response" && frame.id === "router-query-after-failure",
+					) as { ok?: boolean; error?: { code?: string } } | undefined;
+					expect(blockedControl?.ok).toBe(false);
+					expect(blockedControl?.error?.code).toBe("operation_prohibited");
+					expect(blockedQuery?.ok).toBe(false);
+					expect(blockedQuery?.error?.code).toBe("operation_prohibited");
 
 					const reattachedLegacyRouter = await openSocket();
 					reattachedLegacyRouter.ws.send(

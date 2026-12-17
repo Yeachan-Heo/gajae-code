@@ -686,9 +686,33 @@ run_post_install_recovery() {
         return 1
     fi
     # Older installed runtimes predate update-recovery. Retire any old daemon
-    # owner best-effort without depending on session opt-out state.
+# owner best-effort without depending on session opt-out state.
     "$dest" daemon stop --all --force >/dev/null 2>&1 || true
     "$dest" notify recovery >/dev/null 2>&1 || true
+    return 0
+}
+
+# Retire daemons with a staged candidate without starting any daemon from that
+# candidate generation. Starting before the candidate is installed and verified
+# would leave a newer daemon behind if replacement verification rolls back.
+run_pre_publish_retirement() {
+    dest="$1"
+    if "$dest" update --help 2>/dev/null | grep -q "retire-only"; then
+        if "$dest" update update-recovery --retire-only; then
+            return 0
+        fi
+        return 1
+    fi
+    stop_status=0
+    stop_output=$("$dest" daemon stop --all --force 2>&1) || stop_status=$?
+    if [ "$stop_status" -ne 0 ]; then
+        unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
+        configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
+        if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
+            printf '%s\n' "$stop_output" >&2
+            return 1
+        fi
+    fi
     return 0
 }
 
@@ -846,9 +870,10 @@ install_binary() {
 
     # Retire old-generation notification daemons before publishing the new
     # binary so an interruption after publication cannot leave a stale daemon
-    # attached to a resumed opted-out session.
-    if ! run_post_install_recovery "$DOWNLOAD_TMP"; then
-        die "post-update daemon recovery failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+    # attached to a resumed opted-out session. Retirement only: the verified
+    # installed binary runs full recovery only after verification succeeds.
+    if ! run_pre_publish_retirement "$DOWNLOAD_TMP"; then
+        die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
     fi
 
     if [ -e "$DEST_PATH" ]; then
@@ -871,6 +896,10 @@ install_binary() {
     rm -f "$BACKUP_PATH"
     BACKUP_PATH=""
     release_install_lock
+
+    if ! run_post_install_recovery "$DEST_PATH"; then
+        die "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}, but post-update daemon recovery failed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+    fi
 
     echo ""
     echo "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}"
