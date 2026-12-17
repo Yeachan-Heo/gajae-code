@@ -438,6 +438,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth-preflight-cancel.db"));
 		authStorages.push(authStorage);
 		const modelRegistry = trackModelRegistry(modelRegistries, authStorage, path.join(tempDir, "models.yml"));
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
 		const apiKeyGate = Promise.withResolvers<string | undefined>();
 		const preflightEntered = Promise.withResolvers<void>();
 		let stallApiKey = true;
