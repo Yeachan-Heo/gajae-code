@@ -12,7 +12,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDbPath, logger } from "@gajae-code/utils";
+import { getAgentDbPath, isEnoent, logger } from "@gajae-code/utils";
 import { credentialSecrets, exposesCredential } from "./credential-exposure";
 import { checkOpenCodexStatus } from "./providers/openai-opencodex-responses";
 import { getEnvApiKey } from "./stream";
@@ -9066,6 +9066,108 @@ function extractOAuthTokenIdentifiers(token: string | undefined): string[] | und
  * `getApiKey`, `listProviders`, `deleteProvider`) that callers can use directly
  * without going through `AuthStorage`.
  */
+export interface BrokerLocalRecoveryStateInspection {
+	dbExists: boolean;
+	hasRecoveryState: boolean;
+}
+
+const BROKER_RECOVERY_TABLES = [
+	"auth_broker_local_providers",
+	"auth_broker_pending_revocations",
+	"auth_broker_fallback_intents",
+] as const;
+
+/**
+ * Read broker fallback/recovery state without creating, opening writable, or
+ * otherwise mutating the local SQLite database. A WAL-mode database is inspected
+ * through an in-memory copy of its checkpointed main file; uncheckpointed WAL or
+ * rollback journals cannot be ruled out safely and fail closed.
+ */
+export async function inspectBrokerLocalRecoveryState(dbPath: string): Promise<BrokerLocalRecoveryStateInspection> {
+	let stat: Awaited<ReturnType<typeof fs.lstat>>;
+	try {
+		stat = await fs.lstat(dbPath);
+	} catch (error) {
+		if (isEnoent(error)) return { dbExists: false, hasRecoveryState: false };
+		throw error;
+	}
+	if (!stat.isFile()) {
+		throw new Error(`Local auth database path is not a regular file: ${dbPath}`);
+	}
+	const statSidecar = async (suffix: string): Promise<number> => {
+		try {
+			return (await fs.stat(`${dbPath}${suffix}`)).size;
+		} catch (error) {
+			if (isEnoent(error)) return 0;
+			throw error;
+		}
+	};
+	const journalBytes = await statSidecar("-journal");
+	if (journalBytes > 0) {
+		throw new Error(
+			"Local auth database has an uncheckpointed journal file; refusing to guess broker recovery state",
+		);
+	}
+	const inspectDb = (db: Database): BrokerLocalRecoveryStateInspection => {
+		const tables = new Set(
+			db
+				.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
+				.all()
+				.map(row => row.name),
+		);
+		for (const table of BROKER_RECOVERY_TABLES) {
+			if (!tables.has(table)) continue;
+			const present = db.query(`SELECT 1 AS present FROM "${table}" LIMIT 1`).get();
+			if (present) return { dbExists: true, hasRecoveryState: true };
+		}
+		return { dbExists: true, hasRecoveryState: false };
+	};
+	const walBytes = await statSidecar("-wal");
+	if (walBytes > 0) {
+		// A live writer keeps committed frames in WAL. Read them through a read-only
+		// connection only when the existing shared-memory index is present; otherwise
+		// opening would mutate the directory or cannot safely prove the state.
+		const shmBytes = await statSidecar("-shm");
+		if (shmBytes === 0) {
+			throw new Error(
+				"Local auth database has WAL frames without shared-memory state; cannot safely inspect broker recovery state",
+			);
+		}
+		let db: Database;
+		try {
+			db = new Database(dbPath, { readonly: true });
+		} catch (error) {
+			throw new Error(`Cannot inspect local auth database read-only: ${dbPath}`, { cause: error });
+		}
+		try {
+			return inspectDb(db);
+		} finally {
+			db.close();
+		}
+	}
+	const bytes = await fs.readFile(dbPath);
+	if (bytes.length === 0) return { dbExists: true, hasRecoveryState: false };
+	if (bytes.length < 100 || bytes.subarray(0, 16).toString("latin1") !== "SQLite format 3\u0000") {
+		throw new Error(`Local auth database is not a valid SQLite database: ${dbPath}`);
+	}
+	const copy = Buffer.from(bytes);
+	// WAL-mode main files can be deserialized as an immutable rollback-format image
+	// once no WAL frames remain; normalize the read/write version bytes in memory.
+	if (copy[18] === 2) copy[18] = 1;
+	if (copy[19] === 2) copy[19] = 1;
+	let db: Database;
+	try {
+		db = Database.deserialize(copy, { readonly: true });
+	} catch (error) {
+		throw new Error(`Cannot inspect local auth database read-only: ${dbPath}`, { cause: error });
+	}
+	try {
+		return inspectDb(db);
+	} finally {
+		db.close();
+	}
+}
+
 export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#db: Database;
 	#ownedStatements: Statement[] = [];

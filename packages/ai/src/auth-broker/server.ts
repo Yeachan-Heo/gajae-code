@@ -32,6 +32,8 @@ import type {
 	SnapshotStreamSnapshotEvent,
 } from "./types";
 import {
+	AUTH_BROKER_MUTATION_EPOCH_HEADER,
+	AUTH_BROKER_MUTATION_EPOCH_VERSION,
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
 	AUTH_BROKER_REPLACE_RECEIPT_HEADER,
@@ -652,6 +654,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					logger.info("auth-broker request unauthorized", { method: req.method, path: pathname, peer });
 					return json(401, { error: "unauthorized" });
 				}
+				const includeMutationEpoch =
+					req.headers.get(AUTH_BROKER_MUTATION_EPOCH_HEADER) === AUTH_BROKER_MUTATION_EPOCH_VERSION;
 				if (req.method === "GET" && pathname === "/v1/credentials/metadata") {
 					await opts.storage.reload();
 					const body = buildCredentialMetadata(
@@ -773,6 +777,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							inserted: result.inserted,
 							reason: result.reason,
 							entries: result.entries,
+							...(includeMutationEpoch ? { epoch } : {}),
 						};
 						return json(200, response);
 					} catch (error) {
@@ -801,6 +806,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							inserted: result.inserted,
 							reason: result.reason,
 							entries: result.entries,
+							...(includeMutationEpoch ? { epoch } : {}),
 						};
 						return json(200, response);
 					} catch (error) {
@@ -818,7 +824,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const entries = await opts.storage.setWithReceipt(provider, credentials);
 						const wantsReceipt =
 							req.headers.get(AUTH_BROKER_REPLACE_RECEIPT_HEADER) === AUTH_BROKER_REPLACE_RECEIPT_VERSION;
-						return json(200, wantsReceipt ? { entries } : { ok: true });
+						return json(
+							200,
+							wantsReceipt ? { entries, ...(includeMutationEpoch ? { epoch } : {}) } : { ok: true },
+						);
 					} catch {
 						logger.warn("auth-broker credential replacement failed", { provider, peer });
 						return json(500, { error: "Credential replacement failed" });
@@ -841,7 +850,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							peer,
 							providerTotal: entries.length,
 						});
-						const response: CredentialUploadResponse = { entries };
+						const response: CredentialUploadResponse = {
+							entries,
+							...(includeMutationEpoch ? { epoch } : {}),
+						};
 						return json(200, response);
 					} catch (error) {
 						const message = cleanReason(error) ?? "Credential upload failed";

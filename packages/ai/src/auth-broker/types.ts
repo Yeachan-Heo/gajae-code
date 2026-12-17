@@ -23,6 +23,10 @@ export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION = "1";
 export const AUTH_BROKER_REPLACE_RECEIPT_HEADER = "X-GJC-Auth-Broker-Replace-Receipt";
 export const AUTH_BROKER_REPLACE_RECEIPT_VERSION = "1";
 
+/** Requests the broker-process epoch on mutation acknowledgments so clients can bind readback. */
+export const AUTH_BROKER_MUTATION_EPOCH_HEADER = "X-GJC-Auth-Broker-Mutation-Epoch";
+export const AUTH_BROKER_MUTATION_EPOCH_VERSION = "1";
+
 /** A single credential metadata projection; secret-bearing fields are intentionally absent. */
 export interface CredentialMetadataRecord {
 	id: number;
@@ -106,6 +110,8 @@ export interface CredentialUploadRequest {
 /** POST /v1/credential response body — redacted snapshot of the provider's rows after upsert. */
 export interface CredentialUploadResponse {
 	entries: AuthCredentialSnapshotEntry[];
+	/** Present only when the client requested mutation-epoch binding. */
+	epoch?: string;
 }
 
 /**
@@ -118,6 +124,8 @@ export interface CredentialIfAbsentUploadResponse {
 	inserted: boolean;
 	reason: AuthCredentialIfAbsentReason;
 	entries: AuthCredentialSnapshotEntry[];
+	/** Present only when the client requested mutation-epoch binding. */
+	epoch?: string;
 }
 
 /**

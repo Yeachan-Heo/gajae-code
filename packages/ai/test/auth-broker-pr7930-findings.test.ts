@@ -6,6 +6,7 @@ import * as path from "node:path";
 import {
 	AuthBrokerClient,
 	AuthBrokerError,
+	AuthBrokerReceiptAuthorityError,
 	AuthStorage,
 	HybridAuthCredentialStore,
 	RemoteAuthCredentialStore,
@@ -602,5 +603,135 @@ describe("PR 7930 public routing regressions", () => {
 				.map(row => row.credential),
 		).toEqual([credential]);
 		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+	});
+
+	test("R13 higher-epoch replacement broker reusing an uploaded ID cannot confirm the receipt", async () => {
+		const client = new AuthBrokerClient({ url: server.url, token: "token" });
+		const testRemote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		await testRemote.refreshSnapshot();
+		const originalReplace = client.replaceCredentials.bind(client);
+		let uploadedId: number | undefined;
+		let replacementAttached = false;
+		spyOn(client, "replaceCredentials").mockImplementation(async (provider, credentials, signal) => {
+			const receipt = await originalReplace(provider, credentials, signal);
+			uploadedId = receipt.entries[0]?.id;
+			const url = new URL(server.url);
+			await server.close();
+			brokerStorage.close();
+			brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+			await brokerStorage.set("anthropic", { type: "api_key", key: "unrelated-replacement" });
+			const expiresAtSec = Math.floor(Date.now() / 1000) + 3_600;
+			for (let i = 0; i < 5; i++)
+				brokerStorage.allocateMonotonicSequence("auth-broker:epoch-sequence", expiresAtSec);
+			server = startAuthBroker({
+				storage: brokerStorage,
+				bind: `${url.hostname}:${url.port}`,
+				bearerTokens: ["token"],
+				disableRefresher: true,
+			});
+			replacementAttached = true;
+			return receipt;
+		});
+		try {
+			const store = new HybridAuthCredentialStore({
+				broker: testRemote,
+				local,
+				brokerAuthority: AUTHORITY,
+			});
+			await expect(store.replaceAuthCredentialsRemote("openai", [credential])).rejects.toBeInstanceOf(
+				AuthBrokerReceiptAuthorityError,
+			);
+			expect(replacementAttached).toBe(true);
+			expect(brokerStorage.listCredentialInventory("anthropic")[0]?.id).toBe(uploadedId);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "replace" }]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:openai`)).toEqual([]);
+		} finally {
+			testRemote.close();
+		}
+	});
+
+	test("R13 same-epoch receipt cannot confirm a different row reusing the uploaded ID", async () => {
+		const client = new AuthBrokerClient({ url: server.url, token: "token" });
+		const testRemote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		await testRemote.refreshSnapshot();
+		const originalReplace = client.replaceCredentials.bind(client);
+		const originalFetchSnapshot = client.fetchSnapshot.bind(client);
+		spyOn(client, "replaceCredentials").mockImplementation(async (provider, credentials, signal) => {
+			const receipt = await originalReplace(provider, credentials, signal);
+			const snapshotResult = await originalFetchSnapshot();
+			if (snapshotResult.status !== 200) throw new Error("missing replacement snapshot");
+			const uploadedId = receipt.entries[0]?.id;
+			const tampered = {
+				...snapshotResult.snapshot,
+				generation: snapshotResult.snapshot.generation + 1,
+				serverNowMs: Math.max(Date.now(), snapshotResult.snapshot.serverNowMs + 1),
+				credentials: snapshotResult.snapshot.credentials.map(entry =>
+					entry.id === uploadedId
+						? {
+								...entry,
+								provider: "anthropic",
+								identityKey: "unrelated-identity",
+								credential: { type: "api_key" as const, key: "unrelated-row" },
+							}
+						: entry,
+				),
+			};
+			spyOn(client, "fetchSnapshot").mockResolvedValue({
+				status: 200,
+				snapshot: tampered,
+				generation: snapshotResult.generation + 1,
+			});
+			return receipt;
+		});
+		try {
+			const store = new HybridAuthCredentialStore({
+				broker: testRemote,
+				local,
+				brokerAuthority: AUTHORITY,
+			});
+			await expect(store.replaceAuthCredentialsRemote("openai", [credential])).rejects.toBeInstanceOf(
+				AuthBrokerReceiptAuthorityError,
+			);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "replace" }]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:openai`)).toEqual([]);
+		} finally {
+			testRemote.close();
+		}
+	});
+
+	test("R13 legacy replacement acknowledgment without readback retains unresolved intent", async () => {
+		const legacyFetch = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				if (init?.method === "POST" && String(input).endsWith("/v1/credential/replace")) {
+					return new Response(JSON.stringify({ ok: true }), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					});
+				}
+				return fetch(input, init);
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const client = new AuthBrokerClient({ url: server.url, token: "token", fetchImpl: legacyFetch });
+		const testRemote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		await testRemote.refreshSnapshot();
+		try {
+			const store = new HybridAuthCredentialStore({
+				broker: testRemote,
+				local,
+				brokerAuthority: AUTHORITY,
+			});
+			await expect(store.replaceAuthCredentialsRemote("openai", [credential])).rejects.toBeInstanceOf(
+				AuthBrokerReceiptAuthorityError,
+			);
+			expect(brokerStorage.listCredentialInventory("openai")).toEqual([]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "replace" }]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:openai`)).toEqual([]);
+		} finally {
+			testRemote.close();
+		}
 	});
 });

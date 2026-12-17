@@ -25,6 +25,8 @@ import type {
 	UsageResponse,
 } from "./types";
 import {
+	AUTH_BROKER_MUTATION_EPOCH_HEADER,
+	AUTH_BROKER_MUTATION_EPOCH_VERSION,
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
 	AUTH_BROKER_REPLACE_RECEIPT_HEADER,
@@ -370,6 +372,7 @@ export class AuthBrokerClient {
 		return this.#request("POST", "/v1/credential", {
 			body,
 			schema: credentialUploadResponseSchema,
+			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
 			signal,
 		}) as Promise<CredentialUploadResponse>;
 	}
@@ -383,6 +386,7 @@ export class AuthBrokerClient {
 		return this.#request("POST", "/v1/credential/if-absent", {
 			body,
 			schema: credentialIfAbsentUploadResponseSchema,
+			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
 			signal,
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
@@ -397,6 +401,7 @@ export class AuthBrokerClient {
 		return this.#request("POST", "/v1/credential/if-provider-empty", {
 			body,
 			schema: credentialIfAbsentUploadResponseSchema,
+			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
 			signal,
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
@@ -409,7 +414,10 @@ export class AuthBrokerClient {
 		return this.#request("POST", "/v1/credential/replace", {
 			body: { provider, credentials },
 			schema: credentialReplaceResponseSchema,
-			headers: { [AUTH_BROKER_REPLACE_RECEIPT_HEADER]: AUTH_BROKER_REPLACE_RECEIPT_VERSION },
+			headers: {
+				[AUTH_BROKER_REPLACE_RECEIPT_HEADER]: AUTH_BROKER_REPLACE_RECEIPT_VERSION,
+				[AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION,
+			},
 			// A lost acknowledgement must not replay a replacement over a newer login.
 			maxRetries: 0,
 			signal,

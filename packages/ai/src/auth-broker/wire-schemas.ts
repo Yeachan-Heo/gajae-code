@@ -292,6 +292,7 @@ export const credentialUploadRequestSchema = z
 export const credentialUploadResponseSchema = z
 	.object({
 		entries: z.array(credentialSnapshotEntrySchema),
+		epoch: z.string().min(1).optional(),
 	})
 	.strict();
 
@@ -306,5 +307,6 @@ export const credentialIfAbsentUploadResponseSchema = z
 		inserted: z.boolean(),
 		reason: credentialIfAbsentReasonSchema,
 		entries: z.array(credentialSnapshotEntrySchema),
+		epoch: z.string().min(1).optional(),
 	})
 	.strict();

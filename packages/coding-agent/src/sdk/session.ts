@@ -203,6 +203,7 @@ import {
 	AuthBrokerClient,
 	AuthStorage,
 	HybridAuthCredentialStore,
+	inspectBrokerLocalRecoveryState,
 	RemoteAuthCredentialStore,
 	SqliteAuthCredentialStore,
 } from "../session/auth-storage";
@@ -875,16 +876,43 @@ export async function discoverAuthStorage(
 	const credentialPreferences = resolvedStartupAuth.credentialPreferences;
 	if (brokerConfig) {
 		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
-		const initialResult = await client.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("Auth broker returned no initial snapshot");
-		const brokerStore = new RemoteAuthCredentialStore({ client, initialSnapshot: initialResult.snapshot });
+		const dbPath = getAgentDbPath(agentDir);
+		// Inspect without creating or writing local SQLite: broker-only startup must not
+		// require a writable agent directory when no local fallback/recovery state exists.
+		const localInspection = await inspectBrokerLocalRecoveryState(dbPath);
+		let localStore: SqliteAuthCredentialStore | undefined;
+		if (localInspection.hasRecoveryState) {
+			localStore = await SqliteAuthCredentialStore.open(dbPath);
+		}
+		const snapshotOutcome = await client.fetchSnapshot().then(
+			result =>
+				result.status === 200
+					? { ok: true as const, snapshot: result.snapshot }
+					: { ok: false as const, error: new Error("Auth broker returned no initial snapshot") },
+			error => ({ ok: false as const, error }),
+		);
+		if (!snapshotOutcome.ok && !localInspection.hasRecoveryState) {
+			localStore?.close();
+			throw snapshotOutcome.error;
+		}
+		if (!snapshotOutcome.ok) {
+			logger.warn("Auth broker unavailable at startup; loading persisted local fallback credentials", {
+				error:
+					snapshotOutcome.error instanceof Error ? snapshotOutcome.error.message : String(snapshotOutcome.error),
+			});
+		}
+		const brokerStore = new RemoteAuthCredentialStore({
+			client,
+			...(snapshotOutcome.ok ? { initialSnapshot: snapshotOutcome.snapshot } : {}),
+		});
 		// Wrap broker store with HybridAuthCredentialStore to provide local fallback
 		// when the broker doesn't serve a provider's credentials.
-		let localStore: SqliteAuthCredentialStore | undefined;
 		let storage: AuthStorage;
 		try {
-			localStore = await SqliteAuthCredentialStore.open(getAgentDbPath(agentDir));
-			const store = new HybridAuthCredentialStore({ broker: brokerStore, local: localStore });
+			const store = new HybridAuthCredentialStore({
+				broker: brokerStore,
+				...(localStore ? { local: localStore } : { localPath: dbPath }),
+			});
 			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
 			await store.retryPendingRevocations();
 			storage = new AuthStorage(store, {

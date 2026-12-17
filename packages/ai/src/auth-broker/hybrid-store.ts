@@ -25,9 +25,9 @@ import type {
 	CachedCredentialHealth,
 	CachedUsagePresentation,
 	SafeUsageReport,
-	SqliteAuthCredentialStore,
 	StoredAuthCredential,
 } from "../auth-storage";
+import { SqliteAuthCredentialStore } from "../auth-storage";
 import type { Provider } from "../types";
 import type { RemoteAuthCredentialStore } from "./remote-store";
 import { AuthBrokerMutationRejectedError, AuthBrokerUnservedProviderError } from "./remote-store";
@@ -35,9 +35,18 @@ import { AuthBrokerMutationRejectedError, AuthBrokerUnservedProviderError } from
 /** The two stores {@link HybridAuthCredentialStore} splits providers between. */
 export interface HybridAuthCredentialStoreOptions {
 	broker: RemoteAuthCredentialStore;
-	local: SqliteAuthCredentialStore;
+	/** Opened local SQLite store. Omit with {@link localPath} for read-only broker-only startup. */
+	local?: SqliteAuthCredentialStore;
+	/** Path used to lazily open the writable local store before fallback or recovery writes. */
+	localPath?: string;
 	/** Broker authority hash for tracking pending revocations. */
 	brokerAuthority?: string;
+}
+
+function legacyLocalCredentialError(legacyProviders: readonly string[]): Error {
+	return new Error(
+		`Legacy local credentials have no recorded broker identity; refusing to assign them to the configured broker. Preserve agent.db and restore its original broker identity, or use a fresh configuration directory and relogin with: ${legacyProviders.map(provider => `gjc auth-broker login ${JSON.stringify(provider)}`).join("; ")}`,
+	);
 }
 
 /**
@@ -61,14 +70,21 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	static readonly #imports = new WeakMap<SqliteAuthCredentialStore, Promise<void>>();
 	static readonly #uploads = new WeakMap<SqliteAuthCredentialStore, Set<string>>();
 	readonly #broker: RemoteAuthCredentialStore;
-	readonly #local: SqliteAuthCredentialStore;
+	#local: SqliteAuthCredentialStore | undefined;
+	readonly #localPath: string | undefined;
+	#localOpen: Promise<SqliteAuthCredentialStore> | undefined;
 	readonly #brokerAuthority: string | undefined;
 	#localProviders: Set<string>;
 	readonly #intentOwners = new Map<string, string>();
+	#closed = false;
 
 	constructor(opts: HybridAuthCredentialStoreOptions) {
 		this.#broker = opts.broker;
 		this.#local = opts.local;
+		this.#localPath = opts.localPath;
+		if (!opts.local && !opts.localPath) {
+			throw new Error("HybridAuthCredentialStore requires a local store or localPath");
+		}
 		// Compute broker authority from the broker client's URL if not provided
 		this.#brokerAuthority =
 			opts.brokerAuthority ??
@@ -78,36 +94,76 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				"Missing broker identity; configure the original broker URL and relogin with gjc auth-broker login <provider>. Preserve agent.db; credentials cannot be assigned to an unknown broker.",
 			);
 		}
-		const legacyProviders = opts.local.listBrokerLocalProviders("legacy-default");
-		if (legacyProviders.length > 0) {
-			throw new Error(
-				`Legacy local credentials have no recorded broker identity; refusing to assign them to the configured broker. Preserve agent.db and restore its original broker identity, or use a fresh configuration directory and relogin with: ${legacyProviders.map(provider => `gjc auth-broker login ${JSON.stringify(provider)}`).join("; ")}`,
-			);
+		if (opts.local) {
+			const legacyProviders = opts.local.listBrokerLocalProviders("legacy-default");
+			if (legacyProviders.length > 0) throw legacyLocalCredentialError(legacyProviders);
+			// Read authoritative routing from database; this will propagate errors if the database is inaccessible
+			this.#localProviders = new Set(opts.local.listBrokerLocalProviders(this.#brokerAuthority));
+		} else {
+			// Discovery already verified no local recovery state exists; open lazily only before writes.
+			this.#localProviders = new Set();
 		}
-		// Read authoritative routing from database; this will propagate errors if the database is inaccessible
-		this.#localProviders = new Set(opts.local.listBrokerLocalProviders(this.#brokerAuthority));
+	}
+
+	#requireLocal(): SqliteAuthCredentialStore {
+		if (!this.#local) {
+			throw new Error("Local credential store is unavailable until a writable fallback store is opened");
+		}
+		return this.#local;
+	}
+
+	/** Open the local store writable before any fallback or recovery write. */
+	async #ensureLocalWritable(): Promise<SqliteAuthCredentialStore> {
+		if (this.#local) return this.#local;
+		if (!this.#localPath) throw new Error("Missing local credential store path");
+		if (!this.#localOpen) {
+			const opening = SqliteAuthCredentialStore.open(this.#localPath).then(local => {
+				if (this.#closed) {
+					local.close();
+					throw new Error("Hybrid credential store is closed");
+				}
+				const legacyProviders = local.listBrokerLocalProviders("legacy-default");
+				if (legacyProviders.length > 0) {
+					local.close();
+					throw legacyLocalCredentialError(legacyProviders);
+				}
+				this.#local = local;
+				this.#refreshLocalProviders();
+				return local;
+			});
+			this.#localOpen = opening;
+			void opening.catch(() => {
+				if (this.#localOpen === opening) this.#localOpen = undefined;
+			});
+		}
+		return await this.#localOpen;
 	}
 
 	/** Re-read authoritative routing from the database rather than using the constructor-time cache. */
 	#refreshLocalProviders(): void {
+		if (!this.#local) {
+			this.#localProviders = new Set();
+			return;
+		}
 		this.#localProviders = new Set(this.#local.listBrokerLocalProviders(this.#brokerAuthority));
 	}
 
 	#writeIntent(provider: string, mode: "upsert" | "replace"): void {
 		if (!this.#brokerAuthority) return;
-		const owner = this.#local.writeFallbackIntent(this.#brokerAuthority, provider, mode);
+		const owner = this.#requireLocal().writeFallbackIntent(this.#brokerAuthority, provider, mode);
 		this.#intentOwners.set(provider, owner);
 	}
 
 	#completeIntent(provider: string): void {
 		const owner = this.#intentOwners.get(provider);
-		if (this.#brokerAuthority && owner) {
+		if (this.#brokerAuthority && owner && this.#local) {
 			this.#local.deleteFallbackIntent(this.#brokerAuthority, provider, owner);
 		}
 	}
 
 	/** Marker inspection and local writes share the last-credential removal transaction lock. */
 	#writeLocal<T>(provider: string, write: (qualified: string) => T): T | undefined {
+		if (!this.#local) return undefined;
 		return this.#local.withWriteLock(() => {
 			this.#refreshLocalProviders();
 			if (!this.#localProviders.has(provider)) return undefined;
@@ -126,7 +182,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		mode: "upsert" | "replace",
 		write: (qualified: string) => T,
 	): { kind: "local"; value: T } | { kind: "broker" } {
-		return this.#local.withWriteLock(() => {
+		return this.#requireLocal().withWriteLock(() => {
 			this.#assertNoUnresolvedIntent(provider);
 			this.#refreshLocalProviders();
 			if (this.#localProviders.has(provider)) {
@@ -147,28 +203,30 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	close(): void {
+		this.#closed = true;
 		this.#broker.close();
-		this.#local.close();
+		this.#local?.close();
 	}
 
 	/** Report unresolved revocations; the current protocol cannot safely retry them by ID. */
 	async retryPendingRevocations(): Promise<void> {
-		if (!this.#brokerAuthority) return;
+		if (!this.#brokerAuthority || !this.#local) return;
 		const pending = this.#local.listPendingRevocations(this.#brokerAuthority);
 		if (pending.length > 0) this.#reportUnresolvedRevocations(pending.length);
 	}
 
 	/** A snapshot cannot prove an interrupted upload did not create hidden broker rows. */
 	#assertNoUnresolvedIntent(provider?: string, allowInFlight = false): void {
-		if (!this.#brokerAuthority) return;
-		const intent = this.#local
+		if (!this.#brokerAuthority || !this.#local) return;
+		const local = this.#local;
+		const intent = local
 			.listFallbackIntents(this.#brokerAuthority)
 			.find(
 				intent =>
 					(provider === undefined || intent.provider === provider) &&
 					!(
 						allowInFlight &&
-						HybridAuthCredentialStore.#uploads.get(this.#local)?.has(this.#qualifyLocalProvider(intent.provider))
+						HybridAuthCredentialStore.#uploads.get(local)?.has(this.#qualifyLocalProvider(intent.provider))
 					),
 			);
 		if (!intent) return;
@@ -178,10 +236,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async #upload<T>(provider: string, operation: () => Promise<T>): Promise<T> {
-		let active = HybridAuthCredentialStore.#uploads.get(this.#local);
+		const local = this.#requireLocal();
+		let active = HybridAuthCredentialStore.#uploads.get(local);
 		if (!active) {
 			active = new Set();
-			HybridAuthCredentialStore.#uploads.set(this.#local, active);
+			HybridAuthCredentialStore.#uploads.set(local, active);
 		}
 		const key = this.#qualifyLocalProvider(provider);
 		active.add(key);
@@ -211,7 +270,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (provider !== undefined) {
 			if (this.#localProviders.has(provider)) {
 				// Use qualified provider name to isolate credentials by broker authority
-				const rows = this.#local.listAuthCredentials(this.#qualifyLocalProvider(provider));
+				const rows = this.#requireLocal().listAuthCredentials(this.#qualifyLocalProvider(provider));
 				return rows.map(row => toHybridRow(row, provider));
 			}
 			return this.#broker.listAuthCredentials(provider);
@@ -219,14 +278,14 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		const rows = this.#broker.listAuthCredentials().filter(row => !this.#localProviders.has(row.provider));
 		for (const local of this.#localProviders) {
 			// Use qualified provider name to isolate credentials by broker authority
-			const localRows = this.#local.listAuthCredentials(this.#qualifyLocalProvider(local));
+			const localRows = this.#requireLocal().listAuthCredentials(this.#qualifyLocalProvider(local));
 			for (const row of localRows) rows.push(toHybridRow(row, local));
 		}
 		return rows;
 	}
 
 	updateAuthCredential(id: number, credential: AuthCredential): void {
-		if (isLocalId(id)) this.#local.updateAuthCredential(-id, credential);
+		if (isLocalId(id)) this.#requireLocal().updateAuthCredential(-id, credential);
 		else this.#broker.updateAuthCredential(id, credential);
 	}
 
@@ -238,7 +297,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			// Find the unqualified provider by searching through qualified local providers
 			let provider: string | undefined;
 			for (const qualifiedProvider of this.#localProviders) {
-				const rows = this.#local.listAuthCredentials(this.#qualifyLocalProvider(qualifiedProvider));
+				const rows = this.#requireLocal().listAuthCredentials(this.#qualifyLocalProvider(qualifiedProvider));
 				const row = rows.find(r => r.id === -id);
 				if (row) {
 					provider = qualifiedProvider;
@@ -246,7 +305,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				}
 			}
 			if (provider !== undefined) this.#assertNoPendingRevocations(provider);
-			this.#local.deleteAuthCredential(-id, disabledCause);
+			this.#requireLocal().deleteAuthCredential(-id, disabledCause);
 			if (provider !== undefined) this.#returnToBrokerIfEmpty(provider);
 		}
 	}
@@ -254,7 +313,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	tryDisableAuthCredentialIfMatches(id: number, expectedData: string, disabledCause: string): boolean {
 		return isLocalId(id)
 			? this.#disableLocalCredential(id, () =>
-					this.#local.tryDisableAuthCredentialIfMatches(-id, expectedData, disabledCause),
+					this.#requireLocal().tryDisableAuthCredentialIfMatches(-id, expectedData, disabledCause),
 				)
 			: this.#broker.tryDisableAuthCredentialIfMatches(id, expectedData, disabledCause);
 	}
@@ -264,7 +323,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (credentials.length === 0) this.#assertNoPendingRevocations(provider);
 		return (
 			this.#writeLocal(provider, qualified =>
-				this.#local
+				this.#requireLocal()
 					.replaceAuthCredentialsForProvider(qualified, credentials)
 					.map(row => toHybridRow(row, provider)),
 			) ?? this.#broker.replaceAuthCredentialsForProvider(provider, credentials)
@@ -274,7 +333,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	upsertAuthCredentialForProvider(provider: string, credential: AuthCredential): StoredAuthCredential[] {
 		this.#assertNoUnresolvedIntent(provider);
 		const local = this.#writeLocal(provider, qualified =>
-			this.#local.upsertAuthCredentialForProvider(qualified, credential).map(row => toHybridRow(row, provider)),
+			this.#requireLocal()
+				.upsertAuthCredentialForProvider(qualified, credential)
+				.map(row => toHybridRow(row, provider)),
 		);
 		if (local !== undefined) return local;
 		try {
@@ -282,7 +343,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		} catch (error) {
 			if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
 			return this.#commitLocalFallback(provider, unservedCredentialIds(error), qualified =>
-				this.#local.upsertAuthCredentialForProvider(qualified, credential).map(row => toHybridRow(row, provider)),
+				this.#requireLocal()
+					.upsertAuthCredentialForProvider(qualified, credential)
+					.map(row => toHybridRow(row, provider)),
 			);
 		}
 	}
@@ -291,8 +354,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
+		await this.#ensureLocalWritable();
 		const route = this.#writeLocalOrReserveUpload(provider, "replace", qualified =>
-			this.#local.replaceAuthCredentialsForProvider(qualified, credentials).map(row => toHybridRow(row, provider)),
+			this.#requireLocal()
+				.replaceAuthCredentialsForProvider(qualified, credentials)
+				.map(row => toHybridRow(row, provider)),
 		);
 		if (route.kind === "local") return route.value;
 
@@ -309,7 +375,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			if (error instanceof AuthBrokerUnservedProviderError) {
 				const unservedIds = unservedCredentialIds(error);
 				this.#commitLocalFallback(provider, unservedIds, qualified =>
-					this.#local.replaceAuthCredentialsForProvider(qualified, credentials),
+					this.#requireLocal().replaceAuthCredentialsForProvider(qualified, credentials),
 				);
 				return this.listAuthCredentials(provider);
 			}
@@ -320,8 +386,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
+		await this.#ensureLocalWritable();
 		const route = this.#writeLocalOrReserveUpload(provider, "upsert", qualified =>
-			this.#local.upsertAuthCredentialForProvider(qualified, credential).map(row => toHybridRow(row, provider)),
+			this.#requireLocal()
+				.upsertAuthCredentialForProvider(qualified, credential)
+				.map(row => toHybridRow(row, provider)),
 		);
 		if (route.kind === "local") return route.value;
 
@@ -338,7 +407,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			if (error instanceof AuthBrokerUnservedProviderError) {
 				const unservedIds = unservedCredentialIds(error);
 				this.#commitLocalFallback(provider, unservedIds, qualified =>
-					this.#local.upsertAuthCredentialForProvider(qualified, credential),
+					this.#requireLocal().upsertAuthCredentialForProvider(qualified, credential),
 				);
 				return this.listAuthCredentials(provider);
 			}
@@ -363,7 +432,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			// ensuring the provider stays marked local until revocation succeeds.
 			await this.#disableBrokerCredentialsForProvider(provider, disabledCause);
 			// Use qualified provider name to isolate credentials by broker authority
-			this.#local.deleteAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), disabledCause);
+			this.#requireLocal().deleteAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), disabledCause);
 			this.#returnToBrokerIfEmpty(provider);
 		}
 	}
@@ -371,7 +440,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	upsertAuthCredentialForProviderIfAbsent(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult {
 		this.#assertNoUnresolvedIntent(provider);
 		let result = this.#writeLocal(provider, qualified =>
-			this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
+			this.#requireLocal().upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 		);
 		if (result === undefined) {
 			try {
@@ -379,7 +448,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			} catch (error) {
 				if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
 				result = this.#commitLocalFallback(provider, unservedCredentialIds(error), qualified =>
-					this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
+					this.#requireLocal().upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 				);
 			}
 		}
@@ -394,8 +463,9 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		await this.#ensureLocalWritable();
 		const route = this.#writeLocalOrReserveUpload(provider, "upsert", qualified =>
-			this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
+			this.#requireLocal().upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 		);
 		if (route.kind === "local") {
 			const local = route.value;
@@ -415,7 +485,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			if (error instanceof AuthBrokerUnservedProviderError) {
 				const unservedIds = unservedCredentialIds(error);
 				const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
-					this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
+					this.#requireLocal().upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 				);
 				return {
 					...result,
@@ -433,17 +503,18 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		const local = await this.#ensureLocalWritable();
 		// Stores sharing a connection must not overwrite each other's durable upload intent.
-		const previous = HybridAuthCredentialStore.#imports.get(this.#local);
+		const previous = HybridAuthCredentialStore.#imports.get(local);
 		const completion = Promise.withResolvers<void>();
-		HybridAuthCredentialStore.#imports.set(this.#local, completion.promise);
+		HybridAuthCredentialStore.#imports.set(local, completion.promise);
 		try {
 			await previous;
 			return await this.#insertAuthCredentialRemoteIfProviderEmpty(provider, credential);
 		} finally {
 			completion.resolve();
-			if (HybridAuthCredentialStore.#imports.get(this.#local) === completion.promise) {
-				HybridAuthCredentialStore.#imports.delete(this.#local);
+			if (HybridAuthCredentialStore.#imports.get(local) === completion.promise) {
+				HybridAuthCredentialStore.#imports.delete(local);
 			}
 		}
 	}
@@ -453,7 +524,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
 		const route = this.#writeLocalOrReserveUpload(provider, "upsert", qualified =>
-			this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
+			this.#requireLocal().insertAuthCredentialIfProviderEmpty(qualified, credential),
 		);
 		if (route.kind === "local") {
 			const local = route.value;
@@ -469,7 +540,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
 			const unservedIds = unservedCredentialIds(error);
 			const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
-				this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
+				this.#requireLocal().insertAuthCredentialIfProviderEmpty(qualified, credential),
 			);
 			return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
 		}
@@ -485,7 +556,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			this.#broker.deleteAuthCredentialsForProvider(provider, disabledCause);
 		} else {
 			// Use qualified provider name to isolate credentials by broker authority
-			this.#local.deleteAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), disabledCause);
+			this.#requireLocal().deleteAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), disabledCause);
 			this.#returnToBrokerIfEmpty(provider);
 		}
 	}
@@ -497,6 +568,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null {
 		if (this.#isLocalPresentationCache(key)) {
+			if (!this.#local) return this.#broker.getCache(key);
 			return this.#local.getCache(`${this.#brokerAuthority}:${key}`, options);
 		}
 		return this.#broker.getCache(key);
@@ -504,6 +576,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	setCache(key: string, value: string, expiresAtSec: number): void {
 		if (this.#isLocalPresentationCache(key)) {
+			if (!this.#local) {
+				this.#broker.setCache(key, value, expiresAtSec);
+				return;
+			}
 			this.#local.setCache(`${this.#brokerAuthority}:${key}`, value, expiresAtSec);
 			return;
 		}
@@ -532,13 +608,13 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	deleteCachePrefix(prefix?: string): void {
 		if (prefix !== undefined) {
-			this.#local.deleteCachePrefix(`${this.#brokerAuthority}:${prefix}`);
+			if (this.#local) this.#local.deleteCachePrefix(`${this.#brokerAuthority}:${prefix}`);
 			this.#broker.deleteCachePrefix?.(prefix);
 		}
 	}
 
 	cleanExpiredCache(): void {
-		this.#local.cleanExpiredCache();
+		this.#local?.cleanExpiredCache();
 		this.#broker.cleanExpiredCache();
 	}
 
@@ -551,7 +627,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (provider !== undefined) {
 			if (this.#localProviders.has(provider)) {
 				// Use qualified provider name to isolate credentials by broker authority
-				const records = this.#local.listCredentialInventory(this.#qualifyLocalProvider(provider));
+				const records = this.#requireLocal().listCredentialInventory(this.#qualifyLocalProvider(provider));
 				return records.map(record => ({
 					...record,
 					id: -record.id,
@@ -565,7 +641,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			.filter(record => !this.#localProviders.has(record.provider));
 		for (const local of this.#localProviders) {
 			// Use qualified provider name to isolate credentials by broker authority
-			const localRecords = this.#local.listCredentialInventory(this.#qualifyLocalProvider(local));
+			const localRecords = this.#requireLocal().listCredentialInventory(this.#qualifyLocalProvider(local));
 			for (const record of localRecords) {
 				records.push({ ...record, id: -record.id, provider: local });
 			}
@@ -579,7 +655,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (provider !== undefined) {
 			if (this.#localProviders.has(provider)) {
 				// Use qualified provider name to isolate credentials by broker authority
-				const targets = this.#local.listCredentialRemovalTargets(this.#qualifyLocalProvider(provider));
+				const targets = this.#requireLocal().listCredentialRemovalTargets(this.#qualifyLocalProvider(provider));
 				return targets.map(target => ({
 					...target,
 					id: -target.id,
@@ -591,7 +667,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		const targets: import("../auth-storage").CredentialRemovalTarget[] = [];
 		for (const local of this.#localProviders) {
 			// Use qualified provider name to isolate credentials by broker authority
-			const localTargets = this.#local.listCredentialRemovalTargets(this.#qualifyLocalProvider(local));
+			const localTargets = this.#requireLocal().listCredentialRemovalTargets(this.#qualifyLocalProvider(local));
 			for (const target of localTargets) {
 				targets.push({ ...target, id: -target.id, provider: local });
 			}
@@ -617,7 +693,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			provider: this.#qualifyLocalProvider(provider),
 		}));
 		// Use qualified provider name to isolate credentials by broker authority
-		const result = this.#local.removeAuthCredentialsHard(this.#qualifyLocalProvider(provider), localTargets);
+		const result = this.#requireLocal().removeAuthCredentialsHard(this.#qualifyLocalProvider(provider), localTargets);
 		// Translate the result IDs back to the hybrid namespace (negate them)
 		if (result.kind === "removed") {
 			this.#returnToBrokerIfEmpty(provider);
@@ -679,7 +755,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		// Lease operations only apply to local credentials; broker handles locking server-side
 		if (isLocalId(credentialId)) {
 			// Translate hybrid ID (negative) to SQLite ID (positive)
-			const claim = this.#local.claimOAuthRefreshLease?.(
+			const claim = this.#requireLocal().claimOAuthRefreshLease?.(
 				-credentialId,
 				expectedRefresh,
 				force,
@@ -709,7 +785,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (isLocalId(lease.credentialId)) {
 			// Translate hybrid lease credentialId back to SQLite form (positive)
 			const sqliteLease = { ...lease, credentialId: -lease.credentialId };
-			return this.#local.completeOAuthRefreshLease?.(sqliteLease, credential) ?? false;
+			return this.#requireLocal().completeOAuthRefreshLease?.(sqliteLease, credential) ?? false;
 		}
 		// Broker credentials do not use local leases
 		return false;
@@ -720,7 +796,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (isLocalId(lease.credentialId)) {
 			// Translate hybrid lease credentialId back to SQLite form (positive)
 			const sqliteLease = { ...lease, credentialId: -lease.credentialId };
-			this.#local.releaseOAuthRefreshLease?.(sqliteLease);
+			this.#requireLocal().releaseOAuthRefreshLease?.(sqliteLease);
 		}
 		// Broker credentials do not use local leases, nothing to release
 	}
@@ -736,9 +812,13 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (isLocalId(credentialId)) {
 			return this.#disableLocalCredential(credentialId, () => {
 				if (expectedRevision !== undefined) {
-					return this.#local.tryDisableAuthCredentialIfRevision(-credentialId, expectedRevision, disabledCause);
+					return this.#requireLocal().tryDisableAuthCredentialIfRevision(
+						-credentialId,
+						expectedRevision,
+						disabledCause,
+					);
 				}
-				this.#local.deleteAuthCredential(-credentialId, disabledCause);
+				this.#requireLocal().deleteAuthCredential(-credentialId, disabledCause);
 				return true;
 			});
 		}
@@ -799,7 +879,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		// Revision-based disable only applies to local credentials; broker uses snapshot authority
 		if (isLocalId(id)) {
 			return this.#disableLocalCredential(id, () =>
-				this.#local.tryDisableAuthCredentialIfRevision(-id, expectedRevision, disabledCause),
+				this.#requireLocal().tryDisableAuthCredentialIfRevision(-id, expectedRevision, disabledCause),
 			);
 		}
 		// Broker credentials cannot be revision-disabled locally
@@ -822,10 +902,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		});
 		const authority = this.#brokerAuthority;
 		if (!authority) return persist(this.#qualifyLocalProvider(provider));
-		const result = this.#local.withWriteLock(() => {
-			this.#local.markBrokerLocalProvider(authority, provider);
+		const result = this.#requireLocal().withWriteLock(() => {
+			this.#requireLocal().markBrokerLocalProvider(authority, provider);
 			const persisted = persist(this.#qualifyLocalProvider(provider));
-			for (const id of unservedIds) this.#local.writePendingRevocation(authority, provider, id);
+			for (const id of unservedIds) this.#requireLocal().writePendingRevocation(authority, provider, id);
 			this.#completeIntent(provider);
 			return persisted;
 		});
@@ -836,7 +916,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	/** Disable and routing cleanup share a lock with concurrent fallback writes. */
 	#disableLocalCredential(id: number, disable: () => boolean): boolean {
-		return this.#local.withWriteLock(() => {
+		return this.#requireLocal().withWriteLock(() => {
 			const row = this.listCredentialInventory().find(row => row.id === id && !row.disabled);
 			if (!row) return false;
 			this.#assertNoUnresolvedIntent(row.provider);
@@ -851,11 +931,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	#returnToBrokerIfEmpty(provider: string): void {
 		this.#assertNoUnresolvedIntent(provider);
 		this.#assertNoPendingRevocations(provider);
-		if (!this.#brokerAuthority) return;
+		if (!this.#brokerAuthority || !this.#local) return;
 		// P3: Check if rows remain and unmark provider atomically in one transaction.
 		// This prevents a race where another instance writes a credential after we check
 		// but before we delete the marker, leaving fresh instances routing to broker instead of local.
-		const stillHasRows = this.#local.unmarkBrokerLocalProviderIfEmpty?.(
+		const stillHasRows = this.#requireLocal().unmarkBrokerLocalProviderIfEmpty?.(
 			this.#brokerAuthority,
 			provider,
 			this.#qualifyLocalProvider(provider),
@@ -879,7 +959,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#assertNoPendingRevocations(provider: string): void {
-		if (this.#brokerAuthority) {
+		if (this.#brokerAuthority && this.#local) {
 			const pending = this.#local.listPendingRevocations(this.#brokerAuthority);
 			const pendingForProvider = pending.filter(p => p.provider === provider);
 			if (pendingForProvider.length > 0) {
