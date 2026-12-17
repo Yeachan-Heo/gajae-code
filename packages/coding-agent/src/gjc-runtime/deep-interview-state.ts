@@ -407,12 +407,20 @@ export function mergeDeepInterviewEnvelope(
 
 	const merged: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(normalizedExisting)) {
-		if (key !== "state") merged[key] = value;
+		if (key !== "state" && key !== "interview_generation") merged[key] = value;
 	}
 	for (const [key, value] of Object.entries(normalizedIncoming)) {
-		if (key === "state") continue;
+		if (key === "state" || key === "interview_generation") continue;
 		if (value === null) delete merged[key];
 		else merged[key] = value;
+	}
+	// The interview generation is runtime-owned: an incremental write must not
+	// alter the post-Other guard discriminator, only --replace advances it.
+	if (
+		Object.hasOwn(normalizedExisting, "interview_generation") ||
+		Object.hasOwn(normalizedIncoming, "interview_generation")
+	) {
+		merged.interview_generation = deepInterviewGeneration(normalizedExisting);
 	}
 
 	const mergedState: Record<string, unknown> = { ...existingState };

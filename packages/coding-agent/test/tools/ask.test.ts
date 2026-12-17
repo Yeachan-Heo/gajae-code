@@ -2279,6 +2279,105 @@ describe("AskTool custom input", () => {
 		expect(select).toHaveBeenCalledTimes(2);
 	});
 
+	it("keeps the post-Other guard across a generic incremental state write that supplies a new generation", async () => {
+		const cwd = askFixture.path("incremental-generation");
+		await fs.mkdir(cwd, { recursive: true });
+		const sessionId = "incremental-generation-session";
+		const seeded = await stateRuntime.runNativeStateCommand(
+			[
+				"write",
+				"--session-id",
+				sessionId,
+				"--mode",
+				"deep-interview",
+				"--replace",
+				"--input",
+				JSON.stringify({ state: { initial_idea: "first interview" } }),
+			],
+			cwd,
+		);
+		expect(seeded.status).toBe(0);
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const select = vi.fn(async (_prompt: string, options: string[]) =>
+			options.find(option => option.includes("Other")),
+		);
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const params = {
+			questions: [
+				{
+					id: "q",
+					question,
+					options: [{ label: "Budget" }, { label: "Timeline" }],
+					deepInterview: deepInterviewMeta(),
+				},
+			],
+		};
+		expect((await tool.execute("first", params, undefined, undefined, context)).details?.customInput).toBe(
+			"Budget is fixed.",
+		);
+		const written = await stateRuntime.runNativeStateCommand(
+			[
+				"write",
+				"--session-id",
+				sessionId,
+				"--mode",
+				"deep-interview",
+				"--input",
+				JSON.stringify({ interview_generation: 99, state: { initial_idea: "incremental" } }),
+			],
+			cwd,
+		);
+		expect(written.status).toBe(0);
+		await expect(tool.execute("retry", params, undefined, undefined, context)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("keys the headless post-Other guard on the prompt published to the workflow gate", async () => {
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			emitGate: vi.fn(async (gate: OpenGateInput) => {
+				const prompt = typeof gate.context?.prompt === "string" ? gate.context.prompt : "";
+				return prompt.includes("$100")
+					? { selected: [], other: true, custom: "Raise the product cap to $200." }
+					: { selected: ["Budget"], other: false };
+			}),
+		};
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getWorkflowGateEmitter: () => gateEmitter,
+			} as Partial<ToolSession>),
+		);
+		const context = { hasUI: false, abort: () => {} } as unknown as AgentToolContext;
+		const ask = (id: string, question: string) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question,
+							options: [{ label: "Budget" }, { label: "Timeline" }],
+							deepInterview: deepInterviewMeta(),
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		const question =
+			"Budget cap is $100.\n\nRound 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		expect((await ask("first", question)).details?.customInput).toBe("Raise the product cap to $200.");
+		const corrected = await ask("corrected", question.replace("$100", "$200"));
+		expect(corrected.details?.selectedOptions).toEqual(["Budget"]);
+		expect(gateEmitter.emitGate).toHaveBeenCalledTimes(2);
+		await expect(ask("repeat-original", question)).rejects.toThrow("Other");
+		expect(gateEmitter.emitGate).toHaveBeenCalledTimes(2);
+	});
+
 	it("allows the same interview decision after a generic state replacement", async () => {
 		const cwd = askFixture.path("replace-generation");
 		await fs.mkdir(cwd, { recursive: true });

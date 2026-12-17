@@ -1009,6 +1009,28 @@ function normalizeInterviewOptionLabel(
 	return normalized.slice(0, suffix.index).trimEnd();
 }
 
+/**
+ * Normalize a raw deep-interview prompt as published to a headless workflow
+ * gate: keep all reader-visible text (including lines before the Round header),
+ * but ignore blank-line formatting and the scoring metadata that is not part of
+ * the pending decision identity.
+ */
+function normalizeInterviewGatePrompt(prompt: string): string {
+	return prompt
+		.replaceAll("\r\n", "\n")
+		.split("\n")
+		.map(line => line.trimEnd())
+		.filter(line => line.trim().length > 0)
+		.map(line =>
+			line.replace(
+				/^(\s*Round\s+\d+\s*\|.*?\bAmbiguity:\s*)\d+(?:\.\d+)?(\s*[%％])?/i,
+				(_match, prefix: string, percent: string | undefined) => `${prefix}<ambiguity>${percent ?? ""}`,
+			),
+		)
+		.join("\n")
+		.trim();
+}
+
 async function readDeepInterviewGuardScope(
 	cwd: string,
 	sessionId: string | null | undefined,
@@ -2124,11 +2146,17 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				const selectorLabels = numberOptionLabels(q.options.map(o => o.label));
 				const standingExitScorePercent = interviewStandingExitScorePercent(q);
 				const guardScope = await readDeepInterviewGuardScope(this.session.cwd, sessionId);
+				// Key on the prompt the selected answer path publishes: the interactive/
+				// remote selector renders the parsed decision prompt, while the headless
+				// workflow gate publishes the raw question (including any lead-in text).
+				const guardPrompt = shouldUseWorkflowGate()
+					? normalizeInterviewGatePrompt(q.question)
+					: (formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim();
 				interviewKey = JSON.stringify([
 					sessionId,
 					guardScope.stateRoot,
 					guardScope.generation,
-					(formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim(),
+					guardPrompt,
 					q.multi === true,
 					selectorLabels.map((label, index) =>
 						normalizeInterviewOptionLabel(label, index, selectorLabels.length, standingExitScorePercent),
