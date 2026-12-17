@@ -16,7 +16,9 @@
  * });
  * ```
  */
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import * as fsSync from "node:fs";
 import { logger } from "@gajae-code/utils";
 import type {
 	AuthCredential,
@@ -49,6 +51,26 @@ function legacyLocalCredentialError(legacyProviders: readonly string[]): Error {
 	);
 }
 
+const BROKER_RECOVERY_TABLES = [
+	"auth_broker_local_providers",
+	"auth_broker_pending_revocations",
+	"auth_broker_fallback_intents",
+] as const;
+
+function hasBrokerRecoveryState(db: Database): boolean {
+	const tables = new Set(
+		db
+			.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.all()
+			.map(row => row.name),
+	);
+	for (const table of BROKER_RECOVERY_TABLES) {
+		if (!tables.has(table)) continue;
+		if (db.query(`SELECT 1 AS present FROM "${table}" LIMIT 1`).get()) return true;
+	}
+	return false;
+}
+
 /**
  * {@link AuthCredentialStore} over a broker store plus the local SQLite store,
  * split by provider. Local providers (those `local` lists in
@@ -76,6 +98,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	readonly #brokerAuthority: string | undefined;
 	#localProviders: Set<string>;
 	readonly #intentOwners = new Map<string, string>();
+	#lazyProbeSignature: string | undefined;
 	#closed = false;
 
 	constructor(opts: HybridAuthCredentialStoreOptions) {
@@ -100,7 +123,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			// Read authoritative routing from database; this will propagate errors if the database is inaccessible
 			this.#localProviders = new Set(opts.local.listBrokerLocalProviders(this.#brokerAuthority));
 		} else {
-			// Discovery already verified no local recovery state exists; open lazily only before writes.
+			// Discovery already verified no local recovery state exists; open lazily before writes
+			// or before reads observe recovery state committed by another process.
 			this.#localProviders = new Set();
 		}
 	}
@@ -112,6 +136,88 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		return this.#local;
 	}
 
+	#openLocalSync(): SqliteAuthCredentialStore {
+		if (!this.#localPath) throw new Error("Missing local credential store path");
+		const db = new Database(this.#localPath);
+		try {
+			return new SqliteAuthCredentialStore(db);
+		} catch (error) {
+			db.close();
+			throw error;
+		}
+	}
+
+	/**
+	 * Lazy broker-only stores are probed read-only until recovery state exists so a
+	 * read-only agent directory never needs a writable database. Another process can
+	 * commit a fallback marker at any time, so reads must probe committed state before
+	 * answering from an empty provider set.
+	 */
+	#probeLazyLocalState(): void {
+		if (this.#local || !this.#localPath) return;
+		const dbStat = fsSync.statSync(this.#localPath, { throwIfNoEntry: false });
+		if (!dbStat) {
+			this.#lazyProbeSignature = undefined;
+			return;
+		}
+		if (!dbStat.isFile()) {
+			throw new Error(`Local auth database path is not a regular file: ${this.#localPath}`);
+		}
+		const walPath = `${this.#localPath}-wal`;
+		const shmPath = `${this.#localPath}-shm`;
+		const walStat = fsSync.statSync(walPath, { throwIfNoEntry: false });
+		const shmStat = fsSync.statSync(shmPath, { throwIfNoEntry: false });
+		const signature = `${dbStat.size}:${dbStat.mtimeMs}:${walStat?.size ?? 0}:${walStat?.mtimeMs ?? 0}`;
+		if (signature === this.#lazyProbeSignature) return;
+
+		const journalStat = fsSync.statSync(`${this.#localPath}-journal`, { throwIfNoEntry: false });
+		if ((journalStat?.size ?? 0) > 0) {
+			throw new Error(
+				"Local auth database has an uncheckpointed journal file; refusing to guess broker recovery state",
+			);
+		}
+		let db: Database;
+		if ((walStat?.size ?? 0) > 0) {
+			if ((shmStat?.size ?? 0) === 0) {
+				throw new Error(
+					"Local auth database has WAL frames without shared-memory state; cannot safely inspect broker recovery state",
+				);
+			}
+			db = new Database(this.#localPath, { readonly: true });
+		} else {
+			const bytes = fsSync.readFileSync(this.#localPath);
+			if (bytes.length === 0) {
+				this.#lazyProbeSignature = signature;
+				return;
+			}
+			if (bytes.length < 100 || bytes.subarray(0, 16).toString("latin1") !== "SQLite format 3\u0000") {
+				throw new Error(`Local auth database is not a valid SQLite database: ${this.#localPath}`);
+			}
+			const copy = Buffer.from(bytes);
+			if (copy[18] === 2) copy[18] = 1;
+			if (copy[19] === 2) copy[19] = 1;
+			db = Database.deserialize(copy, { readonly: true });
+		}
+		let hasRecoveryState: boolean;
+		try {
+			hasRecoveryState = hasBrokerRecoveryState(db);
+		} finally {
+			db.close();
+		}
+		if (!hasRecoveryState) {
+			this.#lazyProbeSignature = signature;
+			return;
+		}
+
+		const local = this.#openLocalSync();
+		const legacyProviders = local.listBrokerLocalProviders("legacy-default");
+		if (legacyProviders.length > 0) {
+			local.close();
+			throw legacyLocalCredentialError(legacyProviders);
+		}
+		this.#local = local;
+	}
+
 	/** Open the local store writable before any fallback or recovery write. */
 	async #ensureLocalWritable(): Promise<SqliteAuthCredentialStore> {
 		if (this.#local) return this.#local;
@@ -121,6 +227,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				if (this.#closed) {
 					local.close();
 					throw new Error("Hybrid credential store is closed");
+				}
+				if (this.#local) {
+					local.close();
+					return this.#local;
 				}
 				const legacyProviders = local.listBrokerLocalProviders("legacy-default");
 				if (legacyProviders.length > 0) {
@@ -142,8 +252,11 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	/** Re-read authoritative routing from the database rather than using the constructor-time cache. */
 	#refreshLocalProviders(): void {
 		if (!this.#local) {
-			this.#localProviders = new Set();
-			return;
+			this.#probeLazyLocalState();
+			if (!this.#local) {
+				this.#localProviders = new Set();
+				return;
+			}
 		}
 		this.#localProviders = new Set(this.#local.listBrokerLocalProviders(this.#brokerAuthority));
 	}
@@ -163,6 +276,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	/** Marker inspection and local writes share the last-credential removal transaction lock. */
 	#writeLocal<T>(provider: string, write: (qualified: string) => T): T | undefined {
+		if (!this.#local) this.#refreshLocalProviders();
 		if (!this.#local) return undefined;
 		return this.#local.withWriteLock(() => {
 			this.#refreshLocalProviders();
@@ -210,14 +324,18 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	/** Report unresolved revocations; the current protocol cannot safely retry them by ID. */
 	async retryPendingRevocations(): Promise<void> {
-		if (!this.#brokerAuthority || !this.#local) return;
+		if (!this.#brokerAuthority) return;
+		this.#refreshLocalProviders();
+		if (!this.#local) return;
 		const pending = this.#local.listPendingRevocations(this.#brokerAuthority);
 		if (pending.length > 0) this.#reportUnresolvedRevocations(pending.length);
 	}
 
 	/** A snapshot cannot prove an interrupted upload did not create hidden broker rows. */
 	#assertNoUnresolvedIntent(provider?: string, allowInFlight = false): void {
-		if (!this.#brokerAuthority || !this.#local) return;
+		if (!this.#brokerAuthority) return;
+		this.#refreshLocalProviders();
+		if (!this.#local) return;
 		const local = this.#local;
 		const intent = local
 			.listFallbackIntents(this.#brokerAuthority)

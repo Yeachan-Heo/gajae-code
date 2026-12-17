@@ -737,4 +737,132 @@ describe("PR 7930 public routing regressions", () => {
 			testRemote.close();
 		}
 	});
+
+	test("R17 unchanged provider row cannot confirm a disabled upload target", async () => {
+		const existing = { type: "api_key" as const, key: "existing-key" };
+		const incoming = { type: "api_key" as const, key: "incoming-key" };
+		await brokerStorage.set("openai", existing);
+		const originalUpload = remote.client.uploadCredential.bind(remote.client);
+		let disabledId: number | undefined;
+		const upload = spyOn(remote.client, "uploadCredential").mockImplementation(async (...args) => {
+			const receipt = await originalUpload(...args);
+			const target = receipt.entries.find(
+				entry => entry.credential.type === "api_key" && entry.credential.key === incoming.key,
+			);
+			if (!target) throw new Error("missing upload target in receipt");
+			disabledId = target.id;
+			brokerStorage.disableCredentialById(target.id, "revoked before readback");
+			return receipt;
+		});
+		try {
+			const store = hybrid();
+			const rows = await store.upsertAuthCredentialRemote("openai", incoming);
+			if (disabledId === undefined) throw new Error("missing disabled upload target");
+			expect(rows.map(row => row.credential)).toEqual([incoming]);
+			expect(rows[0]?.id).toBeLessThan(0);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual(["openai"]);
+			expect(local.listPendingRevocations(AUTHORITY)).toEqual([
+				{ provider: "openai", brokerCredentialId: disabledId },
+			]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+			expect(brokerStorage.getAll().openai).toEqual(existing);
+		} finally {
+			upload.mockRestore();
+		}
+	});
+
+	test("R17 receipt without the intended target preserves the upload intent", async () => {
+		const existing = { type: "api_key" as const, key: "existing-key" };
+		const incoming = { type: "api_key" as const, key: "incoming-key" };
+		await brokerStorage.set("openai", existing);
+		const originalUpload = remote.client.uploadCredential.bind(remote.client);
+		const upload = spyOn(remote.client, "uploadCredential").mockImplementation(async (...args) => {
+			const receipt = await originalUpload(...args);
+			return {
+				...receipt,
+				entries: receipt.entries.filter(
+					entry => !(entry.credential.type === "api_key" && entry.credential.key === incoming.key),
+				),
+			};
+		});
+		try {
+			const store = hybrid();
+			await expect(store.upsertAuthCredentialRemote("openai", incoming)).rejects.toBeInstanceOf(
+				AuthBrokerReceiptAuthorityError,
+			);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:openai`)).toEqual([]);
+		} finally {
+			upload.mockRestore();
+		}
+	});
+
+	test("R17 upsert broker restart before readback preserves the upload intent", async () => {
+		const originalUpload = remote.client.uploadCredential.bind(remote.client);
+		let uploadedId: number | undefined;
+		const upload = spyOn(remote.client, "uploadCredential").mockImplementation(async (...args) => {
+			const receipt = await originalUpload(...args);
+			uploadedId = receipt.entries[0]?.id;
+			const url = new URL(server.url);
+			await server.close();
+			brokerStorage.close();
+			brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+			await brokerStorage.set("openai", { type: "api_key", key: "unrelated-restart" });
+			const expiresAtSec = Math.floor(Date.now() / 1000) + 3_600;
+			for (let i = 0; i < 5; i++)
+				brokerStorage.allocateMonotonicSequence("auth-broker:epoch-sequence", expiresAtSec);
+			server = startAuthBroker({
+				storage: brokerStorage,
+				bind: `${url.hostname}:${url.port}`,
+				bearerTokens: ["token"],
+				disableRefresher: true,
+			});
+			return receipt;
+		});
+		try {
+			const store = hybrid();
+			await expect(
+				store.upsertAuthCredentialRemote("openai", { type: "api_key", key: "gone" }),
+			).rejects.toBeInstanceOf(AuthBrokerReceiptAuthorityError);
+			if (uploadedId === undefined) throw new Error("missing uploaded credential id");
+			expect(brokerStorage.listCredentialInventory("openai")[0]?.id).toBe(uploadedId);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:openai`)).toEqual([]);
+		} finally {
+			upload.mockRestore();
+		}
+	});
+
+	test("R17 lazy broker-only store observes fallback committed by another process", async () => {
+		const dbPath = path.join(dir, "agent.db");
+		const lazy = new HybridAuthCredentialStore({
+			broker: remote,
+			localPath: dbPath,
+			brokerAuthority: AUTHORITY,
+		});
+		try {
+			expect(lazy.listAuthCredentials("openai")).toEqual([]);
+			expect(lazy.listCredentialInventory()).toEqual([]);
+			local.markBrokerLocalProvider(AUTHORITY, "openai");
+			local.upsertAuthCredentialForProvider(`${AUTHORITY}:openai`, credential);
+			const rows = lazy.listAuthCredentials("openai");
+			expect(rows.map(row => row.credential)).toEqual([credential]);
+			expect(rows[0]?.id).toBeLessThan(0);
+			expect(lazy.listCredentialInventory("openai").map(row => row.provider)).toEqual(["openai"]);
+			const storage = new AuthStorage(lazy);
+			await storage.reload();
+			expect(storage.getAll().openai).toEqual(credential);
+			const updated = { type: "api_key" as const, key: "updated-local-key" };
+			await lazy.upsertAuthCredentialRemote("openai", updated);
+			expect(brokerStorage.listCredentialInventory("openai")).toEqual([]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:openai`).map(row => row.credential)).toEqual([
+				credential,
+				updated,
+			]);
+		} finally {
+			lazy.close();
+		}
+	});
 });
