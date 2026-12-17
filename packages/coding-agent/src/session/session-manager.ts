@@ -320,6 +320,7 @@ import type {
 	ManagedSessionSecurityContext,
 	SessionStorage,
 	SessionStorageBufferedWriter,
+	SessionStorageExactReplacementExpectation,
 	SessionStorageExclusiveLock,
 	SessionStorageSecurityContext,
 	SessionStorageWriter,
@@ -7354,6 +7355,10 @@ class NdjsonFileWriter {
 		return this.#writer.lastWriteBaseStat?.();
 	}
 
+	lastWriteStat(): SessionStorageStat | undefined {
+		return this.#writer.lastWriteStat?.();
+	}
+
 	/** Flush all buffered data to disk. Waits for all queued writes. */
 	async flush(): Promise<void> {
 		if (this.#closed) return;
@@ -8159,6 +8164,10 @@ interface SessionManagerStateSnapshot {
 	ensuredOnDisk: boolean;
 	needsFullRewriteOnNextPersist: boolean;
 	migrationOnly: boolean;
+	plainDiskFullRepairPending: boolean;
+	plainDiskFullRepairExpected:
+		| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined }
+		| undefined;
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
 	adoptedArtifactManager: ArtifactManager | null;
@@ -9414,6 +9423,14 @@ export class SessionManager {
 		snapshot.managedPersistExpectedIdentity = snapshot.managedPersistExpectedIdentity
 			? { ...snapshot.managedPersistExpectedIdentity }
 			: undefined;
+		snapshot.plainDiskFullRepairExpected = snapshot.plainDiskFullRepairExpected
+			? {
+					sessionFile: snapshot.plainDiskFullRepairExpected.sessionFile,
+					stat: snapshot.plainDiskFullRepairExpected.stat
+						? { ...snapshot.plainDiskFullRepairExpected.stat }
+						: undefined,
+				}
+			: undefined;
 		const explicitPersistIdentity =
 			this.destination.kind === "explicit" &&
 			this.#storage instanceof FileSessionStorage &&
@@ -9514,6 +9531,8 @@ export class SessionManager {
 			snapshot.flushed !== issued.flushed ||
 			snapshot.ensuredOnDisk !== issued.ensuredOnDisk ||
 			snapshot.needsFullRewriteOnNextPersist !== issued.needsFullRewriteOnNextPersist ||
+			snapshot.plainDiskFullRepairPending !== issued.plainDiskFullRepairPending ||
+			!util.isDeepStrictEqual(snapshot.plainDiskFullRepairExpected, issued.plainDiskFullRepairExpected) ||
 			!util.isDeepStrictEqual(snapshot.managedPersistExpectedIdentity, issued.managedPersistExpectedIdentity) ||
 			!util.isDeepStrictEqual(snapshot.fileEntries, issued.fileEntries) ||
 			!util.isDeepStrictEqual(snapshot.materializedFileEntries, issued.materializedFileEntries)
@@ -9562,6 +9581,8 @@ export class SessionManager {
 				ensuredOnDisk: this.#ensuredOnDisk,
 				needsFullRewriteOnNextPersist: !!this.#needsFullRewriteOnNextPersist,
 				migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
+				plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
+				plainDiskFullRepairExpected: this.#diskFullRepairExpected,
 				managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 				fileEntries: [],
 				materializedFileEntries: [],
@@ -9684,6 +9705,20 @@ export class SessionManager {
 			this.#needsFullRewriteOnNextPersist = issued.migrationOnly
 				? "migration"
 				: issued.needsFullRewriteOnNextPersist;
+			this.#assertPlainRepairSnapshotCurrent(
+				issued.coldRestoreFile,
+				issued.plainDiskFullRepairPending,
+				issued.plainDiskFullRepairExpected,
+			);
+			this.#plainDiskFullRepairPending = issued.plainDiskFullRepairPending === true;
+			this.#diskFullRepairExpected = issued.plainDiskFullRepairExpected
+				? {
+						sessionFile: issued.plainDiskFullRepairExpected.sessionFile,
+						stat: issued.plainDiskFullRepairExpected.stat
+							? { ...issued.plainDiskFullRepairExpected.stat }
+							: undefined,
+					}
+				: undefined;
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
 			this.#lazyReopenAttempted = candidate.#lazyReopenAttempted;
@@ -9748,6 +9783,8 @@ export class SessionManager {
 			ensuredOnDisk: this.#ensuredOnDisk,
 			needsFullRewriteOnNextPersist: !!this.#needsFullRewriteOnNextPersist,
 			migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
+			plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
+			plainDiskFullRepairExpected: this.#diskFullRepairExpected,
 			managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 			fileEntries: this.#fileEntries.map(entry => (entry.type === "session" ? { ...entry } : entry)),
 			// Rollback snapshots must own resident data before another session reset disposes
@@ -9773,6 +9810,11 @@ export class SessionManager {
 				: undefined;
 		try {
 			const restoredIdentity = this.#assertSnapshotPersistenceIdentity(issued, managedTransition?.store);
+			this.#assertPlainRepairSnapshotCurrent(
+				issued.sessionFile,
+				issued.plainDiskFullRepairPending,
+				issued.plainDiskFullRepairExpected,
+			);
 			const restoredFileEntries = issued.materializedFileEntries.map(entry =>
 				entry.type === "session" ? { ...entry } : entry,
 			);
@@ -9810,6 +9852,15 @@ export class SessionManager {
 			this.#needsFullRewriteOnNextPersist = issued.migrationOnly
 				? "migration"
 				: issued.needsFullRewriteOnNextPersist;
+			this.#plainDiskFullRepairPending = issued.plainDiskFullRepairPending === true;
+			this.#diskFullRepairExpected = issued.plainDiskFullRepairExpected
+				? {
+						sessionFile: issued.plainDiskFullRepairExpected.sessionFile,
+						stat: issued.plainDiskFullRepairExpected.stat
+							? { ...issued.plainDiskFullRepairExpected.stat }
+							: undefined,
+					}
+				: undefined;
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
@@ -13823,6 +13874,21 @@ export class SessionManager {
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
 	}
+	/** Validate a restored plain repair fence against the transcript it names. */
+	#assertPlainRepairSnapshotCurrent(
+		sessionFile: string | undefined,
+		pending: boolean,
+		expected: { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined } | undefined,
+	): void {
+		if (!pending || !expected || !sessionFile || this.destination.kind === "managed") return;
+		if (path.resolve(expected.sessionFile) !== path.resolve(sessionFile)) return;
+		if (expected.stat === undefined) {
+			if (this.#storage.existsSync(sessionFile)) throw new SessionTranscriptChangedError(sessionFile);
+			return;
+		}
+		if (!sameSessionStorageStat(this.#storage.statSync(sessionFile), expected.stat))
+			throw new SessionTranscriptChangedError(sessionFile);
+	}
 	/** Remember the plain transcript that matches this manager's resident entries. */
 	#rememberPlainTranscriptStat(sessionFile: string | undefined = this.#sessionFile, stat?: SessionStorageStat): void {
 		if (this.destination.kind === "managed" || !sessionFile) return;
@@ -13850,7 +13916,10 @@ export class SessionManager {
 				: undefined;
 		const base = writer.lastWriteBaseStat();
 		if (!known || !base || !sameSessionStorageContentStat(base, known)) return;
-		const stat = writer.statSync();
+		// Promote only the descriptor captured while the append lock was still held; a stat
+		// taken after lock release could include a peer append that is not in resident entries.
+		const stat = writer.lastWriteStat();
+		if (!stat) return;
 		this.#rememberPlainTranscriptStat(sessionFile, stat);
 	}
 	#recordPersistError(err: unknown): Error {
@@ -18068,6 +18137,7 @@ export class SessionManager {
 				path.resolve(repair.sessionFile) === path.resolve(sessionFile) &&
 				repair.stat === undefined;
 			let writer: NdjsonFileWriter | undefined;
+			let tempConsumed = false;
 			try {
 				if (publishAbsent) {
 					const staged = this.#storage.openStagedWriter?.(sessionFile);
@@ -18092,8 +18162,27 @@ export class SessionManager {
 					}
 					writer.fsyncSync();
 					writer.closeSync();
-					const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
-					if (replacement.kind === "restored_previous") throw replacement.error;
+					if (repairLock?.expectation) {
+						// A plain repair rewrites the existing inode instead of replacing the pathname:
+						// writers that already hold that descriptor (including an older build without the
+						// stale-descriptor check) keep appending to the canonical transcript. The
+						// rewrite is conditional on the exact predecessor bytes after staging, so a
+						// writer in another lock namespace is never overwritten.
+						if (!this.#storage.replacePreservingIdentitySync)
+							throw new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable");
+						if (!this.#storage.replacePreservingIdentitySync(tempPath, sessionFile, repairLock.expectation))
+							throw new SessionTranscriptChangedError(sessionFile);
+						try {
+							this.#storage.unlinkSync(tempPath);
+						} catch {
+							// A leftover staging name is inert; the repair already committed in place.
+						}
+						tempConsumed = true;
+					} else {
+						const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
+						if (replacement.kind === "restored_previous") throw replacement.error;
+						tempConsumed = true;
+					}
 				}
 				this.#diskFullRepairExpected = undefined;
 				this.#plainDiskFullRepairPending = false;
@@ -18108,10 +18197,10 @@ export class SessionManager {
 				} catch {
 					// Best-effort cleanup of the temp writer's descriptor.
 				}
-				if (!publishAbsent) void this.#storage.unlink(tempPath).catch(() => {});
+				if (!publishAbsent && !tempConsumed) void this.#storage.unlink(tempPath).catch(() => {});
 				throw toError(err);
 			} finally {
-				repairLock?.releaseSync();
+				repairLock?.lock.releaseSync();
 			}
 		});
 		// The whole header is on disk now, including any patch still queued behind this rewrite.
@@ -18125,7 +18214,10 @@ export class SessionManager {
 	 * failed write left. Another writer may have appended once space returned; replacing its file
 	 * from this manager's entries would drop that record, so the repair fails closed instead.
 	 */
-	#lockDiskFullRepairSync(sessionFile: string): SessionStorageExclusiveLock {
+	#lockDiskFullRepairSync(sessionFile: string): {
+		lock: SessionStorageExclusiveLock;
+		expectation: SessionStorageExactReplacementExpectation | undefined;
+	} {
 		const repair = this.#diskFullRepairExpected;
 		// A repair must start from the transcript a failed operation left. Without that capture,
 		// or for a different file, another writer's append may already be in the transcript and
@@ -18138,15 +18230,37 @@ export class SessionManager {
 		try {
 			if (expected === undefined) {
 				if (this.#storage.existsSync(sessionFile)) throw new SessionTranscriptChangedError(sessionFile);
-			} else {
-				const current = this.#storage.statSync(sessionFile);
-				if (!sameSessionStorageStat(current, expected)) throw new SessionTranscriptChangedError(sessionFile);
+				return { lock, expectation: undefined };
 			}
+			const current = this.#storage.statSync(sessionFile);
+			if (!sameSessionStorageStat(current, expected)) throw new SessionTranscriptChangedError(sessionFile);
+			const sha256 = this.#hashPlainTranscriptForRepair(sessionFile, expected);
+			return { lock, expectation: { stat: expected, sha256 } };
 		} catch (error) {
 			lock.releaseSync();
 			throw error;
 		}
-		return lock;
+	}
+
+	#hashPlainTranscriptForRepair(sessionFile: string, expected: SessionStorageStat): string {
+		const hash = crypto.createHash("sha256");
+		const chunkSize = 1024 * 1024;
+		let offset = 0;
+		if (expected.size > 0) {
+			if (!this.#storage.readRangeSync)
+				throw new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable");
+			while (offset < expected.size) {
+				const length = Math.min(chunkSize, expected.size - offset);
+				const range = this.#storage.readRangeSync(sessionFile, offset, length);
+				if (range.bytes.byteLength !== length || !sameSessionStorageStat(range.stat, expected))
+					throw new SessionTranscriptChangedError(sessionFile);
+				hash.update(range.bytes);
+				offset += length;
+			}
+		}
+		if (!sameSessionStorageStat(this.#storage.statSync(sessionFile), expected))
+			throw new SessionTranscriptChangedError(sessionFile);
+		return hash.digest("hex");
 	}
 
 	async #writeBoundedDefaultModelSelection(
@@ -20933,8 +21047,10 @@ export class SessionManager {
 							return true;
 						}
 						markPersistenceStart();
-						for (const persistedRecord of persistedRecords) writer.writeSync(persistedRecord);
-						this.#rememberPlainTranscriptAfterAppend(sessionFile, writer);
+						for (const persistedRecord of persistedRecords) {
+							writer.writeSync(persistedRecord);
+							this.#rememberPlainTranscriptAfterAppend(sessionFile, writer);
+						}
 						persisted = true;
 						return true;
 					});

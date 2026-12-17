@@ -58,6 +58,15 @@ async function persistedContents(sessionFile: string): Promise<string[] | "torn"
 	);
 }
 
+function rawMessageRecord(content: string, timestamp = 10): string {
+	return `${JSON.stringify({
+		type: "message",
+		id: `raw-${content}`,
+		timestamp: new Date(timestamp * 1000).toISOString(),
+		message: { role: "user", content, timestamp: new Date(timestamp * 1000).toISOString() },
+	})}\n`;
+}
+
 /** Fail the plain writer's line containing `marker` after the kernel took its first bytes. */
 function tearLineOnFullDisk(marker: string): { mockRestore(): void } {
 	const realWriteSync = fs.writeSync;
@@ -439,7 +448,7 @@ describe("SessionManager disk-full recovery", () => {
 		}
 	});
 
-	it("rejects a stale plain writer after another manager repairs the transcript", async () => {
+	it("keeps an open plain writer bound to the transcript after another manager repairs it", async () => {
 		const creator = await fileSession();
 		const sessionFile = await onDisk(creator);
 		await creator.close();
@@ -474,17 +483,178 @@ describe("SessionManager disk-full recovery", () => {
 				await manager.flush();
 				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free"]);
 
-				// The other manager still holds a descriptor to the replaced inode; its append
-				// must fail instead of silently succeeding into the detached file.
-				expect(() => other.appendMessage({ role: "user", content: "late-other", timestamp: 5 })).toThrow(
-					"session_transcript_descriptor_stale",
-				);
-				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free"]);
+				// Repair rewrote the existing inode, so the other manager's open descriptor still
+				// names the canonical transcript and its append remains visible.
+				other.appendMessage({ role: "user", content: "late-other", timestamp: 5 });
+				await other.flush();
+				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free", "late-other"]);
 			} finally {
 				await manager.close().catch(() => {});
 			}
 		} finally {
 			await other.close().catch(() => {});
+		}
+	});
+
+	it("keeps a base-version open writer's append in the canonical transcript after repair", async () => {
+		const creator = await fileSession();
+		const sessionFile = await onDisk(creator);
+		await creator.close();
+		const manager = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		// A base-version writer has no stale-descriptor check; it simply appends through its
+		// already-open descriptor, as this raw append-only descriptor does.
+		const legacyFd = fs.openSync(sessionFile, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+		try {
+			const writeSpy = tearLineOnFullDisk("while-full");
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+			writeSpy.mockRestore();
+
+			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
+			await manager.flush();
+			expect(await persistedContents(sessionFile)).toEqual(["before", "after-free"]);
+
+			fs.writeSync(legacyFd, rawMessageRecord("late-legacy", 4));
+			expect(await persistedContents(sessionFile)).toEqual(["before", "after-free", "late-legacy"]);
+		} finally {
+			fs.closeSync(legacyFd);
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("does not adopt a peer append after the append lock releases as the repair identity", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const realAcquire = FileSessionStorage.prototype.acquireExclusiveLockSync;
+		let phase: "inject" | "fail" | "normal" = "inject";
+		vi.spyOn(FileSessionStorage.prototype, "acquireExclusiveLockSync").mockImplementation(function (
+			this: FileSessionStorage,
+			...args: Parameters<FileSessionStorage["acquireExclusiveLockSync"]>
+		) {
+			if (phase === "fail") {
+				phase = "normal";
+				throw diskFullError("ENOSPC");
+			}
+			const lock = realAcquire.call(this, ...args);
+			if (!lock || phase !== "inject") return lock;
+			const release = lock.releaseSync.bind(lock);
+			let released = false;
+			return {
+				releaseSync() {
+					release();
+					if (released) return;
+					released = true;
+					phase = "normal";
+					// A peer lands in the gap after the lock is released but before the manager
+					// would otherwise sample its descriptor stat.
+					fs.appendFileSync(sessionFile, rawMessageRecord("peer-after-unlock", 3));
+				},
+			};
+		});
+		try {
+			manager.appendMessage({ role: "user", content: "own", timestamp: 2 });
+			expect(await persistedContents(sessionFile)).toEqual(["before", "own", "peer-after-unlock"]);
+
+			phase = "fail";
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 4 })).toThrow("ENOSPC");
+
+			let failure: unknown;
+			try {
+				manager.appendMessage({ role: "user", content: "after-free", timestamp: 5 });
+				await manager.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("peer-after-unlock");
+		} finally {
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("transfers the plain repair fence across snapshot restore", async () => {
+		const source = await fileSession();
+		const sessionFile = await onDisk(source);
+		const realAcquire = FileSessionStorage.prototype.acquireExclusiveLockSync;
+		let failLock = true;
+		vi.spyOn(FileSessionStorage.prototype, "acquireExclusiveLockSync").mockImplementation(function (
+			this: FileSessionStorage,
+			...args: Parameters<FileSessionStorage["acquireExclusiveLockSync"]>
+		) {
+			if (failLock) {
+				failLock = false;
+				throw diskFullError("ENOSPC");
+			}
+			return realAcquire.call(this, ...args);
+		});
+		expect(() => source.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		const snapshot = source.captureState();
+		const target = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		try {
+			target.restoreState(snapshot);
+			fs.appendFileSync(sessionFile, rawMessageRecord("peer-after-restore", 3));
+
+			let failure: unknown;
+			try {
+				target.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await target.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("peer-after-restore");
+			expect(await Bun.file(sessionFile).text()).not.toContain("after-free");
+		} finally {
+			await target.close().catch(() => {});
+			await source.close().catch(() => {});
+		}
+	});
+
+	it("refuses a plain repair when another runtime appends while staging", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+		const sessionIno = fs.statSync(sessionFile, { bigint: true }).ino;
+		const realFsyncSync = fs.fsyncSync;
+		let injected = false;
+		const fsyncSpy = vi.spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+			if (!injected && fs.fstatSync(fd, { bigint: true }).ino !== sessionIno) {
+				injected = true;
+				// A writer using another lock namespace (Windows vs WSL) is not excluded by this
+				// process's append lock and lands while the replacement is being staged.
+				fs.appendFileSync(sessionFile, rawMessageRecord("foreign-during-staging", 3));
+			}
+			return realFsyncSync(fd);
+		});
+		try {
+			let failure: unknown;
+			try {
+				manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await manager.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("foreign-during-staging");
+			expect(await Bun.file(sessionFile).text()).not.toContain("after-free");
+		} finally {
+			fsyncSpy.mockRestore();
+			await manager.close().catch(() => {});
 		}
 	});
 
