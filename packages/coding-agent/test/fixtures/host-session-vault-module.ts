@@ -7,15 +7,21 @@ import { FileSessionStorage, type SessionStorage } from "../../src/session/sessi
  * filesystem inventory cannot find it. It is shared by processes through the two env vars.
  */
 export function createSessionStorage(): SessionStorage {
-	const logicalRoot = process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
-	const vault = process.env.GJC_TEST_VAULT_DIR;
-	if (!logicalRoot || !vault) throw new Error("vault env is not set");
+	const vaultEnv = () => {
+		const logicalRoot = process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
+		const vault = process.env.GJC_TEST_VAULT_DIR;
+		if (!logicalRoot || !vault) throw new Error("vault env is not set");
+		return { logicalRoot, vault };
+	};
+	vaultEnv();
 	const inner = new FileSessionStorage();
 	const toPhysical = (value: string) => {
+		const { logicalRoot, vault } = vaultEnv();
 		const relative = path.relative(logicalRoot, value);
 		return relative.startsWith("..") || path.isAbsolute(relative) ? value : path.join(vault, relative);
 	};
 	const toLogical = (value: string) => {
+		const { logicalRoot, vault } = vaultEnv();
 		const relative = path.relative(vault, value);
 		return relative.startsWith("..") || path.isAbsolute(relative) ? value : path.join(logicalRoot, relative);
 	};

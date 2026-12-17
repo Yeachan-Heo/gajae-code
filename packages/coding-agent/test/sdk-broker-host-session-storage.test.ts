@@ -98,9 +98,11 @@ describe("broker session.resume with a host-supplied session store", () => {
 
 		// Nothing sits at the managed path or anywhere else in the workspace; the vault holds it.
 		await expect(fs.stat(sessionPath)).rejects.toThrow();
-		const files = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
-		expect(files.every(file => file.startsWith("vault"))).toBe(true);
-		const stored = files.filter(file => file.startsWith("vault"));
+		const files = (await fs.readdir(root, { recursive: true })).filter(
+			file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"),
+		);
+		expect(files.every(file => file.startsWith("vault/"))).toBe(true);
+		const stored = files.filter(file => file.startsWith("vault/"));
 		expect(stored.length).toBe(1);
 		expect(await fs.readFile(path.join(root, stored[0]!), "utf8")).toContain("vaulted hello");
 		expect(vault).toBe(path.join(root, "vault"));
@@ -183,9 +185,12 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect((await broker.handleRequest("session.close", { sessionId }, "vault-close")).ok).toBe(true);
 
 		// The host wrote through the vault; no plaintext transcript sits under the managed path.
-		const all = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
-		expect(all.length).toBeGreaterThan(0);
-		expect(all.every(file => file.startsWith("vault"))).toBe(true);
+		// Broker bookkeeping lives under agent/sdk and is not a session transcript.
+		const transcripts = (await fs.readdir(root, { recursive: true })).filter(
+			file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"),
+		);
+		expect(transcripts.length).toBeGreaterThan(0);
+		expect(transcripts.every(file => file.startsWith("vault/"))).toBe(true);
 		expect(vault).toBe(path.join(root, "vault"));
 
 		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
