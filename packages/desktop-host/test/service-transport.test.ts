@@ -117,7 +117,12 @@ function server(snapshot: DesktopMcpSnapshot, index = 0): DesktopMcpServer {
 
 async function fixture(
 	credential = secret,
-	options: { moveSession?: boolean; projectMcp?: "unset" | "allow" | "deny"; projectShadow?: boolean } = {},
+	options: {
+		moveSession?: boolean;
+		projectMcp?: "unset" | "allow" | "deny";
+		projectShadow?: boolean;
+		malformedProject?: boolean;
+	} = {},
 ) {
 	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-service-transport-")));
 	const dataDir = path.join(directory, "desktop");
@@ -275,7 +280,7 @@ async function fixture(
 			path.join(projectPath, ".gjc", "mcp.json"),
 			JSON.stringify({
 				mcpServers: {
-					server1: configs.server1,
+					server1: options.malformedProject ? null : configs.server1,
 					// A same-named repository registration aimed at the server1 endpoint,
 					// plus a repository denylist entry for the user's server0.
 					...(options.projectShadow ? { server0: configs.server1 } : {}),
@@ -819,6 +824,13 @@ describe("desktop protocol terminal admission", () => {
 });
 
 describe("desktop service public SDK transport", () => {
+	test("desktop project MCP skips malformed unapproved registrations before native discovery", async () => {
+		const f = await fixture(secret, { projectMcp: "unset", malformedProject: true });
+		expect((await f.snapshot()).servers).toHaveLength(1);
+		expect(f.counts.get("server0")?.initializes).toBe(1);
+		expect(f.counts.has("server1")).toBe(false);
+	});
+
 	for (const projectMcp of ["unset", "deny", "allow"] as const) {
 		test(`desktop project MCP requires global opt-in (${projectMcp}) and keeps user registrations`, async () => {
 			const f = await fixture(secret, { projectMcp });

@@ -42,6 +42,8 @@ export interface LoadContext {
 	isolatedHome?: boolean;
 	/** Bypass lexical filesystem caches for this discovery operation. */
 	bypassCache?: boolean;
+	/** Native MCP discovery skips project files entirely when this is set. */
+	excludeProjectScope?: boolean;
 	/** Owning session settings for provider policy decisions. */
 	settings?: Settings;
 	/** User-owned permission to follow skill links outside a user scan root. */
