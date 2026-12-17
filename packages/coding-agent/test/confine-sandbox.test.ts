@@ -105,6 +105,16 @@ describe("--confine shell sandbox", () => {
 			const refusal = confinedShellHardLinkRefusal(root);
 			expect(refusal).toContain("hard-linked to a name outside");
 			expect(refusal).toContain(alias);
+
+			// Every offending file is named, so a linked tree can be fixed in one pass.
+			const secondOutside = path.join(parent, "second.txt");
+			const secondAlias = path.join(root, "second-alias.txt");
+			await fs.writeFile(secondOutside, "hidden");
+			await fs.link(secondOutside, secondAlias);
+			const both = confinedShellHardLinkRefusal(root);
+			expect(both).toContain("2 files are hard-linked to a name outside");
+			expect(both).toContain(alias);
+			expect(both).toContain(secondAlias);
 		} finally {
 			await fs.rm(parent, { recursive: true, force: true });
 		}

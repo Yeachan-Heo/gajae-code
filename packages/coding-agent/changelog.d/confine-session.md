@@ -73,5 +73,5 @@
 - A confined session ignores project plugin overrides (`.gemini/plugin-overrides.json`), which could enable or disable user-installed plugins.
 - Capability files are read only when they are regular files, opened without blocking, so a FIFO planted at a rule or `SYSTEM.md` path no longer hangs gjc.
 - A confined patch is checked against the write rules for every entry before it writes, so a move out of `.gjc` leaves no copy, and `telegram_send` reports every outside path, and every link that leaves the root, as missing whether or not its target exists.
-- The confined shell refuses to run while a file beneath the root is hard-linked to a name outside it, and cannot read `/System/Volumes/Data`.
+- The confined shell refuses to run while a file beneath the root is hard-linked to a name outside it, naming the linked files, and cannot read `/System/Volumes/Data`.
 - Creating a confined session manager or SDK session refuses a session directory, transcript, or agent directory placed where the model could redirect it, and `setSessionFile` refuses a transcript of the other scope before adopting it.

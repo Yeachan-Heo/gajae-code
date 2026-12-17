@@ -461,12 +461,19 @@ export function selectedDeveloperToolsBin(): string | undefined {
 const TRUSTED_SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const TRUSTED_ENV = "/usr/bin/env";
 
+/** At most this many hard-linked files are named in a refusal. */
+const HARD_LINK_REFUSAL_PATHS = 5;
+
 /**
  * A Seatbelt profile checks pathnames, so an in-root hard link to a file outside the
  * root would let the sandboxed shell read or overwrite that file through the allowed
  * path. Walk the root and count the links that name each multiply linked inode: when
  * the in-root count is less than its link count, at least one alias lies outside the
- * root and the shell is refused.
+ * root and the shell is refused. The walk runs before every command, so its cost grows
+ * with the number of files beneath the root, and it uses an explicit stack, so a deep
+ * tree cannot exhaust the call stack. The refusal names several offending files at
+ * once, so a tree of linked files (a package store linked into the root, for one) can be
+ * fixed in one pass.
  */
 export function confinedShellHardLinkRefusal(root: string): string | undefined {
 	let realRoot: string;
@@ -476,7 +483,8 @@ export function confinedShellHardLinkRefusal(root: string): string | undefined {
 		return `Confined shell refused: cannot inspect the confined root ${root} for hard links: ${error instanceof Error ? error.message : String(error)}`;
 	}
 	const linked = new Map<string, { count: bigint; nlink: bigint; path: string }>();
-	const walk = (dir: string): string | undefined => {
+	const pending = [realRoot];
+	for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
 		let entries: fs.Dirent[];
 		try {
 			entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -492,8 +500,7 @@ export function confinedShellHardLinkRefusal(root: string): string | undefined {
 				return `Confined shell refused: cannot inspect ${full} for hard links: ${error instanceof Error ? error.message : String(error)}`;
 			}
 			if (stat.isDirectory()) {
-				const nested = walk(full);
-				if (nested) return nested;
+				pending.push(full);
 				continue;
 			}
 			if (stat.nlink <= 1n) continue;
@@ -502,16 +509,15 @@ export function confinedShellHardLinkRefusal(root: string): string | undefined {
 			if (record) record.count += 1n;
 			else linked.set(key, { count: 1n, nlink: stat.nlink, path: full });
 		}
-		return undefined;
-	};
-	const walkFailure = walk(realRoot);
-	if (walkFailure) return walkFailure;
-	for (const record of linked.values()) {
-		if (record.count < record.nlink) {
-			return `Confined shell refused: ${record.path} is hard-linked to a name outside the confined root ${root} (${record.nlink} links, ${record.count} inside the root). Remove the hard link before running a confined shell command.`;
-		}
 	}
-	return undefined;
+	const outside = [...linked.values()].filter(record => record.count < record.nlink);
+	if (outside.length === 0) return undefined;
+	const named = outside
+		.slice(0, HARD_LINK_REFUSAL_PATHS)
+		.map(record => `${record.path} (${record.nlink} links, ${record.count} inside the root)`)
+		.join(", ");
+	const more = outside.length > HARD_LINK_REFUSAL_PATHS ? ` and ${outside.length - HARD_LINK_REFUSAL_PATHS} more` : "";
+	return `Confined shell refused: ${outside.length === 1 ? "a file is" : `${outside.length} files are`} hard-linked to a name outside the confined root ${root}: ${named}${more}. Replace those links with copies before running a confined shell command.`;
 }
 
 export function sandboxExecAvailable(): boolean {
