@@ -2360,6 +2360,81 @@ describe("SDK secure-local provider setup controls", () => {
 			}
 		});
 
+		it("keeps the commit reload ahead of same-scope discovery during a saved-model restore", async () => {
+			useRealRefresh();
+			const previous = modelsServer(["previous-model"]);
+			const next = modelsServer(["next-model"]);
+			try {
+				process.env.OLLAMA_BASE_URL = previous.origin;
+				await registry.refresh("offline");
+				const scope = session.credentialSessionId;
+				const releaseRestore = await registry.reserveSavedModelRestore(scope);
+				const entered = Promise.withResolvers<void>();
+				const writeGate = Promise.withResolvers<void>();
+				const open = fs.open;
+				const directory = path.dirname(modelsPath);
+				let discovery: Promise<void> | undefined;
+				// After the rename, while the write is still completing, the restore's own discovery starts.
+				const openSpy = spyOn(fs, "open").mockImplementation(async (file, ...rest) => {
+					if (!discovery && String(file) === directory) {
+						discovery = registry.refreshProvider("ollama", "online", scope);
+						entered.resolve();
+						await writeGate.promise;
+					}
+					return open(file, ...rest);
+				});
+				restore.push(() => openSpy.mockRestore());
+				const saved = controls.execute("provider.endpoint.set", {
+					provider: "ollama",
+					values: { baseUrl: next.origin },
+				});
+				await entered.promise;
+				releaseRestore();
+				writeGate.resolve();
+				expect(await saved).toMatchObject({ saved: true });
+				await discovery;
+				expect(previous.seen).toEqual([]);
+				expect(next.seen.filter(line => line.startsWith("/api/tags")).length).toBeGreaterThanOrEqual(1);
+				expect(registry.find("ollama", "next-model", scope)).toBeDefined();
+			} finally {
+				previous.server.stop(true);
+				next.server.stop(true);
+			}
+		});
+
+		it("recovers from a rename that fails after its reload took a slot behind a restore", async () => {
+			useRealRefresh();
+			const previous = modelsServer(["previous-model"]);
+			try {
+				process.env.OLLAMA_BASE_URL = previous.origin;
+				await registry.refresh("offline");
+				const scope = session.credentialSessionId;
+				const releaseRestore = await registry.reserveSavedModelRestore(scope);
+				const rename = fsSync.renameSync;
+				const renameSpy = spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+					if (String(to).endsWith("models.yml")) throw new Error("fixture rename failure");
+					return rename(from, to);
+				});
+				restore.push(() => renameSpy.mockRestore());
+				await expect(
+					controls.execute("provider.endpoint.set", {
+						provider: "ollama",
+						values: { baseUrl: "http://127.0.0.1:9" },
+					}),
+				).rejects.toThrow();
+				expect(registry.hasPendingSavedModelCommit()).toBe(true);
+				releaseRestore();
+				// Acquisition waits for the commit reload and accepts its success.
+				(await registry.reserveSavedModelRestore(scope))();
+				await registry.refreshProvider("ollama", "online", scope);
+				await registry.refreshProvider("ollama", "online", "foreign-scope");
+				expect(previous.seen.filter(line => line.startsWith("/api/tags")).length).toBe(2);
+				expect(registry.find("ollama", "previous-model", scope)).toBeDefined();
+			} finally {
+				previous.server.stop(true);
+			}
+		});
+
 		const profile: ModelProfileConfig = {
 			display_name: "Fenced",
 			required_providers: ["litellm"],
