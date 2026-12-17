@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseSetupArgs, runSetupCommand } from "@gajae-code/coding-agent/cli/setup-cli";
+import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelProfileConfig } from "@gajae-code/coding-agent/config/models-config-schema";
@@ -305,5 +306,81 @@ describe("concurrent models.yml writers", () => {
 			const result = JSON.parse(output.join("")) as { modelsPath: string };
 			expect(result.modelsPath).toBe(path.join(process.cwd(), relativePath));
 		});
+	});
+
+	it("reloads a revision another writer commits after a reload read models.yml", async () => {
+		const revision = (name: string, mtime: number) => {
+			syncFs.writeFileSync(modelsPath, JSON.stringify({ profiles: { [name]: profile } }));
+			syncFs.utimesSync(modelsPath, mtime, mtime);
+		};
+		const now = Math.floor(Date.now() / 1000);
+		revision("first", now - 20);
+		const tryLoad = ConfigFile.prototype.tryLoad;
+		const loadSpy = spyOn(ConfigFile.prototype, "tryLoad").mockImplementationOnce(function (
+			this: ConfigFile<unknown>,
+		) {
+			const loaded = tryLoad.call(this);
+			// Another lock-respecting writer commits between this read and the reload's bookkeeping.
+			revision("second", now - 10);
+			return loaded;
+		});
+		restore.push(() => loadSpy.mockRestore());
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("first")).toBeDefined();
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("second")).toBeDefined();
+		expect(registry.getModelProfile("first")).toBeUndefined();
+	});
+	it("does not rebuild for a revision another writer committed before a reload read it", async () => {
+		const revision = (name: string, mtime: number) => {
+			syncFs.writeFileSync(modelsPath, JSON.stringify({ profiles: { [name]: profile } }));
+			syncFs.utimesSync(modelsPath, mtime, mtime);
+		};
+		const now = Math.floor(Date.now() / 1000);
+		revision("first", now - 20);
+		const getMtimeMs = ConfigFile.prototype.getMtimeMs;
+		const mtimeSpy = spyOn(ConfigFile.prototype, "getMtimeMs").mockImplementationOnce(function (
+			this: ConfigFile<unknown>,
+		) {
+			const observed = getMtimeMs.call(this);
+			// Another writer commits after the reload samples the mtime but before it reads.
+			revision("second", now - 10);
+			return observed;
+		});
+		restore.push(() => mtimeSpy.mockRestore());
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("second")).toBeDefined();
+		const published = registry.getAll();
+		await registry.refreshStatic();
+		expect(registry.getAll()).toBe(published);
+		// A later revert to the first revision is still a change.
+		revision("first", now - 20);
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("first")).toBeDefined();
+		expect(registry.getModelProfile("second")).toBeUndefined();
+	});
+	it("rebuilds when a revision committed before a reload read it is reverted to the sampled mtime", async () => {
+		const revision = (name: string, mtime: number) => {
+			syncFs.writeFileSync(modelsPath, JSON.stringify({ profiles: { [name]: profile } }));
+			syncFs.utimesSync(modelsPath, mtime, mtime);
+		};
+		const now = Math.floor(Date.now() / 1000);
+		revision("first", now - 20);
+		const getMtimeMs = ConfigFile.prototype.getMtimeMs;
+		const mtimeSpy = spyOn(ConfigFile.prototype, "getMtimeMs").mockImplementationOnce(function (
+			this: ConfigFile<unknown>,
+		) {
+			const observed = getMtimeMs.call(this);
+			revision("second", now - 10);
+			return observed;
+		});
+		restore.push(() => mtimeSpy.mockRestore());
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("second")).toBeDefined();
+		// The writer reverts to the sampled revision, mtime included, before any other refresh.
+		revision("first", now - 20);
+		await registry.refreshStatic();
+		expect(registry.getModelProfile("first")).toBeDefined();
+		expect(registry.getModelProfile("second")).toBeUndefined();
 	});
 });

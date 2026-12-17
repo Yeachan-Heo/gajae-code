@@ -2525,6 +2525,40 @@ interface RegistryLeaseWaiter {
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
+interface ModelsConfigContentKey {
+	present: boolean;
+	rows: string;
+	profiles: string;
+}
+
+// `rows` holds the catalog inputs: a missing file loads the same rows as an empty document. Map order
+// is significant (later case-variant overrides win), so keys keep their document order.
+// Undefined when the value cannot be serialized (a YAML alias cycle in `extraBody`): callers then rebuild.
+function modelsConfigContentKey(
+	value: ModelsConfig | undefined,
+	empty: ModelsConfig,
+): ModelsConfigContentKey | undefined {
+	const { profiles, ...rows } = value ?? empty;
+	try {
+		return { present: value !== undefined, rows: JSON.stringify(rows), profiles: JSON.stringify(profiles ?? null) };
+	} catch {
+		return undefined;
+	}
+}
+
+function sameModelsConfigContent(
+	current: ModelsConfigContentKey | undefined,
+	published: ModelsConfigContentKey | undefined,
+): boolean {
+	return (
+		!!current &&
+		!!published &&
+		current.present === published.present &&
+		current.rows === published.rows &&
+		current.profiles === published.profiles
+	);
+}
+
 export class ModelRegistry {
 	#models: Model<Api>[] = [];
 	#catalogChangeListeners: Set<() => void> = new Set();
@@ -2593,6 +2627,9 @@ export class ModelRegistry {
 	#ownedConfigApiKeys = new Map<string, StagedConfigApiKey>();
 	#disposeAuthStorageFallbackResolver: (() => void) | undefined;
 	#lastStaticLoadMtime: number | null = null;
+	// Content the last static load published, and whether its mtime stamp may predate that content.
+	#lastStaticLoadContent: ModelsConfigContentKey | undefined;
+	#lastStaticLoadMtimeUnverified = false;
 	#lastStaticLoadEnvironmentFingerprint: string | undefined;
 	#lastModelPresetRegistryFingerprint: string | undefined;
 	#loadedModelPresetRegistryManifestSha256: string | undefined;
@@ -2889,6 +2926,14 @@ export class ModelRegistry {
 		[this.#configError, other.#configError] = [other.#configError, this.#configError];
 		[this.#ownedConfigApiKeys, other.#ownedConfigApiKeys] = [other.#ownedConfigApiKeys, this.#ownedConfigApiKeys];
 		[this.#lastStaticLoadMtime, other.#lastStaticLoadMtime] = [other.#lastStaticLoadMtime, this.#lastStaticLoadMtime];
+		[this.#lastStaticLoadContent, other.#lastStaticLoadContent] = [
+			other.#lastStaticLoadContent,
+			this.#lastStaticLoadContent,
+		];
+		[this.#lastStaticLoadMtimeUnverified, other.#lastStaticLoadMtimeUnverified] = [
+			other.#lastStaticLoadMtimeUnverified,
+			this.#lastStaticLoadMtimeUnverified,
+		];
 		[this.#lastStaticLoadEnvironmentFingerprint, other.#lastStaticLoadEnvironmentFingerprint] = [
 			other.#lastStaticLoadEnvironmentFingerprint,
 			this.#lastStaticLoadEnvironmentFingerprint,
@@ -3904,13 +3949,26 @@ export class ModelRegistry {
 		});
 		if (
 			this.#staticModelsLoaded &&
-			currentMtime === this.#lastStaticLoadMtime &&
 			disabledProviderKey === this.#lastDisabledProviderKey &&
 			environmentFingerprint === this.#lastStaticLoadEnvironmentFingerprint &&
 			modelPresetRegistryFingerprint === this.#lastModelPresetRegistryFingerprint
 		) {
 			// Config, settings-derived provider state, and effective credential selectors are unchanged.
-			return;
+			if (!this.#lastStaticLoadMtimeUnverified) {
+				if (currentMtime === this.#lastStaticLoadMtime) return;
+			} else {
+				// The stamp may not describe the published content (a write raced the read, or a reserved
+				// profile write published without rebuilding), so even an equal mtime proves nothing.
+				// Rebuilding would drop live-only discovered rows, so only rebuild when models.yml now
+				// differs from what is published.
+				this.#modelsConfigFile.invalidate();
+				if (sameModelsConfigContent(this.#modelsConfigContentKey(), this.#lastStaticLoadContent)) {
+					this.#lastStaticLoadMtime = currentMtime;
+					// A write after the stat may have produced the content just compared.
+					this.#lastStaticLoadMtimeUnverified = this.#modelsConfigFile.getMtimeMs() !== currentMtime;
+					return;
+				}
+			}
 		}
 		this.#modelsConfigFile.invalidate();
 		this.#customProviderApiKeys.clear();
@@ -3935,7 +3993,7 @@ export class ModelRegistry {
 		this.#equivalenceConfig = undefined;
 		this.#modelBindingsApplier.setBindings(undefined);
 		this.#configError = undefined;
-		this.#loadModels();
+		this.#loadModels(currentMtime);
 		for (const [provider, apiKeyConfig] of this.#runtimeProviderApiKeys) {
 			const resolved = this.#runtimeProviderApiKeyEnvNames.has(provider)
 				? $rotatingCredentialEnv(this.#runtimeProviderApiKeyEnvNames.get(provider)!)
@@ -3991,7 +4049,7 @@ export class ModelRegistry {
 				});
 			}
 		}
-		this.#loadModels();
+		this.#loadModels(currentMtime);
 		for (const [provider, apiKeyConfig] of this.#runtimeProviderApiKeys) {
 			const resolved = this.#runtimeProviderApiKeyEnvNames.has(provider)
 				? $rotatingCredentialEnv(this.#runtimeProviderApiKeyEnvNames.get(provider)!)
@@ -4012,7 +4070,8 @@ export class ModelRegistry {
 		return this.#configError;
 	}
 
-	#loadModels() {
+	// `observedMtime` is taken before the config is read, so the stamp below never postdates the content.
+	#loadModels(observedMtime = this.#modelsConfigFile.getMtimeMs()) {
 		// Load custom models from models.json first (to know which providers to override)
 		const {
 			models: customModels = [],
@@ -4087,7 +4146,11 @@ export class ModelRegistry {
 		);
 		this.#rebuildProviderActivity();
 		this.#invalidateCanonicalIndex();
-		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
+		// A write that lands after the read must still trigger the next reload, even when this
+		// reload runs outside the models.yml lock.
+		this.#lastStaticLoadMtime = observedMtime;
+		this.#lastStaticLoadContent = this.#modelsConfigContentKey();
+		this.#lastStaticLoadMtimeUnverified = this.#modelsConfigFile.getMtimeMs() !== observedMtime;
 		this.#lastStaticLoadEnvironmentFingerprint = this.#getStaticLoadEnvironmentFingerprint();
 		this.#lastModelPresetRegistryFingerprint = JSON.stringify({
 			revision: acceptedPresets.revision,
@@ -4097,6 +4160,14 @@ export class ModelRegistry {
 		});
 		this.#loadedModelPresetRegistryManifestSha256 = acceptedPresets.manifestSha256;
 		this.#staticModelsLoaded = true;
+	}
+
+	// Identity of the models.yml content the registry reads; undefined when it cannot vouch for it.
+	#modelsConfigContentKey(): ModelsConfigContentKey | undefined {
+		if (this.#modelsConfigSource) return undefined;
+		const { status, value } = this.#modelsConfigFile.tryLoad();
+		if (status === "error") return undefined;
+		return modelsConfigContentKey(status === "ok" ? value : undefined, this.#modelsConfigFile.createDefault());
 	}
 
 	#rebuildProviderActivity(): void {
