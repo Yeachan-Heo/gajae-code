@@ -115,6 +115,28 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		});
 	}
 
+	/**
+	 * Route `provider` and, when it goes to the broker, reserve its upload intent in the same
+	 * write-locked transaction. Releasing the route check before reserving the intent lets a
+	 * concurrent fallback mark the provider local in between, after which a successful broker
+	 * upload would be hidden behind the local marker.
+	 */
+	#writeLocalOrReserveUpload<T>(
+		provider: string,
+		mode: "upsert" | "replace",
+		write: (qualified: string) => T,
+	): { kind: "local"; value: T } | { kind: "broker" } {
+		return this.#local.withWriteLock(() => {
+			this.#assertNoUnresolvedIntent(provider);
+			this.#refreshLocalProviders();
+			if (this.#localProviders.has(provider)) {
+				return { kind: "local", value: write(this.#qualifyLocalProvider(provider)) };
+			}
+			this.#writeIntent(provider, mode);
+			return { kind: "broker" };
+		});
+	}
+
 	/** Qualify a provider name with broker authority for credential isolation in SQLite. */
 	#qualifyLocalProvider(provider: string): string {
 		// When storing local credentials, scope them by broker authority to prevent credential
@@ -269,16 +291,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
-		this.#assertNoUnresolvedIntent(provider);
-		const local = this.#writeLocal(provider, qualified =>
+		const route = this.#writeLocalOrReserveUpload(provider, "replace", qualified =>
 			this.#local.replaceAuthCredentialsForProvider(qualified, credentials).map(row => toHybridRow(row, provider)),
 		);
-		if (local !== undefined) return local;
-		// P3: Write recovery intent BEFORE broker call
-		// Preserve metadata and block unsafe retries if the broker outcome becomes ambiguous.
-		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "replace");
-		}
+		if (route.kind === "local") return route.value;
 
 		try {
 			const result = await this.#upload(provider, () =>
@@ -304,16 +320,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
-		this.#assertNoUnresolvedIntent(provider);
-		const local = this.#writeLocal(provider, qualified =>
+		const route = this.#writeLocalOrReserveUpload(provider, "upsert", qualified =>
 			this.#local.upsertAuthCredentialForProvider(qualified, credential).map(row => toHybridRow(row, provider)),
 		);
-		if (local !== undefined) return local;
-		// P3: Write recovery intent BEFORE broker call
-		// Preserve metadata and block unsafe retries if the broker outcome becomes ambiguous.
-		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "upsert");
-		}
+		if (route.kind === "local") return route.value;
 
 		try {
 			const result = await this.#upload(provider, () =>
@@ -384,17 +394,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
-		this.#assertNoUnresolvedIntent(provider);
-		const local = this.#writeLocal(provider, qualified =>
+		const route = this.#writeLocalOrReserveUpload(provider, "upsert", qualified =>
 			this.#local.upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 		);
-		if (local !== undefined) {
+		if (route.kind === "local") {
+			const local = route.value;
 			return { ...local, provider, entries: local.entries.map(row => toHybridRow(row, provider)) };
-		}
-		// P3: Write recovery intent BEFORE broker call
-		// Preserve metadata and block unsafe retries if the broker outcome becomes ambiguous.
-		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "upsert");
 		}
 
 		try {
@@ -447,15 +452,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
-		this.#assertNoUnresolvedIntent(provider);
-		const local = this.#writeLocal(provider, qualified =>
+		const route = this.#writeLocalOrReserveUpload(provider, "upsert", qualified =>
 			this.#local.insertAuthCredentialIfProviderEmpty(qualified, credential),
 		);
-		if (local !== undefined) {
+		if (route.kind === "local") {
+			const local = route.value;
 			return { ...local, provider, entries: local.entries.map(row => toHybridRow(row, provider)) };
-		}
-		if (this.#brokerAuthority) {
-			this.#writeIntent(provider, "upsert");
 		}
 		try {
 			const result = await this.#upload(provider, () =>

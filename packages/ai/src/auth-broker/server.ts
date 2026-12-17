@@ -34,6 +34,8 @@ import type {
 import {
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
+	AUTH_BROKER_REPLACE_RECEIPT_HEADER,
+	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
 	DEFAULT_AUTH_BROKER_BIND,
 	DEFAULT_REFRESH_INTERVAL_MS,
 	DEFAULT_REFRESH_SKEW_MS,
@@ -814,7 +816,9 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					try {
 						// AuthStorage.set replaces all provider rows in one SQLite transaction.
 						const entries = await opts.storage.setWithReceipt(provider, credentials);
-						return json(200, { entries });
+						const wantsReceipt =
+							req.headers.get(AUTH_BROKER_REPLACE_RECEIPT_HEADER) === AUTH_BROKER_REPLACE_RECEIPT_VERSION;
+						return json(200, wantsReceipt ? { entries } : { ok: true });
 					} catch {
 						logger.warn("auth-broker credential replacement failed", { provider, peer });
 						return json(500, { error: "Credential replacement failed" });

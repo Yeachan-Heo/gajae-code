@@ -295,6 +295,12 @@ export const credentialUploadResponseSchema = z
 	})
 	.strict();
 
+/** Legacy brokers returned `{ok:true}`; current brokers return the replacement receipt. */
+export const credentialReplaceResponseSchema = z.union([
+	credentialUploadResponseSchema,
+	z.object({ ok: z.literal(true) }).strict(),
+]);
+
 export const credentialIfAbsentUploadResponseSchema = z
 	.object({
 		inserted: z.boolean(),

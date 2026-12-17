@@ -511,4 +511,96 @@ describe("PR 7930 public routing regressions", () => {
 		expect(local.listAuthCredentials(PROVIDER)[0]?.credential).toEqual(credential);
 		expect(local.listAuthCredentials(`${AUTHORITY}:${PROVIDER}`)).toEqual([]);
 	});
+
+	test("R16 replacement route keeps the legacy acknowledgment for clients without the receipt header", async () => {
+		const response = await fetch(`${server.url}/v1/credential/replace`, {
+			method: "POST",
+			headers: { Authorization: "Bearer token", "Content-Type": "application/json" },
+			body: JSON.stringify({ provider: "openai", credentials: [credential] }),
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({ ok: true });
+		expect(brokerStorage.listCredentialInventory("openai")).toHaveLength(1);
+	});
+
+	test("R16 head client accepts a base broker's legacy replacement acknowledgment", async () => {
+		const legacyFetch = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				const response = await fetch(input, init);
+				if (init?.method === "POST" && String(input).endsWith("/v1/credential/replace")) {
+					await response.text();
+					return new Response(JSON.stringify({ ok: true }), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					});
+				}
+				return response;
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const legacyClient = new AuthBrokerClient({ url: server.url, token: "token", fetchImpl: legacyFetch });
+		const legacyRemote = new RemoteAuthCredentialStore({ client: legacyClient, streamSnapshots: false });
+		try {
+			await legacyRemote.refreshSnapshot();
+			const store = new HybridAuthCredentialStore({
+				broker: legacyRemote,
+				local,
+				brokerAuthority: AUTHORITY,
+			});
+			const rows = await store.replaceAuthCredentialsRemote("openai", [credential]);
+			expect(rows.map(row => row.credential)).toEqual([credential]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+			await store.waitForReady?.();
+			expect(brokerStorage.listCredentialInventory("openai")).toHaveLength(1);
+		} finally {
+			legacyRemote.close();
+		}
+	});
+
+	test("R16 route check and broker upload intent reserve in one write transaction", async () => {
+		const originalWithWriteLock = local.withWriteLock.bind(local);
+		let inWriteLock = false;
+		spyOn(local, "withWriteLock").mockImplementation(fn => {
+			inWriteLock = true;
+			try {
+				return originalWithWriteLock(fn);
+			} finally {
+				inWriteLock = false;
+			}
+		});
+		const originalWriteIntent = local.writeFallbackIntent.bind(local);
+		let intentReservedInWriteLock = false;
+		spyOn(local, "writeFallbackIntent").mockImplementation((authority, provider, mode) => {
+			intentReservedInWriteLock = inWriteLock;
+			return originalWriteIntent(authority, provider, mode);
+		});
+		await hybrid().upsertAuthCredentialRemote("openai", credential);
+		expect(intentReservedInWriteLock).toBe(true);
+		expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+	});
+
+	test("R16 concurrent fallback cannot hide a served replacement upload", async () => {
+		const originalWithWriteLock = local.withWriteLock.bind(local);
+		let injected = false;
+		spyOn(local, "withWriteLock").mockImplementation(fn => {
+			const result = originalWithWriteLock(fn);
+			if (
+				!injected &&
+				!local.listBrokerLocalProviders(AUTHORITY).includes("openai") &&
+				local.listFallbackIntents(AUTHORITY).length === 0
+			) {
+				injected = true;
+				local.markBrokerLocalProvider(AUTHORITY, "openai");
+				local.upsertAuthCredentialForProvider(`${AUTHORITY}:openai`, { type: "api_key", key: "peer-fallback" });
+			}
+			return result;
+		});
+		await hybrid().replaceAuthCredentialsRemote("openai", [credential]);
+		expect(
+			hybrid()
+				.listAuthCredentials("openai")
+				.map(row => row.credential),
+		).toEqual([credential]);
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+	});
 });

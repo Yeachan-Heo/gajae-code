@@ -16,6 +16,7 @@ import type {
 	CredentialMetadataResponse,
 	CredentialRefreshRequest,
 	CredentialRefreshResponse,
+	CredentialReplaceResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
 	HealthzResponse,
@@ -23,12 +24,18 @@ import type {
 	SnapshotStreamEvent,
 	UsageResponse,
 } from "./types";
-import { AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER, AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION } from "./types";
+import {
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
+	AUTH_BROKER_REPLACE_RECEIPT_HEADER,
+	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
+} from "./types";
 import {
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
 	credentialRefreshResponseSchema,
+	credentialReplaceResponseSchema,
 	credentialUploadResponseSchema,
 	healthzResponseSchema,
 	snapshotResponseSchema,
@@ -398,14 +405,15 @@ export class AuthBrokerClient {
 		provider: string,
 		credentials: AuthCredential[],
 		signal?: AbortSignal,
-	): Promise<CredentialUploadResponse> {
+	): Promise<CredentialReplaceResponse> {
 		return this.#request("POST", "/v1/credential/replace", {
 			body: { provider, credentials },
-			schema: credentialUploadResponseSchema,
+			schema: credentialReplaceResponseSchema,
+			headers: { [AUTH_BROKER_REPLACE_RECEIPT_HEADER]: AUTH_BROKER_REPLACE_RECEIPT_VERSION },
 			// A lost acknowledgement must not replay a replacement over a newer login.
 			maxRetries: 0,
 			signal,
-		}) as Promise<CredentialUploadResponse>;
+		}) as Promise<CredentialReplaceResponse>;
 	}
 
 	async #request<TSchema extends ZodType>(

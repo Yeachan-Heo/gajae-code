@@ -19,6 +19,10 @@ import type { UsageReport } from "../usage";
 export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER = "X-GJC-Auth-Broker-Rejected-Token-Refresh";
 export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION = "1";
 
+/** Requests receipt-bearing replacement acknowledgments; legacy clients receive `{ok:true}`. */
+export const AUTH_BROKER_REPLACE_RECEIPT_HEADER = "X-GJC-Auth-Broker-Replace-Receipt";
+export const AUTH_BROKER_REPLACE_RECEIPT_VERSION = "1";
+
 /** A single credential metadata projection; secret-bearing fields are intentionally absent. */
 export interface CredentialMetadataRecord {
 	id: number;
@@ -103,6 +107,12 @@ export interface CredentialUploadRequest {
 export interface CredentialUploadResponse {
 	entries: AuthCredentialSnapshotEntry[];
 }
+
+/**
+ * POST /v1/credential/replace response body. Legacy brokers acknowledged the commit
+ * with `{ok:true}` before the receipt route existed.
+ */
+export type CredentialReplaceResponse = CredentialUploadResponse | { ok: true };
 
 export interface CredentialIfAbsentUploadResponse {
 	inserted: boolean;

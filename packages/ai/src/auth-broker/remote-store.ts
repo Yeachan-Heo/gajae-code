@@ -1093,10 +1093,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
-		let uploaded: readonly AuthCredentialSnapshotEntry[];
+		let uploaded: readonly AuthCredentialSnapshotEntry[] | undefined;
 		try {
 			const response = await rejectBeforeMutation(this.#client.replaceCredentials(provider, credentials));
-			uploaded = response.entries;
+			// Legacy brokers commit replacement but acknowledge with `{ok:true}` and no receipt.
+			if ("entries" in response) uploaded = response.entries;
 		} catch (error) {
 			if (error instanceof AuthBrokerError && error.status === 404) {
 				throw new AuthBrokerMutationRejectedError(
@@ -1110,7 +1111,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			throw error;
 		}
 		await this.refreshSnapshot();
-		if (credentials.length) await this.#confirmServed(provider, uploaded);
+		if (uploaded !== undefined && credentials.length) await this.#confirmServed(provider, uploaded);
 		return this.listAuthCredentials(provider);
 	}
 
