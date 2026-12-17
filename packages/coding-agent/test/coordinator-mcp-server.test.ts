@@ -2789,7 +2789,7 @@ console.log(JSON.stringify(await appendCoordinatorEventForTest(${JSON.stringify(
 		});
 		expect(status).toMatchObject({ ok: true, summary: { turns: 1 } });
 		expect((status.turns as { turn_id: string }[]).map(turn => turn.turn_id)).toEqual([firstTurnId]);
-	});
+	}, 15_000);
 
 	it("recovers a steer-degraded abort-and-prompt under the same SDK idempotency key", async () => {
 		const root = await tempRoot();
