@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import type { SpawnHostRegistration } from "../broker/endpoint-authority";
-import { SdkClientError } from "../client/client";
+import { SdkClientError, SdkPreparedDispatchError } from "../client/client";
 import type { PersistentParentBrokerConnection } from "../lifecycle/parent-connection";
 import { isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 import {
@@ -17,7 +17,14 @@ import type { SessionAttachment, SessionRouter } from "./session-router";
 
 type Parent = Pick<
 	PersistentParentBrokerConnection,
-	"assertCurrent" | "spawn" | "childAuthority" | "prepareTurn" | "abortSeed" | "abortTurn" | "closeChild"
+	| "assertCurrent"
+	| "spawn"
+	| "reconcileSpawn"
+	| "childAuthority"
+	| "prepareTurn"
+	| "abortSeed"
+	| "abortTurn"
+	| "closeChild"
 >;
 
 function record(value: unknown): Record<string, unknown> {
@@ -46,6 +53,19 @@ function pinFrom(value: unknown): SpawnHostRegistration {
 		cwd: string(pin.cwd),
 		stateRoot: string(pin.stateRoot),
 	};
+}
+
+async function reconcileSpawn(
+	parent: Parent,
+	input: SubsessionSpawnInput,
+	cwd: string,
+): Promise<"closed" | "uncertain"> {
+	try {
+		const response = result(await parent.reconcileSpawn({ cwd }, input.requestKey, 60_000));
+		return response.status === "closed" ? "closed" : "uncertain";
+	} catch {
+		return "uncertain";
+	}
 }
 
 async function closeChild(parent: Parent, sessionId: string): Promise<"closed" | "uncertain"> {
@@ -91,12 +111,13 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 				"Hosted children inherit the parent's model and authentication profile.",
 			);
 		let spawned: Record<string, unknown>;
+		const requestedCwd = input.cwd ?? this.cwd;
 		try {
 			spawned = result(
 				await this.connection.spawn(
 					{
 						task: input.prompt,
-						cwd: input.cwd ?? this.cwd,
+						cwd: requestedCwd,
 						...(input.worktree === undefined ? {} : { worktree: input.worktree }),
 						...(input.label === undefined ? {} : { label: input.label }),
 						...(input.spawningToolCallId === undefined ? {} : { toolCallId: input.spawningToolCallId }),
@@ -107,8 +128,37 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 				),
 			);
 		} catch (error) {
-			if (signal?.aborted)
-				throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
+			if (error instanceof SdkPreparedDispatchError) {
+				if (signal?.aborted)
+					throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
+				throw error;
+			}
+			if (signal?.aborted) {
+				// The request may have reached the Broker before the signal fired. Reconcile the
+				// same durable requestKey rather than claiming nothing was dispatched.
+				const reconciled = await reconcileSpawn(this.connection, input, requestedCwd);
+				if (reconciled === "closed")
+					throw new SubsessionError(
+						"aborted",
+						"The spawn was aborted after dispatch; the exact child was reconciled and closed.",
+					);
+				throw new SubsessionError(
+					"uncertain",
+					"The spawn was aborted after dispatch; cleanup could not be confirmed. Retry the same request to reconcile.",
+				);
+			}
+			if (error instanceof SdkClientError && error.code === "terminal_uncertain") {
+				const reconciled = await reconcileSpawn(this.connection, input, requestedCwd);
+				if (reconciled === "closed")
+					throw new SubsessionError(
+						"unavailable",
+						"The spawn outcome was uncertain; the exact child was reconciled and closed.",
+					);
+				throw new SubsessionError(
+					"uncertain",
+					"The spawn outcome is uncertain; cleanup could not be confirmed. Retry the same request to reconcile.",
+				);
+			}
 			throw error;
 		}
 		const sessionId = string(spawned.sessionId);

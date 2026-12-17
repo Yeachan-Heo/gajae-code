@@ -2162,6 +2162,7 @@ export class Broker {
 	readonly parentConnections = new ParentConnections();
 	readonly #parentSeedAbortListeners = new Map<string, () => void>();
 	readonly #parentCloses = new Map<string, Promise<"closed" | "uncertain" | "retained">>();
+	readonly #parentSpawnPending = new WeakMap<BrokerConnectionIdentity, Map<string, Set<Promise<void>>>>();
 	readonly #parentTurns = new Map<string, Map<string, string>>();
 	readonly #parentTurnCancellations = new Map<string, Promise<BrokerResponse>>();
 	discovery: BrokerDiscovery | null = null;
@@ -2297,6 +2298,38 @@ export class Broker {
 			? await verifier.verifyMasterCapability(ownerSessionId, rawCapability, attestationEpoch)
 			: { allowed: false };
 	}
+	#beginParentSpawnPending(connection: BrokerConnectionIdentity | undefined, idempotencyKey: string): () => void {
+		if (!connection) return () => {};
+		const entry = Promise.withResolvers<void>();
+		const existing = this.#parentSpawnPending.get(connection);
+		const byKey = existing ?? new Map<string, Set<Promise<void>>>();
+		if (!existing) this.#parentSpawnPending.set(connection, byKey);
+		const current = byKey.get(idempotencyKey);
+		const pending = current ?? new Set<Promise<void>>();
+		if (!current) byKey.set(idempotencyKey, pending);
+		pending.add(entry.promise);
+		let finished = false;
+		return () => {
+			if (finished) return;
+			finished = true;
+			pending.delete(entry.promise);
+			if (pending.size === 0) byKey.delete(idempotencyKey);
+			entry.resolve();
+		};
+	}
+
+	async #awaitParentSpawnPending(
+		connection: BrokerConnectionIdentity | undefined,
+		idempotencyKey: string,
+	): Promise<void> {
+		if (!connection) return;
+		for (;;) {
+			const pending = this.#parentSpawnPending.get(connection)?.get(idempotencyKey);
+			if (!pending || pending.size === 0) return;
+			await Promise.all([...pending]);
+		}
+	}
+
 	async #handleParentSpawn(
 		input: Record<string, unknown>,
 		idempotencyKey: string | undefined,
@@ -2323,9 +2356,24 @@ export class Broker {
 				"invalid_input",
 				"subsession.spawn requires a task, absolute cwd and idempotency key; authority is connection-owned.",
 			);
+		const finishPending = this.#beginParentSpawnPending(connection, idempotencyKey);
+		try {
+			return await this.#handleParentSpawnAuthorized(input, idempotencyKey, connection);
+		} finally {
+			finishPending();
+		}
+	}
+
+	async #handleParentSpawnAuthorized(
+		input: Record<string, unknown>,
+		idempotencyKey: string,
+		connection: BrokerConnectionIdentity | undefined,
+	): Promise<BrokerResponse> {
+		const task = input.task as string;
+		const cwd = input.cwd as string;
 		let parent: SpawnAdmissionInput["parent"];
 		try {
-			const authorized = await this.parentConnections.authorize(connection, input.cwd);
+			const authorized = await this.parentConnections.authorize(connection, cwd);
 			if (
 				!authorized.host.context ||
 				path.resolve(authorized.host.context.agentDir) !== path.resolve(this.settings.agentDir)
@@ -2343,14 +2391,14 @@ export class Broker {
 			"subsession.spawn",
 			`${parent.lease.host.ownerSessionId}:${idempotencyKey}`,
 		);
-		const worktree = parentWorktreePlan(input, input.cwd);
+		const worktree = parentWorktreePlan(input, cwd);
 		if (worktree !== undefined && "ok" in worktree) return worktree;
 		if (worktree?.plan && (parent.context.readOnly || parent.context.plan))
 			return error(
 				"spawn_failed",
 				"Worktree preparation is disabled while the parent session is read-only or in plan mode.",
 			);
-		const effectiveCwd = worktree?.plan ? path.resolve(worktree.plan.worktreePath) : input.cwd;
+		const effectiveCwd = worktree?.plan ? path.resolve(worktree.plan.worktreePath) : cwd;
 		if (worktree?.plan && !this.#spawnAuthority?.claim(lifecycleIdentity)) {
 			const occupant = worktreeOccupant(this.index.listSessions().sessions, worktree.plan.worktreePath);
 			if (occupant)
@@ -2364,7 +2412,7 @@ export class Broker {
 		const completion = Promise.withResolvers<BrokerResponse>();
 		const inFlight: SpawnInFlight = { completion: completion.promise, resolve: completion.resolve };
 		const admission: SpawnAdmissionInput = {
-			task: input.task,
+			task,
 			cwd: effectiveCwd,
 			masterCapability: "",
 			ownerSessionId: parent.lease.host.ownerSessionId,
@@ -2392,6 +2440,89 @@ export class Broker {
 			this.#spawnInFlight.delete(lifecycleIdentity);
 			if (owner) await this.#spawnAuthority?.releaseOwner(lifecycleIdentity);
 		}
+	}
+
+	async #handleParentSpawnReconcile(
+		input: Record<string, unknown>,
+		idempotencyKey: string | undefined,
+		connection: BrokerConnectionIdentity | undefined,
+	): Promise<BrokerResponse> {
+		if (
+			!idempotencyKey ||
+			idempotencyKey.length > MAX_SPAWN_IDEMPOTENCY_KEY_LENGTH ||
+			Object.keys(input).some(key => key !== "cwd") ||
+			typeof input.cwd !== "string" ||
+			!path.isAbsolute(input.cwd)
+		)
+			return error("invalid_input", "subsession.spawn.reconcile requires an absolute cwd and idempotency key.");
+		let parent: NonNullable<SpawnAdmissionInput["parent"]>;
+		try {
+			const authorized = await this.parentConnections.authorize(connection, input.cwd);
+			if (
+				!authorized.host.context ||
+				path.resolve(authorized.host.context.agentDir) !== path.resolve(this.settings.agentDir)
+			)
+				return error("not_owned", "Parent and child must use the same persisted authentication profile.");
+			parent = { connection: connection!, lease: authorized.lease, context: authorized.host.context };
+		} catch {
+			return error(
+				"not_owned",
+				"Parent connection or inherited context was denied. Re-enroll a live parent using persisted auth login without runtime keys, selectors or client-backed tools.",
+			);
+		}
+		await this.#awaitParentSpawnPending(connection, idempotencyKey);
+		try {
+			parent.lease.assertCurrent(connection!);
+		} catch {
+			return error("not_owned", "Parent connection was revoked.");
+		}
+		const lifecycleIdentity = await deriveIdempotencyIdentity(
+			this.settings.agentDir,
+			"subsession.spawn",
+			`${parent.lease.host.ownerSessionId}:${idempotencyKey}`,
+		);
+		const store = this.#spawnAuthority;
+		if (!store) return error("unavailable", "spawn authority is unavailable");
+		const claim = store.claim(lifecycleIdentity);
+		if (!claim) return { ok: true, result: { status: "closed" } };
+		if (claim.parentRootSessionId !== parent.lease.host.ownerSessionId)
+			return error("not_owned", "Child is not owned by this parent connection.");
+		const authority = store.authority(lifecycleIdentity);
+		if (authority) {
+			try {
+				this.parentConnections.childLease(connection, lifecycleIdentity);
+			} catch {
+				return error("not_owned", "Child is not owned by this parent connection.");
+			}
+			if (!this.parentConnections.owns(authority)) return error("not_owned", "Child authority is unavailable.");
+			const pin = spawnPinFromAuthority(authority);
+			if (pin && claim.seed?.commandId && claim.seed.turnId) {
+				try {
+					await this.#abortParentSeed(parent.lease, pin, claim.seed.commandId, claim.seed.turnId, connection);
+				} catch {
+					// Closing the exact child remains the authoritative cleanup path.
+				}
+			}
+		}
+		let outcome = await this.#closeSpawnAuthority(lifecycleIdentity);
+		if (
+			outcome !== "closed" &&
+			!authority &&
+			claim.substrateProof === undefined &&
+			(claim.state === "prepared" || claim.state === "pre_send_rejected")
+		) {
+			try {
+				await store.persistTransition(lifecycleIdentity, {
+					claimId: claim.claimId,
+					from: claim.state,
+					to: "closed",
+				});
+				outcome = "closed";
+			} catch {
+				// Retain the unresolved claim for a same-key retry.
+			}
+		}
+		return { ok: true, result: { status: outcome === "closed" ? "closed" : "uncertain" } };
 	}
 
 	async #abortParentSeed(
@@ -6762,6 +6893,8 @@ export class Broker {
 			}
 		}
 		if (operation === "subsession.spawn") return this.#handleParentSpawn(input, idempotencyKey, connection);
+		if (operation === "subsession.spawn.reconcile")
+			return this.#handleParentSpawnReconcile(input, idempotencyKey, connection);
 		if (["subsession.child", "subsession.turn.prepare", "subsession.turn.abort"].includes(operation))
 			return this.#handleParentChild(operation, input, idempotencyKey, connection);
 		if (operation === "subsession.close") return this.#handleParentClose(input, connection);
