@@ -9,8 +9,7 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import packageJson from "../../package.json" with { type: "json" };
-import { isSdkInternalRuntimeImagePresent, resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
+import { resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
 import {
 	openSessionIdReader,
 	type ReleasedProcess,
@@ -447,7 +446,7 @@ export function sdkBrokerAgentDirFromArgs(args: readonly string[]): string | und
 
 // DYLD variables that can inject code at startup. These are distinct from DYLD_PRINT_LIBRARIES
 // and similar diagnostics, which cannot load code but only control logging/tracing behavior.
-const DYLD_INJECTION_VARIABLES = [
+const DYLD_INJECTION_VARIABLES = new Set([
 	"DYLD_INSERT_LIBRARIES",
 	"DYLD_LIBRARY_PATH",
 	"DYLD_FRAMEWORK_PATH",
@@ -459,11 +458,7 @@ const DYLD_INJECTION_VARIABLES = [
 	"DYLD_IMAGE_SUFFIX",
 	"DYLD_SHARED_CACHE_DIR",
 	"DYLD_SHARED_REGION",
-] as const;
-
-const DYLD_INJECTION_PATTERN = DYLD_INJECTION_VARIABLES.join("|");
-const ALWAYS_REJECTED_STARTUP_INJECTION = new RegExp(`(?:^|[\\s\\0])(?:${DYLD_INJECTION_PATTERN}|BUN_OPTIONS)=`);
-const POSIX_LD_INJECTION = /(?:^|[\s\0])(?:LD_PRELOAD|LD_AUDIT)=/;
+]);
 // Node/Bun options that execute or load attacker-chosen code. Benign options such as
 // `--no-warnings` do not inject code and remain acceptable.
 const CODE_LOADING_NODE_OPTION = /^(?:--(?:require|import|loader|experimental-loader|preload)(?:=|$)|-r(?:\S|$))/;
@@ -477,125 +472,150 @@ function hasCodeLoadingNodeOptions(value: string): boolean {
 }
 
 /**
- * `ps -E` prints argv followed by a space-separated environment, so option values cannot be
- * split from the following assignment reliably. Scan the tokens after each `NODE_OPTIONS=`
- * assignment until the next environment assignment for code-loading options.
+ * Whether a process environment carries a startup-code injection variable. Entries are
+ * structured `NAME=VALUE` strings (NUL-delimited `/proc/<pid>/environ` on Linux, decoded
+ * `KERN_PROCARGS2` entries on Darwin), so assignment-like text inside a benign value is
+ * never mistaken for a variable. `LD_PRELOAD` and `LD_AUDIT` are inert on Darwin (dyld
+ * uses the `DYLD_*` controls); `NODE_OPTIONS` is rejected only when it carries a
+ * code-loading option. Malformed entries fail closed.
  */
-function hasDarwinCodeLoadingNodeOptions(environment: string): boolean {
-	const tokens = environment.split(/\s+/).filter(Boolean);
-	const marker = "NODE_OPTIONS=";
-	for (let index = 0; index < tokens.length; index++) {
-		const token = tokens[index]!;
-		if (!token.startsWith(marker)) continue;
-		const firstValue = token.slice(marker.length);
-		if (firstValue && hasCodeLoadingNodeOptions(firstValue)) return true;
-		for (let next = index + 1; next < tokens.length; next++) {
-			const nextToken = tokens[next]!;
-			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(nextToken)) break;
-			if (hasCodeLoadingNodeOptions(nextToken)) return true;
+export function hasBrokerStartupInjection(
+	entries: readonly string[],
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	for (const entry of entries) {
+		const equals = entry.indexOf("=");
+		if (equals <= 0) return true;
+		const name = entry.slice(0, equals);
+		if (name === "BUN_OPTIONS" || DYLD_INJECTION_VARIABLES.has(name)) return true;
+		if (platform !== "darwin" && (name === "LD_PRELOAD" || name === "LD_AUDIT")) return true;
+		if (name === "NODE_OPTIONS" && hasCodeLoadingNodeOptions(entry.slice(equals + 1))) return true;
+	}
+	return false;
+}
+
+const DARWIN_CTL_KERN = 1;
+const DARWIN_KERN_ARGMAX = 8;
+const DARWIN_KERN_PROCARGS2 = 49;
+const MAX_DARWIN_ARGMAX_BYTES = 16 * 1024 * 1024;
+const processEnvironmentDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function decodeUtf8Entry(bytes: Uint8Array, start: number, end: number): string | undefined {
+	try {
+		return processEnvironmentDecoder.decode(bytes.subarray(start, end));
+	} catch {
+		return undefined;
+	}
+}
+
+function findNulByte(bytes: Uint8Array, start: number): number {
+	for (let index = start; index < bytes.byteLength; index++) {
+		if (bytes[index] === 0) return index;
+	}
+	return -1;
+}
+
+/**
+ * Decode the environment entries from a Darwin `KERN_PROCARGS2` buffer. The layout is
+ * `argc`, executable path, zero padding, `argc` argv strings, then NUL-delimited
+ * environment entries. Truncated, malformed, or invalid UTF-8 buffers return undefined
+ * so callers fail closed.
+ */
+export function decodeDarwinProcessEnvironment(bytes: Uint8Array, argmax: number): string[] | undefined {
+	if (!Number.isSafeInteger(argmax) || argmax < 4 || bytes.byteLength >= argmax || bytes.byteLength < 4)
+		return undefined;
+	const argc = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(0, true);
+	if (argc < 1 || argc > 100_000) return undefined;
+	let cursor = 4;
+	const pathEnd = findNulByte(bytes, cursor);
+	if (pathEnd <= cursor || decodeUtf8Entry(bytes, cursor, pathEnd) === undefined) return undefined;
+	cursor = pathEnd + 1;
+	while (cursor < bytes.byteLength && bytes[cursor] === 0) cursor++;
+	if (cursor >= bytes.byteLength) return undefined;
+	for (let index = 0; index < argc; index++) {
+		const end = findNulByte(bytes, cursor);
+		if (end <= cursor || decodeUtf8Entry(bytes, cursor, end) === undefined) return undefined;
+		cursor = end + 1;
+	}
+	const entries: string[] = [];
+	while (cursor < bytes.byteLength) {
+		const end = findNulByte(bytes, cursor);
+		if (end < 0) return undefined;
+		if (end === cursor) {
+			for (let index = cursor; index < bytes.byteLength; index++) {
+				if (bytes[index] !== 0) return undefined;
+			}
+			return entries;
 		}
+		const entry = decodeUtf8Entry(bytes, cursor, end);
+		if (entry === undefined) return undefined;
+		entries.push(entry);
+		cursor = end + 1;
 	}
-	return false;
+	return entries;
 }
 
-function hasNulSeparatedCodeLoadingNodeOptions(environment: string): boolean {
-	for (const entry of environment.split("\0")) {
-		if (!entry.startsWith("NODE_OPTIONS=")) continue;
-		if (hasCodeLoadingNodeOptions(entry.slice("NODE_OPTIONS=".length))) return true;
+function readDarwinProcessEnvironment(pid: number): string[] | undefined {
+	if (process.platform !== "darwin" || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fff_ffff) return undefined;
+	try {
+		const library = dlopen("/usr/lib/libSystem.B.dylib", {
+			sysctl: {
+				args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64],
+				returns: FFIType.i32,
+			},
+		});
+		try {
+			const maxMib = new Int32Array([DARWIN_CTL_KERN, DARWIN_KERN_ARGMAX]);
+			const maxBytes = new Uint8Array(4);
+			const maxLength = new BigUint64Array([4n]);
+			if (library.symbols.sysctl(ptr(maxMib), maxMib.length, ptr(maxBytes), ptr(maxLength), null, 0) !== 0)
+				return undefined;
+			if (maxLength[0] !== 4n) return undefined;
+			const argmax = new DataView(maxBytes.buffer, maxBytes.byteOffset, maxBytes.byteLength).getInt32(0, true);
+			if (!Number.isSafeInteger(argmax) || argmax < 4 || argmax > MAX_DARWIN_ARGMAX_BYTES) return undefined;
+			const buffer = new Uint8Array(argmax);
+			const length = new BigUint64Array([BigInt(argmax)]);
+			const mib = new Int32Array([DARWIN_CTL_KERN, DARWIN_KERN_PROCARGS2, pid]);
+			if (library.symbols.sysctl(ptr(mib), mib.length, ptr(buffer), ptr(length), null, 0) !== 0) return undefined;
+			const returnedLength = Number(length[0]);
+			if (!Number.isSafeInteger(returnedLength) || returnedLength <= 0 || returnedLength > buffer.byteLength)
+				return undefined;
+			return decodeDarwinProcessEnvironment(buffer.subarray(0, returnedLength), argmax);
+		} finally {
+			library.close();
+		}
+	} catch {
+		return undefined;
 	}
-	return false;
 }
 
 /**
- * Whether a process environment dump carries a startup-code injection variable. Accepts
- * both `/proc/<pid>/environ` (NUL-separated) and Darwin `ps -E` output (space-separated).
- * `LD_PRELOAD` and `LD_AUDIT` are inert on Darwin (dyld uses the `DYLD_*` controls);
- * `NODE_OPTIONS` is rejected only when it carries a code-loading option. When the
- * platform is omitted, the dump format identifies it: NUL-separated is `/proc` (Linux),
- * space-separated is Darwin `ps -E`.
+ * Whether the broker at `pid` started without startup-code injection. Reads structured
+ * environment entries (`/proc/<pid>/environ` on Linux, `KERN_PROCARGS2` on Darwin). Fails
+ * closed: an unreadable or malformed environment is treated as injected.
  */
-export function hasBrokerStartupInjection(environment: string, platform?: NodeJS.Platform): boolean {
-	const effectivePlatform = platform ?? (environment.includes("\0") ? "linux" : "darwin");
-	if (ALWAYS_REJECTED_STARTUP_INJECTION.test(environment)) return true;
-	if (effectivePlatform !== "darwin" && POSIX_LD_INJECTION.test(environment)) return true;
-	return environment.includes("\0")
-		? hasNulSeparatedCodeLoadingNodeOptions(environment)
-		: hasDarwinCodeLoadingNodeOptions(environment);
-}
-
-/**
- * The environment part of a `ps -E -o command=` line, given the same process's
- * `ps -o command=` line. Undefined when either is empty or the environment line does
- * not extend the argv line (the process changed between probes): callers fail closed.
- */
-export function darwinEnvironmentSuffix(command: string, withEnvironment: string): string | undefined {
-	const argv = command.replace(/\n$/, "");
-	const full = withEnvironment.replace(/\n$/, "");
-	if (!argv.trim() || !full.startsWith(argv)) return undefined;
-	return full.slice(argv.length);
-}
-
-/**
- * Whether the broker at `pid` started without startup-code injection. Fails closed:
- * an unreadable environment is treated as injected.
- */
-export async function brokerEnvironmentMatches(
-	pid: number,
-	deadlineMs = SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS,
-): Promise<boolean> {
-	let environment: string;
+export async function brokerEnvironmentMatches(pid: number): Promise<boolean> {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	let entries: string[] | undefined;
 	try {
 		if (process.platform === "linux") {
-			environment = await fs.readFile(`/proc/${pid}/environ`, "utf8");
+			const environment = await fs.readFile(`/proc/${pid}/environ`, "utf8");
+			entries = environment.split("\0").filter(entry => entry.length > 0);
 		} else if (process.platform === "darwin") {
-			// `ps -E -o command=` prints argv followed by the environment, so an argv token shaped
-			// like an assignment would read as one. Probe argv alone too and scan only the suffix.
-			const probe = (args: string[]) =>
-				Bun.spawn(["/bin/ps", ...args, "-ww", "-o", "command=", "-p", String(pid)], {
-					stdout: "pipe",
-					stderr: "ignore",
-				});
-			const commandProbe = probe([]);
-			const environmentProbe = probe(["-E"]);
-			let timedOut = false;
-			const timer = setTimeout(
-				() => {
-					timedOut = true;
-					commandProbe.kill("SIGKILL");
-					environmentProbe.kill("SIGKILL");
-				},
-				Math.max(1, deadlineMs),
-			);
-			try {
-				// Drain stdout while waiting: a large environment would otherwise fill the pipe
-				// and stall ps until the deadline.
-				const [command, withEnvironment] = await Promise.all([
-					commandProbe.stdout.text(),
-					environmentProbe.stdout.text(),
-					commandProbe.exited,
-					environmentProbe.exited,
-				]);
-				if (timedOut || commandProbe.exitCode !== 0 || environmentProbe.exitCode !== 0) return false;
-				const suffix = darwinEnvironmentSuffix(command, withEnvironment);
-				if (suffix === undefined) return false;
-				environment = suffix;
-			} finally {
-				clearTimeout(timer);
-			}
+			entries = readDarwinProcessEnvironment(pid);
 		} else {
 			return false;
 		}
 	} catch {
 		return false;
 	}
-	return !hasBrokerStartupInjection(environment, process.platform);
+	if (!entries) return false;
+	return !hasBrokerStartupInjection(entries, process.platform);
 }
 
 export type SparedSdkBrokerDiscovery = {
 	pid: number;
 	incarnation: string;
-	packageGeneration?: string;
-	runtime?: string;
 };
 
 export type SparedSdkBrokerDeps = {
@@ -611,32 +631,16 @@ export type SparedSdkBrokerDeps = {
 	lineage: (pid: number) => Set<number> | undefined;
 	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
 	incarnationOf: (pid: number) => string | undefined;
-	/** Package generation of this installation; required to spare a broker from another runtime. */
-	expectedPackageGeneration?: string;
-	/** Whether a foreign broker's published runtime image is still present on disk. */
-	runtimeImagePresent?: (file: string) => Promise<boolean>;
 };
-
-function isValidForeignBrokerLaunchShape(shape: SdkBrokerLaunchShape): boolean {
-	if (!path.isAbsolute(shape.executable)) return false;
-	if (shape.kind === "compiled") return true;
-	if (!path.isAbsolute(shape.cli) || !path.isAbsolute(shape.config)) return false;
-	if (path.basename(shape.cli) !== "cli.ts") return false;
-	const expectedConfig = path.resolve(path.dirname(shape.cli), "sdk", "broker", "internal-source.bunfig.toml");
-	return path.resolve(shape.config) === expectedConfig;
-}
 
 /**
  * Spare an owned broker and its descendants only when it is a genuine gjc broker.
  *
- * A broker launched by this installation must have the exact spawn argv and be the
- * executable the kernel reports at that pid and incarnation. A broker launched by another
- * installation is accepted only when its argv has the strict compiled/source launch shape,
- * discovery publishes a matching package generation and runtime image, the kernel reports
- * that runtime image at the pid and incarnation, and the image is still present. Both paths
- * require matching discovery identity, a stable incarnation, and a safe environment with no
- * startup-code injection. Discovery and argv alone are writable/spoofable and are not
- * executable authority.
+ * The candidate must have this installation's exact spawn argv, be the executable the
+ * kernel reports at that pid and incarnation, carry no environment startup-code
+ * injection, and match the published discovery identity at a stable incarnation. A
+ * broker launched by another installation (or any forged launch) is reaped: writable
+ * discovery and a self-selected executable path do not establish GJC provenance.
  */
 export async function findSparedSdkBrokerPids(
 	owned: Iterable<Pick<NativeProcess, "pid" | "incarnation" | "args">>,
@@ -655,34 +659,12 @@ export async function findSparedSdkBrokerPids(
 		const { agentDir } = shape;
 		const expected = deps.expectedBrokerArgv(agentDir);
 		if (!expected?.length) continue;
-		const exactOwn = expected.length === args.length && expected.every((arg, index) => arg === args[index]);
-		const readDiscovery = () =>
-			Promise.resolve()
-				.then(() => deps.readDiscovery(agentDir))
-				.catch(() => null);
-		let discovery: SparedSdkBrokerDiscovery | null;
-		if (exactOwn) {
-			if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected![0]!)) continue;
-			if (!(await deps.environMatches(processRef.pid))) continue;
-			discovery = await readDiscovery();
-		} else {
-			if (!isValidForeignBrokerLaunchShape(shape)) continue;
-			const expectedGeneration = deps.expectedPackageGeneration;
-			const runtimeImagePresent = deps.runtimeImagePresent;
-			if (!expectedGeneration || !runtimeImagePresent) continue;
-			discovery = await readDiscovery();
-			if (!discovery || discovery.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation)
-				continue;
-			const runtime = discovery.runtime;
-			const generation = discovery.packageGeneration;
-			if (runtime !== undefined && (typeof runtime !== "string" || !path.isAbsolute(runtime))) continue;
-			if (typeof generation !== "string" || generation !== expectedGeneration) continue;
-			const executable = runtime ?? shape.executable;
-			if (path.resolve(shape.executable) !== path.resolve(executable)) continue;
-			if (!(await runtimeImagePresent(executable))) continue;
-			if (!deps.executableMatches(processRef.pid, processRef.incarnation, executable)) continue;
-			if (!(await deps.environMatches(processRef.pid))) continue;
-		}
+		if (expected.length !== args.length || !expected.every((arg, index) => arg === args[index])) continue;
+		if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
+		if (!(await deps.environMatches(processRef.pid))) continue;
+		const discovery = await Promise.resolve()
+			.then(() => deps.readDiscovery(agentDir))
+			.catch(() => null);
 		if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
 		// The lineage walk reads the root by bare pid, so only trust it if the broker
 		// still holds the same incarnation afterwards.
@@ -729,11 +711,6 @@ async function readPublishedSdkBroker(agentDir: string): Promise<SparedSdkBroker
 	// and incarnation are still checked against the kernel.
 	return readBrokerDiscovery(agentDir, Number.POSITIVE_INFINITY);
 }
-
-const EXPECTED_PACKAGE_GENERATION = (() => {
-	const version = (packageJson as { version?: unknown }).version;
-	return typeof version === "string" && version.length > 0 ? version : undefined;
-})();
 
 export async function runBashShellGuardian(): Promise<void> {
 	if (!enableLinuxChildSubreaper()) throw new Error("Linux child subreaper setup failed.");
@@ -984,8 +961,6 @@ export async function runBashShellGuardian(): Promise<void> {
 								candidate => candidate.pid === pid && candidate.incarnation === incarnation,
 							),
 						environMatches: brokerEnvironmentMatches,
-						expectedPackageGeneration: EXPECTED_PACKAGE_GENERATION,
-						runtimeImagePresent: isSdkInternalRuntimeImagePresent,
 						lineage: pid => darwinTracker.lineage(pid),
 						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
 					});
