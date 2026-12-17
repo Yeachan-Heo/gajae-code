@@ -428,6 +428,8 @@ Desktop sets `requireProjectMcpOptIn: true` for conversation sessions. This keep
 user MCP registrations available but excludes all project registrations unless the user
 explicitly sets `mcp.enableProjectConfig: true` in global settings. This is a global
 choice, not a per-workspace approval. Project settings cannot grant that permission.
+Until then, project declarations cannot shadow same-named user registrations and the
+project `disabledServers` list does not apply. User exclusions still apply.
 Other embedders retain their existing policy unless they opt into this restriction.
 
 `storage: { managed: true }` resolves the canonical workspace destination inside the SDK;

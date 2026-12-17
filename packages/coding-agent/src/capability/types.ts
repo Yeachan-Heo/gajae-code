@@ -94,6 +94,8 @@ export interface LoadOptions {
 	providers?: string[];
 	/** Exclude these providers (by ID). Default: none */
 	excludeProviders?: string[];
+	/** Drop project items before resolving name collisions with user registrations. */
+	excludeProjectScope?: boolean;
 	/** Custom cwd. Default: getProjectDir() */
 	cwd?: string;
 	/**

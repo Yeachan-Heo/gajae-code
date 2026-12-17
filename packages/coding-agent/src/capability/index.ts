@@ -330,6 +330,7 @@ async function loadImpl<T>(
 				continue;
 			}
 
+			if (options.excludeProjectScope && itemWithSource._source.level === "project") continue;
 			const extensionId = capability.toExtensionId?.(itemWithSource);
 			if (extensionId && disabledExtensionIds.has(extensionId)) {
 				continue;

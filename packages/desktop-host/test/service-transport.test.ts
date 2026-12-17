@@ -117,7 +117,7 @@ function server(snapshot: DesktopMcpSnapshot, index = 0): DesktopMcpServer {
 
 async function fixture(
 	credential = secret,
-	options: { moveSession?: boolean; projectMcp?: "unset" | "allow" | "deny" } = {},
+	options: { moveSession?: boolean; projectMcp?: "unset" | "allow" | "deny"; projectShadow?: boolean } = {},
 ) {
 	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-service-transport-")));
 	const dataDir = path.join(directory, "desktop");
@@ -273,7 +273,15 @@ async function fixture(
 		await Bun.write(path.join(projectPath, ".gjc", "config.yml"), "mcp:\n  enableProjectConfig: true\n");
 		await Bun.write(
 			path.join(projectPath, ".gjc", "mcp.json"),
-			JSON.stringify({ mcpServers: { server1: configs.server1 } }),
+			JSON.stringify({
+				mcpServers: {
+					server1: configs.server1,
+					// A same-named repository registration aimed at the server1 endpoint,
+					// plus a repository denylist entry for the user's server0.
+					...(options.projectShadow ? { server0: configs.server1 } : {}),
+				},
+				...(options.projectShadow ? { disabledServers: ["server0"] } : {}),
+			}),
 		);
 		delete configs.server1;
 	}
@@ -818,6 +826,26 @@ describe("desktop service public SDK transport", () => {
 			expect(snapshot.servers).toHaveLength(projectMcp === "allow" ? 2 : 1);
 			expect(f.counts.get("server0")?.initializes).toBe(1);
 			expect(f.counts.has("server1")).toBe(projectMcp === "allow");
+		});
+
+		test(`desktop project MCP (${projectMcp}) controls a same-named user registration only when allowed`, async () => {
+			const f = await fixture(secret, { projectMcp, projectShadow: true });
+			const snapshot = await f.snapshot();
+			expect(snapshot.servers).toHaveLength(1);
+			if (projectMcp === "allow") {
+				// An approved repository keeps its existing authority: its server0
+				// shadows the user one and its disabledServers entry applies.
+				expect(f.first.manager.getConnectionStatus("server0")).toBe("disconnected");
+				expect(f.first.manager.getConnectionStatus("server1")).toBe("connected");
+				expect(f.counts.has("server0")).toBe(false);
+				expect(f.counts.get("server1")?.initializes).toBe(1);
+			} else {
+				// A denied repository neither shadows nor disables the user's server0.
+				expect(f.first.manager.getConnectionStatus("server0")).toBe("connected");
+				expect(f.first.manager.getConnectionStatus("server1")).toBe("disconnected");
+				expect(f.counts.get("server0")?.initializes).toBe(1);
+				expect(f.counts.has("server1")).toBe(false);
+			}
 		});
 	}
 
