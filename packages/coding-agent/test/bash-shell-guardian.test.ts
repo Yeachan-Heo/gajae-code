@@ -49,8 +49,8 @@ describe("bash-shell-guardian", () => {
 		const linuxEnviron = (...entries: string[]) => `${entries.join("\0")}\0`;
 
 		it("accepts a clean broker environment", () => {
-			expect(hasBrokerStartupInjection(darwinPs("PATH=/usr/bin HOME=/Users/me TERM=xterm"))).toBe(false);
-			expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", "HOME=/root"))).toBe(false);
+			expect(hasBrokerStartupInjection(darwinPs("PATH=/usr/bin HOME=/Users/me TERM=xterm"), "darwin")).toBe(false);
+			expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", "HOME=/root"), "linux")).toBe(false);
 		});
 
 		for (const assignment of [
@@ -59,31 +59,81 @@ describe("bash-shell-guardian", () => {
 			"DYLD_FRAMEWORK_PATH=/tmp/fw",
 			"DYLD_SHARED_CACHE_DIR=/tmp/cache",
 			"DYLD_SHARED_REGION=private",
-			"LD_PRELOAD=/tmp/hook.so",
-			"LD_AUDIT=/tmp/audit.so",
 			"BUN_OPTIONS=--preload=/tmp/hook.ts",
 			"NODE_OPTIONS=--require=/tmp/hook.js",
 		]) {
 			it(`rejects ${assignment.slice(0, assignment.indexOf("="))}`, () => {
-				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment} HOME=/Users/me`))).toBe(true);
-				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment))).toBe(true);
+				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment} HOME=/Users/me`), "darwin")).toBe(
+					true,
+				);
+				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment), "linux")).toBe(true);
 			});
 		}
 
+		it("rejects LD_PRELOAD and LD_AUDIT on POSIX platforms that honor them", () => {
+			for (const assignment of ["LD_PRELOAD=/tmp/hook.so", "LD_AUDIT=/tmp/audit.so"]) {
+				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment}`))).toBe(false);
+				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment))).toBe(true);
+				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment}`), "darwin")).toBe(false);
+				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment), "darwin")).toBe(false);
+				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment}`), "linux")).toBe(true);
+				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment), "linux")).toBe(true);
+			}
+		});
+
+		it("accepts benign NODE_OPTIONS and rejects code-loading NODE_OPTIONS", () => {
+			for (const platform of ["darwin", "linux"] as const) {
+				const environment =
+					platform === "darwin"
+						? darwinPs("NODE_OPTIONS=--no-warnings PATH=/usr/bin")
+						: linuxEnviron("NODE_OPTIONS=--no-warnings", "PATH=/usr/bin");
+				expect(hasBrokerStartupInjection(environment, platform)).toBe(false);
+			}
+			for (const nodeOptions of [
+				"--require /tmp/hook.js",
+				"--require=/tmp/hook.js",
+				"-r /tmp/hook.js",
+				"--import file:///tmp/hook.mjs",
+				"--loader /tmp/loader.mjs",
+				"--experimental-loader /tmp/loader.mjs",
+				"--preload /tmp/hook.ts",
+				"--no-warnings --require /tmp/hook.js",
+			]) {
+				expect(hasBrokerStartupInjection(darwinPs(`NODE_OPTIONS=${nodeOptions} PATH=/usr/bin`), "darwin")).toBe(
+					true,
+				);
+				expect(
+					hasBrokerStartupInjection(linuxEnviron(`NODE_OPTIONS=${nodeOptions}`, "PATH=/usr/bin"), "linux"),
+				).toBe(true);
+			}
+		});
+
+		it("rejects a code-loading option hidden after a space in ps output", () => {
+			// ps -E cannot delimit NODE_OPTIONS values, so a benign leading option must not hide a loader.
+			expect(
+				hasBrokerStartupInjection(
+					darwinPs("NODE_OPTIONS=--no-warnings --require /tmp/hook.js PATH=/usr/bin"),
+					"darwin",
+				),
+			).toBe(true);
+		});
+
 		it("rejects a preload hidden after a space inside an option value", () => {
 			// ps -E cannot delimit values, so "--smol --preload x" must not read as a clean BUN_OPTIONS=--smol.
-			expect(hasBrokerStartupInjection(darwinPs("BUN_OPTIONS=--smol --preload /tmp/hook.ts PATH=/usr/bin"))).toBe(
-				true,
-			);
+			expect(
+				hasBrokerStartupInjection(darwinPs("BUN_OPTIONS=--smol --preload /tmp/hook.ts PATH=/usr/bin"), "darwin"),
+			).toBe(true);
 		});
 
 		it("does not treat a name suffix as an injection variable", () => {
-			expect(hasBrokerStartupInjection(darwinPs("MY_BUN_OPTIONS=x XLD_PRELOAD=y"))).toBe(false);
+			expect(hasBrokerStartupInjection(darwinPs("MY_BUN_OPTIONS=x XLD_PRELOAD=y"), "darwin")).toBe(false);
 		});
 
 		it("does not treat DYLD_PRINT_LIBRARIES (a diagnostic variable) as an injection", () => {
-			expect(hasBrokerStartupInjection(darwinPs("DYLD_PRINT_LIBRARIES=1 PATH=/usr/bin"))).toBe(false);
-			expect(hasBrokerStartupInjection(linuxEnviron("DYLD_PRINT_LIBRARIES=1", "PATH=/usr/bin"))).toBe(false);
+			expect(hasBrokerStartupInjection(darwinPs("DYLD_PRINT_LIBRARIES=1 PATH=/usr/bin"), "darwin")).toBe(false);
+			expect(hasBrokerStartupInjection(linuxEnviron("DYLD_PRINT_LIBRARIES=1", "PATH=/usr/bin"), "linux")).toBe(
+				false,
+			);
 		});
 
 		it("rejects all documented DYLD code-loading variables", () => {
@@ -100,8 +150,8 @@ describe("bash-shell-guardian", () => {
 			];
 			for (const varName of dyldVars) {
 				const assignment = `${varName}=/tmp/value`;
-				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment}`))).toBe(true);
-				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment))).toBe(true);
+				expect(hasBrokerStartupInjection(darwinPs(`PATH=/usr/bin ${assignment}`), "darwin")).toBe(true);
+				expect(hasBrokerStartupInjection(linuxEnviron("PATH=/usr/bin", assignment), "linux")).toBe(true);
 			}
 		});
 	});
@@ -146,6 +196,10 @@ describe("bash-shell-guardian", () => {
 
 		it.skipIf(!supported)("accepts DYLD_PRINT_LIBRARIES, a diagnostic-only variable", async () => {
 			expect(await matchesWithEnv({ DYLD_PRINT_LIBRARIES: "1" })).toBe(true);
+		});
+
+		it.skipIf(!supported)("accepts benign NODE_OPTIONS", async () => {
+			expect(await matchesWithEnv({ NODE_OPTIONS: "--no-warnings" })).toBe(true);
 		});
 
 		it.skipIf(!supported)("rejects a process started with a code-loading variable", async () => {
@@ -630,6 +684,170 @@ describe("bash-shell-guardian", () => {
 				const forged = [...expected];
 				forged[index] = replacement;
 				expect((await findSparedSdkBrokerPids([owned(10, "b", forged)], deps)).size).toBe(0);
+			}
+		});
+
+		it("spares a package-generation-compatible broker from another compiled installation", async () => {
+			const foreign = ["/opt/other/gjc", "sdk", "broker-internal", "--agent-dir", "/agent"];
+			const executableChecks: Array<[number, string, string]> = [];
+			const runtimeChecks: string[] = [];
+			const spared = await findSparedSdkBrokerPids([owned(10, "b", foreign)], {
+				expectedBrokerArgv: brokerArgv,
+				executableMatches: (pid, incarnation, command) => {
+					executableChecks.push([pid, incarnation, command]);
+					return command === "/opt/other/gjc";
+				},
+				environMatches: async () => true,
+				expectedPackageGeneration: "1.2.3",
+				runtimeImagePresent: async file => {
+					runtimeChecks.push(file);
+					return true;
+				},
+				readDiscovery: async () => ({
+					pid: 10,
+					incarnation: "b",
+					packageGeneration: "1.2.3",
+					runtime: "/opt/other/gjc",
+				}),
+				lineage: () => new Set([10, 11]),
+				incarnationOf: () => "b",
+			});
+			expect([...spared].sort()).toEqual([10, 11]);
+			expect(executableChecks).toEqual([[10, "b", "/opt/other/gjc"]]);
+			expect(runtimeChecks).toEqual(["/opt/other/gjc"]);
+		});
+
+		it("spares a package-generation-compatible broker from another source installation", async () => {
+			const sourceRoot = "/opt/other/packages/coding-agent/src";
+			const foreign = [
+				"/opt/other/bin/bun",
+				"--no-env-file",
+				`--config=${sourceRoot}/sdk/broker/internal-source.bunfig.toml`,
+				`${sourceRoot}/cli.ts`,
+				"sdk",
+				"broker-internal",
+				"--agent-dir",
+				"/agent",
+			];
+			const spared = await findSparedSdkBrokerPids([owned(10, "b", foreign)], {
+				expectedBrokerArgv: brokerArgv,
+				executableMatches: (_pid, _incarnation, command) => command === "/opt/other/bin/bun",
+				environMatches: async () => true,
+				expectedPackageGeneration: "1.2.3",
+				runtimeImagePresent: async file => file === "/opt/other/bin/bun",
+				readDiscovery: async () => ({
+					pid: 10,
+					incarnation: "b",
+					packageGeneration: "1.2.3",
+					runtime: "/opt/other/bin/bun",
+				}),
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			});
+			expect([...spared]).toEqual([10]);
+		});
+
+		it("rejects a foreign broker unless its generation, runtime image, and kernel executable verify", async () => {
+			const foreign = ["/opt/other/gjc", "sdk", "broker-internal", "--agent-dir", "/agent"];
+			const base = {
+				pid: 10,
+				incarnation: "b",
+				packageGeneration: "1.2.3",
+				runtime: "/opt/other/gjc",
+			};
+			const baseDeps = {
+				expectedBrokerArgv: brokerArgv,
+				executableMatches: () => true,
+				environMatches: async () => true,
+				expectedPackageGeneration: "1.2.3",
+				runtimeImagePresent: async () => true,
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			};
+			for (const [name, deps] of [
+				["package generation mismatch", { readDiscovery: async () => ({ ...base, packageGeneration: "9.9.9" }) }],
+				["missing package generation", { readDiscovery: async () => ({ ...base, packageGeneration: undefined }) }],
+				["runtime image absent", { runtimeImagePresent: async () => false, readDiscovery: async () => base }],
+				["executable mismatch", { executableMatches: () => false, readDiscovery: async () => base }],
+				[
+					"argv executable differs from runtime",
+					{ readDiscovery: async () => ({ ...base, runtime: "/opt/other/other-gjc" }) },
+				],
+				["incarnation mismatch", { readDiscovery: async () => ({ ...base, incarnation: "other" }) }],
+				["local generation unavailable", { expectedPackageGeneration: undefined, readDiscovery: async () => base }],
+			] as const) {
+				const spared = await findSparedSdkBrokerPids([owned(10, "b", foreign)], { ...baseDeps, ...deps });
+				expect(spared.size, name).toBe(0);
+			}
+		});
+
+		it("spares a compatible foreign broker whose legacy discovery has no runtime image", async () => {
+			const foreign = ["/opt/other/gjc", "sdk", "broker-internal", "--agent-dir", "/agent"];
+			const checks: string[] = [];
+			const spared = await findSparedSdkBrokerPids([owned(10, "b", foreign)], {
+				expectedBrokerArgv: brokerArgv,
+				executableMatches: (_pid, _incarnation, command) => {
+					checks.push(`exe:${command}`);
+					return command === "/opt/other/gjc";
+				},
+				environMatches: async () => true,
+				expectedPackageGeneration: "1.2.3",
+				runtimeImagePresent: async file => {
+					checks.push(`image:${file}`);
+					return file === "/opt/other/gjc";
+				},
+				readDiscovery: async () => ({ pid: 10, incarnation: "b", packageGeneration: "1.2.3" }),
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			});
+			expect([...spared]).toEqual([10]);
+			expect(checks).toEqual(["image:/opt/other/gjc", "exe:/opt/other/gjc"]);
+		});
+
+		it("rejects forged launch shapes even with a compatible discovery record", async () => {
+			const sourceRoot = "/opt/other/packages/coding-agent/src";
+			const validSource = [
+				"/opt/other/bin/bun",
+				"--no-env-file",
+				`--config=${sourceRoot}/sdk/broker/internal-source.bunfig.toml`,
+				`${sourceRoot}/cli.ts`,
+				"sdk",
+				"broker-internal",
+				"--agent-dir",
+				"/agent",
+			];
+			const deps = {
+				expectedBrokerArgv: brokerArgv,
+				executableMatches: () => true,
+				environMatches: async () => true,
+				expectedPackageGeneration: "1.2.3",
+				runtimeImagePresent: async () => true,
+				readDiscovery: async () => ({
+					pid: 10,
+					incarnation: "b",
+					packageGeneration: "1.2.3",
+					runtime: "/opt/other/bin/bun",
+				}),
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			};
+			const forgedArgvs = [
+				["/usr/bin/python3", "x.py", "sdk", "broker-internal", "--agent-dir", "/agent"],
+				["/opt/other/bin/bun", "--env-file=evil", ...validSource.slice(2)],
+				["/opt/other/bin/bun", "--no-env-file", "--config=/tmp/evil.toml", ...validSource.slice(3)],
+				[
+					"/opt/other/bin/bun",
+					"--no-env-file",
+					`--config=${sourceRoot}/sdk/broker/internal-source.bunfig.toml`,
+					"/tmp/evil.ts",
+					"sdk",
+					"broker-internal",
+					"--agent-dir",
+					"/agent",
+				],
+			];
+			for (const argv of forgedArgvs) {
+				expect((await findSparedSdkBrokerPids([owned(10, "b", argv)], deps)).size).toBe(0);
 			}
 		});
 

@@ -1305,7 +1305,7 @@ describe("executeBash", () => {
 			for (let attempt = 0; attempt < 1_000 && !fs.existsSync(strayFile); attempt++) await Bun.sleep(20);
 			const strayPid = Number.parseInt(fs.readFileSync(strayFile, "utf8"), 10);
 			expect(Number.isSafeInteger(strayPid)).toBe(true);
-			fs.writeFileSync(readyFile, "1");
+			await Bun.write(readyFile, "1");
 			await Bun.sleep(50);
 			controller.abort();
 			expect(await run).toMatchObject({ cancelled: true });

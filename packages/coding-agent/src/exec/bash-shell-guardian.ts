@@ -9,7 +9,8 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
+import packageJson from "../../package.json" with { type: "json" };
+import { isSdkInternalRuntimeImagePresent, resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
 import {
 	openSessionIdReader,
 	type ReleasedProcess,
@@ -403,15 +404,45 @@ function supervisorArgv(): string[] {
 }
 
 /**
+ * The broker launch shapes `ensure.ts` spawns. The strict shape is the anti-forgery gate:
+ * arbitrary commands with a broker-shaped argv tail do not parse.
+ */
+export type SdkBrokerLaunchShape =
+	| { kind: "compiled"; executable: string; agentDir: string }
+	| { kind: "source"; executable: string; config: string; cli: string; agentDir: string };
+
+export function parseSdkBrokerLaunchArgs(args: readonly string[]): SdkBrokerLaunchShape | undefined {
+	if (args.length === 5) {
+		const [executable, sdk, action, flag, agentDir] = args;
+		if (executable && sdk === "sdk" && action === "broker-internal" && flag === "--agent-dir" && agentDir)
+			return { kind: "compiled", executable, agentDir };
+		return undefined;
+	}
+	if (args.length === 8) {
+		const [executable, noEnvFile, configArg, cli, sdk, action, flag, agentDir] = args;
+		if (
+			executable &&
+			noEnvFile === "--no-env-file" &&
+			configArg?.startsWith("--config=") &&
+			configArg.length > "--config=".length &&
+			cli &&
+			sdk === "sdk" &&
+			action === "broker-internal" &&
+			flag === "--agent-dir" &&
+			agentDir
+		)
+			return { kind: "source", executable, config: configArg.slice("--config=".length), cli, agentDir };
+	}
+	return undefined;
+}
+
+/**
  * Agent dir of a shared SDK broker launch argv (`... sdk broker-internal --agent-dir <dir>`),
  * the only shape `ensure.ts` spawns. The argv only says where to look; the published
  * discovery record decides whether the process is that broker.
  */
 export function sdkBrokerAgentDirFromArgs(args: readonly string[]): string | undefined {
-	const index = args.lastIndexOf("broker-internal");
-	if (index < 1 || args[index - 1] !== "sdk" || args[index + 1] !== "--agent-dir") return undefined;
-	if (args.length !== index + 3) return undefined;
-	return args[index + 2] || undefined;
+	return parseSdkBrokerLaunchArgs(args)?.agentDir;
 }
 
 // DYLD variables that can inject code at startup. These are distinct from DYLD_PRINT_LIBRARIES
@@ -430,21 +461,66 @@ const DYLD_INJECTION_VARIABLES = [
 	"DYLD_SHARED_REGION",
 ] as const;
 
-// Variables that run attacker-chosen code at broker startup. A genuine broker launch scrubs
-// `BUN_OPTIONS` (see sdk/broker/runtime.ts), so any of these marks a launch gjc did not make.
 const DYLD_INJECTION_PATTERN = DYLD_INJECTION_VARIABLES.join("|");
-const BROKER_STARTUP_INJECTION = new RegExp(
-	`(?:^|[\\s\\0])(?:${DYLD_INJECTION_PATTERN}|LD_PRELOAD|LD_AUDIT|BUN_OPTIONS|NODE_OPTIONS)=`,
-);
+const ALWAYS_REJECTED_STARTUP_INJECTION = new RegExp(`(?:^|[\\s\\0])(?:${DYLD_INJECTION_PATTERN}|BUN_OPTIONS)=`);
+const POSIX_LD_INJECTION = /(?:^|[\s\0])(?:LD_PRELOAD|LD_AUDIT)=/;
+// Node/Bun options that execute or load attacker-chosen code. Benign options such as
+// `--no-warnings` do not inject code and remain acceptable.
+const CODE_LOADING_NODE_OPTION = /^(?:--(?:require|import|loader|experimental-loader|preload)(?:=|$)|-r(?:\S|$))/;
+
+function hasCodeLoadingNodeOptions(value: string): boolean {
+	return value
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean)
+		.some(token => CODE_LOADING_NODE_OPTION.test(token.replace(/^["']|["']$/g, "")));
+}
+
+/**
+ * `ps -E` prints argv followed by a space-separated environment, so option values cannot be
+ * split from the following assignment reliably. Scan the tokens after each `NODE_OPTIONS=`
+ * assignment until the next environment assignment for code-loading options.
+ */
+function hasDarwinCodeLoadingNodeOptions(environment: string): boolean {
+	const tokens = environment.split(/\s+/).filter(Boolean);
+	const marker = "NODE_OPTIONS=";
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index]!;
+		if (!token.startsWith(marker)) continue;
+		const firstValue = token.slice(marker.length);
+		if (firstValue && hasCodeLoadingNodeOptions(firstValue)) return true;
+		for (let next = index + 1; next < tokens.length; next++) {
+			const nextToken = tokens[next]!;
+			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(nextToken)) break;
+			if (hasCodeLoadingNodeOptions(nextToken)) return true;
+		}
+	}
+	return false;
+}
+
+function hasNulSeparatedCodeLoadingNodeOptions(environment: string): boolean {
+	for (const entry of environment.split("\0")) {
+		if (!entry.startsWith("NODE_OPTIONS=")) continue;
+		if (hasCodeLoadingNodeOptions(entry.slice("NODE_OPTIONS=".length))) return true;
+	}
+	return false;
+}
 
 /**
  * Whether a process environment dump carries a startup-code injection variable. Accepts
  * both `/proc/<pid>/environ` (NUL-separated) and Darwin `ps -E` output (space-separated).
- * Values cannot be split reliably in `ps -E` output, so any assignment of these names
- * counts, whatever its value.
+ * `LD_PRELOAD` and `LD_AUDIT` are inert on Darwin (dyld uses the `DYLD_*` controls);
+ * `NODE_OPTIONS` is rejected only when it carries a code-loading option. When the
+ * platform is omitted, the dump format identifies it: NUL-separated is `/proc` (Linux),
+ * space-separated is Darwin `ps -E`.
  */
-export function hasBrokerStartupInjection(environment: string): boolean {
-	return BROKER_STARTUP_INJECTION.test(environment);
+export function hasBrokerStartupInjection(environment: string, platform?: NodeJS.Platform): boolean {
+	const effectivePlatform = platform ?? (environment.includes("\0") ? "linux" : "darwin");
+	if (ALWAYS_REJECTED_STARTUP_INJECTION.test(environment)) return true;
+	if (effectivePlatform !== "darwin" && POSIX_LD_INJECTION.test(environment)) return true;
+	return environment.includes("\0")
+		? hasNulSeparatedCodeLoadingNodeOptions(environment)
+		: hasDarwinCodeLoadingNodeOptions(environment);
 }
 
 /**
@@ -512,12 +588,19 @@ export async function brokerEnvironmentMatches(
 	} catch {
 		return false;
 	}
-	return !hasBrokerStartupInjection(environment);
+	return !hasBrokerStartupInjection(environment, process.platform);
 }
+
+export type SparedSdkBrokerDiscovery = {
+	pid: number;
+	incarnation: string;
+	packageGeneration?: string;
+	runtime?: string;
+};
 
 export type SparedSdkBrokerDeps = {
 	/** Published broker identity for an agent dir, read fresh; null when none is published. */
-	readDiscovery: (agentDir: string) => Promise<{ pid: number; incarnation: string } | null>;
+	readDiscovery: (agentDir: string) => Promise<SparedSdkBrokerDiscovery | null>;
 	/** Exact executable and arguments that this runtime uses to launch the broker. */
 	expectedBrokerArgv: (agentDir: string) => readonly string[] | undefined;
 	/** Whether the kernel reports this pid and incarnation executing the expected command. */
@@ -528,14 +611,32 @@ export type SparedSdkBrokerDeps = {
 	lineage: (pid: number) => Set<number> | undefined;
 	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
 	incarnationOf: (pid: number) => string | undefined;
+	/** Package generation of this installation; required to spare a broker from another runtime. */
+	expectedPackageGeneration?: string;
+	/** Whether a foreign broker's published runtime image is still present on disk. */
+	runtimeImagePresent?: (file: string) => Promise<boolean>;
 };
 
+function isValidForeignBrokerLaunchShape(shape: SdkBrokerLaunchShape): boolean {
+	if (!path.isAbsolute(shape.executable)) return false;
+	if (shape.kind === "compiled") return true;
+	if (!path.isAbsolute(shape.cli) || !path.isAbsolute(shape.config)) return false;
+	if (path.basename(shape.cli) !== "cli.ts") return false;
+	const expectedConfig = path.resolve(path.dirname(shape.cli), "sdk", "broker", "internal-source.bunfig.toml");
+	return path.resolve(shape.config) === expectedConfig;
+}
+
 /**
- * Spare an owned broker and its descendants only when its full launch argv matches this
- * runtime's broker spawn command, the kernel identifies the expected executable at
- * that pid and incarnation, discovery publishes the same pid and incarnation, and the
- * broker's environment is safe from startup-code injection (no preload, no DYLD_INSERT_LIBRARIES).
- * Discovery and argv alone are writable/spoofable and are not executable authority.
+ * Spare an owned broker and its descendants only when it is a genuine gjc broker.
+ *
+ * A broker launched by this installation must have the exact spawn argv and be the
+ * executable the kernel reports at that pid and incarnation. A broker launched by another
+ * installation is accepted only when its argv has the strict compiled/source launch shape,
+ * discovery publishes a matching package generation and runtime image, the kernel reports
+ * that runtime image at the pid and incarnation, and the image is still present. Both paths
+ * require matching discovery identity, a stable incarnation, and a safe environment with no
+ * startup-code injection. Discovery and argv alone are writable/spoofable and are not
+ * executable authority.
  */
 export async function findSparedSdkBrokerPids(
 	owned: Iterable<Pick<NativeProcess, "pid" | "incarnation" | "args">>,
@@ -549,16 +650,39 @@ export async function findSparedSdkBrokerPids(
 		} catch {
 			continue;
 		}
-		const agentDir = sdkBrokerAgentDirFromArgs(args);
-		if (!agentDir) continue;
+		const shape = parseSdkBrokerLaunchArgs(args);
+		if (!shape) continue;
+		const { agentDir } = shape;
 		const expected = deps.expectedBrokerArgv(agentDir);
-		if (!expected?.length || args.length !== expected.length || args.some((arg, index) => arg !== expected[index]))
-			continue;
-		if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
-		if (!(await deps.environMatches(processRef.pid))) continue;
-		const discovery = await Promise.resolve()
-			.then(() => deps.readDiscovery(agentDir))
-			.catch(() => null);
+		if (!expected?.length) continue;
+		const exactOwn = expected.length === args.length && expected.every((arg, index) => arg === args[index]);
+		const readDiscovery = () =>
+			Promise.resolve()
+				.then(() => deps.readDiscovery(agentDir))
+				.catch(() => null);
+		let discovery: SparedSdkBrokerDiscovery | null;
+		if (exactOwn) {
+			if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected![0]!)) continue;
+			if (!(await deps.environMatches(processRef.pid))) continue;
+			discovery = await readDiscovery();
+		} else {
+			if (!isValidForeignBrokerLaunchShape(shape)) continue;
+			const expectedGeneration = deps.expectedPackageGeneration;
+			const runtimeImagePresent = deps.runtimeImagePresent;
+			if (!expectedGeneration || !runtimeImagePresent) continue;
+			discovery = await readDiscovery();
+			if (!discovery || discovery.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation)
+				continue;
+			const runtime = discovery.runtime;
+			const generation = discovery.packageGeneration;
+			if (runtime !== undefined && (typeof runtime !== "string" || !path.isAbsolute(runtime))) continue;
+			if (typeof generation !== "string" || generation !== expectedGeneration) continue;
+			const executable = runtime ?? shape.executable;
+			if (path.resolve(shape.executable) !== path.resolve(executable)) continue;
+			if (!(await runtimeImagePresent(executable))) continue;
+			if (!deps.executableMatches(processRef.pid, processRef.incarnation, executable)) continue;
+			if (!(await deps.environMatches(processRef.pid))) continue;
+		}
 		if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
 		// The lineage walk reads the root by bare pid, so only trust it if the broker
 		// still holds the same incarnation afterwards.
@@ -597,7 +721,7 @@ export async function findSparedSdkBrokerPidsBounded(
 	}
 }
 
-async function readPublishedSdkBroker(agentDir: string): Promise<{ pid: number; incarnation: string } | null> {
+async function readPublishedSdkBroker(agentDir: string): Promise<SparedSdkBrokerDiscovery | null> {
 	// Loaded lazily so guardian startup does not pull in the SDK discovery modules; it
 	// only runs at cleanup when an owned process has the broker launch argv.
 	const { readBrokerDiscovery } = await import("../sdk/broker/discovery");
@@ -605,6 +729,11 @@ async function readPublishedSdkBroker(agentDir: string): Promise<{ pid: number; 
 	// and incarnation are still checked against the kernel.
 	return readBrokerDiscovery(agentDir, Number.POSITIVE_INFINITY);
 }
+
+const EXPECTED_PACKAGE_GENERATION = (() => {
+	const version = (packageJson as { version?: unknown }).version;
+	return typeof version === "string" && version.length > 0 ? version : undefined;
+})();
 
 export async function runBashShellGuardian(): Promise<void> {
 	if (!enableLinuxChildSubreaper()) throw new Error("Linux child subreaper setup failed.");
@@ -855,6 +984,8 @@ export async function runBashShellGuardian(): Promise<void> {
 								candidate => candidate.pid === pid && candidate.incarnation === incarnation,
 							),
 						environMatches: brokerEnvironmentMatches,
+						expectedPackageGeneration: EXPECTED_PACKAGE_GENERATION,
+						runtimeImagePresent: isSdkInternalRuntimeImagePresent,
 						lineage: pid => darwinTracker.lineage(pid),
 						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
 					});
