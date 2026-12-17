@@ -89,6 +89,7 @@ import {
 	prepareSpawnChildHostLaunch,
 	processIncarnationForBroker,
 	readSessionLifecycleFailure,
+	resolveHostStoredSavedSession,
 	supportsEphemeralSessions,
 	validateBrokerModelPresetSync,
 	writeEffectMarker,
@@ -6061,6 +6062,17 @@ export class Broker {
 			const resolveSessionId = typeof input.resolveSessionId === "string" ? input.resolveSessionId : undefined;
 			const cwd = typeof input.cwd === "string" ? input.cwd : undefined;
 			if (resolveSessionId && cwd) {
+				const hosted = await resolveHostStoredSavedSession(this, cwd, resolveSessionId);
+				if (hosted)
+					return {
+						...page,
+						result: {
+							...pageResult,
+							...("savedSession" in hosted
+								? { savedSession: hosted.savedSession }
+								: { savedSessionOmission: hosted.omission }),
+						},
+					};
 				const scope = await resolveManagedSessionScope({ cwd, agentDir: this.settings.agentDir });
 				let listed =
 					scope.kind === "resolved" ? await listManagedSessionCandidates({ scope: scope.scope }) : undefined;

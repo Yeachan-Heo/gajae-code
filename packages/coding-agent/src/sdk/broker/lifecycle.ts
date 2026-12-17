@@ -1765,6 +1765,51 @@ async function validateHostStoredTranscript(
 	};
 }
 
+/**
+ * session.list resolution of one saved session by id when the host supplies the session store.
+ * Returns undefined when no store is configured (the filesystem inventory applies). Otherwise the
+ * store is scanned under the broker sessions directory and each candidate is admitted through the
+ * same checks as a resume, so workspace and session identity are preserved; nothing is read from
+ * plaintext files.
+ */
+export async function resolveHostStoredSavedSession(
+	broker: Broker,
+	cwd: string,
+	sessionId: string,
+): Promise<{ savedSession: Record<string, unknown> } | { omission: Record<string, unknown> } | undefined> {
+	const loading = loadHostSessionStorage();
+	if (!loading) return undefined;
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return { omission: { sessionId, reason: "candidate_scan_failed" } };
+	}
+	const directory = path.resolve(broker.settings.agentDir, "sessions");
+	let files: string[];
+	try {
+		files = storage.listFilesSync(directory, "*.jsonl");
+	} catch {
+		return { omission: { sessionId, reason: "candidate_scan_failed" } };
+	}
+	const matches: ValidatedTranscript[] = [];
+	for (const file of files) {
+		const admitted = await validateHostStoredTranscript(broker, cwd, file, sessionId, "Saved", undefined, loading);
+		if (!("ok" in admitted)) matches.push(admitted);
+	}
+	if (matches.length === 0) return { omission: { sessionId, reason: "candidate_not_found" } };
+	if (matches.length > 1)
+		return { omission: { sessionId, reason: "candidate_ambiguous", candidateCount: matches.length } };
+	const match = matches[0]!;
+	return {
+		savedSession: {
+			id: match.id,
+			path: match.path,
+			identity: { ...match.identity, nlink: "1", ctimeNs: match.identity.mtimeNs },
+		},
+	};
+}
+
 async function validateSavedTranscript(
 	broker: Broker,
 	cwd: string,

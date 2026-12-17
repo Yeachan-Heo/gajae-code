@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
 import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
@@ -24,7 +25,7 @@ const cli = path.resolve(import.meta.dir, "../src/cli.ts");
 const ABSENT_ID = "00000000-0000-4000-8000-000000000000";
 
 async function fixture(moduleFile: string) {
-	const root = await fs.realpath(await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-broker-host-store-")));
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-")));
 	const agentDir = path.join(root, "agent");
 	const vault = path.join(root, "vault");
 	await fs.mkdir(vault, { recursive: true });
@@ -94,6 +95,16 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect(await fs.readFile(path.join(root, stored[0]!), "utf8")).toContain("vaulted hello");
 		expect(vault).toBe(path.join(root, "vault"));
 
+		// Cold discovery: session.list resolves the store-only transcript by id, with no plaintext mirror.
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		expect(listed).toMatchObject({ ok: true, result: { savedSession: { id: sessionId, path: sessionPath } } });
+		const unknown = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: ABSENT_ID });
+		expect(unknown).toMatchObject({ ok: true, result: { savedSessionOmission: { reason: "candidate_not_found" } } });
+		const foreign = await broker.handleRequest("session.list", {
+			cwd: path.join(root, "other"),
+			resolveSessionId: sessionId,
+		});
+		expect(foreign).toMatchObject({ ok: true, result: { savedSessionOmission: { reason: "candidate_not_found" } } });
 		setLifecycleCommandResolverForTest(broker, () => ({
 			file: process.execPath,
 			args: ["run", cli, "sdk", "session-host-internal"],
