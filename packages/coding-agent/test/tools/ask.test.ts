@@ -1989,7 +1989,7 @@ describe("AskTool multi-select inside a multi-question ask", () => {
 });
 
 describe("AskTool custom input", () => {
-	it("blocks an unchanged interview after Other until the decision is rephrased", async () => {
+	it("blocks an unchanged interview after Other while allowing a rephrased decision", async () => {
 		const tool = new AskTool(createSession());
 		const select = vi.fn(async (_prompt: string, options: string[]) => options[2]);
 		const context = createContext({ select, editor: async () => "잠금 의도가 뭐야?" });
@@ -2012,8 +2012,44 @@ describe("AskTool custom input", () => {
 		expect(
 			(await ask("reword", question.replace("Lock intent?", "Keep this goal?"))).details?.selectedOptions,
 		).toEqual(["Confirm"]);
-		await ask("again", question);
-		expect(select).toHaveBeenCalledTimes(3);
+		await expect(ask("again", question)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the pending Other guard after an unrelated interview question is answered", async () => {
+		const tool = new AskTool(createSession());
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			if (call === 1) return options.find(option => option.includes("Other"))!;
+			return options[0];
+		});
+		const context = createContext({ select, editor: async () => "Which constraint?" });
+		const ask = (id: string, question: string) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question,
+							options: [{ label: "Budget" }, { label: "Timeline" }],
+							deepInterview: deepInterviewMeta(),
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		const pending =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const unrelated =
+			"Round 3 | Component: Delivery | Targeting: Constraints | Why now: next | Ambiguity: 30%\n\nWhich rollout matters most?";
+		expect((await ask("first", pending)).details?.customInput).toBe("Which constraint?");
+		expect((await ask("unrelated", unrelated)).details?.selectedOptions).toEqual(["Budget"]);
+		await expect(ask("repeat", pending)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(2);
 	});
 
 	it("rejects a concurrent identical interview ask and leaves the post-Other guard intact", async () => {
@@ -2114,7 +2150,11 @@ describe("AskTool custom input", () => {
 						{
 							id,
 							question: questionText,
-							options: [{ label: "Budget" }, { label: "Timeline" }],
+							options: [
+								{ label: "Budget" },
+								{ label: "Timeline" },
+								{ label: `This is enough — stop at current ambiguity (${Math.round(ambiguity * 100)}%)` },
+							],
 							deepInterview: { ...deepInterviewMeta(), ambiguity },
 						},
 					],

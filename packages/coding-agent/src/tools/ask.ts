@@ -828,6 +828,16 @@ type AskParams = AskToolInput;
 /** Human-blocked ask admissions that are open, or answered without a durable spend row, keyed by session and classification. */
 const humanBlockedAsksInFlight = new Set<string>();
 
+const STANDING_EXIT_SCORE_SUFFIX = /\s*[（(]\s*\d+(?:\.\d+)?\s*[%％]\s*[)）]\s*$/u;
+
+// The standing early-exit option includes the current ambiguity score, which is
+// presentation metadata rather than part of the pending decision identity.
+function normalizeInterviewOptionLabel(label: string, index: number, total: number): string {
+	const normalized = label.trim();
+	if (index !== total - 1) return normalized;
+	return normalized.replace(STANDING_EXIT_SCORE_SUFFIX, "");
+}
+
 export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	readonly name = "ask";
 	readonly label = "Ask";
@@ -848,7 +858,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	 */
 	readonly displaySafeEscapedArgFields = ["questions.question", "questions.options.label"] as const;
 	readonly loadMode = "discoverable";
-	#lastInterviewOther?: string;
+	#interviewOtherKeys = new Set<string>();
 	#interviewAsksInFlight = new Set<string>();
 	constructor(private readonly session: ToolSession) {
 		this.description = prompt.render(askDescription);
@@ -1875,11 +1885,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 							this.session.getSessionId?.(),
 							(formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim(),
 							q.multi === true,
-							q.options.map(o => o.label.trim()),
+							q.options.map((o, index) => normalizeInterviewOptionLabel(o.label, index, q.options.length)),
 						])
 					: undefined;
 			const assertInterviewNotRepeated = () => {
-				if (interviewKey && interviewKey === this.#lastInterviewOther) {
+				if (interviewKey && this.#interviewOtherKeys.has(interviewKey)) {
 					throw new ToolError(
 						"The user replied via Other. Address their question or correction, then rephrase the decision instead of repeating the same interview prompt. Only a listed confirmation can approve intent.",
 					);
@@ -1932,7 +1942,9 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					executionGateId,
 					executionPresentation,
 				);
-				this.#lastInterviewOther = customInput?.trim() && !timedOut ? interviewKey : undefined;
+				if (interviewKey && customInput?.trim() && !timedOut) {
+					this.#interviewOtherKeys.add(interviewKey);
+				}
 				const details: AskToolDetails = {
 					question: q.question,
 					options: optionLabels,
@@ -1982,7 +1994,6 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			}
 		}
 
-		this.#lastInterviewOther = undefined;
 		const resultsByIndex: Array<QuestionResult | undefined> = Array.from({ length: params.questions.length });
 		const executionGateIdsByIndex: Array<string | undefined> = Array.from({ length: params.questions.length });
 		const executionPresentationsByIndex: Array<ExecutionApprovalPresentation | undefined> = Array.from({
