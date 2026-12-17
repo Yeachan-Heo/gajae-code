@@ -281,15 +281,21 @@ const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".g
  * excludes are not read, as in the confined shell. With `writable`, files beneath the
  * root may also be written, for an `ast_edit` apply. `root` must be the canonical root
  * {@link WorkspaceConfinement} pinned, as for {@link confineSandboxProfile}.
+ *
+ * Closed by default, like the shell's: the worker parses model-written files, so beyond
+ * these files it may only inspect and signal itself and read the kernel and hardware
+ * values its runtime queries. No service, network, other process, or new program.
  */
 export function confineWalkProfile(root: string, writable = false): string {
 	const confinedRoot = seatbeltPath(root);
 	const ancestors = ancestorsOf(confinedRoot);
 	return [
 		"(version 1)",
-		"(allow default)",
-		'(deny file-read* file-write* (subpath "/"))',
-		"(deny network* process-exec process-fork)",
+		"(deny default)",
+		"(allow process-info* (target self))",
+		"(allow signal (target self))",
+		SYSCTL_READ_RULE,
+		"(allow file-map-executable)",
 		'(allow file-read* (literal "/"))',
 		`(allow file-read* (subpath ${quote(confinedRoot)}))`,
 		...ancestors.map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
