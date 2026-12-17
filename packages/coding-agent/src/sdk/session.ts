@@ -5351,7 +5351,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		const reloadSshTool = async (): Promise<AgentTool | null> => {
-			if (!requestedToolNameSet.has("ssh")) return null;
+			// `ssh` is withheld from a confined session (CONFINED_SESSION_TOOL_NAMES).
+			if (!requestedToolNameSet.has("ssh") || sessionManager.isFilesystemConfined()) return null;
 			const { loadSshTool } = await import("../tools/ssh");
 			const sshTool = (await loadSshTool({
 				...toolSession,

@@ -521,7 +521,7 @@ import {
 	selectRestorableDiscoveredBuiltinToolNames,
 } from "../tool-discovery/tool-index";
 import type { AskAnswerSource, NestedToolScope, ToolSession } from "../tools";
-import { computeEssentialBuiltinNames } from "../tools";
+import { CONFINED_SESSION_TOOL_NAMES, computeEssentialBuiltinNames } from "../tools";
 import { AskTool } from "../tools/ask";
 import {
 	getAskAnswerSource as getAskAnswerSourceFromRegistry,
@@ -16742,17 +16742,23 @@ export class AgentSession {
 
 	/**
 	 * Run each tool call of a confined session with its WorkspaceConfinement
-	 * active, so path helpers and file I/O enforce the session root.
+	 * active, so path helpers and file I/O enforce the session root. A built-in
+	 * outside CONFINED_SESSION_TOOL_NAMES is refused here, however it reached the
+	 * registry: registration filters built-ins once, and later reloads must not
+	 * be the only line of defense.
 	 */
-	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T): T {
+	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean): T {
 		if (!this.sessionManager.isFilesystemConfined()) return tool;
+		const withheld = builtin && !CONFINED_SESSION_TOOL_NAMES.has(tool.name);
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return Reflect.get(target, prop, target);
 				return (toolCallId: string, args: unknown, signal: AbortSignal | undefined, onUpdate: never, ctx: never) =>
-					runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
-						target.execute(toolCallId, args as never, signal, onUpdate, ctx),
-					);
+					withheld
+						? Promise.reject(new ToolError(`The ${target.name} tool is not available in a confined session.`))
+						: runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+								target.execute(toolCallId, args as never, signal, onUpdate, ctx),
+							);
 			},
 		}) as T;
 	}
@@ -16830,6 +16836,7 @@ export class AgentSession {
 					),
 				),
 			),
+			this.#builtinToolIdentities.has(tool),
 		);
 		const wrapped = (this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded) as T;
 		// The object published into `agent.state.tools` — and therefore the object the
@@ -17018,6 +17025,9 @@ export class AgentSession {
 	 * refreshed definition visible to the next model call without restarting.
 	 */
 	async refreshSshTool(options?: { activateIfAvailable?: boolean }): Promise<void> {
+		// `ssh` is withheld from a confined session (CONFINED_SESSION_TOOL_NAMES), and its host
+		// discovery reads project config in the root; leave the registry as it is.
+		if (this.sessionManager.isFilesystemConfined()) return;
 		resetCapabilities();
 		if (!this.#reloadSshTool) return;
 		const previousSshTool = this.#toolRegistry.get("ssh");
