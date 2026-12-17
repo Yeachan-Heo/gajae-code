@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getLocalRootsDir, isEnoent } from "@gajae-code/utils";
+import { withFileLock } from "../config/file-lock";
 import type { GcCollectResult, GcContext, GcError, GcRecord, GcStoreAdapter } from "../gjc-runtime/gc-runtime";
+import { managedLocalRootUseLockPath } from "./local-protocol";
 
 /**
  * GC for `local://` session roots.
@@ -92,6 +94,7 @@ export const localRootsGcAdapter: GcStoreAdapter = {
 		}
 
 		for (const name of dirents.slice(0, MAX_ENTRIES)) {
+			if (name.startsWith(".gjc-local-migration-")) continue;
 			const dir = path.join(parent, name);
 			try {
 				const classified = await classify(dir, now);
@@ -125,48 +128,64 @@ export const localRootsGcAdapter: GcStoreAdapter = {
 		const dir = record.path;
 		if (!dir) return { removed: false, error: "Missing local root path" };
 
-		// Re-validate immediately before removing: the session may have written a
-		// file between collect and prune.
-		let classified: Awaited<ReturnType<typeof classify>>;
+		const parent = path.dirname(dir);
 		try {
-			classified = await classify(dir, Date.now());
+			await fs.lstat(parent);
 		} catch (error) {
+			if (isEnoent(error)) return { removed: false, skipped: "Local root disappeared" };
 			return { removed: false, error: (error as Error).message };
 		}
-		if (!classified) return { removed: false, skipped: "Local root disappeared" };
-		if (!classified.stale) return { removed: false, skipped: `Local root no longer eligible (${classified.status})` };
 
 		try {
-			// Never recursively delete a persistent root: a writer can publish after
-			// classification. rmdir atomically refuses any root containing a file
-			// (including an atomic writer's staging file), closing that loss window.
-			// Re-verify the candidate is still the same real directory immediately
-			// before removing its marker so a swapped symlink cannot reach outside.
-			const current = await fs.lstat(dir);
-			if (!current.isDirectory() || current.isSymbolicLink()) {
-				return { removed: false, skipped: "Local root is not a real directory" };
-			}
-			if (
-				classified.identity &&
-				(current.dev !== classified.identity.dev || current.ino !== classified.identity.ino)
-			) {
-				return { removed: false, skipped: "Local root changed during pruning" };
-			}
-			const marker = path.join(dir, LEGACY_MIGRATION_MARKER);
-			try {
-				const markerStat = await fs.lstat(marker);
-				if (!markerStat.isFile() || markerStat.isSymbolicLink()) {
-					return { removed: false, skipped: "Local root marker is not a regular file" };
+			return await withFileLock(managedLocalRootUseLockPath(dir), async () => {
+				// Re-validate immediately before removing: the session may have written a
+				// file between collect and prune, and writers hold this same lock through
+				// their publication.
+				let classified: Awaited<ReturnType<typeof classify>>;
+				try {
+					classified = await classify(dir, Date.now());
+				} catch (error) {
+					return { removed: false, error: (error as Error).message };
 				}
-				await fs.unlink(marker);
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
-			}
-			await fs.rmdir(dir);
-			return { removed: true };
+				if (!classified) return { removed: false, skipped: "Local root disappeared" };
+				if (!classified.stale)
+					return { removed: false, skipped: `Local root no longer eligible (${classified.status})` };
+
+				try {
+					// Never recursively delete a persistent root: a writer can publish after
+					// classification. rmdir atomically refuses any root containing a file
+					// (including an atomic writer's staging file), closing that loss window.
+					// Re-verify the candidate is still the same real directory immediately
+					// before removing its marker so a swapped symlink cannot reach outside.
+					const current = await fs.lstat(dir);
+					if (!current.isDirectory() || current.isSymbolicLink()) {
+						return { removed: false, skipped: "Local root is not a real directory" };
+					}
+					if (
+						classified.identity &&
+						(current.dev !== classified.identity.dev || current.ino !== classified.identity.ino)
+					) {
+						return { removed: false, skipped: "Local root changed during pruning" };
+					}
+					const marker = path.join(dir, LEGACY_MIGRATION_MARKER);
+					try {
+						const markerStat = await fs.lstat(marker);
+						if (!markerStat.isFile() || markerStat.isSymbolicLink()) {
+							return { removed: false, skipped: "Local root marker is not a regular file" };
+						}
+						await fs.unlink(marker);
+					} catch (error) {
+						if (!isEnoent(error)) throw error;
+					}
+					await fs.rmdir(dir);
+					return { removed: true };
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY")
+						return { removed: false, skipped: "Local root became nonempty during pruning" };
+					return { removed: false, error: (error as Error).message };
+				}
+			});
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY")
-				return { removed: false, skipped: "Local root became nonempty during pruning" };
 			return { removed: false, error: (error as Error).message };
 		}
 	},

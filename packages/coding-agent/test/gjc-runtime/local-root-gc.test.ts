@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getLocalRootsDir } from "@gajae-code/utils";
 import type { GcContext } from "../../src/gjc-runtime/gc-runtime";
+import { initializeLocalRoot, resolveLocalRoot, resolveLocalUrlToPath } from "../../src/internal-urls/local-protocol";
 import { localRootsGcAdapter } from "../../src/internal-urls/local-root-gc";
+import { writeFileAtomically } from "../../src/tools/atomic-file-write";
 
 /**
  * `resolveLocalRoot` gives every session its own persistent agent-state
@@ -194,5 +196,34 @@ describe("local root GC", () => {
 		} finally {
 			stat.mockRestore();
 		}
+	});
+
+	it("reinitializes and rebinds a managed root pruned before an in-flight write publishes", async () => {
+		const agentDir = makeTmpRoot();
+		fs.chmodSync(getLocalRootsDir(agentDir), 0o700);
+		const sessionId = `pruned-writer-${crypto.randomUUID()}`;
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+		const localRoot = resolveLocalRoot(options);
+		await initializeLocalRoot(options);
+		expect(fs.readFileSync(path.join(localRoot, MARKER), "utf8")).toBe("absent\n");
+		const when = new Date(Date.now() - PAST_GRACE_MS);
+		fs.utimesSync(localRoot, when, when);
+		const [record] = (await localRootsGcAdapter.collect(ctxFor(agentDir))).records;
+		expect(record.status).toBe("marker_only");
+		expect(record.removable).toBe(true);
+		expect((await localRootsGcAdapter.prune(record, ctxFor(agentDir))).removed).toBe(true);
+		expect(fs.existsSync(localRoot)).toBe(false);
+
+		const destination = path.join(localRoot, "late.txt");
+		await writeFileAtomically(destination, "late payload", { localProtocolOptions: options });
+		expect(fs.readFileSync(destination, "utf8")).toBe("late payload");
+		expect(fs.readFileSync(path.join(localRoot, MARKER), "utf8")).toBe("absent\n");
+		expect(resolveLocalUrlToPath("local://late.txt", options)).toBe(destination);
+		const after = (await localRootsGcAdapter.collect(ctxFor(agentDir))).records.find(entry => entry.id === sessionId);
+		expect(after?.status).toBe("in_use");
 	});
 });

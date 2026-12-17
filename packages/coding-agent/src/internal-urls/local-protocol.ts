@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -14,7 +14,7 @@ import type { InternalResource, InternalUrl, ProtocolHandler } from "./types";
 
 type NativeLocalBindings = Pick<
 	typeof import("@gajae-code/natives"),
-	"exactRemoveDirectoryTree" | "renameNoReplacePathAsync" | "snapshotDirectoryTree"
+	"exactRemoveDirectoryTree" | "renameNoReplacePath" | "renameNoReplacePathAsync" | "snapshotDirectoryTree"
 >;
 
 let nativeLocalBindings: NativeLocalBindings | undefined;
@@ -732,6 +732,21 @@ async function destinationContentMatches(
 	return sameMigrationContent(expected, destinationDirectoryContent(destination));
 }
 
+async function destinationContentCovers(
+	destination: string,
+	expected: readonly MigrationContentEntry[],
+): Promise<boolean> {
+	const root = expected[0];
+	if (!root) return false;
+	if (root.kind === "file") return await destinationContentMatches(destination, expected);
+	try {
+		return migrationContentContains(expected, destinationDirectoryContent(destination));
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
 async function publishMigrationEntryNoReplace(
 	stagedEntry: string,
 	destination: string,
@@ -796,6 +811,129 @@ function migrationStagingPath(localRoot: string, scratchParent: string, source?:
 	return path.join(scratchParent, `.gjc-local-migration-${identity}${suffix}`);
 }
 
+function migrationManifestPath(staging: string): string {
+	return `${staging}.manifest`;
+}
+
+async function clearMigrationManifest(manifestPath: string): Promise<void> {
+	try {
+		await fs.rm(manifestPath, { force: true });
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
+function migrationManifestValue(entries: readonly MigrationContentEntry[]): string {
+	return `${JSON.stringify({
+		version: 1,
+		entries: entries.map(entry => ({
+			relativePath: entry.relativePath,
+			kind: entry.kind,
+			...(entry.kind === "file" ? { size: entry.size?.toString(), sha256: entry.sha256 } : {}),
+		})),
+	})}\n`;
+}
+
+async function writeMigrationManifest(manifestPath: string, entries: readonly MigrationContentEntry[]): Promise<void> {
+	const root = entries.find(entry => entry.relativePath === "");
+	if (root?.kind !== "directory") throw new Error("Legacy local:// migration snapshot is incomplete");
+	await fs.writeFile(manifestPath, migrationManifestValue(entries), { mode: 0o600, flag: "wx" });
+}
+
+function readPersistedMigrationManifest(raw: string): MigrationContentEntry[] {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new Error("Unsafe local:// migration manifest");
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error("Unsafe local:// migration manifest");
+	}
+	const record = parsed as Record<string, unknown>;
+	if (record.version !== 1 || !Array.isArray(record.entries)) {
+		throw new Error("Unsafe local:// migration manifest");
+	}
+	const seen = new Set<string>();
+	const entries: MigrationContentEntry[] = [];
+	for (const rawEntry of record.entries) {
+		if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+			throw new Error("Unsafe local:// migration manifest");
+		}
+		const entry = rawEntry as Record<string, unknown>;
+		const relativePath = entry.relativePath;
+		const kind = entry.kind;
+		if (typeof relativePath !== "string" || (kind !== "directory" && kind !== "file")) {
+			throw new Error("Unsafe local:// migration manifest");
+		}
+		if (relativePath) {
+			const segments = relativePath.split("/");
+			if (
+				segments.some(
+					segment => segment === "" || segment === "." || segment === ".." || segment === LEGACY_MIGRATION_MARKER,
+				)
+			) {
+				throw new Error("Unsafe local:// migration manifest");
+			}
+		}
+		if (seen.has(relativePath)) throw new Error("Unsafe local:// migration manifest");
+		seen.add(relativePath);
+		if (kind === "directory") {
+			entries.push({ relativePath, kind });
+			continue;
+		}
+		const size = entry.size;
+		const sha256 = entry.sha256;
+		if (
+			typeof size !== "string" ||
+			!/^(0|[1-9][0-9]*)$/.test(size) ||
+			typeof sha256 !== "string" ||
+			!/^[a-f0-9]{64}$/.test(sha256)
+		) {
+			throw new Error("Unsafe local:// migration manifest");
+		}
+		entries.push({ relativePath, kind, size: BigInt(size), sha256 });
+	}
+	if (entries.find(entry => entry.relativePath === "")?.kind !== "directory") {
+		throw new Error("Unsafe local:// migration manifest");
+	}
+	return entries;
+}
+
+async function readMigrationManifest(manifestPath: string): Promise<MigrationContentEntry[] | null> {
+	let snapshot: LegacyEntrySnapshot;
+	try {
+		snapshot = await snapshotRegularFile(manifestPath, "migration manifest", {
+			maxBytes: 16n * 1024n * 1024n,
+			sizeLimitError: "Unsafe local:// migration manifest",
+		});
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		if (error instanceof Error && error.message === "Unsafe local:// migration manifest") throw error;
+		throw new Error("Unsafe local:// migration manifest");
+	}
+	if (snapshot.bytes === undefined) throw new Error("Unsafe local:// migration manifest");
+	return readPersistedMigrationManifest(snapshot.bytes.toString("utf8"));
+}
+
+function legacyManifestContent(manifest: readonly LegacyEntrySnapshot[]): MigrationContentEntry[] {
+	return manifest.map(entry => ({
+		relativePath: entry.relativePath.replaceAll(path.sep, "/"),
+		kind: entry.digest === undefined ? "directory" : "file",
+		...(entry.digest === undefined ? {} : { size: entry.size, sha256: entry.digest }),
+	}));
+}
+
+function managedManifestContent(entries: readonly ManagedLegacyLocalMigrationEntry[]): MigrationContentEntry[] {
+	return entries.map(entry => ({
+		relativePath: entry.relativePath,
+		kind: entry.kind,
+		...(entry.kind === "file"
+			? { size: entry.size ?? BigInt(entry.bytes?.byteLength ?? 0), sha256: entry.sha256 }
+			: {}),
+	}));
+}
+
 async function clearMigrationStaging(staging: string): Promise<void> {
 	try {
 		const stat = await fs.lstat(staging);
@@ -855,13 +993,48 @@ async function recoverMigrationStaging(localRoot: string, scratchParent: string)
 	];
 	let recovered = false;
 	for (const pending of stagingPaths) {
-		if (lstatIfPresentSync(pending)) throw new Error("Incomplete local:// migration staging");
+		const manifestPath = migrationManifestPath(pending);
+		let pendingStat: fsSync.Stats | undefined;
+		try {
+			pendingStat = await fs.lstat(pending);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		if (pendingStat) {
+			const expected = await readMigrationManifest(manifestPath);
+			if (!expected) throw new Error("Incomplete local:// migration staging");
+			assertAdoptedManagedRoot(pendingStat);
+			if (!pendingStat.isDirectory() || pendingStat.isSymbolicLink()) {
+				throw new Error("Unsafe local:// migration staging");
+			}
+			const pendingCaptured = nativeLocal().snapshotDirectoryTree(pending);
+			if (
+				!pendingCaptured.ok ||
+				!pendingCaptured.snapshot ||
+				pendingCaptured.snapshot.rootDev !== String(pendingStat.dev) ||
+				pendingCaptured.snapshot.rootIno !== String(pendingStat.ino)
+			) {
+				throw new Error("Unsafe local:// migration staging");
+			}
+			const pendingManifest = validatedMigrationStagingManifest(pendingCaptured.snapshot.entries);
+			if (!sameMigrationContent(expected, pendingManifest)) {
+				throw new Error("Incomplete local:// migration staging");
+			}
+			const readyPath = `${pending}.ready`;
+			if (lstatIfPresentSync(readyPath)) {
+				throw new Error("Unsafe local:// migration staging");
+			}
+			await fs.rename(pending, readyPath);
+		}
 		const staging = `${pending}.ready`;
 		let stagingStat: fsSync.Stats;
 		try {
 			stagingStat = await fs.lstat(staging);
 		} catch (error) {
-			if (isEnoent(error)) continue;
+			if (isEnoent(error)) {
+				await clearMigrationManifest(manifestPath);
+				continue;
+			}
 			throw error;
 		}
 		assertAdoptedManagedRoot(stagingStat);
@@ -889,6 +1062,7 @@ async function recoverMigrationStaging(localRoot: string, scratchParent: string)
 			recovered = true;
 		}
 		await fs.rmdir(staging);
+		await clearMigrationManifest(manifestPath);
 	}
 	return recovered;
 }
@@ -923,12 +1097,45 @@ async function retireLegacyTree(legacyRoot: string, manifest: readonly LegacyEnt
 }
 
 /** Exclusive marker write; a settled marker from a concurrent initializer (e.g. the sync resolver's `absent`) is accepted. */
+function migrationMarkerTempPath(marker: string): string {
+	return path.join(path.dirname(marker), `${path.basename(marker)}.${process.pid}.${randomUUID()}.tmp`);
+}
+
 async function writeMigrationMarker(marker: string, value: string): Promise<void> {
+	const temp = migrationMarkerTempPath(marker);
 	try {
-		await fs.writeFile(marker, value, { mode: 0o600, flag: "wx" });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		if (!(await readMigrationMarker(marker))) throw new Error("Unsafe local:// migration marker");
+		await fs.writeFile(temp, value, { mode: 0o600, flag: "wx" });
+		const published = await nativeLocal().renameNoReplacePathAsync(temp, marker);
+		if (!published.ok) {
+			if (published.code !== "destination_exists" && published.reason !== "destination_exists") {
+				throw new Error(`Unsafe local:// migration marker: ${published.code ?? published.reason}`);
+			}
+			if (!(await readMigrationMarker(marker))) throw new Error("Unsafe local:// migration marker");
+		}
+	} finally {
+		try {
+			await fs.rm(temp, { force: true });
+		} catch {}
+	}
+}
+
+function writeMigrationMarkerSync(marker: string, value: string): void {
+	const temp = migrationMarkerTempPath(marker);
+	try {
+		fsSync.writeFileSync(temp, value, { mode: 0o600, flag: "wx" });
+		const published = nativeLocal().renameNoReplacePath(temp, marker);
+		if (!published.ok) {
+			if (published.code !== "destination_exists" && published.reason !== "destination_exists") {
+				throw new Error(`Unsafe local:// migration marker: ${published.code ?? published.reason}`);
+			}
+			if (!isSettledMigrationMarkerValue(fsSync.readFileSync(marker, "utf8"))) {
+				throw new Error("Unsafe local:// migration marker");
+			}
+		}
+	} finally {
+		try {
+			fsSync.rmSync(temp, { force: true });
+		} catch {}
 	}
 }
 
@@ -1074,9 +1281,13 @@ async function migrateManagedLegacyLocal(
 	}
 	const snapshotEntries = new Map(captured.snapshot.entries.map(entry => [entry.relativePath, entry]));
 	let staging = migrationStagingPath(localRoot, scratchParent, stagingSource);
+	const manifestPath = migrationManifestPath(staging);
 	await clearMigrationStaging(staging);
 	await clearMigrationStaging(`${staging}.ready`);
+	await clearMigrationManifest(manifestPath);
 	try {
+		const expectedManifest = managedManifestContent(captured.entries);
+		await writeMigrationManifest(manifestPath, expectedManifest);
 		await fs.mkdir(staging, { mode: 0o700 });
 		for (const entry of captured.entries) {
 			if (entry.relativePath === "") continue;
@@ -1115,11 +1326,11 @@ async function migrateManagedLegacyLocal(
 				managedContentForTop(captured.entries, entry),
 			);
 		}
-		// Verify all entries were successfully published to the destination before retiring the source.
-		// Check each top-level entry to ensure it reached the destination with expected content.
+		// Verify every expected source entry reached the destination while allowing unrelated,
+		// nonconflicting entries installed by an earlier legacy source.
 		for (const entry of topLevelMigrationNames(captured.entries.map(value => value.relativePath))) {
 			const expectedContent = managedContentForTop(captured.entries, entry);
-			if (!(await destinationContentMatches(path.join(localRoot, entry), expectedContent))) {
+			if (!(await destinationContentCovers(path.join(localRoot, entry), expectedContent))) {
 				throw new Error("Legacy local:// migration destination verification failed");
 			}
 		}
@@ -1132,6 +1343,7 @@ async function migrateManagedLegacyLocal(
 		return "verified";
 	} finally {
 		await fs.rm(staging, { recursive: true, force: true });
+		await clearMigrationManifest(manifestPath);
 	}
 }
 
@@ -1208,9 +1420,12 @@ async function migrateArtifactsLegacyLocal(
 		throw error;
 	}
 	let staging = migrationStagingPath(localRoot, scratchParent, "artifacts");
+	const manifestPath = migrationManifestPath(staging);
 	await clearMigrationStaging(staging);
 	await clearMigrationStaging(`${staging}.ready`);
+	await clearMigrationManifest(manifestPath);
 	try {
+		await writeMigrationManifest(manifestPath, legacyManifestContent(manifest));
 		await copyLegacyManifest(legacySource.root, staging, manifest);
 		const verifiedManifest = await captureLegacyManifest(legacySource.root, legacySource.identity);
 		if (!manifestsMatch(verifiedManifest, manifest))
@@ -1236,6 +1451,7 @@ async function migrateArtifactsLegacyLocal(
 		return "verified";
 	} finally {
 		await fs.rm(staging, { recursive: true, force: true });
+		await clearMigrationManifest(manifestPath);
 	}
 }
 
@@ -1337,6 +1553,29 @@ export async function initializeLocalRoot(options: LocalProtocolOptions): Promis
 	} finally {
 		if (initializingLocalRoots.get(localRoot) === initializing) initializingLocalRoots.delete(localRoot);
 	}
+}
+
+/** Process-shared lock path coordinating managed-root writes with GC pruning. */
+export function managedLocalRootUseLockPath(localRoot: string): string {
+	const resolved = path.resolve(localRoot);
+	return `${migrationStagingPath(resolved, path.dirname(resolved))}-use`;
+}
+
+/**
+ * Run a managed-root write under the same lock GC prune uses, initializing the
+ * root (and rebinding its identity pin) after any prior prune completed.
+ */
+export async function withManagedLocalRootUse<T>(
+	localRoot: string,
+	options: LocalProtocolOptions,
+	fn: () => Promise<T>,
+): Promise<T> {
+	const expectedRoot = path.resolve(localRoot);
+	if (path.resolve(resolveLocalRoot(options)) !== expectedRoot) return await fn();
+	return await withFileLock(managedLocalRootUseLockPath(expectedRoot), async () => {
+		await initializeLocalRoot(options);
+		return await fn();
+	});
 }
 
 async function initializeManagedLocalRoot(options: LocalProtocolOptions, localRoot: string): Promise<string> {
@@ -1447,15 +1686,7 @@ function initializeLocalRootSyncWhenLegacyAbsent(options: LocalProtocolOptions, 
 	if (previousRoot && lstatIfPresentSync(previousRoot)) {
 		throw new Error("local:// legacy migration must complete before path resolution");
 	}
-	try {
-		fsSync.writeFileSync(marker, "absent\n", { mode: 0o600, flag: "wx" });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		// A concurrent initializer won the exclusive create. Any settled marker state
-		// it wrote is authoritative; only an unrecognized value is unsafe.
-		if (!isSettledMigrationMarkerValue(fsSync.readFileSync(marker, "utf8")))
-			throw new Error("Unsafe local:// migration marker");
-	}
+	writeMigrationMarkerSync(marker, "absent\n");
 	rememberManagedRoot(localRoot, managedRootIdentity(rootStat));
 }
 

@@ -44,7 +44,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getLocalRootsDir, hasFsCode, isEacces, isEisdir, isEnoent, isFsError } from "@gajae-code/utils";
-import type { LocalProtocolOptions } from "../internal-urls/local-protocol";
+import { type LocalProtocolOptions, withManagedLocalRootUse } from "../internal-urls/local-protocol";
 
 const TEMP_CREATE_ATTEMPTS = 8;
 const DEFAULT_FILE_MODE = 0o666;
@@ -559,95 +559,113 @@ export async function writeFileAtomically(
 	content: string | Uint8Array,
 	options: WriteFileAtomicallyOptions = {},
 ): Promise<void> {
-	let publishPath = dest;
-	try {
-		const platform = options.platform ?? process.platform;
-		const sleep = options.sleep ?? (async (delayMs: number): Promise<void> => await Bun.sleep(delayMs));
-		const trustBoundary = options.trustBoundary ?? trustBoundaryForDestination(dest, options.localProtocolOptions);
-		const resolved = await resolvePublishPath(dest);
-		publishPath = resolved.publishPath;
-		// Boundary first, then create parents. A dangling symlink inside a trusted
-		// root resolves outside it, so creating directories before this check would
-		// materialize an attacker-selected tree outside the sandbox and only then
-		// refuse to publish.
-		if (trustBoundary !== undefined) {
-			await assertWithinTrustBoundary(publishPath, trustBoundary);
-		}
-		await fs.mkdir(path.dirname(publishPath), { recursive: true });
-		// Re-check after creation: `mkdir -p` follows existing symlinked ancestors,
-		// so the post-creation parent is the one publication must be bound to.
-		if (trustBoundary !== undefined) {
-			await assertWithinTrustBoundary(publishPath, trustBoundary);
-		}
-		const expectedParent = await captureParentIdentity(publishPath);
-		const existing = resolved.existing;
-		if (existing !== undefined && existing.nlink > 1) {
-			throw new Error(
-				`Cannot atomically replace hard-linked file '${dest}': replacement would split its link group.`,
-			);
-		}
-		if (existing !== undefined) {
-			await assertExistingTargetWritable(publishPath);
-		}
-		let lastError: unknown;
-		for (let attempt = 0; attempt < TEMP_CREATE_ATTEMPTS; attempt++) {
-			const tmp = tempPathFor(publishPath);
-			let owned = false;
-			try {
-				const handle = await fs.open(tmp, "wx", existing?.mode ?? DEFAULT_FILE_MODE);
-				owned = true;
+	const execute = async (): Promise<void> => {
+		let publishPath = dest;
+		try {
+			const platform = options.platform ?? process.platform;
+			const sleep = options.sleep ?? (async (delayMs: number): Promise<void> => await Bun.sleep(delayMs));
+			const trustBoundary = options.trustBoundary ?? trustBoundaryForDestination(dest, options.localProtocolOptions);
+			const resolved = await resolvePublishPath(dest);
+			publishPath = resolved.publishPath;
+			// Boundary first, then create parents. A dangling symlink inside a trusted
+			// root resolves outside it, so creating directories before this check would
+			// materialize an attacker-selected tree outside the sandbox and only then
+			// refuse to publish.
+			if (trustBoundary !== undefined) {
+				await assertWithinTrustBoundary(publishPath, trustBoundary);
+			}
+			await fs.mkdir(path.dirname(publishPath), { recursive: true });
+			// Re-check after creation: `mkdir -p` follows existing symlinked ancestors,
+			// so the post-creation parent is the one publication must be bound to.
+			if (trustBoundary !== undefined) {
+				await assertWithinTrustBoundary(publishPath, trustBoundary);
+			}
+			const expectedParent = await captureParentIdentity(publishPath);
+			const existing = resolved.existing;
+			if (existing !== undefined && existing.nlink > 1) {
+				throw new Error(
+					`Cannot atomically replace hard-linked file '${dest}': replacement would split its link group.`,
+				);
+			}
+			if (existing !== undefined) {
+				await assertExistingTargetWritable(publishPath);
+			}
+			let lastError: unknown;
+			for (let attempt = 0; attempt < TEMP_CREATE_ATTEMPTS; attempt++) {
+				const tmp = tempPathFor(publishPath);
+				let owned = false;
 				try {
-					await handle.writeFile(content);
-					await handle.sync();
-				} finally {
-					await handle.close();
-				}
-				if (existing !== undefined) {
-					await preserveExistingMetadata(tmp, existing);
-				}
-				await assertPublishTargetStillIntended(dest, publishPath, trustBoundary, existing, expectedParent);
-				// The staged file lives beside the destination, so rename is one
-				// same-directory atomic publication. A failed rename leaves the
-				// destination untouched and the owned staging file is cleaned below.
-				try {
-					await renameIntoPlace(tmp, publishPath, platform, sleep);
-				} catch (error) {
-					if (existing !== undefined && platform === "win32" && isWindowsSharingViolation(error)) {
-						await replaceInPlaceAfterSharingViolation(
-							publishPath,
-							tmp,
-							platform,
-							existing,
-							options.beforeInPlaceMutation,
-						);
-						try {
-							await fs.unlink(tmp);
-						} catch (cleanupError) {
-							owned = false;
-							throw new FileWriteNotPublishedError(
-								dest,
-								new AggregateError([error, cleanupError], "Published bytes could not be cleaned up."),
-								{ destUnchanged: false, publicationState: "published" },
-							);
-						}
-						owned = false;
-						return;
+					const handle = await fs.open(tmp, "wx", existing?.mode ?? DEFAULT_FILE_MODE);
+					owned = true;
+					try {
+						await handle.writeFile(content);
+						await handle.sync();
+					} finally {
+						await handle.close();
 					}
+					if (existing !== undefined) {
+						await preserveExistingMetadata(tmp, existing);
+					}
+					await assertPublishTargetStillIntended(dest, publishPath, trustBoundary, existing, expectedParent);
+					// The staged file lives beside the destination, so rename is one
+					// same-directory atomic publication. A failed rename leaves the
+					// destination untouched and the owned staging file is cleaned below.
+					try {
+						await renameIntoPlace(tmp, publishPath, platform, sleep);
+					} catch (error) {
+						if (existing !== undefined && platform === "win32" && isWindowsSharingViolation(error)) {
+							await replaceInPlaceAfterSharingViolation(
+								publishPath,
+								tmp,
+								platform,
+								existing,
+								options.beforeInPlaceMutation,
+							);
+							try {
+								await fs.unlink(tmp);
+							} catch (cleanupError) {
+								owned = false;
+								throw new FileWriteNotPublishedError(
+									dest,
+									new AggregateError([error, cleanupError], "Published bytes could not be cleaned up."),
+									{ destUnchanged: false, publicationState: "published" },
+								);
+							}
+							owned = false;
+							return;
+						}
+						throw error;
+					}
+					owned = false;
+					return;
+				} catch (error) {
+					lastError = error;
+					// A temp that never got created was a genuine pre-existing
+					// collision file: leave it alone and try a fresh sibling name.
+					if (hasFsCode(error, "EEXIST") && !owned) continue;
+					// Any failure after we exclusively created the temp must not leak it.
+					if (owned) await cleanupOwnedTemp(tmp, error);
 					throw error;
 				}
-				owned = false;
-				return;
-			} catch (error) {
-				lastError = error;
-				// A temp that never got created was a genuine pre-existing
-				// collision file: leave it alone and try a fresh sibling name.
-				if (hasFsCode(error, "EEXIST") && !owned) continue;
-				// Any failure after we exclusively created the temp must not leak it.
-				if (owned) await cleanupOwnedTemp(tmp, error);
-				throw error;
 			}
+			throw lastError;
+		} catch (error) {
+			if (error instanceof FileWriteNotPublishedError) throw error;
+			throw new FileWriteNotPublishedError(dest, error);
 		}
-		throw lastError;
+	};
+
+	const localOptions = options.localProtocolOptions;
+	const managedRoot =
+		localOptions && localOptions.isManagedDestination?.() !== false
+			? sessionLocalRootFor(dest, localOptions.getAgentDir?.())
+			: undefined;
+	if (!managedRoot || !localOptions) {
+		await execute();
+		return;
+	}
+	try {
+		await withManagedLocalRootUse(managedRoot, localOptions, execute);
 	} catch (error) {
 		if (error instanceof FileWriteNotPublishedError) throw error;
 		throw new FileWriteNotPublishedError(dest, error);

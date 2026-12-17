@@ -331,6 +331,64 @@ it("merges disjoint files from overlapping temporary and artifacts legacy roots"
 	});
 });
 
+it("merges disjoint managed legacy source entries into a shared directory and succeeds on retry", async () => {
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "agent");
+		const temporaryRoot = path.join(sandbox, "tmp");
+		const sessionId = `managed-merge-${crypto.randomUUID()}`;
+		const previousRoot = path.join(temporaryRoot, "gjc-local", sessionId);
+		await fs.mkdir(path.join(previousRoot, "handoffs"), { recursive: true, mode: 0o700 });
+		await fs.chmod(path.dirname(previousRoot), 0o700);
+		await fs.chmod(previousRoot, 0o700);
+		await fs.writeFile(path.join(previousRoot, "handoffs", "from-temp.json"), "temporary handoff", {
+			mode: 0o600,
+		});
+
+		const managedPayload = Buffer.from("managed handoff");
+		const managedSha256 = createHash("sha256").update(managedPayload).digest("hex");
+		let retireCalls = 0;
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+			getManagedLegacyLocalMigrationSource: () => ({
+				hasLegacySourceSync: () => true,
+				capture: async () => ({
+					snapshot: { rootDev: "1", rootIno: "2", entries: [] } as never,
+					entries: [
+						{ relativePath: "", kind: "directory" as const },
+						{ relativePath: "handoffs", kind: "directory" as const },
+						{
+							relativePath: "handoffs/from-managed.json",
+							kind: "file" as const,
+							bytes: managedPayload,
+							sha256: managedSha256,
+						},
+					],
+				}),
+				retire: () => {
+					retireCalls++;
+					if (retireCalls === 1) throw new Error("simulated managed retirement interruption");
+				},
+			}),
+		};
+		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+		try {
+			await expect(initializeLocalRoot(options)).rejects.toThrow("simulated managed retirement interruption");
+			await expect(fs.lstat(previousRoot)).rejects.toMatchObject({ code: "ENOENT" });
+			await initializeLocalRoot(options);
+		} finally {
+			temporaryDirectory.mockRestore();
+		}
+
+		const localRoot = resolveLocalRoot(options);
+		expect(await fs.readFile(path.join(localRoot, "handoffs", "from-temp.json"), "utf8")).toBe("temporary handoff");
+		expect(await fs.readFile(path.join(localRoot, "handoffs", "from-managed.json"), "utf8")).toBe("managed handoff");
+		expect(retireCalls).toBe(2);
+		expect(await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).toBe("verified\n");
+	});
+});
+
 it("recovers temporary staging before migrating artifacts after temporary-root cleanup", async () => {
 	await withTempDir(async sandbox => {
 		const agentDir = path.join(sandbox, "agent");
@@ -590,6 +648,104 @@ it("recovers validated migration staging after the legacy temporary root disappe
 		expect(await fs.readFile(path.join(localRoot, "nested", "02-pending"), "utf8")).toBe("still recoverable");
 		expect(await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).toBe("verified\n");
 		await expect(fs.lstat(`${staging}.ready`)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+});
+
+it("recovers a fully copied unready staging tree from its persisted manifest after source loss", async () => {
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "agent");
+		const temporaryRoot = path.join(sandbox, "tmp");
+		const sessionId = `unready-recover-${crypto.randomUUID()}`;
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+		const localRoot = resolveLocalRoot(options);
+		const scratchParent = path.dirname(localRoot);
+		await fs.mkdir(temporaryRoot, { recursive: true });
+		await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
+		await fs.chmod(scratchParent, 0o700);
+		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
+		const pending = path.join(scratchParent, `.gjc-local-migration-${stagingName}-temporary`);
+		const payload = Buffer.from("recovered unready stage");
+		await fs.mkdir(pending, { mode: 0o700 });
+		await fs.writeFile(path.join(pending, "handoff.json"), payload, { mode: 0o600 });
+		await fs.writeFile(
+			`${pending}.manifest`,
+			`${JSON.stringify({
+				version: 1,
+				entries: [
+					{ relativePath: "", kind: "directory" },
+					{
+						relativePath: "handoff.json",
+						kind: "file",
+						size: String(payload.byteLength),
+						sha256: createHash("sha256").update(payload).digest("hex"),
+					},
+				],
+			})}\n`,
+			{ mode: 0o600 },
+		);
+		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+		try {
+			await initializeLocalRoot(options);
+		} finally {
+			temporaryDirectory.mockRestore();
+		}
+
+		expect(await fs.readFile(path.join(localRoot, "handoff.json"), "utf8")).toBe("recovered unready stage");
+		expect(await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).toBe("verified\n");
+		await expect(fs.lstat(pending)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.lstat(`${pending}.ready`)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.lstat(`${pending}.manifest`)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+});
+
+it("continues rejecting an unready stage whose contents do not match its manifest", async () => {
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "agent");
+		const temporaryRoot = path.join(sandbox, "tmp");
+		const sessionId = `unready-mismatch-${crypto.randomUUID()}`;
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+		const localRoot = resolveLocalRoot(options);
+		const scratchParent = path.dirname(localRoot);
+		await fs.mkdir(temporaryRoot, { recursive: true });
+		await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
+		await fs.chmod(scratchParent, 0o700);
+		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
+		const pending = path.join(scratchParent, `.gjc-local-migration-${stagingName}-temporary`);
+		const payload = Buffer.from("partial payload");
+		await fs.mkdir(pending, { mode: 0o700 });
+		await fs.writeFile(path.join(pending, "handoff.json"), payload, { mode: 0o600 });
+		await fs.writeFile(
+			`${pending}.manifest`,
+			`${JSON.stringify({
+				version: 1,
+				entries: [
+					{ relativePath: "", kind: "directory" },
+					{
+						relativePath: "handoff.json",
+						kind: "file",
+						size: String(payload.byteLength),
+						sha256: createHash("sha256").update("expected full payload").digest("hex"),
+					},
+				],
+			})}\n`,
+			{ mode: 0o600 },
+		);
+		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+		try {
+			await expect(initializeLocalRoot(options)).rejects.toThrow("Incomplete local:// migration staging");
+		} finally {
+			temporaryDirectory.mockRestore();
+		}
+		await expect(fs.lstat(pending)).resolves.toBeDefined();
+		await expect(fs.lstat(path.join(localRoot, "handoff.json"))).rejects.toMatchObject({ code: "ENOENT" });
 	});
 });
 
@@ -1763,8 +1919,14 @@ describe("LocalProtocolHandler", () => {
 			const originalWrite = fs.writeFile;
 			let failedOnce = false;
 			const writeSpy = vi.spyOn(fs, "writeFile").mockImplementation((async (file, data, writeOptions) => {
-				if (!failedOnce && String(file) === markerPath) {
+				if (
+					!failedOnce &&
+					path.dirname(String(file)) === localRoot &&
+					path.basename(String(file)).startsWith(".gjc-local-legacy-migrated-v1")
+				) {
 					failedOnce = true;
+					// Simulate abrupt termination halfway through writing the marker bytes.
+					await originalWrite(file, "abse", writeOptions);
 					throw Object.assign(new Error("marker write failed"), { code: "EIO" });
 				}
 				return originalWrite(file, data as string, writeOptions);
@@ -1774,6 +1936,8 @@ describe("LocalProtocolHandler", () => {
 			} finally {
 				writeSpy.mockRestore();
 			}
+			// The half-written temp must not become the settled marker.
+			await expect(fs.lstat(markerPath)).rejects.toMatchObject({ code: "ENOENT" });
 			expect(await initializeLocalRoot(options)).toBe(await fs.realpath(localRoot));
 			expect(await fs.readFile(markerPath, "utf8")).toBe("absent\n");
 			expect(resolveLocalUrlToPath("local://note.txt", options)).toBe(path.join(localRoot, "note.txt"));
@@ -1922,6 +2086,40 @@ describe("LocalProtocolHandler", () => {
 			};
 
 			await expect(initializeLocalRoot(options)).rejects.toThrow("Unsafe legacy local:// migration source");
+		});
+	});
+
+	it("publishes sync absent markers atomically without stranding a partial write", async () => {
+		const sessionId = `sync-marker-atomic-${crypto.randomUUID()}`;
+		await withLocalRoot(sessionId, async localRoot => {
+			const marker = path.join(localRoot, ".gjc-local-legacy-migrated-v1");
+			const options = localOptions(sessionId, path.join(os.tmpdir(), `unused-artifacts-${sessionId}`));
+			const originalWriteSync = nodeFs.writeFileSync.bind(nodeFs);
+			let failedOnce = false;
+			const writeSpy = vi.spyOn(nodeFs, "writeFileSync").mockImplementation(((
+				file: nodeFs.PathOrFileDescriptor,
+				data: string | NodeJS.ArrayBufferView,
+				writeOptions?: nodeFs.WriteFileOptions,
+			) => {
+				if (
+					!failedOnce &&
+					path.dirname(String(file)) === localRoot &&
+					path.basename(String(file)).startsWith(".gjc-local-legacy-migrated-v1")
+				) {
+					failedOnce = true;
+					originalWriteSync(file, "abse", writeOptions);
+					throw Object.assign(new Error("sync marker write failed"), { code: "EIO" });
+				}
+				return originalWriteSync(file, data, writeOptions);
+			}) as typeof nodeFs.writeFileSync);
+			try {
+				expect(() => resolveLocalUrlToPath("local://note.txt", options)).toThrow("sync marker write failed");
+			} finally {
+				writeSpy.mockRestore();
+			}
+			await expect(fs.lstat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(resolveLocalUrlToPath("local://note.txt", options)).toBe(path.join(localRoot, "note.txt"));
+			expect(await fs.readFile(marker, "utf8")).toBe("absent\n");
 		});
 	});
 
