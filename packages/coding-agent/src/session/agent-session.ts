@@ -241,6 +241,7 @@ import {
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
+	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
 } from "@gajae-code/utils";
@@ -36521,15 +36522,29 @@ export class AgentSession {
 				}
 			}
 			// Tool wrappers were built for the current scope, so a switch must not
-			// cross between confined and ordinary transcripts. Checked before any
-			// session state changes, so a rejected switch needs no rollback.
+			// cross between confined and ordinary transcripts, and a confined session
+			// never leaves its root: it keeps its cwd, so another root's transcript
+			// would collect this root's work. Checked before any session state
+			// changes, so a rejected switch needs no rollback.
+			const currentConfined = this.sessionManager.isFilesystemConfined();
+			if (currentConfined && !fs.existsSync(sessionPath)) {
+				throw new Error(`Cannot switch a confined session to ${sessionPath}: the transcript does not exist.`);
+			}
 			if (fs.existsSync(sessionPath)) {
-				const currentConfined = this.sessionManager.isFilesystemConfined();
 				const target = SessionManager.inspectTranscriptScope(sessionPath);
 				if (!target) throw new Error(`Could not read the filesystem scope of session ${sessionPath}`);
 				if (target.confined !== currentConfined) {
 					throw new Error(
 						`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${target.confined ? "confined" : "unconfined"}`,
+					);
+				}
+				const root = this.sessionManager.getCwd();
+				if (
+					currentConfined &&
+					(target.cwd === undefined || resolveEquivalentPath(target.cwd) !== resolveEquivalentPath(root))
+				) {
+					throw new Error(
+						`Cannot switch a session confined to ${root} to one confined to ${target.cwd ?? "an unknown root"}.`,
 					);
 				}
 			}

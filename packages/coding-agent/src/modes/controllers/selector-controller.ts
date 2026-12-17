@@ -15,7 +15,7 @@ import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProvider } from "@gajae-code/ai/utils/oauth/types";
 import type { Component, OverlayHandle, SlashCommand } from "@gajae-code/tui";
 import { Input, Loader, resolvePetMode, Spacer, Text } from "@gajae-code/tui";
-import { getAgentDbPath, getProjectDir, logger, VERSION } from "@gajae-code/utils";
+import { getAgentDbPath, getProjectDir, logger, resolveEquivalentPath, VERSION } from "@gajae-code/utils";
 import type { AutoroutingSetup } from "../../config/autorouting-contract";
 import type { AppKeybinding } from "../../config/keybindings";
 import {
@@ -2446,8 +2446,13 @@ export class SelectorController {
 	}
 
 	async showSessionSelector(): Promise<void> {
-		const sessions = (await this.ctx.sessionManager.listForResumePickerReadOnly()).filter(session =>
-			sessionMatchesConfinement(session, this.ctx.sessionManager.isFilesystemConfined()),
+		const confined = this.ctx.sessionManager.isFilesystemConfined();
+		// A confined session resumes only transcripts confined to its own root (switchSession refuses others).
+		const root = confined ? resolveEquivalentPath(this.ctx.sessionManager.getCwd()) : undefined;
+		const sessions = (await this.ctx.sessionManager.listForResumePickerReadOnly()).filter(
+			session =>
+				sessionMatchesConfinement(session, confined) &&
+				(root === undefined || resolveEquivalentPath(session.cwd) === root),
 		);
 		if (this.ctx.isStopped?.()) return;
 		// Under enforce, rows other processes hold are marked; choosing one warns (design §1 row 3).
