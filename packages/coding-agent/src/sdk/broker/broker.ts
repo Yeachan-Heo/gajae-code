@@ -712,6 +712,7 @@ function claimWorktreeIntent(plan: GjcLaunchWorktreePlan): SpawnWorktreeIntentV1
 		...(plan.branchName ? { branchName: plan.branchName } : {}),
 		existedBefore: ownership.existedBefore,
 		branchExistedBefore: ownership.branchExistedBefore,
+		ownershipProof: randomBytes(24).toString("base64url"),
 	};
 }
 
@@ -723,6 +724,7 @@ function worktreePlanFromIntent(intent: SpawnWorktreeIntentV1): GjcLaunchWorktre
 		detached: intent.detached,
 		baseRef: intent.baseRef,
 		branchName: intent.branchName ?? null,
+		...(intent.ownershipProof === undefined ? {} : { ownershipProof: intent.ownershipProof }),
 	};
 }
 
@@ -2805,6 +2807,11 @@ export class Broker {
 				"capacity",
 				`Hosted child cap ${decision.cap} reached for this root. Close an existing child and wait for confirmed host release to free a slot; finishing its turn does not free a slot.`,
 			);
+		if (decision.kind === "worktree_in_use")
+			return error(
+				"worktree_in_use",
+				`The requested worktree is reserved by pending spawn ${decision.claim.childId ?? decision.claim.claimId}. Choose another worktree name or stop that session.`,
+			);
 		if (decision.kind === "managed_key_conflict")
 			return error("idempotency_conflict", "idempotency key is reserved by a managed task.dag attempt");
 		if (decision.kind === "idempotency_conflict")
@@ -2826,6 +2833,8 @@ export class Broker {
 		}
 		if (decision.kind === "terminal") return this.#spawnTerminalResponse(decision.claim);
 		if (decision.kind === "replay") return await this.#reconcileSpawnReplay(lifecycleIdentity, decision.claim);
+		if (admission.worktreePlan && decision.claim.worktree)
+			admission.worktreePlan = worktreePlanFromIntent(decision.claim.worktree);
 		setOwner(true);
 		inFlight.claimId = decision.claim.claimId;
 		inFlight.phase = decision.claim.state;
