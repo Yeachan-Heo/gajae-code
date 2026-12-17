@@ -1320,6 +1320,188 @@ describe("Telegram daemon retained owner lifecycle", () => {
 		}
 	});
 
+	test("attaches when a compatible replacement owns the daemon before automatic reload lock capture", async () => {
+		const agentDir = tempAgentDir();
+		try {
+			const daemonSettings = settings(agentDir);
+			const predecessorPid = 704;
+			const launcherPid = 705;
+			const replacementPid = 710;
+			const alive = new Set([predecessorPid, replacementPid]);
+			const signals: Array<[number, NodeJS.Signals]> = [];
+			let spawns = 0;
+			let replaced = false;
+			const attemptPath = path.join(daemonPaths(agentDir).dir, "telegram-daemon.reload-attempt.json");
+			const statePath = daemonPaths(agentDir).state;
+			await writeDaemonOwner(agentDir, {
+				pid: predecessorPid,
+				incarnation: `linux:${predecessorPid}`,
+				ownerId: "predecessor",
+				acquisitionId: "predecessor",
+				ownershipPhase: "ready",
+				tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+				chatId: "42",
+				startedAt: 5_000,
+				heartbeatAt: 5_000,
+				version: DAEMON_VERSION,
+				generation: DAEMON_GENERATION - 1,
+				servingEpoch: SERVING_EPOCH,
+			});
+			const baseFs = fs.promises as unknown as TelegramDaemonFs;
+			const fsImpl: TelegramDaemonFs = {
+				...baseFs,
+				readEndpointFile: readNotificationEndpointFile,
+				exactUnlink: async (file, identity) =>
+					exactUnlinkNotificationFile(file, identity, `transition-test-${crypto.randomUUID()}`),
+				readFile: async (file, encoding) => {
+					if (
+						!replaced &&
+						path.resolve(String(file)) === path.resolve(statePath) &&
+						fs.existsSync(`${attemptPath}.lock`)
+					) {
+						replaced = true;
+						await writeDaemonOwner(agentDir, {
+							pid: replacementPid,
+							incarnation: `linux:${replacementPid}`,
+							ownerId: "manual-successor",
+							acquisitionId: "manual-successor",
+							ownershipPhase: "ready",
+							tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+							chatId: "42",
+							startedAt: 5_000,
+							heartbeatAt: 5_000,
+							version: DAEMON_VERSION,
+							generation: DAEMON_GENERATION,
+							servingEpoch: SERVING_EPOCH,
+						});
+					}
+					return baseFs.readFile(file, encoding);
+				},
+			};
+			const result = await ensureTelegramDaemonRunningDetailed(
+				{ settings: daemonSettings },
+				{
+					fs: fsImpl,
+					pid: launcherPid,
+					now: () => 5_000,
+					pidAlive: value => alive.has(value),
+					pidIncarnation: value => `linux:${value}`,
+					sendSignal: (pid, signal) => signals.push([pid, signal]),
+					spawn: () => {
+						spawns++;
+						return { pid: 709, unref: () => {} };
+					},
+					waitStepMs: 1,
+					sleep: async () => {},
+					readinessTimeoutMs: 10,
+				},
+			);
+			expect(result).toBe("attached");
+			expect(replaced).toBe(true);
+			expect(signals).toEqual([]);
+			expect(spawns).toBe(0);
+			expect(await Bun.file(attemptPath).exists()).toBe(false);
+			expect(await readDaemonState(daemonSettings)).toMatchObject({
+				pid: replacementPid,
+				ownerId: "manual-successor",
+			});
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test.each([
+		["direct completion fallback", false],
+		["completion marker fallback", true],
+	] as const)("failed reload with a pre-rename completion-write failure preserves cooldown after requester exit (%s)", async (_description, failDirectWrite) => {
+		const agentDir = tempAgentDir();
+		try {
+			const daemonSettings = settings(agentDir);
+			const predecessorPid = 704;
+			const launcherPid = 705;
+			const alive = new Set([predecessorPid, launcherPid]);
+			const signals: Array<[number, NodeJS.Signals]> = [];
+			let spawns = 0;
+			await writeDaemonOwner(agentDir, {
+				pid: predecessorPid,
+				incarnation: `linux:${predecessorPid}`,
+				ownerId: "predecessor",
+				acquisitionId: "predecessor",
+				ownershipPhase: "ready",
+				tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+				chatId: "42",
+				startedAt: 5_000,
+				heartbeatAt: 5_000,
+				version: DAEMON_VERSION,
+				generation: DAEMON_GENERATION - 1,
+				servingEpoch: SERVING_EPOCH,
+			});
+			const attemptPath = path.join(daemonPaths(agentDir).dir, "telegram-daemon.reload-attempt.json");
+			const completionPath = path.join(daemonPaths(agentDir).dir, "telegram-daemon.reload-attempt.completed.json");
+			const baseFs = fs.promises as unknown as TelegramDaemonFs;
+			let attemptRenames = 0;
+			const fsImpl: TelegramDaemonFs = {
+				...baseFs,
+				readEndpointFile: readNotificationEndpointFile,
+				exactUnlink: async (file, identity) =>
+					exactUnlinkNotificationFile(file, identity, `transition-test-${crypto.randomUUID()}`),
+				writeFile: async (file, data, options) => {
+					if (failDirectWrite && path.resolve(String(file)) === path.resolve(attemptPath))
+						throw new Error("injected direct completion write failure");
+					return baseFs.writeFile(file, data, options);
+				},
+				rename: async (oldPath, newPath) => {
+					if (path.resolve(String(newPath)) === path.resolve(attemptPath)) {
+						attemptRenames++;
+						if (attemptRenames === 2) throw new Error("injected completion rename failure");
+					}
+					await baseFs.rename(oldPath, newPath);
+				},
+			};
+			const deps = {
+				fs: fsImpl,
+				pid: launcherPid,
+				now: () => 5_000,
+				pidAlive: (value: number) => alive.has(value),
+				pidIncarnation: (value: number) => `linux:${value}`,
+				sendSignal: (pid: number, signal: NodeJS.Signals) => {
+					signals.push([pid, signal]);
+				},
+				spawn: () => {
+					spawns++;
+					return { pid: 709, unref: () => {} };
+				},
+				sleep: async () => {},
+				waitStepMs: 1,
+				readinessTimeoutMs: 10,
+			};
+			await expect(ensureTelegramDaemonRunningDetailed({ settings: daemonSettings }, deps)).rejects.toThrow(
+				"Unable to replace stale Telegram daemon",
+			);
+			expect(signals).toEqual([
+				[predecessorPid, "SIGTERM"],
+				[predecessorPid, "SIGKILL"],
+			]);
+			expect(spawns).toBe(0);
+			const persisted = (await Bun.file(attemptPath).json()) as Record<string, unknown>;
+			if (failDirectWrite) {
+				expect(persisted).toMatchObject({ requesterPid: launcherPid });
+				expect(await Bun.file(completionPath).exists()).toBe(true);
+			} else {
+				expect(persisted).not.toHaveProperty("requesterPid");
+				expect(persisted).not.toHaveProperty("requesterIncarnation");
+			}
+			signals.length = 0;
+			alive.delete(launcherPid);
+			const second = await ensureTelegramDaemonRunningDetailed({ settings: daemonSettings }, deps);
+			expect(second).toBe("blocked_identity");
+			expect(signals).toEqual([]);
+			expect(spawns).toBe(0);
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("spawn selection uses an opaque owner for detached launches", async () => {
 		const sourceAgentDir = tempAgentDir();
 		const compiledAgentDir = tempAgentDir();

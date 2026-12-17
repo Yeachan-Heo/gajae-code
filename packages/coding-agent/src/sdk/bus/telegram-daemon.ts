@@ -3476,6 +3476,10 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 			daemonPaths(input.settings.getAgentDir()).dir,
 			"telegram-daemon.reload-attempt.json",
 		);
+		const reloadCompletionPath = path.join(
+			daemonPaths(input.settings.getAgentDir()).dir,
+			"telegram-daemon.reload-attempt.completed.json",
+		);
 		await ensureDir(fsImpl, daemonPaths(input.settings.getAgentDir()).dir);
 		const reloadWaitStepMs = Math.max(deps.waitStepMs ?? 100, 1);
 		const reloadFreshnessWaitMs = Math.max(deps.readinessTimeoutMs ?? RELOAD_FRESHNESS_WAIT_MS, reloadWaitStepMs);
@@ -3483,18 +3487,43 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 		const reloadResult = await withFileLock(
 			reloadAttemptPath,
 			async () => {
-				const currentState = await readDaemonState(input.settings, fsImpl);
+				const currentSnapshot = await readOwnerFreshnessSnapshot({ settings: input.settings, fs: fsImpl });
+				const currentState = currentSnapshot.state;
+				const reloadNow = now();
+				// A manual restart can publish a compatible replacement after acquisition
+				// requested reload but before this lock capture. Recheck under the lock so
+				// the fresh owner is attached to instead of bound as a predecessor.
+				if (
+					isCurrentCompatibleOwner({
+						state: currentState,
+						now: reloadNow,
+						tokenFingerprint: fp,
+						chatId: cfg.chatId,
+						pidAlive,
+						pidIncarnation,
+						effectiveHeartbeatAt: currentSnapshot.effectiveHeartbeatAt,
+					})
+				)
+					return "attached" as const;
 				const previousAttempt = await readJson<{
+					attemptId?: string;
 					lastReloadAt?: number;
 					ownerId?: string;
 					targetGeneration?: number;
 					requesterPid?: number;
 					requesterIncarnation?: string;
 				}>(fsImpl, reloadAttemptPath).catch(() => undefined);
-				const reloadNow = now();
+				const previousCompletion = await readJson<{ attemptId?: string }>(fsImpl, reloadCompletionPath).catch(
+					() => undefined,
+				);
+				const completionRecorded =
+					typeof previousAttempt?.attemptId === "string" &&
+					previousAttempt.attemptId.length > 0 &&
+					previousCompletion?.attemptId === previousAttempt.attemptId;
 				const previousRequesterPid = previousAttempt?.requesterPid;
 				let requesterAbandoned = false;
 				if (
+					!completionRecorded &&
 					typeof previousRequesterPid === "number" &&
 					Number.isSafeInteger(previousRequesterPid) &&
 					previousRequesterPid > 0
@@ -3568,6 +3597,7 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					return "blocked_identity" as const;
 				}
 				const attempt = {
+					attemptId: crypto.randomUUID(),
 					lastReloadAt: reloadNow,
 					ownerId: currentState?.ownerId ?? "",
 					targetGeneration: DAEMON_GENERATION,
@@ -3592,9 +3622,26 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					if (upgrade.outcome === "attached") return "attached" as const;
 					return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
 				} finally {
-					await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt).catch(error => {
+					try {
+						await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt);
+					} catch (error) {
 						logger.warn(`notifications: reload completion write failed: ${sanitizeDiagnostic(String(error))}`);
-					});
+						const completionJson = `${JSON.stringify(attempt, null, 2)}\n`;
+						try {
+							// Pre-rename failure leaves the in-flight requester marker on disk.
+							// Persist the returned completion before that stale marker can be
+							// mistaken for an interrupted controller and bypass the cooldown.
+							await fsImpl.writeFile(reloadAttemptPath, completionJson, { mode: 0o600 });
+						} catch {
+							await fsImpl
+								.writeFile(reloadCompletionPath, completionJson, { mode: 0o600 })
+								.catch(markerError => {
+									logger.warn(
+										`notifications: reload completion marker write failed: ${sanitizeDiagnostic(String(markerError))}`,
+									);
+								});
+						}
+					}
 				}
 			},
 			reloadReservationLockOptions({
