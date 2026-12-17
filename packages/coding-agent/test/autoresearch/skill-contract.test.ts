@@ -35,6 +35,15 @@ describe("autoresearch skill intake and verdict handoff", () => {
 		expect((autoresearchSkill.content.match(/call `ask` exactly once/g) ?? []).length).toBe(2);
 	});
 
+	it("requires an explicit intake answer and stops without one", () => {
+		const intake = section(autoresearchSkill.content, "### Intake clarification (ask point 1)", "## Mode");
+
+		expect(intake).toContain("`requireExplicitAnswer: true`");
+		expect(intake).toContain("times out, is cancelled, or otherwise returns no explicit user answer");
+		expect(intake).toContain("stop before writing the mission or creating the inline goal");
+		expect((autoresearchSkill.content.match(/requireExplicitAnswer: true/g) ?? []).length).toBe(2);
+	});
+
 	it("asks for the handoff only after the persisted verdict and pauses the matching goal", () => {
 		const handoff = section(autoresearchSkill.content, "- **Verdict handoff (ask point 2)**", "- **Complete**");
 		const afterHandoff = section(autoresearchSkill.content, "- **After the handoff answer**", "- **Drop**");

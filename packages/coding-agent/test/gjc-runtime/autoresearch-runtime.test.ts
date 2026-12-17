@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	AUTORESEARCH_LEDGER_EVENT_KINDS,
+	type AutoresearchClearReceipt,
 	type AutoresearchMode,
 	autoresearchClear,
 	autoresearchDashboardText,
@@ -70,6 +71,28 @@ async function writeSpec(root: string, content: string): Promise<string> {
 	const specPath = path.join(root, "deep-interview-spec.md");
 	await fs.writeFile(specPath, content, "utf-8");
 	return specPath;
+}
+
+async function interruptRetirementMidMove(root: string): Promise<void> {
+	const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+	const rename = fs.rename;
+	let missionMoved = false;
+	const probe = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		if (String(from) === paths.missionPath && String(to).includes(paths.retiredRoot)) {
+			missionMoved = true;
+		}
+		if (missionMoved && String(from) === paths.ledgerPath) {
+			throw Object.assign(new Error("simulated interrupted retirement"), { code: "EACCES" });
+		}
+		await rename(from, to);
+	});
+	try {
+		await expect(autoresearchClear(root)).rejects.toThrow("simulated interrupted retirement");
+	} finally {
+		probe.mockRestore();
+	}
+	expect(missionMoved).toBe(true);
+	expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(true);
 }
 
 const HANDBOFF_SPEC = `# Optimize the tokenizer hot path
@@ -554,6 +577,207 @@ describe("autoresearch ledger", () => {
 		// runs.jsonl should now be in a recovery directory
 		expect(await Bun.file(path.join(recovery.retiredTo!, "runs.jsonl")).exists()).toBe(true);
 		// Live directory should be clean
+		expect(await Bun.file(path.join(paths.dir, "runs.jsonl")).exists()).toBe(false);
+	});
+
+	it("does not auto-retire a base-era stale verdict after an A->B->A slug history", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		const createdAt = "2026-01-01T00:00:00.000Z";
+		// Base-era writes preserved createdAt across slug changes, so after A->B->A
+		// the mission still has its original createdAt while the old A verdict remains.
+		await Bun.write(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy A mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt,
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+		);
+		const legacyLedger = [
+			{
+				eventId: "legacy-created",
+				event: "mission_created",
+				timestamp: createdAt,
+				slug: "tokenizer-mission",
+				mode: "web",
+				objective: "Legacy A mission",
+			},
+			{
+				eventId: "legacy-verdict",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "tokenizer-mission",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["stale legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			},
+		];
+		await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
+
+		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(true);
+
+		// A head rewrite of the same slug assigns a new generation but must not adopt the old verdict.
+		const rewritten = await autoresearchWrite(baseMission(root));
+		expect(rewritten.mission.missionId).toBeDefined();
+		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(true);
+	});
+
+	it("does not retire a recycled slug from a previous mission generation", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["old generation verdict"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		await autoresearchWrite(baseMission(root, { slug: "second-mission" }));
+		await autoresearchWrite(baseMission(root));
+
+		const retired = await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID);
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+
+		expect(retired).toBeUndefined();
+		expect(state.exists).toBe(true);
+		expect(state.mission?.slug).toBe("tokenizer-mission");
+	});
+
+	it("rechecks the latest verdict under the retirement lock before moving artifacts", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["initially conclusive"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		let retirementPromise: Promise<AutoresearchClearReceipt | undefined> | undefined;
+
+		await withWorkflowStateLock(
+			paths.missionPath,
+			async () => {
+				retirementPromise = autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID);
+				await Bun.sleep(50);
+				const mission = (await autoresearchRead(root, TEST_SESSION_ID)).mission!;
+				const inconclusive = {
+					eventId: "later-inconclusive",
+					event: "verdict_issued",
+					timestamp: new Date(Date.now() + 1000).toISOString(),
+					slug: mission.slug,
+					missionId: mission.missionId,
+					verdictReceipt: {
+						receiptId: "later-receipt",
+						status: { disposition: "inconclusive" },
+						evidence: ["newer inconclusive verdict"],
+						caveats: [],
+						evaluator: "mission-agent",
+						issuedAt: new Date().toISOString(),
+						missionId: mission.missionId,
+					},
+				};
+				await fs.appendFile(paths.ledgerPath, `${JSON.stringify(inconclusive)}\n`, "utf-8");
+			},
+			{ cwd: root },
+		);
+
+		const retired = await retirementPromise!;
+		expect(retired).toBeUndefined();
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(state.exists).toBe(true);
+		expect(state.mission?.slug).toBe("tokenizer-mission");
+	});
+
+	it("recovers an interrupted retirement before successor intake and run-store reads", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		const oldStore = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		await oldStore.saveConfig(oldStore.config!);
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "old-run",
+			status: "keep",
+			description: "old mission run",
+			metric: 5,
+			sessionId: TEST_SESSION_ID,
+		});
+
+		await interruptRetirementMidMove(root);
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		expect(await Bun.file(path.join(paths.dir, "ledger.jsonl")).exists()).toBe(true);
+		expect(await Bun.file(path.join(paths.dir, "runs.jsonl")).exists()).toBe(true);
+
+		await autoresearchWrite(baseMission(root, { slug: "successor-mission" }));
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+		const store = await autoresearchRunsStore(root, TEST_SESSION_ID);
+
+		expect(state.mission?.slug).toBe("successor-mission");
+		expect(state.ledger.map(event => event.event)).toEqual(["mission_created"]);
+		expect(JSON.stringify(state.ledger)).not.toContain("old mission run");
+		expect(store.runs).toEqual([]);
+		expect(store.config?.name).toBe("successor-mission");
+		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
+	});
+
+	it("recovers an interrupted retirement before a run-store write", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		const store = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		await store.saveConfig(store.config!);
+		await store.startRun({ command: "old command" });
+
+		await interruptRetirementMidMove(root);
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const started = await store.startRun({ command: "fresh command" });
+		const runsOnDisk = (await Bun.file(path.join(paths.dir, "runs.jsonl")).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { command: string; runNumber: number });
+
+		expect(started.runNumber).toBe(1);
+		expect(store.runs).toHaveLength(1);
+		expect(store.runs[0]?.command).toBe("fresh command");
+		expect(runsOnDisk).toEqual([expect.objectContaining({ command: "fresh command", runNumber: 1 })]);
+	});
+
+	it("recovers legacy orphaned runs before run-store reads", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "legacy-old-run",
+			status: "keep",
+			description: "legacy orphan run",
+			sessionId: TEST_SESSION_ID,
+		});
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.retiredRoot, { recursive: true });
+		const partial = path.join(paths.retiredRoot, "partial.recovery");
+		await fs.mkdir(partial);
+		await fs.rename(path.join(paths.dir, "mission.json"), path.join(partial, "mission.json"));
+		await fs.rename(path.join(paths.dir, "ledger.jsonl"), path.join(partial, "ledger.jsonl"));
+
+		const store = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		expect(store.runs).toEqual([]);
 		expect(await Bun.file(path.join(paths.dir, "runs.jsonl")).exists()).toBe(false);
 	});
 

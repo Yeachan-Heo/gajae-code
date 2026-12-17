@@ -1,0 +1,200 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { removeFileAudited, writeTextAtomic } from "../gjc-runtime/state-writer";
+
+export const AUTORESEARCH_MISSION_ARTIFACTS = [
+	"mission.json",
+	"ledger.jsonl",
+	"runs.jsonl",
+	"experiment.json",
+] as const;
+export const AUTORESEARCH_RUNS_SUBDIR = "runs";
+export const AUTORESEARCH_RETIREMENT_MARKER = ".retirement.json";
+
+export interface AutoresearchArtifactPaths {
+	dir: string;
+	missionPath: string;
+	ledgerPath: string;
+	retiredRoot: string;
+}
+
+export interface AutoresearchRetirementMarker {
+	version: 1;
+	slug: string;
+	retiredTo: string;
+}
+
+export interface AutoresearchRetirementRecovery {
+	recovered: boolean;
+	retiredTo?: string;
+}
+
+function isEnoent(error: unknown): boolean {
+	return (
+		typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ENOENT"
+	);
+}
+
+function retirementMarkerPath(paths: AutoresearchArtifactPaths): string {
+	return path.join(paths.dir, AUTORESEARCH_RETIREMENT_MARKER);
+}
+
+function assertRetiredLocation(paths: AutoresearchArtifactPaths, retiredTo: string): string {
+	const root = path.resolve(paths.retiredRoot);
+	const target = path.resolve(retiredTo);
+	const relative = path.relative(root, target);
+	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+		throw new Error(`autoresearch retirement target is outside the retired root: ${retiredTo}`);
+	}
+	return target;
+}
+
+async function readRetirementMarker(
+	paths: AutoresearchArtifactPaths,
+): Promise<AutoresearchRetirementMarker | undefined> {
+	let value: unknown;
+	try {
+		value = await Bun.file(retirementMarkerPath(paths)).json();
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		throw new Error("autoresearch retirement marker must contain a JSON object");
+	}
+	const record = value as Record<string, unknown>;
+	if (
+		record.version !== 1 ||
+		typeof record.slug !== "string" ||
+		record.slug.trim() === "" ||
+		typeof record.retiredTo !== "string" ||
+		record.retiredTo.trim() === ""
+	) {
+		throw new Error("autoresearch retirement marker is malformed");
+	}
+	return {
+		version: 1,
+		slug: record.slug,
+		retiredTo: assertRetiredLocation(paths, record.retiredTo),
+	};
+}
+
+async function writeRetirementMarker(
+	paths: AutoresearchArtifactPaths,
+	marker: AutoresearchRetirementMarker,
+	cwd: string,
+): Promise<void> {
+	await writeTextAtomic(retirementMarkerPath(paths), `${JSON.stringify(marker, null, 2)}\n`, { cwd });
+}
+
+async function clearRetirementMarker(paths: AutoresearchArtifactPaths, cwd: string): Promise<void> {
+	await removeFileAudited(retirementMarkerPath(paths), { cwd });
+}
+
+async function reserveRetiredDir(paths: AutoresearchArtifactPaths, slug: string): Promise<string> {
+	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+	await fs.mkdir(paths.retiredRoot, { recursive: true });
+	const base = path.join(paths.retiredRoot, `${slug}.${stamp}`);
+	for (let attempt = 1; ; attempt += 1) {
+		const retiredTo = attempt === 1 ? base : `${base}-${attempt}`;
+		try {
+			await fs.mkdir(retiredTo);
+			return retiredTo;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+	}
+}
+
+async function moveIfPresent(from: string, to: string): Promise<void> {
+	try {
+		await fs.rename(from, to);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
+async function moveMissionArtifacts(paths: AutoresearchArtifactPaths, retiredTo: string): Promise<void> {
+	for (const name of AUTORESEARCH_MISSION_ARTIFACTS) {
+		await moveIfPresent(path.join(paths.dir, name), path.join(retiredTo, name));
+	}
+	await moveIfPresent(path.join(paths.dir, AUTORESEARCH_RUNS_SUBDIR), path.join(retiredTo, AUTORESEARCH_RUNS_SUBDIR));
+}
+
+/**
+ * Move every durable mission artifact aside into a uniquely-reserved directory.
+ *
+ * The transaction marker is written before the first rename and removed only
+ * after the last one, so an interrupted retirement can be completed by any
+ * later entry point before it reads or writes the working set.
+ */
+export async function retireAutoresearchMissionArtifacts(
+	paths: AutoresearchArtifactPaths,
+	slug: string,
+	options: { cwd: string },
+): Promise<string> {
+	const retiredTo = await reserveRetiredDir(paths, slug);
+	await writeRetirementMarker(paths, { version: 1, slug, retiredTo }, options.cwd);
+	await moveMissionArtifacts(paths, retiredTo);
+	await clearRetirementMarker(paths, options.cwd);
+	return retiredTo;
+}
+
+/** Finish an interrupted retirement transaction, if one is recorded. */
+export async function recoverInterruptedAutoresearchRetirement(
+	paths: AutoresearchArtifactPaths,
+	options: { cwd: string },
+): Promise<AutoresearchRetirementRecovery> {
+	const marker = await readRetirementMarker(paths);
+	if (!marker) return { recovered: false };
+	await fs.mkdir(marker.retiredTo, { recursive: true });
+	await moveMissionArtifacts(paths, marker.retiredTo);
+	await clearRetirementMarker(paths, options.cwd);
+	return { recovered: true, retiredTo: marker.retiredTo };
+}
+
+async function pathExists(target: string): Promise<boolean> {
+	try {
+		await fs.stat(target);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
+/**
+ * Detect leftovers from a pre-marker interrupted retirement: the mission is
+ * gone while its ledger/runs/config remain in the live directory.
+ */
+export async function hasLegacyOrphanedAutoresearchArtifacts(paths: AutoresearchArtifactPaths): Promise<boolean> {
+	if (await pathExists(paths.missionPath)) return false;
+	if (!(await hasAutoresearchMissionArtifacts(paths))) return false;
+	if (await pathExists(paths.ledgerPath)) return true;
+	try {
+		const retired = await fs.readdir(paths.retiredRoot);
+		return retired.length > 0;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
+/** True when any mission artifact remains in the live working directory. */
+export async function hasAutoresearchMissionArtifacts(paths: AutoresearchArtifactPaths): Promise<boolean> {
+	for (const name of AUTORESEARCH_MISSION_ARTIFACTS) {
+		try {
+			await fs.stat(path.join(paths.dir, name));
+			return true;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
+	try {
+		await fs.stat(path.join(paths.dir, AUTORESEARCH_RUNS_SUBDIR));
+		return true;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	return false;
+}

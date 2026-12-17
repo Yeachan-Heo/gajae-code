@@ -23,6 +23,12 @@ import {
 	writeTextAtomic,
 } from "../gjc-runtime/state-writer";
 import { dedupeStrings, inferMetricUnitFromName, isBetter, normalizePathSpec } from "./harness";
+import {
+	type AutoresearchArtifactPaths,
+	hasLegacyOrphanedAutoresearchArtifacts,
+	recoverInterruptedAutoresearchRetirement,
+	retireAutoresearchMissionArtifacts,
+} from "./retirement";
 import type { ASIData, ExperimentStatus, MetricDef, MetricDirection, NumericMetricMap } from "./types";
 
 export type { ASIData, ExperimentStatus, MetricDirection, NumericMetricMap };
@@ -89,6 +95,23 @@ export function autoresearchRunsPaths(cwd: string, sessionId?: string | null): A
 		runsPath: path.join(dir, "runs.jsonl"),
 		configPath: path.join(dir, "experiment.json"),
 	};
+}
+
+function artifactPathsForRuns(paths: AutoresearchRunsPaths): AutoresearchArtifactPaths {
+	return {
+		dir: paths.dir,
+		missionPath: path.join(paths.dir, "mission.json"),
+		ledgerPath: path.join(paths.dir, "ledger.jsonl"),
+		retiredRoot: path.join(paths.dir, "retired"),
+	};
+}
+
+async function recoverRunsWorkingSet(cwd: string, artifacts: AutoresearchArtifactPaths): Promise<boolean> {
+	const recovery = await recoverInterruptedAutoresearchRetirement(artifacts, { cwd });
+	if (recovery.recovered) return true;
+	if (!(await hasLegacyOrphanedAutoresearchArtifacts(artifacts))) return false;
+	await retireAutoresearchMissionArtifacts(artifacts, "recovered", { cwd });
+	return true;
 }
 
 function auditFor(
@@ -260,12 +283,24 @@ export class AutoresearchRunsStore {
 		this.#runs = input.runs;
 	}
 
-	static async open(cwd: string, sessionId?: string | null): Promise<AutoresearchRunsStore> {
+	static async open(
+		cwd: string,
+		sessionId?: string | null,
+		options: { lockHeld?: boolean } = {},
+	): Promise<AutoresearchRunsStore> {
 		const resolvedSessionId =
 			sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 		const paths = autoresearchRunsPaths(cwd, resolvedSessionId);
-		const config = await readExperimentConfig(paths.configPath);
-		const runs = await readRunRecords(paths.runsPath);
+		const artifacts = artifactPathsForRuns(paths);
+		const load = async () => {
+			await recoverRunsWorkingSet(cwd, artifacts);
+			const config = await readExperimentConfig(paths.configPath);
+			const runs = await readRunRecords(paths.runsPath);
+			return { config, runs };
+		};
+		const { config, runs } = options.lockHeld
+			? await load()
+			: await withWorkflowStateLock(artifacts.missionPath, load, { cwd });
 		return new AutoresearchRunsStore({
 			paths,
 			cwd,
@@ -273,6 +308,22 @@ export class AutoresearchRunsStore {
 			config,
 			runs,
 		});
+	}
+
+	async #withRetirementGuard<T>(fn: () => Promise<T>): Promise<T> {
+		const artifacts = artifactPathsForRuns(this.#paths);
+		return withWorkflowStateLock(
+			artifacts.missionPath,
+			async () => {
+				const recovered = await recoverRunsWorkingSet(this.#cwd, artifacts);
+				if (recovered) {
+					this.#config = null;
+					this.#runs = [];
+				}
+				return fn();
+			},
+			{ cwd: this.#cwd },
+		);
 	}
 
 	get paths(): AutoresearchRunsPaths {
@@ -289,13 +340,14 @@ export class AutoresearchRunsStore {
 
 	/** Persist the experiment configuration (first write creates the file). */
 	async saveConfig(config: AutoresearchExperimentConfig): Promise<void> {
-		await writeTextAtomic(
-			this.#paths.configPath,
-			`${JSON.stringify(config, null, 2)}\n`,
-			auditFor(this.#cwd, this.#sessionId, "write"),
-		);
-		this.#config = config;
-		this.#config = config;
+		await this.#withRetirementGuard(async () => {
+			await writeTextAtomic(
+				this.#paths.configPath,
+				`${JSON.stringify(config, null, 2)}\n`,
+				auditFor(this.#cwd, this.#sessionId, "write"),
+			);
+			this.#config = config;
+		});
 	}
 
 	/** Seed the in-memory config without persisting (mission-derived defaults). */
@@ -310,36 +362,40 @@ export class AutoresearchRunsStore {
 		preRunDirtyPaths?: string[];
 		startedAt?: number;
 	}): Promise<AutoresearchRunRecord> {
-		const runNumber = this.#runs.reduce((max, run) => Math.max(max, run.runNumber), 0) + 1;
-		const record: AutoresearchRunRecord = {
-			runId: cryptoRandomId(),
-			runNumber,
-			segment: input.segment ?? this.#config?.currentSegment ?? 0,
-			command: input.command,
-			startedAt: input.startedAt ?? Date.now(),
-			completedAt: null,
-			durationMs: null,
-			exitCode: null,
-			timedOut: false,
-			status: null,
-			description: null,
-			metric: null,
-			metrics: {},
-			asi: null,
-			commitHash: null,
-			confidence: null,
-			preRunDirtyPaths: [...(input.preRunDirtyPaths ?? [])],
-			modifiedPaths: [],
-			scopeDeviations: [],
-			justification: null,
-			flagged: false,
-			flaggedReason: null,
-			loggedAt: null,
-			abandonedAt: null,
-		};
-		await appendJsonl(this.#paths.runsPath, record, auditFor(this.#cwd, this.#sessionId, "run_started", "ledger"));
-		this.#runs.push(record);
-		return { ...record };
+		let created: AutoresearchRunRecord | undefined;
+		await this.#withRetirementGuard(async () => {
+			const runNumber = this.#runs.reduce((max, run) => Math.max(max, run.runNumber), 0) + 1;
+			const record: AutoresearchRunRecord = {
+				runId: cryptoRandomId(),
+				runNumber,
+				segment: input.segment ?? this.#config?.currentSegment ?? 0,
+				command: input.command,
+				startedAt: input.startedAt ?? Date.now(),
+				completedAt: null,
+				durationMs: null,
+				exitCode: null,
+				timedOut: false,
+				status: null,
+				description: null,
+				metric: null,
+				metrics: {},
+				asi: null,
+				commitHash: null,
+				confidence: null,
+				preRunDirtyPaths: [...(input.preRunDirtyPaths ?? [])],
+				modifiedPaths: [],
+				scopeDeviations: [],
+				justification: null,
+				flagged: false,
+				flaggedReason: null,
+				loggedAt: null,
+				abandonedAt: null,
+			};
+			await appendJsonl(this.#paths.runsPath, record, auditFor(this.#cwd, this.#sessionId, "run_started", "ledger"));
+			this.#runs.push(record);
+			created = record;
+		});
+		return { ...created! };
 	}
 
 	/** Mark a completed run (exit code, duration, parsed metrics/ASI). */
@@ -428,21 +484,23 @@ export class AutoresearchRunsStore {
 
 	/** Locked read-modify-write of runs.jsonl; refreshes the in-memory snapshot. */
 	async #rewrite(mutate: (runs: AutoresearchRunRecord[]) => void): Promise<void> {
-		await withWorkflowStateLock(
-			this.#paths.runsPath,
-			async () => {
-				const runs = await readRunRecords(this.#paths.runsPath);
-				mutate(runs);
-				const text = runs.map(run => JSON.stringify(run)).join("\n");
-				await writeTextAtomic(
-					this.#paths.runsPath,
-					text.length > 0 ? `${text}\n` : "",
-					auditFor(this.#cwd, this.#sessionId, "run_updated", "ledger"),
-				);
-				this.#runs = runs.map(run => ({ ...run }));
-			},
-			{ cwd: this.#cwd },
-		);
+		await this.#withRetirementGuard(async () => {
+			await withWorkflowStateLock(
+				this.#paths.runsPath,
+				async () => {
+					const runs = await readRunRecords(this.#paths.runsPath);
+					mutate(runs);
+					const text = runs.map(run => JSON.stringify(run)).join("\n");
+					await writeTextAtomic(
+						this.#paths.runsPath,
+						text.length > 0 ? `${text}\n` : "",
+						auditFor(this.#cwd, this.#sessionId, "run_updated", "ledger"),
+					);
+					this.#runs = runs.map(run => ({ ...run }));
+				},
+				{ cwd: this.#cwd },
+			);
+		});
 	}
 }
 

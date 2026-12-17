@@ -320,6 +320,25 @@ describe("native gjc ralplan runtime — consensus handoff", () => {
 		expect(stateMutation.stderr).toContain("execution boundary cannot change");
 	});
 
+	it("rejects repeated --execution-boundary flags before seeding the run", async () => {
+		const root = await tempDir();
+		const result = await runNativeRalplanCommand(
+			[
+				"--json",
+				"--execution-boundary",
+				"approval-required",
+				"--execution-boundary",
+				"plan-only",
+				"plan the findings",
+			],
+			root,
+		);
+
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("--execution-boundary may be specified only once");
+		expect(await Bun.file(ralplanStatePath(root)).exists()).toBe(false);
+	});
+
 	it("starts a new unbounded run after clearing a bounded run", async () => {
 		const root = await tempDir();
 		const first = await runNativeRalplanCommand(

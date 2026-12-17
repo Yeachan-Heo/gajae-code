@@ -3083,6 +3083,9 @@ function resolveConsensusArgs(args: readonly string[], cwd: string): ConsensusHa
 	if (hasFlag(args, "--lane-verdict")) {
 		throw new RalplanCommandError(2, "--lane-verdict is only supported with gjc ralplan --write.");
 	}
+	if (args.filter(arg => arg === "--execution-boundary").length > 1) {
+		throw new RalplanCommandError(2, "--execution-boundary may be specified only once.");
+	}
 	const rawExecutionBoundary = flagValue(args, "--execution-boundary")?.trim();
 	if (hasFlag(args, "--execution-boundary") && !rawExecutionBoundary) {
 		throw new RalplanCommandError(2, "--execution-boundary requires plan-only or approval-required.");
