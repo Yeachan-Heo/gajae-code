@@ -10,6 +10,10 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(redactCrashSecrets(`Authorization:\n  return "${secret}";`)).toBe(
 			'Authorization:\n  return "«redacted»";',
 		);
+		// Short source-like literal values must be redacted before crash persistence too.
+		expect(redactCrashSecrets('Authorization:\n  return "m4Qp9xL2vB7nK5rT8wC1";')).toBe(
+			'Authorization:\n  return "«redacted»";',
+		);
 		expect(redactCrashSecrets("Authorization:\n  return value;")).toBe("Authorization:\n  return value;");
 	});
 

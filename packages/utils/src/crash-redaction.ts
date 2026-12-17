@@ -536,8 +536,39 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 }
 
 function redactSourceCredentials(content: string): string {
-	// Source syntax is not a trust boundary: opaque literals can be credentials.
-	return content.replace(/[A-Za-z0-9+/_=-]{24,}/g, "«redacted»");
+	// Source syntax is not a trust boundary: opaque literal values can be credentials.
+	let redacted = "";
+	let plainStart = 0;
+	const flushPlain = (end: number) => {
+		if (end <= plainStart) return;
+		redacted += content.slice(plainStart, end).replace(/[A-Za-z0-9+/_=-]{24,}/g, "«redacted»");
+	};
+	for (let i = 0; i < content.length; i += 1) {
+		const quote = content[i];
+		if (quote !== '"' && quote !== "'" && quote !== "`") continue;
+		let end = i + 1;
+		let closed = false;
+		while (end < content.length) {
+			if (content[end] === "\\") {
+				end += 2;
+				continue;
+			}
+			if (content[end] === quote) {
+				closed = true;
+				break;
+			}
+			end += 1;
+		}
+		if (!closed) continue;
+		flushPlain(i);
+		const value = content.slice(i + 1, end);
+		redacted += value.length === 0 || value.trim() === "«redacted»" ? content.slice(i, end) : `${quote}«redacted»`;
+		redacted += quote;
+		i = end;
+		plainStart = end + 1;
+	}
+	flushPlain(content.length);
+	return redacted;
 }
 
 /** Scan credential values independently in each projected side before line-bounded rules. */

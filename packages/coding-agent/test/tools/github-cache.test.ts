@@ -894,6 +894,55 @@ describe("Credential scrubbing in cached data", () => {
 		expect(cached?.rendered).toContain("«redacted»");
 	});
 
+	it("[P2] C-quoted rename and copy canaries are absent from persisted payload and rendered cache fields", () => {
+		const canary = "ghp_quotedrenamecanary0123456789";
+		const diff = [
+			`diff --git "a/${canary} file.txt" "b/${canary} file.txt"`,
+			"similarity index 100%",
+			`rename from "${canary} file.txt"`,
+			`rename to "${canary} file.txt"`,
+			`diff --git "a/dir/${canary} copy.txt" "b/dir/${canary} copy.txt"`,
+			"similarity index 100%",
+			`copy from "dir/${canary} copy.txt"`,
+			`copy to "dir/${canary} copy.txt"`,
+			"",
+		].join("\n");
+		putCached({
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 82,
+			includeComments: false,
+			payload: { unified: diff, files: [] },
+			rendered: diff,
+		});
+		const cached = getCached(TEST_REPO, "pr-diff", 82, false);
+		expect(cached).not.toBeNull();
+		expect(JSON.stringify(cached?.payload)).not.toContain(canary);
+		expect(cached?.rendered).not.toContain(canary);
+		expect(cached?.rendered).toContain('"file-redacted"');
+	});
+
+	it("replaces a stale row when refreshing with a large under-cap hunk", () => {
+		const row = { repo: TEST_REPO, kind: "pr-diff" as const, number: 83, includeComments: false };
+		const small = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+ok\n";
+		putCached({ ...row, payload: { unified: small, files: [] }, rendered: small });
+
+		const lineCount = 1_048_577;
+		const large = [
+			"diff --git a/empty.txt b/empty.txt",
+			"--- a/empty.txt",
+			"+++ b/empty.txt",
+			`@@ -0,0 +1,${lineCount} @@`,
+			`${"+\n".repeat(lineCount)}`,
+		].join("\n");
+		putCached({ ...row, payload: { unified: large, files: [] }, rendered: large });
+
+		const cached = getCached(row.repo, row.kind, row.number, row.includeComments);
+		expect(cached).not.toBeNull();
+		expect(cached?.rendered).toContain("diff --git a/empty.txt b/empty.txt");
+		expect(cached?.rendered).not.toBe(small);
+	});
+
 	it("F6 cache miss and hit preserve Authorization source labels and ordinary partial-hunk code", async () => {
 		const diff =
 			"diff --git a/source.ts b/source.ts\n--- a/source.ts\n+++ b/source.ts\n@@ -20,0 +20,6 @@\n+Authorization:\n+  doSomething();\n+  return result;\n+  short\n+  12345\n+  // ordinary comment\n";

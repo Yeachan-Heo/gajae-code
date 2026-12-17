@@ -62,6 +62,18 @@ describe("recordFatalCrash", () => {
 		expect(contents.split("\n").some(line => line.includes("at "))).toBe(true);
 	});
 
+	it("redacts short source-like Authorization literals before crash-record persistence", () => {
+		const target = tempCrashLog();
+		const secret = "m4Qp9xL2vB7nK5rT8wC1";
+		const err = new Error(`Authorization:\n  return "${secret}";`);
+
+		expect(recordFatalCrash("Uncaught Exception", err, { path: target })).toBe(target);
+
+		const contents = fs.readFileSync(target, "utf8");
+		expect(contents).not.toContain(secret);
+		expect(contents).toContain('return "«redacted»";');
+	});
+
 	it("flattens a forged newline in a header that redaction rewrites", () => {
 		const target = tempCrashLog();
 		// Assembled at runtime so this file does not commit a literal token.

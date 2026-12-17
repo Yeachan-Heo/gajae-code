@@ -482,6 +482,31 @@ describe("unified diff scrubber", () => {
 				expect(scrubbed).not.toContain("api-secret-key");
 			});
 
+			it("[P2] scrubs C-quoted rename and copy paths containing credential tokens", () => {
+				const canary = "ghp_quotedrenamecanary0123456789";
+				const renameDiff = [
+					`diff --git "a/${canary} file.txt" "b/${canary} file.txt"`,
+					"similarity index 100%",
+					`rename from "${canary} file.txt"`,
+					`rename to "${canary} file.txt"`,
+					"",
+				].join("\n");
+				const copyDiff = [
+					`diff --git "a/dir/${canary} file.txt" "b/dir/${canary} file.txt"`,
+					"similarity index 100%",
+					`copy from "dir/${canary} file.txt"`,
+					`copy to "dir/${canary} file.txt"`,
+					"",
+				].join("\n");
+
+				for (const diff of [renameDiff, copyDiff]) {
+					const scrubbed = scrubUnifiedDiff(diff);
+					expect(scrubbed).not.toContain(canary);
+					expect(scrubbed).toContain('"file-redacted"');
+					expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+				}
+			});
+
 			it("[P2] scrubs copy headers with credential-shaped paths", () => {
 				// Copy operations preserve source path in header
 				const diff = [
@@ -1316,6 +1341,23 @@ describe("unified diff scrubber", () => {
 			// Original long filename should be preserved (not replaced with generic file-N)
 			expect(scrubbed).toContain(longFilename);
 			// Line count preserved
+			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
+		});
+
+		it("[P2] scrubs under-cap hunks larger than the runtime spread argument limit", () => {
+			// 1,048,577 added lines exceeds the pinned Bun/JSC spread argument limit
+			// while remaining well under MAX_CACHED_PR_DIFF_CHARS.
+			const lineCount = 1_048_577;
+			const diff = [
+				"diff --git a/empty.txt b/empty.txt",
+				"--- a/empty.txt",
+				"+++ b/empty.txt",
+				`@@ -0,0 +1,${lineCount} @@`,
+				`${"+\n".repeat(lineCount)}`,
+			].join("\n");
+
+			const scrubbed = scrubUnifiedDiff(diff);
+
 			expect(scrubbed.split("\n")).toHaveLength(diff.split("\n").length);
 		});
 	});

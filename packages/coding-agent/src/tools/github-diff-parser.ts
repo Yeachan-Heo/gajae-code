@@ -126,7 +126,7 @@ export function scrubUnifiedDiff(unifiedDiff: string): string {
 			if (renameMatch) {
 				const prefix = renameMatch[1];
 				const path = renameMatch[2];
-				const redactedPath = redactPathInDiffHeader(path);
+				const redactedPath = redactHeaderPathToken(path);
 				result.push(`${prefix}${redactedPath}`);
 			} else {
 				result.push(line);
@@ -138,7 +138,7 @@ export function scrubUnifiedDiff(unifiedDiff: string): string {
 			if (copyMatch) {
 				const prefix = copyMatch[1];
 				const path = copyMatch[2];
-				const redactedPath = redactPathInDiffHeader(path);
+				const redactedPath = redactHeaderPathToken(path);
 				result.push(`${prefix}${redactedPath}`);
 			} else {
 				result.push(line);
@@ -155,7 +155,9 @@ export function scrubUnifiedDiff(unifiedDiff: string): string {
 		} else if (line.startsWith("@@")) {
 			// Found a hunk header. Collect all hunks for this file until the next file or EOF.
 			const hunksResult = redactAllHunksInFile(lines, i, hunkState);
-			result.push(...hunksResult.redactedLines);
+			for (const redactedLine of hunksResult.redactedLines) {
+				result.push(redactedLine);
+			}
 			i = hunksResult.nextIndex;
 			hunkState = hunksResult.state;
 		} else {
@@ -238,18 +240,108 @@ function parseDiffGitPaths(line: string): { oldPath: string; newPath: string } |
  * C-quoted paths look like: "a/file name" or "a/file\nname"
  * Returns the original format with redacted path content.
  */
+/**
+ * Decode a C-quoted Git path token (including surrounding quotes) into the raw path.
+ * Handles standard C escapes and the octal byte escapes Git emits for non-ASCII bytes.
+ */
+function decodeCQuotedGitPath(quotedPath: string): string {
+	const inner = quotedPath.slice(1, -1);
+	let decoded = "";
+	for (let i = 0; i < inner.length; i += 1) {
+		const char = inner[i];
+		if (char !== "\\") {
+			decoded += char;
+			continue;
+		}
+		const next = inner[i + 1];
+		if (next === undefined) {
+			decoded += "\\";
+			break;
+		}
+		switch (next) {
+			case "n":
+				decoded += "\n";
+				i += 1;
+				break;
+			case "t":
+				decoded += "\t";
+				i += 1;
+				break;
+			case "r":
+				decoded += "\r";
+				i += 1;
+				break;
+			case "a":
+				decoded += "\x07";
+				i += 1;
+				break;
+			case "b":
+				decoded += "\b";
+				i += 1;
+				break;
+			case "f":
+				decoded += "\f";
+				i += 1;
+				break;
+			case "v":
+				decoded += "\v";
+				i += 1;
+				break;
+			case "\\":
+			case '"':
+				decoded += next;
+				i += 1;
+				break;
+			default:
+				if (next >= "0" && next <= "7") {
+					let octal = next;
+					let digitIndex = i + 2;
+					while (
+						digitIndex < inner.length &&
+						octal.length < 3 &&
+						inner[digitIndex] >= "0" &&
+						inner[digitIndex] <= "7"
+					) {
+						octal += inner[digitIndex];
+						digitIndex += 1;
+					}
+					decoded += String.fromCharCode(Number.parseInt(octal, 8));
+					i = digitIndex - 1;
+				} else {
+					decoded += next;
+					i += 1;
+				}
+				break;
+		}
+	}
+	return decoded;
+}
+
+/**
+ * Redact a standalone path token from rename/copy headers.
+ * Git may C-quote these paths when they contain spaces or escapes; decode before
+ * credential detection and re-emit safe framing matching the original style.
+ */
+function redactHeaderPathToken(pathToken: string): string {
+	if (pathToken.startsWith('"') && pathToken.endsWith('"') && pathToken.length >= 2) {
+		const decoded = decodeCQuotedGitPath(pathToken);
+		return shouldRedactPath(decoded) ? '"file-redacted"' : pathToken;
+	}
+	return shouldRedactPath(pathToken) ? "file-redacted" : pathToken;
+}
+
 function redactDiffHeaderPath(headerPath: string): string {
 	// Check if path is C-quoted (starts and ends with quotes)
 	if (headerPath.startsWith('"') && headerPath.endsWith('"')) {
-		// C-quoted path: extract the prefix (a/ or b/), path, and suffix
-		const innerPath = headerPath.slice(1, -1); // Remove quotes
-		const innerMatch = innerPath.match(/^([ab])\/(.*)$/);
+		// C-quoted path: decode escapes and strip the "a/"/"b/" prefix before detection
+		const decodedPath = decodeCQuotedGitPath(headerPath);
+		const innerMatch = decodedPath.match(/^([ab])\/(.*)$/);
 		if (innerMatch) {
 			const prefix = innerMatch[1];
 			const path = innerMatch[2];
-			const redacted = redactPathInDiffHeader(path);
+			if (!shouldRedactPath(path)) return headerPath;
 			// Return in quoted format
-			return `"${prefix}/${redacted}"`;
+			return `"${prefix}/file-redacted"`;
 		}
 		return headerPath; // Return unchanged if parsing failed
 	}
@@ -283,7 +375,7 @@ export function isCredentialShapedPathComponent(component: string): boolean {
 
 	// Check for GitHub token patterns (ghp_, gho_, ghu_, etc.)
 	// GitHub tokens have specific prefixes and are followed by 36-40+ hex/alphanumeric characters
-	if (/(^|[-_.])(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9_]+/i.test(component)) {
+	if (/(^|[-_.\s])(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9_]+/i.test(component)) {
 		return true;
 	}
 
@@ -325,16 +417,20 @@ export function isCredentialShapedPathComponent(component: string): boolean {
  * - Generic token-shaped values: continuous sequences that look like tokens
  */
 function redactPathInDiffHeader(pathSection: string): string {
+	return shouldRedactPath(pathSection) ? "file-redacted" : pathSection;
+}
+
+function shouldRedactPath(pathSection: string): boolean {
 	// Split path into components and check each one
 	const components = pathSection.split("/");
 
 	for (const component of components) {
 		if (isCredentialShapedPathComponent(component)) {
-			return "file-redacted";
+			return true;
 		}
 	}
 
-	return pathSection;
+	return false;
 }
 
 /**
@@ -488,7 +584,9 @@ function redactAllHunksInFile(
 	// Now build file-wide projections across all hunks
 	const allLineInfos: LineInfo[] = [];
 	for (const hunk of hunks) {
-		allLineInfos.push(...hunk.lineInfos);
+		for (const lineInfo of hunk.lineInfos) {
+			allLineInfos.push(lineInfo);
+		}
 	}
 
 	const { redactedLines: redactedInfos, state: outputState } = redactAccumulatedContentWithState(
