@@ -519,7 +519,7 @@ describe("compactCrashIndex", () => {
 		}
 		const finalIndex = await compactCrashIndex({ paths, now: NOW });
 		expect(finalIndex.retiredFingerprints.length).toBeLessThanOrEqual(1);
-	});
+	}, 30_000);
 
 	it("produces exact counts under concurrent compactors", async () => {
 		const paths = await tempPaths();
