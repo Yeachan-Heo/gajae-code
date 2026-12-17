@@ -1568,6 +1568,17 @@ function isCodexControlPlaneEvent(event: AssistantMessageEvent): boolean {
 	return event.type === "toolChoiceIncapability";
 }
 
+function isCodexEventBufferingEligible(context: CodexStreamProcessingContext, runtime: CodexStreamRuntime): boolean {
+	return (
+		!runtime.eventsReleased &&
+		!context.options?.disableProviderRetries &&
+		!context.options?.fallbackManaged &&
+		runtime.providerRetryAttempt < resolveRetryBudget(context.options?.streamMaxRetries, CODEX_MAX_RETRIES) &&
+		!runtime.partialToolCallReplayAttempted &&
+		isCodexPartialOutputReplayEligible(context.output, runtime)
+	);
+}
+
 function emitCodexEvent(
 	context: CodexStreamProcessingContext,
 	runtime: CodexStreamRuntime,
@@ -1579,8 +1590,13 @@ function emitCodexEvent(
 	}
 	// Consumers have no retraction event. Publishing a delta commits this attempt:
 	// flush its preceding events in order and disable all recovery/replay thereafter.
-	const isDeltaEvent = event.type === "text_delta" || event.type === "toolcall_delta";
-	if (isDeltaEvent) {
+	if (event.type === "text_delta" || event.type === "toolcall_delta") {
+		// A zero-length delta carries no bytes and must not commit a replayable attempt.
+		// Hold it so a transient failure can still discard the whole attempt and retry.
+		if (event.delta.length === 0 && isCodexEventBufferingEligible(context, runtime)) {
+			runtime.bufferedEvents.push(event);
+			return;
+		}
 		if (runtime.bufferedEvents.length > 0) {
 			runtime.queuedEventAfterFlush = event;
 			return;
@@ -1591,14 +1607,7 @@ function emitCodexEvent(
 	}
 	// Public consumers cannot retract starts or other structural events. Hold replayable attempts
 	// until they commit, and discard their events when replay resets the output.
-	if (
-		!runtime.eventsReleased &&
-		!context.options?.disableProviderRetries &&
-		!context.options?.fallbackManaged &&
-		runtime.providerRetryAttempt < resolveRetryBudget(context.options?.streamMaxRetries, CODEX_MAX_RETRIES) &&
-		!runtime.partialToolCallReplayAttempted &&
-		isCodexPartialOutputReplayEligible(context.output, runtime)
-	) {
+	if (isCodexEventBufferingEligible(context, runtime)) {
 		runtime.bufferedEvents.push(event);
 		return;
 	}

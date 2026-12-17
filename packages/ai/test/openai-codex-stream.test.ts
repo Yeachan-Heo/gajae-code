@@ -8378,6 +8378,88 @@ describe("openai-codex streaming", () => {
 		expect(JSON.stringify(events)).not.toContain("old");
 	});
 
+	it("does not commit a replayable attempt on an empty tool-argument delta", async () => {
+		const partial = createCodexErrorSse([
+			{
+				type: "response.output_item.added",
+				item: {
+					type: "function_call",
+					id: "fc_empty_delta",
+					call_id: "call_empty_delta",
+					name: "old_tool",
+					arguments: "",
+				},
+			},
+			{ type: "response.function_call_arguments.delta", item_id: "fc_empty_delta", delta: "" },
+			{
+				type: "error",
+				code: "request_timeout",
+				message: "stream disconnected before completion: stream closed before response.completed",
+			},
+		]);
+		const success = createCodexErrorSse([
+			{
+				type: "response.output_item.added",
+				item: {
+					type: "function_call",
+					id: "fc_after_empty_delta",
+					call_id: "call_after_empty_delta",
+					name: "new_tool",
+					arguments: "",
+				},
+			},
+			{
+				type: "response.function_call_arguments.delta",
+				item_id: "fc_after_empty_delta",
+				delta: '{"new":true}',
+			},
+			{
+				type: "response.output_item.done",
+				item: {
+					type: "function_call",
+					id: "fc_after_empty_delta",
+					call_id: "call_after_empty_delta",
+					name: "new_tool",
+					arguments: '{"new":true}',
+				},
+			},
+			{ type: "response.completed", response: { status: "completed", usage: DEFAULT_USAGE } },
+		]);
+		let requestCount = 0;
+		global.fetch = vi.fn(async () => {
+			requestCount += 1;
+			return new Response(requestCount === 1 ? partial : success, {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			});
+		}) as unknown as typeof fetch;
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		const stream = streamOpenAICodexResponses(
+			{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
+			createCodexTestContext(),
+			{ apiKey: createCodexTestToken() },
+		);
+		const events = [];
+		for await (const event of stream) events.push(event);
+		const result = await stream.result();
+
+		expect(requestCount).toBe(2);
+		expect(result.content).toEqual([
+			{
+				type: "toolCall",
+				id: "call_after_empty_delta|fc_after_empty_delta",
+				name: "new_tool",
+				arguments: { new: true },
+			},
+		]);
+		expect(events.filter(event => event.type === "toolcall_start")).toHaveLength(1);
+		expect(events.filter(event => event.type === "toolcall_delta").map(event => event.delta)).toEqual([
+			'{"new":true}',
+		]);
+		expect(JSON.stringify(events)).not.toContain("old");
+	});
+
 	it("flushes visible text immediately and vetoes partial replay", async () => {
 		const sse = createCodexErrorSse([
 			{
