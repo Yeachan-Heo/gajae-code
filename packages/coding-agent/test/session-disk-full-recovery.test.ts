@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import { logger } from "@gajae-code/utils";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
@@ -406,5 +407,135 @@ describe("SessionManager disk-full recovery", () => {
 		await manager.close();
 		expect(await persistedContents(sessionFile)).toEqual(["before"]);
 		expect((await SessionManager.inspectSessionTailReadOnly(sessionFile)).kind).not.toBe("error");
+	});
+
+	it("does not let a disk-full repair erase an append from before append-lock setup failed", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const other = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		try {
+			// The other manager appends before this manager's failing write, so this manager's
+			// pre-operation stat already includes a record its resident entries do not.
+			other.appendMessage({ role: "user", content: "from-other", timestamp: 2 });
+			await other.flush();
+
+			const realAcquire = FileSessionStorage.prototype.acquireExclusiveLockSync;
+			let failLock = true;
+			vi.spyOn(FileSessionStorage.prototype, "acquireExclusiveLockSync").mockImplementation(function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["acquireExclusiveLockSync"]>
+			) {
+				if (failLock) {
+					failLock = false;
+					throw diskFullError("ENOSPC");
+				}
+				return realAcquire.call(this, ...args);
+			});
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 3 })).toThrow("ENOSPC");
+
+			let failure: unknown;
+			try {
+				manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await manager.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("from-other");
+			expect(await Bun.file(sessionFile).text()).not.toContain("after-free");
+		} finally {
+			await other.close().catch(() => {});
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("recovers from a disk-full failure while a full rewrite stages its replacement", async () => {
+		const manager = await fileSession();
+		try {
+			const sessionFile = await onDisk(manager);
+			manager.appendMessage({ role: "user", content: "resident", timestamp: 2 });
+			await manager.flush();
+			const sessionIno = fs.statSync(sessionFile, { bigint: true }).ino;
+			const realWriteSync = fs.writeSync;
+			const writeSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
+				fd: number,
+				buffer: string | NodeJS.ArrayBufferView,
+				...rest: unknown[]
+			) => {
+				const bytes =
+					typeof buffer === "string"
+						? Buffer.from(buffer)
+						: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+				if (fs.fstatSync(fd, { bigint: true }).ino !== sessionIno && bytes.includes("resident"))
+					throw diskFullError("ENOSPC");
+				return (realWriteSync as (...args: unknown[]) => number)(fd, buffer, ...rest);
+			}) as typeof fs.writeSync);
+
+			await expect(manager.rewriteEntries()).rejects.toThrow("ENOSPC");
+			writeSpy.mockRestore();
+
+			// The source transcript was never torn; after space returns the retry publishes it.
+			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
+			await manager.flush();
+			expect(await persistedContents(sessionFile)).toEqual(["before", "resident", "after-free"]);
+			expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("warns once for a single failed plain disk-full append", async () => {
+		const manager = await fileSession();
+		try {
+			await onDisk(manager);
+			const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const writeSpy = tearLineOnFullDisk("while-full");
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+			writeSpy.mockRestore();
+			const diskFullWarnings = warnSpy.mock.calls.filter(
+				([message]) => message === "Session transcript write failed: the disk is full.",
+			);
+			expect(diskFullWarnings).toHaveLength(1);
+		} finally {
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("retries first plain publication after a staging disk-full failure", async () => {
+		const manager = await fileSession();
+		try {
+			manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected session file path");
+			const realWriteSync = fs.writeSync;
+			const writeSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
+				fd: number,
+				buffer: string | NodeJS.ArrayBufferView,
+				...rest: unknown[]
+			) => {
+				const bytes =
+					typeof buffer === "string"
+						? Buffer.from(buffer)
+						: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+				if (bytes.includes("first")) throw diskFullError("ENOSPC");
+				return (realWriteSync as (...args: unknown[]) => number)(fd, buffer, ...rest);
+			}) as typeof fs.writeSync);
+
+			await expect(manager.ensureOnDisk()).rejects.toThrow("ENOSPC");
+			writeSpy.mockRestore();
+			expect(fs.existsSync(sessionFile)).toBe(false);
+
+			await manager.ensureOnDisk();
+			expect(await persistedContents(sessionFile)).toEqual(["first"]);
+		} finally {
+			await manager.close().catch(() => {});
+		}
 	});
 });

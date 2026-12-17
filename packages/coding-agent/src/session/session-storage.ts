@@ -389,6 +389,16 @@ export interface SessionStorageWriter {
 	 * setup itself failed before the transcript was touched.
 	 */
 	failedWriteStat?(): SessionStorageStat | undefined;
+	/**
+	 * The transcript descriptor immediately before the failed operation, captured under the
+	 * append lock when it was held (or the pre-lock descriptor when setup failed). A repair may
+	 * only trust {@link failedWriteStat} as its own bytes when this matches its last known view.
+	 */
+	failedWriteBaseStat?(): SessionStorageStat | undefined;
+	/** Whether the failed operation held the append lock through its write or fsync. */
+	failedWriteUnderLock?(): boolean;
+	/** The transcript descriptor the last serialized operation started from, captured under the lock. */
+	lastWriteBaseStat?(): SessionStorageStat | undefined;
 	close(): Promise<void>;
 	/**
 	 * Synchronously close the underlying descriptor. The certainty-aware close
@@ -1317,6 +1327,9 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
 	#failedWriteStat: SessionStorageStat | undefined;
+	#failedWriteBaseStat: SessionStorageStat | undefined;
+	#failedWriteUnderLock = false;
+	#lastWriteBaseStat: SessionStorageStat | undefined;
 
 	#bufferSize: number | undefined;
 	#buffer: Buffer | undefined;
@@ -1417,6 +1430,10 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		if (!this.#appendLock || this.#appendLockTarget === undefined || this.#appendLockHandle) {
 			return operation();
 		}
+		this.#failedWriteStat = undefined;
+		this.#failedWriteBaseStat = undefined;
+		this.#failedWriteUnderLock = false;
+		this.#lastWriteBaseStat = undefined;
 		let preLockStat: SessionStorageStat | undefined;
 		try {
 			preLockStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
@@ -1444,20 +1461,35 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
 				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 			}
-			this.#failedWriteStat = undefined;
-			return operation();
-		} catch (error) {
-			if (this.#appendLockHandle) {
+			// Capture the base under the lock: this is the serialized transcript the operation
+			// starts from, not a snapshot another writer may already have moved past.
+			let operationBaseStat = preLockStat;
+			try {
+				operationBaseStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+			} catch {
+				// Keep the pre-lock descriptor stat.
+			}
+			this.#lastWriteBaseStat = operationBaseStat;
+			try {
+				return operation();
+			} catch (error) {
 				// Still under the lock: no serialized writer has appended since this operation.
+				this.#failedWriteBaseStat = operationBaseStat;
+				this.#failedWriteUnderLock = true;
 				try {
 					this.#failedWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 				} catch {
-					this.#failedWriteStat = preLockStat;
+					this.#failedWriteStat = operationBaseStat;
 				}
-			} else {
-				// Lock setup failed before the transcript was touched; the pre-operation stat is
-				// the file this manager may safely treat as its own.
+				throw error;
+			}
+		} catch (error) {
+			if (!this.#appendLockHandle) {
+				// Lock setup failed before the transcript was touched. Report the pre-operation
+				// descriptor, but the caller must still tie trust to its own last known view.
+				this.#failedWriteBaseStat = preLockStat;
 				this.#failedWriteStat = preLockStat;
+				this.#failedWriteUnderLock = false;
 			}
 			throw error;
 		} finally {
@@ -1552,6 +1584,18 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 
 	failedWriteStat(): SessionStorageStat | undefined {
 		return this.#failedWriteStat;
+	}
+
+	failedWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#failedWriteBaseStat;
+	}
+
+	failedWriteUnderLock(): boolean {
+		return this.#failedWriteUnderLock;
+	}
+
+	lastWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#lastWriteBaseStat;
 	}
 
 	async fsync(): Promise<void> {

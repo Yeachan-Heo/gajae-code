@@ -2645,6 +2645,24 @@ function isDiskFull(error: unknown): boolean {
 	return false;
 }
 
+/** Whether two transcript identities name the same file state. */
+function sameSessionStorageStat(left: SessionStorageStat, right: SessionStorageStat): boolean {
+	return (
+		left.dev === right.dev &&
+		left.ino === right.ino &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs &&
+		left.ctimeNs === right.ctimeNs
+	);
+}
+
+/** Whether two transcript identities match apart from metadata-only ctime transitions. */
+function sameSessionStorageContentStat(left: SessionStorageStat, right: SessionStorageStat): boolean {
+	return (
+		left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeNs === right.mtimeNs
+	);
+}
+
 /** The transcript as a cut-short managed append left it, when the failure carries it. */
 function diskFullAppendIdentity(error: unknown): ManagedFileIdentity | undefined {
 	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
@@ -7262,6 +7280,18 @@ class NdjsonFileWriter {
 		return this.#writer.failedWriteStat?.();
 	}
 
+	failedWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#writer.failedWriteBaseStat?.();
+	}
+
+	failedWriteUnderLock(): boolean {
+		return this.#writer.failedWriteUnderLock?.() === true;
+	}
+
+	lastWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#writer.lastWriteBaseStat?.();
+	}
+
 	/** Flush all buffered data to disk. Waits for all queued writes. */
 	async flush(): Promise<void> {
 		if (this.#closed) return;
@@ -8461,12 +8491,22 @@ export class SessionManager {
 	#snapshotScanIdentity: { dev: bigint; ino: bigint; size: number } | undefined;
 	#strictResumeMutationPending = false;
 	/**
-	 * The plain transcript as a write a full disk failed left it, captured under the append
-	 * lock. The repair rewrite replaces only that file: any later change is another writer's.
+	 * The plain transcript a full-disk repair may replace: either the file a failed serialized
+	 * write left while this process held the append lock, or the last known complete view this
+	 * manager read or wrote. An undefined stat means the transcript did not exist yet, so repair
+	 * may publish it only if it is still absent.
 	 */
-	#diskFullRepairExpected: { readonly sessionFile: string; readonly stat: SessionStorageStat } | undefined;
+	#diskFullRepairExpected: { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined } | undefined;
+	/**
+	 * Identity of the plain transcript matching this manager's resident entries after its last
+	 * read or successful own write. Repair from resident entries may only proceed while the
+	 * transcript is still this file (or this file plus this manager's own failed write).
+	 */
+	#plainKnownTranscriptStat: { readonly sessionFile: string; readonly stat: SessionStorageStat } | undefined;
 	/** A plain transcript full-disk failure still owes a validated repair rewrite. */
 	#plainDiskFullRepairPending = false;
+	/** Disk-full errors already warned for this operation; nested writer/catch paths reuse one error. */
+	#diskFullWarnedErrors = new WeakSet<Error>();
 	#resumedDraftConsumed = false;
 	#ensuredOnDisk: boolean = false;
 	#recoveryHydrationContext: RecoveryHydrationContext | undefined;
@@ -10015,6 +10055,7 @@ export class SessionManager {
 			this.#ensuredOnDisk = true;
 			this.#managedPersistExpectedIdentity =
 				this.destination.kind === "managed" ? this.#captureManagedPersistIdentity(sessionFile) : undefined;
+			this.#rememberPlainTranscriptStat(sessionFile);
 			this.#lazyReopenSucceeded = true;
 			this.#lazyReopenFallbackReason = undefined;
 			initialized = true;
@@ -10207,6 +10248,7 @@ export class SessionManager {
 			this.#usageStatistics = discovery.usageStatistics;
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
+			this.#rememberPlainTranscriptStat(sessionFile);
 			runtime.reopenTransition = { kind: "rebuild", reason: "bounded_first_open" };
 			runtime.terminalTransition = { kind: "exact", reason: "descriptor_and_proof_match" };
 			this.#lazyReopenSucceeded = true;
@@ -10926,6 +10968,7 @@ export class SessionManager {
 		) {
 			if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(this.#sessionId);
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
+			this.#rememberPlainTranscriptStat(resolvedSessionFile);
 			revalidateStrictResume();
 			return;
 		}
@@ -10941,6 +10984,7 @@ export class SessionManager {
 				this.#sessionMemoryAutoDisabledReason = "sidecar_reload_failures";
 			}
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
+			this.#rememberPlainTranscriptStat(resolvedSessionFile);
 			revalidateStrictResume();
 			return;
 		}
@@ -11012,6 +11056,7 @@ export class SessionManager {
 		this.#ensuredOnDisk = true;
 		this.#openCommittedDigest = inspectedDigest ?? this.#committedDigestSync(resolvedSessionFile);
 		this.#adoptManagedPersistIdentity(resolvedSessionFile);
+		this.#rememberPlainTranscriptStat(resolvedSessionFile);
 		if (!strictResume && !deferPersistenceUntilAccepted)
 			await this.#sanitizeLoadedOpenAIResponsesReplayMetadataAndPersist();
 		if (publishedSidecarWasPresent && this.#lazyReopenAttempted && !this.#lazyReopenSucceeded) {
@@ -11082,6 +11127,7 @@ export class SessionManager {
 		// Strict open's final SHA fence must validate this same digest before exposing us.
 		this.#openCommittedDigest = committedDigest;
 		this.#adoptManagedPersistIdentity(resolvedSessionFile);
+		this.#rememberPlainTranscriptStat(resolvedSessionFile);
 	}
 
 	/** Initialize with a new session (used by factory methods). */
@@ -13715,6 +13761,36 @@ export class SessionManager {
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
 	}
+	/** Remember the plain transcript that matches this manager's resident entries. */
+	#rememberPlainTranscriptStat(sessionFile: string | undefined = this.#sessionFile, stat?: SessionStorageStat): void {
+		if (this.destination.kind === "managed" || !sessionFile) return;
+		let current = stat;
+		if (!current) {
+			try {
+				current = this.#statSync(sessionFile);
+			} catch {
+				return;
+			}
+		}
+		this.#plainKnownTranscriptStat = { sessionFile: path.resolve(sessionFile), stat: current };
+	}
+	/**
+	 * Adopt the transcript identity after a successful plain append only while the serialized
+	 * write started from this manager's last known complete view. A foreign append that landed
+	 * earlier stays unacknowledged in resident entries, so repair must not later erase it.
+	 */
+	#rememberPlainTranscriptAfterAppend(sessionFile: string, writer: NdjsonFileWriter): void {
+		if (this.destination.kind === "managed") return;
+		const known =
+			this.#plainKnownTranscriptStat &&
+			path.resolve(this.#plainKnownTranscriptStat.sessionFile) === path.resolve(sessionFile)
+				? this.#plainKnownTranscriptStat.stat
+				: undefined;
+		const base = writer.lastWriteBaseStat();
+		if (!known || !base || !sameSessionStorageContentStat(base, known)) return;
+		const stat = writer.statSync();
+		this.#rememberPlainTranscriptStat(sessionFile, stat);
+	}
 	#recordPersistError(err: unknown): Error {
 		const normalized = toError(err);
 		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
@@ -13733,21 +13809,56 @@ export class SessionManager {
 			// it left it, so the repair rewrite is not refused as another writer's change.
 			const leftBehind = diskFullAppendIdentity(normalized);
 			if (leftBehind) this.#managedPersistExpectedIdentity = leftBehind;
-			// A plain transcript is repaired only from the file a failed serialized operation left; a
-			// failure of the repair itself leaves that file as it was, so an earlier capture still holds.
-			if (this.destination.kind !== "managed") {
-				const plainLeftBehind = this.#persistWriter?.failedWriteStat();
-				if (plainLeftBehind && this.#persistWriterPath)
-					this.#diskFullRepairExpected = { sessionFile: this.#persistWriterPath, stat: plainLeftBehind };
+			// A plain transcript is repaired only from a trusted identity tied to this manager's
+			// resident view. A failure of the repair itself leaves that file as it was, so an
+			// earlier capture still holds.
+			if (this.destination.kind !== "managed" && this.#sessionFile) {
+				const sessionFile = this.#sessionFile;
+				const writer = this.#persistWriter;
+				const plainLeftBehind = writer?.failedWriteStat();
+				const known =
+					this.#plainKnownTranscriptStat &&
+					path.resolve(this.#plainKnownTranscriptStat.sessionFile) === path.resolve(sessionFile)
+						? this.#plainKnownTranscriptStat.stat
+						: undefined;
+				if (writer && plainLeftBehind !== undefined) {
+					const base = writer.failedWriteBaseStat();
+					const baseMatchesKnown =
+						known !== undefined && base !== undefined && sameSessionStorageStat(base, known);
+					if (baseMatchesKnown) {
+						// The serialized operation started from this manager's last known complete view,
+						// so the file it left contains only its own bytes (or is unchanged).
+						const expected = writer.failedWriteUnderLock() ? plainLeftBehind : known;
+						this.#diskFullRepairExpected = { sessionFile, stat: expected };
+					} else if (known) {
+						// The operation saw a transcript different from this manager's resident view
+						// (for example another manager appended before lock setup failed). Bind repair
+						// to the last known complete view so it still fails closed instead of erasing
+						// that append.
+						this.#diskFullRepairExpected = { sessionFile, stat: known };
+					}
+				} else {
+					const existing = this.#diskFullRepairExpected;
+					const existingMatches =
+						existing !== undefined && path.resolve(existing.sessionFile) === path.resolve(sessionFile);
+					if (!existingMatches) {
+						if (known) this.#diskFullRepairExpected = { sessionFile, stat: known };
+						else if (!this.#storage.existsSync(sessionFile))
+							this.#diskFullRepairExpected = { sessionFile, stat: undefined };
+					}
+				}
 				this.#plainDiskFullRepairPending = true;
 			}
 			// A strictly resumed session skips ordinary rewrite debt at close; mark the repair as
 			// a pending mutation so closeStrict() publishes it or reports the failure.
 			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
-			logger.warn("Session transcript write failed: the disk is full.", {
-				sessionFile: this.#sessionFile,
-				error: normalized.message,
-			});
+			if (!this.#diskFullWarnedErrors.has(normalized)) {
+				this.#diskFullWarnedErrors.add(normalized);
+				logger.warn("Session transcript write failed: the disk is full.", {
+					sessionFile: this.#sessionFile,
+					error: normalized.message,
+				});
+			}
 			return normalized;
 		}
 		// The store rejected the replacement before writing. Keep publication debt
@@ -13859,7 +13970,19 @@ export class SessionManager {
 		}
 		// Note: caller must await _closePersistWriter() before calling this if switching files
 		this.#ownershipClaims.checkWrite("persist writer open");
-		this.#persistWriter = new NdjsonFileWriter(this.#storage, this.#sessionFile, {
+		const sessionFile = this.#sessionFile;
+		let preOpenStat: SessionStorageStat | undefined;
+		try {
+			preOpenStat = this.#statSync(sessionFile);
+		} catch {
+			preOpenStat = undefined;
+		}
+		const known =
+			this.#plainKnownTranscriptStat &&
+			path.resolve(this.#plainKnownTranscriptStat.sessionFile) === path.resolve(sessionFile)
+				? this.#plainKnownTranscriptStat.stat
+				: undefined;
+		this.#persistWriter = new NdjsonFileWriter(this.#storage, sessionFile, {
 			...(this.#storage.acquireExclusiveLockSync
 				? { appendLock: (lockPath: string) => this.#storage.acquireExclusiveLockSync!(lockPath) }
 				: {}),
@@ -13867,7 +13990,13 @@ export class SessionManager {
 				this.#recordPersistError(err);
 			},
 		});
-		this.#persistWriterPath = this.#sessionFile;
+		this.#persistWriterPath = sessionFile;
+		// Opening the writer applies owner-only security, which may advance ctime without
+		// changing any bytes. Adopt that fresh ctime only while the pre-open file still
+		// matches this manager's last known complete view; a foreign append before open keeps
+		// the older identity so disk-full repair still fails closed.
+		if (known && preOpenStat && sameSessionStorageContentStat(preOpenStat, known))
+			this.#rememberPlainTranscriptStat(sessionFile);
 		return this.#persistWriter;
 	}
 
@@ -17859,18 +17988,43 @@ export class SessionManager {
 			// A disk-full repair holds the append lock from its check through the replace, so no
 			// serialized append lands between them.
 			const repairLock = this.#plainDiskFullRepairPending ? this.#lockDiskFullRepairSync(sessionFile) : undefined;
+			const repair = this.#diskFullRepairExpected;
+			const publishAbsent =
+				this.#plainDiskFullRepairPending &&
+				repair !== undefined &&
+				path.resolve(repair.sessionFile) === path.resolve(sessionFile) &&
+				repair.stat === undefined;
 			let writer: NdjsonFileWriter | undefined;
 			try {
-				writer = new NdjsonFileWriter(this.#storage, tempPath, { flags: "w" });
-				for (const entry of entries) {
-					writer.writeSync(entry);
+				if (publishAbsent) {
+					const staged = this.#storage.openStagedWriter?.(sessionFile);
+					if (!staged) throw new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable");
+					try {
+						for (const entry of entries) staged.writeLine(Buffer.from(JSON.stringify(entry), "utf8"));
+						staged.fsync();
+						staged.closeSync();
+						staged.publishNoReplace();
+					} catch (err) {
+						try {
+							staged.closeSync();
+						} catch {
+							// Best-effort cleanup of the staged writer's descriptor.
+						}
+						throw toError(err);
+					}
+				} else {
+					writer = new NdjsonFileWriter(this.#storage, tempPath, { flags: "w" });
+					for (const entry of entries) {
+						writer.writeSync(entry);
+					}
+					writer.fsyncSync();
+					writer.closeSync();
+					const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
+					if (replacement.kind === "restored_previous") throw replacement.error;
 				}
-				writer.fsyncSync();
-				writer.closeSync();
-				const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
-				if (replacement.kind === "restored_previous") throw replacement.error;
 				this.#diskFullRepairExpected = undefined;
 				this.#plainDiskFullRepairPending = false;
+				this.#rememberPlainTranscriptStat(sessionFile);
 			} catch (err) {
 				// closeSync is now truthful and may throw; wrap the best-effort cleanup so
 				// the original error (write/close failure) is the one surfaced, not the
@@ -17881,7 +18035,7 @@ export class SessionManager {
 				} catch {
 					// Best-effort cleanup of the temp writer's descriptor.
 				}
-				void this.#storage.unlink(tempPath).catch(() => {});
+				if (!publishAbsent) void this.#storage.unlink(tempPath).catch(() => {});
 				throw toError(err);
 			} finally {
 				repairLock?.releaseSync();
@@ -17909,15 +18063,12 @@ export class SessionManager {
 		const lock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
 		if (!lock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
 		try {
-			const current = this.#storage.statSync(sessionFile);
-			if (
-				current.dev !== expected.dev ||
-				current.ino !== expected.ino ||
-				current.size !== expected.size ||
-				current.mtimeNs !== expected.mtimeNs ||
-				current.ctimeNs !== expected.ctimeNs
-			)
-				throw new SessionTranscriptChangedError(sessionFile);
+			if (expected === undefined) {
+				if (this.#storage.existsSync(sessionFile)) throw new SessionTranscriptChangedError(sessionFile);
+			} else {
+				const current = this.#storage.statSync(sessionFile);
+				if (!sameSessionStorageStat(current, expected)) throw new SessionTranscriptChangedError(sessionFile);
+			}
 		} catch (error) {
 			lock.releaseSync();
 			throw error;
@@ -18328,6 +18479,7 @@ export class SessionManager {
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
 		this.#plainDiskFullRepairPending = false;
+		if (stage.persistsToExistingFile && this.#sessionFile) this.#rememberPlainTranscriptStat(this.#sessionFile);
 		this.#flushed = stage.persistsToExistingFile;
 		this.#ensuredOnDisk = stage.persistsToExistingFile;
 		if (stage.persistsToExistingFile && this.#readOnlyResume && this.#sessionFile) {
@@ -20686,6 +20838,7 @@ export class SessionManager {
 						}
 						markPersistenceStart();
 						for (const persistedRecord of persistedRecords) writer.writeSync(persistedRecord);
+						this.#rememberPlainTranscriptAfterAppend(sessionFile, writer);
 						persisted = true;
 						return true;
 					});
@@ -20798,6 +20951,7 @@ export class SessionManager {
 				);
 				const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
 				writer.writeSync(persistedEntry);
+				if (this.#sessionFile) this.#rememberPlainTranscriptAfterAppend(this.#sessionFile, writer);
 				persisted = true;
 			});
 			if (publishResumeBreadcrumb && persisted) writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
