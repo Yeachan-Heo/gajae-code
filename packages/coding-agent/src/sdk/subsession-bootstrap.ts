@@ -78,12 +78,18 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 		subscribeFocus: service.subscribeFocus.bind(service),
 		onRosterChange: service.onRosterChange.bind(service),
 	});
+	let unregisterTransition: () => void = () => {};
 	const cleanup = async () => {
 		if (services.get(session) === bound) services.delete(session);
 		options.grant.revoke();
-		await service.dispose();
+		try {
+			await service.dispose();
+		} finally {
+			unregisterTransition();
+		}
 	};
-	session.registerToolSessionTransitionCleanup(cleanup);
+	const registeredUnregister = session.registerToolSessionTransitionCleanup(cleanup);
+	if (typeof registeredUnregister === "function") unregisterTransition = registeredUnregister;
 	services.set(session, bound);
 	return cleanup;
 }
