@@ -51,7 +51,6 @@ export declare class ComputerController {
   keypress(expectedEpoch: number | undefined | null, keys: Array<string>): void
   wait(expectedEpoch: number | undefined | null, ms: number): void
 }
-
 /**
  * Incrementally ingests old/new text and computes an exact line diff on a
  * worker thread once both sides finish.
@@ -682,6 +681,9 @@ export declare function __gjcInstallTokioRuntime(): void
  */
 export declare function __piNativesPublishOutcomeV1(): void
 
+/** Distinguishes mark-before-remove pruning from the same-signature one-pass API. */
+export declare function __piNativesTwoPassPruneV1(): void
+
 /**
  * Version sentinel — exists solely so the JS loader can prove at load time
  * that the `.node` file on disk is from the same package release as the
@@ -700,7 +702,7 @@ export declare function __piNativesPublishOutcomeV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_22_5(): void
+export declare function __piNativesV0_23_0(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.

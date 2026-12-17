@@ -1992,21 +1992,20 @@ export class InputController {
 
 	/**
 	 * Dispatch skill slash invocation(s) (`/skill:<name>`) through custom messages
-	 * using the supplied `streamingBehavior`. Returns true if the text contains a
+	 * using the requested queue behavior. Returns true if the text contains a
 	 * recognised canonical skill command or command chain and was dispatched. A
 	 * failure to load a skill file is surfaced via `showError` but still returns
 	 * true — the editor was already cleared on the success path, so falling
 	 * through to plain-text handling at that point would double-submit. Returns
 	 * false when the text has no registered canonical skill invocation, so the
 	 * caller can fall through to plain-text handling (this branch
-	 * leaves the editor state untouched). `streamingBehavior` is only consulted
-	 * while the agent is streaming; the idle path of `promptCustomMessage`
-	 * ignores it.
+	 * leaves the editor state untouched). The idle path of `promptCustomMessage`
+	 * ignores queue behavior.
 	 */
 	async #invokeSkillCommand(
 		text: string,
 		origin: { sessionId: string; branchGeneration: number },
-		streamingBehavior: "steer" | "followUp",
+		requestedBehavior: "steer" | "followUp",
 		options: ComposerSubmissionOptions | undefined,
 		pendingImages: InteractiveModeContext["pendingImages"],
 		extensionResult: Extract<InputExtensionResult, { handled: false }>,
@@ -2031,6 +2030,7 @@ export class InputController {
 		if (ownsComposer) this.ctx.editor.addToHistory(text);
 		if (clearsComposer) this.ctx.editor.setText("");
 		let dispatched = 0;
+		let streamingBehavior = requestedBehavior;
 		let waiter: SkillSelectionWait | undefined;
 		let forcing: typeof waiter;
 		let remaining = draftText ?? text;
@@ -2103,7 +2103,12 @@ export class InputController {
 				// returned tag is embedded in details so AgentSession.#handleAgentEvent
 				// can remove the matching display entry when the agent consumes this
 				// message (mirrors the user-message dequeue path).
-				if (this.ctx.session.isStreaming) {
+				const streaming = this.ctx.session.isStreaming;
+				const queueSkill = streaming || this.ctx.session.hasPromptAdmission;
+				if (queueSkill) {
+					// Without a live run, steer falls back to follow-up. Keep the rest of
+					// the chain there too: streaming may start between skills and steers drain first.
+					if (!streaming && !forcing && invocations.length > 1) streamingBehavior = "followUp";
 					const tag = this.ctx.session.enqueueCustomMessageDisplay(
 						displayText,
 						forcing ? "steer" : streamingBehavior,
@@ -2130,7 +2135,7 @@ export class InputController {
 					details,
 					text === draftText && !extensionResult.imagesRewritten,
 				);
-				if (!this.ctx.session.isStreaming && !isLast) {
+				if (!queueSkill && !isLast) {
 					await this.ctx.session.sendCustomMessage(skillPrompt);
 					dispatched += 1;
 					continue;
@@ -2154,7 +2159,7 @@ export class InputController {
 				dispatched += 1;
 			}
 			if (clearsComposer && this.ctx.pendingImages === pendingImages) this.ctx.pendingImages = [];
-			if (this.ctx.session.isStreaming) {
+			if (this.ctx.session.isStreaming || this.ctx.session.hasPromptAdmission) {
 				this.ctx.updatePendingMessagesDisplay();
 				this.ctx.ui.requestRender();
 			}

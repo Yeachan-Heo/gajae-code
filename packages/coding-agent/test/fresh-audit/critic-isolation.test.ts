@@ -71,6 +71,7 @@ async function runChild(
 	trustedPromptOnly: boolean,
 	partial = false,
 	forcedCompaction?: { pinned: boolean; failPrimary: boolean; remoteEndpoint?: string },
+	verdict = VERDICT,
 ) {
 	using temp = TempDir.createSync("@gjc-critic-isolation-");
 	const cwd = path.join(temp.path(), "workspace");
@@ -139,7 +140,7 @@ async function runChild(
 			}
 			// The executor's yield reminders give the child two complete turns before compaction.
 			if (forcedCompaction && ++promptCalls <= 2) return { content: ["Examining the audit evidence."] };
-			return { content: [{ type: "toolCall", name: "yield", arguments: { result: { data: VERDICT } } }] };
+			return { content: [{ type: "toolCall", name: "yield", arguments: { result: { data: verdict } } }] };
 		},
 	});
 	const selector = `${provider}/${mock.id}`;
@@ -224,6 +225,7 @@ async function runChild(
 		// parent's registry and must not remove the parent's provider registration.
 		expect(registry.find(provider, mock.id)).toBeDefined();
 		return {
+			output: result.output,
 			request: mock.calls[0].context,
 			assignment,
 			skills: commandSnapshots[0],
@@ -240,6 +242,36 @@ async function runChild(
 }
 
 describe("critic provider prompt isolation", () => {
+	it("carries a missing fact and question through the actual yield tool", async () => {
+		const verdict = {
+			...VERDICT,
+			verdict: "INSUFFICIENT_EVIDENCE",
+			missing_fact: "Required export format",
+			clarifying_question: "Which export format is required?",
+		};
+		const { output, request } = await runChild(true, false, undefined, verdict);
+		expect(JSON.parse(output)).toEqual(verdict);
+		const system = request.systemPrompt?.join("\n");
+		for (const rule of [
+			"TASK_*.md",
+			"not user intent",
+			"decision and its source together",
+			"unless the user revises its scope",
+			"Request history is not a backlog",
+			"cannot tell whether a question was answered",
+			"Do not report a missed reply or recommend revisiting an earlier request",
+			"user explicitly asks again",
+			"keeping, changing or removing",
+			"not permission to act or restart",
+			"advice for continuing without a pivot",
+			"Do not abstain just because",
+			"measurable improvement",
+			"reversible_comparison",
+			"stop_condition",
+			"exactly one targeted question",
+		])
+			expect(system).toContain(rule);
+	}, 30000);
 	it("sends only the premise prompt, literal evidence and audit tools through the real child", async () => {
 		const { request, assignment, skills } = await runChild(true);
 		expect(request.systemPrompt).toEqual([premiseAuditSystemPrompt.trim()]);

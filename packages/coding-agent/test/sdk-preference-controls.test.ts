@@ -3,14 +3,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import { Effort, type Model } from "@gajae-code/ai";
+import { bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
 import { YAML } from "bun";
 import * as atomicYamlPatch from "../src/config/atomic-yaml-patch";
+import { isSessionCredentialPinBlocking } from "../src/config/model-profile-activation";
 import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "../src/config/model-profiles";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { validateSettingPatch } from "../src/config/settings-schema";
+import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
+import { createSdkSurfaceFactory } from "../src/sdk/host/session-runtime";
 import {
 	createSdkPreferenceControls,
 	isSdkPreferenceControlOperation,
@@ -148,6 +151,336 @@ async function globalConfig(f: Fixture): Promise<Record<string, unknown>> {
 }
 
 describe("SDK preference controls", () => {
+	it("retains canonical profile labels, grouping and role selectors without refreshing catalogs", async () => {
+		const f = await fixture();
+		const definition: ModelProfileDefinition = { ...profile, displayName: "Desktop Profile", providerGroup: "CODEX" };
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[profile.name, definition]]));
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-profile-secret" });
+		const refresh = vi.spyOn(f.registry, "refresh");
+		const [entry] = await f.controls.readProfiles();
+		expect(entry).toMatchObject({
+			id: profile.name,
+			displayName: "Desktop Profile",
+			providerGroup: "CODEX",
+			providerGroupRank: expect.any(Number),
+			source: "configured",
+			available: true,
+		});
+		expect(entry?.roles).toContainEqual({ role: "executor", model: "fixture/first:low" });
+		expect(JSON.stringify(entry)).not.toContain("fixture-profile-secret");
+		expect(refresh).not.toHaveBeenCalled();
+		f.controls.dispose();
+		await expect(f.controls.readProfiles()).rejects.toThrow(SdkPreferenceError);
+	});
+	it("reports configured, unconfigured and partially configured providers' profiles as before", async () => {
+		const f = await fixture();
+		const other: Model = { ...first, id: "other-model", name: "Other", provider: "fixture-other" };
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, other]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, other]);
+		// Only `fixture` has a credential; `fixture-other` has none.
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-profile-secret" });
+		vi.spyOn(f.registry, "getApiKeyForProvider").mockImplementation(async provider =>
+			provider === "fixture" ? "fixture-profile-secret" : undefined,
+		);
+		const definitions: ModelProfileDefinition[] = [
+			{
+				name: "configured",
+				source: "user",
+				requiredProviders: ["fixture"],
+				modelMapping: { default: "fixture/first" },
+			},
+			{
+				name: "unconfigured",
+				source: "user",
+				requiredProviders: ["fixture-other"],
+				modelMapping: { default: "fixture-other/other-model" },
+			},
+			{
+				name: "partial",
+				source: "user",
+				requiredProviders: ["fixture", "fixture-other"],
+				modelMapping: { default: "fixture/first", executor: "fixture-other/other-model" },
+			},
+			{
+				name: "partial-alternative",
+				source: "user",
+				requiredProviders: ["fixture", "fixture-other"],
+				alternativeProviderGroups: [["fixture", "fixture-other"]],
+				modelMapping: { default: "fixture/first" },
+			},
+			{
+				name: "roles-only",
+				source: "user",
+				requiredProviders: ["fixture"],
+				modelMapping: { executor: "fixture/first:low" },
+			},
+		];
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(
+			new Map(definitions.map(definition => [definition.name, definition])),
+		);
+		const rows = await f.controls.readProfiles();
+		expect(rows.map(row => [row.id, row.available])).toEqual([
+			["configured", true],
+			["partial", false],
+			["partial-alternative", true],
+			["roles-only", true],
+			["unconfigured", false],
+		]);
+		expect(rows.find(row => row.id === "partial")?.roles).toContainEqual({
+			role: "executor",
+			model: "fixture-other/other-model",
+		});
+	});
+	it("reads profile availability without changing the session's model, profile or roles", async () => {
+		const f = await fixture();
+		const other: Model = { ...first, id: "other-model", name: "Other", provider: "fixture-other" };
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, other]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, other]);
+		// Only `fixture` has a credential.
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(
+			new Map<string, ModelProfileDefinition>([
+				// A bare selector and a chain whose first entry has no credential.
+				[
+					"bare",
+					{ name: "bare", source: "user", requiredProviders: ["fixture"], modelMapping: { default: "first" } },
+				],
+				[
+					"chain",
+					{
+						name: "chain",
+						source: "user",
+						requiredProviders: ["fixture"],
+						modelMapping: { default: ["fixture-other/other-model", "fixture/first"] },
+					},
+				],
+			]),
+		);
+		const clear = vi.spyOn(f.registry, "clearCanonicalVariant");
+		const before = {
+			model: f.session.model,
+			thinking: f.session.thinkingLevel,
+			profile: f.session.getActiveModelProfile(),
+			roles: f.controls.readRoles(),
+		};
+		const rows = await f.controls.readProfiles();
+		expect(rows.map(row => [row.id, row.available])).toEqual([
+			["bare", true],
+			["chain", true],
+		]);
+		expect(clear).not.toHaveBeenCalled();
+		expect({
+			model: f.session.model,
+			thinking: f.session.thinkingLevel,
+			profile: f.session.getActiveModelProfile(),
+			roles: f.controls.readRoles(),
+		}).toEqual(before);
+	});
+	it("lists a profile as unavailable while its provider's only key is tied to another address", async () => {
+		const f = await fixture();
+		const keyed: ModelProfileDefinition = {
+			name: "keyed",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/first" },
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[keyed.name, keyed]]));
+		vi.spyOn(f.registry, "getCredentialBaseUrl").mockReturnValue(first.baseUrl);
+		// Resolve credentials through the real registry, not the fixture's stub.
+		(f.registry.getApiKeyForProvider as unknown as { mockRestore(): void }).mockRestore();
+		const sessionId = f.session.credentialSessionId;
+		const key = { type: "api_key" as const, key: "fixture-key" };
+
+		await f.auth.set("fixture", [bindCredentialToOrigin(key, "https://elsewhere.example.invalid")]);
+		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", false]]);
+		// The resolving lookup the managed list uses refuses the same key.
+		expect(await f.registry.getApiKeyForProvider("fixture", sessionId)).toBeUndefined();
+
+		// One row must be both usable and at this address: a usable key elsewhere does not lend its
+		// usability to a command-backed key here that never resolved.
+		await f.auth.set("fixture", [
+			bindCredentialToOrigin(key, "https://elsewhere.example.invalid"),
+			bindCredentialToOrigin({ type: "api_key" as const, key: "!never-resolved" }, first.baseUrl),
+		]);
+		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", false]]);
+
+		await f.auth.set("fixture", [bindCredentialToOrigin(key, first.baseUrl)]);
+		expect((await f.controls.readProfiles()).map(row => [row.id, row.available])).toEqual([["keyed", true]]);
+		expect(await f.registry.getApiKeyForProvider("fixture", sessionId)).toBe("fixture-key");
+	});
+	it("lists a profile as unavailable while the session's pinned credential is unavailable, whatever else is stored", async () => {
+		const f = await fixture();
+		const keyed: ModelProfileDefinition = {
+			name: "keyed",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/first" },
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[keyed.name, keyed]]));
+		vi.spyOn(f.registry, "getCredentialBaseUrl").mockReturnValue(first.baseUrl);
+		// Resolve credentials through the real registry, not the fixture's stub.
+		(f.registry.getApiKeyForProvider as unknown as { mockRestore(): void }).mockRestore();
+		const sessionId = f.session.credentialSessionId;
+		const available = async () => (await f.controls.readProfiles()).map(row => [row.id, row.available]);
+		const resolved = () => f.registry.getApiKeyForProvider("fixture", sessionId).catch(() => undefined);
+
+		// The account the session was pinned to is gone; another usable key for the provider remains.
+		await f.auth.set("fixture", [bindCredentialToOrigin({ type: "api_key", key: "other-key" }, first.baseUrl)]);
+		expect(await available()).toEqual([["keyed", true]]);
+		f.auth.markSessionCredentialUnavailable(sessionId, "fixture", { kind: "email", value: "pinned@example.com" });
+
+		// The remaining key is usable, but it cannot stand in for the pin: activation refuses it.
+		expect(f.registry.hasUsableAuthForProvider("fixture", sessionId, { baseUrl: first.baseUrl })).toBe(true);
+		expect(isSessionCredentialPinBlocking(f.registry, "fixture", sessionId)).toBe(true);
+		expect(await available()).toEqual([["keyed", false]]);
+		expect(await resolved()).toBeUndefined();
+
+		// A runtime key is resolved before the pin, for the read as for activation.
+		f.auth.setRuntimeApiKey("fixture", "runtime-key");
+		expect(isSessionCredentialPinBlocking(f.registry, "fixture", sessionId)).toBe(false);
+		expect(await available()).toEqual([["keyed", true]]);
+		expect(await resolved()).toBe("runtime-key");
+	});
+	it("does not move a bare model name to another provider while the pinned one is unavailable", async () => {
+		const f = await fixture();
+		const twin: Model = { ...first, provider: "twin", baseUrl: "https://twin.example.invalid/v1" };
+		const bare: ModelProfileDefinition = {
+			name: "bare",
+			source: "user",
+			requiredProviders: [],
+			modelMapping: { default: first.id },
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[bare.name, bare]]));
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, twin]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, twin]);
+		vi.spyOn(f.registry, "lookupAliasExists").mockReturnValue(true);
+		vi.spyOn(f.registry, "getCredentialBaseUrl").mockImplementation(provider =>
+			provider === "twin" ? twin.baseUrl : first.baseUrl,
+		);
+		const sessionId = f.session.credentialSessionId;
+		const available = async () => (await f.controls.readProfiles()).map(row => [row.id, row.available]);
+		await f.auth.set("fixture", [bindCredentialToOrigin({ type: "api_key", key: "fixture-key" }, first.baseUrl)]);
+		await f.auth.set("twin", [bindCredentialToOrigin({ type: "api_key", key: "twin-key" }, twin.baseUrl)]);
+		expect(await available()).toEqual([["bare", true]]);
+
+		// Activation skips the entry whose provider is blocked by the pin; it does not retry the same
+		// model on the other signed-in provider.
+		f.auth.markSessionCredentialUnavailable(sessionId, "fixture", { kind: "email", value: "pinned@example.com" });
+		expect(f.registry.hasUsableAuthForProvider("twin", sessionId, { baseUrl: twin.baseUrl })).toBe(true);
+		expect(await available()).toEqual([["bare", false]]);
+	});
+	it("reads profile availability without resolving, refreshing or pinning any credential", async () => {
+		const f = await fixture();
+		// Two API keys and two expired OAuth logins: resolving either would pick, pin or refresh one.
+		await f.auth.set("fixture", [
+			{ type: "api_key", key: "fixture-key-one" },
+			{ type: "api_key", key: "fixture-key-two" },
+		]);
+		await f.auth.set("fixture-oauth", [
+			{ type: "oauth", access: "expired-a", refresh: "refresh-a", expires: 1, accountId: "account-a" },
+			{ type: "oauth", access: "expired-b", refresh: "refresh-b", expires: 1, accountId: "account-b" },
+		]);
+		const both: ModelProfileDefinition = {
+			name: "both",
+			source: "user",
+			requiredProviders: ["fixture", "fixture-oauth"],
+			modelMapping: { default: "fixture/first" },
+		};
+		// A role named without a provider reads a credential through the activation role check.
+		const keyed: ModelProfileDefinition = {
+			...both,
+			name: "keyed",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/first", executor: "first" },
+		};
+		const profiles = vi
+			.spyOn(f.registry, "getModelProfiles")
+			.mockReturnValue(new Map([both, keyed].map(definition => [definition.name, definition])));
+		// Resolve credentials through the real registry, not the fixture's stub.
+		(f.registry.getApiKeyForProvider as unknown as { mockRestore(): void }).mockRestore();
+		const sessionId = f.session.credentialSessionId;
+		const authFiles = async () => {
+			const names = (await fs.readdir(f.agentDir)).filter(name => name.startsWith("auth.db")).sort();
+			return Promise.all(
+				names.map(async name => [
+					name,
+					Buffer.from(await Bun.file(path.join(f.agentDir, name)).arrayBuffer()).toString("base64"),
+				]),
+			);
+		};
+		const resolving = [
+			vi.spyOn(f.auth, "getApiKey"),
+			vi.spyOn(f.auth, "getApiKeyWithCredentialRowId"),
+			vi.spyOn(f.auth, "peekApiKey"),
+		];
+		const before = await authFiles();
+		expect(before.length).toBeGreaterThan(0);
+
+		const rows = await f.controls.readProfiles();
+		expect(rows.map(row => [row.id, row.available])).toEqual([
+			["both", true],
+			["keyed", true],
+		]);
+		for (const spy of resolving) expect(spy).not.toHaveBeenCalled();
+		expect(f.auth.getSessionCredentialType("fixture", sessionId)).toBeUndefined();
+		expect(f.auth.getSessionCredentialType("fixture-oauth", sessionId)).toBeUndefined();
+		expect(await authFiles()).toEqual(before);
+
+		// The resolving lookup the managed list uses does pin a credential, so the checks above can see one.
+		profiles.mockReturnValue(new Map([[keyed.name, keyed]]));
+		const ctx = {
+			cwd: f.cwd,
+			workflowGate: undefined,
+			sdkBindings: () => [],
+			sessionManager: f.session.sessionManager,
+			getGoalState: () => undefined,
+			modelRegistry: f.registry,
+			settings: f.settings,
+			credentialSessionId: sessionId,
+		} as unknown as ExtensionContext;
+		await createSdkSurfaceFactory({ ctx, id: f.session.sessionId, api: {} as ExtensionAPI, settings: f.settings })
+			.query.getModelProfiles!();
+		expect(f.auth.getSessionCredentialType("fixture", sessionId)).toBe("api_key");
+	});
+	it("decides profile availability the way the managed models.profiles.list query does", async () => {
+		const f = await fixture();
+		// The provider is authenticated, but the profile's default model is not in the catalog:
+		// a provider-only check would offer it, and selecting it would then fail.
+		const unresolvable: ModelProfileDefinition = {
+			name: "unresolvable",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/absent" },
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(
+			new Map([
+				[profile.name, profile],
+				[unresolvable.name, unresolvable],
+			]),
+		);
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-profile-secret" });
+		const ctx = {
+			cwd: f.cwd,
+			workflowGate: undefined,
+			sdkBindings: () => [],
+			sessionManager: f.session.sessionManager,
+			getGoalState: () => undefined,
+			modelRegistry: f.registry,
+			settings: f.settings,
+			credentialSessionId: f.session.credentialSessionId,
+		} as unknown as ExtensionContext;
+		const managed = (await createSdkSurfaceFactory({
+			ctx,
+			id: f.session.sessionId,
+			api: {} as ExtensionAPI,
+			settings: f.settings,
+		}).query.getModelProfiles!()) as Array<{ id: string; available: boolean }>;
+		const inProcess = await f.controls.readProfiles();
+		const availability = (rows: Array<{ id: string; available: boolean }>) =>
+			Object.fromEntries(rows.map(row => [row.id, row.available]));
+		expect(availability(inProcess)).toEqual({ [profile.name]: true, [unresolvable.name]: false });
+		expect(availability(inProcess)).toEqual(availability(managed));
+	});
 	it("publishes a closed query/control allowlist without changing model.set", async () => {
 		const f = await fixture();
 		expect(isSdkPreferenceOperation("model.roles.get")).toBe(true);
@@ -163,6 +496,183 @@ describe("SDK preference controls", () => {
 			code: "invalid_input",
 		});
 		expect(await f.controls.handle("model.roles.get", {})).toEqual(f.controls.readRoles());
+		expect(isSdkPreferenceControlOperation("model.defaults.write")).toBe(true);
+		expect(isSdkPreferenceQueryOperation("model.defaults.write")).toBe(false);
+	});
+
+	it("reads global model defaults alongside task role selections", async () => {
+		const f = await fixture(true);
+		const defaults = f.controls.readRoles().defaults;
+		expect(defaults.cycleOrder).toEqual(["default"]);
+		expect(defaults.compactionThreshold).toBe(-1);
+		expect(defaults.roles.map(role => `${role.target}:${role.role}`)).toEqual(
+			expect.arrayContaining([
+				"modelRoles:default",
+				"modelRoles:image",
+				"task.agentModelOverrides:executor",
+				"task.agentModelOverrides:planner",
+				"task.agentModelOverrides:critic",
+				"task.agentModelOverrides:architect",
+			]),
+		);
+		expect(defaults.roles.find(role => role.target === "modelRoles" && role.role === "default")).toMatchObject({
+			global: [],
+			configured: null,
+			source: "default",
+		});
+		expect(
+			defaults.roles.find(role => role.target === "task.agentModelOverrides" && role.role === "executor"),
+		).toMatchObject({
+			global: ["fixture/first:low"],
+			configured: ["fixture/first:low"],
+			effective: { provider: "fixture", modelId: "first", thinkingLevel: Effort.Low },
+			source: "global",
+		});
+	});
+
+	it("atomically writes global role defaults, retry chains, cycle order, and compaction limits", async () => {
+		const f = await fixture(true);
+		const result = await f.controls.writeModelDefaults({
+			roles: [
+				{
+					target: "modelRoles",
+					role: "default",
+					chain: ["fixture/first:high", "fixture/nested/second:medium"],
+				},
+				{ target: "modelRoles", role: "reviewer", chain: ["fixture/first:low"] },
+				{ target: "task.agentModelOverrides", role: "executor", chain: ["fixture/nested/second:high"] },
+			],
+			cycleOrder: ["default", "reviewer"],
+			compactionThreshold: 100_000,
+		});
+		expect(result).toMatchObject({
+			scope: "global",
+			durability: "persisted",
+			applied: true,
+			application: "settings",
+			paths: ["modelRoles", "task.agentModelOverrides", "cycleOrder", "compaction.thresholdTokens"],
+		});
+		expect(await globalConfig(f)).toMatchObject({
+			modelRoles: {
+				default: ["fixture/first:high", "fixture/nested/second:medium"],
+				reviewer: "fixture/first:low",
+			},
+			task: { agentModelOverrides: { executor: "fixture/nested/second:high" } },
+			cycleOrder: ["default", "reviewer"],
+			compaction: { enabled: true, thresholdTokens: 100_000 },
+		});
+		expect(f.settings.getGlobal("modelRoles")).toEqual({
+			default: ["fixture/first:high", "fixture/nested/second:medium"],
+			reviewer: "fixture/first:low",
+		});
+		expect(result.defaults?.cycleOrder).toEqual(["default", "reviewer"]);
+		expect(result.defaults?.compactionThreshold).toBe(100_000);
+		expect(
+			result.defaults?.roles.find(role => role.target === "modelRoles" && role.role === "default"),
+		).toMatchObject({
+			global: ["fixture/first:high", "fixture/nested/second:medium"],
+			configured: ["fixture/first:high", "fixture/nested/second:medium"],
+			source: "global",
+		});
+		expect(
+			result.defaults?.roles.find(role => role.target === "modelRoles" && role.role === "reviewer"),
+		).toMatchObject({
+			global: ["fixture/first:low"],
+			configured: "fixture/first:low",
+			source: "global",
+		});
+		expect(
+			result.defaults?.roles.find(role => role.target === "task.agentModelOverrides" && role.role === "executor"),
+		).toMatchObject({
+			global: ["fixture/nested/second:high"],
+			configured: "fixture/nested/second:high",
+			source: "global",
+		});
+	});
+
+	it("clears global role defaults and resets cycle and compaction controls", async () => {
+		const f = await fixture(true);
+		await f.controls.writeModelDefaults({
+			roles: [
+				{ target: "modelRoles", role: "default", chain: ["fixture/first:high"] },
+				{ target: "modelRoles", role: "reviewer", chain: ["fixture/first:low"] },
+			],
+			cycleOrder: ["default", "reviewer"],
+			compactionThreshold: 50_000,
+		});
+		const result = await f.controls.writeModelDefaults({
+			roles: [
+				{ target: "modelRoles", role: "default", chain: null },
+				{ target: "modelRoles", role: "reviewer", chain: null },
+				{ target: "task.agentModelOverrides", role: "executor", chain: null },
+			],
+			cycleOrder: [],
+			compactionThreshold: -1,
+		});
+		expect(result.applied).toBe(true);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({});
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({});
+		expect(f.settings.getGlobal("cycleOrder")).toEqual([]);
+		expect(f.settings.getGlobal("compaction.thresholdTokens")).toBe(-1);
+	});
+
+	it("rejects invalid or unsupported model defaults writes before mutation", async () => {
+		const f = await fixture(true);
+		const image: Model = { ...first, id: "image", name: "Image", output: ["image"] };
+		const textImage: Model = { ...first, id: "text-image", name: "Text Image", output: ["text", "image"] };
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, image, textImage]);
+		const mutate = vi.spyOn(f.session, "withSdkControlMutation");
+		const inputs: Record<string, unknown>[] = [
+			{},
+			{ extra: true },
+			{ roles: [] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: [] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/missing"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first:bogus"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first:inherit"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first:high", "fixture/first:low"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/image"] }] },
+			{ roles: [{ target: "modelRoles", role: "image", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "modelRoles", role: "Bad", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "modelRoles", role: "toString", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"], extra: true }] },
+			{ roles: [{ target: "task.agentModelOverrides", role: "default", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "task.agentModelOverrides", role: "image", chain: ["fixture/first"] }] },
+			{ roles: [{ target: "bogus", role: "default", chain: ["fixture/first"] }] },
+			{ cycleOrder: ["default", "default"] },
+			{ cycleOrder: ["image"] },
+			{ cycleOrder: ["missing"] },
+			{ compactionThreshold: -2 },
+			{ compactionThreshold: 1.5 },
+			{ compactionThreshold: "1000" },
+		];
+		for (const input of inputs)
+			await expect(f.controls.handle("model.defaults.write", input)).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+		expect(mutate).not.toHaveBeenCalled();
+		const imageResult = await f.controls.writeModelDefaults({
+			roles: [
+				{ target: "modelRoles", role: "image", chain: ["fixture/image:high"] },
+				{ target: "modelRoles", role: "default", chain: ["fixture/text-image:high"] },
+			],
+		});
+		expect(imageResult.applied).toBe(true);
+		expect(f.settings.getGlobal("modelRoles")).toMatchObject({
+			image: "fixture/image:high",
+			default: "fixture/text-image:high",
+		});
+	});
+
+	it("requires durable persistence for model defaults writes", async () => {
+		const f = await fixture();
+		const mutate = vi.spyOn(f.session, "withSdkControlMutation");
+		await expect(
+			f.controls.writeModelDefaults({
+				roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+			}),
+		).rejects.toMatchObject({ code: "persistence_unavailable" });
+		expect(mutate).not.toHaveBeenCalled();
 	});
 
 	it("delegates every task-role selection and clear to the private session-owned layer", async () => {
