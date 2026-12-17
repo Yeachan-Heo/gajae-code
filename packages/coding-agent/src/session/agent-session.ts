@@ -32580,7 +32580,10 @@ export class AgentSession {
 		resolve: () => Promise<T>,
 	): Promise<T> {
 		this.#rejectedOAuthCredential = undefined;
-		const { result, credential } = await this.#modelRegistry.authStorage.captureOAuthCredential(resolve);
+		const authStorage = this.#modelRegistry.authStorage;
+		// Without stored credentials there is no OAuth row to mark as rejected.
+		if (!authStorage) return await resolve();
+		const { result, credential } = await authStorage.captureOAuthCredential(resolve);
 		const apiKey = typeof result === "string" ? result : result?.apiKey;
 		const model = this.agent.state.model;
 		const displacedByGatewayAuthorization =
