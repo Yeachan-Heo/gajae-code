@@ -844,7 +844,9 @@ test("publishes exact durable authority generation 244 at serving epoch 88", () 
 	// Generation 228 restores the host console code page after shell commands and before Windows TUI frames (#7760).
 	// Generation 229 tracks completeness of ownership descent observations so transient identity resolution failures do not misclassify pre-existing processes as termination targets (#7765).
 	// Generation 230 composes that native ownership policy with retained replay and SDK notification-authority bindings.
-	expect(DAEMON_GENERATION).toBe(244);
+	// Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
+	// Generation 245 fences notification-adapter controls while local opt-out consent is revoked and retires opt-out-blind daemons before replacement.
+	expect(DAEMON_GENERATION).toBe(245);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {
