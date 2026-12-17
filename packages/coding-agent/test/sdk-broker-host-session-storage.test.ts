@@ -53,7 +53,8 @@ async function fixture(moduleFile: string) {
 			if (previous[name] === undefined) delete process.env[name];
 			else process.env[name] = previous[name];
 		}
-		await fs.rm(created, { recursive: true, force: true });
+		// Windows keeps the dir busy briefly while a stopped host process exits.
+		await fs.rm(created, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
 	});
 	return { root, agentDir, vault, broker };
 }
