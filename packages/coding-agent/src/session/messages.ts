@@ -344,6 +344,42 @@ export interface CustomMessage<T = unknown> {
 	timestamp: number;
 }
 
+export interface IrcExchangeDetails {
+	observationId: string;
+	snapshotClearRootId?: string | null;
+	excludeFromContext?: true;
+}
+
+export function isIrcExchangeType(customType: string): boolean {
+	return customType === "irc:incoming" || customType === "irc:autoreply";
+}
+
+function readIrcExchangeDetails(
+	message: Pick<CustomMessage, "customType" | "details">,
+): IrcExchangeDetails | undefined {
+	if (!isIrcExchangeType(message.customType)) return undefined;
+	const { details } = message;
+	if (
+		details &&
+		typeof details === "object" &&
+		"observationId" in details &&
+		typeof details.observationId === "string"
+	) {
+		return details as IrcExchangeDetails;
+	}
+	return undefined;
+}
+
+export function readIrcExchangeObservationId(
+	message: Pick<CustomMessage, "customType" | "details">,
+): string | undefined {
+	return readIrcExchangeDetails(message)?.observationId;
+}
+
+export function isTranscriptOnlyIrcMessage(message: CustomMessage): boolean {
+	return readIrcExchangeDetails(message)?.excludeFromContext === true;
+}
+
 /**
  * Legacy hook message type (pre-extensions). Kept for session migration.
  */
@@ -574,6 +610,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					};
 				case "custom":
 				case "hookMessage": {
+					if (m.role === "custom" && isTranscriptOnlyIrcMessage(m)) return undefined;
 					const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
 					const role = "user";
 					const attribution = m.attribution;

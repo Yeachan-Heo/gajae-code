@@ -32,6 +32,7 @@ import { resolveLaunchDisposition } from "./cli/launch-disposition";
 import { runListModelsCommand } from "./cli/list-models";
 import { promptHeldSession, selectSession } from "./cli/session-picker";
 import { FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
+import { ConfigDirectoryError } from "./config/machine-identity";
 import {
 	activateModelProfile,
 	applyModelProfileRuntimeBindings,
@@ -1721,6 +1722,7 @@ export async function createSessionManager(
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				activeSettings.getAgentDir(),
 			);
 		} catch (error) {
 			if (!(error instanceof SessionHeldError) || refuseWhenHeld) throw error;
@@ -2516,9 +2518,18 @@ export async function runRootCommand(
 	const resolveAuthConfig =
 		deps.resolveStartupAuthConfig ?? (deps.discoverAuthStorage ? undefined : resolveStartupAuthConfig);
 	const startupAuthConfig = await resolveAuthConfig?.(agentDir);
-	const authStorage = await logger.time("discoverModels", () =>
-		(deps.discoverAuthStorage ?? discoverAuthStorage)(agentDir, startupAuthConfig),
-	);
+	let authStorage: Awaited<ReturnType<typeof discoverAuthStorage>>;
+	try {
+		authStorage = await logger.time("discoverModels", () =>
+			(deps.discoverAuthStorage ?? discoverAuthStorage)(agentDir, startupAuthConfig),
+		);
+	} catch (error) {
+		// An unwritable home or agent dir is an operator problem, not a crash (#8074).
+		if (!(error instanceof ConfigDirectoryError)) throw error;
+		process.stderr.write(`${error.operatorMessage}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
 	const modelRegistry = new ModelRegistry(authStorage);
 
 	if (parsedArgs.version) {
@@ -3056,7 +3067,9 @@ export async function runRootCommand(
 		applyCliRuntimeApiKeyOverride(authStorage, parsedArgs.apiKey, session.model);
 		// Herdr integration: report gjc lifecycle state when running in a herdr TUI
 		// pane (`herdr pane report-agent`) or an herdr-core terminal (OSC 7501).
-		installHerdrReporter(listener => session.subscribe(listener));
+		installHerdrReporter(listener => session.subscribe(listener), {
+			background: session.getBackgroundActivity(),
+		});
 		installHerdrCoreStatusReporter(listener => session.subscribe(listener), { interactive: isInteractive });
 
 		// Exact MCP capability attaches at the root interactive entry point.

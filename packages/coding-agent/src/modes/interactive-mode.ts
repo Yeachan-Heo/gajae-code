@@ -2388,8 +2388,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		sessionContext: SessionContext,
 		options?: { updateFooter?: boolean; populateHistory?: boolean },
 	): void {
-		this.#uiHelpers.renderSessionContext(sessionContext, options);
-		this.#eventController.reconcileIrcExpiryTimers(this.#uiHelpers.getRenderedIrcInlineComponents());
+		const transcriptOnlyIrcObservationIds = this.#uiHelpers.renderSessionContext(sessionContext, options);
+		this.#eventController.reconcileIrcExpiryTimers(
+			this.#uiHelpers.getRenderedIrcInlineComponents(),
+			transcriptOnlyIrcObservationIds,
+		);
 	}
 
 	rebuildInitialMessages(
@@ -2718,7 +2721,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	handleFreshAuditCommand(args: string): Promise<void> {
-		return this.#commandController.handleFreshAuditCommand(args);
+		return this.#commandController.handleFreshAuditCommand(args, () => {
+			const cleanupPreviousSessionUi = this.#extensionUiController.captureSessionUiCleanup();
+			return kind => {
+				if (kind === "rollback") cleanupPreviousSessionUi();
+				else this.#prepareSessionSwitch(cleanupPreviousSessionUi);
+			};
+		});
 	}
 
 	handleContributionPrepCommand(customInstructions?: string): Promise<void> {

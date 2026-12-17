@@ -23,6 +23,7 @@ import type {
 	SnapshotStreamEvent,
 	UsageResponse,
 } from "./types";
+import { AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER, AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION } from "./types";
 import {
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
@@ -292,10 +293,16 @@ export class AuthBrokerClient {
 		id: number,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<CredentialRefreshResponse> {
-		const body = expectedRevision === undefined ? undefined : { expectedRevision };
+		if (rejectedAccessToken !== undefined) await this.#requireRejectedTokenRefresh(signal);
+		const body =
+			expectedRevision === undefined && rejectedAccessToken === undefined
+				? undefined
+				: { expectedRevision, rejectedAccessToken };
 		return this.#request("POST", `/v1/credential/${id}/refresh`, {
 			...(body === undefined ? {} : { body }),
+			maxRetries: rejectedAccessToken === undefined ? this.#maxRetries : 0,
 			schema: credentialRefreshResponseSchema,
 			signal,
 		}) as Promise<CredentialRefreshResponse>;
@@ -306,11 +313,31 @@ export class AuthBrokerClient {
 		body: CredentialRefreshRequest,
 		signal?: AbortSignal,
 	): Promise<CredentialRefreshResponse> {
+		if (body.rejectedAccessToken !== undefined) await this.#requireRejectedTokenRefresh(signal);
 		return this.#request("POST", `/v1/credential/${id}/refresh`, {
 			body,
+			maxRetries: body.rejectedAccessToken === undefined ? this.#maxRetries : 0,
 			schema: credentialRefreshResponseSchema,
 			signal,
 		}) as Promise<CredentialRefreshResponse>;
+	}
+
+	async #requireRejectedTokenRefresh(signal?: AbortSignal): Promise<void> {
+		// Probe on every attempt: the broker can be downgraded or restarted between calls.
+		// Never discover support by issuing a mutation or retrying without the rejected token.
+		const response = await this.#fetchRaw("GET", "/v1/healthz", {
+			auth: false,
+			headers: { "Cache-Control": "no-cache" },
+			signal,
+		});
+		await response.body?.cancel();
+		if (
+			response.headers.get(AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER) !== AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION
+		) {
+			throw new AuthBrokerError(
+				"Auth broker lacks rejected-token refresh capability v1. Upgrade and restart the remote gjc auth-broker to a release supporting rejected-token refresh before retrying. No refresh was attempted.",
+			);
+		}
 	}
 
 	async disableCredential(

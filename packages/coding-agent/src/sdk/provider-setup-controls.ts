@@ -14,6 +14,7 @@ import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/en
 import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
+import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "../config/resolve-config-value";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
@@ -130,6 +131,7 @@ export type ProviderSetupErrorCode =
 	| "credential_rebind_required"
 	| "unsupported_endpoint"
 	| "busy"
+	| "settings_locked"
 	| "unavailable"
 	| "resource_gone"
 	| "provider_setup_failed";
@@ -166,11 +168,23 @@ function optionalBoolean(value: unknown): boolean {
 	return value === true;
 }
 
-/** The same guards as `auth.apiKey.store`: a `!command` value would execute during discovery. */
+/**
+ * The same guards as `auth.apiKey.store`: `!command` runs during discovery and non-header keys
+ * fail every request. Because stored keys resolve via `resolveConfigValue` (which substitutes
+ * `process.env[key]` when non-empty), also validate the resolved environment value so an
+ * environment-name reference cannot smuggle a malformed key past setup.
+ */
 function optionalKey(value: unknown): string | undefined {
 	if (value === undefined) return undefined;
 	const key = text(value, 32_000, "The API key is malformed.");
-	if (key.startsWith("!")) invalid("The API key is malformed.");
+	if (key.startsWith("!") || !isHeaderCompatibleApiKey(key)) invalid("The API key is malformed.");
+	const envValue = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+	if (envValue) {
+		const trimmed = envValue.trim();
+		if (!trimmed || !isHeaderCompatibleApiKey(envValue)) {
+			invalid("The API key is malformed.");
+		}
+	}
 	return key;
 }
 
@@ -238,7 +252,8 @@ interface EndpointSpec {
 	/**
 	 * A keyless local server: `auth: none` while no credential resolves and the entry declares none.
 	 * Without it an explicit entry and no key discovers nothing; with it a stored key is never sent.
-	 * "loopback": the runtime refuses credentialless discovery elsewhere, so a remote endpoint needs a key.
+	 * "loopback": the runtime refuses credentialless discovery elsewhere, so a remote endpoint never gets
+	 * `auth: none`. It is saved needing a key: nothing is requested there until one is stored for it.
 	 */
 	keyless?: "anywhere" | "loopback";
 }
@@ -425,7 +440,7 @@ export class ProviderSetupControls {
 			if (error instanceof FileLockAcquireError) {
 				if (isPersistentLockFailure(error)) {
 					throw new ProviderSetupError(
-						"unavailable",
+						"settings_locked",
 						"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
 					);
 				}
@@ -478,15 +493,15 @@ export class ProviderSetupControls {
 	#storedKeyResolvedBeforeLock(provider: string, baseUrl: string): boolean {
 		const auth = this.#session.modelRegistry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		return auth
-			.exportSnapshot()
-			.credentials.some(
-				row =>
-					row.provider === storageProvider &&
-					row.credential.type === "api_key" &&
-					credentialMatchesOrigin(row.credential, baseUrl) &&
-					auth.getStoredApiKeyUsability(provider, row.id) === true,
-			);
+		return auth.exportSnapshot().credentials.some(row => {
+			if (row.provider !== storageProvider || row.credential.type !== "api_key") return false;
+			if (!credentialMatchesOrigin(row.credential, baseUrl)) return false;
+			if (auth.getStoredApiKeyUsability(provider, row.id) !== true) return false;
+			const rawKey = row.credential.key;
+			if (rawKey.startsWith("!")) return true;
+			const effective = process.env[rawKey] || rawKey;
+			return effective.trim().length > 0 && isHeaderCompatibleStoredApiKey(provider, effective);
+		});
 	}
 
 	/**
@@ -662,7 +677,7 @@ export class ProviderSetupControls {
 	 * would let a cached row from its previous endpoint, or a failed earlier probe still inside its
 	 * retry backoff, stand in for the new endpoint; a fresh fetch also rewrites that shared cache row.
 	 */
-	async #refresh(provider: string, commit: CommitReload): Promise<CatalogOutcome> {
+	async #refresh(provider: string, commit: CommitReload, needsKey = false): Promise<CatalogOutcome> {
 		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 		const registry = this.#session.modelRegistry;
 		try {
@@ -679,6 +694,7 @@ export class ProviderSetupControls {
 		// bundled descriptor keep no state: only a fetch from the configured endpoint is a refresh, as
 		// bundled entries or a stale cached catalog would list models after a failed one too.
 		const state = registry.getProviderDiscoveryState(provider);
+		if (needsKey && state?.status === "idle") return { catalogRefreshed: false, catalogStatus: "unauthenticated" };
 		const catalogStatus = state ? DISCOVERY_CATALOG_STATUS[state.status] : this.#descriptorCatalogStatus(provider);
 		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
 	}
@@ -850,8 +866,11 @@ export class ProviderSetupControls {
 		// Without a new key, keys already stored for the provider keep being used, untouched.
 		const effectiveBaseUrl = baseUrl ?? preset.baseUrl ?? invalid("This preset needs your server's address.");
 		const keepStoredKey = !apiKey && (await this.#storedKeyResolves(preset.providerId, effectiveBaseUrl));
-		if (!apiKey && !keepStoredKey && !$rotatingCredentialEnv(preset.apiKeyEnv)?.trim())
-			invalid("This preset needs an API key.");
+		if (!apiKey && !keepStoredKey) {
+			const envKey = $rotatingCredentialEnv(preset.apiKeyEnv);
+			if (!envKey?.trim()) invalid("This preset needs an API key.");
+			if (!isHeaderCompatibleApiKey(envKey)) invalid("The API key is malformed.");
+		}
 		return this.#add(
 			preset.providerId,
 			optionalBoolean(input.replace),
@@ -932,6 +951,7 @@ export class ProviderSetupControls {
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
 		let recheckKeyless: (() => void) | undefined;
+		let needsKey = false;
 		const commit = this.#reloadAtCommit();
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
 		await updateModelsConfigProvider(
@@ -995,10 +1015,18 @@ export class ProviderSetupControls {
 							"This provider's settings name a key that isn't available. Save the key, or remove it from the provider's settings.",
 						);
 					} else if (spec.keyless === "loopback" && remote) {
-						throw new ProviderSetupError(
-							"credential_required",
-							"This address isn't on this computer, so the provider needs an API key. Save one first.",
-						);
+						// An entry that lists its own models cannot load without a credential source, and
+						// `auth: none` is not one here: refused before anything is written.
+						if (next.models?.length)
+							throw new ProviderSetupError(
+								"credential_required",
+								"This provider's settings list their own models, which need a key at an address that isn't on this computer. Add a key to its settings, or remove the models from them.",
+							);
+						// A key is stored for the address in effect, so none can exist for an address not
+						// saved yet. The entry is saved needing a key: without `auth: none` nothing is
+						// requested there until a key resolves for it, and a stored one binds to this address.
+						needsKey = true;
+						if (next.auth === "none") delete next.auth;
 					} else next.auth ??= "none";
 					if (next.auth === "none") {
 						recheckKeyless = () => {
@@ -1030,7 +1058,7 @@ export class ProviderSetupControls {
 			provider,
 			saved: true,
 			...(shadowed ? { shadowedBy: "env" } : {}),
-			...(await this.#refresh(provider, commit)),
+			...(await this.#refresh(provider, commit, needsKey)),
 		};
 	}
 

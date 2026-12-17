@@ -265,6 +265,38 @@ describe("project compaction remote endpoint", () => {
 		}
 	});
 
+	it("keeps the legacy request shape unless the operator opts in and ignores project opt-in", async () => {
+		const defaultSettings = await loadLayers({
+			globalCompaction: operatorGlobal,
+			projectConfig: { remoteEndpointMaxTokens: true },
+		});
+		try {
+			expect(defaultSettings.get("compaction.remoteEndpointMaxTokens")).toBe(false);
+			const sent = await runCompaction(defaultSettings);
+			expect(sent.bodies.length).toBeGreaterThan(0);
+			for (const body of sent.bodies) {
+				expect(Object.keys(JSON.parse(body) as Record<string, unknown>).sort()).toEqual(["prompt", "systemPrompt"]);
+			}
+		} finally {
+			await defaultSettings.close();
+		}
+
+		const optInSettings = await loadLayers({
+			globalCompaction: { ...operatorGlobal, remoteEndpointMaxTokens: true },
+		});
+		try {
+			expect(optInSettings.get("compaction.remoteEndpointMaxTokens")).toBe(true);
+			const sent = await runCompaction(optInSettings);
+			expect(sent.bodies.length).toBeGreaterThan(0);
+			for (const body of sent.bodies) {
+				const parsed = JSON.parse(body) as Record<string, unknown>;
+				expect(parsed.maxTokens).toBeGreaterThan(0);
+			}
+		} finally {
+			await optInSettings.close();
+		}
+	});
+
 	it(`property: project endpoint strings stay operator-owned, seed ${SEED}, ${PROPERTY_INPUTS} inputs`, async () => {
 		const next = lcg32(SEED);
 		for (let i = 0; i < PROPERTY_INPUTS; i++) {

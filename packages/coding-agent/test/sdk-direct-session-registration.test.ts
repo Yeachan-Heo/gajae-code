@@ -633,6 +633,7 @@ describe("direct CLI session-index registration", () => {
 
 	test("the wired identity sync reads the manager the live session adopted", async () => {
 		const root = await makeTempRoot("gjc-direct-wired-adoption-");
+		const originalCwd = process.cwd();
 		const authStorage = await AuthStorage.create(":memory:");
 		const originalAgentDir = getAgentDir();
 		try {
@@ -661,6 +662,7 @@ describe("direct CLI session-index registration", () => {
 						model: { provider: "test", id: "test-model" },
 						sessionManager: startupManager,
 						credentialSessionId: "test-credential",
+						getBackgroundActivity: () => undefined,
 						subscribe: () => () => {},
 						dispose: async () => {},
 					};
@@ -700,6 +702,7 @@ describe("direct CLI session-index registration", () => {
 			const rows = (await new SessionIndex(root).open()).listSessions().sessions;
 			expect(rows.filter(row => row.live).map(row => row.sessionId)).toEqual([forkedManager.getSessionId()]);
 		} finally {
+			process.chdir(originalCwd);
 			setAgentDir(originalAgentDir);
 			authStorage.close();
 			await removeTempRoot(root);
@@ -708,6 +711,7 @@ describe("direct CLI session-index registration", () => {
 
 	test("ACP mode does not index the startup session it never runs", async () => {
 		const root = await makeTempRoot("gjc-direct-acp-");
+		const originalCwd = process.cwd();
 		const authStorage = await AuthStorage.create(":memory:");
 		const originalAgentDir = getAgentDir();
 		// ACP startup sets the no-title flags process-wide; restore them for later tests.
@@ -742,6 +746,7 @@ describe("direct CLI session-index registration", () => {
 			const rows = (await new SessionIndex(root).open()).listSessions().sessions;
 			expect(rows.map(row => row.sessionId)).toEqual([]);
 		} finally {
+			process.chdir(originalCwd);
 			for (const [key, value] of Object.entries(originalTitleEnv)) {
 				if (value === undefined) delete Bun.env[key];
 				else Bun.env[key] = value;
