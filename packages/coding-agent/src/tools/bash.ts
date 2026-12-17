@@ -1602,6 +1602,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
 		const recursiveDeletion = checkRecursiveDeletion(command, {
 			shell: shellConfig.shell,
+			// Non-PTY execution runs Brush Bash mode rather than launching the configured shell.
+			brushBash: !interactive,
 			prefix: interactive || this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
 			// The PTY path launches the configured shell as a login shell, whose startup
 			// files can reassign CDPATH or redefine commands after this environment is captured.

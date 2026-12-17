@@ -25,6 +25,8 @@ import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 export interface RecursiveDeleteGuardOptions {
 	/** Configured execution shell. Omitted for the default shell grammar. */
 	shell?: string;
+	/** Execution uses Brush Bash mode instead of launching the configured shell executable. */
+	brushBash?: boolean;
 	/** Login startup files may change shell state, such as CDPATH and command functions, before the command runs. */
 	loginShell?: boolean;
 	/** Execution is routed to an external terminal whose home directory, platform and environment are not verified here. */
@@ -200,6 +202,29 @@ const OPTIONS_WITH_ARGUMENT: Record<string, Set<string>> = {
 };
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=/u;
 const DECLARATIONS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+// POSIX special builtins retain prefix assignments in some shells/modes; model
+// the assignment as possibly persisting so neither Bash mode can bypass a check.
+const PERSISTENT_PREFIX_ASSIGNMENT_BUILTINS = new Set([
+	":",
+	".",
+	"source",
+	"break",
+	"continue",
+	"eval",
+	"exec",
+	"exit",
+	"export",
+	"readonly",
+	"return",
+	"set",
+	"shift",
+	"times",
+	"trap",
+	"unset",
+	"declare",
+	"typeset",
+	"local",
+]);
 const STDIN_REDIRECTS = new Set(["<<<", "<<", "<<-"]);
 
 // ---------------------------------------------------------------------------
@@ -537,7 +562,13 @@ function matchParen(src: string, open: number): number {
 		}
 		if (char === "\\") index += 1;
 		else if (char === "'" || char === '"') quote = char;
-		else if (char === "(") depth += 1;
+		else if (char === "#") {
+			const previous = index > open ? src[index - 1] : undefined;
+			if (previous === undefined || /[\s;&|()<>]/u.test(previous)) {
+				// Comments hide `)` and quotes from the command-substitution delimiter.
+				while (index + 1 < src.length && src[index + 1] !== "\n") index += 1;
+			}
+		} else if (char === "(") depth += 1;
 		else if (char === ")" && --depth === 0) return index;
 	}
 	return src.length;
@@ -3024,6 +3055,25 @@ function assign(assignment: Assignment, state: State, ctx: Context) {
 	state.vars.set(name, value);
 }
 
+/** Record both command-local and persistent outcomes for a special-builtin prefix assignment. */
+function assignPrefixPossibilities(assignment: Assignment, state: State, ctx: Context) {
+	const name = canonicalEnvironmentKey(assignment.name, ctx);
+	const before =
+		state.vars.has(name) || name === "PWD" || state.env[name] !== undefined
+			? lookupVariable(name, state)
+			: [literal("")];
+	const next = cloneState(state);
+	assign(assignment, next, ctx);
+	const after = next.vars.get(name) ?? [unknown()];
+	const combined: Expansion[] = [];
+	for (const option of [...before, ...after]) {
+		if (!combined.some(existing => existing.text === option.text && existing.glob === option.glob)) {
+			combined.push(option);
+		}
+	}
+	state.vars.set(name, combined.length > MAX_EXPANSIONS ? [unknown()] : combined);
+}
+
 function resolvePhysicalDirectory(base: string, target: string, ctx: Context): string | undefined {
 	const { pathApi } = ctx;
 	if (!ctx.realpath) return undefined;
@@ -3126,15 +3176,29 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	let index = 0;
 	while (index < words.length && KEYWORDS.has(textOf(words[index], state, ctx) ?? "")) index++;
 	const start = index;
-	while (index < words.length && assignmentOf(words[index]!)) index += 1;
+	const prefixAssignments: Assignment[] = [];
+	while (index < words.length) {
+		const assignment = assignmentOf(words[index]!);
+		if (!assignment) break;
+		prefixAssignments.push(assignment);
+		index += 1;
+	}
 	// Assignments with no command persist; before a command they apply to that command alone.
 	if (index === words.length) {
-		for (const word of words.slice(start)) assign(assignmentOf(word)!, state, ctx);
+		for (const assignment of prefixAssignments) assign(assignment, state, ctx);
 		return;
 	}
 	const unwrapped = unwrapWords(words.slice(start), state, ctx);
 	const [name, ...args] = unwrapped.words;
 	const program = textOf(name, state, ctx);
+	const rawProgram = textOf(words[index], state, ctx);
+	if (
+		prefixAssignments.length > 0 &&
+		((program !== undefined && PERSISTENT_PREFIX_ASSIGNMENT_BUILTINS.has(program)) ||
+			(rawProgram !== undefined && PERSISTENT_PREFIX_ASSIGNMENT_BUILTINS.has(rawProgram)))
+	) {
+		for (const assignment of prefixAssignments) assignPrefixPossibilities(assignment, state, ctx);
+	}
 	if (program === undefined) return;
 	const forget = (variable: string | undefined) => {
 		if (variable && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable)) state.vars.set(variable, [unknown()]);
@@ -3338,7 +3402,7 @@ function mergeGlobOptions(state: State, other: State) {
 
 function checkScript(script: string, state: State, ctx: Context, depth: number): string | undefined {
 	if (depth > MAX_DEPTH) {
-		return /\brm\b|-delete\b/u.test(script) ? refusal("the command is nested too deeply to check") : undefined;
+		return refusal("the command is nested too deeply to check");
 	}
 	let previous: Simple | undefined;
 	let conditionalDepth = 0;
@@ -3477,7 +3541,7 @@ export function checkRecursiveDeletion(
 			ctx.posixMounts = options.posixMounts ?? loadWindowsPosixMounts(ctx.posixRoot, path.win32);
 		}
 	}
-	if (options.shell && !SHELLS.has(executable(options.shell, ctx))) {
+	if (!options.brushBash && options.shell && !SHELLS.has(executable(options.shell, ctx))) {
 		ctx.unmodeledScope = "recursive deletion cannot be checked for the configured shell";
 	}
 	if (options.remoteTerminal) {

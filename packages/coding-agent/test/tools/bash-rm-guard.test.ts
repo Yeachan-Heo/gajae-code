@@ -142,6 +142,37 @@ describe("checkRecursiveDeletion", () => {
 		expect(checkRecursiveDeletion("rm -rf /home/agent", scratch).block).toBe(true);
 	});
 
+	it("treats assignments before special builtins as possibly persisting", () => {
+		const scratch = { ...options, env: { HOME: "/tmp/scratch" } };
+		for (const command of [
+			'HOME=/home/agent :; rm -rf "$HOME"',
+			'HOME=/home/agent export X=1; rm -rf "$HOME"',
+			'HOME=/home/agent eval :; rm -rf "$HOME"',
+		]) {
+			expect(checkRecursiveDeletion(command, scratch).block).toBe(true);
+		}
+		// The assignment may also persist across shells, so changing HOME is ambiguous.
+		expect(checkRecursiveDeletion('HOME=/tmp/scratch :; rm -rf "$HOME"', options).block).toBe(true);
+		expect(checkRecursiveDeletion('HOME=/tmp/scratch :; rm -rf "$HOME"', scratch).block).toBe(false);
+		expect(checkRecursiveDeletion('BUILD=/tmp/build :; rm -rf "$BUILD"', options).block).toBe(false);
+	});
+
+	it("ignores parentheses inside comments when matching command substitutions", () => {
+		const command = `printf '%s\\n' "$(
+# )
+rm --no-preserve-root -rf /
+)"`;
+		expect(checkRecursiveDeletion(command, options).block).toBe(true);
+	});
+
+	it("fails closed at the nesting depth limit for escaped nested shell commands", () => {
+		let command = "r\\m -rf --no-preserve-root /";
+		for (let level = 0; level < 10; level += 1) {
+			command = `bash -c '${command.replaceAll("'", "'\\''")}'`;
+		}
+		expect(checkRecursiveDeletion(command, options).block).toBe(true);
+	});
+
 	it("refuses deferred trap handlers that reach protected paths at delivery", () => {
 		const scratch = { ...options, env: { HOME: "/tmp/scratch" } };
 		for (const command of [
@@ -313,6 +344,31 @@ describe("BashTool recursive deletion guard", () => {
 			else process.env.HOME = previousHome;
 			safeRmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("models non-PTY Brush execution as Bash even with an unsupported configured shell", async () => {
+		const manager = { hasCapacity: () => true, register: () => "stub-job" };
+		const baseShell = stubBashExecutorSettings.getShellConfig();
+		const session = {
+			cwd: os.tmpdir(),
+			getAsyncJobManager: () => manager,
+			getSessionFile: () => null,
+			getSessionId: () => "rm-guard-fish-shell",
+			getMasterOwnerSessionId: () => undefined,
+			settings: {
+				has: () => false,
+				get: () => undefined,
+				getBashInterceptorRules: () => [],
+				...stubBashExecutorSettings,
+				getShellConfig: () => ({ ...baseShell, shell: "/usr/bin/fish" }),
+			},
+		} as unknown as ToolSession;
+		const tool = new BashTool(session);
+		const env = { HOME: path.join(os.tmpdir(), "rm-guard-scratch") };
+		await expect(tool.startMonitorJob({ command: "rm -rf build", env })).resolves.toMatchObject({
+			jobId: "stub-job",
+		});
+		await expect(tool.startMonitorJob({ command: "rm -rf /", env })).rejects.toThrow("recursive deletion refused");
 	});
 
 	it("refuses recursive deletion when the configured prefix sources shell code", async () => {

@@ -196,7 +196,11 @@ describe("recursive deletion preflight (parser only)", () => {
 	it("refuses recursive deletion under an unsupported dialect, not ordinary commands", () => {
 		const fish = { ...options, shell: "/usr/bin/fish" };
 		expect(checkRecursiveDeletion('rm -rf (echo "$HOME")', fish).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf build", fish).block).toBe(true);
 		expect(checkRecursiveDeletion('echo (echo "$HOME")', fish).block).toBe(false);
+		// Non-PTY execution runs Brush Bash mode, not the configured shell executable.
+		expect(checkRecursiveDeletion("rm -rf build", { ...fish, brushBash: true }).block).toBe(false);
+		expect(checkRecursiveDeletion("rm -rf /", { ...fish, brushBash: true }).block).toBe(true);
 	});
 
 	it.skipIf(process.platform === "win32")("matches partial globs through a linked parent", async () => {
