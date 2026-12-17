@@ -381,9 +381,14 @@ suite("Session connection", () => {
 				`import { SessionConnectionBadge } from '/src/SessionConnectionMark.tsx';`,
 				`const title = (key, text, width) => h('div', { key, className: 'toolbar-title', 'data-badge': key, style: { width: width + 'px' } },
 					h('h1', null, text), h(SessionConnectionBadge, { session: { connection: { state: 'held' } } }));
-				ReactDOM.createRoot(root).render([title('short', 'Short title', 600), title('wrapped', 'A title long enough to fill the line', 300)]);`,
+				ReactDOM.createRoot(root).render([title('short', 'Short title', 600), title('wrapped', 'A title long enough to fill the line', 600)]);`,
 			);
 			await page.waitForSelector(".connection-badge");
+			// Match the actual font metrics: leave space for the title, not the following badge.
+			await page.$eval("[data-badge=wrapped]", node => {
+				const title = node.querySelector("h1")!;
+				(node as HTMLElement).style.width = `${Math.ceil(title.getBoundingClientRect().width) + 10}px`;
+			});
 			const placement = await page.$$eval(".toolbar-title", titles =>
 				titles.map(node => {
 					const range = document.createRange();

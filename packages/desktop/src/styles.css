@@ -1157,8 +1157,9 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
    explanation stays available to assistive technology. */
 @media (max-height: 640px) {
 	.provider-notice { padding: 0.5rem 0.75rem; }
-	/* Only the title shows, so the text asks for its own width and the button stays beside it whenever both fit. */
-	.provider-notice-main { flex-basis: auto; }
+	/* Keep room for both labels to wrap at the native minimum width, even with 20px type. */
+	.provider-notice-main { flex-basis: 9rem; }
+	.provider-notice:not([data-expanded]) .provider-notice-action { max-width: 42%; white-space: normal; }
 	.provider-notice:not([data-expanded]) .provider-notice-text > span { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 	.provider-notice[data-expanded] .provider-notice-main { flex-basis: 16rem; }
 }

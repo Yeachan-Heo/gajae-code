@@ -169,10 +169,13 @@ suite("Zero-model onboarding notice", () => {
 				return {
 					afterEmpty: dock.previousElementSibling?.classList.contains("empty"),
 					gapToBottom: Math.round(column.bottom - dock.getBoundingClientRect().bottom),
-					emptyActions: document.querySelectorAll(".empty .button").length,
+					emptyActions: [...document.querySelectorAll(".empty .button")].map(button => button.textContent?.trim()),
 				};
 			});
-			expect(layout).toEqual({ afterEmpty: true, gapToBottom: 0, emptyActions: 1 });
+			expect(layout).toEqual({
+				afterEmpty: true, gapToBottom: 0,
+				emptyActions: ["New conversation in pandas", "New conversation in 한글 프로젝트"],
+			});
 			expect(await page.$eval(DOCKED, node => [node.getAttribute("role"), node.textContent])).toEqual([
 				"status",
 				"No models available yetConnect an account or add an API key to start a conversation.Connect a provider",
