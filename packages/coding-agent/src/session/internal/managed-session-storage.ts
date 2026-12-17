@@ -299,6 +299,18 @@ class ReplacementReceiptCaptureDeferredError extends Error {
 	}
 }
 
+/**
+ * A refused replacement's staging copy could not be reclaimed. Unlike other deferred receipt
+ * cleanup, this must block the next mutation: continuing into another replacement would stage a
+ * fresh transcript-sized copy while the previous one and its receipt are still present.
+ */
+class RefusedReplacementCleanupPendingError extends Error {
+	constructor() {
+		super("managed_replace_receipt_cleanup_pending:io_error");
+		this.name = "RefusedReplacementCleanupPendingError";
+	}
+}
+
 function isRetryableReplacementReceiptCleanupError(error: unknown): boolean {
 	return (
 		error instanceof ReplacementReceiptCaptureDeferredError ||
@@ -2186,7 +2198,7 @@ export class ManagedSessionDescendantStore {
 			refusedReplacementCopies.delete(attempt);
 			return;
 		}
-		const pending = new Error("managed_replace_receipt_cleanup_pending:io_error");
+		const pending = new RefusedReplacementCleanupPendingError();
 		// The exact unlink only ever moves the copy between the staging name and this quarantine name:
 		// when it can neither finish the unlink nor restore the name, the copy stays at the other one,
 		// where the next pass finds it.
@@ -2457,6 +2469,7 @@ export class ManagedSessionDescendantStore {
 						try {
 							this.#detachReplacementCleanupReceipt(path.join(this.#baseDir, name));
 						} catch (error) {
+							if (error instanceof RefusedReplacementCleanupPendingError) throw error;
 							if (!isRetryableReplacementReceiptCleanupError(error)) throw error;
 						}
 						continue;

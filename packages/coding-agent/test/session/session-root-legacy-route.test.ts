@@ -351,6 +351,31 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 	});
 
 	it.each([
+		"appendExpectedSync",
+		"replaceExpectedIdentitySync",
+	] as const)("%s failing with a refused-copy cleanup pending is retryable, not a stop", async method => {
+		const { sessionManager, file } = await prompted("observe");
+		vi.spyOn(ManagedSessionDescendantStore.prototype, method).mockImplementationOnce(() => {
+			throw new Error("managed_replace_receipt_cleanup_pending:io_error");
+		});
+		const before = await Bun.file(file).text();
+		if (method === "appendExpectedSync") {
+			expect(() =>
+				sessionManager.appendMessage({ role: "user", content: "cleanup blocked", timestamp: Date.now() }),
+			).toThrow("managed_replace_receipt_cleanup_pending:io_error");
+			expect(JSON.stringify(sessionManager.getEntries())).not.toContain("cleanup blocked");
+		} else
+			await expect(sessionManager.rewriteEntries()).rejects.toThrow(
+				"managed_replace_receipt_cleanup_pending:io_error",
+			);
+		expect(await Bun.file(file).text()).toBe(before);
+		expect(sessionManager.getAppendIdentityMismatch()).toBeUndefined();
+		sessionManager.appendMessage({ role: "user", content: "after cleanup", timestamp: Date.now() });
+		await sessionManager.flush();
+		expect(await Bun.file(file).text()).toContain("after cleanup");
+	});
+
+	it.each([
 		"detachedPath",
 		"retainedSuccessorPath",
 		"retainedPlaceholderPath",
