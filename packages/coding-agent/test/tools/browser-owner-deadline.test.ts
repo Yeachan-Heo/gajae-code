@@ -25,6 +25,13 @@ import {
 
 function fixture(refCount: number) {
 	const close = vi.fn(async () => {});
+	const child = {
+		pid: 424242,
+		exitCode: null as number | null,
+		signalCode: null as NodeJS.Signals | null,
+		once: vi.fn(),
+		kill: vi.fn(() => true),
+	};
 	const browser = {
 		key: "deadline-test",
 		kind: { kind: "headless", headless: true },
@@ -33,7 +40,7 @@ function fixture(refCount: number) {
 			connected: true,
 			close,
 			version: vi.fn(async () => "Chrome/test"),
-			process: () => ({ pid: 424242, exitCode: null, once: vi.fn() }),
+			process: () => child,
 			wsEndpoint: () => "ws://browser",
 			targets: () => [],
 		},
@@ -58,7 +65,7 @@ function fixture(refCount: number) {
 		info: { targetId: "target", url: "", viewport: { width: 1, height: 1 } },
 		recoveryOpts: { timeoutMs: 10, ownerId: "owner" },
 	};
-	return { browser, worker, tab, close };
+	return { browser, worker, tab, close, child };
 }
 
 const session = { getSessionId: () => "owner", cwd: "/", settings: { get: () => undefined } } as unknown as ToolSession;
@@ -143,22 +150,29 @@ describe("browser owner deadline", () => {
 		}
 	});
 
-	it("fails closed when the launch process could not be pinned", async () => {
-		const { browser } = fixture(0);
+	it("signals the launch child at the deadline when launch pinning failed and close stalls", async () => {
+		const { browser, child, close } = fixture(0);
 		vi.spyOn(launch, "launchHeadlessBrowser").mockResolvedValue({ browser: browser.browser });
 		const lookup = vi.spyOn(nativeProcessBindings().Process, "fromPid").mockReturnValue(null);
 		const replacementKill = vi.fn(() => 1);
+		const closed = Promise.withResolvers<void>();
+		close.mockImplementation(() => closed.promise);
 		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 		let acquired: BrowserHandle | undefined;
+		let releasing: Promise<void> | undefined;
 		try {
 			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 			acquired = await acquireBrowser(browser.kind, { cwd: "/" });
 			lookup.mockReturnValue({ killTree: replacementKill } as unknown as Process);
+			releasing = releaseBrowser(acquired, { kill: false });
 			terminateReleasedHeadlessBrowser(acquired);
+			expect(child.kill).toHaveBeenCalledWith("SIGKILL");
 			expect(replacementKill).not.toHaveBeenCalled();
 			expect(lookup).toHaveBeenCalledTimes(1);
 		} finally {
-			if (acquired) await releaseBrowser(acquired, { kill: false });
+			closed.resolve();
+			if (releasing) await releasing;
+			else if (acquired) await releaseBrowser(acquired, { kill: false });
 			Object.defineProperty(process, "platform", platform);
 		}
 	});

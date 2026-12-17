@@ -262,7 +262,9 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 				await disposeBrowserHandle(handle, { kill: false, abandoned: deadline.promise });
 				throw new ToolAbortError();
 			}
-			launchingChildren.delete(handle);
+			// Retain the launch ChildProcess if pinning failed so deadline cleanup still
+			// has an identity-safe signal without reopening an unverified PID.
+			if (launchedProcesses.has(handle)) launchingChildren.delete(handle);
 			browsers.set(key, handle);
 			return handle;
 		});
@@ -640,8 +642,9 @@ export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
 			if (ownedProcess) {
 				if (ownedProcess.killTree(9) === 0) return;
 			} else {
-				// While CDP verification is pending, only the original ChildProcess
-				// is safe to signal. Never use the unverified PID-derived tree handle.
+				// Until the native tree is pinned (verification pending or pinning failed),
+				// only the original launch ChildProcess is safe to signal. Never use an
+				// unverified PID-derived tree handle.
 				if (!launchingChild?.kill("SIGKILL")) return;
 			}
 		} else {
