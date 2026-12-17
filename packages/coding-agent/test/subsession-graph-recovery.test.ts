@@ -3,9 +3,11 @@ import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { TreeSelectorComponent } from "../src/modes/components/tree-selector";
+import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
+import { bindSessionSubsessions } from "../src/sdk/subsession-bootstrap";
 import {
 	isSpawnRelationV1,
 	readSubsessionLinks,
@@ -327,6 +329,66 @@ describe("durable subsession graph and recovery", () => {
 		}
 	});
 
+	test("resolves retained worktree transcripts by session id after the worktree directory is removed", async () => {
+		using temp = TempDir.createSync("@gjc-subsession-removed-worktree-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const retainedFile = path.join(temp.path(), "worktree-child.jsonl");
+		await Bun.write(retainedFile, sessionFile("worktree-child", [messageRecord("m1", "kept history")]));
+		const worktreeRelation = relation({
+			childSessionId: "worktree-child",
+			label: "Removed worktree child",
+			workspace: {
+				cwd: "/workspace/removed-worktree",
+				worktreeRoot: "/workspace/removed-worktree",
+				worktree: { path: "/workspace/removed-worktree", name: "task-removed", branch: "task-removed" },
+			},
+		});
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({
+					ok: true,
+					result: { relations: [{ relation: worktreeRelation, closeState: "closed" }] },
+				}),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		let inventoryAgentDir: string | undefined;
+		const inventory = spyOn(SessionManager, "listAll").mockImplementation(async (_storage, agentDir) => {
+			inventoryAgentDir = agentDir;
+			return [{ id: "worktree-child", path: retainedFile }] as never;
+		});
+		try {
+			const retained = await service.loadRetainedChildren();
+			expect(inventoryAgentDir).toBe(temp.path());
+			expect(retained).toEqual([
+				{
+					sessionId: "worktree-child",
+					label: "Removed worktree child",
+					cwd: "/workspace/removed-worktree",
+					hostState: "closed",
+					relation: worktreeRelation,
+					sessionFile: retainedFile,
+				},
+			]);
+			expect(service.knownChildLinks()).toMatchObject([
+				{ sessionId: "worktree-child", hostState: "closed", sessionFile: retainedFile },
+			]);
+			expect(readSubsessionLinks(parent.getEntries()).map(link => link.childSessionId)).toEqual(["worktree-child"]);
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
+		}
+	});
+
 	test("tree selector toggles to the child graph and opens a retained child by session id", () => {
 		const selected: string[] = [];
 		const onSelect = (sessionId: string) => selected.push(sessionId);
@@ -377,6 +439,63 @@ describe("durable subsession graph and recovery", () => {
 		expect(selected).toEqual(["worktree-child"]);
 		selector.handleInput("\x1b");
 		expect(selected).toEqual(["worktree-child"]);
+	});
+
+	test("tree selector reconciles durable relations before assembling the child graph", async () => {
+		using temp = TempDir.createSync("@gjc-tree-reconcile-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const fakeSession = {
+			isDisposed: false,
+			registerToolSessionTransitionCleanup: () => () => {},
+		} as never;
+		const loadGate = Promise.withResolvers<void>();
+		let loadFinished = false;
+		const load = spyOn(SubsessionService.prototype, "loadRetainedChildren").mockImplementation(async () => {
+			await loadGate.promise;
+			loadFinished = true;
+			return [];
+		});
+		const known = spyOn(SubsessionService.prototype, "knownChildLinks").mockImplementation(() => {
+			expect(loadFinished).toBe(true);
+			return [];
+		});
+		const cleanup = bindSessionSubsessions(fakeSession, {
+			agentDir: temp.path(),
+			cwd: temp.path(),
+			sessionManager: parent,
+			allowPersistedChildren: true,
+			grant: { revoke: () => {} } as never,
+			jobs: { manager: {} as never, ownerId: "tree-reconcile" },
+		});
+		const editorContainer = { clear: () => {}, addChild: () => {}, detachChild: () => {} };
+		const ctx = {
+			settings: { get: () => undefined },
+			editorContainer,
+			editor: {},
+			keybindings: { getDisplayString: () => "" },
+			ui: { setFocus: () => {}, requestRender: () => {}, terminal: { rows: 40 } },
+			session: fakeSession,
+			sessionManager: parent,
+			isStopped: () => false,
+			showStatus: () => {},
+			restoreComposer: () => {},
+		} as never;
+		try {
+			const pending = new SelectorController(ctx).showTreeSelector();
+			await Bun.sleep(0);
+			expect(load).toHaveBeenCalledTimes(1);
+			expect(known).not.toHaveBeenCalled();
+			loadGate.resolve();
+			await pending;
+			expect(known).toHaveBeenCalledTimes(1);
+		} finally {
+			load.mockRestore();
+			known.mockRestore();
+			await cleanup();
+		}
 	});
 
 	test("hub overlay opens a retained transcript read-only and handles an incomplete trailing record", async () => {

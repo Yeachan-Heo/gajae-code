@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
 import type { AsyncJobAdmission, AsyncJobManager } from "../async/job-manager";
-import { SessionManager } from "../session/session-manager";
+import { type SessionInfo, SessionManager } from "../session/session-manager";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
 import type { CreateAgentSessionOptions } from "./session";
 import {
@@ -597,13 +597,22 @@ export class SubsessionService {
 		const raw = await this.#connection.relations();
 		if (!isRecord(raw) || raw.ok !== true || !isRecord(raw.result) || !Array.isArray(raw.result.relations))
 			throw new SubsessionError("unavailable", "Retained child relations could not be read.");
+		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
+		const findRetainedSessionFile = async (cwd: string, sessionId: string): Promise<string | undefined> => {
+			const scoped = await this.#findRetainedSessionFile(cwd, sessionId);
+			if (scoped) return scoped;
+			// Worktree children keep their transcript in the agent-scoped managed root even
+			// after the worktree directory is moved or removed, so resolve by stable ID.
+			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir).catch(() => []);
+			return (await agentInventory).find(session => session.id === sessionId)?.path;
+		};
 		const next = new Map<string, RetainedSubsessionSummary>();
 		for (const item of raw.result.relations.slice(0, MAX_RETAINED_SPAWN_RELATIONS)) {
 			if (!isRecord(item) || !isSpawnRelationV1(item.relation)) continue;
 			const relation = cloneSpawnRelation(item.relation);
 			this.#recordParentLink(relation);
 			if (this.#children.has(relation.childSessionId) || next.has(relation.childSessionId)) continue;
-			const sessionFile = await this.#findRetainedSessionFile(relation.workspace.cwd, relation.childSessionId);
+			const sessionFile = await findRetainedSessionFile(relation.workspace.cwd, relation.childSessionId);
 			const hostState: HostedSessionHostState = sessionFile
 				? item.closeState === "closed"
 					? "closed"

@@ -854,7 +854,7 @@ export class InputController {
 				const now = Date.now();
 				if (now - this.ctx.lastEscapeTime < EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS) {
 					if (action === "tree") {
-						this.ctx.showTreeSelector();
+						void this.ctx.showTreeSelector();
 					} else {
 						this.ctx.showUserMessageSelector();
 					}
@@ -1010,7 +1010,7 @@ export class InputController {
 			});
 		}
 		const showTree = () => {
-			this.ctx.showTreeSelector();
+			void this.ctx.showTreeSelector();
 			return undefined;
 		};
 		this.#registerCommandPaletteAction("app.session.tree", showTree);
