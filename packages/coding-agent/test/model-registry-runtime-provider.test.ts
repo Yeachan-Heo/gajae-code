@@ -231,6 +231,8 @@ describe("ModelRegistry runtime provider registration", () => {
 	for (const [provider, variable, local] of [
 		["lm-studio", "LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1"],
 		["ollama", "OLLAMA_BASE_URL", "http://127.0.0.1:11434"],
+		["vllm", "VLLM_BASE_URL", "http://127.0.0.1:8000/v1"],
+		["sglang", "SGLANG_BASE_URL", "http://127.0.0.1:30000/v1"],
 	] as const) {
 		test(`${provider} binds first sign-in to the discovery destination without a cached model`, async () => {
 			const previous = Bun.env[variable];
