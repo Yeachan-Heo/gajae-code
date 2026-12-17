@@ -58,6 +58,7 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
+import { asConfigDatabaseError } from "../config/machine-identity";
 import {
 	isSessionCredentialPinBlocking,
 	ModelProfileCredentialError,
@@ -93,7 +94,7 @@ import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
-import { resolveConfigValue } from "../config/resolve-config-value";
+import { resolveApiKeyConfigValue } from "../config/resolve-config-value";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
 import { getEmbeddedDefaultGjcSkills } from "../defaults/gjc-defaults";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "../defaults/gjc-grok-cli";
@@ -143,6 +144,7 @@ import { loadActiveSubskillTools } from "../extensibility/gjc-plugins/tools";
 import { discoverAndLoadHookExtensions } from "../extensibility/hooks/loader";
 import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import { auditSdkHosts } from "../fresh-audit/seed-transition";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
 import { initializeLocalRoot, LocalProtocolHandler, type LocalProtocolOptions } from "../internal-urls";
@@ -189,6 +191,7 @@ import { markAutoroutingInactive } from "../sdk/host/internal-autorouting-state"
 import { createSdkSessionRuntimeExtension, registerSdkOnlyNotificationCommand } from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
+import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
 	type ForkContextSeed,
@@ -527,6 +530,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Model to use. Default: from settings, else first available */
 	model?: Model;
+	/** @internal Require this exact provider/model for maintenance calls. */
+	requiredMaintenanceModel?: string;
 	/** Raw model pattern string (e.g. from --model CLI flag) to resolve after extensions load.
 	 * Used when model lookup is deferred because extension-provided models aren't registered yet. */
 	modelPattern?: string;
@@ -870,7 +875,7 @@ export async function discoverAuthStorage(
 		// Refresh + usage hooks live on RemoteAuthCredentialStore; AuthStorage
 		// discovers them automatically when no explicit option overrides them.
 		const storage = new AuthStorage(store, {
-			configValueResolver: resolveConfigValue,
+			configValueResolver: resolveApiKeyConfigValue,
 			sourceLabel: `broker ${brokerConfig.url}`,
 			credentialRankingMode,
 			credentialPreferences,
@@ -878,12 +883,19 @@ export async function discoverAuthStorage(
 		return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
 	}
 	const dbPath = getAgentDbPath(agentDir);
-	const storage = await AuthStorage.create(dbPath, {
-		configValueResolver: resolveConfigValue,
-		sourceLabel: `local ${dbPath}`,
-		credentialRankingMode,
-		credentialPreferences,
-	});
+	let storage: AuthStorage;
+	try {
+		storage = await AuthStorage.create(dbPath, {
+			configValueResolver: resolveApiKeyConfigValue,
+			sourceLabel: `local ${dbPath}`,
+			credentialRankingMode,
+			credentialPreferences,
+		});
+	} catch (error) {
+		// A read-only home (or agent dir) fails here first at startup (#8074). With an
+		// existing database the denial surfaces as a SQLite code instead of an errno.
+		throw (await asConfigDatabaseError(error, dbPath)) ?? error;
+	}
 	return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
 }
 
@@ -2290,7 +2302,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		const secretsEnabled = obfuscator?.hasSecrets() === true;
 
-		// Check if session has existing data to restore
+		// Bind the runtime profile and active mask before projecting persisted messages into the agent.
+		sessionManager.setRestartSeedProjectionPolicy(options.agentDir || settings.getAgentDir(), obfuscator);
 		const existingSession = logger.time("loadSessionContext", () =>
 			deobfuscateSessionContextFn
 				? deobfuscateSessionContextFn(sessionManager.buildSessionContext(), obfuscator)
@@ -4464,6 +4477,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 		if (notificationsExtensionEligible || sdkHostEligible) {
 			inlineExtensions.push(async api => {
+				const onRuntimeReady = (sessionId: string, isActive: () => boolean) => {
+					if (session.sessionManager.getSessionId() === sessionId)
+						auditSdkHosts.set(session, { sessionId, sessionFile: session.sessionFile, isActive });
+				};
 				try {
 					if (autoroutingInactive) markAutoroutingInactive(api);
 					if (lifecycleStartupCapability) attachLifecycleStartupCapability(api, lifecycleStartupCapability);
@@ -4472,6 +4489,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (notificationsExtensionEligible) {
 						const createNotificationsExtension = await notificationAdapterService.get("session-extension");
 						createNotificationsExtension(api, {
+							onRuntimeReady,
 							ephemeral: options.ephemeral,
 							settings,
 							primaryControlSurface,
@@ -4558,6 +4576,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							| { sessionId: string; sessionFile: string | undefined; store: ReconciliationStore }
 							| undefined;
 						createSdkSessionRuntimeExtension(api, {
+							onRuntimeReady,
 							agentDir,
 							ephemeral: options.ephemeral,
 							brokerRegistrationRequired: lifecycleStartupCapability !== undefined,
@@ -5829,14 +5848,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					// internal 401 retry reuses this exact object, which is what lets `onAuthError`
 					// refresh its headers in place before handing back the replacement credential.
 					const providerModel = detachRequestModel(requestModel, providerOptions.apiKey);
+					const scopedOptions = withAcpWorkspace(
+						providerModel,
+						providerOptions,
+						session?.sessionManager ?? sessionManager,
+					);
 					const antigravityAcpOptions =
 						providerModel.api === "antigravity-acp"
 							? (() => {
 									const existingContextUpdate = providerOptions.antigravityAcp?.onContextWindowUpdate;
 									return {
 										antigravityAcp: {
-											...providerOptions.antigravityAcp,
-											cwd: providerOptions.antigravityAcp?.cwd ?? sessionManager.getCwd(),
+											...scopedOptions.antigravityAcp,
 											onContextWindowUpdate: (contextWindow: number, modelId: string) => {
 												if (
 													streamModel.api === "antigravity-acp" &&
@@ -5864,7 +5887,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								})()
 							: {};
 					return streamSimple(providerModel, context, {
-						...providerOptions,
+						...scopedOptions,
 						...antigravityAcpOptions,
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
@@ -5879,7 +5902,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								provider,
 								error: error instanceof Error ? error.message : String(error),
 							});
-							const replacement = await resolveAgentApiKey(provider, streamOptions?.signal);
+							const resolveReplacement = () => resolveAgentApiKey(provider, streamOptions?.signal);
+							const replacement = session
+								? await session.resolveRequestOAuthCredential(provider, resolveReplacement)
+								: await resolveReplacement();
 							if (
 								!isStableSessionApiKeyCredentialType(
 									streamOptions?.authCredentialType,
@@ -6132,6 +6158,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionManager,
 			settings,
 			trustedPromptOnly,
+			requiredMaintenanceModel: options.requiredMaintenanceModel,
 			// The session's REQUESTED agent directory when the caller explicitly
 			// supplied it, independent of the reused global Settings singleton
 			// (which may belong to an earlier session). When the option is

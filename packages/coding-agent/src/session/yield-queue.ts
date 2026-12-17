@@ -31,6 +31,9 @@ export interface YieldQueueOptions {
 	/** A second pre-acceptance refusal surfaces outcomes without another automatic attempt. */
 	onPermanentIdleFailure?(messages: readonly AgentMessage[], error: unknown): Promise<void>;
 	onEntriesRetained?(kind: string, entries: readonly unknown[]): void;
+	/** Only the queue owner may inspect payloads to identify discardable awaited outcomes. */
+	isAwaitedResult?(entry: unknown): boolean;
+	onAwaitedResultQueued?(): void;
 	isStreaming: () => boolean;
 	/** Snapshot ownership before the first origin group can settle. */
 	onStreamingGroups?(messages: readonly AgentMessage[]): void;
@@ -122,6 +125,7 @@ export class YieldQueue {
 			this.#entries.set(kind, entries);
 		}
 		entries.push(entry);
+		if (kind === "async-result" && this.#options.isAwaitedResult?.(entry)) this.#options.onAwaitedResultQueued?.();
 		if (!this.#options.isStreaming()) {
 			this.#scheduleIdleFlush();
 		}
@@ -133,6 +137,11 @@ export class YieldQueue {
 			if (entries.length > 0) return true;
 		}
 		return false;
+	}
+
+	hasQueuedAwaitedResult(): boolean {
+		const predicate = this.#options.isAwaitedResult;
+		return !!predicate && !!this.#entries.get("async-result")?.some(predicate);
 	}
 
 	releaseBuiltMessage(message: AgentMessage): void {
@@ -279,6 +288,21 @@ export class YieldQueue {
 		this.#entries.clear();
 		this.#idleFlushPending = false;
 		this.#idleFlushPendingOwner = undefined;
+	}
+
+	/** Preserve other entries, their order and any scheduled delivery. */
+	discardAwaitedResults(onDrop: (entries: readonly unknown[]) => void): boolean {
+		const entries = this.#entries.get("async-result");
+		const matches = this.#options.isAwaitedResult;
+		if (!matches || !entries?.length) return false;
+		const dropped: unknown[] = [];
+		const retained: unknown[] = [];
+		for (const entry of entries) (matches(entry) ? dropped : retained).push(entry);
+		if (!dropped.length) return false;
+		if (retained.length) this.#entries.set("async-result", retained);
+		else this.#entries.delete("async-result");
+		onDrop(dropped);
+		return true;
 	}
 
 	/** Drop only the queued entries of a single kind, leaving other kinds intact. */

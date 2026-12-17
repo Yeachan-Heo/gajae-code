@@ -7,11 +7,13 @@ import "../../src/tools/renderers";
 import * as Utils from "@gajae-code/utils";
 import { Settings } from "../../src/config/settings";
 import { ReadTool } from "../../src/tools/read";
+import { formatBytes, replaceTabs } from "../../src/tools/render-utils";
 import {
 	enforceSqliteQueryOnly,
 	executeReadQuery,
 	parseSqlitePathCandidates,
 	parseSqliteSelector,
+	renderRow,
 	renderTable,
 } from "../../src/tools/sqlite-reader";
 import { WriteTool } from "../../src/tools/write";
@@ -578,17 +580,107 @@ describe("SQLite tool support", () => {
 		).rejects.toThrow(/not found/i);
 	});
 
-	it("truncates wide rows to the configured table width", () => {
-		const rendered = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], {
-			totalCount: 1,
-			offset: 0,
-			limit: 20,
-			table: "wide_rows",
-			dbPath: sqlitePath,
-		});
+	it("truncates wide rows to the configured table width and says how to see full values", () => {
+		const meta = { totalCount: 2, offset: 0, limit: 20, table: "wide_rows", dbPath: sqlitePath };
+		const rendered = renderTable(
+			["id", "payload"],
+			[
+				{ id: 1, payload: "x".repeat(320) },
+				{ id: 2, payload: "y".repeat(320) },
+			],
+			meta,
+		);
 
 		for (const line of rendered.split("\n")) {
 			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);
+		}
+		expect(rendered.split("\n").at(-1)).toBe(
+			"[Some cells were truncated; narrow the query to one row for full values (:table:key needs a one-column key or rowid)]",
+		);
+
+		const fitting = renderTable(
+			["id", "payload"],
+			[
+				{ id: 1, payload: "short" },
+				{ id: 2, payload: "also short" },
+			],
+			meta,
+		);
+		expect(fitting).not.toContain("truncated");
+	});
+
+	it("shows a single row whose cells do not fit as a record with full values", async () => {
+		const result = await readTool.execute("sqlite-raw-single-wide-row", {
+			path: `${sqlitePath}?q=SELECT id, payload FROM wide_rows WHERE id = 1`,
+		});
+
+		expect(getText(result)).toBe(`id: 1\npayload: ${"x".repeat(320)}`);
+	});
+
+	it("keeps multi-line wide text intact in a single-row result", () => {
+		const body = `[결제 완료]\n예약번호: 1470\n${"예약 구분 상세 안내 ".repeat(20)}끝`;
+		const rendered = renderTable(["message_id", "body"], [{ message_id: 7, body }], {
+			totalCount: 1,
+			offset: 0,
+			limit: 1,
+			table: "query",
+			dbPath: sqlitePath,
+		});
+
+		expect(rendered).toBe(`message_id: 7\nbody: ${body}`);
+	});
+
+	it("returns full column values for a row lookup", async () => {
+		const result = await readTool.execute("sqlite-row-wide", { path: `${sqlitePath}:wide_rows:1` });
+
+		expect(getText(result)).toBe(`id: 1\npayload: ${"x".repeat(320)}`);
+	});
+
+	it("bounds a single-row record to the read output budget", () => {
+		const rendered = renderRow({ id: 1, payload: "가".repeat(30_000) });
+		const [, notice] = rendered.split("…\n");
+
+		expect(rendered.startsWith("id: 1\npayload: 가가가")).toBe(true);
+		expect(notice).toMatch(/^\[Row output truncated at .* select fewer columns or read long values in parts/);
+		expect(Buffer.byteLength(rendered, "utf-8")).toBeLessThanOrEqual(50 * 1024 + Buffer.byteLength(`…\n${notice}`));
+	});
+
+	it("bounds a record of several large cells while reporting the full row size", () => {
+		const row = { a: "a".repeat(40_000), b: "b\t".repeat(20_000), c: "가".repeat(40_000) };
+		const rendered = renderRow(row);
+		const [head, notice] = rendered.split("…\n");
+		const fullBytes = Buffer.byteLength(
+			Object.entries(row)
+				.map(([column, value]) => `${column}: ${replaceTabs(value)}`)
+				.join("\n"),
+			"utf-8",
+		);
+
+		expect(head).toBe(
+			Buffer.from(`a: ${row.a}\nb: ${replaceTabs(row.b)}`)
+				.subarray(0, 50 * 1024)
+				.toString("utf-8"),
+		);
+		expect(notice).toContain(`truncated at ${formatBytes(50 * 1024)} of ${formatBytes(fullBytes)};`);
+		expect(rendered).not.toContain("\nc: ");
+	});
+
+	it("measures tabs with the tab width current at render time", () => {
+		const originalWidth = Utils.getDefaultTabWidth();
+		try {
+			Utils.setDefaultTabWidth(3);
+			renderRow({ id: 1, body: "\t" });
+			Utils.setDefaultTabWidth(16);
+
+			const rendered = renderRow({ id: 1, body: "\t".repeat(10_000) });
+			const [head, notice] = rendered.split("…\n");
+			const fullBytes = Buffer.byteLength(`id: 1\nbody: ${" ".repeat(16 * 10_000)}`, "utf-8");
+
+			expect(Buffer.byteLength(head!, "utf-8")).toBe(50 * 1024);
+			expect(head).toBe(`id: 1\nbody: ${" ".repeat(50 * 1024 - "id: 1\nbody: ".length)}`);
+			expect(notice).toContain(`truncated at ${formatBytes(50 * 1024)} of ${formatBytes(fullBytes)};`);
+		} finally {
+			Utils.setDefaultTabWidth(originalWidth);
 		}
 	});
 

@@ -318,6 +318,7 @@ describe("SDK secure-local authorization controls", () => {
 			provider: "anthropic",
 			displayName: "Anthropic",
 			category: "subscription",
+			docsUrl: getProviderAuthDescriptor("anthropic").docsUrl,
 			methods: getProviderAuthDescriptor("anthropic").methods,
 			canEnroll: true,
 			canStoreApiKey: true,
@@ -1001,7 +1002,7 @@ describe("SDK secure-local authorization controls", () => {
 		expect(device.methods.apiKey).toBeUndefined();
 	});
 
-	it("keeps status available but rejects sign-in without a known destination", async () => {
+	it("keeps status available and reports missing destinations through sign-in and key storage dispatch", async () => {
 		const destination = spyOn(session.modelRegistry, "getCredentialBaseUrl").mockReturnValue(undefined);
 		const login = spyOn(auth, "login").mockResolvedValue(undefined);
 		restore.push(
@@ -1010,8 +1011,24 @@ describe("SDK secure-local authorization controls", () => {
 		);
 		const provider = "anthropic";
 		expect(providerStatus(await controls.execute("auth.status", { provider })).provider).toBe(provider);
-		await expect(controls.execute("auth.start", { provider })).rejects.toThrow("Authorization operation failed");
+		const surface = { authorizationControl: controls.execute.bind(controls) } as unknown as ControlSurface;
+		for (const operation of ["auth.start", "auth.apiKey.store"] as const) {
+			const response = await dispatchControl(surface, findOperation("control", operation), {
+				id: operation,
+				operation,
+				input: operation === "auth.start" ? { provider } : { provider, key: "private-request-key" },
+			});
+			expect(response).toEqual({
+				id: operation,
+				ok: false,
+				error: {
+					code: "credential_origin_required",
+					message: "Set a single provider address before signing in or saving an API key.",
+				},
+			});
+		}
 		expect(login).not.toHaveBeenCalled();
+		expect(auth.get(provider)).toBeUndefined();
 	});
 
 	it("passes built-in prompt metadata and progress, labels extension prompts, and marks the code fallback", async () => {
@@ -1067,6 +1084,35 @@ describe("SDK secure-local authorization controls", () => {
 		expect(extensionPrompt.progress).toBeUndefined();
 		await controls.execute("auth.cancel", { flowId: extension.id });
 	});
+
+	it("reports the catalog key page in provider status", async () => {
+		expect(await controls.execute("auth.status", { provider: "groq" })).toMatchObject({
+			docsUrl: "https://console.groq.com/keys",
+		});
+	});
+
+	for (const provider of ["google-antigravity", "google-gemini-cli"]) {
+		it(`allows only cleanup of stored ${provider} credentials`, async () => {
+			await auth.set(provider, { type: "oauth", access: "secret", refresh: "token", expires: Date.now() + 60000 });
+			const inventory = async () =>
+				(await controls.execute("auth.providers.status", {})) as AuthorizationProviderStatus[];
+			expect((await inventory()).find(row => row.provider === provider)).toMatchObject({
+				methods: {},
+				canStoreApiKey: false,
+				canEnroll: false,
+				configured: false,
+				stored: true,
+			});
+			await expect(controls.execute("auth.apiKey.store", { provider, key: "replacement" })).rejects.toThrow();
+			await expect(controls.execute("auth.start", { provider })).rejects.toThrow();
+			const accounts = (await controls.execute("auth.accounts.list", { provider })) as { id: string }[];
+			expect(accounts).toHaveLength(1);
+			await controls.execute("auth.accounts.remove", { provider, accountId: accounts[0].id });
+			expect(auth.listCredentialInventory(provider)).toHaveLength(0);
+			expect((await inventory()).some(row => row.provider === provider)).toBe(false);
+			await expect(controls.execute("auth.accounts.list", { provider })).rejects.toThrow();
+		});
+	}
 
 	it("lists and admits catalog providers that have no models yet", async () => {
 		const listed = (await controls.execute("auth.providers.status", {})) as AuthorizationProviderStatus[];
