@@ -441,8 +441,10 @@ interface Catalog {
 	projects: DesktopProject[];
 	sessions: SavedSession[];
 	/**
-	 * SDK transcript identities whose rows this app removed. Discovery never offers them again
-	 * as another surface's conversations, including a transcript whose removal failed.
+	 * SDK transcript identities whose rows this app removed while their transcript may remain: a
+	 * removal not yet finished, one that failed or was interrupted, and a branch fork's retained
+	 * ancestor. Discovery never offers them again as another surface's conversations. A removal
+	 * that deleted its transcript drops its identity again, so the list holds no finished history.
 	 */
 	released?: string[];
 }
@@ -632,8 +634,6 @@ function heldDeleteText(holder: SessionOwnerHolder | undefined): string {
 }
 /** Activity for a conversation the app does not hold open; the Session work card shows the reason. */
 const READ_ONLY_ACTIVITY = "Background work is shown only while the app is connected to this conversation.";
-/** Released identities kept; the oldest are dropped first. */
-const RELEASED_LIMIT = 1_000;
 interface TrackedQueuedInput {
 	dto: DesktopQueuedInput;
 	submission: QueuedInputSubmission;
@@ -880,7 +880,8 @@ export class DesktopHost {
 	/**
 	 * Every transcript this process created or held, by SDK identity and resolved file. Discovery
 	 * never lists them as another surface's conversations, including ones the app deliberately
-	 * left uncataloged (a branch fork's ancestor, retained cleanup, a failed removal). In-run only.
+	 * left uncataloged (a branch fork's ancestor, retained cleanup, a failed removal), and ones it
+	 * removed, which a listing that began before the removal may still return. In-run only.
 	 */
 	#heldTranscripts = new Set<string>();
 	/**
@@ -2021,21 +2022,35 @@ export class DesktopHost {
 		this.#publishSnapshot();
 		return "placed";
 	}
-	/** Remove the unowned catalog reference durably, then clean SDK-owned sidecars/artifacts. */
+	/**
+	 * Remove a catalog row durably, then its transcript and SDK-owned sidecars/artifacts. A row with
+	 * no live owner left (a disposed one, or none) is the only kind passed here. `release`: false
+	 * for a "Remove from list", which leaves the transcript to come back as a row.
+	 */
 	async #forgetMissingSession(metadata: SavedSession, release = true): Promise<null> {
 		const index = this.#catalog.sessions.indexOf(metadata);
 		this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
-		const restoreReleased = release ? this.#release(metadata) : () => {};
+		// The row leaves and its identity is released in one save, before the transcript is touched.
+		const released = release ? this.#release(metadata) : undefined;
 		try {
 			await this.#save();
 		} catch (error) {
 			this.#catalog.sessions.splice(index, 0, metadata);
-			restoreReleased();
+			this.#unrelease(released);
 			throw error;
 		}
 		await this.#forgetDeliveries(metadata);
-		if (metadata.file) await this.#deleteTranscript(metadata.file, metadata.scope);
-		this.#publishSnapshot();
+		if (!metadata.file) {
+			this.#publishSnapshot();
+			return null;
+		}
+		// A deletion that fails, or never finishes, leaves the identity released for good.
+		await this.#deleteTranscript(metadata.file, metadata.scope);
+		try {
+			await this.#settleRelease(released);
+		} finally {
+			this.#publishSnapshot();
+		}
 		return null;
 	}
 	/**
@@ -5730,18 +5745,33 @@ export class DesktopHost {
 		return project;
 	}
 
-	/** Records a removed row's transcript identity in the next catalog save; returns its undo. */
-	#release(metadata: SavedSession): () => void {
+	/** Records a removed row's transcript identity in the next catalog save; returns it if this added it. */
+	#release(metadata: SavedSession): string | undefined {
 		return this.#releaseId(metadata.sessionId ?? (metadata.managed ? metadata.id : undefined));
 	}
-	#releaseId(id: string | undefined): () => void {
+	#releaseId(id: string | undefined): string | undefined {
 		const previous = this.#catalog.released;
-		if (id === undefined || previous?.includes(id)) return () => {};
-		this.#catalog.released = [...(previous ?? []), id].slice(-RELEASED_LIMIT);
-		return () => {
-			if (previous) this.#catalog.released = previous;
-			else delete this.#catalog.released;
-		};
+		if (id === undefined || previous?.includes(id)) return undefined;
+		this.#catalog.released = [...(previous ?? []), id];
+		return id;
+	}
+	/** Takes back one identity `#releaseId` added, leaving every other one as it stands now. */
+	#unrelease(id: string | undefined): boolean {
+		const released = this.#catalog.released;
+		if (id === undefined || !released?.includes(id)) return false;
+		const rest = released.filter(item => item !== id);
+		if (rest.length) this.#catalog.released = rest;
+		else delete this.#catalog.released;
+		return true;
+	}
+	/**
+	 * A removal deleted its transcript, so its identity needs no hiding after this run and leaves the
+	 * saved list. Until then it is held: a listing that began before the deletion may still return it.
+	 */
+	async #settleRelease(id: string | undefined): Promise<void> {
+		if (id === undefined) return;
+		this.#heldTranscripts.add(id);
+		if (this.#unrelease(id)) await this.#save();
 	}
 	#holdTranscript(manager: SessionManager): void {
 		this.#heldTranscripts.add(manager.getSessionId());
@@ -5935,20 +5965,7 @@ export class DesktopHost {
 		await this.#disposeLive(live);
 		// Only this copy: a successor another request opened meanwhile is never dropped undisposed.
 		if (this.#live.get(metadata.id) === live) this.#live.delete(metadata.id);
-		const index = this.#catalog.sessions.indexOf(metadata);
-		this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
-		const restoreReleased = this.#release(metadata);
-		try {
-			await this.#save();
-		} catch (error) {
-			this.#catalog.sessions.splice(index, 0, metadata);
-			restoreReleased();
-			throw error;
-		}
-		await this.#forgetDeliveries(metadata);
-		if (metadata.file) await this.#deleteTranscript(metadata.file, metadata.scope);
-		this.#publishSnapshot();
-		return null;
+		return this.#forgetMissingSession(metadata);
 	}
 	#startAutoTitle(live: LiveSession, text: string): void {
 		if (!text.trim() || live.sdk.isLocallyHandledSlashCommand(text.trimStart()) || live.titleAbort) return;

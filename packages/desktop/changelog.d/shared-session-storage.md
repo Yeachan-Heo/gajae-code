@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Keep interrupted deletions and retained fork ancestors out of workspace discovery after later deletions and restarts. Successful deletions no longer accumulate a history of hidden IDs.
+
 - Retire every workspace and shutdown owner even when question publication or delivery persistence fails; join admitted work and terminal receipts without treating uncertain cleanup as success.
 - Preserve explicit conversation order when discovering older transcripts, and renew prompt revision authority only after a factory-owned selected-entry fork settles.
 - Stop request admission on malformed input or failed output, and release shutdown from an irrecoverably stalled output sink.

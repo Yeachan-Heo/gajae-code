@@ -1434,6 +1434,123 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect((await h.restart()).sessions).toEqual([]);
 	});
 
+	type SavedCatalog = { sessions: Array<{ id: string; sessionId?: string }>; released?: string[] };
+	/** Forks the source at a selected entry: the branch row plus the released full copy it was cut from. */
+	async function launchWithBranch() {
+		const h = await launch();
+		const catalogPath = path.join(h.dataDir, "catalog.json");
+		const fork = await h.call<DesktopForkResult>("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] });
+		if (fork.cancelled) throw new Error("Expected a committed fork");
+		const catalog: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(catalog.sessions.map(session => session.id)).toEqual([h.source.id, fork.session.id]);
+		const sourceId = catalog.sessions[0]!.sessionId!;
+		const branchId = catalog.sessions[1]!.sessionId!;
+		expect(catalog.released).toHaveLength(1);
+		const ancestorId = catalog.released![0]!;
+		expect(new Set([sourceId, branchId, ancestorId]).size).toBe(3);
+		return { h, catalogPath, fork: fork.session, sourceId, branchId, ancestorId };
+	}
+
+	test("a failed shared deletion and a retained fork ancestor stay hidden past 1000 later deletions", async () => {
+		const { h, catalogPath, fork, sourceId, branchId, ancestorId } = await launchWithBranch();
+		const remove = vi
+			.spyOn(SessionManager, "deleteManagedCandidate")
+			.mockRejectedValue(new Error("artifact cleanup failed"));
+		spies.push(remove);
+		try {
+			await expect(h.call("session.delete", { sessionId: h.source.id })).rejects.toThrow("artifact cleanup failed");
+		} finally {
+			remove.mockRestore();
+		}
+		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+		const failed: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(failed.sessions.map(session => session.id)).toEqual([fork.id]);
+		expect(failed.released).toEqual([ancestorId, sourceId]);
+		await h.close();
+		// The failed deletion's identity is the oldest of a full former history, the ancestor next.
+		const others = Array.from({ length: 998 }, () => crypto.randomUUID());
+		await Bun.write(catalogPath, JSON.stringify({ ...failed, released: [sourceId, ancestorId, ...others] }));
+		expect((await h.restart()).sessions.map(session => session.id)).toEqual([fork.id]);
+		// An unrelated shared conversation is deleted normally: its identity does not stay behind.
+		await h.call("session.delete", { sessionId: fork.id });
+		const deleted: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(deleted.sessions).toEqual([]);
+		expect(deleted.released).toEqual([sourceId, ancestorId, ...others]);
+		expect(deleted.released).not.toContain(branchId);
+		await h.close();
+		expect((await h.restart()).sessions).toEqual([]);
+		// A workspace listing of the shared store, where both transcripts remain, offers neither.
+		await h.call<DesktopProject>("project.open", { path: h.projectDir });
+		expect(await Bun.file(h.sourceFile).exists()).toBe(true);
+		expect(await h.transcriptFiles()).toHaveLength(2);
+		expect((await h.call<DesktopSnapshot>("bootstrap")).sessions).toEqual([]);
+		expect(((await Bun.file(catalogPath).json()) as SavedCatalog).sessions).toEqual([]);
+	});
+
+	test("a failed first deletion save restores the row in place and its released identities", async () => {
+		const h = await launch();
+		const { catalogPath, fork, sourceId, ancestorId } = await forkBranch(h);
+		const before = await Bun.file(catalogPath).text();
+		const rename = fs.rename;
+		let catalogWrites = 0;
+		const save = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (String(to) === catalogPath && ++catalogWrites === 1) throw new Error("deletion catalog save failed");
+			return rename(from, to);
+		});
+		spies.push(save);
+		try {
+			await expect(h.call("session.delete", { sessionId: h.source.id })).rejects.toThrow(
+				"deletion catalog save failed",
+			);
+			expect(await Bun.file(catalogPath).text()).toBe(before);
+			expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+		} finally {
+			save.mockRestore();
+		}
+		// The next save writes the restored state: the row back in its place, no identity released for it.
+		await h.call("session.star", { sessionId: fork.id, starred: true });
+		const restored: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(restored.sessions.map(session => session.id)).toEqual([h.source.id, fork.id]);
+		expect(restored.released).toEqual([ancestorId]);
+		await h.call("session.delete", { sessionId: h.source.id });
+		expect(await Bun.file(h.sourceFile).exists()).toBe(false);
+		const deleted: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(deleted.sessions.map(session => session.id)).toEqual([fork.id]);
+		expect(deleted.released).toEqual([ancestorId]);
+		expect(deleted.released).not.toContain(sourceId);
+		await expect(h.close()).rejects.toThrow("Desktop shutdown failed");
+		expect((await h.restart()).sessions.map(session => session.id)).toEqual([fork.id]);
+	});
+
+	test("a failed save after a completed deletion reports it without bringing the row back", async () => {
+		const h = await launch();
+		const catalogPath = path.join(h.dataDir, "catalog.json");
+		const sourceId = ((await Bun.file(catalogPath).json()) as SavedCatalog).sessions[0]!.sessionId!;
+		const rename = fs.rename;
+		let catalogWrites = 0;
+		const save = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (String(to) === catalogPath && ++catalogWrites === 2) throw new Error("release cleanup save failed");
+			return rename(from, to);
+		});
+		spies.push(save);
+		try {
+			await expect(h.call("session.delete", { sessionId: h.source.id })).rejects.toThrow(
+				"release cleanup save failed",
+			);
+			expect(catalogWrites).toBe(2);
+		} finally {
+			save.mockRestore();
+		}
+		expect(await Bun.file(h.sourceFile).exists()).toBe(false);
+		// The removal save stands; the identity it released stays saved, which hides nothing that exists.
+		const saved: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(saved.sessions).toEqual([]);
+		expect(saved.released).toEqual([sourceId]);
+		expect((await h.call<DesktopSnapshot>("bootstrap")).sessions).toEqual([]);
+		await expect(h.close()).rejects.toThrow("Desktop shutdown failed");
+		expect((await h.restart()).sessions).toEqual([]);
+	});
+
 	test.each([
 		"snapshot",
 		"session",
