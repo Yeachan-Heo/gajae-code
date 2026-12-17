@@ -422,8 +422,9 @@ the session scope, then waits for registry refreshes already in flight and disca
 unverified dynamic entries for the saved provider before the lookup; matching disk cache
 entries remain usable. From that cleanup until the saved model is selected, `refresh()` and
 `refreshProvider()` calls for other credential contexts on the same registry wait before
-queueing; calls for the session's own scope proceed. If the saved model is only restored
-after startup extensions load, the SDK repeats the cleanup and wait for that restore.
+queueing. Online discovery for the session's own scope proceeds. Offline refresh waits
+even in that scope because it can reuse another account's last-known rows. Late recovery
+after startup extensions repeats validation and refreshes displaced provider catalogs.
 Concurrent opt-in resumes for different scopes take turns.
 Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
 skip this lookup. Qualify the credential selector to discover models through that account.

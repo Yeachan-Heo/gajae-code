@@ -3430,10 +3430,12 @@ export class ModelRegistry {
 		after?: Promise<unknown>,
 	): Promise<void> {
 		if (this.#disposed) return;
-		for (let wait = this.#foreignSavedModelRestore(credentialSessionId); wait; ) {
+		// Offline refresh can reuse another account's last-known rows, even for this scope.
+		const scope = strategy === "offline" ? undefined : credentialSessionId;
+		for (let wait = this.#foreignSavedModelRestore(scope); wait; ) {
 			await wait;
 			if (this.#disposed) return;
-			wait = this.#foreignSavedModelRestore(credentialSessionId);
+			wait = this.#foreignSavedModelRestore(scope);
 		}
 		await this.#enqueueCatalogMutation(async () => {
 			await after?.catch(() => undefined);
@@ -3488,10 +3490,12 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 	): Promise<void> {
 		if (this.#disposed) return;
-		for (let wait = this.#foreignSavedModelRestore(credentialSessionId); wait; ) {
+		// Offline refresh can reuse another account's last-known rows, even for this scope.
+		const scope = strategy === "offline" ? undefined : credentialSessionId;
+		for (let wait = this.#foreignSavedModelRestore(scope); wait; ) {
 			await wait;
 			if (this.#disposed) return;
-			wait = this.#foreignSavedModelRestore(credentialSessionId);
+			wait = this.#foreignSavedModelRestore(scope);
 		}
 		const providerRefreshGeneration = (this.#providerRefreshGenerations.get(providerId) ?? 0) + 1;
 		this.#providerRefreshGenerations.set(providerId, providerRefreshGeneration);
@@ -3572,7 +3576,7 @@ export class ModelRegistry {
 	}
 
 	/** @internal A dedicated registry may have loaded another account's rows before pin replay. */
-	async invalidateUnscopedSavedModels(providerId: string, credentialSessionId: string): Promise<void> {
+	async invalidateUnscopedSavedModels(providerId: string, credentialSessionId: string): Promise<boolean> {
 		const provider = this.getRefreshableProviders().find(id => id.toLowerCase() === providerId.toLowerCase());
 		if (
 			!provider ||
@@ -3581,7 +3585,8 @@ export class ModelRegistry {
 				this.authStorage.hasSessionCredentialAuto(provider, credentialSessionId)
 			)
 		)
-			return;
+			return false;
+		let invalidated = false;
 		// Wait for earlier refreshes to publish before validating the catalog they left.
 		await this.#enqueueCatalogMutation(async () => {
 			if (this.#disposed) return;
@@ -3615,8 +3620,12 @@ export class ModelRegistry {
 			) {
 				for (const id of evidence.modelIds) ids.delete(id);
 			}
-			if (ids.size && this.#removeDescriptorDiscoveredModels(provider, ids)) this.#invalidateCanonicalIndex();
+			if (ids.size && this.#removeDescriptorDiscoveredModels(provider, ids)) {
+				this.#invalidateCanonicalIndex();
+				invalidated = true;
+			}
 		});
+		return invalidated;
 	}
 
 	admitCachedProviderForStoredLiteralCredential(providerId: string, selector: AuthCredentialSelector): boolean {

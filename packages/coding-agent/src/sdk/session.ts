@@ -2493,14 +2493,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// An opt-in resume holds a registry reservation from saved-model cleanup through
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.
-		let savedModelRestoreReserved = false;
+		let revalidateOnLateRestore = false;
 		const beginSavedModelRestore = async (): Promise<void> => {
 			releaseSavedModelRestore = await modelRegistry.reserveSavedModelRestore(credentialSessionId);
-			savedModelRestoreReserved = true;
 			const providers = new Set(defaultModelEntries.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
-				if (provider) await modelRegistry.invalidateUnscopedSavedModels(provider, credentialSessionId);
+				if (!provider) continue;
+				const removed = await modelRegistry.invalidateUnscopedSavedModels(provider, credentialSessionId);
+				// Extension loading may have replaced even the usable same-provider fallback.
+				if (revalidateOnLateRestore && removed) {
+					await refreshMissingQualifiedModelProviders(
+						defaultModelEntries.filter(entry => parseModelString(entry)?.provider === provider),
+						modelRegistry,
+						credentialSessionId,
+					);
+				}
 			}
+			revalidateOnLateRestore = true;
 		};
 		const endSavedModelRestore = (): void => {
 			releaseSavedModelRestore?.();
@@ -4833,7 +4842,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// catalog before retaining a durable runtime fallback.
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
-			if (savedModelRestoreReserved) await beginSavedModelRestore();
+			if (revalidateOnLateRestore) await beginSavedModelRestore();
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 				modelRegistry,
