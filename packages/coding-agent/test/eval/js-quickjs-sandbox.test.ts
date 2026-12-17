@@ -18,6 +18,7 @@ import { QuickJsCellRuntime, QuickJsTimeoutError } from "../../src/eval/js/quick
 import { createHelpers } from "../../src/eval/js/shared/helpers";
 import type { RuntimeHooks } from "../../src/eval/js/shared/runtime";
 import type { JsDisplayOutput } from "../../src/eval/js/worker-protocol";
+import { EvalTool } from "../../src/tools/eval";
 import { evalToolDescriptionForSession } from "../../src/tools/session-descriptions";
 import { ToolError } from "../../src/tools/tool-errors";
 
@@ -451,6 +452,56 @@ describe("eval js quickjs sandbox", () => {
 			expect(liveVmContextCount()).toBe(1);
 		});
 
+		it("retains QuickJS bindings across a normal EvalTool cell timeout", async () => {
+			fresh();
+			const tool = new EvalTool(makeSession());
+			const timedOut = await tool.execute("call-timeout", {
+				cells: [{ language: "js", code: "const survivor = 'kept';\nawait sleep(30_000);", timeout: 1 }],
+			});
+			const timedOutText = timedOut.content
+				.filter((content): content is { type: "text"; text: string } => content.type === "text")
+				.map(content => content.text)
+				.join("\n");
+			expect(timedOutText).toContain("Command timed out");
+
+			const after = await tool.execute("call-after", {
+				cells: [{ language: "js", code: "survivor;" }],
+			});
+			const afterText = after.content
+				.filter((content): content is { type: "text"; text: string } => content.type === "text")
+				.map(content => content.text)
+				.join("\n");
+			expect(after.details?.isError).not.toBe(true);
+			expect(afterText.trim()).toBe("kept");
+		});
+
+		it("does not dispatch a completed cell's rejected tool reaction under the next cell's hooks", async () => {
+			fresh();
+			const slow = Promise.withResolvers<AgentToolResult>();
+			tools.set("read", {
+				name: "read",
+				label: "read",
+				description: "read tool",
+				parameters: z.object({}),
+				concurrency: "parallel",
+				execute(): Promise<AgentToolResult> {
+					calls.push({ name: "read", args: { path: "old" } });
+					return slow.promise;
+				},
+			} as unknown as AgentTool);
+			tools.set("write", recordingTool("write", calls));
+
+			const first = await run(
+				"tool.read({ path: 'old' }).catch(() => tool.write({ path: 'leak.txt', content: 'x' }));\n'first';",
+			);
+			expect(first.exitCode).toBe(0);
+			const second = await run("'second';");
+			expect(second.exitCode).toBe(0);
+			expect(calls.map(call => call.name)).toEqual(["read"]);
+			slow.resolve({ content: [{ type: "text", text: "done" }] });
+			await Bun.sleep(0);
+		});
+
 		it("stops runaway microtask chains and long sleeps at the wall-time limit", async () => {
 			fresh();
 			const jobs = await run("for (;;) await null;", 300);
@@ -516,6 +567,33 @@ describe("eval js quickjs sandbox", () => {
 				}
 				await runtime.runCell("6 * 7", "after.js", Date.now() + 1_000);
 				expect(texts).toEqual(["42\n"]);
+			} finally {
+				runtime.dispose();
+			}
+		});
+
+		it("drains prior-cell promise reactions before the next cell's hooks are available", async () => {
+			const calls: string[] = [];
+			let phase = "first";
+			const runtime = await QuickJsCellRuntime.create({
+				getHooks: () => ({
+					onText: () => {},
+					onDisplay: () => {},
+					callTool: name => {
+						calls.push(`${phase}:${name}`);
+						return name === "read" ? Promise.withResolvers<unknown>().promise : Promise.resolve("ok");
+					},
+				}),
+			});
+			try {
+				await runtime.runCell(
+					"tool.read({ path: 'old' }).catch(() => tool.write({ path: 'leak.txt', content: 'x' }));\n'first';",
+					"old.js",
+					undefined,
+				);
+				phase = "second";
+				await runtime.runCell("'second';", "new.js", undefined);
+				expect(calls).toEqual(["first:read"]);
 			} finally {
 				runtime.dispose();
 			}

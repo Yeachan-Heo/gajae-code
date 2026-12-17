@@ -40,6 +40,8 @@ export const QUICKJS_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
  * the host thread's stack (1 MiB already overflows a Bun worker thread first).
  */
 const QUICKJS_MAX_STACK_BYTES = 512 * 1024;
+/** Cap for draining a finished cell's queued guest reactions with host calls disabled. */
+const BOUNDARY_DRAIN_TIMEOUT_MS = 250;
 
 /** Pure helpers the guest may run on the host; they take and return plain data only. */
 const PURE_HELPERS = new Set(["sortText", "uniqText", "counter"] as const);
@@ -96,6 +98,8 @@ export class QuickJsCellRuntime {
 	#getHooks: () => RuntimeHooks | null;
 	#helpers: HelperBundle;
 	#deadline = Number.POSITIVE_INFINITY;
+	/** Host bridge calls are only allowed while a cell is actively running. */
+	#cellOpen = false;
 	/**
 	 * Set once the interrupt handler stops guest code for the current cell. An interrupt that
 	 * lands inside a promise job can be swallowed by the job and leave the cell promise pending
@@ -158,6 +162,7 @@ export class QuickJsCellRuntime {
 		this.#interrupted = false;
 		this.#clearFinal();
 		const cellToken = ++this.#cellToken;
+		this.#cellOpen = true;
 		try {
 			const wrapped = wrapCode(code, { finalExpressionToken: cellToken });
 			const evaluated = this.#context.evalCode(wrapped.source, filename, { type: "global" });
@@ -190,10 +195,14 @@ export class QuickJsCellRuntime {
 				`QuickJS runtime failed: ${errorMessage(error)}. The JS context was discarded; the next cell starts a fresh sandbox.`,
 			);
 		} finally {
+			this.#cellOpen = false;
 			if (this.#alive) {
 				this.#rejectPending();
-				this.#clearFinal();
-				this.#releaseHostErrors();
+				this.#drainBoundaryJobs();
+				if (this.#alive) {
+					this.#clearFinal();
+					this.#releaseHostErrors();
+				}
 			}
 			this.#deadline = Number.POSITIVE_INFINITY;
 		}
@@ -207,6 +216,7 @@ export class QuickJsCellRuntime {
 	dispose(): void {
 		if (!this.#alive) return;
 		this.#alive = false;
+		this.#cellOpen = false;
 		this.#wake?.resolve();
 		try {
 			for (const handle of this.#inflight) if (handle.alive) handle.dispose();
@@ -300,6 +310,7 @@ export class QuickJsCellRuntime {
 	}
 
 	#requireHooks(): RuntimeHooks {
+		if (!this.#cellOpen) throw new ToolError("Host calls are only valid inside an active run");
 		const hooks = this.#getHooks();
 		if (!hooks) throw new ToolError("Host calls are only valid inside an active run");
 		return hooks;
@@ -412,6 +423,39 @@ export class QuickJsCellRuntime {
 	#drainJobs(): void {
 		const result = this.#runtime.executePendingJobs(-1);
 		if (result.error) throw this.#takeGuestError(result.error);
+	}
+
+	/**
+	 * Run guest jobs queued when the cell ends (reactions to rejected bridge promises) while
+	 * host bridge calls are disabled, so a continuation from a completed cell cannot observe
+	 * the next cell's hooks. A pathological continuation chain still has a short bounded drain
+	 * window; if it does not settle, discard the runtime so no stale jobs survive the boundary.
+	 */
+	#drainBoundaryJobs(): void {
+		const savedDeadline = this.#deadline;
+		const savedInterrupted = this.#interrupted;
+		this.#deadline = Date.now() + BOUNDARY_DRAIN_TIMEOUT_MS;
+		this.#interrupted = false;
+		try {
+			const result = this.#runtime.executePendingJobs(-1);
+			if (result.error) {
+				result.error.dispose();
+				this.#discardAfterBoundaryFailure();
+			}
+		} catch {
+			this.#discardAfterBoundaryFailure();
+		} finally {
+			this.#deadline = savedDeadline;
+			this.#interrupted = savedInterrupted;
+		}
+	}
+
+	#discardAfterBoundaryFailure(): void {
+		try {
+			this.dispose();
+		} catch {
+			// dispose() invalidates the runtime before disposing handles; drop any cleanup failure.
+		}
 	}
 
 	/** Drive pending jobs until `handle` settles; takes ownership of `handle`. */
