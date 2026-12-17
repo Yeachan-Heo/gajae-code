@@ -52,7 +52,7 @@ export function ErrorBanner({ children }: { children: ReactNode }) {
 		</div>
 	);
 }
-const statuses = {
+export const sessionStatusLabels = {
 	idle: () => t("support.statusIdle"),
 	done: () => t("support.statusDone"),
 	running: () => t("support.statusRunning"),
@@ -86,7 +86,7 @@ export function SessionRow({
 }) {
 	const StatusIcon = statusIcons[session.status];
 	const connection = connectionMarkLabel(session);
-	const name = `${session.title} · ${statuses[session.status]()}${connection ? ` · ${connection}` : ""}`;
+	const name = `${session.title} · ${sessionStatusLabels[session.status]()}${connection ? ` · ${connection}` : ""}`;
 	const actions = t("shell.conversationMenuFor", { title: session.title });
 	return (
 		<div className={`session-row ${selected ? "selected" : ""}`}>
@@ -105,9 +105,9 @@ export function SessionRow({
 				}}
 			>
 				{/* One line: the state is a coloured indicator beside the name, not a second row. */}
-				<span className={`session-state ${session.status}`} title={statuses[session.status]()}>
+				<span className={`session-state ${session.status}`} title={sessionStatusLabels[session.status]()}>
 					<StatusIcon aria-hidden="true" />
-					<span className="sr-only">{statuses[session.status]()}</span>
+					<span className="sr-only">{sessionStatusLabels[session.status]()}</span>
 				</span>
 				<span className="session-title">{session.title}</span>
 				{session.starred && <Star className="session-star" size={13} aria-hidden="true" />}

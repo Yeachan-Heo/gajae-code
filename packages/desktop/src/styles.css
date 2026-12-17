@@ -210,9 +210,9 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .todo-task.completed > svg { color: var(--status-done); }
 .todo-task.in_progress > svg { color: var(--accent); }
 .todo-task.abandoned { color: var(--muted); }
-.goal-strip { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
+.goal-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; }
 .goal-status { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 0.75rem; color: var(--muted); }
-.goal-objective { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8125rem; }
+.goal-objective { order: 1; flex: 1 0 100%; min-width: 0; white-space: pre-wrap; word-break: keep-all; overflow-wrap: anywhere; font-size: 0.8125rem; }
 .goal-action { margin-left: auto; padding: 6px; border: 0; background: transparent; color: var(--muted); }
 .goal-action + .goal-action { margin-left: 0; }
 .goal-action:hover:not(:disabled) { color: var(--accent); background: var(--surface-2); }

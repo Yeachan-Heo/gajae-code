@@ -1630,7 +1630,9 @@ suite("mounted Session work", () => {
 			expect(await page.$eval(toggle, element => ({ text: element.textContent?.trim(), expanded: element.getAttribute("aria-expanded"), icon: !!element.querySelector("svg") }))).toEqual({ text: "", expanded: "false", icon: true });
 			expect(await page.$(".session-work-card")).toBeNull();
 			await page.evaluate(activity => window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 100, activity } }), workActivity("a"));
-			await page.waitForFunction(() => document.querySelector(".session-work-card .activity-entry h4")?.textContent === "task-a");
+			await page.waitForFunction(() => document.querySelector(".session-work-card .activity-details dd")?.textContent === "task-a");
+			expect(await page.$eval(".session-work-card .activity-entry h4", el => el.textContent)).toBe("Agent task 1");
+			expect(await page.$eval(".session-work-card .activity-details", el => el.hasAttribute("open"))).toBe(false);
 			expect(await page.$$eval(".session-work-card button", buttons => buttons.some(button => /refresh/i.test(`${button.textContent} ${button.getAttribute("aria-label") ?? ""}`)))).toBe(false);
 			const bounds = await page.evaluate(() => {
 				const card = document.querySelector(".session-work-card")!.getBoundingClientRect();
@@ -1645,7 +1647,7 @@ suite("mounted Session work", () => {
 			const updated = workActivity("a");
 			if (updated.available) updated.tasks[0]!.id = "task-a-updated";
 			await page.evaluate(activity => { window.fixture.setActivity("a", activity); window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 101, activity } }); }, updated);
-			await page.waitForFunction(() => document.querySelector(".session-work-card .activity-entry h4")?.textContent === "task-a-updated");
+			await page.waitForFunction(() => document.querySelector(".session-work-card .activity-details dd")?.textContent === "task-a-updated");
 			expect(await page.$eval(toggle, el => el.getAttribute("aria-expanded"))).toBe("true");
 			expect(await page.$$eval(".session-work-body .activity-actions button", buttons => buttons.map(button => button.textContent))).toEqual(["View details", "Cancel"]);
 			expect(await page.$('.session-work-header button')).toBeNull();
@@ -1654,10 +1656,10 @@ suite("mounted Session work", () => {
 			await page.evaluate(activity => window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 102, activity } }), updated);
 			expect(await page.$(".session-work-card")).toBeNull();
 			await select(page, 1);
-			await page.waitForFunction(() => document.querySelector(".session-work-body .activity-entry h4")?.textContent === "task-b");
+			await page.waitForFunction(() => document.querySelector(".session-work-body .activity-details dd")?.textContent === "task-b");
 			expect(await page.$eval(".session-work-body", el => el.textContent)).not.toContain("task-a");
 			await page.evaluate(activity => window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 103, activity } }), workActivity("a"));
-			expect(await page.$eval(".session-work-body .activity-entry h4", el => el.textContent)).toBe("task-b");
+			expect(await page.$eval(".session-work-body .activity-details dd", el => el.textContent)).toBe("task-b");
 			await select(page);
 			expect(await page.$(".session-work-card")).toBeNull();
 			expect(await page.$eval(toggle, el => el.getAttribute("aria-expanded"))).toBe("false");
@@ -2742,6 +2744,8 @@ suite("mounted composer delivery recovery", () => {
 			}));
 			expect(goal.status).toBe("Active goal");
 			expect(goal.objective).toBe("Ship the desktop parity work");
+			expect(await page.$eval(".goal-objective", el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true);
+			expect(await page.$eval(".toolbar-title small", el => el.textContent)).toContain("Working");
 			expect(goal.actions).toEqual(["Pause goal", "Complete goal", "Drop goal"]);
 			// A running turn owns the session, so the actions are disabled instead of failing silently.
 			const busyDisabled = await page.evaluate(() =>

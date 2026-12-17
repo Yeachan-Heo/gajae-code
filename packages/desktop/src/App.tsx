@@ -100,6 +100,7 @@ import {
 	type PromptControls,
 	QuestionCard,
 	SessionRow,
+	sessionStatusLabels,
 	SettingField,
 } from "./components";
 import { restoreAttachments, restoreDraft, restoreDraftInOrder } from "./composer-draft";
@@ -3329,7 +3330,12 @@ export default function App() {
 				<UpdatesNotification updates={updates} />
 				<header className="toolbar">
 					<div className="toolbar-title">
-						{project && <small>{project.name}</small>}
+						{project && (
+							<small>
+								{project.name}
+								{session && ` · ${sessionStatusLabels[session.status]()}`}
+							</small>
+						)}
 						<h1>{session?.title || t("shell.startInProject")}</h1>
 						{session && <SessionConnectionBadge session={session} />}
 					</div>
