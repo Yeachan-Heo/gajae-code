@@ -124,6 +124,14 @@ export interface WindowsPosixMounts {
 	directMounts: { mount: string; root: string }[];
 	/** Configured mount points whose Windows target could not be determined. */
 	unverifiedMounts?: string[];
+	/** Whether an explicit fstab cygdrive entry overrides built-in drive-prefix shorthand. */
+	cygdriveConfigured?: boolean;
+	/** Windows root configured by a POSIX `/` fstab mount. */
+	root?: string;
+	/** The POSIX `/` mount target could not be mapped. */
+	rootUnverified?: boolean;
+	/** Some mount configuration could not be decoded safely. */
+	configurationUnverified?: boolean;
 }
 
 interface Context {
@@ -138,6 +146,8 @@ interface Context {
 	windowsShellConfigured: boolean;
 	/** Verified mount configuration for a Windows POSIX shell. */
 	posixMounts?: WindowsPosixMounts;
+	/** Environment used to select the active mount configuration. */
+	guardEnv?: Record<string, string | undefined>;
 	darwin: boolean;
 	linux: boolean;
 	realpath: boolean;
@@ -1129,49 +1139,110 @@ function normalizePosixMount(point: string): string | undefined {
 	return normalized === "" ? "/" : normalized;
 }
 
+function windowsDriveMountRoot(device: string): string {
+	let root = device.replace(/\//gu, "\\");
+	if (!root.endsWith("\\")) root += "\\";
+	return root;
+}
+
+/** Decode the octal escapes Cygwin/MSYS fstab uses for whitespace and separators. */
+function decodeCygwinFstabField(field: string): string | undefined {
+	let decoded = "";
+	for (let index = 0; index < field.length; index += 1) {
+		const char = field[index]!;
+		if (char !== "\\") {
+			decoded += char;
+			continue;
+		}
+		const octal = field.slice(index + 1, index + 4);
+		if (!/^[0-7]{3}$/u.test(octal)) return undefined;
+		const code = Number.parseInt(octal, 8);
+		if (code === 0) return undefined;
+		decoded += String.fromCharCode(code);
+		index += 3;
+	}
+	return decoded;
+}
+
 function parseMountLines(lines: Iterable<string>): WindowsPosixMounts {
-	const prefixes = ["/cygdrive"];
+	const prefixes: string[] = [];
+	let cygdriveConfigured = false;
+	let root: string | undefined;
+	let rootUnverified = false;
+	let configurationUnverified = false;
 	const directByMount = new Map<string, string>();
 	const unverified = new Set<string>();
-	const addDirect = (mount: string, root: string | undefined) => {
+	const addRoot = (candidate: string | undefined) => {
+		if (!candidate) {
+			rootUnverified = true;
+			return;
+		}
+		if (root && root.toLowerCase() !== candidate.toLowerCase()) {
+			rootUnverified = true;
+			return;
+		}
+		root = candidate;
+	};
+	const addDirect = (mount: string, mountRoot: string | undefined) => {
 		if (mount === "/" || unverified.has(mount)) return;
 		const existing = directByMount.get(mount);
-		if (!root || (existing && existing.toLowerCase() !== root.toLowerCase())) {
+		if (!mountRoot || (existing && existing.toLowerCase() !== mountRoot.toLowerCase())) {
 			directByMount.delete(mount);
 			unverified.add(mount);
 			return;
 		}
-		directByMount.set(mount, root);
+		directByMount.set(mount, mountRoot);
 	};
 	for (const raw of lines) {
 		const line = raw.replace(/#.*/u, "").trim();
 		if (!line) continue;
-		const [device, mountField, fstype] = line.split(/\s+/u);
-		if (!device || !mountField) continue;
-		const mount = normalizePosixMount(mountField);
-		if (!mount) continue;
-		if (fstype?.toLowerCase().startsWith("cygdrive")) {
-			if (mount !== "/") prefixes.push(mount);
+		const [rawDevice, rawMountField, fstype] = line.split(/\s+/u);
+		if (!rawDevice || !rawMountField) continue;
+		const mountField = rawMountField.includes("\\") ? decodeCygwinFstabField(rawMountField) : rawMountField;
+		if (mountField === undefined) {
+			configurationUnverified = true;
 			continue;
 		}
-		if (mount === "/") continue;
-		if (/^[A-Za-z]:(?:[\\/]|$)/u.test(device)) {
-			let root = device.replace(/\//gu, "\\");
-			if (!root.endsWith("\\")) root += "\\";
-			addDirect(mount, root);
+		const mount = normalizePosixMount(mountField);
+		if (!mount) continue;
+		const device = rawDevice.includes("\\") ? decodeCygwinFstabField(rawDevice) : rawDevice;
+		if (fstype?.toLowerCase().startsWith("cygdrive")) {
+			if (device === undefined) {
+				configurationUnverified = true;
+				continue;
+			}
+			cygdriveConfigured = true;
+			prefixes.push(mount);
+			continue;
+		}
+		if (mount === "/") {
+			if (device !== undefined && /^[A-Za-z]:(?:[\\/]|$)/u.test(device)) {
+				addRoot(windowsDriveMountRoot(device));
+			} else {
+				addRoot(undefined);
+			}
+			continue;
+		}
+		if (device !== undefined && /^[A-Za-z]:(?:[\\/]|$)/u.test(device)) {
+			addDirect(mount, windowsDriveMountRoot(device));
 		} else {
 			addDirect(mount, undefined);
 		}
 	}
 	const byMountLength = (left: string, right: string) =>
 		posixSegments(right).length - posixSegments(left).length || right.length - left.length;
-	return {
-		cygdrivePrefixes: [...new Set(prefixes)].sort(byMountLength),
+	const parsed: WindowsPosixMounts = {
+		cygdrivePrefixes: (cygdriveConfigured ? [...new Set(prefixes)] : ["/cygdrive"]).sort(byMountLength),
 		directMounts: [...directByMount]
-			.map(([mount, root]) => ({ mount, root }))
+			.map(([mount, mountRoot]) => ({ mount, root: mountRoot }))
 			.sort((left, right) => byMountLength(left.mount, right.mount)),
 		unverifiedMounts: [...unverified].sort(byMountLength),
 	};
+	if (cygdriveConfigured) parsed.cygdriveConfigured = true;
+	if (root) parsed.root = root;
+	if (rootUnverified) parsed.rootUnverified = true;
+	if (configurationUnverified) parsed.configurationUnverified = true;
+	return parsed;
 }
 
 /** Parse Cygwin/MSYS fstab lines without touching the filesystem. */
@@ -1179,24 +1250,64 @@ export function parseWindowsPosixMounts(lines: Iterable<string>): WindowsPosixMo
 	return parseMountLines(lines);
 }
 
-function loadWindowsPosixMounts(posixRoot: string, pathApi: typeof path.win32): WindowsPosixMounts {
+export interface WindowsPosixMountLoadOptions {
+	/** Environment used to select the active Cygwin user's fstab.d entry. */
+	env?: Record<string, string | undefined>;
+}
+
+function activeCygwinIdentity(env: Record<string, string | undefined> | undefined): string | undefined {
+	if (!env) return undefined;
+	for (const key of ["USER", "LOGNAME", "USERNAME"]) {
+		const value = env[key];
+		if (!value) continue;
+		const trimmed = value.trim();
+		if (!trimmed || trimmed === "." || trimmed === ".." || /[\\/]/u.test(trimmed)) continue;
+		return trimmed;
+	}
+	return undefined;
+}
+
+export function loadWindowsPosixMounts(
+	posixRoot: string,
+	pathApi: Pick<typeof path.win32, "join">,
+	options: WindowsPosixMountLoadOptions = {},
+): WindowsPosixMounts {
 	const lines: string[] = [];
-	const readMountFile = (file: string) => {
+	let configurationUnverified = false;
+	const readMountFile = (file: string, required = false) => {
 		try {
 			lines.push(...fs.readFileSync(file, "utf8").split(/\r?\n/u));
-		} catch {
-			// That mount-configuration file is unavailable.
+			return true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (required || (code !== "ENOENT" && code !== "ENOTDIR")) configurationUnverified = true;
+			return false;
 		}
 	};
 	const etc = pathApi.join(posixRoot, "etc");
 	readMountFile(pathApi.join(etc, "fstab"));
 	try {
 		const fstabDir = pathApi.join(etc, "fstab.d");
-		for (const entry of fs.readdirSync(fstabDir)) readMountFile(pathApi.join(fstabDir, entry));
-	} catch {
-		// Mount configuration is unavailable; only built-in prefixes are verified.
+		const entries = fs.readdirSync(fstabDir);
+		if (entries.length > 0) {
+			const identity = activeCygwinIdentity(options.env);
+			if (!identity) {
+				configurationUnverified = true;
+			} else {
+				const exact = entries.filter(entry => entry === identity);
+				const matches =
+					exact.length > 0 ? exact : entries.filter(entry => entry.toLowerCase() === identity.toLowerCase());
+				if (matches.length > 1) configurationUnverified = true;
+				else if (matches.length === 1) readMountFile(pathApi.join(fstabDir, matches[0]!), true);
+			}
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== "ENOENT" && code !== "ENOTDIR") configurationUnverified = true;
 	}
-	return parseMountLines(lines);
+	const parsed = parseMountLines(lines);
+	if (configurationUnverified) parsed.configurationUnverified = true;
+	return parsed;
 }
 
 function posixSegments(target: string): string[] {
@@ -1236,11 +1347,14 @@ function resolveWindowsPosixMount(parts: string[], index: number, ctx: Context):
 	for (const mount of ctx.posixMounts?.unverifiedMounts ?? []) consider(mount, undefined);
 
 	let shorthand: { root: string; consumed: number; prefixLength: number } | undefined;
+	const mounts = ctx.posixMounts;
+	const prefixes = mounts?.cygdrivePrefixes ?? ["/cygdrive"];
 	const part = parts[index];
-	if (part && /^[A-Za-z]$/u.test(part)) {
+	const bareDriveAllowed = !mounts?.cygdriveConfigured || prefixes.includes("/");
+	if (bareDriveAllowed && part && /^[A-Za-z]$/u.test(part)) {
 		shorthand = { root: `${part.toUpperCase()}:\\`, consumed: 1, prefixLength: 0 };
 	}
-	for (const prefix of ctx.posixMounts?.cygdrivePrefixes ?? ["/cygdrive"]) {
+	for (const prefix of prefixes) {
 		const segments = posixSegments(prefix);
 		if (!segments.length || !matchesSegments(parts, index, segments)) continue;
 		if (shorthand && shorthand.prefixLength >= segments.length) continue;
@@ -1288,6 +1402,10 @@ const POSIX_MAPPING_PROBLEM = "the shell's POSIX mount mapping for this Windows 
 
 function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | { problem: string } {
 	const posixRoot = ctx.posixRoot!;
+	if (ctx.posixMounts?.rootUnverified || ctx.posixMounts?.configurationUnverified) {
+		return { problem: POSIX_MAPPING_PROBLEM };
+	}
+	const mappingRoot = ctx.posixMounts?.root ?? posixRoot;
 	const hasGlob = /[?[*]/u.test(target);
 	const parts = target
 		.slice(1)
@@ -1295,7 +1413,7 @@ function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | {
 		.filter(part => part !== "" && part !== ".");
 	const posixParts: string[] = [];
 	const mountFrames: { posixLength: number; root: string }[] = [];
-	let current = posixRoot;
+	let current = mappingRoot;
 	for (let index = 0; index < parts.length; index += 1) {
 		const part = parts[index]!;
 		if (part === "..") {
@@ -1314,7 +1432,7 @@ function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | {
 							? outer.root
 							: ctx.pathApi.join(outer.root, ...posixParts.slice(outer.posixLength));
 				} else {
-					current = ctx.pathApi.join(posixRoot, ...posixParts);
+					current = ctx.pathApi.join(mappingRoot, ...posixParts);
 				}
 				continue;
 			}
@@ -1517,7 +1635,7 @@ function contextForWindowsPosixRoot(ctx: Context, root: string): Context {
 	return {
 		...ctx,
 		posixRoot,
-		posixMounts: ctx.posixMounts ?? loadWindowsPosixMounts(posixRoot, path.win32),
+		posixMounts: ctx.posixMounts ?? loadWindowsPosixMounts(posixRoot, path.win32, { env: ctx.guardEnv }),
 		targets,
 	};
 }
@@ -1592,6 +1710,7 @@ function protectedTargets(cwd: string, homes: Set<string>, sessionRoot: string |
 	const { pathApi } = ctx;
 	for (const form of canonical(cwd, ctx)) add(pathApi.parse(form).root, "the filesystem root");
 	if (ctx.posixRoot) add(ctx.posixRoot, "the shell's POSIX root");
+	if (ctx.posixMounts?.root) add(ctx.posixMounts.root, "the shell's POSIX root");
 	for (const home of homes) {
 		for (const form of canonical(home, ctx)) add(form, "the home directory");
 	}
@@ -1627,6 +1746,9 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 			if (hit) return hit;
 		}
 	}
+	// A final `.` resolves the preceding component as a directory just like a
+	// trailing separator. For `link/.`, the OS follows `link` and deletes the
+	// linked directory's contents instead of unlinking `link`.
 	const parent = pathApi.dirname(resolved);
 	// `rm -r link` removes a symlink, not what it points to, so only the parent directory is resolved.
 	const forms =
@@ -1655,7 +1777,8 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 	// only unlinks. Follow that effective target before allowing the delete.
 	const trailingSeparator =
 		target.length > root.length && (ctx.windows ? /[\\/]$/u.test(target) : target.endsWith("/"));
-	if (trailingSeparator) {
+	const finalDot = parts.at(-1) === ".";
+	if (trailingSeparator || finalDot) {
 		if (!ctx.realpath) return `its trailing-slash target cannot be verified (${resolved})`;
 		try {
 			const effective = fs.realpathSync(resolved);
@@ -1770,6 +1893,87 @@ interface Simple {
 function executable(program: string, ctx: Context): string {
 	const base = ctx.pathApi.basename(program);
 	return ctx.windows ? base.toLowerCase().replace(/\.exe$/u, "") : base;
+}
+
+interface ExecutableIdentity {
+	base: string;
+	pathQualified: boolean;
+	unresolved: boolean;
+}
+
+function executablePathQualified(program: string, ctx: Context): boolean {
+	return /[\\/]/u.test(program) || (ctx.windows && /^[A-Za-z]:/u.test(program));
+}
+
+function executableCandidates(program: string, state: State, ctx: Context): string[] | undefined {
+	const { pathApi } = ctx;
+	if (executablePathQualified(program, ctx)) {
+		if (pathApi.isAbsolute(program)) return [program];
+		if (state.cwdUnknown || state.cwds.length === 0) return undefined;
+		return state.cwds.map(cwd => pathApi.resolve(cwd, program));
+	}
+	const pathValue = pathVariableValue(state);
+	if (!pathValue.known || pathValue.text === undefined) return undefined;
+	const names = ctx.windows ? windowsExecutableNames(program) : [program];
+	const directories: string[] = [];
+	for (const rawEntry of pathValue.text.split(ctx.windows ? ";" : ":")) {
+		const entry = ctx.windows ? rawEntry.trim().replace(/^"|"$/gu, "") : rawEntry;
+		if (!entry) {
+			if (state.cwdUnknown || state.cwds.length === 0) return undefined;
+			directories.push(...state.cwds);
+			continue;
+		}
+		if (pathApi.isAbsolute(entry)) {
+			directories.push(entry);
+			continue;
+		}
+		if (state.cwdUnknown || state.cwds.length === 0) return undefined;
+		for (const cwd of state.cwds) directories.push(pathApi.resolve(cwd, entry));
+	}
+	const candidates: string[] = [];
+	for (const directory of directories) {
+		for (const name of names) candidates.push(pathApi.join(directory, name));
+	}
+	return candidates;
+}
+
+/** Resolve an executable's symlink identity before destructive dispatch. */
+function resolveExecutableIdentity(program: string, state: State, ctx: Context): ExecutableIdentity {
+	const lexical = executable(program, ctx);
+	const pathQualified = executablePathQualified(program, ctx);
+	if (!ctx.realpath) return { base: lexical, pathQualified, unresolved: false };
+	const candidates = executableCandidates(program, state, ctx);
+	if (!candidates) return { base: lexical, pathQualified, unresolved: true };
+	for (const candidate of candidates) {
+		try {
+			const stat = fs.statSync(candidate);
+			if (!stat.isFile()) continue;
+			const real = fs.realpathSync(candidate);
+			return { base: executable(real, ctx), pathQualified, unresolved: false };
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") continue;
+			return { base: lexical, pathQualified, unresolved: true };
+		}
+	}
+	return { base: lexical, pathQualified, unresolved: true };
+}
+
+function argumentsMayRequestRecursiveDeletion(args: Word[], state: State, ctx: Context): boolean {
+	for (const arg of args) {
+		const text = textOf(arg, state, ctx);
+		if (text === undefined) return true;
+		if (text === "-delete") return true;
+		if (text.startsWith("--") && text.length > 2 && "--recursive".startsWith(text)) return true;
+		if (text.startsWith("-") && !text.startsWith("--") && /[rR]/u.test(text.slice(1))) return true;
+	}
+	return false;
+}
+
+function unverifiedExecutableAlias(identity: ExecutableIdentity, args: Word[], state: State, ctx: Context): boolean {
+	if (!identity.unresolved) return false;
+	if (!argumentsMayRequestRecursiveDeletion(args, state, ctx)) return false;
+	return identity.pathQualified || ctx.linksMayChange;
 }
 
 /** A command word with an unquoted glob is expanded by the shell before dispatch. */
@@ -1943,12 +2147,22 @@ function recursiveRmOperandsFromExpansions(expansions: Expansion[]): Expansion[]
 }
 
 /** Check fixed action operands as well as the traversal supplying `{}`. */
-function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
+function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0): Expansion[] | undefined {
+	if (depth > MAX_DEPTH) return [unknown()];
 	const texts = args.map(arg => textOf(arg, state, ctx));
 	// Unknown argv can introduce an action or change the traversal roots.
 	if (texts.includes(undefined)) return [unknown()];
 	let deletes = texts.includes("-delete");
 	const fixed: Expansion[] = [];
+	const addOperands = (operands: Expansion[], changesDirectory: boolean): boolean => {
+		for (const operand of operands) {
+			const { text } = operand;
+			if (text === "{}") continue;
+			if (!text || text.includes("{}") || (changesDirectory && !ctx.pathApi.isAbsolute(text))) return false;
+			fixed.push(operand);
+		}
+		return true;
+	};
 	for (let index = 0; index < texts.length; index += 1) {
 		if (!["-exec", "-execdir", "-ok", "-okdir"].includes(texts[index] ?? "")) continue;
 		const changesDirectory = texts[index]!.endsWith("dir");
@@ -1959,22 +2173,43 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context): Expansion
 		if (action.splitString || action.chdirs.length) return [unknown()];
 		const [program, ...rest] = action.words;
 		const name = textOf(program, state, ctx);
+		if (name === undefined || commandWordGlobbed(program, state, ctx) || name === "{}") return [unknown()];
+		const identity = resolveExecutableIdentity(name, action.child, ctx);
+		const actionBase = identity.base;
+		if (SHELLS.has(actionBase)) return [unknown()];
 		if (
-			name === undefined ||
-			commandWordGlobbed(program, state, ctx) ||
-			SHELLS.has(executable(name, ctx)) ||
-			name === "{}"
-		)
+			actionBase !== "rm" &&
+			actionBase !== "find" &&
+			unverifiedExecutableAlias(identity, rest, action.child, ctx)
+		) {
 			return [unknown()];
-		if (executable(name, ctx) !== "rm") continue;
-		const operands = recursiveRmOperands(rest, state, ctx);
-		if (!operands) continue;
-		deletes = true;
-		for (const operand of operands) {
-			const { text } = operand;
-			if (text === "{}") continue;
-			if (!text || text.includes("{}") || (changesDirectory && !ctx.pathApi.isAbsolute(text))) return [unknown()];
-			fixed.push(operand);
+		}
+		if (actionBase === "rm") {
+			const operands = recursiveRmOperands(rest, action.child, ctx);
+			if (!operands) continue;
+			deletes = true;
+			if (!addOperands(operands, changesDirectory)) return [unknown()];
+			continue;
+		}
+		if (actionBase === "find") {
+			const operands = findDeleteOperands(rest, action.child, ctx, depth + 1);
+			if (!operands) continue;
+			deletes = true;
+			if (!addOperands(operands, changesDirectory)) return [unknown()];
+			continue;
+		}
+		if (actionBase === "xargs") {
+			const parsed = parseXargsOptions(rest, action.child, ctx);
+			if (parsed.error) return [unknown()];
+			const inner = unwrapWords(rest.slice(parsed.index), action.child, ctx);
+			if (inner.error || inner.splitString || inner.chdirs.length) return [unknown()];
+			const [innerName] = inner.words;
+			if (!innerName) continue;
+			if (commandWordGlobbed(innerName, action.child, ctx)) return [unknown()];
+			const innerText = textOf(innerName, action.child, ctx);
+			if (innerText === undefined) return [unknown()];
+			const innerBase = resolveExecutableIdentity(innerText, inner.child, ctx).base;
+			if (innerBase === "rm" || innerBase === "find" || SHELLS.has(innerBase)) return [unknown()];
 		}
 	}
 	return deletes ? [...fixed, ...startPaths(args, state, ctx)] : undefined;
@@ -1997,7 +2232,7 @@ function findDeletionActionPrograms(
 		if (action.splitString || action.chdirs.length) continue;
 		const [program] = action.words;
 		const name = program ? textOf(program, state, ctx) : undefined;
-		if (name && executable(name, ctx) === "rm") {
+		if (name && resolveExecutableIdentity(name, action.child, ctx).base === "rm") {
 			programs.push({ program: name, state: overlayStateDelta(baseState, action.child, state) });
 		}
 	}
@@ -2017,9 +2252,10 @@ function findActionsMayChangeLinks(args: Word[], state: State, baseState: State,
 		const [program, ...rest] = action.words;
 		const name = program ? textOf(program, state, ctx) : undefined;
 		if (!name || commandWordGlobbed(program, state, ctx)) return true;
-		const base = executable(name, ctx);
+		const base = resolveExecutableIdentity(name, action.child, ctx).base;
 		if (SHELLS.has(base)) return true;
 		const actionState = overlayStateDelta(baseState, action.child, state);
+		if (base === "find" && findActionsMayChangeLinks(rest, action.child, actionState, ctx)) return true;
 		if (commandMayChangeLinks(base, rest, actionState, ctx)) return true;
 	}
 	return false;
@@ -2250,7 +2486,7 @@ function unwrapWords(
 			index += 1;
 			continue;
 		}
-		const name = text === undefined ? undefined : executable(text, ctx);
+		const name = text === undefined ? undefined : resolveExecutableIdentity(text, state, ctx).base;
 		if (name === undefined || !WRAPPERS.has(name)) break;
 		// sudo -H, login mode or site policy can replace HOME for the child.
 		// The invoking shell still expands sudo's own argv against its original HOME.
@@ -3086,7 +3322,13 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	if (commandWordGlobbed(name, state, ctx)) {
 		return refusal("the command name uses a pathname expansion that cannot be checked before the command runs");
 	}
-	const base = executable(program, ctx);
+	const identity = resolveExecutableIdentity(program, state, ctx);
+	const base = identity.base;
+	const knownDispatch =
+		["rm", "find", "xargs", "eval", "trap"].includes(base) || SHELLS.has(base) || WRAPPERS.has(base);
+	if (!knownDispatch && unverifiedExecutableAlias(identity, args, state, ctx)) {
+		return refusal("the executable's identity cannot be established before checking recursive deletion");
+	}
 	if (base === "source" || base === ".") {
 		ctx.unmodeledScope ??= "sourced shell files can redefine deletion commands";
 		ctx.requiresFreshShell = true;
@@ -3247,7 +3489,8 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 		if (innerCommand.error) return refusal(innerCommand.error);
 		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
-		const innerBase = inner === undefined ? undefined : executable(inner, ctx);
+		const innerIdentity = inner === undefined ? undefined : resolveExecutableIdentity(inner, innerCommand.child, ctx);
+		const innerBase = innerIdentity?.base;
 		if (
 			innerCommand.splitString ||
 			commandWordGlobbed(innerName, state, ctx) ||
@@ -3255,6 +3498,14 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			(innerName && !innerBase)
 		) {
 			return refusal("a nested xargs command cannot be checked");
+		}
+		if (
+			innerIdentity &&
+			innerBase !== "rm" &&
+			innerBase !== "find" &&
+			unverifiedExecutableAlias(innerIdentity, innerArgs, innerCommand.child, ctx)
+		) {
+			return refusal("the xargs executable's identity cannot be established before checking recursive deletion");
 		}
 		const runtimeState = overlayStateDelta(unwrapped.child, innerCommand.child, state);
 		if (innerBase !== "rm" && innerBase !== "find") {
@@ -3916,6 +4167,7 @@ export function checkRecursiveDeletion(
 		realpath: platform === process.platform,
 		directoryId: options.directoryId ?? (platform === process.platform ? directoryId : undefined),
 		linuxMountPoints: options.linuxMountPoints,
+		guardEnv: options.env ?? process.env,
 		linksMayChange: false,
 		requiresFreshShell: false,
 	};
@@ -3923,7 +4175,9 @@ export function checkRecursiveDeletion(
 		const posixRoot = windowsPosixRoot(options.shell);
 		if (posixRoot) {
 			ctx.posixRoot = canonical(pathApi.resolve(posixRoot), ctx).at(-1) ?? pathApi.resolve(posixRoot);
-			ctx.posixMounts = options.posixMounts ?? loadWindowsPosixMounts(ctx.posixRoot, path.win32);
+			ctx.posixMounts =
+				options.posixMounts ??
+				loadWindowsPosixMounts(ctx.posixRoot, path.win32, { env: options.env ?? process.env });
 		} else if (options.posixMounts) {
 			ctx.posixMounts = options.posixMounts;
 		}

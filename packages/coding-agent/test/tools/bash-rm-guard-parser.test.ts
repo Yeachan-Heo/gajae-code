@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	applyBrushWindowsPath,
 	checkRecursiveDeletion,
+	loadWindowsPosixMounts,
 	parseWindowsPosixMounts,
 } from "@gajae-code/coding-agent/tools/bash-rm-guard";
 
@@ -710,6 +711,109 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("rm -rf /mnt/d/Users/Alice", windows).block).toBe(false);
 	});
 
+	it("disables stale drive-prefix shortcuts after a custom cygdrive prefix", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["none /mnt cygdrive binary,posix=1,user 0 0"]),
+			home: "D:/Users/Alice",
+			cwd: "C:\\cygwin64\\cygdrive\\c\\work\\repo",
+			sessionRoot: "C:\\cygwin64\\cygdrive\\c\\work\\repo",
+			env: { HOME: "D:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		// Under a custom prefix, /cygdrive and bare /c are ordinary root-relative
+		// paths rather than drive aliases.
+		expect(checkRecursiveDeletion("rm -rf /cygdrive/c/work/repo", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /c/work/repo", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /mnt/d/Users/Alice", windows).block).toBe(true);
+	});
+
+	it("decodes Cygwin fstab escapes and rejects unsupported encodings", () => {
+		const base = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			cwd: "D:/work",
+			env: { HOME: "D:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		const escapedDevice = parseWindowsPosixMounts(["D:/Users/Alice\\040Smith /home/alice ntfs binary 0 0"]);
+		expect(
+			checkRecursiveDeletion("rm -rf /home/alice", {
+				...base,
+				posixMounts: escapedDevice,
+				home: "D:/Users/Alice Smith",
+				sessionRoot: "D:/work/repo",
+				env: { HOME: "D:/Users/Alice Smith", PATH: "C:\\cygwin64\\bin" },
+			}).block,
+		).toBe(true);
+		const escapedMount = parseWindowsPosixMounts(["D:/Users/Alice/work /home/alice\\040work ntfs binary 0 0"]);
+		expect(
+			checkRecursiveDeletion("rm -rf '/home/alice work/repo'", {
+				...base,
+				posixMounts: escapedMount,
+				home: "D:/Users/Alice",
+				sessionRoot: "D:/Users/Alice/work/repo",
+			}).block,
+		).toBe(true);
+		const unsupported = parseWindowsPosixMounts(["D:/Users/Alice\\xSmith /home/alice ntfs binary 0 0"]);
+		expect(
+			checkRecursiveDeletion("rm -rf /home/alice", {
+				...base,
+				posixMounts: unsupported,
+				home: "D:/Users/Alice",
+				sessionRoot: "D:/work/repo",
+			}).block,
+		).toBe(true);
+	});
+
+	it("honors a Cygwin root mount override and refuses an unverified root", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["D:/ / ntfs binary 0 0"]),
+			home: "D:/Users/Alice",
+			cwd: "D:/home/Alice/work/repo",
+			sessionRoot: "D:/home/Alice/work/repo",
+			env: { HOME: "D:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /home/Alice/work/repo", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/build-output", {
+				...windows,
+				posixMounts: parseWindowsPosixMounts(["//server/share / ntfs binary 0 0"]),
+			}).block,
+		).toBe(true);
+	});
+
+	it("loads only the active user's Cygwin fstab.d entry", async () => {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-fstab-"));
+		try {
+			const fstabDir = path.join(root, "etc", "fstab.d");
+			await fs.promises.mkdir(fstabDir, { recursive: true });
+			await fs.promises.writeFile(path.join(fstabDir, "Alice"), "D:/Users/Alice /home/alice ntfs binary 0 0\n");
+			await fs.promises.writeFile(path.join(fstabDir, "Bob"), "D:/scratch /home/alice/sub ntfs binary 0 0\n");
+			const windows = {
+				platform: "win32" as const,
+				shell: "C:\\cygwin64\\bin\\bash.exe",
+				home: "D:/Users/Alice",
+				cwd: "D:/work",
+				sessionRoot: "D:/Users/Alice/sub",
+				env: { HOME: "D:/Users/Alice", USER: "Alice", PATH: "C:\\cygwin64\\bin" },
+			};
+			const aliceMounts = loadWindowsPosixMounts(root, path, { env: { USER: "Alice" } });
+			expect(checkRecursiveDeletion("rm -rf /home/alice/sub", { ...windows, posixMounts: aliceMounts }).block).toBe(
+				true,
+			);
+			const unknownMounts = loadWindowsPosixMounts(root, path, { env: {} });
+			expect(unknownMounts.configurationUnverified).toBe(true);
+			expect(
+				checkRecursiveDeletion("rm -rf /tmp/build-output", { ...windows, posixMounts: unknownMounts }).block,
+			).toBe(true);
+		} finally {
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("fails closed when PATH selects a POSIX runtime with a different mount mapping", () => {
 		const windows = {
 			platform: "win32" as const,
@@ -910,6 +1014,67 @@ describe("recursive deletion preflight (parser only)", () => {
 				env: { ...windows.env, PATH: setupPath },
 			}).block,
 		).toBe(true);
+	});
+
+	it("refuses nested find and xargs deletion actions inside -exec", () => {
+		for (const command of [
+			'find /tmp -maxdepth 0 -exec find "$HOME" -delete \\;',
+			"find /tmp -maxdepth 0 -exec find /home/agent -delete \\;",
+			'find /tmp -maxdepth 0 -exec find "$HOME" -exec rm -rf {} + \\;',
+			'find /tmp -maxdepth 0 -exec env find "$HOME" -delete \\;',
+			"find /tmp -maxdepth 0 -exec xargs rm -rf \\;",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(
+			checkRecursiveDeletion("find /tmp -maxdepth 0 -exec find /tmp/build-output -delete \\;", options).block,
+		).toBe(false);
+		expect(checkRecursiveDeletion(`find /tmp -maxdepth 0 -exec find "$HOME" -name '*.log' \\;`, options).block).toBe(
+			false,
+		);
+	});
+
+	it.skipIf(process.platform === "win32")("follows symlink parents forced by a trailing dot", async () => {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-dot-"));
+		try {
+			const realHome = path.join(root, "home");
+			await fs.promises.mkdir(realHome);
+			await fs.promises.symlink(realHome, path.join(root, "home-link"));
+			const local = { home: realHome, cwd: root, env: { HOME: realHome } };
+			expect(checkRecursiveDeletion("find home-link/. -delete", local).block).toBe(true);
+			expect(checkRecursiveDeletion("find home-link/./ -delete", local).block).toBe(true);
+			expect(checkRecursiveDeletion("rm -rf home-link", local).block).toBe(false);
+		} finally {
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(process.platform === "win32")("resolves executable symlink aliases before dispatch", async () => {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-exe-"));
+		try {
+			const rm = ["/bin/rm", "/usr/bin/rm"].find(candidate => fs.existsSync(candidate));
+			const findBin = ["/bin/find", "/usr/bin/find"].find(candidate => fs.existsSync(candidate));
+			if (!rm || !findBin) return;
+			const realHome = path.join(root, "home");
+			await fs.promises.mkdir(realHome);
+			const purge = path.join(root, "purge");
+			const sweep = path.join(root, "sweep");
+			await fs.promises.symlink(rm, purge);
+			await fs.promises.symlink(findBin, sweep);
+			const local = { home: realHome, cwd: root, env: { HOME: realHome } };
+			expect(checkRecursiveDeletion(`"${purge}" -rf "${realHome}"`, local).block).toBe(true);
+			expect(checkRecursiveDeletion(`"${sweep}" "${realHome}" -delete`, local).block).toBe(true);
+			expect(
+				checkRecursiveDeletion(`find /tmp -maxdepth 0 -exec "${purge}" -rf "${realHome}" \\;`, local).block,
+			).toBe(true);
+			expect(checkRecursiveDeletion(`echo "${realHome}" | xargs "${purge}" -rf`, local).block).toBe(true);
+			const created = path.join(root, "created");
+			expect(checkRecursiveDeletion(`ln -s ${rm} ${created} && "${created}" -rf "${realHome}"`, local).block).toBe(
+				true,
+			);
+		} finally {
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
 	});
 
 	it("refuses find deletion through a nested mount alias", () => {
