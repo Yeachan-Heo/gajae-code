@@ -5241,6 +5241,7 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
+	#workflowHydrationEmptySessionId: string | undefined;
 	#restartCleanupCheckedOpen:
 		| {
 				identity: FreshAuditTransitionIdentity;
@@ -18913,8 +18914,14 @@ export class AgentSession {
 			isCanonicalGjcWorkflowSkill(activeSkillState.skill)
 				? activeSkillState.skill
 				: undefined;
+		if (activeSkillState) this.#workflowHydrationEmptySessionId = undefined;
 		let activeSkill = inMemoryActiveSkill;
 		if (!activeSkill) {
+			if (this.#workflowHydrationEmptySessionId === sessionId) {
+				if (this.#workflowHydrationRetrySessionId === sessionId) this.#workflowHydrationRetrySessionId = undefined;
+				if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+				return;
+			}
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -18955,10 +18962,12 @@ export class AgentSession {
 				return;
 			if (retryHydration && !activeSkill) {
 				this.#workflowHydrationRetrySessionId = sessionId;
+				this.#workflowHydrationEmptySessionId = undefined;
 				return;
 			}
 		}
 		this.#workflowHydrationRetrySessionId = undefined;
+		if (!activeSkill && !activeSkillState) this.#workflowHydrationEmptySessionId = sessionId;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
 			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
 			if (fence) {
@@ -20354,6 +20363,7 @@ export class AgentSession {
 		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
 			this.#durableWorkflowSkillState = undefined;
 		}
+		if (active) this.#workflowHydrationEmptySessionId = undefined;
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();

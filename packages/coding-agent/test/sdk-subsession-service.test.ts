@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
-import { SdkClientError } from "../src/sdk/client/client";
+import { SdkClientError, SdkPreparedDispatchError } from "../src/sdk/client/client";
 import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import type { CreateAgentSessionOptions } from "../src/sdk/session";
@@ -137,6 +137,7 @@ describe("hosted tool registration and control", () => {
 			async spawn() {
 				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
 			},
+			reconcileSpawn: forbidden,
 			async childAuthority() {
 				return { ok: true, result: { pin } };
 			},
@@ -221,6 +222,9 @@ describe("hosted tool registration and control", () => {
 			async spawn() {
 				spawns++;
 				return { ok: true, result: { sessionId: "admitted", seed: initialTurn } };
+			},
+			async reconcileSpawn() {
+				throw new Error("Unexpected transport operation");
 			},
 			async childAuthority() {
 				if (failure === "pin") throw new Error("Pin unavailable");
@@ -313,6 +317,7 @@ describe("hosted tool registration and control", () => {
 				spawns++;
 				return admitted.promise;
 			},
+			reconcileSpawn: forbidden,
 			childAuthority: forbidden,
 			prepareTurn: forbidden,
 			abortTurn: forbidden,
@@ -345,6 +350,103 @@ describe("hosted tool registration and control", () => {
 		expect(aborts).toEqual([{ sessionId: "admitted", commandId: initialTurn.commandId, turnId: initialTurn.turnId }]);
 		expect(await child.close()).toBe("closed");
 		expect(closes).toEqual(["admitted"]);
+	});
+
+	test("Router spawn reconciles post-send uncertainty on abort instead of reporting nothing dispatched", async () => {
+		const reconciles: { cwd: string; requestKey: string }[] = [];
+		let status: "closed" | "uncertain" = "closed";
+		const outcome = Promise.withResolvers<unknown>();
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {},
+			spawn() {
+				return outcome.promise;
+			},
+			async reconcileSpawn(input: { cwd: string }, requestKey: string) {
+				reconciles.push({ cwd: input.cwd, requestKey });
+				return { ok: true, result: { status } };
+			},
+			childAuthority: forbidden,
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			closeChild: forbidden,
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const authority = new RouterSubsessionParentAuthority(parent, router, "/workspace");
+		const controller = new AbortController();
+		const pending = authority.spawn(seed, controller.signal);
+		controller.abort();
+		outcome.reject(
+			new SdkClientError("uncertain_after_send", "lost reply", {
+				operation: "subsession.spawn",
+				idempotencyKey: seed.requestKey,
+			}),
+		);
+		await expect(pending).rejects.toMatchObject({
+			code: "aborted",
+			message: "The spawn was aborted after dispatch; the exact child was reconciled and closed.",
+		});
+		expect(reconciles).toEqual([{ cwd: "/workspace", requestKey: seed.requestKey }]);
+
+		status = "uncertain";
+		const retryOutcome = Promise.withResolvers<unknown>();
+		parent.spawn = () => retryOutcome.promise;
+		const retryController = new AbortController();
+		const retry = authority.spawn(seed, retryController.signal);
+		retryController.abort();
+		retryOutcome.reject(new SdkClientError("uncertain_after_send", "lost reply"));
+		await expect(retry).rejects.toMatchObject({
+			code: "uncertain",
+			message:
+				"The spawn was aborted after dispatch; cleanup could not be confirmed. Retry the same request to reconcile.",
+		});
+		expect(reconciles).toHaveLength(2);
+
+		const preSendOutcome = Promise.withResolvers<unknown>();
+		parent.spawn = () => preSendOutcome.promise;
+		const preSendController = new AbortController();
+		const preSend = authority.spawn(seed, preSendController.signal);
+		preSendController.abort();
+		preSendOutcome.reject(
+			new SdkPreparedDispatchError(new SdkClientError("aborted", "Parent spawn was aborted before dispatch.")),
+		);
+		await expect(preSend).rejects.toMatchObject({
+			code: "aborted",
+			message: "The spawn was aborted before admission; nothing was dispatched.",
+		});
+		expect(reconciles).toHaveLength(2);
+	});
+
+	test("Router spawn reconciles a terminal uncertain replay before reporting failure", async () => {
+		const reconciles: string[] = [];
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {},
+			async spawn(): Promise<never> {
+				throw new SdkClientError("terminal_uncertain", "spawn outcome is uncertain");
+			},
+			async reconcileSpawn(_input: { cwd: string }, requestKey: string) {
+				reconciles.push(requestKey);
+				return { ok: true, result: { status: "closed" } };
+			},
+			childAuthority: forbidden,
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			closeChild: forbidden,
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const authority = new RouterSubsessionParentAuthority(parent, router, "/workspace");
+		await expect(authority.spawn(seed)).rejects.toMatchObject({
+			code: "unavailable",
+			message: "The spawn outcome was uncertain; the exact child was reconciled and closed.",
+		});
+		expect(reconciles).toEqual([seed.requestKey]);
 	});
 
 	test.each(["uncertain", "throw"] as const)("coalesces close and retries after %s", async outcome => {
