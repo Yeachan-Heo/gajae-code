@@ -83,6 +83,7 @@ describe("issue #956: interactive /mcp test", () => {
 			showError,
 			showStatus,
 			session: { refreshMCPTools },
+			sessionManager: { isFilesystemConfined: () => false },
 			mcpManager: {
 				withPreparedLease: vi.fn(
 					async (_name, _config, run) => await run({ connectionForLease: () => connection }),

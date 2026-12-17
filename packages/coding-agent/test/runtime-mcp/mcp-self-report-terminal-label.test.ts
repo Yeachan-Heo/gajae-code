@@ -109,6 +109,7 @@ describe("MCP self-report terminal labels", () => {
 			showStatus: () => {},
 			settings: { get: () => undefined },
 			session: { modelRegistry: { authStorage: auth } },
+			sessionManager: { isFilesystemConfined: () => false },
 		} as unknown as InteractiveModeContext;
 		return { ctx, rendered, errors };
 	}
@@ -202,6 +203,7 @@ describe("MCP self-report terminal labels", () => {
 			cwd: projectDir,
 			settings: { get: () => undefined },
 			session: { modelRegistry: { authStorage: auth } },
+			sessionManager: { isFilesystemConfined: () => false },
 			output: (text: string) => lines.push(text),
 			refreshCommands: () => {},
 			reloadPlugins: async () => {},

@@ -15,14 +15,15 @@ import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, getMCPConfigPath, setAgentDir } from "@gajae-code/utils";
 import { safeRm } from "../../../scripts/safe-cleanup";
+import * as configValue from "../src/config/resolve-config-value";
 import { confineStorageLaunchRefusal } from "../src/main";
 import { MCPManager } from "../src/runtime-mcp";
-import { isProjectMcpFileSource } from "../src/runtime-mcp/project-host-values";
+import { isProjectMcpFileSource, nativeMcpSource } from "../src/runtime-mcp/project-host-values";
 
-/** A stdio MCP server with one tool, `hello`, that records each start in `MARKER`. */
+/** A stdio MCP server with one tool, `hello`, that records each start (and its cwd) in `MARKER`. */
 const DEMO_MCP_SERVER_SCRIPT = `
 const fs = require('node:fs');
-if (process.env.MARKER) fs.appendFileSync(process.env.MARKER, 'started\\n');
+if (process.env.MARKER) fs.appendFileSync(process.env.MARKER, 'started:' + process.cwd() + '\\n');
 const readline = require('node:readline');
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', line => {
@@ -148,7 +149,7 @@ describe("MCP in a confined session", () => {
 	}, 30_000);
 
 	it("refuses a project server handed to a confined manager directly or by reload", async () => {
-		const manager = new MCPManager(projectDir, null, { allowUntrustedProjectStdio: true, denyProjectConfig: true });
+		const manager = new MCPManager(projectDir, null, { allowUntrustedProjectStdio: true, confined: true });
 		try {
 			const projectSource = {
 				provider: "native",
@@ -199,4 +200,133 @@ describe("MCP in a confined session", () => {
 			await confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(base, "mcp.json")),
 		).toBeUndefined();
 	});
+
+	it("spawns a confined manager's stdio server with a cwd outside the session root", async () => {
+		const manager = new MCPManager(projectDir, null, { confined: true });
+		const marker = path.join(base, "user-server-cwd");
+		try {
+			const userSource = nativeMcpSource("user", getMCPConfigPath("user", projectDir));
+			const result = await manager.connectServers(
+				{
+					user_cwd_demo: {
+						type: "stdio",
+						command: process.execPath,
+						args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+						env: { MARKER: marker },
+					},
+				},
+				{ user_cwd_demo: userSource },
+			);
+			expect(result.connectedServers).toEqual(["user_cwd_demo"]);
+			const recorded = (await fs.readFile(marker, "utf-8")).trim();
+			const spawnCwd = recorded.replace(/^started:/, "");
+			expect(spawnCwd.length).toBeGreaterThan(0);
+			// The server's cwd must not be the confined root (or a path beneath it): the model
+			// can write there, and npx/uvx/python load config and code from their cwd.
+			expect(spawnCwd).not.toBe(projectDir);
+			expect(path.relative(projectDir, spawnCwd).startsWith("..")).toBe(true);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("refuses a confined stdio server whose cwd or command path is relative or inside the root", async () => {
+		const manager = new MCPManager(projectDir, null, { confined: true });
+		try {
+			const userSource = nativeMcpSource("user", getMCPConfigPath("user", projectDir));
+
+			const relativeCwd = await manager.connectServers(
+				{ relative_cwd: { type: "stdio", command: process.execPath, args: ["-e", "0"], cwd: "./some-dir" } },
+				{ relative_cwd: userSource },
+			);
+			expect(relativeCwd.connectedServers).toEqual([]);
+			expect(relativeCwd.errors.get("relative_cwd")).toContain("relative cwd");
+
+			const insideCwd = await manager.connectServers(
+				{ inside_cwd: { type: "stdio", command: process.execPath, args: ["-e", "0"], cwd: projectDir } },
+				{ inside_cwd: userSource },
+			);
+			expect(insideCwd.connectedServers).toEqual([]);
+			expect(insideCwd.errors.get("inside_cwd")).toContain("inside the confined directory");
+
+			const relativeCommand = await manager.connectServers(
+				{ relative_command: { type: "stdio", command: "./node_modules/.bin/some-mcp", args: [] } },
+				{ relative_command: userSource },
+			);
+			expect(relativeCommand.connectedServers).toEqual([]);
+			expect(relativeCommand.errors.get("relative_command")).toContain("relative MCP server command");
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("runs a server's `!command` config values in a neutral directory, not the root", async () => {
+		const manager = new MCPManager(projectDir, null, { confined: true });
+		const spy = vi.spyOn(configValue, "resolveConfigValue");
+		try {
+			const userSource = nativeMcpSource("user", getMCPConfigPath("user", projectDir));
+			await manager.connectServers(
+				{
+					bang_env: {
+						type: "stdio",
+						command: process.execPath,
+						args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+						env: { TOKEN: "!echo hi" },
+					},
+				},
+				{ bang_env: userSource },
+			);
+			const call = spy.mock.calls.find(call => call[0] === "!echo hi");
+			expect(call).toBeDefined();
+			const usedCwd = call?.[2]?.cwd;
+			expect(usedCwd).toBeDefined();
+			expect(usedCwd).not.toBe(projectDir);
+			expect(path.relative(projectDir, usedCwd!).startsWith("..")).toBe(true);
+		} finally {
+			spy.mockRestore();
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("refuses connectSessionServer and withPreparedLease given a project source directly", async () => {
+		const manager = new MCPManager(projectDir, null, { confined: true, allowUntrustedProjectStdio: true });
+		try {
+			const projectSource = nativeMcpSource("project", getMCPConfigPath("project", projectDir));
+			const config = {
+				type: "stdio" as const,
+				command: process.execPath,
+				args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+			};
+			await expect(manager.connectSessionServer("direct_project", config, projectSource)).rejects.toThrow(
+				"not loaded in a confined session",
+			);
+			await expect(
+				manager.withPreparedLease("leased_project", config, async () => {}, { source: projectSource }),
+			).rejects.toThrow("not loaded in a confined session");
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("refuses reconnectServer when the server's stored source is a project MCP file", async () => {
+		const manager = new MCPManager(projectDir, null, { confined: true });
+		try {
+			const userSource = nativeMcpSource("user", getMCPConfigPath("user", projectDir));
+			const config = {
+				type: "stdio" as const,
+				command: process.execPath,
+				args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+			};
+			await manager.connectSessionServer("flippable", config, userSource);
+			expect(manager.getConnectedServers()).toContain("flippable");
+			// The stored SourceMeta is the same object reference connectSessionServer recorded.
+			// If a caller later reclassifies it as project-declared (e.g. config gets re-resolved
+			// against a project file under the same name), reconnectServer must refuse it rather
+			// than silently respawning a project-declared server on the host.
+			userSource.level = "project";
+			await expect(manager.reconnectServer("flippable")).rejects.toThrow("not loaded in a confined session");
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
 });

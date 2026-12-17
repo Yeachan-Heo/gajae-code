@@ -366,6 +366,7 @@ describe("project MCP host values", () => {
 		const controller = new MCPCommandController({
 			showError,
 			mcpManager: manager,
+			sessionManager: { isFilesystemConfined: () => false },
 		} as never);
 		try {
 			setProjectDir(projectDir);
@@ -526,6 +527,7 @@ describe("project MCP host values", () => {
 			editor: {},
 			chatContainer: { addChild() {} },
 			ui: { requestRender() {} },
+			sessionManager: { isFilesystemConfined: () => false },
 		} as never);
 		try {
 			await controller.handle(`/mcp test ${name}`);

@@ -3189,7 +3189,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 								toolCacheServerNames: conventionalCacheServerNames,
 								allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
-								denyProjectConfig: confinedMcp,
+								confined: confinedMcp,
 							},
 						);
 						nextManager.setAuthStorage(authStorage);
@@ -4202,6 +4202,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (explicitMcpConfigPath !== undefined) {
 			const owned = new MCPManager(cwd, null, {
 				toolsOnly: true,
+				confined: sessionManager.isFilesystemConfined(),
 				sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 				...(lifecycleMcpStartupTimeoutMs !== undefined
 					? { maxStartupTimeoutMs: lifecycleMcpStartupTimeoutMs }
@@ -4348,7 +4349,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 							toolCacheServerNames: conventionalCacheServerNames,
 							allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
-							denyProjectConfig: confinedMcp,
+							confined: confinedMcp,
 							...(maxPluginMcpStartupWaitMs === undefined
 								? {}
 								: { maxStartupTimeoutMs: maxPluginMcpStartupWaitMs }),
