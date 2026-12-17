@@ -1376,11 +1376,46 @@ function matchesSegments(parts: string[], index: number, segments: string[]): bo
 	return segments.length > 0 && segments.every((segment, offset) => parts[index + offset] === segment);
 }
 
+function resolveWindowsProcCygdriveMount(parts: string[], index: number, ctx: Context): WindowsPosixMountMatch {
+	const failure: WindowsPosixMountMatch = { root: undefined, consumed: 2, unverified: true };
+	const prefixes = ctx.posixMounts?.cygdrivePrefixes ?? ["/cygdrive"];
+	if (prefixes.length === 0) return failure;
+	const remainder = parts.slice(index + 2);
+	let resolved: { root: string; consumed: number } | undefined;
+	for (const prefix of prefixes) {
+		const prefixSegments = posixSegments(prefix);
+		const match = resolveWindowsPosixMountInner([...prefixSegments, ...remainder], 0, ctx);
+		if (!match || match.unverified || match.root === undefined || match.consumed <= prefixSegments.length) {
+			return failure;
+		}
+		const consumed = 2 + (match.consumed - prefixSegments.length);
+		if (resolved && (resolved.root.toLowerCase() !== match.root.toLowerCase() || resolved.consumed !== consumed)) {
+			return failure;
+		}
+		resolved = { root: match.root, consumed };
+	}
+	return resolved ?? failure;
+}
+
 /**
  * Resolve a POSIX-rooted Windows path through the longest matching configured
  * mount before falling back to Cygwin/MSYS drive-prefix shorthand.
  */
 function resolveWindowsPosixMount(parts: string[], index: number, ctx: Context): WindowsPosixMountMatch | undefined {
+	// Cygwin and MSYS expose `/proc/cygdrive` as an alias of the configured
+	// cygdrive drive prefix. Resolve it through that prefix before the normal
+	// mount and shorthand rules so it cannot be mistaken for an install-root path.
+	if (parts[index] === "proc" && parts[index + 1] === "cygdrive") {
+		return resolveWindowsProcCygdriveMount(parts, index, ctx);
+	}
+	return resolveWindowsPosixMountInner(parts, index, ctx);
+}
+
+function resolveWindowsPosixMountInner(
+	parts: string[],
+	index: number,
+	ctx: Context,
+): WindowsPosixMountMatch | undefined {
 	let direct: (WindowsPosixMountMatch & { length: number }) | undefined;
 	const consider = (mount: string, root: string | undefined) => {
 		const segments = posixSegments(mount);
@@ -1440,7 +1475,6 @@ const STANDARD_WINDOWS_POSIX_ROOT_DIRS = new Set([
 	"mingw32",
 	"mingw64",
 	"opt",
-	"proc",
 	"sbin",
 	"share",
 	"sys",
@@ -1721,7 +1755,7 @@ function checkWindowsRuntimeForOperands(
 function resolveWindowsPosixTarget(target: string, ctx: Context): { host: string } | { problem: string } {
 	if (!ctx.windows) return { host: target };
 	if (ctx.posixRoot && /^\/(?!\/)/u.test(target)) return mapWindowsPosixPath(target, ctx);
-	const match = /^\/(?:cygdrive\/)?([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
+	const match = /^(?:\/proc\/cygdrive|\/cygdrive)?\/([A-Za-z])(?=\/|$)(.*)$/u.exec(target);
 	if (match) return { host: `${match[1]!.toUpperCase()}:${match[2] || "/"}` };
 	return { host: target };
 }
@@ -2017,10 +2051,109 @@ function resolveExecutableIdentity(program: string, state: State, ctx: Context):
 	return { base: lexical, pathQualified, unresolved: true };
 }
 
+const RECURSIVE_LONG_OPTION_CANDIDATES = Array.from({ length: "--recursive".length - 2 }, (_, index) =>
+	"--recursive".slice(0, index + 3),
+);
+const FIND_DELETION_ACTION_WORDS = ["-delete", "-exec", "-execdir", "-ok", "-okdir"] as const;
+
+function globPatternTokens(pattern: string): string[] {
+	const tokens: string[] = [];
+	for (let index = 0; index < pattern.length; index += 1) {
+		const char = pattern[index]!;
+		if (char === "\\") {
+			const next = pattern[index + 1];
+			tokens.push(next === undefined ? "\\" : `\\${next}`);
+			if (next !== undefined) index += 1;
+			continue;
+		}
+		if (char === "[") {
+			const close = pattern.indexOf("]", index + 2);
+			if (close !== -1) {
+				tokens.push(pattern.slice(index, close + 1));
+				index = close;
+				continue;
+			}
+		}
+		tokens.push(char);
+	}
+	return tokens;
+}
+
+function shortOptionTransition(state: number, char: string): number | undefined {
+	if (state === 0) return char === "-" ? 1 : undefined;
+	if (state === 1) {
+		if (char === "-") return undefined;
+		return char === "r" || char === "R" ? 2 : 1;
+	}
+	if (state === 2) return char === "-" ? undefined : 2;
+	return undefined;
+}
+
+/** Whether any filename matching `pattern` can be a short recursive rm option. */
+function globCanMatchShortRecursiveOption(pattern: string, ctx: Context): boolean {
+	const representatives = ["-", "r", "R", "a"];
+	const starClosure = (initial: Set<number>): Set<number> => {
+		const reachable = new Set(initial);
+		let changed = true;
+		while (changed) {
+			changed = false;
+			for (const state of [...reachable]) {
+				for (const representative of representatives) {
+					const next = shortOptionTransition(state, representative);
+					if (next !== undefined && !reachable.has(next)) {
+						reachable.add(next);
+						changed = true;
+					}
+				}
+			}
+		}
+		return reachable;
+	};
+	let states = new Set([0]);
+	for (const token of globPatternTokens(pattern)) {
+		if (token === "*") {
+			states = starClosure(states);
+		} else {
+			const nextStates = new Set<number>();
+			const matcher = globToRegExp(token, ctx, false);
+			for (const state of states) {
+				for (const representative of representatives) {
+					if (!matcher.test(representative)) continue;
+					const next = shortOptionTransition(state, representative);
+					if (next !== undefined) nextStates.add(next);
+				}
+			}
+			states = nextStates;
+		}
+		if (states.size === 0) return false;
+	}
+	return states.has(2);
+}
+
+function expansionCouldBeRecursiveRmOption(expansion: Expansion, ctx: Context): boolean {
+	if (!expansion.globbed || expansion.text === undefined || !expansion.text.startsWith("-")) return false;
+	if (expansion.text.startsWith("--")) {
+		const matcher = globToRegExp(expansion.glob, ctx, false);
+		return RECURSIVE_LONG_OPTION_CANDIDATES.some(candidate => matcher.test(candidate));
+	}
+	return globCanMatchShortRecursiveOption(expansion.glob, ctx);
+}
+
+function expansionCouldBeFindDeletionAction(expansion: Expansion, ctx: Context): boolean {
+	if (!expansion.globbed || expansion.text === undefined || !expansion.text.startsWith("-")) return false;
+	const matcher = globToRegExp(expansion.glob, ctx, false);
+	return FIND_DELETION_ACTION_WORDS.some(action => matcher.test(action));
+}
+
 function argumentsMayRequestRecursiveDeletion(args: Word[], state: State, ctx: Context): boolean {
 	for (const arg of args) {
-		const text = textOf(arg, state, ctx);
+		const expansions = expandWord(arg, state, ctx);
+		if (expansions.length !== 1) return true;
+		const expansion = expansions[0]!;
+		const text = expansion.text;
 		if (text === undefined) return true;
+		if (expansionCouldBeRecursiveRmOption(expansion, ctx)) return true;
+		if (expansionCouldBeFindDeletionAction(expansion, ctx)) return true;
 		if (text === "-delete") return true;
 		if (text.startsWith("--") && text.length > 2 && "--recursive".startsWith(text)) return true;
 		if (text.startsWith("-") && !text.startsWith("--") && /[rR]/u.test(text.slice(1))) return true;
@@ -2184,15 +2317,19 @@ function rmOptionsEnded(expansions: Expansion[]): boolean {
 }
 
 function recursiveRmOperands(args: Word[], state: State, ctx: Context): Expansion[] | undefined {
-	return recursiveRmOperandsFromExpansions(args.flatMap(arg => expandWord(arg, state, ctx)));
+	return recursiveRmOperandsFromExpansions(
+		args.flatMap(arg => expandWord(arg, state, ctx)),
+		ctx,
+	);
 }
 
-function recursiveRmOperandsFromExpansions(expansions: Expansion[]): Expansion[] | undefined {
+function recursiveRmOperandsFromExpansions(expansions: Expansion[], ctx: Context): Expansion[] | undefined {
 	let recursive = false;
 	const operands: Expansion[] = [];
 	let optionsEnded = false;
 	for (const expansion of expansions) {
 		const text = expansion.text;
+		if (!optionsEnded && expansionCouldBeRecursiveRmOption(expansion, ctx)) return [unknown()];
 		if (!optionsEnded && text === undefined) return [unknown()];
 		if (!optionsEnded && text === "--") optionsEnded = true;
 		else if (!optionsEnded && text?.startsWith("--") && text.length > 2) {
@@ -2207,9 +2344,13 @@ function recursiveRmOperandsFromExpansions(expansions: Expansion[]): Expansion[]
 /** Check fixed action operands as well as the traversal supplying `{}`. */
 function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0): Expansion[] | undefined {
 	if (depth > MAX_DEPTH) return [unknown()];
-	const texts = args.map(arg => textOf(arg, state, ctx));
+	const expansions = args.map(arg => expandWord(arg, state, ctx));
+	const texts = expansions.map(options => (options.length === 1 ? options[0]!.text : undefined));
 	// Unknown argv can introduce an action or change the traversal roots.
 	if (texts.includes(undefined)) return [unknown()];
+	for (const options of expansions) {
+		if (expansionCouldBeFindDeletionAction(options[0]!, ctx)) return [unknown()];
+	}
 	let deletes = texts.includes("-delete");
 	const fixed: Expansion[] = [];
 	const addOperands = (operands: Expansion[], changesDirectory: boolean): boolean => {
@@ -3224,6 +3365,15 @@ const PATH_MUTATING_COMMANDS = new Set([
 	"install",
 	"ditto",
 	"scp",
+	"mount",
+	"umount",
+	"fusermount",
+	"fusermount3",
+	"pivot_root",
+	"switch_root",
+	"losetup",
+	"unshare",
+	"nsenter",
 	"gunzip",
 	"bunzip2",
 	"xz",
@@ -3799,7 +3949,7 @@ function checkUnwrappedSimple(
 			if (innerBase === "rm") {
 				const fixed = innerArgs.flatMap(arg => expandWord(arg, state, ctx));
 				const checkRm = (expansions: Expansion[]) => {
-					const operands = recursiveRmOperandsFromExpansions(expansions);
+					const operands = recursiveRmOperandsFromExpansions(expansions, ctx);
 					if (!operands) return undefined;
 					const runtimeCheck = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
 					return runtimeCheck.problem
@@ -3863,12 +4013,12 @@ function checkUnwrappedSimple(
 			const fixed = innerArgs.flatMap(arg => expandWord(arg, state, ctx));
 			const input = stdinWords(simple, state, ctx);
 			if (!input) {
-				if (recursiveRmOperandsFromExpansions(fixed) || !rmOptionsEnded(fixed)) {
+				if (recursiveRmOperandsFromExpansions(fixed, ctx) || !rmOptionsEnded(fixed)) {
 					return refusal("its targets come from input that cannot be checked before the command runs");
 				}
 				return undefined;
 			}
-			const operands = recursiveRmOperandsFromExpansions([...fixed, ...input]);
+			const operands = recursiveRmOperandsFromExpansions([...fixed, ...input], ctx);
 			if (!operands) return undefined;
 			const runtimeCheck = checkWindowsRuntimeForOperands(inner, operands, runtimeState, ctx);
 			return runtimeCheck.problem

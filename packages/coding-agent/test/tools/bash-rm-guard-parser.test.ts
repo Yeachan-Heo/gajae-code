@@ -499,6 +499,32 @@ describe("recursive deletion preflight (parser only)", () => {
 		}
 	});
 
+	it("fails closed for glob-expanded deletion options and find actions", () => {
+		for (const command of [
+			"rm --rec* /home/agent",
+			"rm --recursive* /home/agent",
+			"rm -r* /home/agent",
+			"find /home/agent -de*",
+			"find /tmp/build -exe* rm -rf /home/agent \\;",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("rm -rf /tmp/h/*.log", options).block).toBe(false);
+		expect(checkRecursiveDeletion("find /tmp/build -name '*.log' -delete", options).block).toBe(false);
+	});
+
+	it("refuses recursive deletion after mount-namespace changes", () => {
+		for (const command of [
+			"sudo mount --bind /home/agent /tmp/alias; sudo rm -rf /tmp/alias",
+			"mount --bind /home/agent /tmp/alias && find /tmp/alias -delete",
+			"env mount --bind /home/agent /tmp/alias; rm -rf /tmp/alias",
+			"sudo umount /tmp/alias; sudo rm -rf /tmp/alias",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("sudo mount --bind /home/agent /tmp/alias", options).block).toBe(false);
+	});
+
 	it.each([
 		"rm -- -r /home/agent",
 		`TMPDIR=/tmp/build sh -c 'rm -rf "$TMPDIR"'`,
@@ -710,6 +736,31 @@ describe("recursive deletion preflight (parser only)", () => {
 			env: { HOME: "C:/Users/Alice" },
 		};
 		expect(checkRecursiveDeletion("rm -rf /mnt/c/repo", windows).block).toBe(true);
+	});
+
+	it("resolves Cygwin /proc/cygdrive aliases through the configured drive prefix", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\cygwin64\\bin\\bash.exe",
+			home: "C:/Users/Alice",
+			cwd: "D:/work",
+			sessionRoot: "D:/work/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\cygwin64\\bin" },
+		};
+		for (const command of ["rm -rf /proc/cygdrive/c/Users/Alice", "find /proc/cygdrive/c/Users/Alice -delete"]) {
+			expect(checkRecursiveDeletion(command, windows).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("rm -rf /proc/cygdrive/c/Users/Alice/work/out", windows).block).toBe(false);
+		const custom = {
+			...windows,
+			posixMounts: parseWindowsPosixMounts(["none /mnt cygdrive binary,posix=1,user 0 0"]),
+		};
+		for (const command of ["rm -rf /proc/cygdrive/c/Users/Alice", "find /proc/cygdrive/c/Users/Alice -delete"]) {
+			expect(checkRecursiveDeletion(command, custom).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("rm -rf /proc/cygdrive/c/Users/Alice/work/out", custom).block).toBe(false);
+		// Mapping failure for /proc/cygdrive stays fail-closed.
+		expect(checkRecursiveDeletion("rm -rf /proc/cygdrive/Users", windows).block).toBe(true);
 	});
 
 	it("fails closed for unverified Cygwin custom drive-mount prefixes", () => {
