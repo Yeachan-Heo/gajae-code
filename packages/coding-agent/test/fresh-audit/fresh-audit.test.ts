@@ -359,14 +359,17 @@ describe("isolateCriticForPremiseAudit", () => {
 });
 
 describe("renderSupersedeFailure", () => {
-	it("suggests a clear command for a conservative session ID", () => {
+	it.each(["close", "unconfirmed"] as const)("avoids clearing a replacement Ralplan run after %s", kind => {
 		const message = retirement.renderSupersedeFailure({
 			skill: "ralplan",
 			sessionId: "session-safe_1.2-3",
 			error: "clear failed",
-			kind: "close",
+			kind,
 		});
-		expect(message).toContain("gjc state clear --mode ralplan --session-id session-safe_1.2-3 --force");
+		expect(message).toContain("session-safe_1.2-3: clear failed");
+		expect(message).not.toContain("gjc state clear");
+		expect(message).not.toContain("--force");
+		expect(message).toContain(kind === "close" ? "Reopen either session" : "Check the previous session");
 	});
 
 	it.each([
@@ -7853,6 +7856,7 @@ describe("fresh-audit publication and sharing", () => {
 			expect(JSON.stringify(result)).not.toContain(secret);
 			const report = renderRestartReport(result);
 			expect(report).toContain("Could not close live ralplan");
+			expect(report).not.toContain("gjc state clear");
 			expect(report).not.toContain(secret);
 			const transcript = await sessionFileText(session.sessionFile);
 			const cleanup = (Bun.JSONL.parse(transcript) as FileEntry[]).find(
