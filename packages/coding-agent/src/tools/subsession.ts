@@ -167,7 +167,11 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 						}
 						throw new SubsessionError("aborted", errorMessages.aborted);
 					}
-					return receipt({ action: input.action, ...spawned });
+					return receipt({
+						action: input.action,
+						...spawned,
+						attachCommand: `gjc attach ${spawned.sessionId}`,
+					});
 				}
 				case "prompt":
 					return receipt({

@@ -136,7 +136,12 @@ The PR 4 fixture states (`sessions-print-child`, `sessions-acp-child`,
 `attach-pending-permission`, and `attach-capacity-refusal`) extend the existing
 attach/hub production component vocabulary with deterministic fixture data and
 no live-provider claim; clean print stdout is verified by print process tests
-separately from these TUI captures.
+separately from these TUI captures. Default agent guidance (PR 6) now prefers the
+`subsession` tool over shell-launched `gjc`/`gjc -p` for persistent or externally
+attachable delegation, keeps `task`/`subagent` for lightweight in-process lanes,
+and treats CLI smoke/reviewer invocations as explicit exceptions. The complete
+fixture capture matrix remains deterministic and does not substitute for the
+operator-run live external-provider two-terminal acceptance gate.
 
 `test/fixtures/tui/agent-hub-showcase.ts` also drives the attach terminal states
 (`attach-read-only-refusal`, `attach-control-composer`, `attach-pending-gate`,
