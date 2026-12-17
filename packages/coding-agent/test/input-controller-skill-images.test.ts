@@ -109,6 +109,7 @@ function createContext(opts: {
 			getSessionName: () => "named",
 			getSessionId: () => sessionId.current,
 			getBranchGeneration: () => leaf.generation,
+			isFilesystemConfined: () => false,
 		},
 		showError: vi.fn(),
 		showWarning,

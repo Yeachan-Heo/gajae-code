@@ -138,6 +138,7 @@ function createStubInputControllerContext(opts: {
 		},
 		sessionManager: {
 			getCwd: () => process.cwd(),
+			isFilesystemConfined: () => false,
 			getSessionId: () => "test-session-id",
 			getBranchGeneration: () => 0,
 		},
