@@ -72,4 +72,6 @@
 - User and plugin stdio MCP servers, and `!command` config values, run in the agent directory (or the home directory) instead of the model-writable root in a confined session, and a server whose `cwd` or command path is relative or inside the root is refused. The MCP manager refuses a project-sourced server at every entry point, and `/mcp` reads no project MCP file in a confined session.
 - A confined session ignores project plugin overrides (`.gemini/plugin-overrides.json`), which could enable or disable user-installed plugins.
 - Capability files are read only when they are regular files, opened without blocking, so a FIFO planted at a rule or `SYSTEM.md` path no longer hangs gjc.
-- A confined patch is checked against the write rules for every entry before it writes, so a move out of `.gjc` leaves no copy, and `telegram_send` refuses outside paths with one message whether or not they exist.
+- A confined patch is checked against the write rules for every entry before it writes, so a move out of `.gjc` leaves no copy, and `telegram_send` reports every outside path, and every link that leaves the root, as missing whether or not its target exists.
+- The confined shell refuses to run while a file beneath the root is hard-linked to a name outside it, and cannot read `/System/Volumes/Data`.
+- Creating a confined session manager or SDK session refuses a session directory, transcript, or agent directory placed where the model could redirect it, and `setSessionFile` refuses a transcript of the other scope before adopting it.
