@@ -28,7 +28,15 @@ import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaul
 import { resolveSubskillActivationForSkillInvocation } from "../extensibility/gjc-plugins";
 import { findRuntimeSkillByName } from "../extensibility/runtime-skill-discovery";
 import { buildSkillPromptMessage } from "../extensibility/skills";
-import { autoresearchRetireConclusiveMissionAfterHandoff } from "../gjc-runtime/autoresearch-runtime";
+import {
+	autoresearchRetireConclusiveMissionAfterHandoff,
+	readAutoresearchHandoffState,
+} from "../gjc-runtime/autoresearch-runtime";
+import {
+	parseRalplanExecutionBoundary,
+	parseRalplanExecutionBoundaryArgs,
+	type RalplanExecutionBoundary,
+} from "../gjc-runtime/ralplan-execution-boundary";
 import {
 	executionApprovalLineage,
 	hasSanctionedRalplanFinalAdmissionForHandoff,
@@ -176,6 +184,7 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 			}
 			const activeState = this.#session.getActiveSkillState?.();
 			const activeSkill = normalizeSkillName(activeState?.skill);
+			let args = (input.args ?? "").trim();
 			if (activeSkill && requestedName === activeSkill) {
 				throw new ToolError(
 					`skill tool: refusing to chain into currently active skill "${requestedName}". Follow the active skill instructions instead of invoking it recursively.`,
@@ -220,6 +229,50 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				}
 				const cwd = this.#session.cwd;
 				const sessionId = activeState?.session_id?.trim();
+				let autoresearchExecutionBoundary: RalplanExecutionBoundary | undefined;
+				if (activeSkill === "autoresearch") {
+					const resolutionSessionId = sessionId || this.#session.getSessionId?.()?.trim();
+					const handoffState = resolutionSessionId
+						? await readAutoresearchHandoffState(cwd, resolutionSessionId)
+						: { missionExists: false, conclusive: false };
+					const selection = handoffState.selection;
+					if (selection && selection.target !== requestedName) {
+						throw new ToolError(
+							`skill tool: the user selected "${selection.target}" for this handoff, not "${requestedName}"`,
+						);
+					}
+					if (requestedName === "ralplan") {
+						const tokens = args ? args.split(/\s+/) : [];
+						const argsBoundaryFlag = parseRalplanExecutionBoundaryArgs(tokens);
+						if (argsBoundaryFlag.present && "error" in argsBoundaryFlag) {
+							throw new ToolError(`skill tool: ${argsBoundaryFlag.error}`);
+						}
+						const argsBoundary = argsBoundaryFlag.present ? argsBoundaryFlag.value : undefined;
+						if (selection) {
+							const selectedBoundary = parseRalplanExecutionBoundary(selection.executionBoundary);
+							if (!selectedBoundary) {
+								throw new ToolError("skill tool: selected Ralplan handoff is missing its execution boundary");
+							}
+							if (argsBoundary && argsBoundary !== selectedBoundary) {
+								throw new ToolError(
+									`skill tool: --execution-boundary "${argsBoundary}" conflicts with the selected "${selectedBoundary}" restriction`,
+								);
+							}
+							autoresearchExecutionBoundary = selectedBoundary;
+							if (!argsBoundary) {
+								args = args
+									? `--execution-boundary ${selectedBoundary} ${args}`
+									: `--execution-boundary ${selectedBoundary}`;
+							}
+						} else if (argsBoundary) {
+							autoresearchExecutionBoundary = argsBoundary;
+						} else if (handoffState.conclusive) {
+							throw new ToolError(
+								"skill tool: conclusive autoresearch handoff to ralplan requires a bound execution boundary; answer the verdict handoff with a ralplan option before handoff",
+							);
+						}
+					}
+				}
 				if (activeSkill === "ralplan" && requestedName === "ultragoal") {
 					if (!sessionId) {
 						throw new ToolError("skill tool: Ralplan to Ultragoal handoff requires a session id");
@@ -242,6 +295,9 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				if (sessionId) {
 					handoffArgs.push("--session-id", sessionId);
 				}
+				if (autoresearchExecutionBoundary) {
+					handoffArgs.push("--execution-boundary", autoresearchExecutionBoundary);
+				}
 				const handoff = await runNativeStateCommand(handoffArgs, cwd);
 				if (handoff.status !== 0) {
 					throw new ToolError(
@@ -250,7 +306,6 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				}
 			}
 
-			const args = (input.args ?? "").trim();
 			const activationResult = await resolveSubskillActivationForSkillInvocation({
 				cwd: this.#session.cwd,
 				sessionId: this.#session.getSessionId?.() ?? activeState?.session_id?.trim() ?? undefined,

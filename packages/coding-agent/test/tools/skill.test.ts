@@ -18,6 +18,7 @@ import {
 	autoresearchRunsStore,
 	autoresearchWrite,
 	getAutoresearchPaths,
+	recordAutoresearchHandoffChoice,
 } from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import * as stateRuntime from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
@@ -889,7 +890,10 @@ describe("SkillTool", () => {
 			const tool = SkillTool.createIf(session);
 			if (!tool) throw new Error("Expected skill tool");
 
-			const result = await tool.execute("conclusive-handoff", { name: "ralplan" });
+			const result = await tool.execute("conclusive-handoff", {
+				name: "ralplan",
+				args: "--execution-boundary plan-only measure the tokenizer hot path",
+			});
 
 			expect(result.details?.name).toBe("ralplan");
 			expect(captured).toHaveLength(1);
@@ -1032,7 +1036,10 @@ describe("SkillTool", () => {
 			const tool = SkillTool.createIf(session);
 			if (!tool) throw new Error("Expected skill tool");
 
-			const result = await tool.execute("legacy-handoff-cleanup-failure", { name: "ralplan" });
+			const result = await tool.execute("legacy-handoff-cleanup-failure", {
+				name: "ralplan",
+				args: "--execution-boundary plan-only measure the tokenizer hot path",
+			});
 
 			expect(captured).toHaveLength(1);
 			expect(result.details).toMatchObject({ name: "ralplan", autoresearchMissionRetirementFailed: true });
@@ -1081,7 +1088,220 @@ describe("SkillTool", () => {
 			const tool = SkillTool.createIf(session);
 			if (!tool) throw new Error("Expected skill tool");
 
-			await expect(tool.execute("failed-handoff", { name: "ralplan" })).rejects.toThrow("callee dispatch failed");
+			await expect(
+				tool.execute("failed-handoff", {
+					name: "ralplan",
+					args: "--execution-boundary plan-only measure the tokenizer hot path",
+				}),
+			).rejects.toThrow("callee dispatch failed");
+			expect((await autoresearchRead(cwd, sessionId)).exists).toBe(true);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("propagates an ask-selected Ralplan boundary even when skill args omit the flag", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Measure the tokenizer hot path",
+				mode: "web",
+				slug: "selected-handoff-research",
+			});
+			await autoresearchIssueVerdict({
+				cwd,
+				sessionId,
+				status: { disposition: "conclusive" },
+				evidence: ["mission completed"],
+				caveats: [],
+				evaluator: "mission-agent",
+			});
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				target: "ralplan",
+				executionBoundary: "approval-required",
+				selectedOption: "Implementation plan (approval required)",
+			});
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			const result = await tool.execute("selected-handoff", { name: "ralplan" });
+
+			expect(result.details?.args).toContain("--execution-boundary approval-required");
+			expect(captured).toHaveLength(1);
+			expect(captured[0]?.message.content).toContain("--execution-boundary approval-required");
+			expect(await readModeState(cwd, "ralplan", sessionId)).toMatchObject({
+				active: true,
+				execution_boundary: "approval-required",
+				handoff_execution_boundary: "approval-required",
+				handoff_from: "autoresearch",
+			});
+			expect((await autoresearchRead(cwd, sessionId)).exists).toBe(false);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects a skill argument that conflicts with the selected Ralplan boundary", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Measure the tokenizer hot path",
+				mode: "web",
+				slug: "conflicting-handoff-research",
+			});
+			await autoresearchIssueVerdict({
+				cwd,
+				sessionId,
+				status: { disposition: "conclusive" },
+				evidence: ["mission completed"],
+				caveats: [],
+				evaluator: "mission-agent",
+			});
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				target: "ralplan",
+				executionBoundary: "plan-only",
+				selectedOption: "ralplan",
+			});
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(
+				tool.execute("conflicting-handoff", {
+					name: "ralplan",
+					args: "--execution-boundary approval-required measure the tokenizer hot path",
+				}),
+			).rejects.toThrow('conflicts with the selected "plan-only"');
+			expect(captured).toHaveLength(0);
+			expect((await autoresearchRead(cwd, sessionId)).exists).toBe(true);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects a skill handoff that contradicts the selected target", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Measure the tokenizer hot path",
+				mode: "web",
+				slug: "target-conflict-research",
+			});
+			await autoresearchIssueVerdict({
+				cwd,
+				sessionId,
+				status: { disposition: "conclusive" },
+				evidence: ["mission completed"],
+				caveats: [],
+				evaluator: "mission-agent",
+			});
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				target: "deep-interview",
+				selectedOption: "deep-interview",
+			});
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(
+				tool.execute("target-conflict", {
+					name: "ralplan",
+					args: "--execution-boundary plan-only measure the tokenizer hot path",
+				}),
+			).rejects.toThrow('the user selected "deep-interview" for this handoff, not "ralplan"');
+			expect(captured).toHaveLength(0);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a conclusive ralplan handoff when no execution boundary was selected or supplied", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Measure the tokenizer hot path",
+				mode: "web",
+				slug: "missing-boundary-research",
+			});
+			await autoresearchIssueVerdict({
+				cwd,
+				sessionId,
+				status: { disposition: "conclusive" },
+				evidence: ["mission completed"],
+				caveats: [],
+				evaluator: "mission-agent",
+			});
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(tool.execute("missing-boundary", { name: "ralplan" })).rejects.toThrow(
+				"requires a bound execution boundary",
+			);
+			expect(captured).toHaveLength(0);
 			expect((await autoresearchRead(cwd, sessionId)).exists).toBe(true);
 		} finally {
 			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });

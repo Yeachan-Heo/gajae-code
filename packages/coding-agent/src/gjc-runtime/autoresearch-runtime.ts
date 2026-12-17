@@ -51,6 +51,7 @@ import {
 import { syncSkillActiveState } from "../skill-state/active-state";
 import { buildAutoresearchHudSummary } from "../skill-state/workflow-hud";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
+import { parseRalplanExecutionBoundary, type RalplanExecutionBoundary } from "./ralplan-execution-boundary";
 import { sessionAutoresearchDir } from "./session-layout";
 import {
 	resolveGjcSessionForRead,
@@ -82,6 +83,21 @@ export const AUTORESEARCH_LEDGER_EVENT_KINDS = [
 ] as const;
 export type AutoresearchLedgerEventKind = (typeof AUTORESEARCH_LEDGER_EVENT_KINDS)[number];
 
+export type AutoresearchHandoffChoiceTarget = "ralplan" | "deep-interview" | "stop" | "custom";
+
+export interface AutoresearchHandoffChoice {
+	target: AutoresearchHandoffChoiceTarget;
+	executionBoundary?: RalplanExecutionBoundary;
+	selectedOption?: string;
+	recordedAt: string;
+}
+
+export interface AutoresearchHandoffState {
+	missionExists: boolean;
+	conclusive: boolean;
+	selection?: AutoresearchHandoffChoice;
+}
+
 /** The one mission artifact both intake entrypoints write. */
 export interface AutoresearchMission {
 	objective: string;
@@ -93,6 +109,8 @@ export interface AutoresearchMission {
 	intake: AutoresearchIntakeKind;
 	/** Immutable mission-generation identity that receipts must match. */
 	missionId?: string;
+	/** Trusted post-verdict handoff choice recorded by the Ask tool from explicit option metadata. */
+	handoffChoice?: AutoresearchHandoffChoice;
 	createdAt: string;
 	updatedAt: string;
 	/** Absolute path of the deep-interview spec consumed by spec intake. */
@@ -257,6 +275,39 @@ export function getAutoresearchPaths(cwd: string, sessionId?: string | null): Au
 	};
 }
 
+function parseAutoresearchHandoffChoice(value: unknown): AutoresearchHandoffChoice | undefined {
+	if (value === undefined) return undefined;
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice must be an object");
+	}
+	const record = value as Record<string, unknown>;
+	const target = record.target;
+	if (target !== "ralplan" && target !== "deep-interview" && target !== "stop" && target !== "custom") {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice has an invalid target");
+	}
+	const recordedAt = typeof record.recordedAt === "string" ? record.recordedAt.trim() : "";
+	if (!recordedAt) throw new AutoresearchCommandError(2, "mission.json handoffChoice is missing recordedAt");
+	const rawBoundary = record.executionBoundary;
+	const executionBoundary = rawBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawBoundary);
+	if (rawBoundary !== undefined && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice has an invalid executionBoundary");
+	}
+	if (target === "ralplan" && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice for ralplan is missing executionBoundary");
+	}
+	if (target !== "ralplan" && executionBoundary !== undefined) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice executionBoundary only applies to ralplan");
+	}
+	return {
+		target,
+		...(executionBoundary ? { executionBoundary } : {}),
+		...(typeof record.selectedOption === "string" && record.selectedOption.trim() !== ""
+			? { selectedOption: record.selectedOption }
+			: {}),
+		recordedAt,
+	};
+}
+
 function normalizeAutoresearchMission(value: unknown): AutoresearchMission {
 	if (!value || typeof value !== "object" || Array.isArray(value)) {
 		throw new AutoresearchCommandError(2, "autoresearch mission.json must contain a JSON object");
@@ -270,6 +321,7 @@ function normalizeAutoresearchMission(value: unknown): AutoresearchMission {
 	const createdAt = typeof record.createdAt === "string" ? record.createdAt : "";
 	const updatedAt = typeof record.updatedAt === "string" ? record.updatedAt : createdAt;
 	const intake: AutoresearchIntakeKind = record.intake === "handoff" ? "handoff" : "cold";
+	const handoffChoice = parseAutoresearchHandoffChoice(record.handoffChoice);
 	return {
 		objective,
 		mode: record.mode,
@@ -281,6 +333,7 @@ function normalizeAutoresearchMission(value: unknown): AutoresearchMission {
 		...(typeof record.missionId === "string" && record.missionId.trim() !== ""
 			? { missionId: record.missionId.trim() }
 			: {}),
+		...(handoffChoice ? { handoffChoice } : {}),
 		createdAt,
 		updatedAt,
 		...(typeof record.specPath === "string" && record.specPath.trim() !== "" ? { specPath: record.specPath } : {}),
@@ -399,6 +452,67 @@ async function persistAutoresearchMission(input: {
 	return input.mission;
 }
 
+/** Record an explicit verdict-handoff selection in trusted mission state. */
+export async function recordAutoresearchHandoffChoice(input: {
+	cwd: string;
+	sessionId?: string | null;
+	target: AutoresearchHandoffChoiceTarget;
+	executionBoundary?: RalplanExecutionBoundary;
+	selectedOption?: string;
+}): Promise<AutoresearchMission> {
+	const resolvedSessionId =
+		input.sessionId?.trim() ||
+		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	const paths = getAutoresearchPaths(input.cwd, resolvedSessionId);
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
+			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
+			if (!existing) {
+				throw new AutoresearchCommandError(1, "autoresearch handoff choice requires an active mission");
+			}
+			const now = new Date().toISOString();
+			const updated: AutoresearchMission = {
+				...existing,
+				updatedAt: now,
+				handoffChoice: {
+					target: input.target,
+					...(input.executionBoundary ? { executionBoundary: input.executionBoundary } : {}),
+					...(input.selectedOption ? { selectedOption: input.selectedOption } : {}),
+					recordedAt: now,
+				},
+			};
+			return persistAutoresearchMission({
+				cwd: input.cwd,
+				sessionId: resolvedSessionId,
+				mission: updated,
+				lockHeld: true,
+			});
+		},
+		{ cwd: input.cwd },
+	);
+}
+
+/** Read the trusted verdict-handoff selection plus conclusion status for native handoff enforcement. */
+export async function readAutoresearchHandoffState(
+	cwd: string,
+	sessionId?: string | null,
+): Promise<AutoresearchHandoffState> {
+	const resolvedSessionId =
+		sessionId?.trim() ||
+		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+	const mission = await readAutoresearchMission(cwd, resolvedSessionId);
+	if (!mission) return { missionExists: false, conclusive: false };
+	const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
+	const latestVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+	return {
+		missionExists: true,
+		conclusive: verdictEventDisposition(latestVerdict) === "conclusive",
+		...(mission.handoffChoice ? { selection: mission.handoffChoice } : {}),
+	};
+}
+
 /* ------------------------------ verbs ------------------------------ */
 
 /** read verb: current mission + append-only ledger snapshot. */
@@ -480,7 +594,7 @@ export async function autoresearchWrite(input: {
 			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
 			await retireLegacyOrphanedArtifactsUnderLock(input.cwd, resolvedSessionId, paths, existing);
 			if (existing) {
-				assertSuccessorIntakeAllowed(existing, await readAutoresearchLedger(input.cwd, resolvedSessionId));
+				assertSuccessorIntakeAllowed(existing, await readAutoresearchLedger(input.cwd, resolvedSessionId), slug);
 			}
 			const now = new Date().toISOString();
 			const sameMission = existing?.slug === slug;
@@ -692,6 +806,16 @@ function findLatestAutoresearchVerdictEvent(
 	return undefined;
 }
 
+function findLatestAutoresearchVerdictEventInLedger(
+	ledger: AutoresearchLedgerEvent[],
+): AutoresearchLedgerEvent | undefined {
+	for (let index = ledger.length - 1; index >= 0; index -= 1) {
+		const event = ledger[index]!;
+		if (event.event === "verdict_issued" && event.verdictReceipt) return event;
+	}
+	return undefined;
+}
+
 function verdictEventDisposition(event: AutoresearchLedgerEvent | undefined): unknown {
 	const receipt = event?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
 	const status = receipt?.status;
@@ -701,17 +825,16 @@ function verdictEventDisposition(event: AutoresearchLedgerEvent | undefined): un
 }
 
 /**
- * A base-era conclusive verdict lacks the generation identity needed to prove
- * it belongs to the current mission. Fail-closed provenance still refuses to
- * adopt it, but cleanup must surface the ambiguity instead of silently leaving
- * the working set behind for a successor mission.
+ * A base-era conclusive verdict may omit the slug or generation identity needed
+ * to prove ownership. Fail-closed provenance still refuses to adopt it, but
+ * cleanup must surface the ambiguity instead of silently leaving the working
+ * set behind for a successor mission.
  */
-function isUnidentifiedLegacyConclusiveVerdict(event: AutoresearchLedgerEvent, mission: AutoresearchMission): boolean {
+function isUnidentifiedLegacyConclusiveVerdict(event: AutoresearchLedgerEvent): boolean {
 	if (verdictEventDisposition(event) !== "conclusive") return false;
-	if (event.slug !== mission.slug) return false;
 	const receipt = event.verdictReceipt as { missionId?: unknown } | undefined;
 	return (
-		!hasAutoresearchMissionIdentity(mission.missionId) ||
+		!hasAutoresearchMissionIdentity(event.slug) ||
 		!hasAutoresearchMissionIdentity(event.missionId) ||
 		!hasAutoresearchMissionIdentity(receipt?.missionId)
 	);
@@ -728,12 +851,34 @@ function legacyAutoresearchCleanupRequiredError(mission: AutoresearchMission): A
 	);
 }
 
-function assertSuccessorIntakeAllowed(mission: AutoresearchMission | null, ledger: AutoresearchLedgerEvent[]): void {
+function conclusiveAutoresearchMissionError(mission: AutoresearchMission): AutoresearchCommandError {
+	return new AutoresearchCommandError(
+		1,
+		`autoresearch mission "${mission.slug}" has a conclusive verdict. ` +
+			"Run `gjc autoresearch clear` before starting another autoresearch mission.",
+	);
+}
+
+function assertSuccessorIntakeAllowed(
+	mission: AutoresearchMission | null,
+	ledger: AutoresearchLedgerEvent[],
+	incomingSlug: string,
+): void {
 	if (!mission) return;
-	const latestVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
-	if (!latestVerdict || verdictEventDisposition(latestVerdict) !== "conclusive") return;
-	if (!isUnidentifiedLegacyConclusiveVerdict(latestVerdict, mission)) return;
-	throw legacyAutoresearchCleanupRequiredError(mission);
+	const latestLedgerVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+	if (!latestLedgerVerdict || verdictEventDisposition(latestLedgerVerdict) !== "conclusive") return;
+	if (isUnidentifiedLegacyConclusiveVerdict(latestLedgerVerdict)) {
+		throw legacyAutoresearchCleanupRequiredError(mission);
+	}
+	if (incomingSlug !== mission.slug) return;
+	const latestMissionVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
+	if (
+		latestMissionVerdict &&
+		verdictEventDisposition(latestMissionVerdict) === "conclusive" &&
+		belongsToAutoresearchMission(latestMissionVerdict, mission)
+	) {
+		throw conclusiveAutoresearchMissionError(mission);
+	}
 }
 
 /** Retire a conclusive mission's full working set after its canonical skill handoff was dispatched. */
@@ -753,14 +898,17 @@ export async function autoresearchRetireConclusiveMissionAfterHandoff(
 			const mission = await readAutoresearchMission(cwd, resolvedSessionId);
 			if (!mission) return undefined;
 			const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
-			const latestVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
-			if (verdictEventDisposition(latestVerdict) !== "conclusive") return undefined;
-			if (!latestVerdict || !belongsToAutoresearchMission(latestVerdict, mission)) {
-				if (latestVerdict && isUnidentifiedLegacyConclusiveVerdict(latestVerdict, mission)) {
-					throw legacyAutoresearchCleanupRequiredError(mission);
-				}
-				return undefined;
+			const latestLedgerVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+			if (
+				latestLedgerVerdict &&
+				verdictEventDisposition(latestLedgerVerdict) === "conclusive" &&
+				isUnidentifiedLegacyConclusiveVerdict(latestLedgerVerdict)
+			) {
+				throw legacyAutoresearchCleanupRequiredError(mission);
 			}
+			const latestVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
+			if (!latestVerdict || verdictEventDisposition(latestVerdict) !== "conclusive") return undefined;
+			if (!belongsToAutoresearchMission(latestVerdict, mission)) return undefined;
 			const retirement = await clearAutoresearchMissionUnderLock({
 				cwd,
 				resolvedSessionId,
@@ -926,7 +1074,11 @@ export async function autoresearchIntake(input: {
 			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
 			await retireLegacyOrphanedArtifactsUnderLock(input.cwd, resolvedSessionId, paths, existing);
 			if (existing) {
-				assertSuccessorIntakeAllowed(existing, await readAutoresearchLedger(input.cwd, resolvedSessionId));
+				assertSuccessorIntakeAllowed(
+					existing,
+					await readAutoresearchLedger(input.cwd, resolvedSessionId),
+					parsed.slug,
+				);
 			}
 			const now = new Date().toISOString();
 			const sameMission = existing?.slug === parsed.slug;

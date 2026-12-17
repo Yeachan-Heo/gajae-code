@@ -3,6 +3,11 @@ import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import {
+	autoresearchIssueVerdict,
+	autoresearchRead,
+	autoresearchWrite,
+} from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import type { AppendOrMergeResult } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import * as deepInterviewRecorder from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import * as deepInterviewRuntime from "@gajae-code/coding-agent/gjc-runtime/deep-interview-runtime";
@@ -5757,5 +5762,140 @@ describe("AskTool Round-0 intent recovery", () => {
 		).toThrow("requires every topology field");
 		expect(gateEmitter.emitGate).not.toHaveBeenCalled();
 		expect(recorder).not.toHaveBeenCalled();
+	});
+});
+
+describe("AskTool autoresearch handoff choice metadata", () => {
+	it("records the selected verdict-handoff restriction in trusted mission state", async () => {
+		const sessionId = "ask-autoresearch-handoff";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "asked-handoff-mission",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const questions = [
+			{
+				id: "verdict-handoff",
+				question: "Choose the next step",
+				requireExplicitAnswer: true,
+				options: [
+					{
+						label: "ralplan",
+						handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+					},
+					{ label: "deep-interview", handoff_choice: { target: "deep-interview" as const } },
+					{
+						label: "Implementation plan (approval required)",
+						handoff_choice: { target: "ralplan" as const, execution_boundary: "approval-required" as const },
+					},
+					{ label: "stop", handoff_choice: { target: "stop" as const } },
+				],
+			},
+		];
+		const result = await tool.execute(
+			"ask-autoresearch-choice",
+			{ questions },
+			undefined,
+			undefined,
+			createContext({ select: async () => "Implementation plan (approval required)" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["Implementation plan (approval required)"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "approval-required",
+			selectedOption: "Implementation plan (approval required)",
+		});
+	});
+
+	it("records the canonical verdict-handoff labels for a conclusive mission without explicit metadata", async () => {
+		const sessionId = "ask-autoresearch-fallback";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "asked-fallback-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const result = await tool.execute(
+			"ask-autoresearch-fallback",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{ label: "ralplan" },
+							{ label: "deep-interview" },
+							{ label: "Implementation plan (approval required)" },
+							{ label: "stop" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+	});
+
+	it("validates complete handoff metadata and explicit answers", () => {
+		const validQuestion = {
+			id: "verdict-handoff",
+			question: "Choose the next step",
+			requireExplicitAnswer: true,
+			options: [
+				{ label: "ralplan", handoff_choice: { target: "ralplan", execution_boundary: "plan-only" } },
+				{ label: "stop", handoff_choice: { target: "stop" } },
+			],
+		};
+		expect(askSchema.safeParse({ questions: [validQuestion] }).success).toBe(true);
+		expect(
+			askSchema.safeParse({
+				questions: [{ ...validQuestion, requireExplicitAnswer: false }],
+			}).success,
+		).toBe(false);
+		expect(
+			askSchema.safeParse({
+				questions: [
+					{
+						...validQuestion,
+						options: [validQuestion.options[0], { label: "stop" }],
+					},
+				],
+			}).success,
+		).toBe(false);
+		expect(
+			askSchema.safeParse({
+				questions: [
+					{
+						...validQuestion,
+						options: [{ label: "ralplan", handoff_choice: { target: "ralplan" } }, validQuestion.options[1]],
+					},
+				],
+			}).success,
+		).toBe(false);
 	});
 });

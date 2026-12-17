@@ -442,6 +442,11 @@ describe("autoresearch ledger", () => {
 	it("retires a conclusive mission after its same-mission artifact is rewritten", async () => {
 		const root = await tempDir();
 		const initial = await autoresearchWrite(baseMission(root));
+		await Bun.sleep(5);
+		await autoresearchWrite(baseMission(root));
+		const rewritten = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(rewritten.mission?.createdAt).toBe(initial.mission.createdAt);
+		expect(rewritten.mission?.updatedAt).not.toBe(initial.mission.updatedAt);
 		await autoresearchIssueVerdict({
 			cwd: root,
 			sessionId: TEST_SESSION_ID,
@@ -450,11 +455,6 @@ describe("autoresearch ledger", () => {
 			caveats: [],
 			evaluator: "mission-agent",
 		});
-		await Bun.sleep(5);
-		await autoresearchWrite(baseMission(root));
-		const rewritten = await autoresearchRead(root, TEST_SESSION_ID);
-		expect(rewritten.mission?.createdAt).toBe(initial.mission.createdAt);
-		expect(rewritten.mission?.updatedAt).not.toBe(initial.mission.updatedAt);
 
 		const retired = await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID);
 		expect(retired?.cleared).toBe(true);
@@ -803,6 +803,71 @@ describe("autoresearch ledger", () => {
 		expect(successorStore.config?.name).toBe("successor-mission");
 	});
 
+	it("treats a slugless legacy conclusive receipt as ambiguous until explicit clear", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		const createdAt = "2026-01-01T00:00:00.000Z";
+		await Bun.write(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt,
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+		);
+		const legacyLedger = [
+			{
+				eventId: "legacy-created",
+				event: "mission_created",
+				timestamp: createdAt,
+				slug: "tokenizer-mission",
+				mode: "web",
+				objective: "Legacy mission",
+			},
+			{
+				eventId: "legacy-verdict-without-slug",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy conclusive verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			},
+		];
+		await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
+
+		await expect(autoresearchWrite({ ...baseMission(root), slug: "successor-mission" })).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
+		const specPath = await writeSpec(
+			root,
+			HANDBOFF_SPEC.replace("Interview ID: tokenizer-mission", "Interview ID: successor-mission"),
+		);
+		await expect(autoresearchIntake({ cwd: root, sessionId: TEST_SESSION_ID, specPath })).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
+		await expect(autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).mission?.slug).toBe("tokenizer-mission");
+
+		const cleared = await autoresearchClear(root, TEST_SESSION_ID);
+		expect(cleared.cleared).toBe(true);
+		const successor = await autoresearchWrite({ ...baseMission(root), slug: "successor-mission" });
+		expect(successor.mission.slug).toBe("successor-mission");
+	});
+
 	it("does not retire a recycled slug from a previous mission generation", async () => {
 		const root = await tempDir();
 		await autoresearchWrite(baseMission(root));
@@ -823,6 +888,35 @@ describe("autoresearch ledger", () => {
 		expect(retired).toBeUndefined();
 		expect(state.exists).toBe(true);
 		expect(state.mission?.slug).toBe("tokenizer-mission");
+	});
+
+	it("refuses same-slug intake after a conclusive verdict until explicit clear", async () => {
+		const root = await tempDir();
+		const initial = await autoresearchWrite(baseMission(root));
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const specPath = await writeSpec(root, HANDBOFF_SPEC);
+		await expect(autoresearchIntake({ cwd: root, sessionId: TEST_SESSION_ID, specPath })).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
+		await expect(
+			autoresearchWrite(baseMission(root, { objective: "Changed objective with the same slug" })),
+		).rejects.toThrow(/gjc autoresearch clear/);
+		const preserved = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(preserved.mission?.missionId).toBe(initial.mission.missionId);
+		expect(preserved.mission?.objective).toBe(initial.mission.objective);
+
+		const cleared = await autoresearchClear(root, TEST_SESSION_ID);
+		expect(cleared.cleared).toBe(true);
+		const successor = await autoresearchIntake({ cwd: root, sessionId: TEST_SESSION_ID, specPath });
+		expect(successor.mission?.slug).toBe("tokenizer-mission");
+		expect(successor.mission?.missionId).not.toBe(initial.mission.missionId);
 	});
 
 	it("rechecks the latest verdict under the retirement lock before moving artifacts", async () => {
@@ -902,6 +996,24 @@ describe("autoresearch ledger", () => {
 		expect(store.runs).toEqual([]);
 		expect(store.config?.name).toBe("successor-mission");
 		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
+	});
+
+	it("recovers an interrupted retirement for a slug beginning with two dots", async () => {
+		const root = await tempDir();
+		const dottedSpec = HANDBOFF_SPEC.replace("Interview ID: tokenizer-mission", "Interview ID: ..tokenizer-mission");
+		const specPath = await writeSpec(root, dottedSpec);
+		const intake = await autoresearchIntake({ cwd: root, sessionId: TEST_SESSION_ID, specPath });
+		expect(intake.mission?.slug).toBe("..tokenizer-mission");
+
+		await interruptRetirementMidMove(root);
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(true);
+
+		await autoresearchWrite(baseMission(root, { slug: "successor-mission" }));
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(state.mission?.slug).toBe("successor-mission");
+		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
+		expect((await fs.readdir(paths.retiredRoot)).some(name => name.startsWith("..tokenizer-mission"))).toBe(true);
 	});
 
 	it("recovers an interrupted retirement before a run-store write", async () => {

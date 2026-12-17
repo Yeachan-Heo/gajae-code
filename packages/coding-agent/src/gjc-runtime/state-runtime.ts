@@ -36,6 +36,7 @@ import {
 	type WorkflowStateMutationOwner,
 	type WorkflowStateReceipt,
 } from "../skill-state/workflow-state-contract";
+import { readAutoresearchHandoffState } from "./autoresearch-runtime";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { applyAmbiguityFloorToEnvelope } from "./deep-interview-ambiguity";
 import { crystalMarkdown, crystalSnapshotDigest, type DeepInterviewCrystal } from "./deep-interview-crystallize";
@@ -52,7 +53,12 @@ import {
 	mergeDeepInterviewEnvelope,
 	normalizeDeepInterviewEnvelope,
 } from "./deep-interview-state";
-import { parseRalplanExecutionBoundary } from "./ralplan-execution-boundary";
+import {
+	parseRalplanExecutionBoundary,
+	parseRalplanExecutionBoundaryArgs,
+	RALPLAN_HANDOFF_BOUNDARY_FIELD,
+	type RalplanExecutionBoundary,
+} from "./ralplan-execution-boundary";
 import { captureRepositoryBinding, publicRepositoryBinding } from "./repository-binding";
 import {
 	activeEntryPath,
@@ -1937,7 +1943,8 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 			if (
 				mode === "ralplan" &&
 				ralplanClearFrom === undefined &&
-				merged.execution_boundary !== existingPayload.execution_boundary
+				(merged.execution_boundary !== existingPayload.execution_boundary ||
+					merged[RALPLAN_HANDOFF_BOUNDARY_FIELD] !== existingPayload[RALPLAN_HANDOFF_BOUNDARY_FIELD])
 			) {
 				throw new StateCommandError(2, "Ralplan execution boundary cannot change through generic state write");
 			}
@@ -2442,7 +2449,10 @@ async function handleClear(
 				updated_at: clearedAt,
 				version: WORKFLOW_STATE_VERSION,
 			};
-			if (mode === "ralplan") delete cleared.execution_boundary;
+			if (mode === "ralplan") {
+				delete cleared.execution_boundary;
+				delete cleared[RALPLAN_HANDOFF_BOUNDARY_FIELD];
+			}
 			cleared.skill = mode;
 			if (planRetired) discardUltragoalPlanProjection(cleared);
 			if (mode === "ultragoal") {
@@ -5192,6 +5202,15 @@ async function handleHandoffUnlocked(
 	const { selectors, caller, callee, calleeIsWorkflow, callerPath, calleePath } = resolved;
 	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
 	const forced = hasFlag(args, "--force");
+	const executionBoundaryFlag = parseRalplanExecutionBoundaryArgs(args);
+	let cliExecutionBoundary: RalplanExecutionBoundary | undefined;
+	if (executionBoundaryFlag.present) {
+		if ("error" in executionBoundaryFlag) throw new StateCommandError(2, executionBoundaryFlag.error);
+		cliExecutionBoundary = executionBoundaryFlag.value;
+	}
+	if (cliExecutionBoundary && !(caller === "autoresearch" && callee === "ralplan")) {
+		throw new StateCommandError(2, "--execution-boundary is only supported on autoresearch handoff to ralplan");
+	}
 	const callerRead = await readExistingStateForMutation(callerPath);
 	if (callerRead.kind === "corrupt" && !forced) {
 		throw new StateCommandError(
@@ -5214,6 +5233,44 @@ async function handleHandoffUnlocked(
 		!(existingCaller.current_phase === "handoff" && existingCaller.handoff_to === callee)
 	)
 		throw new StateCommandError(2, `gjc state ${caller} handoff: caller is not active`);
+	let ralplanHandoffBoundary: RalplanExecutionBoundary | undefined;
+	if (caller === "autoresearch") {
+		const handoffState = await readAutoresearchHandoffState(cwd, sessionId);
+		const selection = handoffState.selection;
+		if (selection) {
+			if (selection.target !== callee) {
+				throw new StateCommandError(
+					2,
+					`autoresearch handoff selection targets "${selection.target}" and conflicts with --to ${callee}`,
+				);
+			}
+			if (callee === "ralplan") {
+				const selectedBoundary = parseRalplanExecutionBoundary(selection.executionBoundary);
+				if (!selectedBoundary) {
+					throw new StateCommandError(
+						2,
+						"autoresearch handoff selection is missing its Ralplan execution boundary",
+					);
+				}
+				if (cliExecutionBoundary && cliExecutionBoundary !== selectedBoundary) {
+					throw new StateCommandError(
+						2,
+						`Ralplan execution boundary "${cliExecutionBoundary}" conflicts with the selected "${selectedBoundary}" boundary`,
+					);
+				}
+				ralplanHandoffBoundary = selectedBoundary;
+			}
+		} else if (callee === "ralplan") {
+			if (cliExecutionBoundary) {
+				ralplanHandoffBoundary = cliExecutionBoundary;
+			} else if (handoffState.conclusive) {
+				throw new StateCommandError(
+					2,
+					"autoresearch handoff to ralplan requires a selected Ralplan execution boundary",
+				);
+			}
+		}
+	}
 	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 	if (caller === "deep-interview" && callee === "ultragoal") {
 		if ((!exactRecovery && existingCaller.active !== true) || existingCaller.current_phase !== "handoff")
@@ -5802,6 +5859,20 @@ async function handleHandoffUnlocked(
 		receipt: calleeReceipt,
 	};
 	const ralplanGeneration = workflowCallee === "ralplan" ? randomUUID() : undefined;
+	if (workflowCallee === "ralplan" && ralplanHandoffBoundary) {
+		if (!retiredRalplan && existingCallee.execution_boundary !== undefined) {
+			const existingBoundary = parseRalplanExecutionBoundary(existingCallee.execution_boundary);
+			if (!existingBoundary) throw new StateCommandError(2, "existing Ralplan execution boundary is invalid");
+			if (existingBoundary !== ralplanHandoffBoundary) {
+				throw new StateCommandError(
+					2,
+					`Ralplan execution boundary "${existingBoundary}" conflicts with the selected "${ralplanHandoffBoundary}" boundary`,
+				);
+			}
+		}
+		mergedCalleeState.execution_boundary = ralplanHandoffBoundary;
+		mergedCalleeState[RALPLAN_HANDOFF_BOUNDARY_FIELD] = ralplanHandoffBoundary;
+	}
 	if (ralplanGeneration) {
 		mergedCalleeState.ralplan_generation = ralplanGeneration;
 		delete mergedCalleeState.ralplan_clear_from_sha256;

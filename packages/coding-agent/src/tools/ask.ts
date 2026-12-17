@@ -37,6 +37,7 @@ import {
 	renderDeepInterviewAskQuestion,
 } from "../deep-interview/render-middleware";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
+import { readAutoresearchHandoffState, recordAutoresearchHandoffChoice } from "../gjc-runtime/autoresearch-runtime";
 import { appendOrMergeDeepInterviewRound, syncDeepInterviewRecorderHud } from "../gjc-runtime/deep-interview-recorder";
 import {
 	assertDeepInterviewCrystalCoversLiveTranscript,
@@ -1047,6 +1048,91 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			}),
 			intentContract(meta) !== undefined || intentReview(meta) !== undefined,
 		);
+	}
+
+	/**
+	 * Record an explicit verdict-handoff selection from structured option metadata
+	 * into trusted mission state. The Ask tool owns this write so model-facing
+	 * answer text is never the only copy of the selected restriction.
+	 */
+	async #recordAutoresearchHandoffChoice(
+		q: AskParams["questions"][number],
+		selectedOptions: string[],
+		customInput: string | undefined,
+		options: { unanswered?: boolean; clarificationQuestion?: string } = {},
+	): Promise<void> {
+		const hasMarkedOption = q.options.some(option => option.handoff_choice !== undefined);
+		if (!hasMarkedOption) {
+			if (options.clarificationQuestion !== undefined || options.unanswered === true) return;
+			if (customInput !== undefined || selectedOptions.length !== 1) return;
+			const canonicalChoices = new Map([
+				["ralplan", { target: "ralplan" as const, executionBoundary: "plan-only" as const }],
+				[
+					"Implementation plan (approval required)",
+					{ target: "ralplan" as const, executionBoundary: "approval-required" as const },
+				],
+				["deep-interview", { target: "deep-interview" as const }],
+				["stop", { target: "stop" as const }],
+			]);
+			if (
+				q.options.length !== canonicalChoices.size ||
+				!q.options.every(option => canonicalChoices.has(option.label))
+			) {
+				return;
+			}
+			const fallback = canonicalChoices.get(selectedOptions[0]!);
+			if (!fallback) return;
+			const fallbackBoundary = "executionBoundary" in fallback ? fallback.executionBoundary : undefined;
+			const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
+			if (!sessionId) return;
+			const state = await readAutoresearchHandoffState(this.session.cwd, sessionId);
+			if (!state.missionExists || !state.conclusive) return;
+			try {
+				await recordAutoresearchHandoffChoice({
+					cwd: this.session.cwd,
+					sessionId,
+					target: fallback.target,
+					...(fallbackBoundary ? { executionBoundary: fallbackBoundary } : {}),
+					selectedOption: selectedOptions[0],
+				});
+			} catch (error) {
+				throw new ToolError(
+					`autoresearch handoff choice could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			return;
+		}
+		if (options.clarificationQuestion !== undefined || options.unanswered === true) return;
+		let target: "ralplan" | "deep-interview" | "stop" | "custom" = "custom";
+		let executionBoundary: "plan-only" | "approval-required" | undefined;
+		let selectedOption: string | undefined;
+		if (customInput === undefined && selectedOptions.length === 1) {
+			selectedOption = selectedOptions[0];
+			const chosen = q.options.find(
+				option => option.label === selectedOption && option.handoff_choice !== undefined,
+			);
+			if (chosen?.handoff_choice) {
+				target = chosen.handoff_choice.target;
+				executionBoundary = chosen.handoff_choice.execution_boundary;
+			}
+		}
+		const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
+		if (!sessionId) {
+			throw new ToolError("autoresearch handoff choice requires a session id");
+		}
+		try {
+			await recordAutoresearchHandoffChoice({
+				cwd: this.session.cwd,
+				sessionId,
+				target,
+				...(executionBoundary ? { executionBoundary } : {}),
+				...(selectedOption ? { selectedOption } : {}),
+			});
+		} catch (error) {
+			throw new ToolError(
+				`autoresearch handoff choice could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
 	/**
@@ -2101,6 +2187,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				executionGateId,
 				executionPresentation,
 			);
+			await this.#recordAutoresearchHandoffChoice(q, selectedOptions, customInput, {
+				unanswered,
+				clarificationQuestion,
+			});
 			const details: AskToolDetails = {
 				question: q.question,
 				options: optionLabels,
@@ -2196,6 +2286,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			) {
 				await this.#recordDeepInterviewRound(q, selectedOptions, customInput);
 			}
+			await this.#recordAutoresearchHandoffChoice(q, selectedOptions, customInput, {
+				unanswered: timedOut,
+				clarificationQuestion,
+			});
 
 			if (navAction === "back") {
 				questionIndex = Math.max(0, questionIndex - 1);

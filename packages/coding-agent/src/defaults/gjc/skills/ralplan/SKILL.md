@@ -60,7 +60,7 @@ The seed/write receipt's `repository_binding.worktreeRoot` is the canonical arti
 
 This skill runs GJC planning in consensus mode for the provided arguments.
 
-For an autoresearch handoff carrying `--execution-boundary`, seed or verify the run before launching Planner: invoke `gjc ralplan --execution-boundary <plan-only|approval-required> --json "<task description>"` and retain its `run_id`, `session_id`, `repository_binding`, and `execution_boundary` receipt fields. Every later `--write` uses that exact run; a missing or mismatched boundary is a stop condition, never a reason to seed unrestricted.
+For an autoresearch handoff carrying `--execution-boundary`, seed or verify the run before launching Planner: invoke `gjc ralplan --execution-boundary <plan-only|approval-required> --json "<task description>"` and retain its `run_id`, `session_id`, `repository_binding`, and `execution_boundary` receipt fields. Every later `--write` uses that exact run; a missing or mismatched boundary is a stop condition, never a reason to seed unrestricted. A handoff-bound Ralplan run rejects a missing or conflicting execution boundary before final admission even when `gjc.ralplan.autoHandoff` is set.
 
 The consensus workflow:
 1. **Planner** creates the initial plan and a compact **RALPLAN-DR summary** before review. Launch the Planner ONCE per run as a detached, resumable subagent (await it before the Architect) and record its returned subagent id as the run's persisted Planner id; persist the stage with `gjc ralplan --write --worktree-root <repository_binding.worktreeRoot> --stage planner --stage_n 1 --artifact-env GJC_RALPLAN_ARTIFACT --planner-id <id> --planner-resumable <true|false>` (see **Persisted role agents** below):

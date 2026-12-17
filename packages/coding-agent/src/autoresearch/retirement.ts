@@ -43,7 +43,8 @@ function assertRetiredLocation(paths: AutoresearchArtifactPaths, retiredTo: stri
 	const root = path.resolve(paths.retiredRoot);
 	const target = path.resolve(retiredTo);
 	const relative = path.relative(root, target);
-	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+	const parentComponent = relative === ".." || relative.startsWith(`..${path.sep}`);
+	if (relative === "" || parentComponent || path.isAbsolute(relative)) {
 		throw new Error(`autoresearch retirement target is outside the retired root: ${retiredTo}`);
 	}
 	return target;

@@ -341,6 +341,33 @@ export const TOOL_CATALOG: Readonly<Record<string, ToolCatalogEntry>> = {
 										"is_approval_option": {
 											"type": "boolean",
 											"description": "marks this option as an execution approval choice (for ralplan/deep-interview handoffs)"
+										},
+										"handoff_choice": {
+											"type": "object",
+											"properties": {
+												"target": {
+													"type": "string",
+													"enum": [
+														"ralplan",
+														"deep-interview",
+														"stop"
+													],
+													"description": "workflow target selected by this handoff option"
+												},
+												"execution_boundary": {
+													"type": "string",
+													"enum": [
+														"plan-only",
+														"approval-required"
+													],
+													"description": "Ralplan execution restriction bound to a ralplan target"
+												}
+											},
+											"required": [
+												"target"
+											],
+											"additionalProperties": false,
+											"description": "optional structured verdict-handoff choice recorded in trusted workflow state when selected"
 										}
 									},
 									"required": [
