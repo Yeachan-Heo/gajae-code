@@ -120,15 +120,16 @@ export function cloneSpawnRelation(relation: SpawnRelationV1): SpawnRelationV1 {
 	};
 }
 
-/** Reads deduplicated durable parent transcript links, bounded and order-stable. */
+/** Reads the newest deduplicated durable parent transcript links, bounded and order-stable. */
 export function readSubsessionLinks(
 	entries: readonly { readonly type?: unknown; readonly customType?: unknown; readonly data?: unknown }[],
 ): readonly SpawnRelationV1[] {
 	const byId = new Map<string, SpawnRelationV1>();
-	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== SUBSESSION_LINK_CUSTOM_TYPE) continue;
+	for (let index = entries.length - 1; index >= 0; index -= 1) {
+		const entry = entries[index];
+		if (entry?.type !== "custom" || entry.customType !== SUBSESSION_LINK_CUSTOM_TYPE) continue;
 		if (!isSpawnRelationV1(entry.data)) continue;
-		byId.set(entry.data.relationId, cloneSpawnRelation(entry.data));
+		if (!byId.has(entry.data.relationId)) byId.set(entry.data.relationId, cloneSpawnRelation(entry.data));
 		if (byId.size >= MAX_RETAINED_SPAWN_RELATIONS) break;
 	}
 	return [...byId.values()].sort((left, right) => left.createdAt - right.createdAt);

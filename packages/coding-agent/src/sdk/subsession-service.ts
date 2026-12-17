@@ -580,8 +580,13 @@ export class SubsessionService {
 			});
 		}
 		return [...bySession.values()]
-			.sort((left, right) => (left.relation?.createdAt ?? 0) - (right.relation?.createdAt ?? 0))
-			.slice(0, MAX_RETAINED_SPAWN_RELATIONS);
+			.sort(
+				(left, right) =>
+					(right.relation?.createdAt ?? 0) - (left.relation?.createdAt ?? 0) ||
+					left.sessionId.localeCompare(right.sessionId),
+			)
+			.slice(0, MAX_RETAINED_SPAWN_RELATIONS)
+			.sort((left, right) => (left.relation?.createdAt ?? 0) - (right.relation?.createdAt ?? 0));
 	}
 
 	/**
@@ -591,12 +596,32 @@ export class SubsessionService {
 	 */
 	async loadRetainedChildren(): Promise<readonly RetainedSubsessionSummary[]> {
 		if (this.#disposed) return this.retainedRoster();
-		if (typeof this.#connection.relations !== "function") return this.retainedRoster();
-		await this.#connection.connect();
-		this.#connection.assertCurrent();
-		const raw = await this.#connection.relations();
-		if (!isRecord(raw) || raw.ok !== true || !isRecord(raw.result) || !Array.isArray(raw.result.relations))
-			throw new SubsessionError("unavailable", "Retained child relations could not be read.");
+		const brokerEntries = new Map<string, { relation: SpawnRelationV1; closeState?: unknown }>();
+		if (typeof this.#connection.relations === "function") {
+			try {
+				await this.#connection.connect();
+				this.#connection.assertCurrent();
+				const raw = await this.#connection.relations();
+				if (!isRecord(raw) || raw.ok !== true || !isRecord(raw.result) || !Array.isArray(raw.result.relations))
+					throw new SubsessionError("unavailable", "Retained child relations could not be read.");
+				for (const item of raw.result.relations.slice(0, MAX_RETAINED_SPAWN_RELATIONS)) {
+					if (!isRecord(item) || !isSpawnRelationV1(item.relation)) continue;
+					const relation = cloneSpawnRelation(item.relation);
+					brokerEntries.set(relation.relationId, { relation, closeState: item.closeState });
+				}
+			} catch {
+				// Broker reconciliation is best-effort; durable parent links still resolve read-only.
+			}
+			if (this.#disposed) return this.retainedRoster();
+		}
+		const linkedEntries = new Map<string, { relation: SpawnRelationV1; closeState?: unknown }>();
+		for (const relation of readSubsessionLinks(this.#sessionManager?.getEntries() ?? []))
+			linkedEntries.set(relation.relationId, { relation });
+		for (const [relationId, entry] of brokerEntries) linkedEntries.set(relationId, entry);
+		const selected = [...linkedEntries.values()]
+			.sort((left, right) => right.relation.createdAt - left.relation.createdAt)
+			.slice(0, MAX_RETAINED_SPAWN_RELATIONS)
+			.sort((left, right) => left.relation.createdAt - right.relation.createdAt);
 		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
 		const findRetainedSessionFile = async (cwd: string, sessionId: string): Promise<string | undefined> => {
 			const scoped = await this.#findRetainedSessionFile(cwd, sessionId);
@@ -607,14 +632,12 @@ export class SubsessionService {
 			return (await agentInventory).find(session => session.id === sessionId)?.path;
 		};
 		const next = new Map<string, RetainedSubsessionSummary>();
-		for (const item of raw.result.relations.slice(0, MAX_RETAINED_SPAWN_RELATIONS)) {
-			if (!isRecord(item) || !isSpawnRelationV1(item.relation)) continue;
-			const relation = cloneSpawnRelation(item.relation);
+		for (const { relation, closeState } of selected) {
 			this.#recordParentLink(relation);
 			if (this.#children.has(relation.childSessionId) || next.has(relation.childSessionId)) continue;
 			const sessionFile = await findRetainedSessionFile(relation.workspace.cwd, relation.childSessionId);
 			const hostState: HostedSessionHostState = sessionFile
-				? item.closeState === "closed"
+				? closeState === "closed"
 					? "closed"
 					: "offline"
 				: "unavailable";
@@ -782,4 +805,26 @@ export class SubsessionService {
 		this.#emitRosterChange();
 		return record.close;
 	}
+}
+
+/** Resolve durable parent transcript links against the read-only managed transcript inventory. */
+export async function resolveRetainedTranscriptLinks(
+	entries: readonly { readonly type?: unknown; readonly customType?: unknown; readonly data?: unknown }[],
+	agentDir: string | undefined,
+): Promise<readonly RetainedSubsessionSummary[]> {
+	const links = readSubsessionLinks(entries);
+	if (links.length === 0) return [];
+	const inventory = await SessionManager.listAll(undefined, agentDir).catch(() => []);
+	const byId = new Map(inventory.map(session => [session.id, session.path]));
+	return links.map(relation => {
+		const sessionFile = byId.get(relation.childSessionId);
+		return {
+			sessionId: relation.childSessionId,
+			label: relation.label ?? "Hosted session",
+			cwd: relation.workspace.cwd,
+			hostState: sessionFile ? "offline" : "unavailable",
+			relation,
+			...(sessionFile === undefined ? {} : { sessionFile }),
+		};
+	});
 }

@@ -118,7 +118,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 }
 
 import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
-import { readSubsessionLinks } from "../../sdk/subsession-relation";
+import { type RetainedSubsessionSummary, resolveRetainedTranscriptLinks } from "../../sdk/subsession-service";
 import {
 	filterAutoImportOAuthCredentials,
 	formatDiscoverySummary,
@@ -2308,15 +2308,32 @@ export class SelectorController {
 		}
 		const tree = getTreeForInternalRead(this.ctx.sessionManager);
 		const realLeafId = this.ctx.sessionManager.getLeafId();
-		const children =
-			service?.knownChildLinks() ??
-			readSubsessionLinks(this.ctx.sessionManager.getEntries()).map(relation => ({
-				sessionId: relation.childSessionId,
-				label: relation.label ?? "Hosted session",
-				cwd: relation.workspace.cwd,
-				hostState: "offline" as const,
-				relation,
-			}));
+		let children = service?.knownChildLinks() ?? [];
+		const links = await resolveRetainedTranscriptLinks(
+			this.ctx.sessionManager.getEntries(),
+			this.ctx.settings.getAgentDir(),
+		);
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		if (!service) {
+			children = links;
+		} else {
+			const merged = new Map(children.map(child => [child.sessionId, child]));
+			for (const link of links) {
+				const existing = merged.get(link.sessionId);
+				if (!existing) {
+					merged.set(link.sessionId, link);
+					continue;
+				}
+				if (!existing.sessionFile && existing.hostState !== "open") {
+					merged.set(link.sessionId, {
+						...existing,
+						hostState: existing.hostState === "closed" ? existing.hostState : link.hostState,
+						...(link.sessionFile === undefined ? {} : { sessionFile: link.sessionFile }),
+					});
+				}
+			}
+			children = [...merged.values()];
+		}
 
 		if (tree.length === 0 && children.length === 0) {
 			this.ctx.showStatus("No entries in session");
@@ -3461,9 +3478,13 @@ export class SelectorController {
 		const service = sessionSubsessions(parent);
 		if (service) await service.loadRetainedChildren().catch(() => undefined);
 		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		const offlineLinks: readonly RetainedSubsessionSummary[] = service
+			? []
+			: await resolveRetainedTranscriptLinks(this.ctx.sessionManager.getEntries(), this.ctx.settings.getAgentDir());
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
 		const hosted = () => {
 			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
-			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? [])];
+			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? []), ...offlineLinks];
 		};
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		let cleanup: (() => void) | undefined;

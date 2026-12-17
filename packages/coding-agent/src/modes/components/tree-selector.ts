@@ -10,6 +10,7 @@ import {
 	TruncatedText,
 	truncateToWidth,
 } from "@gajae-code/tui";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type { TreeFilterMode } from "../../config/settings-schema";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
@@ -878,7 +879,7 @@ class SessionGraphList implements Component {
 }
 
 function sanitizeGraphText(text: string): string {
-	return Bun.stripANSI(text).replace(/[\r\n\t]/g, " ");
+	return sanitizeDisplayLine(text).replace(/\t/g, " ");
 }
 
 /** Component that displays the current search query */
