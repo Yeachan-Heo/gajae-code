@@ -4814,7 +4814,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							cwd,
 							eventBus,
 							settings.get("disabledExtensions"),
-							{ agentDir, profileAuthority, settings },
+							{ agentDir, profileAuthority, settings, includeProject: includeProjectPlugins },
 						);
 			} catch (error) {
 				logger.warn(

@@ -32,9 +32,13 @@ async function loadRuntimeConfig(): Promise<PluginRuntimeConfig> {
 }
 
 /**
- * Load project-local plugin overrides (checks .gjc and .pi directories).
+ * Load project-local plugin overrides (checks .gjc and .pi directories). A confined
+ * session (`includeProject: false`) reads none of them: `.gjc/plugin-overrides.json`
+ * cannot be written by the model, but a sibling `.gemini/plugin-overrides.json` can,
+ * and it would otherwise toggle features or disable a user-installed plugin.
  */
-async function loadProjectOverrides(cwd: string): Promise<ProjectPluginOverrides> {
+async function loadProjectOverrides(cwd: string, includeProject = true): Promise<ProjectPluginOverrides> {
+	if (!includeProject) return {};
 	for (const overridesPath of getConfigDirPaths("plugin-overrides.json", { user: false, cwd })) {
 		try {
 			return await Bun.file(overridesPath).json();
@@ -47,9 +51,10 @@ async function loadProjectOverrides(cwd: string): Promise<ProjectPluginOverrides
 }
 /**
  * Get list of enabled plugins with their resolved configurations.
- * Respects both global runtime config and project overrides.
+ * Respects both global runtime config and project overrides, unless `includeProject`
+ * is false (a confined session), in which case project overrides are skipped.
  */
-export async function getEnabledPlugins(cwd: string): Promise<InstalledPlugin[]> {
+export async function getEnabledPlugins(cwd: string, includeProject = true): Promise<InstalledPlugin[]> {
 	const pkgJsonPath = getPluginsPackageJson();
 	// A missing package.json is not "nothing installed": `plugin link` never creates it.
 	let pkg: { dependencies?: Record<string, string> } = {};
@@ -65,7 +70,7 @@ export async function getEnabledPlugins(cwd: string): Promise<InstalledPlugin[]>
 	}
 
 	const runtimeConfig = await loadRuntimeConfig();
-	const projectOverrides = await loadProjectOverrides(cwd);
+	const projectOverrides = await loadProjectOverrides(cwd, includeProject);
 	const plugins: InstalledPlugin[] = [];
 	for (const name of installedPluginNames(pkg.dependencies, runtimeConfig)) {
 		const pluginPkgPath = path.join(nodeModulesPath, name, "package.json");
@@ -262,8 +267,8 @@ export async function getAllPluginCommandPaths(cwd: string): Promise<string[]> {
 /**
  * Get all extension module paths from all enabled plugins.
  */
-export async function getAllPluginExtensionPaths(cwd: string): Promise<string[]> {
-	const plugins = await getEnabledPlugins(cwd);
+export async function getAllPluginExtensionPaths(cwd: string, includeProject = true): Promise<string[]> {
+	const plugins = await getEnabledPlugins(cwd, includeProject);
 	const paths: string[] = [];
 
 	for (const plugin of plugins) {
