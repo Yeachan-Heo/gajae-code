@@ -2142,9 +2142,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 										options.parentFilesystemRoot ? childCwd : undefined,
 									),
 								)
-							: options.parentFilesystemRoot
-								? SessionManager.create(worktree ?? cwd, undefined, undefined, "exempt", true)
-								: SessionManager.inMemory(worktree ?? cwd);
+							: SessionManager.inMemory(worktree ?? cwd);
 			openedSessionManager = sessionManager;
 			if (options.parentFilesystemRoot) {
 				const sessionCwd = sessionManager.getCwd();
@@ -2157,8 +2155,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					throw new Error(`Task session root ${sessionCwd} does not match the confined child cwd (${childCwd}).`);
 				}
 				// Managed, explicit, and staged opens already carry the scope; only an
-				// in-memory manager still needs it, and confineToCwd() rejects a
-				// published unconfined transcript.
+				// in-memory manager (a parent with no session store persists no child)
+				// still needs it, and confineToCwd() rejects a published unconfined transcript.
 				if (!sessionManager.isFilesystemConfined()) sessionManager.confineToCwd();
 			}
 			if (options.parentArtifactManager && !options.preflightProbe && !options.preflightDurable) {
