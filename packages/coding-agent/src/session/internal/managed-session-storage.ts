@@ -189,13 +189,29 @@ export class ManagedAppendNoSpaceError extends Error {
 	}
 }
 
+/**
+ * The native append hit a full device without a validated predecessor identity (an
+ * unserialized NFS write). It may have partially mutated the file, but no safe repair
+ * fence can be captured; the session must surface repair as unavailable instead of
+ * arming a rewrite against its stale expected identity.
+ */
+export class ManagedAppendRepairUnavailableError extends Error {
+	constructor() {
+		super("managed_append_no_space_repair_unavailable");
+		this.name = "ManagedAppendRepairUnavailableError";
+	}
+}
+
 /** The native append's failure as an error; a cut-short append keeps the file it left. */
 function nativeAppendFailure(result: RecoveryFsResult): Error {
-	if (result.code === "no_space" && result.identity)
-		return new ManagedCommittedMutationError(
-			"append",
-			new ManagedAppendNoSpaceError(managedFileIdentityFromNative(result.identity)),
-		);
+	if (result.code === "no_space") {
+		if (result.identity)
+			return new ManagedCommittedMutationError(
+				"append",
+				new ManagedAppendNoSpaceError(managedFileIdentityFromNative(result.identity)),
+			);
+		return new ManagedCommittedMutationError("append", new ManagedAppendRepairUnavailableError());
+	}
 	return managedAppendFailure(result.code);
 }
 

@@ -175,6 +175,7 @@ import {
 	ManagedAppendIdentityMismatchError,
 	ManagedAppendNoSpaceError,
 	type ManagedAppendReceipt,
+	ManagedAppendRepairUnavailableError,
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
@@ -337,6 +338,7 @@ import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	replaceSessionCommitMarkerCheckedSync,
+	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 
@@ -2716,6 +2718,15 @@ function diskFullAppendIdentity(error: unknown): ManagedFileIdentity | undefined
 	return undefined;
 }
 
+/** A managed no-space failure that left no validated predecessor identity to repair from. */
+function isManagedAppendRepairUnavailable(error: unknown): boolean {
+	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
+		if (current instanceof ManagedAppendRepairUnavailableError) return true;
+		current = current.cause;
+	}
+	return false;
+}
+
 function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
 	return error instanceof SessionHeldError || error instanceof SessionOwnershipError;
 }
@@ -4356,6 +4367,110 @@ export async function loadEntriesFromFile(
 	}
 
 	return entries;
+}
+
+interface PlainTranscriptLoadIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly nlink?: bigint;
+	readonly size: number;
+	readonly mtimeNs: bigint;
+	readonly ctimeNs?: bigint;
+	readonly mtimeMs?: number;
+	readonly sha256: string;
+}
+
+function plainTranscriptStatFromIdentity(identity: PlainTranscriptLoadIdentity): SessionStorageStat {
+	const mtimeMs = identity.mtimeMs ?? Number(identity.mtimeNs) / 1_000_000;
+	return {
+		dev: identity.dev,
+		ino: identity.ino,
+		nlink: identity.nlink,
+		size: identity.size,
+		mtimeMs,
+		mtimeNs: identity.mtimeNs,
+		ctimeNs: identity.ctimeNs ?? 0n,
+		mtime: new Date(mtimeMs),
+		isFile: true,
+	};
+}
+
+/**
+ * Load a plain transcript together with the exact descriptor identity and content digest of the
+ * bytes that produced its entries. Repair authorization binds to this baseline, so a peer append
+ * that lands while hydration awaits blob work cannot be blessed as the loaded view.
+ */
+async function loadEntriesWithIdentityFromFile(
+	filePath: string,
+	storage: SessionStorage,
+): Promise<{ entries: FileEntry[]; identity?: PlainTranscriptLoadIdentity }> {
+	let content: string | undefined;
+	let snapshotBase: Omit<PlainTranscriptLoadIdentity, "sha256"> | undefined;
+	let sha256: string | undefined;
+	let snapshotRefusedNoFollow = false;
+	if (storage instanceof FileSessionStorage && typeof storage.readSnapshotSync === "function") {
+		try {
+			const snapshot = storage.readSnapshotSync(filePath);
+			content = Buffer.from(snapshot.bytes).toString("utf8");
+			sha256 = crypto.createHash("sha256").update(snapshot.bytes).digest("hex");
+			snapshotBase = {
+				dev: snapshot.stat.dev,
+				ino: snapshot.stat.ino,
+				nlink: snapshot.stat.nlink,
+				size: snapshot.stat.size,
+				mtimeNs: snapshot.stat.mtimeNs,
+				ctimeNs: snapshot.stat.ctimeNs,
+				mtimeMs: snapshot.stat.mtimeMs,
+			};
+		} catch (error) {
+			if (isEnoent(error)) return { entries: [] };
+			const code = (error as NodeJS.ErrnoException).code;
+			// Preserve the legacy readText symlink-following path when O_NOFOLLOW refused it.
+			if (code !== "ELOOP") throw error;
+			snapshotRefusedNoFollow = true;
+		}
+	}
+	if (content === undefined) {
+		let beforeStat: SessionStorageStat | undefined;
+		if (!snapshotRefusedNoFollow) {
+			try {
+				beforeStat = storage.statSync(filePath);
+			} catch {
+				beforeStat = undefined;
+			}
+		}
+		try {
+			content = await storage.readText(filePath);
+		} catch (err) {
+			if (isEnoent(err)) return { entries: [] };
+			throw err;
+		}
+		sha256 = crypto.createHash("sha256").update(content, "utf8").digest("hex");
+		try {
+			const afterStat = storage.statSync(filePath);
+			if (beforeStat && sameSessionStorageContentStat(beforeStat, afterStat)) {
+				snapshotBase = {
+					dev: afterStat.dev,
+					ino: afterStat.ino,
+					nlink: afterStat.nlink,
+					size: afterStat.size,
+					mtimeNs: afterStat.mtimeNs,
+					ctimeNs: afterStat.ctimeNs,
+					mtimeMs: afterStat.mtimeMs,
+				};
+			}
+		} catch {
+			snapshotBase = undefined;
+		}
+	}
+	const entries = parseSessionEntries(content);
+	if (entries.length === 0) return { entries };
+	const header = entries[0] as SessionHeader;
+	if (header.type !== "session" || typeof header.id !== "string") return { entries: [] };
+	return {
+		entries,
+		identity: snapshotBase && sha256 !== undefined ? { ...snapshotBase, sha256 } : undefined,
+	};
 }
 
 function sameResumeIdentity(left: ResumeSessionIdentity, right: ResumeSessionIdentity): boolean {
@@ -8166,7 +8281,7 @@ interface SessionManagerStateSnapshot {
 	migrationOnly: boolean;
 	plainDiskFullRepairPending: boolean;
 	plainDiskFullRepairExpected:
-		| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined }
+		| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined; readonly sha256?: string }
 		| undefined;
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
@@ -8567,13 +8682,17 @@ export class SessionManager {
 	 * manager read or wrote. An undefined stat means the transcript did not exist yet, so repair
 	 * may publish it only if it is still absent.
 	 */
-	#diskFullRepairExpected: { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined } | undefined;
+	#diskFullRepairExpected:
+		| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined; readonly sha256?: string }
+		| undefined;
 	/**
-	 * Identity of the plain transcript matching this manager's resident entries after its last
-	 * read or successful own write. Repair from resident entries may only proceed while the
-	 * transcript is still this file (or this file plus this manager's own failed write).
+	 * Identity and content digest of the plain transcript matching this manager's resident entries
+	 * after its last read or successful own write. Repair from resident entries may only proceed
+	 * while the transcript is still this file (or this file plus this manager's own failed write).
 	 */
-	#plainKnownTranscriptStat: { readonly sessionFile: string; readonly stat: SessionStorageStat } | undefined;
+	#plainKnownTranscriptStat:
+		| { readonly sessionFile: string; readonly stat: SessionStorageStat; readonly sha256?: string }
+		| undefined;
 	/** A plain transcript full-disk failure still owes a validated repair rewrite. */
 	#plainDiskFullRepairPending = false;
 	/** Disk-full errors already warned for this operation; nested writer/catch paths reuse one error. */
@@ -9429,6 +9548,9 @@ export class SessionManager {
 					stat: snapshot.plainDiskFullRepairExpected.stat
 						? { ...snapshot.plainDiskFullRepairExpected.stat }
 						: undefined,
+					...(snapshot.plainDiskFullRepairExpected.sha256 !== undefined
+						? { sha256: snapshot.plainDiskFullRepairExpected.sha256 }
+						: {}),
 				}
 			: undefined;
 		const explicitPersistIdentity =
@@ -9677,6 +9799,11 @@ export class SessionManager {
 			)
 				throw new Error("Session changed before rollback commit.");
 			const restoredIdentity = this.#assertSnapshotPersistenceIdentity(issued, managedTransition?.store);
+			this.#assertPlainRepairSnapshotCurrent(
+				issued.coldRestoreFile,
+				issued.plainDiskFullRepairPending,
+				issued.plainDiskFullRepairExpected,
+			);
 			managedTransition?.adopt();
 			const predecessorStore = this.#residentTextBlobStore;
 			try {
@@ -9705,11 +9832,6 @@ export class SessionManager {
 			this.#needsFullRewriteOnNextPersist = issued.migrationOnly
 				? "migration"
 				: issued.needsFullRewriteOnNextPersist;
-			this.#assertPlainRepairSnapshotCurrent(
-				issued.coldRestoreFile,
-				issued.plainDiskFullRepairPending,
-				issued.plainDiskFullRepairExpected,
-			);
 			this.#plainDiskFullRepairPending = issued.plainDiskFullRepairPending === true;
 			this.#diskFullRepairExpected = issued.plainDiskFullRepairExpected
 				? {
@@ -9717,6 +9839,9 @@ export class SessionManager {
 						stat: issued.plainDiskFullRepairExpected.stat
 							? { ...issued.plainDiskFullRepairExpected.stat }
 							: undefined,
+						...(issued.plainDiskFullRepairExpected.sha256 !== undefined
+							? { sha256: issued.plainDiskFullRepairExpected.sha256 }
+							: {}),
 					}
 				: undefined;
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
@@ -9859,6 +9984,9 @@ export class SessionManager {
 						stat: issued.plainDiskFullRepairExpected.stat
 							? { ...issued.plainDiskFullRepairExpected.stat }
 							: undefined,
+						...(issued.plainDiskFullRepairExpected.sha256 !== undefined
+							? { sha256: issued.plainDiskFullRepairExpected.sha256 }
+							: {}),
 					}
 				: undefined;
 			this.#managedPersistExpectedIdentity = restoredIdentity;
@@ -11050,6 +11178,7 @@ export class SessionManager {
 	): Promise<void> {
 		const expectedSessionId = typeof requireExisting === "object" ? requireExisting.sessionId : undefined;
 		let strictManagedFallbackEntries: FileEntry[] | undefined;
+		let strictManagedFallbackIdentity: PlainTranscriptLoadIdentity | undefined;
 		let strictManagedFallbackMigrationApplied = false;
 		let inspectedDigest = strictResume?.inspection.identity.sha256;
 		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
@@ -11081,7 +11210,6 @@ export class SessionManager {
 		) {
 			if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(this.#sessionId);
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
-			this.#rememberPlainTranscriptStat(resolvedSessionFile);
 			revalidateStrictResume();
 			return;
 		}
@@ -11097,7 +11225,6 @@ export class SessionManager {
 				this.#sessionMemoryAutoDisabledReason = "sidecar_reload_failures";
 			}
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
-			this.#rememberPlainTranscriptStat(resolvedSessionFile);
 			revalidateStrictResume();
 			return;
 		}
@@ -11112,7 +11239,10 @@ export class SessionManager {
 			await this.#initializeFreshTranscriptAt(resolvedSessionFile);
 			return;
 		}
-		if (strictResume?.reuseEntries !== false) strictManagedFallbackEntries = strictResume?.inspection.entries;
+		if (strictResume?.reuseEntries !== false) {
+			strictManagedFallbackEntries = strictResume?.inspection.entries;
+			strictManagedFallbackIdentity = strictResume?.inspection.identity;
+		}
 		if (
 			!strictResume &&
 			(expectedSessionId !== undefined ||
@@ -11123,12 +11253,22 @@ export class SessionManager {
 			const inspected = inspectResumeSessionFile(resolvedSessionFile, this.#storage);
 			if ("kind" in inspected) throw new Error(`Could not open session: ${inspected.reason}`);
 			strictManagedFallbackEntries = inspected.entries;
+			strictManagedFallbackIdentity = inspected.identity;
 			strictManagedFallbackMigrationApplied = inspected.migrationApplied;
 			inspectedDigest = inspected.identity.sha256;
 		}
 		const eagerStat = this.#statSync(resolvedSessionFile);
 		if (eagerStat.size > EAGER_RESUME_TRANSCRIPT_MAX_BYTES) throw new SessionTranscriptOversizedError(eagerStat.size);
-		const entries = strictManagedFallbackEntries ?? (await loadEntriesFromFile(resolvedSessionFile, this.#storage));
+		let entries: FileEntry[];
+		let loadedIdentity: PlainTranscriptLoadIdentity | undefined;
+		if (strictManagedFallbackEntries) {
+			entries = strictManagedFallbackEntries;
+			loadedIdentity = strictManagedFallbackIdentity;
+		} else {
+			const loaded = await loadEntriesWithIdentityFromFile(resolvedSessionFile, this.#storage);
+			entries = loaded.entries;
+			loadedIdentity = loaded.identity;
+		}
 		revalidateStrictResume();
 		const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		assertExpectedSwitchSessionId(expectedSessionId, header?.id);
@@ -11167,9 +11307,15 @@ export class SessionManager {
 		if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
 		this.#flushed = true;
 		this.#ensuredOnDisk = true;
-		this.#openCommittedDigest = inspectedDigest ?? this.#committedDigestSync(resolvedSessionFile);
+		this.#openCommittedDigest =
+			loadedIdentity?.sha256 ?? inspectedDigest ?? this.#committedDigestSync(resolvedSessionFile);
 		this.#adoptManagedPersistIdentity(resolvedSessionFile);
-		this.#rememberPlainTranscriptStat(resolvedSessionFile);
+		if (loadedIdentity)
+			this.#rememberPlainTranscriptStat(
+				resolvedSessionFile,
+				plainTranscriptStatFromIdentity(loadedIdentity),
+				loadedIdentity.sha256,
+			);
 		if (!strictResume && !deferPersistenceUntilAccepted)
 			await this.#sanitizeLoadedOpenAIResponsesReplayMetadataAndPersist();
 		if (publishedSidecarWasPresent && this.#lazyReopenAttempted && !this.#lazyReopenSucceeded) {
@@ -11207,7 +11353,7 @@ export class SessionManager {
 		sessionFile: string,
 		entries: FileEntry[],
 		migrationApplied: boolean,
-		committedDigest: string,
+		identity: PlainTranscriptLoadIdentity,
 		policy: Exclude<ResidentTransitionFailurePolicy, "install-staged"> = "memory-fallback",
 	): Promise<void> {
 		// Strict inspection creates these entries solely for this hydration path. Adopt that
@@ -11238,9 +11384,13 @@ export class SessionManager {
 		this.#ensuredOnDisk = true;
 		// Bind to the raw bytes that produced these entries, not a later disk read.
 		// Strict open's final SHA fence must validate this same digest before exposing us.
-		this.#openCommittedDigest = committedDigest;
+		this.#openCommittedDigest = identity.sha256;
 		this.#adoptManagedPersistIdentity(resolvedSessionFile);
-		this.#rememberPlainTranscriptStat(resolvedSessionFile);
+		this.#rememberPlainTranscriptStat(
+			resolvedSessionFile,
+			plainTranscriptStatFromIdentity(identity),
+			identity.sha256,
+		);
 	}
 
 	/** Initialize with a new session (used by factory methods). */
@@ -13878,7 +14028,9 @@ export class SessionManager {
 	#assertPlainRepairSnapshotCurrent(
 		sessionFile: string | undefined,
 		pending: boolean,
-		expected: { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined } | undefined,
+		expected:
+			| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined; readonly sha256?: string }
+			| undefined,
 	): void {
 		if (!pending || !expected || !sessionFile || this.destination.kind === "managed") return;
 		if (path.resolve(expected.sessionFile) !== path.resolve(sessionFile)) return;
@@ -13888,9 +14040,17 @@ export class SessionManager {
 		}
 		if (!sameSessionStorageStat(this.#storage.statSync(sessionFile), expected.stat))
 			throw new SessionTranscriptChangedError(sessionFile);
+		if (expected.sha256 !== undefined) {
+			const sha256 = this.#hashPlainTranscriptForRepair(sessionFile, expected.stat);
+			if (sha256 !== expected.sha256) throw new SessionTranscriptChangedError(sessionFile);
+		}
 	}
 	/** Remember the plain transcript that matches this manager's resident entries. */
-	#rememberPlainTranscriptStat(sessionFile: string | undefined = this.#sessionFile, stat?: SessionStorageStat): void {
+	#rememberPlainTranscriptStat(
+		sessionFile: string | undefined = this.#sessionFile,
+		stat?: SessionStorageStat,
+		sha256?: string,
+	): void {
 		if (this.destination.kind === "managed" || !sessionFile) return;
 		let current = stat;
 		if (!current) {
@@ -13900,7 +14060,11 @@ export class SessionManager {
 				return;
 			}
 		}
-		this.#plainKnownTranscriptStat = { sessionFile: path.resolve(sessionFile), stat: current };
+		this.#plainKnownTranscriptStat = {
+			sessionFile: path.resolve(sessionFile),
+			stat: current,
+			...(sha256 !== undefined ? { sha256 } : {}),
+		};
 	}
 	/**
 	 * Adopt the transcript identity after a successful plain append only while the serialized
@@ -13920,6 +14084,8 @@ export class SessionManager {
 		// taken after lock release could include a peer append that is not in resident entries.
 		const stat = writer.lastWriteStat();
 		if (!stat) return;
+		// The appended bytes are this manager's own, but its digest now differs from the loaded
+		// baseline; keep the stat fence and let the next repair hash the current own bytes.
 		this.#rememberPlainTranscriptStat(sessionFile, stat);
 	}
 	#recordPersistError(err: unknown): Error {
@@ -13929,6 +14095,25 @@ export class SessionManager {
 		if (isOwnershipWriteRefusal(normalized)) return normalized;
 		// So is a bounded wait for another writer that ran out: nothing was written.
 		if (isTranscriptBusy(normalized)) return normalized;
+		// A managed full-disk append that left no validated predecessor identity cannot be
+		// repaired automatically: the torn file no longer matches the caller's stale expected
+		// identity. Surface repair as unavailable instead of arming a rewrite that must fail.
+		if (this.destination.kind === "managed" && isManagedAppendRepairUnavailable(normalized)) {
+			const unavailable = new SessionTranscriptRepairUnavailableError(
+				this.#sessionFile ?? "",
+				"identity_unavailable",
+			);
+			if (!this.#persistError) this.#persistError = unavailable;
+			if (!this.#persistErrorReported) {
+				this.#persistErrorReported = true;
+				logger.error("Session persistence error.", {
+					sessionFile: this.#sessionFile,
+					error: unavailable.message,
+					stack: unavailable.stack,
+				});
+			}
+			return unavailable;
+		}
 		// A full disk is transient and every entry is still resident. Latching it would refuse
 		// every later write even after space is freed, and rethrow it from unrelated async
 		// paths. Owe a full rewrite instead: it replaces the transcript atomically, so a line
@@ -13947,11 +14132,13 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				const writer = this.#persistWriter;
 				const plainLeftBehind = writer?.failedWriteStat();
-				const known =
+				const knownBaseline =
 					this.#plainKnownTranscriptStat &&
 					path.resolve(this.#plainKnownTranscriptStat.sessionFile) === path.resolve(sessionFile)
-						? this.#plainKnownTranscriptStat.stat
+						? this.#plainKnownTranscriptStat
 						: undefined;
+				const known = knownBaseline?.stat;
+				const knownSha256 = knownBaseline?.sha256;
 				if (writer && plainLeftBehind !== undefined) {
 					const base = writer.failedWriteBaseStat();
 					const baseMatchesKnown =
@@ -13959,21 +14146,37 @@ export class SessionManager {
 					if (baseMatchesKnown) {
 						// The serialized operation started from this manager's last known complete view,
 						// so the file it left contains only its own bytes (or is unchanged).
-						const expected = writer.failedWriteUnderLock() ? plainLeftBehind : known;
-						this.#diskFullRepairExpected = { sessionFile, stat: expected };
+						if (writer.failedWriteUnderLock()) {
+							this.#diskFullRepairExpected = { sessionFile, stat: plainLeftBehind };
+						} else {
+							this.#diskFullRepairExpected = {
+								sessionFile,
+								stat: known,
+								...(knownSha256 !== undefined ? { sha256: knownSha256 } : {}),
+							};
+						}
 					} else if (known) {
 						// The operation saw a transcript different from this manager's resident view
 						// (for example another manager appended before lock setup failed). Bind repair
 						// to the last known complete view so it still fails closed instead of erasing
 						// that append.
-						this.#diskFullRepairExpected = { sessionFile, stat: known };
+						this.#diskFullRepairExpected = {
+							sessionFile,
+							stat: known,
+							...(knownSha256 !== undefined ? { sha256: knownSha256 } : {}),
+						};
 					}
 				} else {
 					const existing = this.#diskFullRepairExpected;
 					const existingMatches =
 						existing !== undefined && path.resolve(existing.sessionFile) === path.resolve(sessionFile);
 					if (!existingMatches) {
-						if (known) this.#diskFullRepairExpected = { sessionFile, stat: known };
+						if (known)
+							this.#diskFullRepairExpected = {
+								sessionFile,
+								stat: known,
+								...(knownSha256 !== undefined ? { sha256: knownSha256 } : {}),
+							};
 						else if (!this.#storage.existsSync(sessionFile))
 							this.#diskFullRepairExpected = { sessionFile, stat: undefined };
 					}
@@ -14102,11 +14305,12 @@ export class SessionManager {
 		// Note: caller must await _closePersistWriter() before calling this if switching files
 		this.#ownershipClaims.checkWrite("persist writer open");
 		const sessionFile = this.#sessionFile;
-		const known =
+		const knownBaseline =
 			this.#plainKnownTranscriptStat &&
 			path.resolve(this.#plainKnownTranscriptStat.sessionFile) === path.resolve(sessionFile)
-				? this.#plainKnownTranscriptStat.stat
+				? this.#plainKnownTranscriptStat
 				: undefined;
+		const known = knownBaseline?.stat;
 		this.#persistWriter = new NdjsonFileWriter(this.#storage, sessionFile, {
 			...(this.#storage.acquireExclusiveLockSync
 				? { appendLock: (lockPath: string) => this.#storage.acquireExclusiveLockSync!(lockPath) }
@@ -14124,7 +14328,7 @@ export class SessionManager {
 			try {
 				const openedStat = this.#persistWriter.statSync();
 				if (sameSessionStorageContentStat(openedStat, known))
-					this.#rememberPlainTranscriptStat(sessionFile, openedStat);
+					this.#rememberPlainTranscriptStat(sessionFile, openedStat, knownBaseline?.sha256);
 			} catch {
 				// Descriptor capture is unavailable; keep the previously known identity.
 			}
@@ -18136,6 +18340,9 @@ export class SessionManager {
 				repair !== undefined &&
 				path.resolve(repair.sessionFile) === path.resolve(sessionFile) &&
 				repair.stat === undefined;
+			const repairedHash = crypto.createHash("sha256");
+			for (const entry of entries) repairedHash.update(`${JSON.stringify(entry)}\n`);
+			const repairedSha256 = repairedHash.digest("hex");
 			let writer: NdjsonFileWriter | undefined;
 			let tempConsumed = false;
 			try {
@@ -18186,8 +18393,23 @@ export class SessionManager {
 				}
 				this.#diskFullRepairExpected = undefined;
 				this.#plainDiskFullRepairPending = false;
-				this.#rememberPlainTranscriptStat(sessionFile);
+				this.#rememberPlainTranscriptStat(sessionFile, undefined, repairedSha256);
 			} catch (err) {
+				const normalized = toError(err);
+				if (
+					normalized instanceof SessionStorageExactReplacementCommittedError &&
+					this.#plainDiskFullRepairPending
+				) {
+					// The exchange already installed our successor at the canonical path; only a
+					// post-publication durability/cleanup step failed. Rebind the repair fence to
+					// that published file so the next attempt verifies it instead of misclassifying
+					// it as a foreign change.
+					this.#diskFullRepairExpected = {
+						sessionFile,
+						stat: normalized.successorStat,
+						sha256: normalized.successorSha256,
+					};
+				}
 				// closeSync is now truthful and may throw; wrap the best-effort cleanup so
 				// the original error (write/close failure) is the one surfaced, not the
 				// cleanup failure. The rename above was already skipped because closeSync
@@ -18198,7 +18420,7 @@ export class SessionManager {
 					// Best-effort cleanup of the temp writer's descriptor.
 				}
 				if (!publishAbsent && !tempConsumed) void this.#storage.unlink(tempPath).catch(() => {});
-				throw toError(err);
+				throw normalized;
 			} finally {
 				repairLock?.lock.releaseSync();
 			}
@@ -18235,6 +18457,8 @@ export class SessionManager {
 			const current = this.#storage.statSync(sessionFile);
 			if (!sameSessionStorageStat(current, expected)) throw new SessionTranscriptChangedError(sessionFile);
 			const sha256 = this.#hashPlainTranscriptForRepair(sessionFile, expected);
+			if (repair.sha256 !== undefined && sha256 !== repair.sha256)
+				throw new SessionTranscriptChangedError(sessionFile);
 			return { lock, expectation: { stat: expected, sha256 } };
 		} catch (error) {
 			lock.releaseSync();
@@ -25442,7 +25666,7 @@ export class SessionManager {
 						filePath,
 						inspected.entries,
 						inspected.migrationApplied,
-						inspected.identity.sha256,
+						inspected.identity,
 					);
 					await manager.#sanitizeLoadedOpenAIResponsesReplayMetadataAndPersist();
 				} catch (error) {
@@ -25878,7 +26102,11 @@ export class SessionManager {
 					resolved,
 					entries,
 					migrationApplied,
-					captured!.identity.sha256,
+					{
+						...captured!.identity,
+						sha256:
+							captured!.identity.sha256 ?? crypto.createHash("sha256").update(captured!.bytes).digest("hex"),
+					},
 					"memory-fallback",
 				);
 				if (cwdChanged) {
@@ -26698,7 +26926,7 @@ export class SessionManager {
 		manager.#sessionMemoryMode = "off";
 		// The entries are already migrated in memory; reporting no migration keeps
 		// close() from rewriting the source in the current format.
-		await manager.#hydrateExistingSession(filePath, inspected.entries, false, inspected.identity.sha256);
+		await manager.#hydrateExistingSession(filePath, inspected.entries, false, inspected.identity);
 		manager.#sanitizeLoadedOpenAIResponsesReplayMetadata();
 		manager.buildSessionContext();
 		manager.#readOnlySnapshot = true;
@@ -26821,7 +27049,7 @@ export class SessionManager {
 				identity.canonicalPath,
 				inspected.entries,
 				false,
-				inspected.identity.sha256,
+				inspected.identity,
 				"memory-only",
 			);
 		} catch (error) {
@@ -27030,12 +27258,7 @@ export class SessionManager {
 		pending.claim = undefined;
 		manager.#sessionMemoryMode = sessionMemoryMode;
 		try {
-			await manager.#hydrateExistingSession(
-				sessionPath,
-				entries,
-				inspected.migrationApplied,
-				inspected.identity.sha256,
-			);
+			await manager.#hydrateExistingSession(sessionPath, entries, inspected.migrationApplied, inspected.identity);
 		} catch (error) {
 			// A failed open keeps no claim: the lock goes with the manager that never opened.
 			manager.#ownershipClaims.releaseAll();

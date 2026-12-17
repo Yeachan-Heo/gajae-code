@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 
 const tempDirs: string[] = [];
@@ -857,6 +857,194 @@ describe("SessionManager disk-full recovery", () => {
 			await manager.ensureOnDisk();
 			expect(await persistedContents(sessionFile)).toEqual(["first"]);
 		} finally {
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("does not authorize plain repair from a stat captured after hydration missed a peer append", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		await manager.close();
+		const previousHook = SessionManagerTestHooks.beforeExistingSessionHydration;
+		let appended = false;
+		SessionManagerTestHooks.beforeExistingSessionHydration = file => {
+			if (!appended && path.resolve(file) === path.resolve(sessionFile)) {
+				appended = true;
+				fs.appendFileSync(sessionFile, rawMessageRecord("peer-during-hydration", 2));
+			}
+		};
+		let reopened: SessionManager | undefined;
+		try {
+			reopened = await SessionManager.open(
+				sessionFile,
+				path.dirname(sessionFile),
+				undefined,
+				"copy-retain",
+				"off",
+				"exempt",
+			);
+		} finally {
+			SessionManagerTestHooks.beforeExistingSessionHydration = previousHook;
+		}
+		expect(appended).toBe(true);
+		try {
+			const writeSpy = tearLineOnFullDisk("while-full");
+			expect(() => reopened.appendMessage({ role: "user", content: "while-full", timestamp: 3 })).toThrow("ENOSPC");
+			writeSpy.mockRestore();
+
+			let failure: unknown;
+			try {
+				reopened.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await reopened.flush();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("peer-during-hydration");
+			expect(await Bun.file(sessionFile).text()).not.toContain("after-free");
+		} finally {
+			await reopened.close().catch(() => {});
+		}
+	});
+
+	it("holds the destination inode lock across a plain append in another lock namespace", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const other = new FileSessionStorage().openWriter(sessionFile, {
+			appendLock: () => ({ releaseSync() {} }),
+		});
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+		const realWriteSync = fs.writeSync;
+		let attemptedRepair = false;
+		let repairFailure: unknown;
+		const peerSpy = vi.spyOn(fs, "writeSync").mockImplementation(((
+			fd: number,
+			buffer: string | NodeJS.ArrayBufferView,
+			...rest: unknown[]
+		) => {
+			const bytes =
+				typeof buffer === "string"
+					? Buffer.from(buffer)
+					: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+			if (!attemptedRepair && bytes.includes("peer-cross-namespace")) {
+				attemptedRepair = true;
+				try {
+					manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				} catch (error) {
+					repairFailure = error;
+				}
+			}
+			return (realWriteSync as (...args: unknown[]) => number)(fd, buffer, ...rest);
+		}) as typeof fs.writeSync);
+		try {
+			other.writeLineSync(rawMessageRecord("peer-cross-namespace", 3));
+			other.closeSync();
+			peerSpy.mockRestore();
+			expect(attemptedRepair).toBe(true);
+			expect(String(repairFailure)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("peer-cross-namespace");
+		} finally {
+			peerSpy.mockRestore();
+			try {
+				other.closeSync();
+			} catch {
+				// Already closed by the test body.
+			}
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"surfaces repair unavailable for a managed no-space failure without a repair identity",
+		async () => {
+			const manager = await managedSession();
+			try {
+				const sessionFile = await onDisk(manager);
+				const realAppend = native.RecoveryFsRoot.prototype.appendManaged;
+				const appendSpy = vi.spyOn(native.RecoveryFsRoot.prototype, "appendManaged").mockImplementation(function (
+					this: native.RecoveryFsRoot,
+					relativePath,
+					data,
+					...expected
+				) {
+					const bytes = data instanceof Uint8Array ? data : new Uint8Array(data as ArrayBuffer);
+					const partial = realAppend.call(this, relativePath, bytes.subarray(0, bytes.length >> 1), ...expected);
+					if (!partial.ok || !partial.identity) throw new Error("partial append did not commit");
+					return { ok: false, code: "no_space" };
+				});
+				let failure: unknown;
+				try {
+					manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 });
+				} catch (error) {
+					failure = error;
+				}
+				expect(String(failure)).toContain("session_transcript_repair_unavailable:identity_unavailable");
+				expect(manager.getLatchedPersistenceFailure()?.message).toContain(
+					"session_transcript_repair_unavailable:identity_unavailable",
+				);
+				appendSpy.mockRestore();
+				expect(await persistedContents(sessionFile)).toBe("torn");
+			} finally {
+				await manager.close().catch(() => {});
+			}
+		},
+	);
+
+	it("reconciles a post-publication durability failure and retries the repair fence", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const writeSpy = tearLineOnFullDisk("while-full");
+		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+		writeSpy.mockRestore();
+		const realExactReplace = native.exactReplacePath;
+		let failedOutcome = false;
+		let allowDirectoryFsyncFailure = false;
+		const replaceSpy = vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) => {
+			const outcome = realExactReplace(source, target, from, to);
+			if (!failedOutcome && target === sessionFile && outcome.ok) {
+				failedOutcome = true;
+				allowDirectoryFsyncFailure = true;
+				return { ok: false, code: "durability_failed", retainedSuccessorPath: target };
+			}
+			return outcome;
+		});
+		const realFsyncSync = fs.fsyncSync;
+		const realFstatSync = fs.fstatSync;
+		let failedDirectoryFsync = false;
+		const fsyncSpy = vi.spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+			if (allowDirectoryFsyncFailure && !failedDirectoryFsync && realFstatSync(fd).isDirectory()) {
+				failedDirectoryFsync = true;
+				allowDirectoryFsyncFailure = false;
+				throw diskFullError("ENOSPC");
+			}
+			return realFsyncSync(fd);
+		});
+		try {
+			let failure: unknown;
+			try {
+				await manager.rewriteEntries();
+			} catch (error) {
+				failure = error;
+			}
+			const messages: string[] = [];
+			for (let current = failure; current instanceof Error; current = current.cause) messages.push(current.message);
+			expect(messages).toContain("session_exact_replacement_committed:durability_failed");
+			expect(failedOutcome).toBe(true);
+			expect(failedDirectoryFsync).toBe(true);
+			expect(fs.existsSync(sessionFile)).toBe(true);
+			expect(await persistedContents(sessionFile)).toEqual(["before"]);
+
+			fsyncSpy.mockRestore();
+			await manager.rewriteEntries();
+			manager.appendMessage({ role: "user", content: "after-free", timestamp: 3 });
+			await manager.flush();
+			expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+			expect(await persistedContents(sessionFile)).toEqual(["before", "after-free"]);
+		} finally {
+			replaceSpy.mockRestore();
+			fsyncSpy.mockRestore();
 			await manager.close().catch(() => {});
 		}
 	});

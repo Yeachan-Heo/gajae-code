@@ -2295,6 +2295,67 @@ pub fn exact_replace_path(
 /// retained open or rename is reported as `access_denied`. Pre-mutation
 /// failures include the original `windows_error_code`; only known-safe rename
 /// operations retry transient access-denied or sharing-violation statuses.
+/// Take an exclusive POSIX `flock` on an already-open descriptor, waiting at
+/// most `timeout_ms` for another holder. This is the inode-level fence shared
+/// by plain transcript appends and [`exact_replace_path`]'s destination lock,
+/// independent of any per-home lock namespace. Returns `""` on success,
+/// `"busy"` when the wait ran out, `"io_error"` for any other failure, or
+/// `"unsupported"` on platforms with no advisory flock.
+#[napi]
+pub fn flock_exclusive_fd(fd: i32, timeout_ms: u32) -> String {
+	#[cfg(unix)]
+	{
+		let deadline =
+			std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+		loop {
+			// SAFETY: the caller owns `fd` and keeps it open until it unlocks or closes it.
+			if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+				return String::new();
+			}
+			let errno = std::io::Error::last_os_error().raw_os_error();
+			match errno {
+				Some(libc::EINTR) => {
+					if std::time::Instant::now() >= deadline {
+						return "busy".to_owned();
+					}
+				},
+				Some(libc::EWOULDBLOCK) => {
+					if std::time::Instant::now() >= deadline {
+						return "busy".to_owned();
+					}
+					std::thread::sleep(std::time::Duration::from_millis(5));
+				},
+				_ => return "io_error".to_owned(),
+			}
+		}
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = (fd, timeout_ms);
+		"unsupported".to_owned()
+	}
+}
+
+/// Release the exclusive `flock` taken by [`flock_exclusive_fd`]. Returns `""`
+/// on success or `"io_error"` if the kernel rejected the unlock.
+#[napi]
+pub fn flock_unlock_fd(fd: i32) -> String {
+	#[cfg(unix)]
+	{
+		// SAFETY: the caller owns `fd` and keeps it live for the unlock.
+		if unsafe { libc::flock(fd, libc::LOCK_UN) } == 0 {
+			String::new()
+		} else {
+			"io_error".to_owned()
+		}
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = fd;
+		String::new()
+	}
+}
+
 #[napi]
 pub fn exact_replace_retained(
 	source_path: String,
