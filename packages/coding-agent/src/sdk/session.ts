@@ -59,6 +59,7 @@ import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
 import { asConfigDatabaseError } from "../config/machine-identity";
+import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	isSessionCredentialPinBlocking,
 	ModelProfileCredentialError,
@@ -2494,23 +2495,67 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.
 		let revalidateOnLateRestore = false;
-		const beginSavedModelRestore = async (): Promise<void> => {
-			releaseSavedModelRestore = await modelRegistry.reserveSavedModelRestore(credentialSessionId);
-			const providers = new Set(defaultModelEntries.map(entry => parseModelString(entry)?.provider));
+		// A provider-setup commit's reload waits for this reservation, so restore-owned cleanup and
+		// discovery check for it right before each admission: one queued behind it would deadlock.
+		const savedModelCommitPending = (): boolean => modelRegistry.hasPendingSavedModelCommit();
+		// The commit generation `model` is known current for: set by the acquisition before selection
+		// and by each exact rebind, never by late recovery, whose catalog may hold a previous endpoint's
+		// cached rows. Any commit since then makes the final check rebind `model` or fail closed.
+		let selectedCommitGeneration: number | undefined;
+		// A selecting restore acquired across a commit reload or restarted after one: the reload or the
+		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
+		// Cleared only by an exact rebind with current-endpoint evidence.
+		let selectionInterrupted = false;
+		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
+			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
 				if (!provider) continue;
+				if (savedModelCommitPending()) return false;
 				const removed = await modelRegistry.invalidateUnscopedSavedModels(provider, credentialSessionId);
 				// Extension loading may have replaced even the usable same-provider fallback.
-				if (revalidateOnLateRestore && removed) {
+				if (revalidateOnLateRestore && removed && !discover) {
 					await refreshMissingQualifiedModelProviders(
-						defaultModelEntries.filter(entry => parseModelString(entry)?.provider === provider),
+						selectors.filter(entry => parseModelString(entry)?.provider === provider),
 						modelRegistry,
 						credentialSessionId,
+						savedModelCommitPending,
 					);
 				}
 			}
+			if (discover)
+				await refreshMissingQualifiedModelProviders(
+					selectors,
+					modelRegistry,
+					credentialSessionId,
+					savedModelCommitPending,
+				);
+			return !savedModelCommitPending();
+		};
+		const beginSavedModelRestore = async (
+			selectors: readonly string[] = defaultModelEntries,
+			discover = false,
+			selecting = false,
+		): Promise<void> => {
+			for (;;) {
+				// Acquisition waits for pending commit reloads and rejects if the latest one failed. A commit
+				// reload pending at or landing during acquisition may republish an old endpoint's cached rows.
+				const generation = modelRegistry.savedModelCommitGeneration;
+				const commitPending = savedModelCommitPending();
+				releaseSavedModelRestore = await modelRegistry.reserveSavedModelRestore(credentialSessionId);
+				if (selecting) selectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+				if (selecting && (commitPending || selectedCommitGeneration !== generation)) selectionInterrupted = true;
+				if (await restoreSavedModelProviders(selectors, discover)) break;
+				// Let the commit reload run, then restart against the descriptors it published.
+				endSavedModelRestore();
+				discover = true;
+				if (selecting) selectionInterrupted = true;
+			}
 			revalidateOnLateRestore = true;
 		};
+		const commitSinceSelection = (): boolean =>
+			selectedCommitGeneration !== undefined &&
+			modelRegistry.savedModelCommitGeneration !== selectedCommitGeneration;
+		const savedModelCommitChanged = (): boolean => selectionInterrupted || commitSinceSelection();
 		const endSavedModelRestore = (): void => {
 			releaseSavedModelRestore?.();
 			releaseSavedModelRestore = undefined;
@@ -2524,8 +2569,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore();
-			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
+			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(defaultModelEntries, true, true);
+			else await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
@@ -5777,6 +5822,47 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				? undefined
 				: serviceTierSetting;
 
+		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
+		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
+		// the saved model's provider. No await may separate the final check from the Agent construction.
+		while (model && savedModelCommitChanged()) {
+			const { provider, id, api } = model;
+			const findRebound = (): Model | undefined =>
+				isCredentialPinBlocking(provider)
+					? undefined
+					: modelRegistry
+							.getAvailable(credentialSessionId)
+							.find(candidate => candidate.provider === provider && candidate.id === id);
+			await beginSavedModelRestore([`${provider}/${id}`], true, true);
+			let rebound: Model | undefined;
+			try {
+				rebound = findRebound();
+				// A discovered row may be a previous endpoint's cache entry: list the current endpoint first.
+				if (
+					rebound &&
+					!(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) &&
+					!savedModelCommitPending()
+				) {
+					await modelRegistry.refreshProvider(provider, "online", credentialSessionId);
+					rebound = findRebound();
+					if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)))
+						rebound = undefined;
+				}
+				if (rebound && !isAuthenticatedOrKeyless(await modelRegistry.getApiKey(rebound, credentialSessionId)))
+					rebound = undefined;
+			} finally {
+				endSavedModelRestore();
+			}
+			// A newer commit was queued meanwhile: rebind against it instead.
+			if (commitSinceSelection()) continue;
+			// The system prompt projected tool names for the selected model's api.
+			if (!rebound || rebound.api !== api)
+				throw new Error(`Model ${provider}/${id} is no longer available after its provider configuration changed.`);
+			model = rebound;
+			thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
+			selectionInterrupted = false;
+		}
+
 		const appendOnlyContext =
 			model && resolveAppendOnlyMode(settings.get("provider.appendOnlyContext"), model.provider)
 				? createAppendOnlyContextManager(model.provider)
@@ -6824,9 +6910,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		await wireInheritedMcpToolSync();
 
-		// Constructor-time workflow-gate tool restoration is deferred by one
-		// microtask (the ToolSession closure needs `session` assigned). Await it
-		// so a resumed canonical workflow session returns with `ask` resident.
+		// A writable resume must finish checking for restart cleanup before the
+		// caller observes the restored history and workflow tools.
 		await session.workflowGateToolRestoration;
 		let startDeferredMcpConfig: (() => Promise<DeferredMcpConfigStartupResult>) | undefined;
 		if (deferredExactMcpConfig || deferredConventionalMcp) {
