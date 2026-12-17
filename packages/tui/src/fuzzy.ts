@@ -135,6 +135,17 @@ function buildAlphanumericSwapQueries(queryLower: string): string[] {
 	return [...variants];
 }
 
+/** Match without allocating alignment-score buffers. Accepts the same queries as fuzzyMatch. */
+export function fuzzyMatches(query: string, text: string): boolean {
+	const queryLower = query.toLowerCase();
+	const textLower = text.toLowerCase();
+	return (
+		textLower.includes(queryLower) ||
+		isSubsequence(queryLower, textLower) ||
+		buildAlphanumericSwapQueries(queryLower).some(variant => isSubsequence(variant, textLower))
+	);
+}
+
 export function fuzzyMatch(query: string, text: string): FuzzyMatch {
 	const queryLower = query.toLowerCase();
 	const textLower = text.toLowerCase();

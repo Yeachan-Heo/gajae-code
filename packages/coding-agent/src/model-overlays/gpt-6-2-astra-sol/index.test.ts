@@ -46,6 +46,17 @@ describe("GPT-6.2 Astra/Sol overlay", () => {
 		const base = ["Base"];
 		expect(applyGpt62OverlayToSystemPrompt(base, { id: " ", name: "GPT 6.2 Astra" }, false, [])).toBe(base);
 	});
+	it("reuses the same behavior and marker when switching from 6.2 Astra to 6.3 Astra", () => {
+		const base = ["Base prompt"];
+		for (const subagent of [false, true]) {
+			const astra62 = applyGpt62OverlayToSystemPrompt(base, { id: "gpt-6.2-astra" }, subagent, ["read", "ask"]);
+			const astra63 = applyGpt62OverlayToSystemPrompt(base, { id: "gpt-6.3-astra" }, subagent, ["read", "ask"]);
+			expect(astra63).toEqual(astra62);
+			expect(applyGpt62OverlayToSystemPrompt(astra62, { id: "gpt-6.3-astra" }, subagent, ["read", "ask"])).toBe(
+				astra62,
+			);
+		}
+	});
 	describe("model matching", () => {
 		it("matches gpt-6.2-astra by ID", () => {
 			const event: BeforeAgentStartEvent = {

@@ -110,6 +110,7 @@ import {
 	logCredentialAutoImportFailures,
 	runExternalCredentialAutoImport,
 } from "../../setup/credential-auto-import";
+import { calculateTokensPerSecond } from "../components/status-line/token-rate";
 
 function credentialStoreOperationError(action: "Login" | "Logout", error: unknown): string {
 	const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
@@ -462,6 +463,7 @@ export class SelectorController {
 					await this.ctx.session.modelRegistry.getApiKeyForProvider(
 						provider.id,
 						this.ctx.session.credentialSessionId,
+						this.ctx.session.modelRegistry.getCredentialBaseUrl(provider.id),
 					);
 				} catch (error) {
 					if (isSqliteError(error)) throw error;
@@ -1444,6 +1446,12 @@ export class SelectorController {
 				this.ctx.ui.setClearOnShrink(value as boolean);
 				break;
 
+			case "compaction.idleEnabled":
+			case "compaction.idleThresholdTokens":
+			case "compaction.idleTimeoutSeconds":
+				this.ctx.eventController.refreshIdleCompactionTimer();
+				break;
+
 			case "autocompleteMaxVisible":
 				this.ctx.editor.setAutocompleteMaxVisible(typeof value === "number" ? value : Number(value));
 				break;
@@ -2028,6 +2036,17 @@ export class SelectorController {
 					// The selector replaces the composer, outside the anchored transcript.
 					renderScope: "layout",
 					sessionId: this.ctx.session.credentialSessionId,
+					roleRate: model => {
+						const last = this.ctx.session.messages.findLast(
+							message =>
+								message.role === "assistant" &&
+								message.provider === model.provider &&
+								message.model === model.id &&
+								message.stopReason !== "error" &&
+								message.stopReason !== "aborted",
+						);
+						return last?.role === "assistant" ? calculateTokensPerSecond([last], false) : null;
+					},
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
 					activeModelProfile:
 						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
@@ -2036,6 +2055,11 @@ export class SelectorController {
 					isFastForSubagentProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForSubagentProvider(provider, supportsServiceTier),
 					isCurrentModelFastModeActive: () => this.ctx.session.isFastModeActive(),
+					isUltrafastForProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForProvider(provider, supportsUltrafastTier),
+					isUltrafastForSubagentProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForSubagentProvider(provider, supportsUltrafastTier),
+					isCurrentModelUltrafastActive: () => this.ctx.session.isUltrafastActive(),
 					smartRoutingPreview: draft => this.previewSmartRouting(draft),
 					smartRoutingDiscardPreview: preview => this.#smartRouting.discardPreview(preview),
 					smartRoutingStateUnknown: () => this.#smartRouting.stateUnknown,
@@ -2482,6 +2506,18 @@ export class SelectorController {
 			);
 			selector.setOnRequestRender(() => this.ctx.ui.requestRender());
 			if (held) selector.setHeldSessions(held);
+			const manager = this.ctx.sessionManager;
+			if (manager.isManagedDestination()) {
+				selector.setAllSessionsLoader(async () => {
+					const all = await manager.listForResumePickerReadOnly("all");
+					const markers = await probeHeldSessions(
+						resolveSessionOwnership(),
+						all.map(session => session.id),
+					);
+					if (markers) selector.setHeldSessions(markers);
+					return all;
+				});
+			}
 			return { component: selector, focus: selector };
 		});
 	}
@@ -2951,6 +2987,8 @@ export class SelectorController {
 			this.ctx.showStatus("Checking the local OpenCodex proxy…");
 		}
 		try {
+			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
+			if (!baseUrl) throw new Error("Login requires a single known provider origin");
 			await this.ctx.session.modelRegistry.authStorage.login(
 				providerId as OAuthProvider,
 				{
@@ -3006,7 +3044,7 @@ export class SelectorController {
 					},
 					onManualCodeInput: useManualInput ? () => manualInput.waitForInput(providerId) : undefined,
 				},
-				{ manualCode },
+				{ manualCode, baseUrl },
 			);
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 
@@ -3082,7 +3120,9 @@ export class SelectorController {
 				this.ctx.showError("Logout failed: account inventory changed; no credentials were removed. Retry /logout.");
 				return;
 			}
-			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids);
+			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids, {
+				activeStoreIdentity: this.ctx.session.credentialStoreIdentity,
+			});
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 			this.ctx.showStatus(
 				`Successfully removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${providerId}.`,
@@ -3363,6 +3403,7 @@ export class SelectorController {
 							const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
 								selectedProviderId,
 								this.ctx.session.credentialSessionId,
+								this.ctx.session.modelRegistry.getCredentialBaseUrl(selectedProviderId),
 							);
 							return !!apiKey;
 						},
