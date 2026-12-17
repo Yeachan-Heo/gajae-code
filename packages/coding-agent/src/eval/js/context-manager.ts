@@ -325,6 +325,9 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 		case "tool-call":
 			void handleToolCall(session, msg);
 			return;
+		case "cell-timeout":
+			cancelPendingToolCalls(session.pending.get(msg.runId), quickJsTimeoutError());
+			return;
 		case "result":
 			settlePending(session, msg);
 			return;
@@ -336,6 +339,18 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 		case "closed":
 			return;
 	}
+}
+
+function quickJsTimeoutError(): Error {
+	const error = new Error("JS cell exceeded its wall-time limit");
+	error.name = "TimeoutError";
+	return error;
+}
+
+function cancelPendingToolCalls(pending: PendingRun | undefined, error: Error): void {
+	if (!pending) return;
+	for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
+	pending.toolCalls.clear();
 }
 
 async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, { type: "tool-call" }>): Promise<void> {
@@ -372,8 +387,7 @@ function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: 
 		// The in-worker QuickJS deadline settles the run before the grace-delayed host
 		// timeout fires; cancel host tool calls the cell was still awaiting.
 		const error = errorFromPayload(msg.error);
-		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
-		pending.toolCalls.clear();
+		cancelPendingToolCalls(pending, error);
 		pending.reject(error);
 		return;
 	}
@@ -408,8 +422,7 @@ async function killSession(session: JsSession, error: Error): Promise<void> {
 function settleRunWithError(session: JsSession, pending: PendingRun, error: Error): void {
 	if (pending.settled) return;
 	pending.settled = true;
-	for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
-	pending.toolCalls.clear();
+	cancelPendingToolCalls(pending, error);
 	session.pending.delete(pending.runId);
 	pending.reject(error);
 }

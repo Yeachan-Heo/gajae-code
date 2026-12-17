@@ -88,6 +88,8 @@ function isInterruptedError(value: unknown): boolean {
 export interface QuickJsCellRuntimeOptions {
 	getHooks(): RuntimeHooks | null;
 	memoryLimitBytes?: number;
+	/** Notified when a cell times out, before its boundary reactions are drained. */
+	onCellTimeout?: () => void;
 }
 
 export class QuickJsCellRuntime {
@@ -96,6 +98,7 @@ export class QuickJsCellRuntime {
 	#present: QuickJSHandle;
 	#parse: QuickJSHandle;
 	#getHooks: () => RuntimeHooks | null;
+	#onCellTimeout: (() => void) | undefined;
 	#helpers: HelperBundle;
 	#deadline = Number.POSITIVE_INFINITY;
 	/** Host bridge calls are only allowed while a cell is actively running. */
@@ -129,6 +132,7 @@ export class QuickJsCellRuntime {
 
 	constructor(module: QuickJSWASMModule, options: QuickJsCellRuntimeOptions) {
 		this.#getHooks = options.getHooks;
+		this.#onCellTimeout = options.onCellTimeout;
 		this.#helpers = createHelpers({
 			cwd: () => "/",
 			env: new Map(),
@@ -180,6 +184,15 @@ export class QuickJsCellRuntime {
 				value.dispose();
 			}
 		} catch (error) {
+			if (error instanceof QuickJsTimeoutError) {
+				// Notify the host before boundary draining so already-dispatched tool calls
+				// are cancelled at the deadline rather than after the drain completes.
+				try {
+					this.#onCellTimeout?.();
+				} catch {
+					// Notification is best-effort; timeout settlement must still reach the host.
+				}
+			}
 			if (
 				error instanceof QuickJsGuestError ||
 				error instanceof QuickJsTimeoutError ||

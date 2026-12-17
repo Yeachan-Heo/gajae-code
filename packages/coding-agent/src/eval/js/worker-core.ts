@@ -90,7 +90,15 @@ export class WorkerCore {
 			runtime = null;
 		}
 		if (!runtime) {
-			const creating = this.#creating ?? QuickJsCellRuntime.create({ getHooks: () => this.#hooksForCurrentRun() });
+			const creating =
+				this.#creating ??
+				QuickJsCellRuntime.create({
+					getHooks: () => this.#hooksForCurrentRun(),
+					onCellTimeout: () => {
+						const active = this.#active;
+						if (active) this.#transport.send({ type: "cell-timeout", runId: active.runId });
+					},
+				});
 			this.#creating = creating;
 			try {
 				runtime = await creating;

@@ -436,6 +436,50 @@ describe("eval js quickjs sandbox", () => {
 			expect((await aborted.promise) - started).toBeLessThan(1_500);
 		});
 
+		it("cancels a dispatched tool call at the deadline before boundary draining completes", async () => {
+			fresh();
+			const committed: string[] = [];
+			const aborted = Promise.withResolvers<number>();
+			let calledAt = 0;
+			tools.set("read", {
+				name: "read",
+				label: "read",
+				description: "read tool",
+				parameters: z.object({}),
+				concurrency: "parallel",
+				execute(_id: string, _args: unknown, signal?: AbortSignal): Promise<AgentToolResult> {
+					calledAt = Date.now();
+					return new Promise((resolve, reject) => {
+						const effect = setTimeout(() => {
+							committed.push("read side effect");
+							resolve({ content: [{ type: "text", text: "done" }] });
+						}, 415);
+						signal?.addEventListener(
+							"abort",
+							() => {
+								clearTimeout(effect);
+								aborted.resolve(Date.now());
+								reject(signal.reason);
+							},
+							{ once: true },
+						);
+					});
+				},
+			} as unknown as AgentTool);
+			const result = await run(
+				[
+					"const pending = tool.read({ path: 'slow' });",
+					"pending.catch(() => { const until = Date.now() + 230; while (Date.now() < until) {} });",
+					"await new Promise(() => {});",
+				].join("\n"),
+				300,
+			);
+			expect(result.cancelled).toBe(true);
+			const abortedAt = await aborted.promise;
+			expect(abortedAt - calledAt).toBeLessThan(400);
+			expect(committed).toEqual([]);
+		});
+
 		it("stops a synchronous infinite loop at the wall-time limit and keeps the context", async () => {
 			fresh();
 			await run("const survivor = 'kept';");

@@ -33,6 +33,7 @@ export type WorkerOutbound =
 	| { type: "text"; runId: string; chunk: string }
 	| { type: "display"; runId: string; output: JsDisplayOutput }
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }
+	| { type: "cell-timeout"; runId: string }
 	| { type: "result"; runId: string; ok: true }
 	| { type: "result"; runId: string; ok: false; error: RunErrorPayload }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }

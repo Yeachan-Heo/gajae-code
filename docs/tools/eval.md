@@ -151,7 +151,7 @@ JavaScript cells have exactly one runtime: a QuickJS (wasm) sandbox, implemented
   - plain objects/arrays become JSON outputs
   - `{ type: "image", data, mimeType }` becomes an image output (`data`: base64 string, `Uint8Array`/typed array, or `ArrayBuffer`)
   - scalars, and values that cannot be serialized (cycles), become text
-- Limits: a 256 MiB guest heap (`out of memory` is a cell error) and a 512 KiB guest stack (`stack overflow` is a cell error). The cell timeout is enforced in the worker by an interrupt handler (synchronous loops, microtask loops) and a wait timer (pending tool calls, `sleep`). A timed-out cell reports `Command timed out` with `cancelled: true`, and the context and its bindings survive. The host timeout only kills the worker 2s after the cell deadline, as a backstop.
+- Limits: a 256 MiB guest heap (`out of memory` is a cell error) and a 512 KiB guest stack (`stack overflow` is a cell error). The cell timeout is enforced in the worker by an interrupt handler (synchronous loops, microtask loops) and a wait timer (pending tool calls, `sleep`). A timed-out cell reports `Command timed out` with `cancelled: true`, active host tool calls are cancelled at the deadline, and the context and its bindings survive. If draining the timed-out cell's queued boundary reactions fails, the runtime is discarded and the next cell starts a fresh context without those bindings. The host timeout only kills the worker 2s after the cell deadline, as a backstop.
 - A cell that awaits a promise with no tool call or timer in flight fails right away instead of waiting for the timeout.
 - The worker's `close` frame disposes the QuickJS context and runtime; worker termination (reset, abort, owner disposal) frees them with the thread.
 
