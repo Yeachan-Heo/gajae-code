@@ -1,8 +1,9 @@
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as url from "node:url";
-import { applyOwnerOnlyPathSecurity, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
-import { postmortem } from "@gajae-code/utils";
+import { applyOwnerOnlyPathSecurity, verifyOwnerOnlyPathSecurityExpected } from "@gajae-code/natives";
+import { isEnoent, postmortem } from "@gajae-code/utils";
 import { ownedTempRootTemplate, resolveTempRoot } from "../../gjc-runtime/owned-temp-root";
 
 // Canonical scope for in-process pi packages. Plugins published against any of
@@ -179,15 +180,21 @@ function rewriteBareImportsForLegacyExtension(source: string, importerPath: stri
 	});
 }
 
+interface PrivateMirrorRoot {
+	path: string;
+	dev: bigint;
+	ino: bigint;
+}
+
 interface LegacyPiMirrorState {
-	root: string;
+	root: PrivateMirrorRoot;
 	seen: Map<string, string>;
 }
 
 function getMirrorPath(sourcePath: string, state: LegacyPiMirrorState): string {
 	const extension = path.extname(sourcePath) || ".js";
 	const digest = Bun.hash(sourcePath).toString(36);
-	return path.join(state.root, `module-${digest}${extension}`);
+	return path.join(state.root.path, `module-${digest}${extension}`);
 }
 
 async function rewriteRelativeImportsForLegacyExtension(
@@ -240,22 +247,83 @@ async function mirrorLegacyPiFile(sourcePath: string, state: LegacyPiMirrorState
 
 	const raw = await Bun.file(resolvedPath).text();
 	const rewritten = await rewriteLegacyPiImportsForRuntime(raw, resolvedPath, state);
-	await Bun.write(mirrorPath, rewritten);
+	await assertPrivateMirrorRoot(state.root);
+	const handle = await fs.open(mirrorPath, "wx", 0o600);
+	try {
+		await assertPrivateMirrorRoot(state.root);
+		await handle.writeFile(rewritten);
+	} finally {
+		await handle.close();
+	}
 	return mirrorPath;
 }
 
-const retainedMirrorRoots = new Set<string>();
+function belongsToPrivateMirrorRoot(root: PrivateMirrorRoot, stat: fsSync.Stats): boolean {
+	return (
+		stat.isDirectory() && !stat.isSymbolicLink() && BigInt(stat.dev) === root.dev && BigInt(stat.ino) === root.ino
+	);
+}
+
+const retainedMirrorRoots = new Set<PrivateMirrorRoot>();
 let mirrorCleanupRegistered = false;
 
-function retainMirrorRoot(root: string): void {
+function retainMirrorRoot(root: PrivateMirrorRoot): void {
 	retainedMirrorRoots.add(root);
 	if (mirrorCleanupRegistered) return;
 	mirrorCleanupRegistered = true;
+	// The postmortem EXIT hook cannot await asynchronous cleanup, and direct process.exit()
+	// paths (such as SDK shutdown) do not go through governed cleanup at all. Remove any root
+	// that is still retained synchronously when the process exits so it cannot outlive us.
+	process.once("exit", () => {
+		for (const retained of retainedMirrorRoots) {
+			try {
+				if (!belongsToPrivateMirrorRoot(retained, fsSync.lstatSync(retained.path))) continue;
+				fsSync.rmSync(retained.path, { recursive: true, force: true });
+			} catch {}
+		}
+		retainedMirrorRoots.clear();
+	});
 	postmortem.register("legacy-pi-mirror-roots", async () => {
 		const roots = [...retainedMirrorRoots];
-		retainedMirrorRoots.clear();
-		await Promise.allSettled(roots.map(root => fs.rm(root, { recursive: true, force: true })));
+		await Promise.allSettled(
+			roots.map(async root => {
+				if (await removePrivateMirrorRoot(root)) retainedMirrorRoots.delete(root);
+			}),
+		);
 	});
+}
+
+function assertPrivateMirrorRootWindows(root: PrivateMirrorRoot): void {
+	const verified = verifyOwnerOnlyPathSecurityExpected(root.path, "directory", root.dev, root.ino);
+	if (verified?.ok !== true) throw new Error("Legacy extension mirror root changed or is no longer owner-private");
+}
+
+async function assertPrivateMirrorRoot(root: PrivateMirrorRoot): Promise<void> {
+	if (process.platform === "win32") {
+		assertPrivateMirrorRootWindows(root);
+		return;
+	}
+	const stat = await fs.lstat(root.path);
+	const ownedByCurrentUser = typeof process.getuid !== "function" || stat.uid === process.getuid();
+	if (!ownedByCurrentUser || (stat.mode & 0o777) !== 0o700 || !belongsToPrivateMirrorRoot(root, stat)) {
+		throw new Error("Legacy extension mirror root changed or is no longer owner-private");
+	}
+}
+
+/** Remove only the exact private root we created, never a replacement at the same path. */
+async function removePrivateMirrorRoot(root: PrivateMirrorRoot): Promise<boolean> {
+	try {
+		const stat = await fs.lstat(root.path);
+		if (!belongsToPrivateMirrorRoot(root, stat)) return false;
+	} catch (error) {
+		return isEnoent(error);
+	}
+	try {
+		await fs.rm(root.path, { recursive: true, force: true });
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -264,44 +332,57 @@ function retainMirrorRoot(root: string): void {
  * `mkdtemp` picks an unpredictable name, and the result is verified before use. Windows has no
  * POSIX mode bits, so the directory's DACL is tightened and verified with the native owner-only
  * ACL check instead.
+ *
+ * The directory identity is captured and re-validated before every mirror write and before the
+ * import. A shared TEMP/TMP parent can let another principal replace the verified child with a
+ * directory they control; re-validation fails closed on the replacement identity instead of
+ * writing into or importing from it. All mirror files are created with exclusive create so a
+ * replacement directory cannot redirect a write through a pre-created symlink.
  */
-async function createPrivateMirrorRoot(): Promise<string> {
-	const root = await fs.mkdtemp(ownedTempRootTemplate(resolveTempRoot(process.env), "legacy_pi_mirrors"));
+async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
+	const rootPath = await fs.mkdtemp(ownedTempRootTemplate(resolveTempRoot(process.env), "legacy_pi_mirrors"));
 	try {
 		if (process.platform === "win32") {
-			const applied = applyOwnerOnlyPathSecurity(root, "directory");
+			const applied = applyOwnerOnlyPathSecurity(rootPath, "directory");
 			if (applied?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
-			const verified = verifyOwnerOnlyPathSecurity(root, "directory");
-			if (verified?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
-			const stat = await fs.lstat(root);
+			const stat = await fs.lstat(rootPath);
 			if (!stat.isDirectory() || stat.isSymbolicLink())
 				throw new Error("Legacy extension mirror root is not owner-private");
+			const root: PrivateMirrorRoot = { path: rootPath, dev: BigInt(stat.dev), ino: BigInt(stat.ino) };
+			assertPrivateMirrorRootWindows(root);
 			return root;
 		}
-		await fs.chmod(root, 0o700);
-		const stat = await fs.lstat(root);
+		await fs.chmod(rootPath, 0o700);
+		const stat = await fs.lstat(rootPath);
 		const ownedByCurrentUser = typeof process.getuid !== "function" || stat.uid === process.getuid();
 		if (!stat.isDirectory() || stat.isSymbolicLink() || !ownedByCurrentUser || (stat.mode & 0o777) !== 0o700)
 			throw new Error("Legacy extension mirror root is not owner-private");
-		return root;
+		return { path: rootPath, dev: BigInt(stat.dev), ino: BigInt(stat.ino) };
 	} catch (error) {
-		await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+		await fs.rm(rootPath, { recursive: true, force: true }).catch(() => {});
 		throw error;
 	}
 }
 
-export async function loadLegacyPiModule(resolvedPath: string): Promise<unknown> {
+/** @internal Test-only seam invoked after mirroring and before import. */
+export interface LoadLegacyPiModuleOptions {
+	beforeImportForTest?: (rootPath: string) => void | Promise<void>;
+}
+
+export async function loadLegacyPiModule(resolvedPath: string, options?: LoadLegacyPiModuleOptions): Promise<unknown> {
 	const root = await createPrivateMirrorRoot();
 	try {
 		const state: LegacyPiMirrorState = { root, seen: new Map() };
 		const mirroredEntry = await mirrorLegacyPiFile(resolvedPath, state);
+		if (options?.beforeImportForTest) await options.beforeImportForTest(root.path);
+		await assertPrivateMirrorRoot(root);
 		const module = await import(`${toImportSpecifier(mirroredEntry)}?mtime=${Date.now()}`);
 		// Extensions can retain import.meta paths and read them during factory invocation or later
 		// callbacks, so keep the mirror for the extension's process lifetime and let postmortem/GC reclaim it.
 		retainMirrorRoot(root);
 		return module;
 	} catch (error) {
-		await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+		await removePrivateMirrorRoot(root);
 		throw error;
 	}
 }

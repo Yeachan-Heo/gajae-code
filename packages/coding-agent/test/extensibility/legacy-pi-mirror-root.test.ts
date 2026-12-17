@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
 import { loadLegacyPiModule } from "../../src/extensibility/plugins/legacy-pi-compat";
 
@@ -107,6 +108,50 @@ describe("legacy-pi extension mirrors", () => {
 		expect(await fs.readFile(loaded.mirrorPath, "utf8")).toContain("export const value = helper;");
 		const mirrorRoots = (await fs.readdir(tempRoot)).filter(name => name.startsWith("gjc-legacy-pi-mirror-"));
 		expect(mirrorRoots).toHaveLength(1);
+	});
+
+	it("fails closed when the mirror root is replaced before import", async () => {
+		const entry = await writeExtension();
+		const tempRoot = await tempDir("gjc-legacy-pi-replace-tmp-");
+		useTempRoot(tempRoot);
+		let replacementPath: string | undefined;
+
+		await expect(
+			loadLegacyPiModule(entry, {
+				beforeImportForTest: async rootPath => {
+					await fs.rename(rootPath, `${rootPath}-original`);
+					await fs.mkdir(rootPath, { mode: 0o700 });
+					replacementPath = rootPath;
+				},
+			}),
+		).rejects.toThrow("Legacy extension mirror root changed or is no longer owner-private");
+		// The failed load must not recursively delete a replacement directory it did not create.
+		expect(replacementPath).toBeDefined();
+		expect((await fs.lstat(replacementPath!)).isDirectory()).toBe(true);
+	});
+
+	it("removes retained mirror roots before a direct process.exit", async () => {
+		const entry = await writeExtension();
+		const tempRoot = await tempDir("gjc-legacy-pi-exit-tmp-");
+		const sourceModule = pathToFileURL(
+			path.resolve(import.meta.dir, "../../src/extensibility/plugins/legacy-pi-compat.ts"),
+		).href;
+		const script = [
+			"(async () => {",
+			`  const { loadLegacyPiModule } = await import(${JSON.stringify(sourceModule)});`,
+			`  await loadLegacyPiModule(${JSON.stringify(entry)});`,
+			"  process.exit(0);",
+			"})().catch(error => { console.error(error); process.exit(1); });",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "-e", script], {
+			cwd: path.resolve(import.meta.dir, "../.."),
+			env: { ...process.env, TMPDIR: tempRoot, TEMP: tempRoot, TMP: tempRoot },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+		expect((await fs.readdir(tempRoot)).filter(name => name.startsWith("gjc-legacy-pi-mirror-"))).toEqual([]);
 	});
 
 	it("keeps the mirrored module path usable from the extension factory", async () => {

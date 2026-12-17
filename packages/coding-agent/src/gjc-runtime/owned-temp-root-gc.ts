@@ -140,9 +140,10 @@ async function classifyLegacyPiBaseMirror(dir: string): Promise<Classified | nul
 	}
 	return {
 		status: "legacy_base",
-		stale: true,
+		stale: false,
 		pid_status: "none",
-		reason: "Pre-mirror-root legacy extension mirror directory owned by this user",
+		reason:
+			"Pre-mirror-root legacy extension mirror directory; report-only because an older process may still use it",
 	};
 }
 
@@ -221,7 +222,10 @@ export function createOwnedTempRootGcAdapter(
 				}
 				if (!classified) return { removed: false, skipped: "Legacy mirror disappeared" };
 				if (!classified.stale) {
-					return { removed: false, skipped: `Legacy mirror no longer eligible (${classified.status})` };
+					return {
+						removed: false,
+						skipped: "Legacy mirror is report-only; remove it manually after older processes exit",
+					};
 				}
 				try {
 					// lstat re-validated above; recursive rm unlinks symlink children without traversing them.

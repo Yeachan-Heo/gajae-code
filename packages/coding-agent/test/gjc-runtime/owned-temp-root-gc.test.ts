@@ -173,7 +173,7 @@ describe("owned temp root GC", () => {
 		}
 	});
 
-	it("reclaims a base-format legacy pi mirror tree outside the new mirror prefix", async () => {
+	it("reports a base-format legacy pi mirror tree without removing it", async () => {
 		const tmpRoot = makeTmpRoot();
 		const legacyRoot = path.join(tmpRoot, "gjc-legacy-pi-file");
 		const entryDir = path.join(legacyRoot, "entry-abc123");
@@ -188,12 +188,17 @@ describe("owned temp root GC", () => {
 			store: "legacy_pi_mirrors",
 			id: "gjc-legacy-pi-file",
 			status: "legacy_base",
-			removable: true,
-			action: "would_remove",
+			stale: false,
+			removable: false,
+			action: "none",
 		});
 
-		expect(await adapter.prune(records[0]!, ctxFor(tmpRoot))).toEqual({ removed: true });
-		expect(fs.existsSync(legacyRoot)).toBe(false);
+		// A base-version process can still be using the identity-less directory, so even an
+		// explicitly removable record must fail closed.
+		const outcome = await adapter.prune({ ...records[0]!, removable: true }, ctxFor(tmpRoot));
+		expect(outcome.removed).toBe(false);
+		expect(outcome.skipped).toContain("report-only");
+		expect(fs.existsSync(legacyRoot)).toBe(true);
 	});
 
 	it("never follows a symlink at the base-format legacy pi mirror path", async () => {
