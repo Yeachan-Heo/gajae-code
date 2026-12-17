@@ -37,6 +37,18 @@ function render(overrides: Partial<OperatorPanelProps> = {}): string {
 	return renderToStaticMarkup(<OperatorPanel {...props(overrides)} />);
 }
 
+function diagnostics(html: string): string {
+	const result = html.match(/<details class="operator-details">[\s\S]*?<\/details>/u);
+	if (!result) throw new Error("Missing run diagnostics");
+	return result[0];
+}
+
+function statusLine(html: string): string {
+	const result = html.match(/<article\b[^>]*>\s*<p class="operator-meta" role="status">([\s\S]*?)<\/p>/u);
+	if (!result?.[1]) throw new Error("Missing run status line");
+	return result[1];
+}
+
 function button(html: string, label: string): string {
 	const result = [...html.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/gu)]
 		.find(match => match[0].endsWith(`${label}</button>`));
@@ -144,7 +156,9 @@ describe("desktop operator panel presentation", () => {
 		expect(reads).toEqual([value.operationId]);
 		expect(folds).toBe(1);
 		const html = render({ operation: value });
-		expect(html).toContain("opaque:!/$ &lt;&amp;&gt; ?=29\nend");
+		expect(diagnostics(html)).toContain("<summary>Run identity and diagnostics</summary>");
+		expect(diagnostics(html)).toContain("<dt>Run ID</dt><dd>opaque:!/$ &lt;&amp;&gt; ?=29\nend</dd>");
+		expect(statusLine(html)).toBe("Shell · Running");
 		expect(html).toContain("current foreground tool");
 		expect(html).toContain("It does not fold shell commands you ran directly with ! or !!.");
 		expect(button(html, "Run")).toContain('disabled=""');
@@ -225,7 +239,8 @@ describe("desktop operator panel presentation", () => {
 		for (const status of states) {
 			const html = render({ operation: operation({ status }) });
 			expect(html).toContain(`data-status="${status}"`);
-			expect(html).toContain(`(${status})`);
+			expect(statusLine(html)).not.toContain(status);
+			expect(diagnostics(html)).toContain(`<dt>Status code</dt><dd><code>${status}</code></dd>`);
 			expect(button(html, "Request cancellation")).toContain('disabled=""');
 			expect(button(html, "Refresh run details")).not.toContain('disabled=""');
 			expect(button(html, "Fold the current foreground tool")).not.toContain('disabled=""');
@@ -253,7 +268,7 @@ describe("desktop operator panel presentation", () => {
 	test("preserves explicit cancellation despite its nonzero exit or termination signal", () => {
 		for (const result of [{ exitCode: 130 }, { signal: "SIGTERM" }, { exitCode: 137, signal: "SIGKILL" }]) {
 			const html = render({ operation: operation({ status: "cancelled", ...result }) });
-			expect(html).toContain("Cancelled (cancelled)");
+			expect(statusLine(html)).toBe("Shell · Cancelled");
 			expect(html).not.toContain('data-failed="true"');
 			expect(html).not.toContain(" · Failed");
 			expect(html).not.toContain("succeeded");
@@ -261,21 +276,32 @@ describe("desktop operator panel presentation", () => {
 			if (result.signal !== undefined) expect(html).toContain(`<dt>Exit signal</dt><dd>${result.signal}</dd>`);
 		}
 		const error = render({ operation: operation({ status: "cancelled", exitCode: 130, error: { code: "redaction_failed", message: "Output redaction failed" } }) });
-		expect(error).toContain("Cancelled (cancelled)");
-		expect(error).toContain("redaction_failed: Output redaction failed");
+		expect(statusLine(error)).toBe("Shell · Cancelled");
+		expect(error).toContain('<div class="error-content">Output redaction failed</div>');
+		expect(error).not.toContain("redaction_failed: ");
+		expect(diagnostics(error)).toContain("<dt>Error code</dt><dd><code>redaction_failed</code></dd>");
 		expect(error).toContain('role="alert"');
 	});
 
 	test("never presents a completed nonzero exit, signal or operation error as success", () => {
 		const nonzero = render({ operation: operation({ status: "completed", exitCode: 7 }) });
-		expect(nonzero).toContain("Run ended (completed) · Failed");
+		expect(statusLine(nonzero)).toBe("Shell · Run ended · Failed");
+		expect(diagnostics(nonzero)).toContain("<dt>Status code</dt><dd><code>completed</code></dd>");
+		expect(diagnostics(nonzero)).not.toContain("Error code");
 		expect(nonzero).toContain("<dt>Exit code</dt><dd>7</dd>");
 		expect(nonzero).toContain('data-failed="true"');
 		const signal = render({ operation: operation({ status: "completed", signal: "SIGTERM" }) });
 		expect(signal).toContain("<dt>Exit signal</dt><dd>SIGTERM</dd>");
 		expect(signal).toContain('data-failed="true"');
 		const error = render({ operation: operation({ status: "failed", error: { code: "backend_failure", message: "Actual SDK error" } }), error: "Detail read failed" });
-		expect(error).toContain("backend_failure: Actual SDK error");
+		expect(error).toContain('<div class="error-content">Actual SDK error</div>');
+		expect(error).not.toContain("backend_failure: ");
+		expect(statusLine(error)).toBe("Shell · Failed");
+		expect(diagnostics(error)).toContain("<dt>Status code</dt><dd><code>failed</code></dd>");
+		expect(diagnostics(error)).toContain("<dt>Error code</dt><dd><code>backend_failure</code></dd>");
+		const blank = render({ operation: operation({ status: "failed", error: { code: "unsupported", message: "" } }) });
+		expect(blank).toContain('<div class="error-content">Failed</div>');
+		expect(diagnostics(blank)).toContain("<dt>Error code</dt><dd><code>unsupported</code></dd>");
 		expect(error).toContain("Detail read failed");
 		expect(error.match(/role="alert"/gu)).toHaveLength(2);
 		for (const html of [nonzero, signal, error, render({ operation: operation({ status: "completed", output: "", exitCode: 0 }) }), render({ operation: operation({ status: "completed", output: "" }) })]) {

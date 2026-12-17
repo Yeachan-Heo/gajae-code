@@ -169,7 +169,7 @@ describe("desktop MCP manager presentation", () => {
 		expect(missing).toContain("This does not mean no servers are connected.");
 		const unavailable = render({ snapshot: snapshot({ available: false, error: { code: "unavailable", message: "Captured manager unavailable" } }) });
 		expect(unavailable).toContain("The captured MCP manager cannot be queried or controlled.");
-		expect(unavailable).toContain("unavailable:");
+		expect(unavailable).toContain("<details><summary>Technical details</summary><code>unavailable</code></details>");
 		expect(unavailable).toContain("Captured manager unavailable");
 		expect(unavailable).not.toContain("MCP server 1");
 		const empty = render({ snapshot: snapshot({ servers: [] }) });
@@ -191,7 +191,7 @@ describe("desktop MCP manager presentation", () => {
 		});
 		expect(html.match(/role="alert"/gu)).toHaveLength(2);
 		expect(html).toContain("Operation result not received");
-		expect(html).toContain("unknown_effect:");
+		expect(html).toContain("<details><summary>Technical details</summary><code>unknown_effect</code></details>");
 		expect(html).toContain("Completion was not proven");
 		expect(html).toContain("The effect of the change was not confirmed. Refresh the status before retrying.");
 		expect(html).toContain("factory manager captured when the session was created");

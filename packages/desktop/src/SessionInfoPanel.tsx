@@ -6,6 +6,7 @@ import type {
 } from "@gajae-code/desktop-host/session-info-protocol";
 import { Button, ErrorBanner } from "./components";
 import { t } from "./i18n";
+import { Timestamp } from "./timestamp";
 
 export interface SessionInfoPanelProps {
 	info: DesktopSessionInfo | null;
@@ -226,9 +227,21 @@ export function SessionInfoPanel({ info, pending = false, error, onRefresh }: Se
 							<dd>
 								<InfoText text={info.metadata.cwd} />
 							</dd>
-							<dt>{t("panels.createdProvided")}</dt>
+							<dt>{t("panels.createdAtLabel")}</dt>
 							<dd>
-								<InfoText text={info.metadata.createdAt} />
+								<Timestamp
+									value={info.metadata.createdAt}
+									fallback={
+										info.metadata.createdAt === null ? (
+											t("panels.unknown")
+										) : (
+											<>
+												<InfoText text={info.metadata.createdAt} limit={120} />{" "}
+												<small>{t("panels.timestampAsProvided")}</small>
+											</>
+										)
+									}
+								/>
 							</dd>
 							<dt>{t("panels.transcriptPersistence")}</dt>
 							<dd>{info.metadata.persisted ? t("panels.persistenceOn") : t("panels.persistenceOff")}</dd>

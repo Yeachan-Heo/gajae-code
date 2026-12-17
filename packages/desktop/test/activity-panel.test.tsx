@@ -6,6 +6,7 @@ import type {
 	DesktopActivitySnapshot,
 } from "@gajae-code/desktop-host/activity-protocol";
 import { ActivityPanel, type ActivityPanelProps } from "../src/ActivityPanel";
+import { formatTimestamp } from "../src/timestamp";
 
 const scope = { sessionGeneration: "session-fixture", connectionGeneration: "connection-fixture" };
 const ref = (key: string): DesktopActivityRef => ({ ...scope, key });
@@ -160,6 +161,49 @@ describe("desktop activity panel", () => {
 		expect(html).not.toContain("gate-approval");
 		expect(html).not.toContain("session-fixture");
 		expect(html).not.toContain("Acknowledge failures");
+	});
+
+	test("shows gate creation and next cron run as localized <time> with locale-independent UTC dateTime", () => {
+		const nextFireAt = Date.UTC(2026, 9, 28, 19, 30, 0);
+		const value = snapshot();
+		value.crons = [{ type: "cron", ref: ref("cron-next"), id: "cron-next", schedule: "30 * * * *", controls: [], recurring: true, firing: false, nextFireAt }];
+		value.sessionState = sessionState();
+		const html = render(value);
+		const next = formatTimestamp(nextFireAt);
+		const created = formatTimestamp("2026-10-28T18:00:00Z");
+		expect(next?.iso).toBe("2026-10-28T19:30:00.000Z");
+		expect(html).toMatch(/<dt>Next run<\/dt><dd><time [^>]*datetime="2026-10-28T19:30:00\.000Z"[^>]*>[^<]+<\/time><\/dd>/iu);
+		expect(html).toContain(`>${next?.label}</time>`);
+		expect(html).toMatch(/Created: <time [^>]*datetime="2026-10-28T18:00:00\.000Z"[^>]*>[^<]+<\/time>/iu);
+		expect(html).toMatch(/datetime="2026-10-28T18:01:00\.000Z"/iu);
+		expect(html).toContain(`>${created?.label}</time>`);
+		expect(html).toContain('title="2026-10-28T18:00:00.000Z"');
+		expect(html).not.toContain(String(nextFireAt));
+		expect(html).not.toContain(">2026-10-28T18:00:00Z<");
+		expect(html).not.toContain("Unix ms");
+	});
+
+	test("falls back safely for absent, invalid or unrecognized activity timestamps", () => {
+		const value = snapshot();
+		value.crons = [
+			{ type: "cron", ref: ref("cron-absent"), id: "cron-absent", schedule: "absent", controls: [], recurring: false, firing: false },
+			{ type: "cron", ref: ref("cron-zero"), id: "cron-zero", schedule: "zero", controls: [], recurring: false, firing: false, nextFireAt: 0 },
+			{ type: "cron", ref: ref("cron-huge"), id: "cron-huge", schedule: "huge", controls: [], recurring: false, firing: false, nextFireAt: 8.64e15 + 1 },
+		];
+		value.sessionState = sessionState();
+		if (value.sessionState.gates.available) {
+			value.sessionState.gates.pending[0]!.createdAt = "[redacted]";
+			value.sessionState.gates.pending[1]!.createdAt = "g".repeat(200);
+		}
+		const html = render(value);
+		expect(html).not.toContain("<time");
+		expect(html).toContain("<dt>Next run</dt><dd>Not provided</dd>");
+		expect(html.match(/<dt>Next run<\/dt><dd>Unknown<\/dd>/gu)).toHaveLength(2);
+		expect(html).toContain("Created: <span>[redacted]</span> <small>(as provided)</small>");
+		expect(html).toContain("g".repeat(120));
+		expect(html).not.toContain("g".repeat(121));
+		expect(html).toContain("content truncated");
+		expect(html).not.toMatch(/Invalid Date|NaN|8640000000000001/u);
 	});
 
 	test("does not confuse unavailable or absent gate summaries with no pending gates", () => {

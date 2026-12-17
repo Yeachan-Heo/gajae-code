@@ -48,7 +48,7 @@ export const providers = {
 	"providers.storedSignInUnusedNote":
 		"{name} has a saved sign-in that isn't in use right now, usually because its address changed. Sign in again to use it.",
 	"providers.externalNote": "Configured outside the app, for example in your shell or the terminal's settings.",
-	"providers.sharedCredentials": "Credentials are shared with the terminal app on this Mac.",
+	"providers.sharedCredentials": "Credentials are shared with the terminal app on this computer.",
 	"providers.signInHeading": "Sign in",
 	"providers.signInHintBrowser":
 		"Opens {name}'s sign-in page in your browser. The app finishes on its own when you're done.",
@@ -64,7 +64,7 @@ export const providers = {
 	"providers.keyHeading": "API key",
 	"providers.keyHeadingAlternative": "Or use an API key",
 	"providers.keyHeadingOptional": "API key (optional)",
-	"providers.keyHint": "The key is stored on this Mac. The field clears when you save.",
+	"providers.keyHint": "The key is stored on this computer. The field clears when you save.",
 	"providers.keyHintValidates": "{name} checks the key before it's saved.",
 	"providers.keyEnvHint": "The terminal can also read it from {vars}.",
 	"providers.setupPageLinkKey": "Keys and setup on {host}",
@@ -184,7 +184,7 @@ export const providers = {
 	"providers.importHeading": "Import existing sign-ins",
 	"providers.importBody":
 		"Use accounts you already set up in Claude Code, Codex or Kiro on this computer. Nothing is read until you choose Look for sign-ins.",
-	"providers.importKeychainHint": "On a Mac, this may ask to read your keychain.",
+	"providers.importKeychainHint": "Your system may ask for permission to read saved credentials.",
 	"providers.importDiscover": "Look for sign-ins",
 	"providers.importDiscovering": "Looking for sign-ins…",
 	"providers.importBusy": "The last search for sign-ins is still stopping. Try again in a moment.",

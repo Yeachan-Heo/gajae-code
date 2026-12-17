@@ -5,6 +5,7 @@ import type {
 	DesktopSessionInfoUsage,
 } from "@gajae-code/desktop-host/session-info-protocol";
 import { SessionInfoPanel, type SessionInfoPanelProps } from "../src/SessionInfoPanel";
+import { formatTimestamp } from "../src/timestamp";
 
 type AvailableInfo = Extract<DesktopSessionInfo, { available: true }>;
 
@@ -243,6 +244,8 @@ describe("desktop session information presentation", () => {
 		value.metadata.createdAt = null;
 		value.metadata.persisted = false;
 		const html = render(value);
+		expect(html).toContain("<dt>Created</dt><dd>Unknown</dd>");
+		expect(html).not.toContain("(as provided)");
 		expect(section(html, "Whole transcript usage · All branches")).toContain("Record read unavailable");
 		expect(section(html, "Live progress · Provisional, unbilled partial stream")).toContain("No stream counters");
 		expect(section(html, "Whole transcript usage · All branches")).not.toContain("SDK total tokens");
@@ -272,6 +275,51 @@ describe("desktop session information presentation", () => {
 		expect(html).not.toContain("hidden-note-end");
 		expect(html).not.toContain("hidden-error-end");
 		expect(html).not.toMatch(/<script|<img|<a\b|\shref="|\ssrc="/u);
+	});
+
+	test("shows the creation time as a localized <time> with a locale-independent UTC dateTime", () => {
+		const html = section(render(), "Session metadata");
+		const formatted = formatTimestamp("2026-10-28T18:00:00Z");
+		expect(formatted?.iso).toBe("2026-10-28T18:00:00.000Z");
+		expect(html).toMatch(/<dt>Created<\/dt><dd><time [^>]*>[^<]+<\/time><\/dd>/u);
+		expect(html).toMatch(/datetime="2026-10-28T18:00:00\.000Z"/iu);
+		expect(html).toContain('title="2026-10-28T18:00:00.000Z"');
+		expect(html).toContain(`>${formatted?.label}</time>`);
+		expect(html).not.toContain(">2026-10-28T18:00:00Z<");
+		expect(html).not.toContain("As provided");
+		expect(html).not.toContain("(as provided)");
+	});
+
+	test("keeps an unrecognized or invalid creation value visible as provided instead of a fabricated date", () => {
+		for (const createdAt of ["[redacted]", "yesterday", "2026-10-28", "2026-13-45T99:99:99Z", "0", "x".repeat(200)]) {
+			const value = info();
+			value.metadata.createdAt = createdAt;
+			const html = section(render(value), "Session metadata");
+			expect(html).not.toContain("<time");
+			expect(html).toContain("(as provided)</small>");
+			expect(html).toContain(createdAt.slice(0, 120));
+			expect(html).not.toMatch(/Invalid Date|NaN/u);
+			if (createdAt.length > 120) {
+				expect(html).toContain("content truncated");
+				expect(html).not.toContain(createdAt.slice(0, 121));
+			}
+		}
+	});
+
+	test("formats only finite, positive, in-range Unix ms or ISO date-times and keeps dateTime locale-independent", () => {
+		const ms = Date.UTC(2026, 9, 28, 18, 0, 0);
+		for (const value of [ms, "2026-10-28T18:00:00Z", "2026-10-28T18:00:00.000Z", "2026-10-28T20:00:00+02:00"]) {
+			expect(formatTimestamp(value, "en")?.iso).toBe("2026-10-28T18:00:00.000Z");
+		}
+		for (const locale of ["en", "ko", "ja", "zh"]) {
+			const formatted = formatTimestamp(ms, locale);
+			expect(formatted?.iso).toBe("2026-10-28T18:00:00.000Z");
+			expect(formatted?.label).toBe(new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(ms)));
+		}
+		expect(formatTimestamp(ms, "ko")?.label).not.toBe(formatTimestamp(ms, "en")?.label);
+		for (const value of [null, undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, 8.64e15 + 1, "", "[redacted]", "2026-10-28", "1761674400000", "Tue, 28 Oct 2026 18:00:00 GMT", "2026-13-45T99:99:99Z"]) {
+			expect(formatTimestamp(value, "en")).toBeNull();
+		}
 	});
 
 	test("does not show invalid or unsafe counters and costs as real zero", () => {

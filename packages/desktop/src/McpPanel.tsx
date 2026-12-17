@@ -84,7 +84,11 @@ export function McpPanel({ snapshot, pending = false, busy = false, error, onRef
 			)}
 			{snapshot?.error && (
 				<ErrorBanner>
-					{snapshot.error.code}: <McpText text={snapshot.error.message} limit={1024} />
+					<McpText text={snapshot.error.message} limit={1024} />
+					<details>
+						<summary>{t("shell.technicalDetails")}</summary>
+						<code>{snapshot.error.code}</code>
+					</details>
 					{(snapshot.error.code === "unknown_effect" || snapshot.error.code === "backend_failure") && (
 						<p>{t("settings.mcpEffectUnknown")}</p>
 					)}

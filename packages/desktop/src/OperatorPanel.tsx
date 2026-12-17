@@ -101,8 +101,10 @@ export function OperatorPanel({
 				<article className="operator-result" data-status={operation.status} data-failed={failed || undefined}>
 					<p className="operator-meta" role="status">
 						{operation.kind === "bash" ? t("panels.operatorKindShell") : t("panels.operatorKindPython")} ·{" "}
-						{statusLabels[operation.status]()} ({operation.status})
-						{failed && operation.status !== "failed" && <> · {t("panels.operatorStatusFailed")}</>}
+						{statusLabels[operation.status]()}
+						{failed && operation.status !== "failed" && operation.status !== "cancelled" && (
+							<> · {t("panels.operatorStatusFailed")}</>
+						)}
 					</p>
 					<p className="operator-meta">
 						{operation.excludeFromContext
@@ -115,11 +117,7 @@ export function OperatorPanel({
 						<dt>{t("panels.exitSignal")}</dt>
 						<dd>{operation.signal ?? t("panels.notProvided")}</dd>
 					</dl>
-					{operation.error && (
-						<ErrorBanner>
-							{operation.error.code}: {operation.error.message}
-						</ErrorBanner>
-					)}
+					{operation.error && <ErrorBanner>{operation.error.message || statusLabels.failed()}</ErrorBanner>}
 					<p className="operator-meta">
 						{operation.liveOutput === "withheld"
 							? withheld
@@ -140,6 +138,18 @@ export function OperatorPanel({
 						<dl className="operator-meta">
 							<dt>{t("panels.runId")}</dt>
 							<dd>{operation.operationId}</dd>
+							<dt>{t("panels.statusCode")}</dt>
+							<dd>
+								<code>{operation.status}</code>
+							</dd>
+							{operation.error && (
+								<>
+									<dt>{t("panels.errorCode")}</dt>
+									<dd>
+										<code>{operation.error.code}</code>
+									</dd>
+								</>
+							)}
 						</dl>
 					</details>
 					<div className="actions" role="group" aria-label={t("panels.directRunControls")}>

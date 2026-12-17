@@ -258,7 +258,9 @@ describe("desktop BTW side-chat presentation", () => {
 		}
 		const failed = render({ conversation: conversation([turn({ status: "failed", error: { code: "provider_failure", message: "The response connection dropped.\n  Received content is kept." } })]) });
 		expect(failed).toContain('role="alert"');
-		expect(failed).toContain("provider_failure: The response connection dropped.\n  Received content is kept.");
+		expect(failed).toContain('<div class="error-content">The response connection dropped.\n  Received content is kept.<details>');
+		expect(failed).toContain("<details><summary>Technical details</summary><code>provider_failure</code></details>");
+		expect(failed).not.toContain("provider_failure: ");
 		expect(failed).toContain(turn().answer);
 		const empty = render({ conversation: conversation([turn({ status: "cancelled", answer: "" })]) });
 		expect(empty).toContain("No answer yet.");

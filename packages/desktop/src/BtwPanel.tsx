@@ -61,7 +61,11 @@ export function BtwPanel({ conversation, draft, disabled, pending, onDraftChange
 									{turn.answerTruncated && <p className="truncation-notice">{t("support.btwTruncated")}</p>}
 									{turn.error && (
 										<ErrorBanner>
-											{turn.error.code}: {turn.error.message}
+											{turn.error.message}
+											<details>
+												<summary>{t("shell.technicalDetails")}</summary>
+												<code>{turn.error.code}</code>
+											</details>
 										</ErrorBanner>
 									)}
 								</article>

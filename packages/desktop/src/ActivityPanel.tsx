@@ -12,6 +12,7 @@ import { ChevronRight, RefreshCw } from "lucide-react";
 import { useId } from "react";
 import { Button, ErrorBanner } from "./components";
 import { t } from "./i18n";
+import { Timestamp } from "./timestamp";
 
 export interface ActivityPanelProps {
 	embedded?: boolean;
@@ -173,7 +174,12 @@ function ActivityEntryCard({
 									<ActivityText text={entry.schedule} />
 								</dd>
 								<dt>{t("panels.nextRun")}</dt>
-								<dd>{entry.nextFireAt ?? t("panels.notProvided")}</dd>
+								<dd>
+									<Timestamp
+										value={entry.nextFireAt}
+										fallback={entry.nextFireAt === undefined ? t("panels.notProvided") : t("panels.unknown")}
+									/>
+								</dd>
 							</>
 						)}
 					</dl>
@@ -451,7 +457,16 @@ export function ActivityPanel({
 											{gateLabels[gate.kind]()} · <ActivityText text={gate.stage} limit={240} />
 										</h4>
 										<p className="activity-meta">
-											{t("panels.createdLabel")} <ActivityText text={gate.createdAt} limit={120} />
+											{t("panels.createdLabel")}{" "}
+											<Timestamp
+												value={gate.createdAt}
+												fallback={
+													<>
+														<ActivityText text={gate.createdAt} limit={120} />{" "}
+														<small>{t("panels.timestampAsProvided")}</small>
+													</>
+												}
+											/>
 										</p>
 										<p className="activity-meta">
 											{gate.answerable ? t("panels.gateAnswerable") : t("panels.gateNotAnswerable")}
