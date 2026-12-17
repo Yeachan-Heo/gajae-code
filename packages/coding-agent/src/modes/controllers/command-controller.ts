@@ -22,6 +22,8 @@ import {
 	renderFreshAuditMarkdown,
 	runFreshAudit,
 } from "../../fresh-audit/audit";
+import { endsAuditReply } from "../../fresh-audit/compaction";
+import { continueWithAudit, renderAuditShare } from "../../fresh-audit/continue";
 import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
 import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
 import {
@@ -77,6 +79,12 @@ function loadHindsightModule(): Promise<HindsightModule> {
 	if (hindsightModulePromise) return hindsightModulePromise;
 	hindsightModulePromise = import("../../hindsight");
 	return hindsightModulePromise;
+}
+
+function auditAge(turns: number): string {
+	return turns === 0
+		? ""
+		: `${turns} main-session turn${turns === 1 ? "" : "s"} completed since this audit began. Some findings may be outdated.`;
 }
 
 function showMarkdownPanel(ctx: InteractiveModeContext, title: string, markdown: string): void {
@@ -1789,40 +1797,66 @@ export class CommandController {
 		);
 
 		const sourceIdentity = captureFreshAuditTransitionIdentity(session.sessionManager);
-		let audit: FreshAuditResult;
-		try {
-			audit = await runFreshAudit(session, {
-				model: parsed.model,
-				focus: parsed.focus,
-				signal: abortController.signal,
-			});
-		} catch (error) {
-			if (this.ctx.isStopped?.()) return;
-			if (abortController.signal.aborted) {
-				this.ctx.showError("Fresh audit cancelled");
-			} else {
-				const message = error instanceof Error ? error.message : String(error);
-				this.ctx.showError(`Fresh audit failed: ${operatorErrorMessage(error, message)}`);
-			}
-			return;
-		} finally {
-			releaseLoader();
-		}
-		if (this.ctx.isStopped?.()) return;
-
-		const markdown = renderFreshAuditMarkdown(audit);
-		showMarkdownPanel(this.ctx, "Fresh audit", markdown);
-		const shareOption = "Share the audit with the agent";
+		const shareOption = "Share the audit and continue here";
 		const restartOption = "Restart from audit (new clean session)";
-		const canRestart =
-			Boolean(session.sessionFile) &&
-			audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
-			session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
-		const choice = await this.ctx.showHookSelector(`Fresh audit verdict: ${audit.record.verdict.verdict}`, [
-			shareOption,
-			...(canRestart ? [restartOption] : []),
-			"Continue without sharing",
-		]);
+		let turns = 0;
+		// Observe only this session, not the isolated critic. Keep counting while
+		// the selector is open so the shared report reflects the decision time.
+		const unsubscribe = session.subscribe(
+			event => {
+				// A local tool step also emits turn_end before the assistant replies.
+				// Live provider-resolved calls carry the in-process marker; local
+				// results ride on turn_end, so pass them to keep local calls open.
+				if (
+					event.type === "turn_end" &&
+					event.message.role === "assistant" &&
+					endsAuditReply(event.message, undefined, new Set(event.toolResults.map(result => result.toolCallId)))
+				)
+					turns++;
+			},
+			{ replayPendingFallbackSwitches: false },
+		);
+		let audit: FreshAuditResult;
+		let choice: string | undefined;
+		let canRestart: boolean;
+		let markdown: string;
+		try {
+			try {
+				audit = await runFreshAudit(session, {
+					model: parsed.model,
+					focus: parsed.focus,
+					signal: abortController.signal,
+				});
+			} catch (error) {
+				if (this.ctx.isStopped?.()) return;
+				if (abortController.signal.aborted) {
+					this.ctx.showError("Fresh audit cancelled");
+				} else {
+					const message = error instanceof Error ? error.message : String(error);
+					this.ctx.showError(`Fresh audit failed: ${operatorErrorMessage(error, message)}`);
+				}
+				return;
+			} finally {
+				releaseLoader();
+			}
+			if (this.ctx.isStopped?.()) return;
+
+			markdown = renderFreshAuditMarkdown(audit);
+			const notice = [auditAge(turns), session.isStreaming ? "A main-session response is still in progress." : ""]
+				.filter(Boolean)
+				.join(" ");
+			showMarkdownPanel(this.ctx, "Fresh audit", notice ? `${notice}\n\n${markdown}` : markdown);
+			canRestart =
+				Boolean(session.sessionFile) &&
+				audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
+				session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
+			choice = await this.ctx.showHookSelector(
+				`Fresh audit verdict: ${audit.record.verdict.verdict}${notice ? ` (${notice})` : ""}`,
+				[shareOption, ...(canRestart ? [restartOption] : []), "Continue without sharing"],
+			);
+		} finally {
+			unsubscribe();
+		}
 		if (this.ctx.isStopped?.()) return;
 		if (
 			(choice === restartOption || choice === shareOption) &&
@@ -1853,20 +1887,20 @@ export class CommandController {
 			// The message reaches the agent's context before it is written to the transcript, so a
 			// failed send is reported as not shared only when the context did not gain it. A latched
 			// write failure blocks turns, but the append may already be on disk.
+			const age = auditAge(turns);
+			const review = renderAuditShare(markdown, age);
 			const isShared = (message: (typeof session.messages)[number]) =>
 				message.role === "custom" &&
 				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
-				message.content === markdown;
+				message.content === review;
 			const sharedBefore = session.messages.filter(isShared).length;
 			try {
-				await session.sendCustomMessage(
-					{
-						customType: FRESH_AUDIT_SHARED_MESSAGE_TYPE,
-						content: markdown,
-						display: true,
-						attribution: "user",
-					},
-					{ deliverAs: "nextTurn" },
+				await continueWithAudit(
+					session,
+					FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+					markdown,
+					() => this.ctx.isStopped?.() === true || this.ctx.session !== session,
+					age,
 				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -1880,7 +1914,7 @@ export class CommandController {
 					);
 				} else {
 					this.ctx.showError(
-						`Shared ${audit.artifact} with the agent for its next turn, but the transcript may not have saved it: ${reason}`,
+						`Shared ${audit.artifact}, but continuation or transcript persistence could not be confirmed: ${reason}`,
 					);
 				}
 				return;

@@ -40,6 +40,13 @@ export interface DirectoryTree {
 export interface WorkspaceTree extends DirectoryTree {
 	/** AGENTS.md files beneath the root whose rules may apply to subdirectories. */
 	agentsMdFiles: string[];
+	/**
+	 * Wall-clock-independent identity of `rendered`: each shown entry, whether its
+	 * size and age columns are shown, its size, and its absolute mtime.
+	 * Two scans with equal keys differ only in the text of the age column, which
+	 * changes with elapsed time alone.
+	 */
+	contentKey?: string;
 }
 
 export interface BuildDirectoryTreeOptions {
@@ -91,7 +98,7 @@ export async function buildDirectoryTree(cwd: string, options: BuildDirectoryTre
 		rootLimit,
 		lineCap: options.lineCap === undefined ? null : options.lineCap,
 		nativeTruncated,
-	});
+	}).tree;
 }
 
 /**
@@ -111,13 +118,13 @@ export async function buildWorkspaceTree(cwd: string, options: BuildWorkspaceTre
 			collectAgentsMd: true,
 			timeoutMs: options.timeoutMs,
 		});
-		const tree = assembleTree(rootPath, result.entries, {
+		const { tree, lines } = assembleTree(rootPath, result.entries, {
 			perDirLimit: WORKSPACE_DEFAULTS.perDirLimit,
 			rootLimit: WORKSPACE_DEFAULTS.perDirLimit,
 			lineCap: WORKSPACE_DEFAULTS.lineCap,
 			nativeTruncated: result.truncated,
 		});
-		return { ...tree, agentsMdFiles: result.agentsMdFiles };
+		return { ...tree, agentsMdFiles: result.agentsMdFiles, contentKey: contentKeyOf(lines) };
 	} catch {
 		return { ...emptyTree(rootPath), agentsMdFiles: [] };
 	}
@@ -142,6 +149,7 @@ interface RenderedLine {
 	isRoot: boolean;
 	size?: string;
 	age?: string;
+	mtimeMs?: number;
 }
 
 interface AssembleOptions {
@@ -151,7 +159,11 @@ interface AssembleOptions {
 	nativeTruncated: boolean;
 }
 
-function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: AssembleOptions): DirectoryTree {
+function assembleTree(
+	rootPath: string,
+	entries: readonly GlobMatch[],
+	opts: AssembleOptions,
+): { tree: DirectoryTree; lines: readonly RenderedLine[] } {
 	// Bucket entries by parent path. The native walker may yield siblings in
 	// any order across worker threads, so we group by string key and sort once
 	// per directory below.
@@ -209,10 +221,13 @@ function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: Ass
 	const { lines, elidedCount } = applyLineCap(rawLines, opts.lineCap);
 
 	return {
-		rootPath,
-		rendered: formatLines(lines),
-		truncated: truncated || elidedCount > 0,
-		totalLines: lines.length,
+		tree: {
+			rootPath,
+			rendered: formatLines(lines),
+			truncated: truncated || elidedCount > 0,
+			totalLines: lines.length,
+		},
+		lines,
 	};
 }
 
@@ -232,6 +247,7 @@ function renderNode(node: Node, nowMs: number, out: RenderedLine[]): void {
 			isRoot: false,
 			size: node.isDir ? undefined : formatBytes(node.size),
 			age: formatAge(Math.max(0, Math.floor((nowMs - node.mtimeMs) / 1000))),
+			mtimeMs: node.mtimeMs,
 		});
 	}
 
@@ -283,14 +299,32 @@ function applyLineCap(
 	return { lines: kept, elidedCount: removable.length };
 }
 
+/**
+ * An entry renders its size and age columns only with a non-empty age; an age of
+ * zero seconds formats as empty, so a just-written entry shows its name alone.
+ */
+function showsColumns(line: RenderedLine): line is RenderedLine & { age: string } {
+	return Boolean(line.age);
+}
+
 function formatLines(lines: readonly RenderedLine[]): string {
 	const maxLabelLength = lines.reduce((max, line) => Math.max(max, line.label.length), 0);
 	return lines
 		.map(line => {
-			if (!line.age) return line.label;
+			if (!showsColumns(line)) return line.label;
 			const sizeColumn = (line.size ?? "").padEnd(8);
 			return `${line.label.padEnd(maxLabelLength + 2)}${sizeColumn}  ${line.age.padEnd(4)}`.trimEnd();
 		})
+		.join("\n");
+}
+
+/**
+ * Keys what `formatLines` can show except the age text: whether the columns are
+ * shown follows the same rule, so a rescan that reveals a size changes the key.
+ */
+function contentKeyOf(lines: readonly RenderedLine[]): string {
+	return lines
+		.map(line => `${line.label}\0${showsColumns(line)}\0${line.size ?? ""}\0${line.mtimeMs ?? ""}`)
 		.join("\n");
 }
 
