@@ -1461,6 +1461,11 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
 				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 			}
+			// A full-disk repair (or any other atomic replacement) renames a new file into
+			// place. Appending through this writer's old descriptor would succeed into a
+			// detached inode while the visible transcript misses the record, so verify under
+			// the lock that the descriptor still names the transcript path's file.
+			this.#assertDescriptorMatchesTranscriptPath();
 			// Capture the base under the lock: this is the serialized transcript the operation
 			// starts from, not a snapshot another writer may already have moved past.
 			let operationBaseStat = preLockStat;
@@ -1505,6 +1510,21 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 					}
 				}
 			}
+		}
+	}
+
+	/** Fail closed when the open descriptor no longer names the current transcript path. */
+	#assertDescriptorMatchesTranscriptPath(): void {
+		let pathStat: fs.BigIntStats;
+		let descriptorStat: fs.BigIntStats;
+		try {
+			pathStat = fs.lstatSync(this.#path, { bigint: true });
+			descriptorStat = fs.fstatSync(this.#fd, { bigint: true });
+		} catch (error) {
+			throw new Error("session_transcript_descriptor_stale", { cause: error });
+		}
+		if (!pathStat.isFile() || pathStat.dev !== descriptorStat.dev || pathStat.ino !== descriptorStat.ino) {
+			throw new Error("session_transcript_descriptor_stale");
 		}
 	}
 

@@ -380,15 +380,13 @@ describe("SessionManager disk-full recovery", () => {
 		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
 		writeSpy.mockRestore();
 
-		// The repair is still owed, so closing without another append must not report success.
-		expect((await manager.closeStrict()).kind).toBe("close_failed_retryable");
-		// The retried close publishes it: the transcript resumes again.
+		// With space restored, the first strict close repairs before reporting closed.
 		expect((await manager.closeStrict()).kind).toBe("closed");
 		expect(await persistedContents(sessionFile)).toEqual(["before"]);
 		expect((await SessionManager.inspectSessionTailReadOnly(sessionFile)).kind).not.toBe("error");
 	});
 
-	it("repairs a strictly resumed torn tail on an ordinary close retry", async () => {
+	it("repairs a strictly resumed torn tail on the first ordinary close once space is restored", async () => {
 		const created = await fileSession();
 		const sessionFile = await onDisk(created);
 		await created.close();
@@ -402,11 +400,92 @@ describe("SessionManager disk-full recovery", () => {
 		expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
 		writeSpy.mockRestore();
 
-		// The first close reports the writer's stored error; the retry must repair before releasing.
-		await expect(manager.close()).rejects.toThrow("ENOSPC");
+		// The first close repairs the transcript instead of only reporting the stored error.
 		await manager.close();
 		expect(await persistedContents(sessionFile)).toEqual(["before"]);
 		expect((await SessionManager.inspectSessionTailReadOnly(sessionFile)).kind).not.toBe("error");
+	});
+
+	it("preserves the disk-full error when close cannot complete the owed repair", async () => {
+		const manager = await fileSession();
+		const sessionFile = await onDisk(manager);
+		const other = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		try {
+			const writeSpy = tearLineOnFullDisk("while-full");
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 2 })).toThrow("ENOSPC");
+			writeSpy.mockRestore();
+			other.appendMessage({ role: "user", content: "from-other", timestamp: 3 });
+			await other.flush();
+
+			let failure: unknown;
+			try {
+				await manager.close();
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("ENOSPC");
+			expect(String((failure as Error).cause)).toContain("session_transcript_changed_before_repair");
+			expect(await Bun.file(sessionFile).text()).toContain("from-other");
+		} finally {
+			await other.close().catch(() => {});
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("rejects a stale plain writer after another manager repairs the transcript", async () => {
+		const creator = await fileSession();
+		const sessionFile = await onDisk(creator);
+		await creator.close();
+		const other = await SessionManager.open(
+			sessionFile,
+			path.dirname(sessionFile),
+			undefined,
+			"copy-retain",
+			"off",
+			"exempt",
+		);
+		try {
+			other.appendMessage({ role: "user", content: "from-other", timestamp: 2 });
+			await other.flush();
+			// Open after the other writer's append so this manager's resident view includes it.
+			const manager = await SessionManager.open(
+				sessionFile,
+				path.dirname(sessionFile),
+				undefined,
+				"copy-retain",
+				"off",
+				"exempt",
+			);
+			try {
+				const writeSpy = tearLineOnFullDisk("while-full");
+				expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 3 })).toThrow(
+					"ENOSPC",
+				);
+				writeSpy.mockRestore();
+
+				manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+				await manager.flush();
+				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free"]);
+
+				// The other manager still holds a descriptor to the replaced inode; its append
+				// must fail instead of silently succeeding into the detached file.
+				expect(() => other.appendMessage({ role: "user", content: "late-other", timestamp: 5 })).toThrow(
+					"session_transcript_descriptor_stale",
+				);
+				expect(await persistedContents(sessionFile)).toEqual(["before", "from-other", "after-free"]);
+			} finally {
+				await manager.close().catch(() => {});
+			}
+		} finally {
+			await other.close().catch(() => {});
+		}
 	});
 
 	it("does not let a disk-full repair erase an append from before append-lock setup failed", async () => {

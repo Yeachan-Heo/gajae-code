@@ -2663,6 +2663,18 @@ function sameSessionStorageContentStat(left: SessionStorageStat, right: SessionS
 	);
 }
 
+/** Surface the stored disk-full failure but keep any repair failure reachable through its cause. */
+function preserveDiskFullError(storedDiskFullError: Error, repairError: Error): Error {
+	if (storedDiskFullError.cause === undefined) {
+		Object.defineProperty(storedDiskFullError, "cause", {
+			value: repairError,
+			configurable: true,
+			writable: true,
+		});
+	}
+	return storedDiskFullError;
+}
+
 /** The transcript as a cut-short managed append left it, when the failure carries it. */
 function diskFullAppendIdentity(error: unknown): ManagedFileIdentity | undefined {
 	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
@@ -14001,14 +14013,23 @@ export class SessionManager {
 		return this.#persistWriter;
 	}
 
-	async #closePersistWriterInternal(): Promise<void> {
+	async #closePersistWriterInternal(options?: { returnStoredDiskFull?: boolean }): Promise<Error | undefined> {
 		if (this.#persistWriter) {
 			const writer = this.#persistWriter;
 			try {
 				await writer.close();
 			} catch (error) {
+				const normalized = toError(error);
+				// A confirmed close can still rethrow the disk-full append error stored on the
+				// writer. An owed rewrite must proceed even though that error is reported; hand
+				// it back so the caller can preserve it if the repair itself fails.
+				if (options?.returnStoredDiskFull && writer.getCloseState() === "closed" && isDiskFull(normalized)) {
+					this.#persistWriter = undefined;
+					this.#persistWriterPath = undefined;
+					return normalized;
+				}
 				if (writer.getCloseState() === "close_failed_retryable" && !this.#closeRetryOriginError) {
-					const closeError = writer.getCloseError() ?? toError(error);
+					const closeError = writer.getCloseError() ?? normalized;
 					this.#closeRetryOriginError = closeError;
 					// Record the error immediately so the identity check in close() will pass
 					// when the retry succeeds, even if toError() is called again later.
@@ -14019,6 +14040,7 @@ export class SessionManager {
 			this.#persistWriter = undefined;
 		}
 		this.#persistWriterPath = undefined;
+		return undefined;
 	}
 
 	#closePersistWriterInternalSync(): void {
@@ -18166,36 +18188,45 @@ export class SessionManager {
 		// non-yielding fence with a live-token check. A revision change discards the
 		// prepared bytes and re-prepares (≤ 2 re-preparations); a lifecycle switch
 		// aborts. A stale snapshot is never published.
-		let written = false;
-		for (let attempt = 0; attempt <= 2 && !written; attempt++) {
-			options?.check?.();
-			this.#refreshManagedTranscriptRelocation();
-			this.#ensureFullHotView();
-			const token = this.#capturePersistenceInputToken();
-			await this.#closePersistWriterInternal();
-			options?.check?.();
-			const entries = await Promise.all(
-				materializeResidentEntriesForPersistenceSync(this.#fileEntries, this.#residentBlobStores()).map(entry =>
-					prepareEntryForPersistence(entry, this.#blobStore),
-				),
-			);
-			if (options?.check) await SessionManagerTestHooks.beforeTitleRewriteFence?.();
-			written = this.#withSessionPersistenceFenceSync(() => {
+		let storedDiskFullError: Error | undefined;
+		try {
+			let written = false;
+			for (let attempt = 0; attempt <= 2 && !written; attempt++) {
 				options?.check?.();
 				this.#refreshManagedTranscriptRelocation();
-				if (!this.#persistenceInputTokenMatches(token)) return false;
-				options?.start?.();
-				this.#writeEntriesAtomicallySync(entries);
-				return true;
-			});
-		}
-		if (!written) throw new Error("session_persistence_input_stale");
-		this.#needsFullRewriteOnNextPersist = false;
-		this.#flushed = true;
-		this.#ensuredOnDisk = true;
-		if (this.#effectiveSessionMemoryMode() !== "off") {
-			this.#buildDisposableSidecars(this.#fileEntries);
-			if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
+				this.#ensureFullHotView();
+				const token = this.#capturePersistenceInputToken();
+				storedDiskFullError ??= await this.#closePersistWriterInternal({ returnStoredDiskFull: true });
+				options?.check?.();
+				const entries = await Promise.all(
+					materializeResidentEntriesForPersistenceSync(this.#fileEntries, this.#residentBlobStores()).map(entry =>
+						prepareEntryForPersistence(entry, this.#blobStore),
+					),
+				);
+				if (options?.check) await SessionManagerTestHooks.beforeTitleRewriteFence?.();
+				written = this.#withSessionPersistenceFenceSync(() => {
+					options?.check?.();
+					this.#refreshManagedTranscriptRelocation();
+					if (!this.#persistenceInputTokenMatches(token)) return false;
+					options?.start?.();
+					this.#writeEntriesAtomicallySync(entries);
+					return true;
+				});
+			}
+			if (!written) throw new Error("session_persistence_input_stale");
+			this.#needsFullRewriteOnNextPersist = false;
+			this.#flushed = true;
+			this.#ensuredOnDisk = true;
+			if (this.#effectiveSessionMemoryMode() !== "off") {
+				this.#buildDisposableSidecars(this.#fileEntries);
+				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
+			}
+		} catch (error) {
+			const repairError = toError(error);
+			if (storedDiskFullError && repairError !== storedDiskFullError) {
+				throw preserveDiskFullError(storedDiskFullError, repairError);
+			}
+			throw repairError;
 		}
 	}
 
@@ -18896,8 +18927,9 @@ export class SessionManager {
 			await this.#queuePersistTask(
 				async () => {
 					taskStarted = true;
+					let deferredDiskFullError: Error | undefined;
 					if (this.#persistWriter) {
-						await this.#closePersistWriterInternal();
+						deferredDiskFullError = await this.#closePersistWriterInternal({ returnStoredDiskFull: true });
 						this.#flushed = true;
 					}
 					if (
@@ -18906,13 +18938,23 @@ export class SessionManager {
 					) {
 						// A strictly resumed session owes this rewrite only once it has mutated, for
 						// example a write a full disk tore; repair it before releasing session state.
-						await this.#rewriteFileContents();
+						try {
+							await this.#rewriteFileContents();
+						} catch (error) {
+							const repairError = toError(error);
+							if (deferredDiskFullError && repairError !== deferredDiskFullError) {
+								throw preserveDiskFullError(deferredDiskFullError, repairError);
+							}
+							throw repairError;
+						}
 						if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
 							writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
 							this.#readOnlyResume = false;
 						}
 						this.#strictResumeMutationPending = false;
+						deferredDiskFullError = undefined;
 					}
+					if (deferredDiskFullError) throw deferredDiskFullError;
 				},
 				{ ignoreError: this.#closeRetryPending },
 			);
