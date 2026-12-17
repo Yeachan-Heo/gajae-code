@@ -1719,17 +1719,15 @@ export function renderSupersedeFailure(failure: SupersedeFailure): string {
 	if (!DISPLAYED_SESSION_ID.test(failure.sessionId)) {
 		return `${description} ${
 			failure.kind === "close"
-				? "Close it from the previous session if it is stale."
-				: "Check it first, and close it from the previous session only if it is the superseded run."
+				? "Inspect the run or reopen either session to retry guarded cleanup if it is stale."
+				: "Check the previous session and inspect it before retrying guarded cleanup; a newer run may be active."
 		}`;
 	}
 	const identity = renderClearIdentity(failure);
 	if (!identity) {
-		return `${description} ${
-			failure.kind === "close"
-				? "Inspect the run or retry guarded cleanup if it is stale."
-				: "Inspect it first or retry guarded cleanup only if it is the superseded run."
-		}`;
+		return failure.kind === "close"
+			? `${description} Reopen either session to retry guarded cleanup of the original run.`
+			: `${description} Check the previous session before taking action. A newer run may be active; inspect it or retry guarded cleanup only if it is the superseded run.`;
 	}
 	// An unconfirmed run may be a newer one, so only a failed close of the superseded run suggests `--force`.
 	const clear = [

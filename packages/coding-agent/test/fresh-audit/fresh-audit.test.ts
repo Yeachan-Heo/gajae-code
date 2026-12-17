@@ -391,6 +391,19 @@ describe("renderSupersedeFailure", () => {
 		expect(message).toContain("only if it is the superseded run");
 	});
 
+	it.each(["close", "unconfirmed"] as const)("avoids clearing a replacement Ralplan run after %s", kind => {
+		const message = retirement.renderSupersedeFailure({
+			skill: "ralplan",
+			sessionId: "session-safe_1.2-3",
+			error: "clear failed",
+			kind,
+		});
+		expect(message).toContain("session-safe_1.2-3: clear failed");
+		expect(message).not.toContain("gjc state clear");
+		expect(message).not.toContain("--force");
+		expect(message).toContain(kind === "close" ? "Reopen either session" : "Check the previous session");
+	});
+
 	it.each([
 		{},
 		{ activatedAt },
@@ -407,7 +420,7 @@ describe("renderSupersedeFailure", () => {
 		});
 		expect(message).not.toContain("gjc state clear");
 		expect(message).not.toContain("--force");
-		expect(message).toContain("Inspect the run or retry guarded cleanup");
+		expect(message).toContain("retry guarded cleanup");
 	});
 
 	it.each([
@@ -7895,6 +7908,7 @@ describe("fresh-audit publication and sharing", () => {
 			expect(JSON.stringify(result)).not.toContain(secret);
 			const report = renderRestartReport(result);
 			expect(report).toContain("Could not close live ralplan");
+			expect(report).not.toContain("gjc state clear");
 			expect(report).not.toContain(secret);
 			const transcript = await sessionFileText(session.sessionFile);
 			const cleanup = (Bun.JSONL.parse(transcript) as FileEntry[]).find(
