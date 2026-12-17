@@ -174,6 +174,76 @@ describe("current-value atomic batch local ownership", () => {
 		});
 	}
 
+	it("retries an ordinary Settings save after transient deferred admission rejection", async () => {
+		const temp = TempDir.createSync("@gjc-deferred-admission-retry-");
+		const agentDir = path.join(temp.path(), "agent");
+		fsSync.mkdirSync(agentDir, { recursive: true });
+		const realTarget = path.join(temp.path(), "real-config.yml");
+		const linkPath = path.join(agentDir, "config.yml");
+		fsSync.writeFileSync(realTarget, "temperature: 0.2\n");
+		fsSync.symlinkSync(realTarget, linkPath);
+		const settings = await Settings.loadForScope({ cwd: temp.path(), agentDir });
+		const realpathSync = fsSync.realpathSync;
+		let rejectAdmission = true;
+		let linkCalls = 0;
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (rejectAdmission && String(target) === linkPath) {
+				linkCalls++;
+				return path.join(agentDir, "unconfirmed.tmp");
+			}
+			return realpathSync(target, options);
+		}) as typeof fsSync.realpathSync);
+		let persisted = false;
+		try {
+			settings.set("temperature", 0.6);
+			const deadline = Date.now() + 2_000;
+			while (linkCalls < 128 && Date.now() < deadline) await Bun.sleep(5);
+			expect(linkCalls).toBeGreaterThanOrEqual(128);
+			rejectAdmission = false;
+			const persistDeadline = Date.now() + 2_000;
+			while (Date.now() < persistDeadline) {
+				const disk = YAML.parse(await Bun.file(realTarget).text()) as { temperature?: number };
+				if (disk.temperature === 0.6) {
+					persisted = true;
+					break;
+				}
+				await Bun.sleep(10);
+			}
+			expect(persisted).toBe(true);
+			expect(settings.get("temperature")).toBe(0.6);
+		} finally {
+			spy.mockRestore();
+			await settings.close();
+			temp.removeSync();
+		}
+	});
+
+	it("boots Settings through a symlink to a multiply hard-linked config target", async () => {
+		const temp = TempDir.createSync("@gjc-hardlinked-symlink-");
+		const agentDir = path.join(temp.path(), "agent");
+		fsSync.mkdirSync(agentDir, { recursive: true });
+		const realTarget = path.join(temp.path(), "real-config.yml");
+		const extraLink = path.join(temp.path(), "alias-config.yml");
+		const linkPath = path.join(agentDir, "config.yml");
+		fsSync.writeFileSync(realTarget, "configSchemaVersion: 2\ntemperature: 0.2\n");
+		fsSync.linkSync(realTarget, extraLink);
+		fsSync.symlinkSync(path.relative(agentDir, realTarget), linkPath);
+		const settings = await Settings.loadForScope({ cwd: temp.path(), agentDir });
+		try {
+			expect(settings.get("temperature")).toBe(0.2);
+			const candidate = await settings.stageGlobalConfigReload({
+				path: linkPath,
+				text: "temperature: 0.4\n",
+				identity: "test",
+			});
+			expect(candidate.diagnostics.valid).toBe(true);
+			expect(candidate.get("temperature")).toBe(0.4);
+		} finally {
+			await settings.close();
+			temp.removeSync();
+		}
+	});
+
 	it("flushes dirty settings after deferred save admission is rejected with EAGAIN", async () => {
 		const temp = TempDir.createSync("@gjc-deferred-admission-");
 		const agentDir = path.join(temp.path(), "agent");

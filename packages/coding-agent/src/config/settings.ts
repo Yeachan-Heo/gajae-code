@@ -67,7 +67,7 @@ import {
 	validateAutoroutingEffective,
 	validateAutoroutingLocal,
 } from "./autorouting-contract";
-import type { ConfigHotReloadFileSnapshot } from "./config-hot-reload";
+import { type ConfigHotReloadFileSnapshot, isTransientConfigReloadFailure } from "./config-hot-reload";
 import { isModelSelectorValue, type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
 
 import {
@@ -545,6 +545,9 @@ function isSessionOwnershipSettingsPath(path: string): boolean {
  * User config and runtime overrides still apply.
  * Clipboard transport and host choose the copy/paste egress destination.
  */
+/** Bounded retries for a fire-and-forget save rejected by transient path confirmation. */
+const SAVE_RETRY_DELAYS_MS = [100, 400] as const;
+
 const PROJECT_LAYER_DENIED_SETTINGS = new Set<SettingPath>([
 	"task.agentModelOverrides",
 	"clipboard.transport",
@@ -824,6 +827,8 @@ export class Settings implements NotificationSettingsReader {
 	#nextRevision = 0;
 	/** Pending debounced ordinary save; its queue slot is reserved immediately. */
 	#saveTimer?: NodeJS.Timeout;
+	#saveRetryTimer?: NodeJS.Timeout;
+	#saveRetryAttempt = 0;
 	#savePromise?: Promise<void>;
 	#changeApplications = new Set<(path: SettingPath) => void>();
 	#changeListeners = new Set<(path: SettingPath) => void>();
@@ -6595,6 +6600,7 @@ export class Settings implements NotificationSettingsReader {
 			return;
 		}
 
+		this.#clearSaveRetry();
 		let release!: () => void;
 		const slot: PendingSaveSlot = {
 			captured: false,
@@ -6656,7 +6662,10 @@ export class Settings implements NotificationSettingsReader {
 			completion,
 		);
 		const save = completion.promise
-			.then(() => undefined)
+			.then(() => {
+				this.#saveRetryAttempt = 0;
+				this.#clearSaveRetry();
+			})
 			.catch(async error => {
 				if (this.#pendingSaveSlot === slot) {
 					if (this.#saveTimer) {
@@ -6679,11 +6688,31 @@ export class Settings implements NotificationSettingsReader {
 				} catch (refreshError) {
 					logger.warn("Settings: refresh after background save failure failed", { error: String(refreshError) });
 				}
+				if (isTransientConfigReloadFailure(error)) this.#scheduleSaveRetry();
 				throw error;
 			});
 		this.#savePromise = save;
 		void save.catch(() => {});
 		this.#armSaveTimer(slot);
+	}
+
+	#clearSaveRetry(): void {
+		if (this.#saveRetryTimer) clearTimeout(this.#saveRetryTimer);
+		this.#saveRetryTimer = undefined;
+	}
+
+	#scheduleSaveRetry(): void {
+		const delay = SAVE_RETRY_DELAYS_MS[this.#saveRetryAttempt];
+		if (delay === undefined || !this.#persist || !this.#configPath) return;
+		this.#saveRetryAttempt++;
+		this.#clearSaveRetry();
+		this.#saveRetryTimer = setTimeout(() => {
+			this.#saveRetryTimer = undefined;
+			if (!this.#persist || !this.#configPath || this.#hasRecoveredConfigSyntax) return;
+			if (this.#modified.size === 0 || this.#pendingSaveSlot) return;
+			this.#queueSave();
+		}, delay);
+		this.#saveRetryTimer.unref?.();
 	}
 
 	#armSaveTimer(slot: PendingSaveSlot): void {

@@ -1636,11 +1636,9 @@ describe("atomic YAML patches", () => {
 		const operation = vi.fn(async (canonicalPath: string) => canonicalPath);
 		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
 			if (String(target) !== linkPath) return realpathSync(target, options);
-			if (asked++ > 0) return temporary;
-			// A second name appears after the first correct lookup but before confirmation.
-			const answer = realpathSync(target, options);
-			fsSync.linkSync(configPath, temporary);
-			return answer;
+			if (asked++ === 0) fsSync.linkSync(configPath, temporary);
+			// The replacement keeps its staging name as a second link throughout.
+			return temporary;
 		}) as typeof fsSync.realpathSync);
 		try {
 			await expect(enqueueAtomicYamlOperation(linkPath, operation)).rejects.toMatchObject({ code: "EAGAIN" });
@@ -1651,6 +1649,20 @@ describe("atomic YAML patches", () => {
 			await fs.rm(temporary, { force: true });
 		}
 		expect(await enqueueAtomicYamlOperation(linkPath, operation)).toBe(configPath);
+	});
+
+	test("confirms a stable symlink to a multiply hard-linked target", async () => {
+		const lexicalPath = await configPathForTest();
+		const directory = await fs.realpath(path.dirname(lexicalPath));
+		const configPath = path.join(directory, "real-config.yml");
+		const extraLink = path.join(directory, "alias-config.yml");
+		await Bun.write(configPath, "feature: old\n");
+		await fs.link(configPath, extraLink);
+		const linkPath = path.join(directory, "link.yml");
+		await fs.symlink(configPath, linkPath);
+		const operation = vi.fn(async (canonicalPath: string) => canonicalPath);
+		await expect(enqueueAtomicYamlOperation(linkPath, operation)).resolves.toBe(configPath);
+		expect(operation).toHaveBeenCalledWith(configPath, linkPath);
 	});
 
 	test("resolves a symlinked config with one realpath of it when nothing else is saving", async () => {
