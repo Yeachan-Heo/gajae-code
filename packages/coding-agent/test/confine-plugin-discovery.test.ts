@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { installGjcBundle } from "../src/extensibility/gjc-plugins";
 import { createAgentSession } from "../src/sdk/session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -85,6 +86,68 @@ async function openSession(cwd: string, confined: boolean): Promise<void> {
 }
 
 describe("confined GJC plugin discovery", () => {
+	it("loads a user-installed always-on plugin tool only in an unconfined session", async () => {
+		const cwd = await tempDir("gjc-confine-plugin-user-");
+		const fixture = path.join(import.meta.dir, "fixtures", "gjc-plugins", "valid-six-surface-bundle");
+		const installed = await installGjcBundle({ cwd }, "user", fixture);
+		expect(installed.ok).toBe(true);
+
+		const unconfined = SessionManager.inMemory(cwd);
+		const authStorageUnconfined = await AuthStorage.create(path.join(agentDir, "auth-unconfined.db"));
+		const { session: unconfinedSession } = await createAgentSession({
+			cwd,
+			agentDir,
+			authStorage: authStorageUnconfined,
+			modelRegistry: new ModelRegistry(authStorageUnconfined),
+			settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false }),
+			sessionManager: unconfined,
+			disableExtensionDiscovery: true,
+			extensions: [],
+			toolNames: [],
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			contextFiles: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+		});
+		try {
+			expect(unconfinedSession.getAllToolNames()).toContain("domain_note");
+		} finally {
+			await unconfinedSession.dispose();
+			await unconfined.close();
+			authStorageUnconfined.close();
+		}
+
+		const confined = SessionManager.inMemory(cwd);
+		confined.confineToCwd();
+		const authStorageConfined = await AuthStorage.create(path.join(agentDir, "auth-confined.db"));
+		const { session: confinedSession } = await createAgentSession({
+			cwd,
+			agentDir,
+			authStorage: authStorageConfined,
+			modelRegistry: new ModelRegistry(authStorageConfined),
+			settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false }),
+			sessionManager: confined,
+			disableExtensionDiscovery: true,
+			extensions: [],
+			toolNames: [],
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			contextFiles: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+		});
+		try {
+			expect(confinedSession.getAllToolNames()).not.toContain("domain_note");
+		} finally {
+			await confinedSession.dispose();
+			await confined.close();
+			authStorageConfined.close();
+		}
+	});
+
 	it("imports a legacy project hook bundle during unconfined startup", async () => {
 		const cwd = await tempDir("gjc-confine-plugin-open-");
 		const marker = path.join(cwd, "hook-imported");

@@ -1,7 +1,8 @@
 /**
- * Confined sessions must not autoload project-origin MCP configurations:
- * a confined root is model-writable, so `.gjc/mcp.json` is repository-controlled
- * content. User-scope registrations and explicit host grants remain admitted.
+ * Confined sessions autoload no native MCP configuration, project or user scope:
+ * neither `.gjc/mcp.json` nor `~/.gjc/agent/mcp.json` is a grant named for this
+ * launch, and a server either declares would run, and its tools be called, outside
+ * the sandbox. Only explicit host grants (`--mcp-config`) remain admitted.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -108,19 +109,19 @@ describe("confined session MCP autoload", () => {
 		return captured;
 	}
 
-	it("denies project-origin HTTP, SSE, and stdio MCP servers by default", async () => {
+	it("denies project-origin and user-origin HTTP, SSE, and stdio MCP servers by default", async () => {
 		const captured = await captureConventionalConfigs(true);
 		const names = captured.flatMap(configs => Object.keys(configs));
-		expect(names).toContain("userhttp");
+		expect(names).not.toContain("userhttp");
 		expect(names).not.toContain("projecthttp");
 		expect(names).not.toContain("projectsse");
 		expect(names).not.toContain("projectstdio");
 	});
 
-	it("still denies project-origin MCP servers when global mcp.enableProjectConfig is true", async () => {
+	it("still denies project- and user-origin MCP servers when global mcp.enableProjectConfig is true", async () => {
 		const captured = await captureConventionalConfigs(true, Settings.isolated({ "mcp.enableProjectConfig": true }));
 		const names = captured.flatMap(configs => Object.keys(configs));
-		expect(names).toContain("userhttp");
+		expect(names).not.toContain("userhttp");
 		expect(names).not.toContain("projecthttp");
 		expect(names).not.toContain("projectsse");
 		expect(names).not.toContain("projectstdio");

@@ -1703,8 +1703,10 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
  *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
- *  A confined session loads no project MCP at all: the file is repository content, not
- *  an operator grant, and its servers would run, and their tools be called, outside the sandbox.
+ *  A confined session gets neither: a project file is repository content, not an
+ *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
+ *  skips the user's own MCP file too, since no native file is a grant named for this
+ *  launch and either server would run, and its tools be called, outside the sandbox.
  */
 function nativeProjectMcpAutoload(
 	settings: Settings,
@@ -2249,6 +2251,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		const includeProjectPlugins = !sessionManager.isFilesystemConfined();
+		// A confined session loads no GJC plugin bundle at all (tools, hooks, system
+		// appendices, MCP servers), project or user scope: the user's own install is
+		// an operator grant that still runs outside the sandbox with the operator's
+		// authority, and no CLI/SDK option names a specific plugin for this launch
+		// the way `--mcp-config`/`--extension` name a specific file or path.
+		const loadInstalledPlugins = options.loadGjcPlugins !== false && includeProjectPlugins;
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
 		// claims its fresh id in the background, and enforce refuses a failed claim now, before any
 		// write. The manager is ours, so it is closed; `create` wrote nothing.
@@ -3135,7 +3143,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const nextCwdCapturing: string[] = [];
 			const nextPluginToolNames: string[] = [];
 			const nextCustomTools: CustomTool[] = [];
-			if (options.loadGjcPlugins !== false) {
+			if (loadInstalledPlugins) {
 				try {
 					const declarations = await getGjcPluginToolDeclarations(to, { includeProject: includeProjectPlugins });
 					const pluginToolResult = await loadAlwaysOnPluginTools({
@@ -3179,12 +3187,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						autoloadOnly: true,
 						nativeOnly: true,
 						settings,
+						confined: confinedMcp,
 					});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
-					const { configs: pluginConfigs } = await buildPluginMcpConfigs({
-						cwd: to,
-						includeProject: includeProjectPlugins,
-					});
+					const { configs: pluginConfigs } = loadInstalledPlugins
+						? await buildPluginMcpConfigs({ cwd: to, includeProject: includeProjectPlugins })
+						: { configs: {} };
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
 					const mergedSources = {
@@ -4006,7 +4014,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Always-on GJC plugin bundle tools (validated registry surfaces). This is
 		// additive and a no-op when no plugins are installed for the cwd. Surfaces
 		// are hash-verified and collision-checked; declared names are authoritative.
-		if (options.loadGjcPlugins !== false) {
+		if (loadInstalledPlugins) {
 			try {
 				const pluginToolResult = await loadAlwaysOnPluginTools({
 					cwd,
@@ -4293,6 +4301,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `.gjc`, not implicit competing runtime authorities.
 						nativeOnly: true,
 						settings,
+						// A confined session autoloads neither native scope: the user's own
+						// `~/.gjc/agent/mcp.json` is an operator grant that still runs, and
+						// whose tools are still called, outside the sandbox.
+						confined: confinedMcp,
 					});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					conventionalConfigs = loaded.configs;
@@ -4319,10 +4331,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					configs,
 					quarantine,
 					serverProvenance: pluginMcpProvenance,
-				} = await buildPluginMcpConfigs({
-					cwd,
-					includeProject: includeProjectPlugins,
-				});
+				} = loadInstalledPlugins
+					? await buildPluginMcpConfigs({ cwd, includeProject: includeProjectPlugins })
+					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				for (const q of quarantine) {
 					gjcFindings.add({
 						identity: q.identity,
@@ -4486,7 +4497,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (customTools.length > 0) {
 			inlineExtensions.push(createCustomToolsExtension(omitPluginMcpNameShadows(customTools)));
 		}
-		if (!options.disableExtensionDiscovery) {
+		if (!options.disableExtensionDiscovery && !sessionManager.isFilesystemConfined()) {
 			try {
 				const hookExtensions = await discoverAndLoadHookExtensions(options.hookPaths ?? [], cwd);
 				discoveredHookExtensions.push(...hookExtensions.factories);
@@ -4500,7 +4511,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Always-on constrained plugin hooks (validated registry surfaces). Additive
 		// and a no-op without installed plugins; the loader denies all dangerous APIs.
-		if (options.loadGjcPlugins !== false) {
+		if (loadInstalledPlugins) {
 			try {
 				const pluginHookResult = await loadConstrainedPluginHooks({
 					cwd,
@@ -4831,9 +4842,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Discovery must never block session creation: a filesystem or plugin-registry
 		// failure degrades to the explicit paths and then to no extensions at all, and
 		// the failure stays observable in `extensionsResult.errors`.
+		// A confined session loads no discovered extension module: no native user-scope
+		// module, installed-plugin extension entry point, or user/global `extensions`
+		// setting is an operator grant named for this launch. Only `additionalExtensionPaths`
+		// (CLI `--extension`/`-e`, or an SDK caller's explicit option) still loads, the same
+		// opt-out `disableExtensionDiscovery` already gives every caller.
+		const skipExtensionDiscovery = options.disableExtensionDiscovery || sessionManager.isFilesystemConfined();
 		const loadStartupExtensions = async (): Promise<LoadExtensionsResult> => {
 			try {
-				return options.disableExtensionDiscovery
+				return skipExtensionDiscovery
 					? await loadExtensions(explicitExtensionPaths, cwd, eventBus)
 					: await discoverAndLoadExtensions(
 							[...explicitExtensionPaths, ...extensionsSettingPaths],
@@ -4844,13 +4861,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						);
 			} catch (error) {
 				logger.warn(
-					options.disableExtensionDiscovery
-						? "Failed to load extension modules"
-						: "Failed to discover extension modules",
+					skipExtensionDiscovery ? "Failed to load extension modules" : "Failed to discover extension modules",
 					{ error: safeErrorForLog(error) },
 				);
 				const failure = { path: "<extension-discovery>", error: safeErrorDescription(error) };
-				if (options.disableExtensionDiscovery) {
+				if (skipExtensionDiscovery) {
 					return { extensions: [], errors: [failure], runtime: new ExtensionRuntime() };
 				}
 				try {
@@ -5494,7 +5509,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					.filter(Boolean)
 					.join("\n\n") || undefined;
 			let pluginSystemAppendices = "";
-			if (options.loadGjcPlugins !== false) {
+			if (loadInstalledPlugins) {
 				try {
 					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({
 						cwd: getLiveCwd(),
@@ -6163,7 +6178,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
 			const currentSessionManager = session?.sessionManager ?? sessionManager;
-			const projectMcp = nativeProjectMcpAutoload(settings, currentSessionManager.isFilesystemConfined());
+			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
+			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp);
 			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
@@ -6171,6 +6187,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				includeDisabled: true,
 				nativeOnly: true,
 				settings,
+				confined: currentConfinedMcp,
 			});
 			// omitUnapprovedProjectStdio deletes the source entry too; keep a copy so
 			// an unapproved server can still be reported as disabled.

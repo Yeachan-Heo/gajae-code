@@ -1,7 +1,10 @@
 /**
- * A confined session loads no project MCP server: a project MCP file is repository
- * content, and its server runs on the host, outside the sandbox, with tools that sit
- * outside the confined tool set. The user's own MCP config still loads.
+ * A confined session autoloads no native MCP server, project or user scope: neither
+ * `.gjc/mcp.json` nor `~/.gjc/agent/mcp.json` is a grant named for this launch, and
+ * either server would run, and its tools be called, outside the sandbox. A server
+ * explicitly handed to a confined `MCPManager` by its caller may still connect (the
+ * low-level cwd/spawn confinement tests below), and an explicit `--mcp-config` file
+ * still loads.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
@@ -122,13 +125,12 @@ describe("MCP in a confined session", () => {
 		});
 	}
 
-	it("connects no project MCP server and registers none of its tools", async () => {
+	it("connects no project or user MCP server and registers none of their tools", async () => {
 		const { session, mcpManager } = await startSession(true);
 		try {
-			expect(mcpManager?.getConnectedServers()).toEqual(["user_demo"]);
+			expect(mcpManager?.getConnectedServers() ?? []).toEqual([]);
 			const toolNames = session.getAllToolNames();
-			expect(toolNames).toContain("mcp__user_demo_hello");
-			expect(toolNames.filter(name => name.startsWith("mcp__project"))).toEqual([]);
+			expect(toolNames.filter(name => name.startsWith("mcp__"))).toEqual([]);
 			expect(await Bun.file(projectMarker).exists()).toBe(false);
 			expect(httpRequests).toBe(0);
 		} finally {
@@ -165,7 +167,7 @@ describe("MCP in a confined session", () => {
 			expect(direct.errors.get("project_stdio")).toContain("not loaded in a confined session");
 
 			const reloaded = await manager.discoverAndConnect({ nativeOnly: true, enableProjectConfig: true });
-			expect(reloaded.connectedServers).toEqual(["user_demo"]);
+			expect(reloaded.connectedServers).toEqual([]);
 			expect(await Bun.file(projectMarker).exists()).toBe(false);
 			expect(httpRequests).toBe(0);
 		} finally {

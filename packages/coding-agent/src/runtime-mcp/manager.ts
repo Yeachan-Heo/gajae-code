@@ -1359,13 +1359,14 @@ export class MCPManager {
 		}
 		if (this.#toolsOnly) this.#toolsOnlyConfigLoaded = true;
 		const { configs, exaApiKeys, sources, configurationWarning } = await loadAllMCPConfigs(this.cwd, {
-			enableProjectConfig: this.#confined ? false : options?.enableProjectConfig,
+			enableProjectConfig: options?.enableProjectConfig,
 			filterExa: options?.filterExa,
 			filterBrowser: options?.filterBrowser,
 			autoloadOnly: options?.autoloadOnly,
 			nativeOnly: options?.nativeOnly,
 			configPath: options?.configPath,
 			lifecycleOrigin: options?.lifecycleOrigin,
+			confined: this.#confined,
 		});
 		omitUnapprovedProjectStdio(configs, sources, this.#allowUntrustedProjectStdio, this.#toolsOnly);
 		if (this.#toolCacheServerNames !== undefined) {

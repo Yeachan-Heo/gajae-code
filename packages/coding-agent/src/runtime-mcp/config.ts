@@ -36,6 +36,14 @@ export interface LoadMCPConfigsOptions {
 	filterBrowser?: boolean;
 	/** Only include startup-eligible servers; exact-config sessions always enforce autoload !== false. */
 	autoloadOnly?: boolean;
+	/**
+	 * A filesystem-confined session: native autoload (both `.gjc/` project and
+	 * `~/.gjc/agent/` user scope) is skipped entirely. Neither file is a grant
+	 * named for this launch, and a server it declares would run, and its tools be
+	 * called, outside the sandbox. An explicit `configPath` is unaffected (it is
+	 * the operator's own `--mcp-config` grant for this launch). Default: false.
+	 */
+	confined?: boolean;
 	/** Include disabled native declarations for session-local status and controls. */
 	includeDisabled?: boolean;
 	/**
@@ -142,6 +150,7 @@ function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
  */
 export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOptions): Promise<LoadMCPConfigsResult> {
 	const exactConfig = options?.configPath !== undefined;
+	const confined = !exactConfig && options?.confined === true;
 	const enableProjectConfig = options?.enableProjectConfig ?? true;
 	const filterExa = exactConfig ? false : (options?.filterExa ?? true);
 	const filterBrowser = exactConfig ? false : (options?.filterBrowser ?? false);
@@ -161,6 +170,11 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		disabledServers = new Set(result.disabledServers);
 		warnings = result.warnings ?? [];
 		configurationWarning = warnings.length > 0;
+	} else if (confined) {
+		// Neither native scope is read at all: no capability discovery, no disabled-list
+		// lookup. A confined session autoloads nothing implicit.
+		servers = [];
+		disabledServers = new Set();
 	} else {
 		// Load MCP servers via capability system. Conventional standalone
 		// sessions restrict discovery to GJC's native `.gjc` scopes (nativeOnly),
