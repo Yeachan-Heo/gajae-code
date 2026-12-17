@@ -3028,7 +3028,7 @@ impl<H> WalkContext<'_, H> {
 			&mut scratch,
 			&self.matcher,
 			derive_ignore_from_entries,
-			|| (heartbeat)(),
+			heartbeat,
 		) {
 			Ok(ignore_entries) => ignore_entries,
 			Err(err) => {
