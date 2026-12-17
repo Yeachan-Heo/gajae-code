@@ -15,6 +15,7 @@ import {
 	type HubSessionState,
 	hostedHubState,
 	hubAttentionCount,
+	isTerminalHubState,
 	summarizeHubStates,
 	taskHubState,
 } from "../hub-model";
@@ -151,9 +152,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#service?: FocusService;
 	#detail?: HostedFocus;
 	#views = new Map<string, TranscriptViewState>();
-	#lastEntryIds = new Map<string, string | undefined>();
+	#lastEntrySignatures = new Map<string, string | undefined>();
 	#hostedStates = new Map<string, { turnRef: string; state: HubSessionState }>();
 	#polledHostedTurns = new Set<string>();
+	#hostedPollTimer?: ReturnType<typeof setTimeout>;
 	#newOutput = false;
 	#disposed = false;
 	#recipient?: HostedFocus;
@@ -298,23 +300,49 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			});
 		return rows;
 	}
+	#hostedPollPending(): boolean {
+		return (this.#hosted?.() ?? []).some(child => {
+			if (!("handle" in child) || child.hostState !== "open") return false;
+			const cached = this.#hostedStates.get(child.handle);
+			return !(cached && cached.turnRef === child.turn.clientRef && isTerminalHubState(cached.state));
+		});
+	}
+	#scheduleHostedPoll(): void {
+		if (this.#disposed || this.#hostedPollTimer !== undefined || !this.#hostedPollPending()) return;
+		const timer = setTimeout(() => {
+			this.#hostedPollTimer = undefined;
+			if (!this.#disposed) this.#pollHostedStates();
+		}, 1_000);
+		timer.unref?.();
+		this.#hostedPollTimer = timer;
+	}
 	#pollHostedStates(): void {
 		const service = this.#service;
 		if (!service) return;
+		if (this.#hostedPollTimer !== undefined) {
+			clearTimeout(this.#hostedPollTimer);
+			this.#hostedPollTimer = undefined;
+		}
 		for (const child of this.#hosted?.() ?? []) {
 			if (!("handle" in child) || child.hostState !== "open") continue;
 			const turnRef = child.turn.clientRef;
+			const cached = this.#hostedStates.get(child.handle);
+			if (cached?.turnRef === turnRef && isTerminalHubState(cached.state)) continue;
 			const key = `${child.handle}:${turnRef}`;
 			if (this.#polledHostedTurns.has(key)) continue;
 			this.#polledHostedTurns.add(key);
+			const acceptResult = (state: HubSessionState) => {
+				if (this.#disposed) return;
+				const current = this.#hosted?.().find(candidate => hostedKey(candidate) === hostedKey(child));
+				if (!current || !("handle" in current) || current.turn.clientRef !== turnRef) return;
+				this.#hostedStates.set(child.handle, { turnRef, state });
+				this.#requestRender();
+			};
 			void service
 				.result(child.handle, child.turn)
 				.then(result => {
-					if (this.#disposed) return;
-					const current = this.#hosted?.().find(candidate => hostedKey(candidate) === hostedKey(child));
-					if (!current || !("handle" in current) || current.turn.clientRef !== turnRef) return;
 					const state: HubSessionState =
-						result.status === "in_flight" || result.status === "accepted" || result.status === "admitted"
+						result.status === "in_flight" || result.status === "accepted"
 							? "Running"
 							: result.status === "terminal_ok"
 								? "Finished"
@@ -323,11 +351,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 									: result.status === "unknown"
 										? "Unavailable"
 										: "Waiting";
-					this.#hostedStates.set(child.handle, { turnRef, state });
-					this.#requestRender();
+					acceptResult(state);
 				})
-				.catch(() => {});
+				.catch(() => {
+					acceptResult("Unavailable");
+				})
+				.finally(() => {
+					this.#polledHostedTurns.delete(key);
+					if (!this.#disposed) this.#scheduleHostedPoll();
+				});
 		}
+		if (this.#hostedPollPending()) this.#scheduleHostedPoll();
 	}
 	#hubRows(): HubRow[] {
 		const rows: HubRow[] = [];
@@ -422,6 +456,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	dispose() {
 		this.#disposed = true;
+		if (this.#hostedPollTimer !== undefined) {
+			clearTimeout(this.#hostedPollTimer);
+			this.#hostedPollTimer = undefined;
+		}
 		this.#detail?.dispose();
 	}
 	#child() {
@@ -820,12 +858,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#trackOutput(): void {
 		const key = this.#selectedKey;
 		if (!key) return;
-		const last = this.#entries().at(-1)?.id;
-		if (this.#lastEntryIds.has(key)) {
-			const previous = this.#lastEntryIds.get(key);
-			if (previous !== last && !this.followingTail) this.#newOutput = true;
+		const last = this.#entries().at(-1);
+		const signature = last
+			? `${last.id}\u0000${last.kind}\u0000${last.label ?? ""}\u0000${last.payload.text}`
+			: undefined;
+		if (this.#lastEntrySignatures.has(key)) {
+			const previous = this.#lastEntrySignatures.get(key);
+			if (previous !== signature && !this.followingTail) this.#newOutput = true;
 		}
-		this.#lastEntryIds.set(key, last);
+		this.#lastEntrySignatures.set(key, signature);
 	}
 	override handleInput(keyData: string): void {
 		if (this.#composing) {

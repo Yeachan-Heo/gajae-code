@@ -137,3 +137,48 @@ test("retry resends the same reserved identity when the host has no record yet",
 	expect(promptRefs).toEqual(["wire-ref", "wire-ref"]);
 	expect(f.prepares).toBe(1);
 });
+
+test("reconciliation keeps an admitted preflight prompt pending instead of accepting it", async () => {
+	let prompts = 0;
+	let queries = 0;
+	const f = fixture(frame => {
+		if (frame.operation === "turn.prompt") {
+			prompts++;
+			throw new SdkClientError("uncertain_after_send", "delivery uncertain");
+		}
+		if (frame.query === "turn.result") {
+			queries++;
+			if (queries === 1)
+				return {
+					ok: true,
+					result: {
+						status: "admitted",
+						clientRef: "wire-ref",
+						commandId: "command",
+						turnId: "turn",
+						receiptState: "absent",
+					},
+				};
+			return {
+				ok: true,
+				result: {
+					status: "accepted",
+					clientRef: "wire-ref",
+					commandId: "command",
+					turnId: "turn",
+					receiptState: "absent",
+				},
+			};
+		}
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
+	expect(prompts).toBe(1);
+	expect(queries).toBe(1);
+	const turn = await child.prompt("continue", "request-key");
+	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
+	expect(prompts).toBe(1);
+	expect(queries).toBe(2);
+});
