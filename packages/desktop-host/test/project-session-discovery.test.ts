@@ -311,6 +311,127 @@ test("bootstrap answers at once; a conversation found by the slower workspace li
 	]);
 });
 
+test("a stale listing cannot undo a star the app wrote while refreshing", async () => {
+	const h = await fixture();
+	const { id } = await h.persist("Written in the terminal");
+	await h.call("project.open", { path: h.projectDir });
+	await h.call("session.select", { sessionId: id });
+	const captured = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const list = sdk.listEmbeddedProjectSessions;
+	vi.spyOn(sdk, "listEmbeddedProjectSessions").mockImplementationOnce(async options => {
+		const result = await list(options);
+		captured.resolve();
+		await release.promise;
+		return result;
+	});
+	await h.call("bootstrap");
+	await captured.promise;
+	try {
+		await h.call("session.star", { sessionId: id, starred: true });
+	} finally {
+		release.resolve();
+	}
+	await h.refreshed();
+	expect(h.snapshot().sessions[0]?.starred).toBe(true);
+	const listed = await SessionManager.listManagedForResumePickerReadOnly(h.projectDir, h.agentDir);
+	expect(listed.find(row => row.id === id)?.starred).toBe(true);
+});
+
+test("bootstrap carries the terminal's later activity and star onto existing rows without adding or reordering any", async () => {
+	const h = await fixture();
+	const older = await h.persist("Older terminal conversation", h.projectDir, true);
+	const newer = await h.persist("Newer terminal conversation");
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	// A row the app created: its catalog id differs from the SDK id of the transcript it names.
+	const fork = await h.call<{ session: DesktopSession }>("session.fork", { sessionId: newer.id });
+	const forkRow = (await h.savedRows()).find(row => row.id === fork.session.id);
+	const forkSessionId = forkRow?.sessionId;
+	if (typeof forkSessionId !== "string") throw new Error("The fork row names no SDK session");
+	expect(forkSessionId).not.toBe(fork.session.id);
+	const order = [older.id, newer.id, fork.session.id];
+	const sdkIds = new Map([
+		[older.id, older.id],
+		[newer.id, newer.id],
+		[fork.session.id, forkSessionId],
+	]);
+	/** The SDK's own last-modified time (epoch ms) for each row, keyed by catalog id. */
+	const modified = async () => {
+		const { managed } = await sdk.listEmbeddedProjectSessions({
+			cwd: project.path,
+			agentDir: h.agentDir,
+			directory: path.join(h.dataDir, "sessions", project.id),
+		});
+		const times = new Map(managed.map(session => [session.id, session.modified.getTime()]));
+		return new Map(order.map(id => [id, times.get(sdkIds.get(id)!)]));
+	};
+	const rows = (sessions: DesktopSession[]) =>
+		sessions.map(session => [session.id, session.starred, session.lastActivityAt]);
+	const expected = async (starred: boolean) => {
+		const times = await modified();
+		for (const id of order) expect(times.get(id)).toBeNumber();
+		return order.map(id => [id, id === older.id && starred, times.get(id)]);
+	};
+	/** Bootstrap, then the snapshot frame its background workspace refresh emitted. */
+	const refresh = async () => {
+		const from = h.frames.length;
+		await h.call<DesktopSnapshot>("bootstrap");
+		await h.refreshed();
+		const frame = h.frames.slice(from).findLast(item => item.type === "snapshot");
+		if (frame?.type !== "snapshot") throw new Error("Bootstrap emitted no snapshot");
+		return frame.snapshot;
+	};
+	expect(rows((await refresh()).sessions)).toEqual(await expected(false));
+	const created = h.created.length;
+	const catalog = path.join(h.dataDir, "catalog.json");
+	const before = await fs.stat(catalog);
+
+	// The terminal writes to the older conversation while the app is open; its file time is then
+	// pinned so the expected activity is exact and later than every other row's.
+	older.manager.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "Later message from the terminal" }],
+		timestamp: Date.now(),
+	});
+	await older.manager.flush();
+	await older.manager.close();
+	const activity = Math.floor(Date.now() / 1_000) * 1_000 + 3_600_000;
+	await fs.utimes(older.file, new Date(activity), new Date(activity));
+	const active = await refresh();
+	const activeRows = await expected(false);
+	expect(activeRows[0]?.[2]).toBe(activity);
+	// Stored order stands; only the activity moved, so the catalog file is not rewritten.
+	expect(rows(active.sessions)).toEqual(activeRows);
+	expect(rows(h.snapshot().sessions)).toEqual(activeRows);
+	const unchanged = await fs.stat(catalog);
+	expect([unchanged.ino, unchanged.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+	expect((await h.savedRows()).map(row => row.id)).toEqual(order);
+	expect(h.created).toHaveLength(created);
+
+	// The terminal stars it: the app shows and keeps the star, still in the stored order.
+	const info = (await SessionManager.listManagedForResumePickerReadOnly(h.projectDir, h.agentDir)).find(
+		session => session.id === older.id,
+	);
+	if (!info) throw new Error("The SDK does not list the older conversation");
+	await SessionManager.setSessionStarredForPicker(info, true);
+	const starred = await refresh();
+	const starredRows = await expected(true);
+	expect(rows(starred.sessions)).toEqual(starredRows);
+	expect((await h.savedRows()).map(row => [row.id, row.starred])).toEqual(order.map(id => [id, id === older.id]));
+
+	// Refreshing again changes nothing and leaves the catalog file alone.
+	const settled = await fs.stat(catalog);
+	for (let round = 0; round < 2; round++) expect(rows((await refresh()).sessions)).toEqual(starredRows);
+	const after = await fs.stat(catalog);
+	expect([after.ino, after.mtimeMs]).toEqual([settled.ino, settled.mtimeMs]);
+	expect(h.created).toHaveLength(created);
+
+	await h.restart();
+	expect(h.snapshot().sessions.map(session => [session.id, session.starred])).toEqual(
+		order.map(id => [id, id === older.id]),
+	);
+});
+
 test("a diagnostic about a failed refresh names no home directory", async () => {
 	const h = await fixture();
 	await h.call("project.open", { path: h.projectDir });

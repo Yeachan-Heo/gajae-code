@@ -213,8 +213,14 @@ test("a prompt whose turn waits for a background job is delivered, and the job's
 	expect(h.sdk().isStreaming).toBe(false);
 	expect(h.sdk().isAwaitingJobs).toBe(true);
 
-	// The conversation stays usable while the job runs.
+	// The conversation stays usable while the job runs. A delivered prompt moves it up,
+	// but merely selecting the same conversation must not change its activity time.
+	const activity = h.view()?.lastActivityAt;
+	expect(activity).toBeNumber();
+	await h.call("session.select", { sessionId: h.session.id });
+	expect(h.view()?.lastActivityAt).toBe(activity);
 	await h.call("prompt", { sessionId: h.session.id, text: "still there?" }, "during");
+	expect(h.view()?.lastActivityAt).toBeGreaterThan(activity!);
 	expect(h.receipts("during").at(-1)?.disposition).toBe("completed");
 	expect(h.completions()).toHaveLength(1);
 	expect(h.sdk().isAwaitingJobs).toBe(true);

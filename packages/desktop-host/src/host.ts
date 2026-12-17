@@ -419,6 +419,7 @@ interface SavedSession {
 	 */
 	viewTail?: string | null;
 	createdAt?: number;
+	lastActivityAt?: number;
 	/**
 	 * A row an earlier build saved as a bare reference to a terminal conversation: no transcript
 	 * path, so nothing can be read or opened until the store's listing places it (`#place`).
@@ -429,7 +430,9 @@ interface SavedSession {
 interface Discovery {
 	discovered: SavedSession[];
 	placed: Map<SavedSession, string>;
-	creationTimes: Map<string, number>;
+	before: Map<SavedSession, Pick<SavedSession, "file" | "sessionId" | "lastActivityAt" | "starred">>;
+	updates: Map<SavedSession, { createdAt: number; lastActivityAt: number; starred: boolean }>;
+	starChanged: boolean;
 	/** An unplaced row's reason changed: only what it shows, nothing to save. */
 	unplacedChanged: boolean;
 }
@@ -1071,6 +1074,15 @@ export class DesktopHost {
 						throw new Error("Invalid session creation time");
 					session.createdAt = item.createdAt;
 				}
+				if (item.lastActivityAt !== undefined) {
+					if (
+						typeof item.lastActivityAt !== "number" ||
+						!Number.isFinite(item.lastActivityAt) ||
+						item.lastActivityAt < 0
+					)
+						throw new Error("Invalid session activity time");
+					session.lastActivityAt = item.lastActivityAt;
+				}
 				if (!projects.some(project => project.id === session.projectId)) throw new Error("Invalid session project");
 				if (item.managed !== undefined) {
 					if (item.managed !== true || item.file !== undefined)
@@ -1558,6 +1570,7 @@ export class DesktopHost {
 			projectId: metadata.projectId,
 			title: metadata.title,
 			starred: metadata.starred,
+			lastActivityAt: metadata.lastActivityAt ?? metadata.createdAt,
 			status:
 				question || awaitingGate
 					? "waiting"
@@ -2216,6 +2229,9 @@ export class DesktopHost {
 			// steer or follow-up joins a running run without a new `agent_start`; the turn it opens
 			// starts with `turn_start`, so the origin is read there too.
 			if (event.type === "agent_start") live.remoteTurn = live.sdk.isSdkRunActive;
+			// A delivered user message counts once. Queuing, selecting a row and streaming deltas do not.
+			if (event.type === "message_end" && event.message.role === "user" && this.#live.get(live.metadata.id) === live)
+				live.metadata.lastActivityAt = Date.now();
 			if (event.type === "turn_start" && live.sdk.isSdkRunActive) live.remoteTurn = true;
 			if (
 				(event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") &&
@@ -5241,6 +5257,7 @@ export class DesktopHost {
 					}
 					case "session.star":
 						if (typeof params.starred !== "boolean") throw new Error("Invalid starred");
+						await live.sdk.sessionManager.setSessionStarred(params.starred);
 						metadata.starred = params.starred;
 						this.#publishSnapshot();
 						return null;
@@ -5540,6 +5557,14 @@ export class DesktopHost {
 	 * that this listing can now give one.
 	 */
 	async #discoverProjectSessions(project: DesktopProject): Promise<Discovery> {
+		// A listing can overlap a live prompt or star write. Never replace its newer state with
+		// a result captured before that write, or apply a result to a replacement transcript.
+		const before: Discovery["before"] = new Map();
+		for (const row of this.#catalog.sessions) {
+			if (row.projectId !== project.id) continue;
+			const { file, sessionId, lastActivityAt, starred } = row;
+			before.set(row, { file, sessionId, lastActivityAt, starred });
+		}
 		const { managed, local: desktop } = await listEmbeddedProjectSessions({
 			cwd: project.path,
 			agentDir: this.agentDir,
@@ -5549,7 +5574,7 @@ export class DesktopHost {
 		const discovered: SavedSession[] = [];
 		const placed = new Map<SavedSession, string>();
 		const outside = new Set<SavedSession>();
-		const creationTimes = new Map<string, number>();
+		const updates: Discovery["updates"] = new Map();
 		const ids = new Set(this.#catalog.sessions.map(session => session.id));
 		// One synchronous realpath per distinct recorded directory, not per session.
 		const projectKey = pathIdentityKey(project.path);
@@ -5584,7 +5609,16 @@ export class DesktopHost {
 			// same test the SDK applies when it opens the transcript.
 			if (!inProject(session.cwd)) continue;
 			const existing = catalogRow(session);
-			if (existing?.projectId === project.id) creationTimes.set(existing.id, createdAt);
+			const modified = session.modified.getTime();
+			const lastActivityAt = Number.isFinite(modified) && modified >= 0 ? modified : createdAt;
+			if (existing?.projectId === project.id) {
+				if (
+					(!existing.sessionId || existing.sessionId === session.id) &&
+					(!existing.file || path.resolve(session.path) === this.#sessionPath(existing.file, existing.scope))
+				) {
+					updates.set(existing, { createdAt, lastActivityAt, starred: session.starred });
+				}
+			}
 			if (existing?.managed && existing.projectId === project.id && existing.id === session.id) {
 				const file = desktop.includes(session) ? undefined : await this.#sharedStorePath(session.path);
 				if (file) placed.set(existing, file);
@@ -5611,6 +5645,7 @@ export class DesktopHost {
 				projectId: project.id,
 				title: (session.title || session.firstMessage.trim() || "Untitled session").slice(0, 200),
 				starred: session.starred,
+				lastActivityAt,
 				file,
 				scope: "managed",
 				sessionId: session.id,
@@ -5623,7 +5658,7 @@ export class DesktopHost {
 			if (session.managed && session.projectId === project.id && !placed.has(session))
 				unplacedChanged =
 					this.#noteUnplaced(session, outside.has(session) ? "outside" : "missing") || unplacedChanged;
-		return { discovered, placed, creationTimes, unplacedChanged };
+		return { discovered, placed, before, updates, starChanged: false, unplacedChanged };
 	}
 	/** Records why an unplaced row cannot open; true when that changed what the row shows. */
 	#noteUnplaced(session: SavedSession, reason: "outside" | "missing"): boolean {
@@ -5767,9 +5802,8 @@ export class DesktopHost {
 		if (this.#closed) return false;
 		const undo = this.#mergeDiscovered(project, discovery);
 		if (!undo) return discovery.unplacedChanged;
-		// Creation-time corrections alone are saved with the next catalog write; a new or placed row
-		// needs its own.
-		if (!discovery.discovered.length && !discovery.placed.size) return true;
+		// Timestamp-only changes publish immediately but piggyback on the next catalog write.
+		if (!discovery.discovered.length && !discovery.placed.size && !discovery.starChanged) return true;
 		try {
 			await this.#save();
 		} catch (error) {
@@ -5780,21 +5814,37 @@ export class DesktopHost {
 	}
 
 	/** Applies one discovery to the catalog and returns its undo, or undefined when nothing changed. */
-	#mergeDiscovered(
-		project: DesktopProject,
-		{ discovered, placed, creationTimes }: Discovery,
-	): (() => void) | undefined {
+	#mergeDiscovered(project: DesktopProject, discovery: Discovery): (() => void) | undefined {
+		const { discovered, placed, updates } = discovery;
+		const reversals: (() => void)[] = [];
+		for (const row of this.#catalog.sessions) {
+			const next = updates.get(row);
+			const prior = discovery.before.get(row);
+			if (
+				!next ||
+				!prior ||
+				prior.file !== row.file ||
+				prior.sessionId !== row.sessionId ||
+				prior.lastActivityAt !== row.lastActivityAt ||
+				prior.starred !== row.starred ||
+				(row.createdAt === next.createdAt &&
+					row.lastActivityAt === next.lastActivityAt &&
+					row.starred === next.starred)
+			)
+				continue;
+			const { createdAt, lastActivityAt, starred } = row;
+			if (starred !== next.starred) discovery.starChanged = true;
+			Object.assign(row, next);
+			reversals.push(() => {
+				row.createdAt = createdAt;
+				if (row.lastActivityAt === next.lastActivityAt) row.lastActivityAt = lastActivityAt;
+				if (row.starred === next.starred) row.starred = starred;
+			});
+		}
 		// A row may have been placed (or removed) while the listing ran.
 		const placements = [...placed]
 			.filter(([session]) => session.managed && this.#catalog.sessions.includes(session))
 			.map(([session, file]) => this.#applyPlacement(session, file));
-		const previousCreationTimes = new Map<SavedSession, number | undefined>();
-		for (const session of this.#catalog.sessions) {
-			const createdAt = creationTimes.get(session.id);
-			if (createdAt === undefined || createdAt === session.createdAt) continue;
-			previousCreationTimes.set(session, session.createdAt);
-			session.createdAt = createdAt;
-		}
 		// Place newly discovered history chronologically without disturbing any existing user order.
 		for (const session of discovered) {
 			const index = this.#catalog.sessions.findIndex(
@@ -5807,13 +5857,10 @@ export class DesktopHost {
 			if (index === -1) this.#catalog.sessions.push(session);
 			else this.#catalog.sessions.splice(index, 0, session);
 		}
-		if (!discovered.length && !previousCreationTimes.size && !placements.length) return undefined;
+		if (!discovered.length && !reversals.length && !placements.length) return undefined;
 		return () => {
 			for (const undo of placements) undo();
-			for (const [session, createdAt] of previousCreationTimes) {
-				if (createdAt === undefined) delete session.createdAt;
-				else session.createdAt = createdAt;
-			}
+			for (const reverse of reversals) reverse();
 			const added = new Set(discovered);
 			this.#catalog.sessions = this.#catalog.sessions.filter(session => !added.has(session));
 		};

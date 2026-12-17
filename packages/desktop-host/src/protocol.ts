@@ -238,6 +238,8 @@ export interface DesktopSession {
 	busyPromptMode?: "steer" | "queue";
 	queued?: DesktopQueuedInput[];
 	starred: boolean;
+	/** Sidebar rank in epoch milliseconds. Absent for older, not yet discovered rows. */
+	lastActivityAt?: number;
 	model?: string;
 	/** Null until the actual session is opened; display metadata grants no image authority. */
 	imageInput: { supported: boolean; blocked: boolean } | null;

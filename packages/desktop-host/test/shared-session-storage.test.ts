@@ -191,6 +191,7 @@ interface SharedCatalog {
 		scope: "desktop" | "managed";
 		sessionId: string;
 		createdAt?: number;
+		lastActivityAt?: number;
 		view?: SdkSessionView;
 		viewTail?: string | null;
 		disconnected?: true;
@@ -330,8 +331,11 @@ test("exact old, revised and continued views survive fresh host and SDK owners w
 	expect(captureSessionView(h.sdk())).toEqual(latest);
 	expect(h.model.calls).toHaveLength(callsAfterContinuation);
 	const row = (await readCatalog(h.dataDir)).sessions[0]!;
+	expect(rowBefore.lastActivityAt).toBeNumber();
+	expect(row.lastActivityAt).toBeGreaterThan(rowBefore.lastActivityAt!);
 	expect({ ...row, view: undefined, viewTail: undefined }).toEqual({
 		...rowBefore,
+		lastActivityAt: row.lastActivityAt,
 		view: undefined,
 		viewTail: undefined,
 	});
