@@ -676,6 +676,7 @@ function brokerStartupExitStatus(
 export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null): boolean {
 	if (!discovery) return false;
 	if (discovery.filtersSessionEnv !== 1) return false;
+	if (discovery.filtersEmbeddedLaunchEnv !== 1) return false;
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
@@ -1365,7 +1366,7 @@ let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
  */
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
 	defaultBrokerLaunchEnvironment =
-		environment === undefined ? undefined : withoutProjectEnv(environment, process.platform, "startup");
+		environment === undefined ? undefined : withoutProjectEnv(environment, process.platform, "startup", environment);
 }
 
 /**

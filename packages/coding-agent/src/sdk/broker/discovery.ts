@@ -427,6 +427,14 @@ export interface BrokerDiscovery {
 	 * others: `ensureBroker` replaces it, also when its package version is the same.
 	 */
 	filtersSessionEnv?: 1;
+	/**
+	 * The broker was launched by a caller that filtered project dotenv values from
+	 * the embedding application's startup snapshot. Absent on a broker built
+	 * before that filter: `ensureBroker` replaces it, also when its package version
+	 * is the same, so an incumbent started under the old policy cannot pass project
+	 * values to later session hosts.
+	 */
+	filtersEmbeddedLaunchEnv?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

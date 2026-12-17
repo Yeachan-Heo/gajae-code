@@ -12,6 +12,7 @@ import {
 	startupProjectEnvSnapshot,
 	withoutUserFileEnv,
 } from "./env";
+import { projectEnvSnapshot } from "./env-file";
 import { $which } from "./which";
 
 export interface ShellConfig {
@@ -124,8 +125,12 @@ function projectDeclaredNames(
 	env: Record<string, string | undefined>,
 	denies: (key: string) => boolean,
 	source: "live" | "startup" = "live",
+	startupEnv?: Record<string, string | undefined>,
 ): string[] {
-	const snapshot = startupProjectEnvSnapshot();
+	const snapshot =
+		source === "startup" && startupEnv !== undefined
+			? projectEnvSnapshot(process.cwd(), { startupEnv })
+			: startupProjectEnvSnapshot();
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
 		const key = canonicalEnvKey(name);
@@ -208,9 +213,10 @@ export function withoutProjectEnv(
 	env: Record<string, string | undefined>,
 	platform: NodeJS.Platform = process.platform,
 	source: "live" | "startup" = "live",
+	startupEnv?: Record<string, string | undefined>,
 ): Record<string, string | undefined> {
 	const kept = { ...env };
-	const removed = projectDeclaredNames(kept, key => key !== "PATH", source);
+	const removed = projectDeclaredNames(kept, key => key !== "PATH", source, startupEnv);
 	for (const name of removed) {
 		const key = canonicalEnvKey(name);
 		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;

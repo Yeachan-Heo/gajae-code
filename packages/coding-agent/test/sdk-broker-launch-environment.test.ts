@@ -25,6 +25,40 @@ afterEach(() => {
 	setBrokerLaunchEnvironment(undefined);
 });
 
+test("an embedding application's startup snapshot includes mode layers when NODE_ENV is removed before first SDK import", async () => {
+	if (process.platform === "win32") return;
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-prod-"));
+	const hostCwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-host-"));
+	try {
+		const hook = path.join(cwd, "project-hook.sh");
+		const marker = path.join(cwd, "hook-sourced");
+		await Bun.write(hook, `echo sourced > ${JSON.stringify(marker)}\n`);
+		await Bun.write(path.join(cwd, ".env.production"), `BASH_ENV=${hook}\n`);
+		const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+		const script = `
+			const snapshot = { ...process.env };
+			delete process.env.NODE_ENV;
+			const { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+			setBrokerLaunchEnvironment(snapshot);
+			const broker = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+			Bun.spawnSync(["bash", "-c", "true"], { cwd: ${JSON.stringify(hostCwd)}, env: broker });
+			const sourced = await Bun.file(${JSON.stringify(marker)}).exists();
+			process.stdout.write(
+				JSON.stringify([snapshot.NODE_ENV, snapshot.BASH_ENV, broker.BASH_ENV ?? null, sourced]),
+			);
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd,
+			env: { HOME: cwd, PATH: process.env.PATH, NODE_ENV: "production" },
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(JSON.parse(result.stdout.toString())).toEqual(["production", hook, null, false]);
+	} finally {
+		await fs.rm(cwd, { recursive: true, force: true });
+		await fs.rm(hostCwd, { recursive: true, force: true });
+	}
+});
+
 test("an embedding application's startup snapshot excludes Bun-loaded project values", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-"));
 	try {

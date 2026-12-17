@@ -5,7 +5,7 @@ import packageJson from "../package.json" with { type: "json" };
 import { Broker, resolveBrokerPackageGeneration } from "../src/sdk/broker/broker";
 import type { BrokerDiscovery } from "../src/sdk/broker/discovery";
 import { brokerDiscoveryPath, readBrokerDiscovery } from "../src/sdk/broker/discovery";
-import { brokerOwnerIdentityMatchesForTest, ensureBroker } from "../src/sdk/broker/ensure";
+import { brokerOwnerIdentityMatchesForTest, ensureBroker, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
 import { SdkClient } from "../src/sdk/client/client";
 
@@ -130,6 +130,29 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 			expect(fresh.ownerId).not.toBe(old.ownerId);
 			expect(fresh.filtersSessionEnv).toBe(1);
 		} finally {
+			await oldBroker.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("ensureBroker replaces a same-version broker that does not filter the embedded launch environment", async () => {
+		const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-oldembedded-"));
+		const oldBroker = new Broker({ agentDir });
+		try {
+			const old = await oldBroker.start();
+			const { filtersEmbeddedLaunchEnv: _filtersEmbeddedLaunchEnv, ...record } = old;
+			await fs.writeFile(brokerDiscoveryPath(agentDir), JSON.stringify(record));
+			expect((await readBrokerDiscovery(agentDir))?.filtersEmbeddedLaunchEnv).toBeUndefined();
+
+			setBrokerLaunchEnvironment({ ...process.env });
+			const fresh = await ensureBroker({ agentDir });
+			expect(fresh.packageGeneration).toBe(old.packageGeneration);
+			expect(fresh.ownerId).not.toBe(old.ownerId);
+			expect(fresh.filtersSessionEnv).toBe(1);
+			expect(fresh.filtersEmbeddedLaunchEnv).toBe(1);
+		} finally {
+			setBrokerLaunchEnvironment(undefined);
 			await oldBroker.stop().catch(() => {});
 			await shutdownPublishedBroker(agentDir);
 			await fs.rm(agentDir, { recursive: true, force: true });

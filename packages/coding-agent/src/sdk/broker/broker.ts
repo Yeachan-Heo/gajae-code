@@ -4932,6 +4932,7 @@ export class Broker {
 				// without it, standing in for one that predates it.
 				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				filtersSessionEnv: 1,
+				filtersEmbeddedLaunchEnv: 1,
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,

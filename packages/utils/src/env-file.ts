@@ -174,6 +174,12 @@ export interface ProjectEnvSnapshot {
 export interface ProjectEnvSnapshotOptions {
 	/** Maximum bytes read from each dotenv layer; unsafe files mark the snapshot incomplete. */
 	maxFileBytes?: number;
+	/**
+	 * A saved startup environment whose mode variables also select project layers.
+	 * An embedding application may delete NODE_ENV before loading this module, while
+	 * Bun loaded the project's mode-specific layer at process startup.
+	 */
+	startupEnv?: Record<string, string | undefined>;
 }
 
 /**
@@ -438,7 +444,11 @@ function selectingMode(name: "BUN_ENV" | "NODE_ENV", live: string | undefined): 
  * agent dotenv installed came too late to choose any. The first entry is what
  * `env.ts` loads for the current `NODE_ENV`.
  */
-function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
+function projectDotenvSources(
+	cwd: string,
+	maxFileBytes?: number,
+	startupEnv?: Record<string, string | undefined>,
+): DotenvLayers[] {
 	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
 	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
 		let parsed = files.get(file);
@@ -461,33 +471,43 @@ function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[
 	};
 	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
 	const liveNodeEnv = selectingMode("NODE_ENV", process.env.NODE_ENV);
+	const startupBunEnvs = new Set<string | undefined>([startupBunEnv]);
+	const startupNodeEnvs = new Set<string | undefined>([startupNodeEnv]);
+	if (startupEnv !== undefined) {
+		startupBunEnvs.add(startupEnv.BUN_ENV);
+		startupNodeEnvs.add(startupEnv.NODE_ENV);
+	}
 	/** Values the mode variable may have had before `source` was loaded. */
 	const origins = (
 		source: DotenvLayers,
 		name: "BUN_ENV" | "NODE_ENV",
-		startup: string | undefined,
+		startups: ReadonlySet<string | undefined>,
 	): Set<string | undefined> => {
 		const live = selectingMode(name, process.env[name]);
 		const declaration = source.declared.get(canonicalEnvKey(name));
 		const supplied =
 			source.incomplete ||
 			(declaration !== undefined &&
-				(declaration.dynamic || declaration.value === live || declaration.value === startup));
-		return new Set(supplied ? [live, startup, undefined] : [live, startup]);
+				(declaration.dynamic ||
+					declaration.value === live ||
+					[...startups].some(startup => declaration.value === startup)));
+		const values = new Set<string | undefined>([live, ...startups]);
+		if (supplied) values.add(undefined);
+		return values;
 	};
 
 	const sources = [load("line", liveNodeEnv)];
-	for (const nodeEnv of new Set([startupNodeEnv, undefined])) {
+	for (const nodeEnv of new Set([...startupNodeEnvs, undefined])) {
 		if (nodeEnv === liveNodeEnv) continue;
 		const source = load("line", nodeEnv);
-		if (origins(source, "NODE_ENV", startupNodeEnv).has(nodeEnv)) sources.push(source);
+		if (origins(source, "NODE_ENV", startupNodeEnvs).has(nodeEnv)) sources.push(source);
 	}
 	const modes = (bunEnvs: Iterable<string | undefined>, nodeEnvs: Iterable<string | undefined>): Set<string> =>
 		new Set([...bunEnvs].flatMap(bunEnv => [...nodeEnvs].map(nodeEnv => bunDotenvMode(bunEnv, nodeEnv))));
 	// Read a mode's files only when some origin could select it.
-	for (const mode of modes([liveBunEnv, startupBunEnv, undefined], [liveNodeEnv, startupNodeEnv, undefined])) {
+	for (const mode of modes([liveBunEnv, ...startupBunEnvs, undefined], [liveNodeEnv, ...startupNodeEnvs, undefined])) {
 		const source = load("bun", mode);
-		const selected = modes(origins(source, "BUN_ENV", startupBunEnv), origins(source, "NODE_ENV", startupNodeEnv));
+		const selected = modes(origins(source, "BUN_ENV", startupBunEnvs), origins(source, "NODE_ENV", startupNodeEnvs));
 		if (selected.has(mode)) sources.push(source);
 	}
 	return sources;
@@ -502,14 +522,14 @@ export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnaps
 	}
 	const values: Record<string, string> = {};
 	const dynamic = new Set<string>();
-	const sources = projectDotenvSources(cwd, options.maxFileBytes);
+	const sources = projectDotenvSources(cwd, options.maxFileBytes, options.startupEnv);
 	for (const { declared } of sources) {
 		for (const [key, declaration] of declared) {
 			if (declaration.dynamic) dynamic.add(key);
 			// Sources may disagree. Report the value that is live, so that equality
 			// refuses it whichever source supplied it and keeps any other live value.
 			// `env.ts` fills an empty live value, so that one counts as unset.
-			const live = process.env[key];
+			const live = process.env[key] ?? options.startupEnv?.[key];
 			const isLive = live && (declaration.value === live || declaration.value === live.trim());
 			if (isLive || !Object.hasOwn(values, key)) values[key] = declaration.value;
 		}

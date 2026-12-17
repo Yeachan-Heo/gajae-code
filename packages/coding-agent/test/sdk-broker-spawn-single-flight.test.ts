@@ -1448,6 +1448,7 @@ it("shared agent roots recover dead locks across config profiles despite a retai
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
 			filtersSessionEnv: 1,
+			filtersEmbeddedLaunchEnv: 1,
 			ownerId: "dead-broker",
 			pid: deadPid,
 			incarnation: `dead:${deadPid}`,
