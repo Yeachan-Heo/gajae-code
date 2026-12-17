@@ -58,6 +58,8 @@ export type SpawnWorktreeIntentV1 = {
 	existedBefore: boolean;
 	/** Whether the target branch already existed before preparation. */
 	branchExistedBefore: boolean;
+	/** Claim-specific proof persisted before preparation and written into a created worktree. */
+	ownershipProof?: string;
 };
 
 export type SpawnSubstrateFailure = {
@@ -231,6 +233,7 @@ export type SpawnClaimDecision =
 	| { kind: "idempotency_conflict"; claim: SpawnClaimV2 }
 	| { kind: "capacity"; cap: number }
 	| { kind: "depth"; maxDepth: number }
+	| { kind: "worktree_in_use"; claim: SpawnClaimV2 }
 	| { kind: "managed_key_conflict" };
 
 type StoredClaim = {
@@ -261,6 +264,14 @@ export interface SpawnAuthorityStoreOptions {
 	afterSyncForTest?: (write: SpawnAuthorityDurableWrite) => Promise<void> | void;
 	/** Test-only hook between the file barrier and the parent-directory barrier. */
 	beforeDirectorySyncForTest?: (write: SpawnAuthorityDurableWrite) => Promise<void> | void;
+}
+
+function claimReservesWorktree(claim: SpawnClaimV2, authority: SpawnAuthorityV1 | undefined): boolean {
+	if (!claim.worktree) return false;
+	if (claim.state === "closed" || claim.state === "pre_send_rejected") return false;
+	if (claim.state === "prepared" || claim.state === "substrate_starting") return true;
+	// An uncertain claim without durable host authority may still own an unindexed worktree.
+	return claim.state === "uncertain" && authority === undefined;
 }
 
 const CLAIM_STATES = new Set<SpawnClaimV2["state"]>([
@@ -683,6 +694,7 @@ function isSpawnWorktreeIntentV1(value: unknown): value is SpawnWorktreeIntentV1
 				"branchName",
 				"existedBefore",
 				"branchExistedBefore",
+				"ownershipProof",
 			]),
 		) &&
 		intent.version === 1 &&
@@ -693,7 +705,9 @@ function isSpawnWorktreeIntentV1(value: unknown): value is SpawnWorktreeIntentV1
 		(intent.branchName === undefined ||
 			(typeof intent.branchName === "string" && intent.branchName.length > 0 && intent.branchName.length <= 256)) &&
 		typeof intent.existedBefore === "boolean" &&
-		typeof intent.branchExistedBefore === "boolean"
+		typeof intent.branchExistedBefore === "boolean" &&
+		(intent.ownershipProof === undefined ||
+			(typeof intent.ownershipProof === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(intent.ownershipProof)))
 	);
 }
 
@@ -1032,6 +1046,15 @@ export class SpawnAuthorityStore {
 			const current = this.#latest.get(lifecycleIdentity);
 			if (!current) {
 				if (bindingMac === undefined) throw new Error("A canonical spawn binding is required for a new claim.");
+				if (worktreeIntent) {
+					const target = path.resolve(worktreeIntent.worktreePath);
+					for (const candidate of this.#latest.values()) {
+						if (candidate.lifecycleIdentity === lifecycleIdentity || !candidate.worktree) continue;
+						if (path.resolve(candidate.worktree.worktreePath) !== target) continue;
+						if (!claimReservesWorktree(candidate, this.#authorities.get(candidate.lifecycleIdentity))) continue;
+						return { kind: "worktree_in_use", claim: cloneClaim(candidate) };
+					}
+				}
 				if (parentRootSessionId !== undefined) {
 					if (parentDepth >= HOSTED_CHILDREN_MAX_DEPTH)
 						return { kind: "depth", maxDepth: HOSTED_CHILDREN_MAX_DEPTH };

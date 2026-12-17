@@ -23,6 +23,8 @@ export interface GjcLaunchWorktreePlan {
 	detached: boolean;
 	baseRef: string;
 	branchName: string | null;
+	/** Claim-specific proof persisted before preparation and written into a created worktree. */
+	ownershipProof?: string;
 }
 
 export interface GjcLaunchWorktreeResult extends GjcLaunchWorktreePlan {
@@ -885,6 +887,55 @@ export function acquireTargetLock(worktreePath: string): () => void {
 	};
 }
 
+const WORKTREE_OWNERSHIP_MARKER = "gjc-claim-ownership";
+
+function worktreeAdminDir(plan: GjcLaunchWorktreePlan): string | null {
+	try {
+		const dotGitPath = path.join(plan.worktreePath, ".git");
+		const dotGitStat = fs.lstatSync(dotGitPath);
+		if (!dotGitStat.isFile() || dotGitStat.isSymbolicLink()) return null;
+		const contents = fs.readFileSync(dotGitPath, "utf8");
+		const line = contents.split(/\r?\n/).find(value => value.startsWith("gitdir:"));
+		if (!line) return null;
+		const adminDir = path.resolve(plan.worktreePath, line.slice("gitdir:".length).trim());
+		const commonDirRaw = tryRunGit(plan.repoRoot, ["rev-parse", "--git-common-dir"]);
+		if (!commonDirRaw) return null;
+		const commonDir = path.resolve(plan.repoRoot, commonDirRaw);
+		const relative = path.relative(commonDir, adminDir);
+		if (!relative || relative.startsWith(`..${path.sep}`) || relative === ".." || path.isAbsolute(relative))
+			return null;
+		const adminStat = fs.lstatSync(adminDir);
+		if (!adminStat.isDirectory() || adminStat.isSymbolicLink()) return null;
+		return adminDir;
+	} catch {
+		return null;
+	}
+}
+
+function writeWorktreeOwnershipMarker(plan: GjcLaunchWorktreePlan): void {
+	if (!plan.ownershipProof) return;
+	const adminDir = worktreeAdminDir(plan);
+	if (!adminDir) throw new Error(`worktree_ownership_unverified:${plan.worktreePath}`);
+	fs.writeFileSync(path.join(adminDir, WORKTREE_OWNERSHIP_MARKER), plan.ownershipProof, {
+		encoding: "utf8",
+		flag: "wx",
+		mode: 0o600,
+	});
+}
+
+function readWorktreeOwnershipMarker(plan: GjcLaunchWorktreePlan): string | null {
+	const adminDir = worktreeAdminDir(plan);
+	if (!adminDir) return null;
+	try {
+		const markerPath = path.join(adminDir, WORKTREE_OWNERSHIP_MARKER);
+		const stat = fs.lstatSync(markerPath);
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 256) return null;
+		return fs.readFileSync(markerPath, "utf8");
+	} catch {
+		return null;
+	}
+}
+
 function buildWorktreeAddArgs(plan: GjcLaunchWorktreePlan, branchAlreadyExisted: boolean): string[] {
 	const args = ["worktree", "add"];
 	if (plan.detached) args.push("--detach", plan.worktreePath, plan.baseRef);
@@ -990,6 +1041,15 @@ function ensureLaunchWorktreeSync(
 			tryRestore(evacuation.restore);
 			throw error;
 		}
+		if (plan.ownershipProof) {
+			try {
+				writeWorktreeOwnershipMarker(plan);
+			} catch (error) {
+				rollbackCreatedWorktree(plan);
+				tryRestore(evacuation.restore);
+				throw error;
+			}
+		}
 		commitPreWorktreeRestore(evacuation, plan);
 
 		return {
@@ -1090,6 +1150,15 @@ export async function ensureLaunchWorktreeCancellable(
 		} catch (error) {
 			tryRestore(evacuation.restore);
 			throw error;
+		}
+		if (plan.ownershipProof) {
+			try {
+				writeWorktreeOwnershipMarker(plan);
+			} catch (error) {
+				rollbackCreatedWorktree(plan);
+				tryRestore(evacuation.restore);
+				throw error;
+			}
 		}
 		commitPreWorktreeRestore(evacuation, plan);
 
@@ -1395,16 +1464,28 @@ export function removeInterruptedLaunchWorktree(
 	plan: GjcLaunchWorktreePlan,
 	ownership: LaunchWorktreeOwnership,
 ): boolean {
-	if (ownership.existedBefore) return false;
-	const listedAtPath = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
-	const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
-	if (!listedAtPath || !existingAtPath) return false;
-	const expectedBranchRef = plan.branchName ? `refs/heads/${plan.branchName}` : null;
-	if (plan.detached ? !existingAtPath.detached : existingAtPath.branchRef !== expectedBranchRef) return false;
-	removeOwnedLaunchWorktree(plan, {
-		created: true,
-		reused: false,
-		createdBranch: Boolean(plan.branchName && !ownership.branchExistedBefore),
-	});
-	return true;
+	if (ownership.existedBefore || !plan.ownershipProof) return false;
+	let releaseLock: (() => void) | undefined;
+	try {
+		releaseLock = acquireTargetLock(plan.worktreePath);
+	} catch {
+		return false;
+	}
+	try {
+		const listedAtPath = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
+		const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+		if (!listedAtPath || !existingAtPath) return false;
+		const expectedBranchRef = plan.branchName ? `refs/heads/${plan.branchName}` : null;
+		if (plan.detached ? !existingAtPath.detached : existingAtPath.branchRef !== expectedBranchRef) return false;
+		// Only the exact claim that wrote the ownership token may clean up its creation.
+		if (readWorktreeOwnershipMarker(plan) !== plan.ownershipProof) return false;
+		removeOwnedLaunchWorktree(plan, {
+			created: true,
+			reused: false,
+			createdBranch: Boolean(plan.branchName && !ownership.branchExistedBefore),
+		});
+		return true;
+	} finally {
+		releaseLock();
+	}
 }

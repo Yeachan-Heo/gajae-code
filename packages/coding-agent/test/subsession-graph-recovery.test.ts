@@ -16,6 +16,7 @@ import {
 	SUBSESSION_LINK_CUSTOM_TYPE,
 } from "../src/sdk/subsession-relation";
 import {
+	resolveRetainedTranscriptLinks,
 	type SubsessionChild,
 	type SubsessionParentAuthority,
 	SubsessionService,
@@ -480,7 +481,7 @@ describe("durable subsession graph and recovery", () => {
 		});
 		const editorContainer = { clear: () => {}, addChild: () => {}, detachChild: () => {} };
 		const ctx = {
-			settings: { get: () => undefined },
+			settings: { get: () => undefined, getAgentDir: () => temp.path() },
 			editorContainer,
 			editor: {},
 			keybindings: { getDisplayString: () => "" },
@@ -531,5 +532,137 @@ describe("durable subsession graph and recovery", () => {
 		expect(view()).not.toContain("partial");
 		overlay.handleInput("i");
 		expect(view()).not.toContain("Prompt");
+	});
+
+	test("keeps the newest 256 transcript links consistently across readers", async () => {
+		using temp = TempDir.createSync("@gjc-link-window-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		for (let index = 0; index < 300; index += 1) {
+			parent.appendCustomEntry(
+				SUBSESSION_LINK_CUSTOM_TYPE,
+				relation({
+					childSessionId: `child-${String(index).padStart(3, "0")}`,
+					relationId: `rel-${index}`,
+					createdAt: index + 1,
+				}),
+			);
+		}
+		const links = readSubsessionLinks(parent.getEntries());
+		expect(links).toHaveLength(256);
+		expect(links[0]?.childSessionId).toBe("child-044");
+		expect(links[255]?.childSessionId).toBe("child-299");
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{ connect: async () => {}, assertCurrent: () => {}, close: async () => {} },
+			{ sessionManager: parent, allowPersistedChildren: true },
+		);
+		try {
+			const known = service.knownChildLinks();
+			expect(known).toHaveLength(256);
+			expect(known[0]?.sessionId).toBe("child-044");
+			expect(known[255]?.sessionId).toBe("child-299");
+		} finally {
+			await service.dispose();
+		}
+	});
+
+	test("resolves linked child transcripts read-only when Broker reconciliation fails or omits a relation", async () => {
+		using temp = TempDir.createSync("@gjc-link-offline-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linkedFile = path.join(temp.path(), "linked-child.jsonl");
+		await Bun.write(linkedFile, sessionFile("linked-child", [messageRecord("m1", "linked history")]));
+		const linked = relation({ childSessionId: "linked-child", label: "Linked child" });
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
+			{ id: "linked-child", path: linkedFile } as never,
+		]);
+		const unavailable = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => {
+					throw new Error("broker unavailable");
+				},
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const omitting = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({
+					ok: true,
+					result: {
+						relations: [{ relation: relation({ childSessionId: "broker-other" }), closeState: "closed" }],
+					},
+				}),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		try {
+			const expected = [
+				{
+					sessionId: "linked-child",
+					label: "Linked child",
+					cwd: "/workspace/linked-child",
+					hostState: "offline" as const,
+					relation: linked,
+					sessionFile: linkedFile,
+				},
+			];
+			const resolved = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
+			expect(resolved).toEqual(expected);
+			expect("handle" in resolved[0]!).toBe(false);
+			expect(await unavailable.loadRetainedChildren()).toEqual(expected);
+			expect(unavailable.knownChildLinks()).toMatchObject([
+				{ sessionId: "linked-child", hostState: "offline", sessionFile: linkedFile },
+			]);
+			const omitted = await omitting.loadRetainedChildren();
+			expect(omitted.find(child => child.sessionId === "linked-child")).toEqual(expected[0]);
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await unavailable.dispose();
+			await omitting.dispose();
+		}
+	});
+
+	test("graph labels drop control characters and bidi controls", () => {
+		const selector = new TreeSelectorComponent(
+			[treeNode("entry-a")],
+			"entry-a",
+			40,
+			() => {},
+			() => {},
+			undefined,
+			"default",
+			{
+				children: [
+					{
+						sessionId: "crafted-child",
+						label: "safe\x08bell\x07\u202Eevil\nrow",
+						cwd: "/workspace/crafted",
+						hostState: "offline",
+					},
+				],
+				onSelect: () => {},
+			},
+		);
+		selector.handleInput("\t");
+		const rendered = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(rendered).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/);
+		expect(rendered).not.toContain("\u202E");
+		expect(rendered).toContain("safebellevil row");
 	});
 });
