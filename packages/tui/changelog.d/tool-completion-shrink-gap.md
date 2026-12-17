@@ -1,4 +1,4 @@
 ### Fixed
 
-- Removed blank gaps above the editor when any streaming tool contracts to its completed result by replaying the compact pinned frame without duplicating native scrollback. Preserved displaced transcript rows when returning from manual history and when terminal height growth follows a compact replay.
-- Invalidated compact-replay resize state during terminal handoff so a later resize does not globally erase intervening shell history.
+- With `clearOnShrink` explicitly enabled, a contracting pinned frame compacts the live viewport instead of leaving frontier spacer rows. This opt-in replay may erase native terminal scrollback, including pre-TUI/shell history that the application cannot reconstruct; the default keeps the committed frontier and may leave cosmetic gaps.
+- Height growth immediately after an opt-in compact replay rebuilds instead of guessing host scrollback pullback. Compact-replay eligibility is cleared on opt-out, manual viewport ownership, transcript replacement, and terminal handoff so a later resize cannot erase intervening shell output.
