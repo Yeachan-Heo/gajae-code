@@ -669,6 +669,32 @@ test("a one-retry cloud caller can acquire on the fifth access-denied attempt", 
 	}
 });
 
+test("cloud-synced paths keep the caller retry budget for ordinary destination-exists contention", async () => {
+	const { root, file } = await makeFixture();
+	const previousOneDrive = process.env.OneDrive;
+	process.env.OneDrive = root;
+	let publicationAttempts = 0;
+	FileLockTestHooks.nativePublicationBindings = () => ({
+		renameNoReplacePathAsync: async () => {
+			publicationAttempts++;
+			return destinationExistsPublication();
+		},
+		renameDirectoryNoReplacePathAsync,
+	});
+	try {
+		await expect(acquireFileLock(file, { retries: 1, retryDelayMs: 1 })).rejects.toMatchObject({
+			name: "FileLockAcquireError",
+			code: "acquire_timeout",
+			attempts: 1,
+			publicationFailureCode: undefined,
+		});
+		expect(publicationAttempts).toBe(1);
+	} finally {
+		if (previousOneDrive === undefined) delete process.env.OneDrive;
+		else process.env.OneDrive = previousOneDrive;
+	}
+});
+
 test("long-path access-denied startup markers preserve actionable cloud-sync guidance", async () => {
 	const { root } = await makeFixture();
 	const file = path.join(root, ...Array.from({ length: 8 }, () => "nested-directory-".repeat(5)), "state.json");

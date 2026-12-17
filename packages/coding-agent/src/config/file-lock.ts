@@ -43,6 +43,19 @@ export interface FileLockOptions {
 export type FileLockAcquireReason = "acquire_timeout" | "orphan_transition";
 export type FileLockPublicationFailureCode = "access_denied" | "sharing_violation";
 
+export const FILE_LOCK_CLOUD_SYNC_HINT =
+	"If this directory is inside a cloud-synced folder (OneDrive, Dropbox, Google Drive, iCloud Drive), the sync client may be holding the lock — move it out of the synced folder or exclude it from sync. ";
+
+/** Returns the stable lock-failure message with any leading cloud-sync hint removed. */
+export function stripFileLockCloudSyncHint(message: string): string {
+	return message.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) ? message.slice(FILE_LOCK_CLOUD_SYNC_HINT.length) : message;
+}
+
+/** Whether `message` is the lock acquisition failure for `filePath`, ignoring any sync hint prefix. */
+export function isFileLockAcquireFailureMessageForPath(message: string, filePath: string): boolean {
+	return stripFileLockCloudSyncHint(message).startsWith(`Failed to acquire lock for ${filePath} after `);
+}
+
 /**
  * Why the acquire path could not retire a lock directory whose owner it had already
  * proven dead. Attached to `FileLockAcquireError` so a host whose lock-removal path
@@ -93,10 +106,7 @@ export class FileLockAcquireError extends Error {
 			publicationFailureCode === "access_denied" && !holderIsLive
 				? ""
 				: "; a live owner is never displaced — if this is an SDK broker (gjc sdk session list), it must finish or be stopped before retrying";
-		const syncHint =
-			publicationFailureCode === "access_denied" && !holderIsLive
-				? "If this directory is inside a cloud-synced folder (OneDrive, Dropbox, Google Drive, iCloud Drive), the sync client may be holding the lock — move it out of the synced folder or exclude it from sync. "
-				: "";
+		const syncHint = publicationFailureCode === "access_denied" && !holderIsLive ? FILE_LOCK_CLOUD_SYNC_HINT : "";
 		// Startup failure markers retain only the first 512 characters. Keep the
 		// actionable hint ahead of unbounded paths so it survives that boundary.
 		super(
@@ -3919,9 +3929,7 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		(cloudSyncService ? CLOUD_SYNC_EXTRA_ACCESS_DENIED_ATTEMPTS : 0);
 	if (cloudSyncService) emitCloudSyncWarningOnce(lockPath, cloudSyncService);
 	let attemptsMade = 0;
-	let attemptBudget = cloudSyncService
-		? Math.max(opts.retries + CLOUD_SYNC_EXTRA_ACCESS_DENIED_ATTEMPTS, maxAccessDeniedPublicationAttempts)
-		: opts.retries;
+	let attemptBudget = opts.retries;
 	let recoveryExtensions = 0;
 	const extendAttemptBudgetAfterCleanup = (): void => {
 		// Reaping is progress, but it still needs a fresh publication attempt. Bound
@@ -3997,6 +4005,16 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		} else if (isFileLockPublicationRetry(result)) {
 			publicationFailureCode = result.code;
 			accessDeniedPublicationAttempts = result.code === "access_denied" ? accessDeniedPublicationAttempts + 1 : 0;
+			// The cloud-sync extension applies only while acquisition keeps failing with
+			// access-denied publication; ordinary contention keeps the caller's budget.
+			if (
+				cloudSyncService &&
+				result.code === "access_denied" &&
+				accessDeniedPublicationAttempts < maxAccessDeniedPublicationAttempts &&
+				attemptBudget < maxAccessDeniedPublicationAttempts
+			) {
+				attemptBudget = Math.min(maxAccessDeniedPublicationAttempts, Math.max(attemptBudget, attemptsMade + 1));
+			}
 		} else {
 			publicationFailureCode = undefined;
 			accessDeniedPublicationAttempts = 0;

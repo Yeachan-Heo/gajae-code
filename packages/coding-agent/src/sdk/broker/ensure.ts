@@ -11,6 +11,7 @@ import {
 	acquireFileLock,
 	FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS,
 	type FileLockOptions,
+	isFileLockAcquireFailureMessageForPath,
 	withFileLock,
 } from "../../config/file-lock";
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
@@ -612,6 +613,16 @@ function brokerStartupFailureReason(marker: BrokerStartupFailureMarker | undefin
 	if (!marker) return "Detached SDK broker exited before publishing discovery.";
 	if (marker.cleanupCommand && marker.reason.endsWith(": ")) return `${marker.reason}${marker.cleanupCommand}`;
 	return marker.reason;
+}
+
+function brokerStartupFailureIndicatesStartupFence(
+	marker: BrokerStartupFailureMarker | undefined,
+	startupLockPath: string,
+): boolean {
+	return (
+		(marker !== undefined && isFileLockAcquireFailureMessageForPath(marker.reason, startupLockPath)) ||
+		brokerStartupFailureCleanupTargetsLock(marker, `${startupLockPath}.lock`)
+	);
 }
 
 /** Returns a path-free version of the startup failure reason for API contexts. */
@@ -1865,9 +1876,7 @@ async function ensureBrokerOnce(
 				: undefined;
 		const startupLockPath = path.join(settings.agentDir, "sdk", STARTUP_LOCK_TARGET_NAME);
 		let startupFenceContention =
-			exitedBeforeDiscovery &&
-			(trustedMarker?.reason.startsWith(`Failed to acquire lock for ${startupLockPath} after `) === true ||
-				brokerStartupFailureCleanupTargetsLock(trustedMarker, `${startupLockPath}.lock`));
+			exitedBeforeDiscovery && brokerStartupFailureIndicatesStartupFence(trustedMarker, startupLockPath);
 		if (!startupFenceContention && exitedBeforeDiscovery) {
 			try {
 				startupFenceContention = (await fs.stat(`${startupLockPath}.lock`)).isDirectory();
@@ -2157,6 +2166,13 @@ export function registerBrokerOwnerForTest(
 /** Test hook: exercises the same trusted-marker reason reconstruction used by ensureBroker. */
 export function brokerStartupFailureReasonForTest(marker: BrokerStartupFailureMarker | undefined): string {
 	return brokerStartupFailureReason(marker);
+}
+/** Test hook: classifies whether a trusted marker indicates startup-fence contention. */
+export function brokerStartupFailureIndicatesStartupFenceForTest(
+	marker: BrokerStartupFailureMarker | undefined,
+	startupLockPath: string,
+): boolean {
+	return brokerStartupFailureIndicatesStartupFence(marker, startupLockPath);
 }
 /** Test hook: verifies typed hop errors survive ensureBroker's spawn-failure mapping. */
 export function brokerSpawnFailureErrorForTest(spawnError: Error): Error {

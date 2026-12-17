@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { detectCloudSyncPath, FileLockAcquireError } from "../src/config/file-lock";
+import {
+	detectCloudSyncPath,
+	FILE_LOCK_CLOUD_SYNC_HINT,
+	FileLockAcquireError,
+	stripFileLockCloudSyncHint,
+} from "../src/config/file-lock";
 
 const mac = { platform: "darwin" as const, home: "/Users/alice", env: {} };
 const linux = { platform: "linux" as const, home: "/home/alice", env: {} };
@@ -60,7 +65,12 @@ describe("FileLockAcquireError cloud-sync hint", () => {
 		).message;
 
 	test("access_denied without a live owner carries the sync-folder hint", () => {
-		expect(make("access_denied", false)).toContain("cloud-synced folder");
+		const message = make("access_denied", false);
+		expect(message).toContain("cloud-synced folder");
+		expect(message.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(stripFileLockCloudSyncHint(message)).toBe(
+			"Failed to acquire lock for /p/f after 2 attempts: holder; last lock publication failed with access_denied (/p/f.lock)",
+		);
 	});
 
 	test("live owners and other failures do not", () => {

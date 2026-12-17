@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { stripFileLockCloudSyncHint } from "../../config/file-lock";
 import { BROKER_LOCK_REFUSAL_CODES, type BrokerLockRefusalCode } from "./lock-refusal";
 import { processIncarnation } from "./process-incarnation";
 
@@ -69,10 +70,15 @@ function validatedFileLockCleanupCommand(reason: string): string | undefined {
 		const lockPath = decodeFileLockCleanupCommand(command);
 		if (lockPath) {
 			const beforeCleanup = reason.slice(0, guidanceIndex);
-			const lockAndOwnerGuidance = ` (${lockPath})${FILE_LOCK_OWNER_GUIDANCE}`;
-			const acquisition = beforeCleanup.endsWith(lockAndOwnerGuidance)
-				? beforeCleanup.slice(0, -lockAndOwnerGuidance.length)
-				: "";
+			const lockPathSuffix = ` (${lockPath})`;
+			const lockAndOwnerGuidance = `${lockPathSuffix}${FILE_LOCK_OWNER_GUIDANCE}`;
+			const acquisition = stripFileLockCloudSyncHint(
+				beforeCleanup.endsWith(lockAndOwnerGuidance)
+					? beforeCleanup.slice(0, -lockAndOwnerGuidance.length)
+					: beforeCleanup.endsWith(lockPathSuffix)
+						? beforeCleanup.slice(0, -lockPathSuffix.length)
+						: "",
+			);
 			if (/^Failed to acquire lock for [\s\S]+ after \d+ attempts: [\s\S]+$/.test(acquisition)) {
 				return command;
 			}
