@@ -896,6 +896,62 @@ async function syncDestinationDurability(localRoot: string, relativePaths: reado
 	}
 	await syncDirectoryBarrier(localRoot);
 	await syncDirectoryBarrier(path.dirname(localRoot));
+	const createdAncestorContainers = pendingCreatedDestinationAncestorContainers.get(localRoot);
+	if (createdAncestorContainers) {
+		for (const directory of createdAncestorContainers) {
+			await syncDirectoryBarrier(directory);
+		}
+		pendingCreatedDestinationAncestorContainers.delete(localRoot);
+	}
+}
+
+/**
+ * Collects directories along `directory`'s path that do not exist yet, deepest
+ * first. Their containing directories need a durability barrier once recursive
+ * mkdir creates them so the new directory entries survive power loss.
+ */
+async function missingDirectoryAncestors(directory: string): Promise<string[]> {
+	const missing: string[] = [];
+	let current = path.resolve(directory);
+	for (;;) {
+		try {
+			await fs.lstat(current);
+			return missing;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		missing.push(current);
+		const parent = path.dirname(current);
+		if (parent === current) return missing;
+		current = parent;
+	}
+}
+
+function missingDirectoryAncestorsSync(directory: string): string[] {
+	const missing: string[] = [];
+	let current = path.resolve(directory);
+	for (;;) {
+		try {
+			fsSync.lstatSync(current);
+			return missing;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		missing.push(current);
+		const parent = path.dirname(current);
+		if (parent === current) return missing;
+		current = parent;
+	}
+}
+
+function recordCreatedDestinationAncestors(localRoot: string, created: readonly string[]): void {
+	if (!created.length) return;
+	let containers = pendingCreatedDestinationAncestorContainers.get(localRoot);
+	if (!containers) {
+		containers = new Set();
+		pendingCreatedDestinationAncestorContainers.set(localRoot, containers);
+	}
+	for (const directory of created) containers.add(path.dirname(directory));
 }
 
 function migrationStagingPath(localRoot: string, scratchParent: string, source?: LegacyMigrationStagingSource): string {
@@ -1570,6 +1626,12 @@ async function migrateArtifactsLegacyLocal(
 }
 
 const initializedLocalRoots = new Map<string, ManagedRootIdentity>();
+/**
+ * Containing directories of destination ancestors this process created while
+ * initializing a managed root. Syncing those parents makes the new directory
+ * entries durable before a legacy source is retired.
+ */
+const pendingCreatedDestinationAncestorContainers = new Map<string, Set<string>>();
 /** A directory this process created and has not finished migrating. */
 const pendingCreatedRoots = new Map<string, ManagedRootIdentity>();
 /**
@@ -1695,7 +1757,9 @@ export async function withManagedLocalRootUse<T>(
 async function initializeManagedLocalRoot(options: LocalProtocolOptions, localRoot: string): Promise<string> {
 	const scratchParent = path.dirname(localRoot);
 
+	const createdAncestors = await missingDirectoryAncestors(scratchParent);
 	await fs.mkdir(scratchParent, { recursive: true, mode: 0o700 });
+	recordCreatedDestinationAncestors(localRoot, createdAncestors);
 	await assertDirectoryNotSymlink(scratchParent);
 	assertAdoptedManagedRoot(await fs.lstat(scratchParent));
 	let adoptedExisting = false;
@@ -1757,7 +1821,9 @@ function initializeLocalRootSyncWhenLegacyAbsent(options: LocalProtocolOptions, 
 		}
 	}
 	const scratchParent = path.dirname(localRoot);
+	const createdAncestors = missingDirectoryAncestorsSync(scratchParent);
 	fsSync.mkdirSync(scratchParent, { recursive: true, mode: 0o700 });
+	recordCreatedDestinationAncestors(localRoot, createdAncestors);
 	const parentStat = fsSync.lstatSync(scratchParent);
 	if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) throw new Error("Unsafe local:// root");
 	assertAdoptedManagedRoot(parentStat);
@@ -1915,6 +1981,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		pendingCreatedRoots.clear();
 		legacyRetiredRoots.clear();
 		initializingLocalRoots.clear();
+		pendingCreatedDestinationAncestorContainers.clear();
 	}
 
 	/**

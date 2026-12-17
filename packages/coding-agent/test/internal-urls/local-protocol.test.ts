@@ -1083,6 +1083,97 @@ it("syncs migrated artifact destinations before retiring the legacy tree", async
 	});
 });
 
+it("syncs newly created destination ancestor directories before retiring the legacy source", async () => {
+	if (process.platform === "win32") return;
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "missing", "profile", "agent");
+		const scratchParent = getLocalRootsDir(agentDir);
+		const sessionId = `ancestor-durable-${crypto.randomUUID()}`;
+		const localRoot = path.join(scratchParent, sessionId);
+		const payload = Buffer.from("ancestor durable payload");
+		const sha256 = createHash("sha256").update(payload).digest("hex");
+		const snapshot = { rootDev: "1", rootIno: "2", entries: [] } as never;
+		const observed = trackFileSyncs();
+		let retired = 0;
+		let syncedAtRetire: string[] = [];
+		try {
+			const options = {
+				getAgentDir: () => agentDir,
+				getSessionId: () => sessionId,
+				getManagedLegacyLocalMigrationSource: () => ({
+					hasLegacySourceSync: () => true,
+					capture: async () => ({
+						snapshot,
+						entries: [
+							{ relativePath: "", kind: "directory" as const },
+							{ relativePath: "payload.txt", kind: "file" as const, bytes: payload, sha256 },
+						],
+					}),
+					retire: () => {
+						syncedAtRetire = [...observed.syncs];
+						retired++;
+					},
+				}),
+			};
+			await initializeLocalRoot(options);
+			const expectedContainers = [
+				sandbox,
+				path.join(sandbox, "missing"),
+				path.join(sandbox, "missing", "profile"),
+				agentDir,
+				scratchParent,
+				localRoot,
+			];
+			expect(retired).toBe(1);
+			for (const expected of expectedContainers) expect(syncedAtRetire).toContain(expected);
+			expect(await fs.readFile(path.join(localRoot, "payload.txt"))).toEqual(payload);
+		} finally {
+			observed.restore();
+		}
+	});
+});
+
+it("refuses to retire the legacy source when a created destination ancestor sync fails", async () => {
+	if (process.platform === "win32") return;
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "missing", "agent");
+		const scratchParent = getLocalRootsDir(agentDir);
+		const sessionId = `ancestor-durable-failure-${crypto.randomUUID()}`;
+		const localRoot = path.join(scratchParent, sessionId);
+		const payload = Buffer.from("ancestor failure payload");
+		const sha256 = createHash("sha256").update(payload).digest("hex");
+		const snapshot = { rootDev: "1", rootIno: "2", entries: [] } as never;
+		const failingContainer = agentDir;
+		const observed = trackFileSyncs({ failSync: target => target === failingContainer });
+		let retired = 0;
+		try {
+			const options = {
+				getAgentDir: () => agentDir,
+				getSessionId: () => sessionId,
+				getManagedLegacyLocalMigrationSource: () => ({
+					hasLegacySourceSync: () => true,
+					capture: async () => ({
+						snapshot,
+						entries: [
+							{ relativePath: "", kind: "directory" as const },
+							{ relativePath: "payload.txt", kind: "file" as const, bytes: payload, sha256 },
+						],
+					}),
+					retire: () => retired++,
+				}),
+			};
+			await expect(initializeLocalRoot(options)).rejects.toMatchObject({ code: "EIO" });
+		} finally {
+			observed.restore();
+		}
+		expect(await fs.readFile(path.join(localRoot, "payload.txt"))).toEqual(payload);
+		expect(retired).toBe(0);
+		await expect(fs.lstat(path.join(localRoot, ".gjc-local-legacy-migrated-v1"))).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+	});
+});
+
 it("refuses to retire the legacy source when destination durability sync fails", async () => {
 	const sessionId = `managed-durable-failure-${crypto.randomUUID()}`;
 	const payload = Buffer.from("durable failure payload");
