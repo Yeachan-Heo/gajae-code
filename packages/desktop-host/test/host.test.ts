@@ -1582,6 +1582,47 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(restarted.projects.map(project => project.id)).toEqual(reversed);
 	});
 
+	test("two concurrent deletes of a missing transcript can only roll back the row once", async () => {
+		const h = await launch();
+		await h.close();
+		await h.restart();
+		await fs.rm(h.sourceFile);
+		const catalogPath = path.join(h.dataDir, "catalog.json");
+		const rename = fs.rename;
+		const fail = heldRelease();
+		const entered = Promise.withResolvers<void>();
+		let writes = 0;
+		const save = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (String(to) === catalogPath && ++writes === 1) {
+				entered.resolve();
+				await fail.promise;
+				throw new Error("deletion catalog save failed");
+			}
+			return rename(from, to);
+		});
+		spies.push(save);
+		try {
+			const deletes = [1, 2].map(() => h.start("session.delete", { sessionId: h.source.id }));
+			await bounded(entered.promise, "first delete reached save");
+			await bounded(Promise.race(deletes.map(request => request.handling)), "stale delete refused");
+			const reorder = h.start("project.reorder", { ids: h.host.snapshot().projects.map(item => item.id) });
+			fail.resolve();
+			const outcomes = await Promise.allSettled(deletes.map(request => request.result()));
+			expect(
+				outcomes.map(result => (result.status === "rejected" ? result.reason.message : "success")).sort(),
+			).toEqual(["Session not found", "deletion catalog save failed"]);
+			await reorder.result();
+			expect(writes).toBe(2);
+		} finally {
+			fail.resolve();
+			save.mockRestore();
+		}
+		const saved: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(saved.sessions.map(row => row.id)).toEqual([h.source.id]);
+		await expect(h.close()).rejects.toThrow("Desktop shutdown failed");
+		expect((await h.restart()).sessions.map(row => row.id)).toEqual([h.source.id]);
+	});
+
 	test("a failed save after a completed deletion reports it without bringing the row back", async () => {
 		const h = await launch();
 		const catalogPath = path.join(h.dataDir, "catalog.json");

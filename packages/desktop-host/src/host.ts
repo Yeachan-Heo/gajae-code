@@ -2039,6 +2039,9 @@ export class DesktopHost {
 	 */
 	async #forgetMissingSession(metadata: SavedSession, release = true): Promise<null> {
 		const index = this.#catalog.sessions.indexOf(metadata);
+		// Two unopened deletes can both pass the asynchronous missing-file check. Only
+		// the caller that still owns the catalog row may record a removal or roll it back.
+		if (index < 0) throw new Error("Session not found");
 		this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
 		// The row leaves and its identity is released in one save, before the transcript is touched.
 		const released = release ? this.#release(metadata) : undefined;
