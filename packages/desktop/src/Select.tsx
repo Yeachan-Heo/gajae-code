@@ -1,11 +1,51 @@
 import { ChevronDown } from "lucide-react";
 import type { FocusEvent, KeyboardEvent, ReactNode } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export interface SelectOption {
 	value: string;
 	label: string;
 	description?: string;
+}
+
+/** Space kept between the menu and the trigger, and between the menu and the viewport edge. */
+const MENU_GAP = 4;
+const VIEWPORT_MARGIN = 8;
+/** A long list scrolls inside the menu instead of covering most of the window. */
+const MENU_MAX_VIEWPORT_SHARE = 0.4;
+
+export interface SelectMenuPlacement {
+	left: number;
+	width: number;
+	/** Exactly one of `top` (opens below) and `bottom` (opens above) is set, in viewport pixels. */
+	top?: number;
+	bottom?: number;
+	maxHeight: number;
+}
+
+/**
+ * Places the listbox in viewport coordinates. It opens below the trigger when its natural height
+ * (capped at 40% of the window) fits there, above when only that side fits, and otherwise on the
+ * roomier side with a height clamped to that side, so it never runs off-screen; horizontally it is
+ * clamped inside the viewport margins. Opening above anchors the menu's bottom edge, so it stays
+ * attached to the trigger whatever height the content settles at.
+ */
+export function placeSelectMenu(
+	trigger: { top: number; bottom: number; left: number },
+	menu: { width: number; height: number },
+	viewport: { width: number; height: number },
+): SelectMenuPlacement {
+	const width = Math.max(0, Math.min(menu.width, viewport.width - 2 * VIEWPORT_MARGIN));
+	const left = Math.max(VIEWPORT_MARGIN, Math.min(trigger.left, viewport.width - VIEWPORT_MARGIN - width));
+	const cap = Math.floor(viewport.height * MENU_MAX_VIEWPORT_SHARE);
+	const wanted = Math.min(menu.height, cap);
+	const below = Math.max(0, viewport.height - trigger.bottom - MENU_GAP - VIEWPORT_MARGIN);
+	const above = Math.max(0, trigger.top - MENU_GAP - VIEWPORT_MARGIN);
+	const openBelow = below >= wanted || (above < wanted && below >= above);
+	const maxHeight = Math.min(cap, openBelow ? below : above);
+	return openBelow
+		? { left, width, top: trigger.bottom + MENU_GAP, maxHeight }
+		: { left, width, bottom: viewport.height - trigger.top + MENU_GAP, maxHeight };
 }
 
 /**
@@ -40,7 +80,6 @@ export function Select({
 	placeholder?: string;
 }) {
 	const [open, setOpen] = useState(false);
-	const [anchor, setAnchor] = useState<{ left: number; width: number; bottom: number }>();
 	const control = useRef<HTMLDivElement>(null);
 	const menu = useRef<HTMLUListElement>(null);
 	/** A press while the menu is open closes it on pointerdown; the click that follows must not
@@ -49,29 +88,49 @@ export function Select({
 	const current = options.find(option => option.value === value);
 	const shown = current?.label ?? placeholder ?? value;
 
-	// Menus inside a scrolling pane are clipped by it, so they are anchored to the trigger in
-	// viewport coordinates and re-measured on every open and on pane movement.
-	const openMenu = () => {
-		const rect = control.current?.getBoundingClientRect();
-		if (rect) setAnchor({ left: rect.left, width: rect.width, bottom: window.innerHeight - rect.top + 4 });
-		setOpen(true);
+	// Menus inside a scrolling pane are clipped by it, so they are fixed to the trigger in viewport
+	// coordinates and re-measured before paint on open and on every scroll or resize. The menu's
+	// natural size is read with the previous clamp cleared, then the placement is written directly
+	// so a scroll never re-renders the options.
+	const positionMenu = (): boolean => {
+		const trigger = control.current?.getBoundingClientRect();
+		const listbox = menu.current;
+		if (!trigger || !listbox || trigger.bottom < 0 || trigger.top > window.innerHeight) return false;
+		const style = listbox.style;
+		style.maxHeight = "";
+		style.minWidth = "";
+		style.width = `${trigger.width}px`;
+		const placement = placeSelectMenu(
+			trigger,
+			{ width: listbox.offsetWidth, height: listbox.scrollHeight + listbox.offsetHeight - listbox.clientHeight },
+			{ width: window.innerWidth, height: window.innerHeight },
+		);
+		style.left = `${placement.left}px`;
+		style.width = `${placement.width}px`;
+		style.minWidth = "0";
+		style.top = placement.top === undefined ? "auto" : `${placement.top}px`;
+		style.bottom = placement.bottom === undefined ? "auto" : `${placement.bottom}px`;
+		style.maxHeight = `${placement.maxHeight}px`;
+		return true;
 	};
+	const openMenu = () => setOpen(true);
 	useEffect(() => {
 		if (disabled) setOpen(false);
 	}, [disabled]);
+	useLayoutEffect(() => {
+		if (!open) return;
+		if (!positionMenu()) setOpen(false);
+	});
 	useEffect(() => {
 		if (!open) return;
 		const listener = (event: PointerEvent) => {
 			if (event.target instanceof Node && control.current?.contains(event.target)) return;
 			setOpen(false);
 		};
-		const reposition = () => {
-			const next = control.current?.getBoundingClientRect();
-			if (!next || next.bottom < 0 || next.top > window.innerHeight) {
-				setOpen(false);
-				return;
-			}
-			setAnchor({ left: next.left, width: next.width, bottom: window.innerHeight - next.top + 4 });
+		const reposition = (event: Event) => {
+			// Scrolling the option list itself moves nothing.
+			if (event.target === menu.current) return;
+			if (!positionMenu()) setOpen(false);
 		};
 		document.addEventListener("pointerdown", listener);
 		window.addEventListener("resize", reposition);
@@ -170,25 +229,7 @@ export function Select({
 				<ChevronDown size={13} aria-hidden="true" />
 			</button>
 			{open && (
-				<ul
-					ref={menu}
-					className="select-menu"
-					role="listbox"
-					aria-label={ariaLabel}
-					style={
-						anchor
-							? {
-									position: "fixed",
-									left: anchor.left,
-									width: anchor.width,
-									bottom: anchor.bottom,
-									top: "auto",
-									right: "auto",
-								}
-							: undefined
-					}
-					onKeyDown={handleMenuKeyDown}
-				>
+				<ul ref={menu} className="select-menu" role="listbox" aria-label={ariaLabel} onKeyDown={handleMenuKeyDown}>
 					{options.map(option => (
 						<li role="presentation" key={option.value}>
 							<button

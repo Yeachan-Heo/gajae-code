@@ -1,7 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { Browser, BrowserContext, Page } from "puppeteer-core";
 import type { DesktopGatePresentation } from "@gajae-code/desktop-host/gate-presentation-protocol";
 import { GateDialog, type GateDialogProps, validateGateJsonAnswer } from "../src/GateDialog";
+import { browserPath, closeComponentFixture, componentFixture, componentReady } from "./component-fixture";
+import { startViteBrowser, VITE_BROWSER_SETUP_TIMEOUT_MS, type ViteBrowser } from "./vite-browser";
 
 function presentation(): DesktopGatePresentation {
 	return {
@@ -52,9 +55,9 @@ function button(html: string, label: string): string {
 	return found[0];
 }
 
-// SSR verifies output and pure validation only. It cannot prove effects, connected DOM,
-// native dialog focus/Escape, retirement callbacks, or an SDK workflow continuation.
-// The parent integration must exercise those with a live DOM and the real SDK presenter.
+// SSR verifies output and pure validation only. The mounted suite at the end covers native
+// dismissal and the confirmed withdrawal; retirement callbacks and an SDK workflow continuation
+// still need the parent integration with the real SDK presenter.
 describe("desktop gate dialog presentation", () => {
 	test("renders complete producer content and inert, read-only evidence with existing semantic controls", () => {
 		const html = render();
@@ -82,7 +85,7 @@ describe("desktop gate dialog presentation", () => {
 		expect(html).toContain("The full value verified by the producer");
 		expect(html).toContain("Field description only");
 		expect(html).toContain("This guidance is not a complete answer.");
-		expect(html.match(/<button\b/gu)).toHaveLength(3); // Native close, actual choice, explicit JSON submit.
+		expect(html.match(/<button\b/gu)).toHaveLength(3); // Actual choice, explicit JSON submit, explicit withdrawal.
 		expect(html).not.toContain('name="decision"');
 		expect(html).not.toContain(">approve</button>");
 		expect(html).not.toContain(">revise</button>");
@@ -118,13 +121,41 @@ describe("desktop gate dialog presentation", () => {
 			expect(button(html, "Complete answer provided")).toContain('disabled=""');
 			expect(button(html, "Send JSON answer")).toContain('disabled=""');
 			expect(html.match(/<textarea\b[^>]*>/u)?.[0]).toContain('disabled=""');
-			expect(button(html, "Close")).not.toContain('disabled=""');
-			expect(html).toContain("Closing requests that the surface be withdrawn; it does not cancel the workflow.");
+			if (overrides.presentation?.gate.answerable === false) {
+				expect(button(html, "Close")).not.toContain('disabled=""');
+				expect(html).not.toContain("Withdraw surface");
+			} else {
+				// Still answerable later (pending, unacknowledged, truncated): withdrawal stays explicit.
+				expect(html).not.toContain('class="button modal-close"');
+				expect(button(html, "Withdraw surface…")).not.toContain('disabled=""');
+			}
+			expect(html).toContain("Withdrawing or closing this surface only hides it; it does not cancel the workflow.");
 			expect(html).toContain("Accepting an answer does not mean execution approval or workflow progress.");
 		}
 		expect(render({ pending: true })).toContain('aria-busy="true"');
 		expect(render({ error: "The host rejected the answer." })).toContain('role="alert"');
 		expect(render({ error: "The host rejected the answer." })).toContain("The host rejected the answer.");
+	});
+
+	test("an answerable surface cannot be dismissed and offers only an explicit, unconfirmed-by-default withdrawal", () => {
+		const html = render();
+		const dialog = html.match(/<dialog\b[^>]*>/u)?.[0] ?? "";
+		expect(dialog).toContain('closedby="none"');
+		expect(html).not.toContain('aria-label="Close"');
+		const withdraw = button(html, "Withdraw surface…");
+		expect(withdraw).not.toContain("danger"); // Asking is safe; only the confirmation acts.
+		expect(html).not.toContain("Withdraw without answering");
+		expect(html).not.toContain("Keep open");
+		expect(html).not.toContain("provider-confirm");
+	});
+
+	test("a surface that cannot be answered keeps its plain close and has no withdrawal question", () => {
+		const value = presentation();
+		value.gate.answerable = false;
+		const html = render({ presentation: value });
+		expect(html.match(/<dialog\b[^>]*>/u)?.[0]).not.toContain("closedby");
+		expect(button(html, "Close")).toContain('class="button modal-close"');
+		expect(html).not.toContain("Withdraw surface");
 	});
 
 	test("escapes all producer text and treats HTML, schema and artifact URLs as inert literals", () => {
@@ -205,5 +236,132 @@ describe("desktop gate JSON syntax and UTF-8 validation", () => {
 		for (const limit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
 			expect(validateGateJsonAnswer("true", limit)).toEqual({ valid: false, error: "No valid answer size limit was provided." });
 		}
+	});
+});
+
+const mountedSuite = browserPath ? describe : describe.skip;
+const port = 16000 + Math.floor(Math.random() * 20000);
+const origin = `http://127.0.0.1:${port}`;
+let vite: ViteBrowser | undefined;
+let browser: Browser;
+
+beforeAll(async () => {
+	if (!browserPath) return;
+	vite = await startViteBrowser(port);
+	browser = vite.browser;
+}, VITE_BROWSER_SETUP_TIMEOUT_MS);
+afterAll(async () => {
+	await vite?.close();
+});
+
+/** Mounts the real GateDialog; the host never retires it here, so a withdrawal only counts. */
+async function mountedGate(answerable: boolean): Promise<{ context: BrowserContext; page: Page }> {
+	const value = presentation();
+	value.gate.answerable = answerable;
+	const { context, page } = await componentFixture(browser, origin);
+	try {
+		await componentReady(page, async () => {
+			await page.addScriptTag({ type: "module", content: `
+				import React from '/node_modules/.vite/deps/react.js';
+				import ReactDOM from '/node_modules/.vite/deps/react-dom_client.js';
+				import { GateDialog } from '/src/GateDialog.tsx';
+				import '/src/styles.css';
+				const h = React.createElement;
+				const presentation = ${JSON.stringify(value)};
+				function Fixture() {
+					const [withdrawals, setWithdrawals] = React.useState(0);
+					return h(React.Fragment, null,
+						h('output', { id: 'withdrawals' }, String(withdrawals)),
+						h(GateDialog, {
+							presentation,
+							presented: true,
+							onPresented: () => {},
+							onRetired: () => {},
+							onAnswer: () => {},
+							onWithdraw: () => setWithdrawals(count => count + 1),
+						}));
+				}
+				const root = document.createElement('div');
+				document.body.replaceChildren(root);
+				ReactDOM.createRoot(root).render(h(Fixture));
+			` });
+			await page.waitForSelector("dialog[open]");
+		});
+		return { context, page };
+	} catch (error) {
+		await context.close();
+		throw error;
+	}
+}
+
+async function withdrawals(page: Page): Promise<string | null | undefined> {
+	return page.$eval("#withdrawals", node => node.textContent);
+}
+
+async function clickButton(page: Page, label: string): Promise<void> {
+	const clicked = await page.evaluate(text => {
+		const target = [...document.querySelectorAll("dialog button")].find(node => node.textContent?.trim() === text);
+		if (!(target instanceof HTMLButtonElement)) return false;
+		target.click();
+		return true;
+	}, label);
+	if (!clicked) throw new Error(`Missing mounted button: ${label}`);
+}
+
+mountedSuite("mounted gate dialog withdrawal", () => {
+	test("Escape, repeated Escape and a backdrop click never withdraw an answerable surface", async () => {
+		const { context, page } = await mountedGate(true);
+		try {
+			await page.keyboard.press("Escape");
+			await page.keyboard.press("Escape");
+			const outside = await page.$eval("dialog", dialog => {
+				const rect = dialog.getBoundingClientRect();
+				return { x: Math.max(1, rect.left - 10), y: rect.top + rect.height / 2 };
+			});
+			await page.mouse.click(outside.x, outside.y);
+			await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+			expect(await withdrawals(page)).toBe("0");
+			expect(await page.$eval("dialog", node => node.open)).toBe(true);
+			expect(await page.$("dialog .modal-close")).toBeNull();
+		} finally { await closeComponentFixture(context, page); }
+	});
+
+	test("withdrawal asks first, focuses the question, and Keep open returns focus without withdrawing", async () => {
+		const { context, page } = await mountedGate(true);
+		try {
+			await clickButton(page, "Withdraw surface…");
+			await page.waitForSelector("dialog .provider-confirm");
+			expect(await page.evaluate(() => document.activeElement?.textContent)).toContain("Withdraw this surface without answering?");
+			expect(await withdrawals(page)).toBe("0");
+			// Escape while the question is open still does nothing.
+			await page.keyboard.press("Escape");
+			expect(await withdrawals(page)).toBe("0");
+			await clickButton(page, "Keep open");
+			await page.waitForFunction(() => !document.querySelector("dialog .provider-confirm"));
+			expect(await page.evaluate(() => document.activeElement?.textContent?.trim())).toBe("Withdraw surface…");
+			expect(await withdrawals(page)).toBe("0");
+		} finally { await closeComponentFixture(context, page); }
+	});
+
+	test("only the confirmed action withdraws, exactly once", async () => {
+		const { context, page } = await mountedGate(true);
+		try {
+			await clickButton(page, "Withdraw surface…");
+			await page.waitForSelector("dialog .provider-confirm");
+			await clickButton(page, "Withdraw without answering");
+			await page.waitForFunction(() => document.querySelector("#withdrawals")?.textContent === "1");
+			expect(await withdrawals(page)).toBe("1");
+			expect(await page.$("dialog .provider-confirm")).toBeNull();
+		} finally { await closeComponentFixture(context, page); }
+	});
+
+	test("a surface that cannot be answered still withdraws on Escape", async () => {
+		const { context, page } = await mountedGate(false);
+		try {
+			await page.keyboard.press("Escape");
+			await page.waitForFunction(() => document.querySelector("#withdrawals")?.textContent === "1");
+			expect(await withdrawals(page)).toBe("1");
+			expect(await page.$("dialog .modal-close")).not.toBeNull();
+		} finally { await closeComponentFixture(context, page); }
 	});
 });

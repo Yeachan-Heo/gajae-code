@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Browser, BrowserContext, Page } from "puppeteer-core";
-import type { DesktopMethod, DesktopRequest } from "@gajae-code/desktop-host/protocol";
+import type { DesktopMethod, DesktopRequest, DesktopSession } from "@gajae-code/desktop-host/protocol";
 import { browserPath } from "./component-fixture";
 import { startViteBrowser, VITE_BROWSER_SETUP_TIMEOUT_MS, type ViteBrowser } from "./vite-browser";
 import { installNavigationFixture } from "./fixtures/navigation";
@@ -181,6 +181,63 @@ async function expectTranscriptAnchor(page: Page, saved: TranscriptReading): Pro
 async function seedTranscripts(page: Page, count = 240): Promise<void> {
 	await page.evaluate(count => window.navigationFixture.seedTranscripts(count), count);
 }
+
+/** One conversation of an activity catalog, in stored order; `at: null` is a legacy row without an activity time. */
+interface ActivityRow {
+	id: string;
+	at: number | null;
+	projectId?: string;
+	title?: string;
+	starred?: boolean;
+}
+
+/** Replaces the catalog's conversations, keeping the given stored order; titles default to the ID. */
+async function seedActivity(page: Page, rows: ActivityRow[]): Promise<void> {
+	await page.evaluate(rows => {
+		const snapshot = window.navigationFixture.snapshot();
+		const template = snapshot.sessions[0]!;
+		const sessions = rows.map(({ id, at, projectId = "p", title = id, starred = false }) => ({
+			...template,
+			id,
+			title,
+			projectId,
+			starred,
+			...(at === null ? {} : { lastActivityAt: at }),
+		}));
+		window.navigationFixture.emit({ type: "snapshot", snapshot: { ...snapshot, sessions } });
+	}, rows);
+}
+
+/** Emits one session frame: the stored row with `patch` applied, as the Host publishes an update. */
+async function updateSession(page: Page, id: string, patch: Partial<DesktopSession>): Promise<void> {
+	await page.evaluate((id, patch) => {
+		const current = window.navigationFixture.snapshot().sessions.find(item => item.id === id);
+		if (!current) throw new Error(`Missing session ${id}`);
+		window.navigationFixture.emit({ type: "session", session: { ...current, ...patch } });
+	}, id, patch);
+}
+
+async function workspaceTitles(page: Page, projectId: string): Promise<string[]> {
+	return page.$$eval(`.desktop-sidebar [data-project-id="${projectId}"] .session-title`, nodes => nodes.map(node => node.textContent ?? ""));
+}
+
+async function waitForWorkspaceTitles(page: Page, projectId: string, titles: string[]): Promise<void> {
+	await page.waitForFunction((projectId, expected) => {
+		const actual = [...document.querySelectorAll(`.desktop-sidebar [data-project-id="${projectId}"] .session-title`)].map(node => node.textContent);
+		return JSON.stringify(actual) === expected;
+	}, { polling: 20, timeout: 5000 }, projectId, JSON.stringify(titles));
+	expect(await workspaceTitles(page, projectId)).toEqual(titles);
+}
+
+/** The paging controls of one workspace: the Show more label (null when absent) and whether Show less is offered. */
+async function pagingControls(page: Page, projectId: string): Promise<{ more: string | null; less: boolean }> {
+	return page.$eval(`.desktop-sidebar [data-project-id="${projectId}"]`, group => ({
+		more: group.querySelector(".show-more")?.getAttribute("aria-label") ?? null,
+		less: group.querySelector(".show-less") !== null,
+	}));
+}
+
+const twelveByActivity = (): ActivityRow[] => Array.from({ length: 12 }, (_, i) => ({ id: `s${i}`, at: (i + 1) * 1000 }));
 
 suite("mounted desktop navigation", () => {
 	test("restores a reading anchor across navigation, active streaming and background frames", async () => {
@@ -867,17 +924,17 @@ suite("mounted desktop navigation", () => {
 	test("keyboard workspace moves and new-conversation clicks remain independent of dragging", async () => {
 		const { context, page } = await fixture();
 		try {
-			await page.focus('.desktop-sidebar [data-project-id="p"] .project-heading');
+			await page.focus('.desktop-sidebar [data-project-id="p"] .project-menu-trigger');
 			await page.keyboard.down("Shift");
 			await page.keyboard.press("F10");
 			await page.keyboard.up("Shift");
 			await page.waitForSelector('.context-menu');
 			expect(await page.$$eval('.context-menu [role="menuitem"]', nodes => nodes.slice(0, 2).map(node => (node as HTMLButtonElement).disabled))).toEqual([true, false]);
-			await page.keyboard.press("Tab");
+			expect(await page.evaluate(() => document.activeElement === document.querySelector('.context-menu [role="menuitem"]:enabled'))).toBe(true);
 			await page.keyboard.press("Enter");
 			await page.waitForFunction(() => window.navigationFixture.requests().some(request => request.method === "project.reorder"));
 			expect(await reorderRequests(page)).toEqual([{ ids: ["q", "p"] }]);
-			const create = '.desktop-sidebar [data-project-id="p"] .project-heading > button:not(.project-toggle)';
+			const create = '.desktop-sidebar [data-project-id="p"] .project-heading > button[aria-label^="New conversation"]';
 			const start = await point(page, create);
 			await page.mouse.move(start.x, start.y);
 			await page.mouse.down();
@@ -1202,6 +1259,279 @@ suite("mounted desktop navigation", () => {
 		} finally { await context.close(); }
 	}, 30000);
 
+	test("each workspace lists starred conversations first, then the most recent activity, ties in reverse stored order", async () => {
+		const { context, page } = await fixture();
+		try {
+			await seedActivity(page, [
+				{ id: "a", at: 100 },
+				{ id: "b", at: 300 },
+				{ id: "c", at: 200, starred: true },
+				{ id: "d", at: 300 },
+				{ id: "e", at: null },
+				{ id: "x", at: 50, projectId: "q" },
+				{ id: "y", at: 10, projectId: "q", starred: true },
+				{ id: "w", at: null, projectId: "q", starred: true },
+				{ id: "z", at: null, projectId: "q" },
+			]);
+			// d and b share a time: the later-stored d comes first. A legacy row without a time goes last.
+			await waitForWorkspaceTitles(page, "p", ["c", "d", "b", "a", "e"]);
+			// Each workspace sorts on its own; starred rows order by activity among themselves.
+			await waitForWorkspaceTitles(page, "q", ["y", "w", "x", "z"]);
+
+			// New activity moves a conversation up, but never above a starred one.
+			await updateSession(page, "a", { lastActivityAt: 400 });
+			await waitForWorkspaceTitles(page, "p", ["c", "a", "d", "b", "e"]);
+			// Starring lifts even a row without a time; unstarring returns a row to its activity place.
+			await updateSession(page, "e", { starred: true });
+			await waitForWorkspaceTitles(page, "p", ["c", "e", "a", "d", "b"]);
+			await updateSession(page, "c", { starred: false });
+			await waitForWorkspaceTitles(page, "p", ["e", "a", "d", "b", "c"]);
+			await waitForWorkspaceTitles(page, "q", ["y", "w", "x", "z"]);
+			// Display order only: the catalog keeps its stored order and no reorder is asked of the Host.
+			expect(await page.evaluate(() => window.navigationFixture.snapshot().sessions.map(item => item.id))).toEqual(["a", "b", "c", "d", "e", "x", "y", "w", "z"]);
+			expect(await page.evaluate(() => window.navigationFixture.requests().filter(request => request.method.includes("reorder") || request.method.includes("move")).length)).toBe(0);
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("a selected old conversation stays listed and selected while external activity reorders the list", async () => {
+		const { context, page } = await fixture();
+		try {
+			await seedActivity(page, twelveByActivity());
+			await waitForWorkspaceTitles(page, "p", ["s11", "s10", "s9", "s8", "s7"]);
+			await page.click('.desktop-sidebar [data-project-id="p"] .show-more');
+			await page.click('.desktop-sidebar [data-project-id="p"] .show-more');
+			const oldest = '.session-select[title="s0 · Idle"]';
+			await page.click(oldest);
+			await page.waitForSelector(`${oldest}[aria-current="page"]`);
+			await page.click('.desktop-sidebar [data-project-id="p"] .show-less');
+			await page.waitForSelector('.desktop-sidebar [data-project-id="p"] .show-less', { hidden: true });
+			const selects = () => page.evaluate(() => window.navigationFixture.requests().filter(request => request.method === "session.select").length);
+			const selectsBefore = await selects();
+
+			// A terminal works in other conversations and the catalog refresh carries their new times.
+			await page.evaluate(() => {
+				const snapshot = window.navigationFixture.snapshot();
+				const sessions = snapshot.sessions.map(item => (item.id === "s5" ? { ...item, lastActivityAt: 50_000 } : { ...item }));
+				sessions.push({ ...sessions[0]!, id: "t", title: "t", lastActivityAt: 60_000 });
+				window.navigationFixture.emit({ type: "snapshot", snapshot: { ...snapshot, sessions } });
+			});
+			await page.waitForFunction(() => document.querySelector('.desktop-sidebar [data-project-id="p"] .session-title')?.textContent === "t");
+			expect((await workspaceTitles(page, "p")).slice(0, 3)).toEqual(["t", "s5", "s11"]);
+			expect(await page.$(`${oldest}[aria-current="page"]`)).not.toBeNull();
+
+			// The selected conversation itself is used elsewhere: it rises to the top and stays selected.
+			await page.evaluate(() => {
+				const snapshot = window.navigationFixture.snapshot();
+				const sessions = snapshot.sessions.map(item => (item.id === "s0" ? { ...item, lastActivityAt: 70_000 } : item));
+				window.navigationFixture.emit({ type: "snapshot", snapshot: { ...snapshot, sessions } });
+			});
+			await waitForWorkspaceTitles(page, "p", ["s0", "t", "s5", "s11", "s10"]);
+			expect(await page.$(`${oldest}[aria-current="page"]`)).not.toBeNull();
+			expect(await page.$$eval('.session-select[aria-current="page"]', nodes => nodes.length)).toBe(1);
+			// Reordering is display only: it never re-opens the conversation.
+			expect(await selects()).toBe(selectsBefore);
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("streaming and status-only frames never reorder the list", async () => {
+		const { context, page } = await fixture();
+		try {
+			await seedActivity(page, [
+				{ id: "a", at: 1000 },
+				{ id: "b", at: 3000 },
+				{ id: "c", at: 2000 },
+				{ id: "d", at: null },
+			]);
+			const order = ["b", "c", "a", "d"];
+			await waitForWorkspaceTitles(page, "p", order);
+			await page.click('.session-select[title="c · Idle"]');
+			await page.waitForSelector('.session-select[title="c · Idle"][aria-current="page"]');
+
+			for (const id of ["a", "d"]) {
+				await updateSession(page, id, { status: "running" });
+				await page.waitForSelector(`.session-select[title="${id} · Working"]`);
+				expect(await workspaceTitles(page, "p")).toEqual(order);
+				// Streamed message frames keep the stored activity time, so they leave the row in place.
+				for (let i = 0; i < 3; i++) {
+					await page.evaluate((id, i) => {
+						const current = window.navigationFixture.snapshot().sessions.find(item => item.id === id)!;
+						window.navigationFixture.emit({ type: "session", session: {
+							...current,
+							messages: [...current.messages, { id: `${id}-stream-${i}`, entryId: `${id}-stream-${i}`, role: "user", text: `Streamed ${i}` }],
+						} });
+					}, id, i);
+					expect(await workspaceTitles(page, "p")).toEqual(order);
+				}
+				await updateSession(page, id, { status: "done" });
+				await page.waitForSelector(`.session-select[title="${id} · Done"]`);
+				expect(await workspaceTitles(page, "p")).toEqual(order);
+			}
+			// The selected conversation's own status changes do not move it either.
+			await updateSession(page, "c", { status: "waiting" });
+			await page.waitForSelector('.session-select[title="c · Needs input"][aria-current="page"]');
+			expect(await workspaceTitles(page, "p")).toEqual(order);
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("Show more and Show less keep their counts when activity reorders a collapsed or expanded workspace", async () => {
+		const { context, page } = await fixture();
+		try {
+			const group = '.desktop-sidebar [data-project-id="p"]';
+			await seedActivity(page, twelveByActivity());
+			await waitForWorkspaceTitles(page, "p", ["s11", "s10", "s9", "s8", "s7"]);
+			expect(await pagingControls(page, "p")).toEqual({ more: "Show 5 more", less: false });
+
+			// Collapsed: a hidden conversation's activity brings it into the first page and pushes the fifth out.
+			await updateSession(page, "s2", { lastActivityAt: 20_000 });
+			await waitForWorkspaceTitles(page, "p", ["s2", "s11", "s10", "s9", "s8"]);
+			expect(await pagingControls(page, "p")).toEqual({ more: "Show 5 more", less: false });
+
+			// Expanded to the final page: reordering keeps every row and the collapse action.
+			await page.click(`${group} .show-more`);
+			await page.waitForFunction(group => document.querySelectorAll(`${group} .session-row`).length === 10, {}, group);
+			await page.click(`${group} .show-more`);
+			await page.waitForFunction(group => document.querySelectorAll(`${group} .session-row`).length === 12, {}, group);
+			expect(await pagingControls(page, "p")).toEqual({ more: null, less: true });
+			await updateSession(page, "s0", { lastActivityAt: 30_000 });
+			await waitForWorkspaceTitles(page, "p", ["s0", "s2", "s11", "s10", "s9", "s8", "s7", "s6", "s5", "s4", "s3", "s1"]);
+			expect(await pagingControls(page, "p")).toEqual({ more: null, less: true });
+
+			// Show less collapses to the first page of the new order.
+			await page.click(`${group} .show-less`);
+			await waitForWorkspaceTitles(page, "p", ["s0", "s2", "s11", "s10", "s9"]);
+			expect(await pagingControls(page, "p")).toEqual({ more: "Show 5 more", less: false });
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("search shows every matching conversation or workspace and clearing restores the paged list", async () => {
+		const { context, page } = await fixture();
+		try {
+			await threeProjects(page);
+			await seedActivity(page, [
+				{ id: "l0", title: "Login flow draft", at: 1000 },
+				...[1, 2, 3, 4, 5].map(i => ({ id: `n${i}`, title: `Notes ${i}`, at: (i + 1) * 1000 })),
+				{ id: "l1", title: "Fix login bug", at: 7000 },
+				{ id: "k", title: "다른 대화", at: 100, projectId: "q" },
+			]);
+			const firstPage = ["Fix login bug", "Notes 5", "Notes 4", "Notes 3", "Notes 2"];
+			await waitForWorkspaceTitles(page, "p", firstPage);
+			const workspaces = () => page.$$eval(".desktop-sidebar .project-group", nodes => nodes.map(node => (node as HTMLElement).dataset.projectId));
+			const search = async (text: string) => {
+				await page.click("input.sidebar-search", { clickCount: 3 });
+				await page.keyboard.press("Backspace");
+				if (text) await page.type("input.sidebar-search", text);
+			};
+			expect(await page.$eval("input.sidebar-search", node => node.getAttribute("aria-label"))).toBe("Search conversations");
+
+			// Title matches ignore case and paging: the row hidden past the first page is listed too.
+			await search("LOGIN");
+			await waitForWorkspaceTitles(page, "p", ["Fix login bug", "Login flow draft"]);
+			expect(await workspaces()).toEqual(["p"]);
+			expect(await pagingControls(page, "p")).toEqual({ more: null, less: false });
+
+			// A workspace name match lists all of its conversations.
+			await search("한글");
+			await waitForWorkspaceTitles(page, "q", ["다른 대화"]);
+			expect(await workspaces()).toEqual(["q"]);
+
+			await search("no such words");
+			await page.waitForSelector("p.sidebar-search-empty");
+			expect(await page.$eval("p.sidebar-search-empty", node => [node.getAttribute("role"), node.textContent?.trim()])).toEqual(["status", "No matching conversations"]);
+			expect(await workspaces()).toEqual([]);
+
+			// Clearing returns the unfiltered list with its paging untouched.
+			await search("");
+			await waitForWorkspaceTitles(page, "p", firstPage);
+			expect(await workspaces()).toEqual(["p", "q", "r"]);
+			expect(await pagingControls(page, "p")).toEqual({ more: "Show 2 more", less: false });
+			expect(await page.$("p.sidebar-search-empty")).toBeNull();
+
+			// An expanded workspace is still expanded after a search is cleared.
+			await page.click('.desktop-sidebar [data-project-id="p"] .show-more');
+			await waitForWorkspaceTitles(page, "p", [...firstPage, "Notes 1", "Login flow draft"]);
+			await search("notes 3");
+			await waitForWorkspaceTitles(page, "p", ["Notes 3"]);
+			await search("");
+			await waitForWorkspaceTitles(page, "p", [...firstPage, "Notes 1", "Login flow draft"]);
+			expect(await pagingControls(page, "p")).toEqual({ more: null, less: true });
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("the empty conversation pane starts a conversation in an empty workspace", async () => {
+		const { context, page } = await fixture();
+		try {
+			await threeProjects(page);
+			await page.waitForSelector("button.empty-new-conversation");
+			expect(await page.$eval(".main-pane .empty h2", node => node.textContent)).toBe("Select a conversation or start a new one");
+			expect(await page.$$eval("button.empty-new-conversation", nodes => nodes.map(node => node.textContent?.trim()))).toEqual([
+				"New conversation in pandas",
+				"New conversation in 한글 프로젝트",
+				"New conversation in Third workspace",
+			]);
+			const third = async () => {
+				return page.evaluateHandle(() => {
+					const button = [...document.querySelectorAll<HTMLButtonElement>("button.empty-new-conversation")]
+						.find(node => node.textContent?.trim() === "New conversation in Third workspace");
+					if (!button) throw new Error("Missing empty-workspace button");
+					return button;
+				});
+			};
+			expect(await page.$$('.desktop-sidebar [data-project-id="r"] .session-row')).toHaveLength(0);
+			await holdRequest(page, "session.create");
+			await (await third()).evaluate(node => node.click());
+			const request = await heldRequest(page, "session.create");
+			expect(request.params).toEqual({ projectId: "r" });
+			// While that creation is pending, the same workspace cannot start a second one.
+			expect(await (await third()).evaluate(node => node.disabled)).toBe(true);
+			await page.evaluate(id => {
+				const created = { ...window.navigationFixture.snapshot().sessions[0]!, id: "fresh", title: "Fresh start", projectId: "r" };
+				window.navigationFixture.emit({ type: "session", session: created });
+				window.navigationFixture.emit({ type: "response", id, ok: true, result: created });
+			}, request.id);
+			await page.waitForSelector('.desktop-sidebar [data-project-id="r"] .session-select[title="Fresh start · Idle"][aria-current="page"]');
+			await page.waitForFunction(() => window.navigationFixture.requests().some(request => request.method === "session.select" && request.params.sessionId === "fresh"));
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("focus inside the spacing window coalesces into one trailing look, and focus during a look queues exactly one more", async () => {
+		const { context, page } = await fixture();
+		try {
+			const looks = () => page.evaluate(() => window.navigationFixture.requests().filter(request => request.method === "bootstrap").length);
+			const focusAfter = (ms: number) => page.evaluate(ms => {
+				const scoped = window as unknown as { advanceClock?: (ms: number) => void };
+				if (!scoped.advanceClock) {
+					const now = Date.now.bind(Date);
+					let offset = 0;
+					Date.now = () => now() + offset;
+					scoped.advanceClock = by => { offset += by; };
+				}
+				scoped.advanceClock(ms);
+				window.dispatchEvent(new Event("focus"));
+			}, ms);
+			const settle = (ms = 50) => page.evaluate(ms => new Promise(resolve => setTimeout(resolve, ms)), ms);
+			expect(await looks()).toBe(1);
+			// A burst of focuses right after connecting is answered by one trailing look, not dropped.
+			for (let i = 0; i < 3; i++) await focusAfter(0);
+			await settle();
+			expect(await looks()).toBe(1);
+			await page.waitForFunction(() => window.navigationFixture.requests().filter(request => request.method === "bootstrap").length === 2, { polling: 50, timeout: 10_000 });
+			await settle(500);
+			expect(await looks()).toBe(2);
+
+			// Focuses during an unanswered look queue a single follow-up that starts once it answers.
+			await holdRequest(page, "bootstrap");
+			await focusAfter(6_000);
+			const held = await heldRequest(page, "bootstrap", 3);
+			for (let i = 0; i < 3; i++) await focusAfter(60_000);
+			await settle();
+			expect(await looks()).toBe(3);
+			await page.evaluate(id => window.navigationFixture.emit({ type: "response", id, ok: true, result: window.navigationFixture.snapshot() }), held.id);
+			await heldRequest(page, "bootstrap", 4);
+			await settle(500);
+			expect(await looks()).toBe(4);
+		} finally { await context.close(); }
+	}, 30000);
+
 	test("centers the connection state instead of flashing the conversation empty state", async () => {
 		const { context, page } = await fixture(true);
 		try {
@@ -1338,6 +1668,8 @@ suite("mounted desktop navigation", () => {
 		const { context, page } = await fixture();
 		try {
 			await page.setViewport({ width: 720, height: 520 });
+			await page.waitForSelector('.session-title', { visible: true });
+			await page.waitForSelector('.project-heading button[aria-label^="New conversation"]', { visible: true });
 			await page.click('.session-select[title="Oldest conversation · Idle"]');
 			await page.waitForSelector(".composer textarea");
 			await page.evaluate(() => document.documentElement.style.setProperty("--text-size", "20px"));

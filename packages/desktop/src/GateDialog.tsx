@@ -147,6 +147,25 @@ export function GateDialog({
 		if (node) lastRoot.current = node;
 	}, []);
 	const nonce = retiring?.nonce;
+	const withdrawQuestionId = useId();
+	const withdrawButtonId = useId();
+	// Keyed by presentation so a replaced surface never inherits an open withdrawal question.
+	const [withdrawFor, setWithdrawFor] = useState<string | null>(null);
+	const confirmingWithdraw = withdrawFor === id;
+	const keptOpen = useRef(false);
+
+	useEffect(() => {
+		if (confirmingWithdraw) {
+			// The question takes focus, never the button that withdraws.
+			const question = document.getElementById(withdrawQuestionId);
+			question?.focus({ preventScroll: true });
+			question?.closest(".provider-confirm")?.scrollIntoView({ block: "nearest" });
+		} else if (keptOpen.current) {
+			// "Keep open" removed the focused button; focus returns to the one that asked.
+			keptOpen.current = false;
+			document.getElementById(withdrawButtonId)?.focus();
+		}
+	}, [confirmingWithdraw, withdrawQuestionId, withdrawButtonId]);
 
 	useEffect(() => {
 		if (nonce !== undefined) {
@@ -174,9 +193,16 @@ export function GateDialog({
 	const truncated = gate.truncated || displayTruncated(gate);
 	const invalidLimit = !Number.isSafeInteger(gate.maxAnswerBytes) || gate.maxAnswerBytes <= 0;
 	const disabled = !gate.answerable || truncated || !presented || Boolean(pending) || invalidLimit;
+	// Withdrawing hides a surface whose workflow stays unanswered. An answerable surface therefore never
+	// withdraws on Escape, a backdrop click or a close button; only an explicit, confirmed action does.
+	const requireConfirmedWithdraw = gate.answerable;
 	return (
 		<div key={id} ref={captureRoot}>
-			<Modal title={gateTitles[gate.kind]()} className="gate-dialog" onClose={() => onWithdraw(id)}>
+			<Modal
+				title={gateTitles[gate.kind]()}
+				className="gate-dialog"
+				onClose={requireConfirmedWithdraw ? undefined : () => onWithdraw(id)}
+			>
 				<div className="gate-content" aria-busy={Boolean(pending)}>
 					<p>{t("settings.gateStage", { stage: boundedText(gate.stage, FIELD_LIMIT) })}</p>
 					{contentFields.map(
@@ -280,6 +306,39 @@ export function GateDialog({
 					disabled={disabled}
 					onAnswer={onAnswer}
 				/>
+				{requireConfirmedWithdraw &&
+					(confirmingWithdraw ? (
+						<div className="provider-confirm" role="group" aria-labelledby={withdrawQuestionId}>
+							<p id={withdrawQuestionId} tabIndex={-1}>
+								{t("settings.gateWithdrawQuestion")}
+							</p>
+							<div className="gate-actions">
+								<Button
+									className="danger"
+									onClick={() => {
+										setWithdrawFor(null);
+										onWithdraw(id);
+									}}
+								>
+									{t("settings.gateWithdrawConfirm")}
+								</Button>
+								<Button
+									onClick={() => {
+										keptOpen.current = true;
+										setWithdrawFor(null);
+									}}
+								>
+									{t("settings.gateWithdrawKeep")}
+								</Button>
+							</div>
+						</div>
+					) : (
+						<div className="gate-actions">
+							<Button id={withdrawButtonId} onClick={() => setWithdrawFor(id)}>
+								{t("settings.gateWithdraw")}
+							</Button>
+						</div>
+					))}
 			</Modal>
 		</div>
 	);

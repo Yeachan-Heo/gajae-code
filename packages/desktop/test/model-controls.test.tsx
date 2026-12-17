@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { DesktopModel, DesktopThinking } from "@gajae-code/desktop-host/protocol";
 import { filterDesktopModels, ModelPicker } from "../src/ModelPicker";
 import { ReasoningSelect } from "../src/ReasoningSelect";
+import { placeSelectMenu } from "../src/Select";
 
 const models: DesktopModel[] = [
 	{ id: "first/shared", provider: "first", name: "Shared code model", contextWindow: 128000, reasoning: false, thinking: { options: [] } },
@@ -97,5 +98,46 @@ describe("desktop model and reasoning controls", () => {
 		const absent = renderToStaticMarkup(<ReasoningSelect onChange={() => {}} />);
 		expect(absent).toContain("No reasoning options");
 		expect(absent).toContain('disabled=""');
+	});
+	describe("select listbox placement", () => {
+		const viewport = { width: 1000, height: 800 };
+		const menu = { width: 240, height: 200 };
+
+		test("opens below a trigger with room under it and above one near the bottom edge", () => {
+			expect(placeSelectMenu({ top: 100, bottom: 134, left: 40 }, menu, viewport)).toEqual({
+				left: 40,
+				width: 240,
+				top: 138,
+				maxHeight: 320,
+			});
+			// The composer's reasoning control sits at the bottom: the menu flips up and its bottom edge
+			// stays 4px above the trigger.
+			expect(placeSelectMenu({ top: 740, bottom: 774, left: 40 }, menu, viewport)).toEqual({
+				left: 40,
+				width: 240,
+				bottom: 64,
+				maxHeight: 320,
+			});
+		});
+
+		test("clamps a menu that fits on neither side to the roomier side inside the viewport", () => {
+			const short = { width: 1000, height: 500 };
+			const tall = { width: 240, height: 1000 };
+			// The cap is 200px (40% of 500). A 170px-tall trigger leaves 168px above and 138px below.
+			const upper = placeSelectMenu({ top: 180, bottom: 350, left: 40 }, tall, short);
+			expect(upper).toEqual({ left: 40, width: 240, bottom: 324, maxHeight: 168 });
+			expect(500 - upper.bottom! - upper.maxHeight).toBe(8);
+			// Moved up 20px, 148px above and 158px below: the menu now takes the lower side.
+			const lower = placeSelectMenu({ top: 160, bottom: 330, left: 40 }, tall, short);
+			expect(lower).toEqual({ left: 40, width: 240, top: 334, maxHeight: 158 });
+			expect(lower.top! + lower.maxHeight).toBe(500 - 8);
+		});
+
+		test("keeps the menu inside the horizontal margins and never wider than the window", () => {
+			expect(placeSelectMenu({ top: 100, bottom: 134, left: 900 }, menu, viewport).left).toBe(752);
+			expect(placeSelectMenu({ top: 100, bottom: 134, left: -30 }, menu, viewport).left).toBe(8);
+			const narrow = placeSelectMenu({ top: 100, bottom: 134, left: 10 }, menu, { width: 200, height: 800 });
+			expect(narrow).toMatchObject({ left: 8, width: 184 });
+		});
 	});
 });

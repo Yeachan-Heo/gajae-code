@@ -16,10 +16,12 @@ import {
 	CircleHelp,
 	Copy,
 	LoaderCircle,
+	MoreHorizontal,
 	Pause,
 	Pencil,
 	Play,
 	Square,
+	Star,
 	Target,
 	X,
 } from "lucide-react";
@@ -69,31 +71,37 @@ export function SessionRow({
 	selected,
 	onSelect,
 	onMenu,
+	menuOpen,
 }: {
 	session: DesktopSession;
 	selected?: boolean;
 	onSelect: () => void;
-	/** Keyboard path for the row menu: the ContextMenu key or Shift+F10. */
-	onMenu?: (x: number, y: number) => void;
+	/**
+	 * Opens the row menu at a point, from the visible actions button or the ContextMenu key/Shift+F10.
+	 * `trigger` is the control that keeps focus once the menu closes.
+	 */
+	onMenu?: (x: number, y: number, trigger: HTMLElement) => void;
+	/** Whether this row's menu is the one open; drives the actions button's `aria-expanded`. */
+	menuOpen?: boolean;
 }) {
 	const StatusIcon = statusIcons[session.status];
 	const connection = connectionMarkLabel(session);
 	const name = `${session.title} · ${statuses[session.status]()}${connection ? ` · ${connection}` : ""}`;
+	const actions = t("shell.conversationMenuFor", { title: session.title });
 	return (
 		<div className={`session-row ${selected ? "selected" : ""}`}>
 			<button
 				className="session-select"
-				aria-label={name}
+				aria-label={session.starred ? `${name} · ${t("shell.starredConversation")}` : name}
 				title={name}
 				aria-current={selected ? "page" : undefined}
-				aria-haspopup={onMenu ? "menu" : undefined}
 				onClick={onSelect}
 				onKeyDown={event => {
 					if (!onMenu) return;
 					if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
 					event.preventDefault();
 					const box = event.currentTarget.getBoundingClientRect();
-					onMenu(box.left, box.bottom);
+					onMenu(box.left, box.bottom, event.currentTarget);
 				}}
 			>
 				{/* One line: the state is a coloured indicator beside the name, not a second row. */}
@@ -102,8 +110,25 @@ export function SessionRow({
 					<span className="sr-only">{statuses[session.status]()}</span>
 				</span>
 				<span className="session-title">{session.title}</span>
+				{session.starred && <Star className="session-star" size={13} aria-hidden="true" />}
 				<SessionConnectionMark session={session} />
 			</button>
+			{onMenu && (
+				<button
+					type="button"
+					className="session-menu-trigger"
+					aria-label={actions}
+					title={actions}
+					aria-haspopup="menu"
+					aria-expanded={menuOpen ?? false}
+					onClick={event => {
+						const box = event.currentTarget.getBoundingClientRect();
+						onMenu(box.left, box.bottom, event.currentTarget);
+					}}
+				>
+					<MoreHorizontal size={15} aria-hidden="true" />
+				</button>
+			)}
 		</div>
 	);
 }
@@ -804,9 +829,12 @@ export function QuestionCard({
 					</Button>
 				</form>
 			)}
-			<Button disabled={pending} onClick={() => onAnswer(null)}>
-				{t("support.cancel")}
-			</Button>
+			{/* A confirm question's own Cancel already answers `false`; a second, `null` Cancel would differ silently. */}
+			{question.kind !== "confirm" && (
+				<Button disabled={pending} onClick={() => onAnswer(null)}>
+					{t("support.cancel")}
+				</Button>
+			)}
 		</section>
 	);
 }
@@ -818,10 +846,12 @@ export function Modal({
 }: {
 	title: string;
 	children: ReactNode;
-	onClose: () => void;
+	/** Omit to make the dialog non-dismissible: no close button, and backdrop and Escape do nothing. */
+	onClose?: () => void;
 	className?: string;
 }) {
 	const ref = useRef<HTMLDialogElement>(null);
+	const mounted = useRef(false);
 	const backdropPointer = useRef<number | null>(null);
 	const titleId = useId();
 	const isOutside = (dialog: HTMLDialogElement, x: number, y: number) => {
@@ -833,8 +863,10 @@ export function Modal({
 	useLayoutEffect(() => {
 		const previous = document.activeElement;
 		const dialog = ref.current;
+		mounted.current = true;
 		dialog?.showModal();
 		return () => {
+			mounted.current = false;
 			dialog?.close();
 			if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
 		};
@@ -844,8 +876,9 @@ export function Modal({
 			ref={ref}
 			aria-labelledby={titleId}
 			className={`modal ${className}`}
+			closedby={onClose ? undefined : "none"}
 			onPointerDown={event => {
-				if (!event.isPrimary || event.button !== 0) return;
+				if (!onClose || !event.isPrimary || event.button !== 0) return;
 				// Native dialogs can retarget/capture backdrop events; coordinates identify the border box.
 				backdropPointer.current = isOutside(event.currentTarget, event.clientX, event.clientY)
 					? event.pointerId
@@ -854,7 +887,12 @@ export function Modal({
 			onPointerUp={event => {
 				if (backdropPointer.current !== event.pointerId) return;
 				backdropPointer.current = null;
-				if (event.isPrimary && event.button === 0 && isOutside(event.currentTarget, event.clientX, event.clientY)) {
+				if (
+					onClose &&
+					event.isPrimary &&
+					event.button === 0 &&
+					isOutside(event.currentTarget, event.clientX, event.clientY)
+				) {
 					onClose();
 				}
 			}}
@@ -894,14 +932,22 @@ export function Modal({
 			onCancel={event => {
 				event.preventDefault();
 				backdropPointer.current = null;
-				onClose();
+				onClose?.();
+			}}
+			onClose={event => {
+				// A webview may close a modal without a cancelable `cancel` (repeated Escape without user
+				// activation). A non-dismissible dialog that is still mounted reopens instead of vanishing.
+				const dialog = event.currentTarget;
+				if (!onClose && mounted.current && dialog.isConnected && !dialog.open) dialog.showModal();
 			}}
 		>
 			<header>
 				<h2 id={titleId}>{title}</h2>
-				<Button className="modal-close" aria-label={t("support.close")} onClick={onClose}>
-					<X aria-hidden="true" />
-				</Button>
+				{onClose && (
+					<Button className="modal-close" aria-label={t("support.close")} onClick={onClose}>
+						<X aria-hidden="true" />
+					</Button>
+				)}
 			</header>
 			<div className="modal-content">{children}</div>
 		</dialog>
@@ -946,8 +992,10 @@ export function SettingField({
 				}
 			}}
 		>
-			{/* The listbox is not a native field, so the visible label names the control by id. */}
-			<label id={`${id}-label`}>{setting.path}</label>
+			{/* Native inputs are named by `htmlFor`; the custom listbox is not labelable, so it uses the label's id. */}
+			<label id={`${id}-label`} htmlFor={setting.choices ? undefined : id}>
+				{setting.path}
+			</label>
 			{setting.description && <small>{setting.description}</small>}
 			{setting.choices ? (
 				<Select

@@ -4107,14 +4107,14 @@ suite("mounted composer delivery recovery", () => {
 			// A 656 px column (the reviewed width), the minimum 720 px window (456 px beside the open sidebar),
 			// and a 390 px window, where the open sidebar leaves the column 126 px.
 			for (const [width, columnWidth] of [[920, 656], [720, 456], [390, 126]] as const) {
-				const wasNarrow = await page.evaluate(() => window.matchMedia("(max-width: 759px)").matches);
+				const wasNarrow = await page.evaluate(() => window.matchMedia("(max-width: 719px)").matches);
 				await page.setViewport({ width, height: 900 });
-				// Crossing below 760 px collapses the sidebar to its rail, but only once the shell's media
+				// Crossing below 720 px collapses the sidebar to its rail, but only once the shell's media
 				// listener runs, a frame or more after the viewport changes. Until then the still-open
 				// sidebar already leaves the column at this viewport's width, so a check made in that gap
 				// passes and the collapse can land just before the measurement below. Wait for the collapse
 				// first, so what is measured is the settled layout.
-				if (width < 760 && !wasNarrow) await page.waitForSelector(".desktop-sidebar[data-compact]");
+				if (width < 720 && !wasNarrow) await page.waitForSelector(".desktop-sidebar[data-compact]");
 				// This case measures the tightest column, beside the open sidebar, so keep reopening the
 				// sidebar (as a user would) until the column has this viewport's width.
 				await page.waitForFunction(
@@ -4250,6 +4250,50 @@ suite("mounted composer delivery recovery", () => {
 			await page.reload(); await select(page);
 			await page.waitForFunction(() => [...document.querySelectorAll('[role="status"]')].some(el => el.textContent?.includes("the outcome is unknown")));
 			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "prompt")).toHaveLength(1);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("Try again after a failed startup bootstrap reconnects and re-reconciles recovery without resending", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page); const request = await send(page, "queued payload"); await receipt(page, request, "accepted");
+			await waitStoredDisposition(page, request.id, "accepted");
+			await page.evaluate(() => sessionStorage.setItem("failBootstrap", "error"));
+			await page.reload();
+			await page.waitForFunction(() => document.querySelector(".conversation-column > .error-banner")?.textContent?.includes("Injected bootstrap failure"));
+			// Nothing confirmed the delivery during the failed start, so it is uncertain until a bootstrap says otherwise.
+			await waitStoredDisposition(page, request.id, "unknown");
+			const banner = await page.$eval(".conversation-column > .error-banner", el => el.textContent ?? "");
+			expect(banner).toContain("never resends a message");
+			expect(banner).not.toContain("cannot start a new one");
+			const bootstraps = (await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "bootstrap").length;
+			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".conversation-column > .error-banner button")].find(button => button.textContent === "Try again")?.click());
+			await page.waitForSelector(".session-select");
+			await page.waitForFunction(() => !document.querySelector(".conversation-column > .error-banner"));
+			await waitStoredDisposition(page, request.id, "accepted");
+			const requests = await page.evaluate(() => window.fixture.requests());
+			expect(requests.filter(r => r.method === "bootstrap")).toHaveLength(bootstraps + 1);
+			expect(requests.filter(r => r.method === "prompt")).toHaveLength(1);
+			await select(page);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("a stopped host offers the reopen hint and copyable details instead of Try again", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.evaluate(() => sessionStorage.setItem("failBootstrap", "fatal"));
+			await page.reload();
+			await page.waitForFunction(() => document.querySelector(".conversation-column > .error-banner")?.textContent?.includes("Injected bootstrap fatal"));
+			const buttons = await page.$$eval(".conversation-column > .error-banner button", nodes => nodes.map(node => node.textContent));
+			expect(buttons).toEqual(["Copy details"]);
+			expect(await page.$eval(".conversation-column > .error-banner", el => el.textContent ?? "")).toContain("Quit and reopen Gajae Code");
+			await installResponseClipboard(page);
+			await page.click(".conversation-column > .error-banner button");
+			await page.waitForFunction(() => document.querySelector(".conversation-column > .error-banner [role='status']")?.textContent === "Details copied.");
+			const clipboard = await page.evaluate(() => window.responseClipboard);
+			expect(clipboard.active).toEqual([true]);
+			expect(clipboard.commits).toEqual(["Gajae Code host connection failure\nState: Host process stopped\nError: Injected bootstrap fatal"]);
+			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "bootstrap").length).toBe(2);
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 

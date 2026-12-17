@@ -62,11 +62,13 @@ import {
 	Wrench,
 } from "lucide-react";
 import {
+	type KeyboardEvent as ReactKeyboardEvent,
 	type PointerEvent as ReactPointerEvent,
 	useCallback,
 	useEffect,
 	useId,
 	useLayoutEffect,
+	useMemo,
 	useRef,
 	useState,
 } from "react";
@@ -255,8 +257,31 @@ interface TranscriptView {
 const TRANSCRIPT_MEMORY_LIMIT = 100;
 /** Conversations listed per workspace before "Show more" appends another page. */
 const SESSION_PAGE = 5;
+/** Before paging, a selected row this deep is revealed in place; deeper ones are pinned below the first page. */
+const SESSION_REVEAL_LIMIT = SESSION_PAGE * 2;
+/** Window focus asks the Host to re-list conversations at most this often. */
+const LOOK_SPACING = 5_000;
+
+/**
+ * Display order of conversations, matching the terminal's /resume: starred first, then the most
+ * recent activity. Rows with equal or missing activity keep reverse catalog order, so the newest
+ * creation still leads. Returns a new array; the snapshot itself keeps the stored order.
+ */
+function displayOrder(sessions: readonly DesktopSession[]): DesktopSession[] {
+	const activity = (session: DesktopSession) =>
+		typeof session.lastActivityAt === "number" && Number.isFinite(session.lastActivityAt)
+			? session.lastActivityAt
+			: Number.NEGATIVE_INFINITY;
+	// Array.prototype.sort is stable, so ties fall back to the reversed catalog position.
+	return sessions.toReversed().sort((left, right) => {
+		if (left.starred !== right.starred) return left.starred ? -1 : 1;
+		const a = activity(left);
+		const b = activity(right);
+		return a === b ? 0 : a > b ? -1 : 1;
+	});
+}
 /** Windows narrower than this start with the sidebar collapsed to its rail. */
-const NARROW_LAYOUT = "(max-width: 759px)";
+const NARROW_LAYOUT = "(max-width: 719px)";
 export default function App() {
 	useLocale();
 	const updates = useDesktopUpdates();
@@ -341,6 +366,16 @@ export default function App() {
 	const refreshModelCatalog = useRef(false);
 	const [connection, setConnection] = useState(t("shell.connecting"));
 	const [fatal, setFatal] = useState(false);
+	/**
+	 * The native shell supervises one engine for the app's lifetime and never starts another, so a
+	 * fatal frame means only quitting and reopening the app brings a host back. A startup failure
+	 * without one (listening or the bootstrap request failed) is retried in this window instead.
+	 */
+	const [hostStopped, setHostStopped] = useState(false);
+	/** Bumped by Retry: re-runs the subscribe + bootstrap effect from a clean failed attempt. */
+	const [connectionAttempt, setConnectionAttempt] = useState(0);
+	const connectionRetryRequested = useRef(false);
+	const [connectionCopy, setConnectionCopy] = useState<"idle" | "copied" | "failed">("idle");
 	const [errors, setErrors] = useState<Record<string, string>>({});
 	/**
 	 * Scopes whose error is a refusal about who writes a conversation, by that conversation. The
@@ -715,6 +750,28 @@ export default function App() {
 	}, [sessionLimits]);
 	/** Workspaces whose conversation list is folded away; every project starts expanded. */
 	const [collapsedProjects, setCollapsedProjects] = useState<string[]>([]);
+	/** Sidebar search text. Searching never writes the page limits or folded workspaces above. */
+	const [sidebarFilter, setSidebarFilter] = useState("");
+	/** The compact rail has no search field, so a search left in it does not hide anything there. */
+	const sidebarQuery = sidebarCollapsed ? "" : sidebarFilter.trim().toLocaleLowerCase();
+	/** Every conversation in display order; filtering a workspace from it keeps that order. */
+	const orderedSessions = useMemo(() => displayOrder(snapshot?.sessions ?? []), [snapshot?.sessions]);
+	// Activity can move a row while it has keyboard focus. React re-inserts moved rows, which can
+	// drop focus to the document body; read the focused row during render and put focus back.
+	const focusedSessionRow = useRef<string | null>(null);
+	focusedSessionRow.current =
+		typeof document === "undefined"
+			? null
+			: (document.activeElement?.closest<HTMLElement>(".session-item")?.dataset.sessionId ?? null);
+	useLayoutEffect(() => {
+		const id = focusedSessionRow.current;
+		if (!id || (document.activeElement && document.activeElement !== document.body)) return;
+		for (const row of document.querySelectorAll<HTMLElement>(".session-item[data-session-id]"))
+			if (row.dataset.sessionId === id) {
+				row.querySelector<HTMLElement>(".session-select")?.focus();
+				return;
+			}
+	}, [orderedSessions]);
 	const [menu, setMenu] = useState<
 		| { kind: "project"; id: string; x: number; y: number }
 		| { kind: "session"; id: string; projectId: string; x: number; y: number }
@@ -754,6 +811,17 @@ export default function App() {
 	 * stands down instead of also closing the review pane.
 	 */
 	const menuEscapeAt = useRef(-1);
+	/** The control that opened the menu; focus returns to it when closing the menu leaves focus nowhere. */
+	const menuTrigger = useRef<HTMLElement | null>(null);
+	const menuWasOpen = useRef(false);
+	/** Labels each workspace group by its heading. */
+	const projectHeadingPrefix = useId();
+	const openMenu = (next: NonNullable<typeof menu>, trigger: HTMLElement) => {
+		// A menu never opens over a pending heading drag, so the captured pointer cannot reorder later.
+		clearProjectDrag();
+		menuTrigger.current = trigger;
+		setMenu(next);
+	};
 	const [notice, setNotice] = useState("");
 	const [editText, setEditText] = useState("");
 	/** Sidebar rename target; independent of the selected conversation's dialogs. */
@@ -914,8 +982,10 @@ export default function App() {
 			return value.text;
 		};
 	};
+	// A search hides workspaces, so a move would land relative to rows the user cannot see.
 	const projectReorderAvailable =
 		connected &&
+		!sidebarQuery &&
 		!pending.global &&
 		!(snapshot?.projects ?? []).some(item => pending[`project:${item.id}`] || pending[`close-project:${item.id}`]);
 	// A new authoritative catalog or a changed navigation surface retires the gesture.
@@ -976,6 +1046,15 @@ export default function App() {
 		let failed = false;
 		let bootstrapped = false;
 		const buffered: DesktopFrame[] = [];
+		// Retry starts only from a settled failed attempt whose listener the cleanup already removed;
+		// recovery records stay as that attempt left them and this bootstrap reconciles them again.
+		// A rerun for any other reason never clears a failure.
+		if (connectionAttempt > 0 && connectionRetryRequested.current) {
+			connectionRetryRequested.current = false;
+			setFatal(false);
+			setConnection(t("shell.connecting"));
+			setConnectionCopy("idle");
+		}
 		const reconcileIndividually = async (receipt: DesktopDeliveryReceipt) => {
 			try {
 				await reconcileReceipt(receipt);
@@ -1017,7 +1096,13 @@ export default function App() {
 			});
 		};
 		const frame = (event: DesktopFrame) => {
-			if (!alive || failed) return;
+			if (!alive) return;
+			// The bootstrap rejection can arrive before the fatal frame it caused: the engine still
+			// stopped, so Retry must give way to the reopen hint.
+			if (failed) {
+				if (event.type === "fatal") setHostStopped(true);
+				return;
+			}
 			if (!bootstrapped && event.type !== "fatal") {
 				buffered.push(event);
 				return;
@@ -1042,6 +1127,7 @@ export default function App() {
 						}
 					});
 				failed = true;
+				setHostStopped(true);
 				setFatal(true);
 				setConnection(event.error);
 				dialogGeneration.current += 1;
@@ -1137,26 +1223,70 @@ export default function App() {
 			alive = false;
 			unsubscribe?.();
 		};
-	}, [applyActivityUpdate, rememberOperator, enqueueRecovery, reconcileReceipt]);
+	}, [applyActivityUpdate, rememberOperator, enqueueRecovery, reconcileReceipt, connectionAttempt]);
+	const retryConnection = () => {
+		if (hostStopped || connectionRetryRequested.current) return;
+		connectionRetryRequested.current = true;
+		setConnectionAttempt(attempt => attempt + 1);
+	};
+	// Runs inside the click so WebKit keeps the user gesture for the clipboard write.
+	const copyConnectionDetails = () => {
+		const details = t("support.hostFailureDetails", {
+			state: t(hostStopped ? "support.hostFailureStateStopped" : "support.hostFailureStateStartup"),
+			error: connection,
+		});
+		try {
+			navigator.clipboard
+				.write([new ClipboardItem({ "text/plain": new Blob([details], { type: "text/plain" }) })])
+				.then(
+					() => setConnectionCopy("copied"),
+					() => setConnectionCopy("failed"),
+				);
+		} catch {
+			setConnectionCopy("failed");
+		}
+	};
 	// The terminal can create conversations while this window is in the background. On focus,
 	// ask the Host to look again: bootstrap re-lists open workspaces and emits a snapshot frame,
-	// which the frame handler above applies. One look at a time, spaced at least 5 s apart.
+	// which the frame handler above applies. One look at a time, started at least 5 s apart. A focus
+	// that arrives too soon, or while a look is still out, is not dropped: it becomes one trailing
+	// look once both have passed, so a quick return to the window still sees what the terminal did.
+	// Nothing repeats on its own; only focus asks.
 	useEffect(() => {
 		if (!connected) return;
+		let alive = true;
 		let looking = false;
+		let trailing = false;
+		let timer: number | undefined;
 		let lastLook = Date.now();
 		const lookForConversations = () => {
-			if (looking || Date.now() - lastLook < 5_000) return;
+			clearTimeout(timer);
+			timer = undefined;
+			if (looking) {
+				trailing = true;
+				return;
+			}
+			const wait = LOOK_SPACING - (Date.now() - lastLook);
+			if (wait > 0) {
+				timer = window.setTimeout(lookForConversations, wait);
+				return;
+			}
+			trailing = false;
 			looking = true;
 			lastLook = Date.now();
 			void request("bootstrap")
 				.catch(() => {})
 				.finally(() => {
 					looking = false;
+					if (alive && trailing) lookForConversations();
 				});
 		};
 		window.addEventListener("focus", lookForConversations);
-		return () => window.removeEventListener("focus", lookForConversations);
+		return () => {
+			alive = false;
+			clearTimeout(timer);
+			window.removeEventListener("focus", lookForConversations);
+		};
 	}, [connected]);
 	// The Host checks at once whether a held conversation's holder let go when the window comes back.
 	useEffect(() => {
@@ -2406,10 +2536,45 @@ export default function App() {
 	};
 	const sessionActionDisabled =
 		!connected || !session || !!pending[selected] || session.status === "running" || session.status === "waiting";
-	useEffect(() => {
-		if (!menu) return;
-		menuRef.current?.focus();
+	useLayoutEffect(() => {
+		if (menu) {
+			menuWasOpen.current = true;
+			// The first enabled item takes focus; a menu with nothing enabled still owns the keyboard.
+			const first = menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)');
+			(first ?? menuRef.current)?.focus();
+			return;
+		}
+		if (!menuWasOpen.current) return;
+		menuWasOpen.current = false;
+		const trigger = menuTrigger.current;
+		menuTrigger.current = null;
+		// Escape, Tab, the scrim and an item that only closes the menu leave focus on the removed menu;
+		// an item that moved focus on purpose (a dialog, the composer) keeps it.
+		const active = document.activeElement;
+		if (active && active !== document.body && active.isConnected) return;
+		if (trigger?.isConnected) trigger.focus();
 	}, [menu]);
+	/** Roving focus over the enabled items: arrows wrap, Home/End jump, a letter finds the next match. */
+	const moveMenuFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+		const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)')];
+		if (!items.length) return false;
+		const current = items.indexOf(document.activeElement as HTMLElement);
+		let next: number;
+		if (event.key === "ArrowDown") next = (current + 1) % items.length;
+		else if (event.key === "ArrowUp")
+			next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+		else if (event.key === "Home") next = 0;
+		else if (event.key === "End") next = items.length - 1;
+		else if (event.key.length === 1 && event.key.trim() && !event.altKey && !event.ctrlKey && !event.metaKey) {
+			const key = event.key.toLocaleLowerCase();
+			const order = [...items.slice(current + 1), ...items.slice(0, current + 1)];
+			const match = order.find(item => item.textContent?.trim().toLocaleLowerCase().startsWith(key));
+			if (!match) return false;
+			next = items.indexOf(match);
+		} else return false;
+		items[next]?.focus();
+		return true;
+	};
 	const updateProjectDrag = (event: ReactPointerEvent<HTMLElement>) => {
 		const pointer = projectPointer.current;
 		if (!pointer || pointer.pointerId !== event.pointerId) return;
@@ -2492,6 +2657,23 @@ export default function App() {
 		// Its own scope: closing must not be dropped because a conversation is being created.
 		void call("project.close", { projectId }, `close-project:${projectId}`);
 	};
+	/** Create a conversation in a workspace and open it, unless the user selected something else meanwhile. */
+	const createConversation = (projectId: string) => {
+		const owner = selected;
+		const generation = selectionGeneration.current;
+		void run(`project:${projectId}`, async () => {
+			const created = await request<DesktopSession>("session.create", { projectId });
+			if (
+				created &&
+				typeof created.id === "string" &&
+				selectedRef.current === owner &&
+				selectionGeneration.current === generation
+			) {
+				setSelected(created.id);
+				await request("session.select", { sessionId: created.id });
+			}
+		});
+	};
 	const sidebarContent = (
 		<>
 			<header className="sidebar-heading">
@@ -2509,6 +2691,37 @@ export default function App() {
 			>
 				<FolderOpen size={16} aria-hidden="true" /> <span className="sidebar-label">{t("shell.openProject")}</span>
 			</Button>
+			{!sidebarCollapsed && (
+				<input
+					className="sidebar-search"
+					type="search"
+					value={sidebarFilter}
+					aria-label={t("shell.sidebarFilter")}
+					placeholder={t("shell.sidebarFilter")}
+					autoComplete="off"
+					spellCheck={false}
+					onChange={event => setSidebarFilter(event.target.value)}
+					onKeyDown={event => {
+						// Escape clears a search first; an empty field lets it reach the window's own Escape.
+						if (event.key !== "Escape" || !sidebarFilter) return;
+						event.preventDefault();
+						event.stopPropagation();
+						setSidebarFilter("");
+					}}
+				/>
+			)}
+			{sidebarQuery &&
+				!(snapshot?.projects ?? []).some(
+					item =>
+						item.name.toLocaleLowerCase().includes(sidebarQuery) ||
+						orderedSessions.some(
+							chat => chat.projectId === item.id && chat.title.toLocaleLowerCase().includes(sidebarQuery),
+						),
+				) && (
+					<p className="sidebar-search-empty" role="status">
+						{t("shell.sidebarFilterEmpty")}
+					</p>
+				)}
 			<nav
 				aria-label={t("shell.projectsAndConversations")}
 				onPointerDownCapture={() => {
@@ -2532,18 +2745,31 @@ export default function App() {
 				}}
 			>
 				{(snapshot?.projects ?? []).map(item => {
-					// The host catalog appends new conversations. Reverse that creation sequence for
-					// display only; message/status updates must not shuffle a running list.
-					const all = snapshot?.sessions.filter(chat => chat.projectId === item.id).toReversed() ?? [];
+					// Display order only (`displayOrder`): starred, then recent activity, then newest
+					// creation. A status-only update keeps the activity time, so it never moves a row.
+					const owned = orderedSessions.filter(chat => chat.projectId === item.id);
+					// A search lists every match without paging: all of a workspace whose name matches,
+					// otherwise the conversations whose titles match. Other workspaces leave the list.
+					const all =
+						!sidebarQuery || item.name.toLocaleLowerCase().includes(sidebarQuery)
+							? owned
+							: owned.filter(chat => chat.title.toLocaleLowerCase().includes(sidebarQuery));
+					if (sidebarQuery && !all.length && !item.name.toLocaleLowerCase().includes(sidebarQuery)) return null;
+					const collapsed = !sidebarQuery && collapsedProjects.includes(item.id);
 					const limit = sessionLimits[item.id];
 					const selectedIndex = all.findIndex(chat => chat.id === selected);
-					// Before paging, reveal through the selection. Once paged, pin only the
-					// selected row outside the page so even the oldest conversation can collapse.
-					const pageSize = limit ?? Math.max(SESSION_PAGE, selectedIndex + 1);
+					// Before paging, reveal through a selection within the next page. A deeper selection,
+					// or any selection once paged, is pinned alone below the page so the list stays short
+					// and even the oldest conversation can collapse.
+					const pageSize = sidebarQuery
+						? all.length
+						: (limit ??
+							(selectedIndex < SESSION_REVEAL_LIMIT ? Math.max(SESSION_PAGE, selectedIndex + 1) : SESSION_PAGE));
 					const visible = all.slice(0, pageSize);
 					if (selectedIndex >= pageSize) visible.push(all[selectedIndex]!);
 					const remaining = all.length - visible.length;
-					const expanded = limit !== undefined ? limit > SESSION_PAGE : selectedIndex > SESSION_PAGE;
+					const expanded =
+						!sidebarQuery && (limit !== undefined ? limit > SESSION_PAGE : pageSize > SESSION_PAGE + 1);
 					return (
 						<section
 							className={`project-group ${dragProject === item.id ? "dragging" : ""} ${
@@ -2553,20 +2779,25 @@ export default function App() {
 							}`}
 							key={item.id}
 							data-project-id={item.id}
+							role="group"
+							aria-labelledby={`${projectHeadingPrefix}-${encodeURIComponent(item.id)}`}
 							onContextMenu={event => {
 								event.preventDefault();
-								setMenu({ kind: "project", id: item.id, x: event.clientX, y: event.clientY });
+								// The toggle stays visible in the compact rail, so it can take focus back.
+								const trigger =
+									event.currentTarget.querySelector<HTMLElement>(".project-toggle") ?? event.currentTarget;
+								openMenu({ kind: "project", id: item.id, x: event.clientX, y: event.clientY }, trigger);
 							}}
 						>
+							{/* Not a tab stop itself: its buttons are. ContextMenu/Shift+F10 on any of them opens the menu. */}
 							<div
 								className="project-heading"
-								tabIndex={0}
-								aria-haspopup="menu"
 								onKeyDown={event => {
 									if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
 									event.preventDefault();
-									const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
-									setMenu({ kind: "project", id: item.id, x: box.left, y: box.bottom });
+									const box = event.currentTarget.getBoundingClientRect();
+									const trigger = event.target instanceof HTMLElement ? event.target : event.currentTarget;
+									openMenu({ kind: "project", id: item.id, x: box.left, y: box.bottom }, trigger);
 								}}
 								onPointerDown={event => {
 									if (
@@ -2596,56 +2827,60 @@ export default function App() {
 								<Button
 									className="project-toggle"
 									title={item.name}
-									aria-expanded={!collapsedProjects.includes(item.id)}
+									aria-expanded={!collapsed}
+									// A search shows every match, so folding waits until the search is cleared.
+									aria-disabled={sidebarQuery ? true : undefined}
 									aria-label={
-										collapsedProjects.includes(item.id)
+										collapsed
 											? t("shell.expandConversations", { project: item.name })
 											: t("shell.collapseConversations", { project: item.name })
 									}
-									onClick={() =>
+									onClick={() => {
+										if (sidebarQuery) return;
 										setCollapsedProjects(previous =>
 											previous.includes(item.id)
 												? previous.filter(id => id !== item.id)
 												: [...previous, item.id],
-										)
-									}
+										);
+									}}
 								>
 									<ChevronRight
 										className="disclosure-chevron"
 										aria-hidden="true"
-										data-open={collapsedProjects.includes(item.id) ? undefined : true}
+										data-open={collapsed ? undefined : true}
 									/>
 									<span className="project-initials" aria-hidden="true">
 										{Array.from(item.name).slice(0, 2).join("")}
 									</span>
 								</Button>
-								<h2 title={item.path}>{item.name}</h2>
+								<h2 id={`${projectHeadingPrefix}-${encodeURIComponent(item.id)}`} title={item.path}>
+									{item.name}
+								</h2>
 								<Button
 									aria-label={t("shell.newConversationIn", { project: item.name })}
 									disabled={!connected || pending[`project:${item.id}`]}
-									onClick={() => {
-										const owner = selected;
-										const generation = selectionGeneration.current;
-										void run(`project:${item.id}`, async () => {
-											const created = await request<DesktopSession>("session.create", {
-												projectId: item.id,
-											});
-											if (
-												created &&
-												typeof created.id === "string" &&
-												selectedRef.current === owner &&
-												selectionGeneration.current === generation
-											) {
-												setSelected(created.id);
-												await request("session.select", { sessionId: created.id });
-											}
-										});
-									}}
+									onClick={() => createConversation(item.id)}
 								>
 									<Plus size={15} aria-hidden="true" />
 								</Button>
+								<Button
+									className="project-menu-trigger"
+									aria-label={t("shell.workspaceMenuFor", { project: item.name })}
+									title={t("shell.workspaceMenuFor", { project: item.name })}
+									aria-haspopup="menu"
+									aria-expanded={menu?.kind === "project" && menu.id === item.id}
+									onClick={event => {
+										const box = event.currentTarget.getBoundingClientRect();
+										openMenu(
+											{ kind: "project", id: item.id, x: box.left, y: box.bottom },
+											event.currentTarget,
+										);
+									}}
+								>
+									<MoreHorizontal size={15} aria-hidden="true" />
+								</Button>
 							</div>
-							{!collapsedProjects.includes(item.id) && (
+							{!collapsed && (
 								<>
 									<small className="path">{item.path}</small>
 									{errors[`project:${item.id}`] && <ErrorBanner>{errors[`project:${item.id}`]}</ErrorBanner>}
@@ -2653,24 +2888,32 @@ export default function App() {
 										<div
 											key={chat.id}
 											className="session-item"
+											data-session-id={chat.id}
 											onContextMenu={event => {
 												event.preventDefault();
 												event.stopPropagation();
-												setMenu({
-													kind: "session",
-													id: chat.id,
-													projectId: item.id,
-													x: event.clientX,
-													y: event.clientY,
-												});
+												const trigger =
+													event.currentTarget.querySelector<HTMLElement>(".session-select") ??
+													event.currentTarget;
+												openMenu(
+													{
+														kind: "session",
+														id: chat.id,
+														projectId: item.id,
+														x: event.clientX,
+														y: event.clientY,
+													},
+													trigger,
+												);
 											}}
 										>
 											<SessionRow
 												session={chat}
 												selected={chat.id === selected}
 												onSelect={() => select(chat)}
-												onMenu={(x, y) =>
-													setMenu({ kind: "session", id: chat.id, projectId: item.id, x, y })
+												menuOpen={menu?.kind === "session" && menu.id === chat.id}
+												onMenu={(x, y, trigger) =>
+													openMenu({ kind: "session", id: chat.id, projectId: item.id, x, y }, trigger)
 												}
 											/>
 										</div>
@@ -2904,20 +3147,42 @@ export default function App() {
 		(snapshot?.sessions ?? []).some(
 			session => session.projectId === menu.id && (session.status === "running" || session.status === "waiting"),
 		);
+	const menuProjectName = menuProjectIndex >= 0 ? snapshot?.projects[menuProjectIndex]?.name : undefined;
 	const contextMenu = menu && (
 		<>
-			{/* Any click outside dismisses; the menu itself stops propagation. */}
-			<button className="menu-scrim" aria-label={t("shell.dismissMenu")} onClick={() => setMenu(null)} />
+			{/* Any click outside dismisses. Pointer-only: it is never a tab stop, and pressing it keeps focus
+			    in the menu so closing returns focus to the trigger. Nothing under it sees the gesture. */}
+			<button
+				className="menu-scrim"
+				tabIndex={-1}
+				aria-label={t("shell.dismissMenu")}
+				onMouseDown={event => event.preventDefault()}
+				onContextMenu={event => {
+					event.preventDefault();
+					setMenu(null);
+				}}
+				onClick={() => setMenu(null)}
+			/>
 			<div
 				className="context-menu"
 				role="menu"
+				aria-label={
+					menu.kind === "project"
+						? t("shell.workspaceMenuFor", { project: menuProjectName ?? "" })
+						: t("shell.conversationMenuFor", { title: menuSession?.title ?? "" })
+				}
 				ref={menuRef}
 				tabIndex={-1}
+				onContextMenu={event => event.preventDefault()}
 				onKeyDown={event => {
-					if (event.key !== "Escape") return;
-					event.preventDefault();
-					menuEscapeAt.current = event.timeStamp;
-					setMenu(null);
+					if (event.key === "Escape" || event.key === "Tab") {
+						// Tab leaves the menu the way Escape does: closed, with focus back on its trigger.
+						event.preventDefault();
+						if (event.key === "Escape") menuEscapeAt.current = event.timeStamp;
+						setMenu(null);
+						return;
+					}
+					if (moveMenuFocus(event)) event.preventDefault();
 				}}
 				style={{
 					left: Math.max(8, Math.min(menu.x, window.innerWidth - 240)),
@@ -3132,7 +3397,26 @@ export default function App() {
 				</header>
 				<div className="workspace-body">
 					<div className="conversation-column">
-						{connection && fatal && <ErrorBanner>{t("shell.disconnected", { connection })}</ErrorBanner>}
+						{connection && fatal && (
+							<ErrorBanner>
+								<div className="recovery-card-message">
+									<div>{t("shell.disconnected", { connection })}</div>
+									<div>{t(hostStopped ? "support.hostStoppedHint" : "support.hostStartupFailedHint")}</div>
+									<div className="recovery-card-actions">
+										{!hostStopped && <Button onClick={retryConnection}>{t("support.hostRetry")}</Button>}
+										<Button onClick={copyConnectionDetails}>{t("support.hostCopyDetails")}</Button>
+										{connectionCopy === "copied" && (
+											<span className="recovery-copy-status" role="status">
+												{t("support.hostDetailsCopied")}
+											</span>
+										)}
+										{connectionCopy === "failed" && (
+											<span className="recovery-copy-error">{t("support.hostDetailsCopyFailed")}</span>
+										)}
+									</div>
+								</div>
+							</ErrorBanner>
+						)}
 						{errors.global && <ErrorBanner>{errors.global}</ErrorBanner>}
 						{!session && recoveries.map(recoveryPanel)}
 						{Object.entries(errors)
@@ -3223,7 +3507,11 @@ export default function App() {
 									].map(scope =>
 										scopeError(scope) ? <ErrorBanner key={scope}>{scopeError(scope)}</ErrorBanner> : null,
 									)}
-									{!dialog && notice && <p className="notice">{notice}</p>}
+									{!dialog && notice && (
+										<p className="notice" role="status">
+											{notice}
+										</p>
+									)}
 								</div>
 								{session.queued && session.queued.length > 0 && (
 									<div className="queued-inputs">
@@ -3410,9 +3698,31 @@ export default function App() {
 											? t("shell.selectConversation")
 											: t("shell.openProjectToStart")}
 									</h2>
-									<Button disabled={!connected || pending.global} onClick={() => void openProject()}>
-										{t("shell.chooseProjectFolder")}
-									</Button>
+									{snapshot?.projects.length ? (
+										// With workspaces open the action starts a conversation; with several, each
+										// button names its workspace so the target is never a guess.
+										<div className="empty-actions">
+											{snapshot.projects.map(item => (
+												<Button
+													key={item.id}
+													className="empty-new-conversation"
+													aria-label={t("shell.newConversationIn", { project: item.name })}
+													title={item.path}
+													disabled={!connected || pending[`project:${item.id}`]}
+													onClick={() => createConversation(item.id)}
+												>
+													<Plus size={15} aria-hidden="true" />{" "}
+													{snapshot.projects.length === 1
+														? t("shell.newConversation")
+														: t("shell.newConversationIn", { project: item.name })}
+												</Button>
+											))}
+										</div>
+									) : (
+										<Button disabled={!connected || pending.global} onClick={() => void openProject()}>
+											{t("shell.chooseProjectFolder")}
+										</Button>
+									)}
 								</div>
 								{/* The empty state keeps its single action; the dock sits at the column's bottom. */}
 								{providerOnboarding && (
@@ -3722,8 +4032,19 @@ export default function App() {
 							<ErrorBanner>{errors[activityDetailScope]}</ErrorBanner>
 						) : activityDetail ? (
 							<>
-								<h3>{activityDetail.entry.id}</h3>
-								<p>{activityDetail.entry.type}</p>
+								<h3>
+									{activityDetail.entry.type === "job"
+										? activityDetail.entry.label || t("shell.backgroundJob")
+										: activityDetail.entry.type === "task"
+											? t("shell.backgroundTask")
+											: t("shell.scheduledJob")}
+								</h3>
+								<details>
+									<summary>{t("shell.technicalDetails")}</summary>
+									<code>
+										{activityDetail.entry.type}: {activityDetail.entry.id}
+									</code>
+								</details>
 								{activityDetail.output ? (
 									<pre className="bounded-output">
 										{activityDetail.output.text}
@@ -3895,7 +4216,7 @@ export default function App() {
 								>
 									<SettingsSection
 										id={`${settingsPanelPrefix}-runtime`}
-										title={t("shell.safeSettings")}
+										title={t("shell.settingsTabSettings")}
 										hint={t("shell.settingsHint")}
 									>
 										{settings === null ? (

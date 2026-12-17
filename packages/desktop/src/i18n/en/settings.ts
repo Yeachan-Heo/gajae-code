@@ -102,7 +102,12 @@ export const settings = {
 		"Waiting for the connection or for the answer to be processed. This does not mean approval or workflow progress.",
 	"settings.gateLimitInvalid": "The request cannot be answered because no valid answer size limit was provided.",
 	"settings.gateNotice":
-		"Accepting an answer does not mean execution approval or workflow progress. Closing requests that the surface be withdrawn; it does not cancel the workflow.",
+		"Accepting an answer does not mean execution approval or workflow progress. Withdrawing or closing this surface only hides it; it does not cancel the workflow.",
+	"settings.gateWithdraw": "Withdraw surface…",
+	"settings.gateWithdrawQuestion":
+		"Withdraw this surface without answering? The workflow keeps waiting for an answer and is not cancelled, but this request will no longer be shown here.",
+	"settings.gateWithdrawConfirm": "Withdraw without answering",
+	"settings.gateWithdrawKeep": "Keep open",
 	"settings.gateChoicesGroup": "Provided complete answer choices",
 	"settings.gateChoicesEmpty": "No complete answer choices provided · Use a JSON answer.",
 	"settings.forkIntro":

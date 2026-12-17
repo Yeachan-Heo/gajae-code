@@ -10,7 +10,7 @@
 	--card: #221313;
 	--surface: #2a1515;
 	--border: #4a2320;
-	--input-border: #6f4743;
+	--input-border: #855f5a;
 	--text: #ffe7dc;
 	--muted: #b98f86;
 	--accent: #ff6a3d;
@@ -66,7 +66,9 @@ input, textarea, select {
 	width: 100%;
 	min-width: 0;
 	max-width: 100%;
-	border: 1px solid var(--border-soft);
+	/* `--input-border` is tuned per theme to 3:1 or better against every surface a field sits on, so
+	   the field edge passes WCAG 1.4.11; the softer `--border-soft` is for decorative card edges. */
+	border: 1px solid var(--input-border);
 	border-radius: var(--radius-sm);
 	padding: 7px 11px;
 	line-height: 1.45;
@@ -142,6 +144,12 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .sidebar nav { overflow: auto; flex: 1; min-height: 0; padding: 0 4px 8px; }
 .sidebar footer { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
 .sidebar-toggle { margin-left: auto; }
+.sidebar-search { width: 100%; min-width: 0; font-size: 0.8125rem; }
+.sidebar-search-empty { margin: 0 4px; color: var(--muted); font-size: 0.8125rem; }
+.session-menu-trigger { display: grid; place-items: center; flex: none; width: 26px; height: 26px; margin-right: 3px; padding: 0; color: var(--muted); border: 0; border-radius: var(--radius-xs); background: transparent; }
+.session-menu-trigger:is(:hover, :focus-visible, [aria-expanded=true]) { color: var(--text); background: var(--surface); }
+.session-star { flex: none; color: var(--accent); fill: currentColor; }
+.desktop-sidebar[data-compact] :is(.session-menu-trigger, .session-star) { display: none; }
 .project-initials, .compact-more { display: none; }
 /* A compact sidebar remains a navigation rail, never a hidden drawer: narrow windows collapse
    to it automatically and its toggle still expands the full sidebar in place. */
@@ -240,6 +248,10 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .toolbar-title { flex: 1; min-width: 120px; }
 .toolbar-title small { display: block; margin-bottom: 2px; }
 .toolbar-title h1 { margin: 0; }
+/* A long, scaled title must not push the conversation actions below a short window. */
+@media (max-height: 640px) {
+	.toolbar-title { max-height: 25dvh; overflow-y: auto; overflow-wrap: anywhere; }
+}
 .conversation { flex: 1; overflow: auto; min-height: 80px; overscroll-behavior: contain; padding: 8px max(24px, calc((100% - 800px)/2)); overflow-anchor: none; scrollbar-gutter: stable; }
 .message { padding: 20px 0; min-width: 0; }
 .role-label { font-size: 0.75rem; font-weight: 600; display: block; margin-bottom: 8px; color: var(--muted); }
@@ -502,7 +514,9 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .select-trigger { flex: 1 1 auto; justify-content: flex-start; gap: 8px; }
 .select-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .select-trigger > svg:last-child { margin-left: auto; flex-shrink: 0; }
-.select-menu { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 30; margin: 0; padding: 5px; list-style: none; min-width: 240px; max-height: 40dvh; overflow: auto; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--card); box-shadow: var(--shadow-soft); }
+/* Select.tsx places the menu in viewport coordinates (left/top or bottom/width/max-height) before
+   paint, flipping and clamping it inside the window; `min-width` only sets its natural width. */
+.select-menu { position: fixed; z-index: 30; margin: 0; padding: 5px; list-style: none; min-width: 240px; overflow: auto; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--card); box-shadow: var(--shadow-soft); }
 .select-option { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; min-height: 30px; padding: 6px 9px; border: 0; border-radius: var(--radius-xs); background: transparent; text-align: left; white-space: normal; }
 .select-option:hover:not(:disabled) { background: var(--surface); }
 .select-option[aria-selected="true"] { background: var(--accent-soft); color: var(--text); font-weight: 600; }
@@ -515,16 +529,18 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .model-defaults-section :is(h3, p, label, .actions) { margin: 0; }
 .model-defaults-field { display: grid; gap: 6px; min-width: 0; }
 .model-defaults-field :is(input, textarea, .select) { width: 100%; min-width: 0; }
-.model-defaults-field .select-menu { inset: calc(100% + 6px) 0 auto; min-width: 0; }
+.model-defaults-field .select-menu { min-width: 0; }
 .model-defaults-list { font-family: var(--mono); resize: vertical; }
 .model-defaults-source, .model-defaults-field small { font-size: 0.8125rem; }
 .model-defaults-source-label { font-weight: 600; margin-right: 0.5rem; }
 .model-defaults-invalid { color: var(--error); }
-.model-search { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding-left: 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--surface-2); }
+.model-search { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding-left: 12px; border: 1px solid var(--input-border); border-radius: var(--radius-sm); background: var(--surface-2); }
 .model-search > svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted); }
 /* A placeholder (or an unfocused query) too long for a narrow field ends with an ellipsis, not a cut word. */
 .model-search input { border: 0; background: transparent; padding-left: 0; text-overflow: ellipsis; }
+/* The wrapper is the visible field, so it carries the focus ring the borderless input gives up. */
 .model-search input:focus-visible { border-color: transparent; box-shadow: none; outline: none; }
+.model-search:focus-within { border-color: var(--accent); box-shadow: var(--ring); }
 .model-result-list { display: flex; flex-direction: column; gap: 6px; max-height: 44dvh; overflow: auto; margin: 0 0 12px; padding: 4px; list-style: none; }
 .model-result-list li { min-width: 0; }
 .model-result-row { display: flex; min-width: 0; }
@@ -632,9 +648,9 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .theme-option[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .font-size-control { display: flex; align-items: center; gap: 6px; }
 .font-size-control .button { width: 32px; height: 32px; min-height: 0; padding: 0; font-size: 1rem; }
-/* A field, not a button: it still carries no accent outline, only its own surface.
+/* A field, not a button: it carries the field edge, not an accent outline.
    `--surface-2` sits within a rounding error of the dialog card, so this uses `--surface`. */
-.font-size-input { width: 4.5em; height: 32px; padding: 0 6px; border: 1px solid transparent; border-radius: var(--radius-xs); background: var(--surface); color: var(--text); text-align: center; font: inherit; }
+.font-size-input { width: 4.5em; height: 32px; padding: 0 6px; border: 1px solid var(--input-border); border-radius: var(--radius-xs); background: var(--surface); color: var(--text); text-align: center; font: inherit; }
 .font-size-input:focus-visible { outline: var(--ring); outline-offset: 1px; }
 .font-size-unit { color: var(--muted); font-size: 0.75rem; }
 .theme-swatch { width: 16px; height: 16px; flex: none; border-radius: var(--radius-pill); border: 1px solid var(--border-soft); }

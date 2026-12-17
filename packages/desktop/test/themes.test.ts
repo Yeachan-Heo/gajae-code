@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
 	DEFAULT_THEME_ID,
 	DESKTOP_THEMES,
@@ -9,6 +10,21 @@ import {
 	themeLabel,
 	writeThemePreference,
 } from "../src/themes";
+
+const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
+type Rgb = [number, number, number];
+const rgb = (hex: string): Rgb => [1, 3, 5].map(index => Number.parseInt(hex.slice(index, index + 2), 16) / 255) as Rgb;
+/** `color-mix(in srgb, a weight%, b)`, as styles.css derives `--surface-2`. */
+const mix = (a: Rgb, b: Rgb, weight: number): Rgb => a.map((channel, index) => channel * weight + b[index]! * (1 - weight)) as Rgb;
+const luminance = (color: Rgb) => {
+	const [r, g, b] = color.map(channel => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
+	return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+};
+const contrast = (a: Rgb, b: Rgb) => {
+	const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+	return (light! + 0.05) / (dark! + 0.05);
+};
 
 const stored = new Map<string, string>();
 const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -75,5 +91,49 @@ describe("desktop themes", () => {
 		});
 		expect(writeThemePreference("blue-crab")).toBe(false);
 		expect(readThemePreference()).toBe(DEFAULT_THEME_ID);
+	});
+	test("field edges reach 3:1 and muted and error ink 4.5:1 on every surface of every theme", () => {
+		const failures: string[] = [];
+		for (const id of THEME_IDS) {
+			const palette = DESKTOP_THEMES[id];
+			// Every background a field, hovered row or card text can sit on, including the 62% field fill.
+			const surfaces: Record<string, Rgb> = {
+				bg: rgb(palette.bg),
+				sidebar: rgb(palette.sidebar),
+				card: rgb(palette.card),
+				surface: rgb(palette.surface),
+				"surface-2": mix(rgb(palette.surface), rgb(palette.bg), 0.62),
+			};
+			for (const [name, background] of Object.entries(surfaces)) {
+				for (const [token, minimum] of [
+					["inputBorder", 3],
+					["muted", 4.5],
+					["error", 4.5],
+				] as const) {
+					const ratio = contrast(rgb(palette[token]), background);
+					if (ratio < minimum) failures.push(`${id} ${token} on ${name}: ${ratio.toFixed(2)}`);
+				}
+			}
+		}
+		expect(failures).toEqual([]);
+	});
+
+	test("fields draw the input border, the model search shows focus, and the fallback matches red-claw", () => {
+		const fields = /\ninput, textarea, select \{[^}]*\}/u.exec(styles)?.[0];
+		expect(fields).toContain("border: 1px solid var(--input-border);");
+		expect(styles).toMatch(/\.model-search \{[^}]*border: 1px solid var\(--input-border\);/u);
+		expect(styles).toMatch(/\.model-search:focus-within \{ border-color: var\(--accent\); box-shadow: var\(--ring\); \}/u);
+		const fallback = /:root \{[^}]*\}/u.exec(styles)![0];
+		const red = DESKTOP_THEMES["red-claw"];
+		for (const [property, value] of [
+			["--bg", red.bg],
+			["--card", red.card],
+			["--surface", red.surface],
+			["--input-border", red.inputBorder],
+			["--muted", red.muted],
+			["--error", red.error],
+		]) {
+			expect(fallback).toContain(`${property}: ${value};`);
+		}
 	});
 });

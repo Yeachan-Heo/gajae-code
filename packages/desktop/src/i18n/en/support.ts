@@ -142,5 +142,16 @@ export const support = {
 	"support.recoveryStoreBlocked": "The recovery store is blocked.",
 	"support.recoveryStoreSaveFailed": "Saving the recovery record failed.",
 	"support.desktopOnly": "The desktop app is required to connect.",
+	"support.hostStartupFailedHint":
+		"Drafts and delivery recovery records are kept, and Try again never resends a message. If it keeps failing, quit and reopen Gajae Code.",
+	"support.hostStoppedHint":
+		"The host process stopped, and this window cannot start a new one. Quit and reopen Gajae Code to start the host again. Drafts and delivery recovery records are kept, and no message is resent automatically.",
+	"support.hostRetry": "Try again",
+	"support.hostCopyDetails": "Copy details",
+	"support.hostDetailsCopied": "Details copied.",
+	"support.hostDetailsCopyFailed": "Could not copy the details. Select the error text to copy it by hand.",
+	"support.hostFailureDetails": "Gajae Code host connection failure\nState: {state}\nError: {error}",
+	"support.hostFailureStateStopped": "Host process stopped",
+	"support.hostFailureStateStartup": "Startup connection failed",
 	"support.secureExternalUrl": "Only a secure HTTPS URL can be opened.",
 } as const;
