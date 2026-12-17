@@ -520,7 +520,14 @@ export async function openLifecycleSessionManager(
 				// Ephemeral sessions keep transcripts in memory only
 				sessionManager = SessionManager.inMemory(cwd);
 			} else {
-				sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				sessionManager = await createSessionManager(
+					parsed,
+					cwd,
+					lifecycleSettings,
+					ownership.surface,
+					undefined,
+					request.spawnProvenance === undefined ? undefined : { spawnProvenance: request.spawnProvenance },
+				);
 			}
 		} else {
 			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);

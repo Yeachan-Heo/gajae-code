@@ -2534,7 +2534,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showSessionObserver(tab?: HubTab, id?: string): void {
-		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
+		void this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
 	}
 
 	showSessionsDashboard(): void {

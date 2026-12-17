@@ -1,0 +1,408 @@
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@gajae-code/utils";
+import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { TreeSelectorComponent } from "../src/modes/components/tree-selector";
+import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
+import { initTheme } from "../src/modes/theme/theme";
+import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
+import {
+	isSpawnRelationV1,
+	readSubsessionLinks,
+	SPAWN_RELATION_VERSION,
+	type SpawnRelationV1,
+	SUBSESSION_LINK_CUSTOM_TYPE,
+} from "../src/sdk/subsession-relation";
+import {
+	type SubsessionChild,
+	type SubsessionParentAuthority,
+	SubsessionService,
+	type SubsessionTurn,
+} from "../src/sdk/subsession-service";
+import { SessionManager, type SessionTreeNode } from "../src/session/session-manager";
+
+beforeAll(() => initTheme());
+
+function relation(overrides: Partial<SpawnRelationV1> & { childSessionId: string }): SpawnRelationV1 {
+	return {
+		version: SPAWN_RELATION_VERSION,
+		relationId: `relation-${overrides.childSessionId}`,
+		parentSessionId: "parent-session",
+		rootSessionId: "parent-session",
+		label: `Child ${overrides.childSessionId}`,
+		createdAt: 1_000,
+		workspace: {
+			cwd: `/workspace/${overrides.childSessionId}`,
+			worktreeRoot: null,
+		},
+		...overrides,
+	};
+}
+
+function childFor(sessionId: string, relationValue?: SpawnRelationV1): SubsessionChild {
+	const initialTurn: SubsessionTurn = Object.freeze({
+		clientRef: `${sessionId}-seed`,
+		commandId: `${sessionId}-command`,
+		turnId: `${sessionId}-turn`,
+	});
+	return {
+		sessionId,
+		cwd: `/workspace/${sessionId}`,
+		transcriptRef: `session:${sessionId}`,
+		initialTurn,
+		...(relationValue === undefined ? {} : { relation: relationValue }),
+		prompt: async (_, clientRef) => ({ clientRef, commandId: `${clientRef}-command`, turnId: `${clientRef}-turn` }),
+		steer: async () => "queued",
+		result: async () => ({ status: "in_flight" }),
+		read: async () => ({ entries: [], truncated: false, retentionGap: false }),
+		subscribe: () => () => {},
+		cancelTurn: async () => "cancelled",
+		close: async () => "closed",
+	};
+}
+
+function sessionFile(id: string, messages: string[]): string {
+	return `${[
+		JSON.stringify({ type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00.000Z" }),
+		...messages,
+	].join("\n")}\n`;
+}
+
+function messageRecord(id: string, text: string): string {
+	return JSON.stringify({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2025-01-01T00:00:01.000Z",
+		message: { role: "user", content: text, timestamp: 1 },
+	});
+}
+
+function treeNode(id: string): SessionTreeNode {
+	return {
+		entry: {
+			type: "message",
+			id,
+			parentId: null,
+			timestamp: "2025-01-01T00:00:00Z",
+			message: { role: "user", content: id } as never,
+		},
+		children: [],
+	};
+}
+
+describe("durable subsession graph and recovery", () => {
+	test("reads valid deduplicated parent links in creation order", () => {
+		const older = relation({ childSessionId: "older", createdAt: 10, relationId: "same" });
+		const newer = relation({ childSessionId: "newer", createdAt: 20, relationId: "newer" });
+		const entries = [
+			{ type: "custom", customType: SUBSESSION_LINK_CUSTOM_TYPE, data: newer },
+			{ type: "custom", customType: SUBSESSION_LINK_CUSTOM_TYPE, data: older },
+			{ type: "custom", customType: SUBSESSION_LINK_CUSTOM_TYPE, data: older },
+			{
+				type: "custom",
+				customType: SUBSESSION_LINK_CUSTOM_TYPE,
+				data: { ...newer, workspace: { cwd: "relative" } },
+			},
+		];
+		expect(readSubsessionLinks(entries).map(item => item.childSessionId)).toEqual(["older", "newer"]);
+		expect(isSpawnRelationV1(older)).toBe(true);
+		expect(isSpawnRelationV1({ ...older, version: 2 })).toBe(false);
+	});
+
+	test("writes child provenance into the fresh session header and metadata projection", async () => {
+		using temp = TempDir.createSync("@gjc-spawn-provenance-");
+		const provenance = relation({
+			childSessionId: "child-header",
+			workspace: {
+				cwd: "/workspace/child-header",
+				worktreeRoot: "/workspace/child-header",
+				worktree: {
+					path: "/workspace/child-header",
+					name: "task-a",
+					branch: "task-a",
+					created: true,
+					reused: false,
+				},
+			},
+		});
+		const manager = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(temp.path()),
+			undefined,
+			undefined,
+			{ spawnProvenance: provenance },
+		);
+		const file = manager.getSessionFile();
+		expect(file).toBeDefined();
+		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		manager.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, provenance);
+		manager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "ready" }],
+			timestamp: 2,
+		} as never);
+		await manager.flush();
+		const records = (await Bun.file(file!).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		expect(records[0]?.spawnProvenance).toEqual(provenance);
+		expect(records.some(record => record.customType === SUBSESSION_LINK_CUSTOM_TYPE)).toBe(true);
+		const metadata = await readSessionMetadata([file!]);
+		expect(metadata[0]?.spawnProvenance).toEqual(provenance);
+	});
+
+	test("records the parent transcript link after spawn and forwards explicit worktree metadata", async () => {
+		using temp = TempDir.createSync("@gjc-subsession-link-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "sessions")),
+		);
+		const provenance = relation({
+			childSessionId: "live-child",
+			label: "Worktree child",
+			spawningToolCallId: "tool-1",
+			workspace: {
+				cwd: "/workspace/live-child",
+				worktreeRoot: "/workspace/live-child",
+				worktree: {
+					path: "/workspace/live-child",
+					name: "task-a",
+					branch: "task-a",
+					created: true,
+					reused: false,
+				},
+			},
+		});
+		const requests: unknown[] = [];
+		const authority: SubsessionParentAuthority = {
+			async spawn(input) {
+				requests.push(input);
+				return childFor("live-child", provenance);
+			},
+		};
+		const service = new SubsessionService(
+			authority,
+			{ connect: async () => {}, assertCurrent: () => {}, close: async () => {} },
+			{ sessionManager: parent, allowPersistedChildren: true },
+		);
+		try {
+			const receipt = await service.spawn({
+				requestKey: "call-1",
+				prompt: "start",
+				label: "Worktree child",
+				worktree: { name: "task-a" },
+				spawningToolCallId: "tool-1",
+			});
+			expect(receipt.sessionId).toBe("live-child");
+			expect(requests).toEqual([
+				{
+					requestKey: "call-1",
+					prompt: "start",
+					label: "Worktree child",
+					worktree: { name: "task-a" },
+					spawningToolCallId: "tool-1",
+				},
+			]);
+			expect(readSubsessionLinks(parent.getEntries()).map(link => link.relationId)).toEqual([provenance.relationId]);
+			expect(service.knownChildLinks()).toEqual([
+				{
+					sessionId: "live-child",
+					label: "Worktree child",
+					cwd: "/workspace/live-child",
+					hostState: "open",
+					relation: provenance,
+				},
+			]);
+		} finally {
+			await service.dispose();
+		}
+	});
+
+	test("reconciles broker relations after restart into closed, offline and unavailable children", async () => {
+		using temp = TempDir.createSync("@gjc-subsession-reconcile-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const closedFile = path.join(temp.path(), "closed.jsonl");
+		const offlineFile = path.join(temp.path(), "offline.jsonl");
+		await Bun.write(closedFile, sessionFile("closed-child", [messageRecord("m1", "closed history")]));
+		await Bun.write(offlineFile, sessionFile("offline-child", [messageRecord("m2", "offline history")]));
+		const closedRelation = relation({
+			childSessionId: "closed-child",
+			label: "Closed child",
+			createdAt: 100,
+			workspace: {
+				cwd: "/workspace/closed",
+				worktreeRoot: "/workspace/closed",
+				worktree: { path: "/workspace/closed", name: "task-closed", branch: "task-closed" },
+			},
+		});
+		const offlineRelation = relation({
+			childSessionId: "offline-child",
+			label: "Offline child",
+			createdAt: 200,
+			workspace: { cwd: "/workspace/offline", worktreeRoot: null },
+		});
+		const unavailableRelation = relation({
+			childSessionId: "unavailable-child",
+			label: "Deleted child",
+			createdAt: 300,
+			workspace: { cwd: "/workspace/missing", worktreeRoot: null },
+		});
+		let relationCalls = 0;
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => {
+					relationCalls++;
+					return {
+						ok: true,
+						result: {
+							relations: [
+								{ relation: closedRelation, closeState: "closed" },
+								{ relation: offlineRelation, closeState: "active" },
+								{ relation: unavailableRelation, closeState: "uncertain" },
+							],
+						},
+					};
+				},
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const list = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockImplementation(async cwd => {
+			if (cwd === "/workspace/closed") return [{ id: "closed-child", path: closedFile }] as never;
+			if (cwd === "/workspace/offline") return [{ id: "offline-child", path: offlineFile }] as never;
+			return [];
+		});
+		try {
+			const retained = await service.loadRetainedChildren();
+			expect(relationCalls).toBe(1);
+			expect(retained).toEqual([
+				{
+					sessionId: "closed-child",
+					label: "Closed child",
+					cwd: "/workspace/closed",
+					hostState: "closed",
+					relation: closedRelation,
+					sessionFile: closedFile,
+				},
+				{
+					sessionId: "offline-child",
+					label: "Offline child",
+					cwd: "/workspace/offline",
+					hostState: "offline",
+					relation: offlineRelation,
+					sessionFile: offlineFile,
+				},
+				{
+					sessionId: "unavailable-child",
+					label: "Deleted child",
+					cwd: "/workspace/missing",
+					hostState: "unavailable",
+					relation: unavailableRelation,
+				},
+			]);
+			expect(service.knownChildLinks().map(child => [child.sessionId, child.hostState])).toEqual([
+				["closed-child", "closed"],
+				["offline-child", "offline"],
+				["unavailable-child", "unavailable"],
+			]);
+			expect(readSubsessionLinks(parent.getEntries()).map(link => link.childSessionId)).toEqual([
+				"closed-child",
+				"offline-child",
+				"unavailable-child",
+			]);
+			await service.loadRetainedChildren();
+			expect(readSubsessionLinks(parent.getEntries())).toHaveLength(3);
+			expect(service.retainedRoster()).toHaveLength(3);
+		} finally {
+			list.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("tree selector toggles to the child graph and opens a retained child by session id", () => {
+		const selected: string[] = [];
+		const onSelect = (sessionId: string) => selected.push(sessionId);
+		const child = relation({
+			childSessionId: "worktree-child",
+			label: "Cross worktree child",
+			workspace: {
+				cwd: "/workspace/worktree-child",
+				worktreeRoot: "/workspace/worktree-child",
+				worktree: { path: "/workspace/worktree-child", name: "task-graph", branch: "task-graph" },
+			},
+		});
+		const selector = new TreeSelectorComponent(
+			[treeNode("entry-a")],
+			"entry-a",
+			40,
+			() => {},
+			() => {},
+			undefined,
+			"default",
+			{
+				children: [
+					{
+						sessionId: "worktree-child",
+						label: "Cross worktree child",
+						cwd: "/workspace/worktree-child",
+						hostState: "offline",
+						relation: child,
+						sessionFile: "/tmp/does-not-matter.jsonl",
+					},
+					{
+						sessionId: "deleted-child",
+						label: "Deleted child",
+						cwd: "/workspace/deleted",
+						hostState: "unavailable",
+					},
+				],
+				onSelect: onSelect,
+			},
+		);
+		selector.handleInput("\t");
+		const rendered = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(rendered).toContain("Cross worktree child (worktree-child)");
+		expect(rendered).toContain("worktree task-graph (task-graph)");
+		expect(rendered).toContain("deleted-child");
+		expect(rendered).toContain("(1/2)");
+		selector.handleInput("\n");
+		expect(selected).toEqual(["worktree-child"]);
+		selector.handleInput("\x1b");
+		expect(selected).toEqual(["worktree-child"]);
+	});
+
+	test("hub overlay opens a retained transcript read-only and handles an incomplete trailing record", async () => {
+		using temp = TempDir.createSync("@gjc-retained-overlay-");
+		const file = path.join(temp.path(), "retained.jsonl");
+		await Bun.write(
+			file,
+			`${sessionFile("retained-child", [messageRecord("m1", "retained history")])}{"type":"message","id":"partial"`,
+		);
+		const retained = {
+			sessionId: "retained-child",
+			label: "Offline retained child",
+			cwd: "/workspace/retained",
+			hostState: "offline" as const,
+			relation: relation({ childSessionId: "retained-child" }),
+			sessionFile: file,
+		};
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], { hosted: () => [retained] });
+		const view = () => Bun.stripANSI(overlay.render(100).join("\n"));
+		expect(view()).toContain("retained history");
+		expect(view()).toContain("Offline retained child");
+		expect(view()).toContain("[GJC]");
+		expect(view()).not.toContain("partial");
+		overlay.handleInput("i");
+		expect(view()).not.toContain("Prompt");
+	});
+});

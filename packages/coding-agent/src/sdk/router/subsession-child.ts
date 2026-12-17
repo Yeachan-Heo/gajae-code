@@ -3,6 +3,7 @@ import type { AgentEvent } from "@gajae-code/agent-core";
 import type { SpawnHostRegistration } from "../broker/endpoint-authority";
 import { SdkClientError } from "../client/client";
 import type { PersistentParentBrokerConnection } from "../lifecycle/parent-connection";
+import { isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 import {
 	type SubsessionChild,
 	SubsessionError,
@@ -93,7 +94,13 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 		try {
 			spawned = result(
 				await this.connection.spawn(
-					{ task: input.prompt, cwd: input.cwd ?? this.cwd },
+					{
+						task: input.prompt,
+						cwd: input.cwd ?? this.cwd,
+						...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+						...(input.label === undefined ? {} : { label: input.label }),
+						...(input.spawningToolCallId === undefined ? {} : { toolCallId: input.spawningToolCallId }),
+					},
 					input.requestKey,
 					60_000,
 					signal,
@@ -105,6 +112,14 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			throw error;
 		}
 		const sessionId = string(spawned.sessionId);
+		if (spawned.relation !== undefined && !isSpawnRelationV1(spawned.relation))
+			throw new SubsessionError("unavailable", "Child relation correlation mismatch.");
+		const relation =
+			spawned.relation === undefined
+				? undefined
+				: isSpawnRelationV1(spawned.relation)
+					? spawned.relation
+					: undefined;
 		const seed = record(spawned.seed);
 		const initialTurn = {
 			clientRef: string(seed.clientRef),
@@ -122,6 +137,7 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 				cwd,
 				transcriptRef: `session:${sessionId}`,
 				initialTurn,
+				...(relation === undefined ? {} : { relation }),
 				prompt: async () => unavailable(),
 				steer: async () => unavailable(),
 				result: async () => unavailable(),
@@ -155,7 +171,7 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			this.connection.assertCurrent();
 			const attachment = this.router.pinnedAttachment(pin);
 			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
-			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
+			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn, relation);
 		} catch {
 			return lifecycleChild(cwd);
 		}
@@ -210,6 +226,7 @@ class RouterSubsessionChild implements SubsessionChild {
 		readonly attachment: SessionAttachment,
 		readonly pin: SpawnHostRegistration,
 		readonly initialTurn: SubsessionTurn,
+		readonly relation?: SpawnRelationV1,
 	) {
 		this.sessionId = pin.sessionId;
 		this.cwd = pin.cwd;

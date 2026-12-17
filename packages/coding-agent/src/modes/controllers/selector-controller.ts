@@ -118,6 +118,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 }
 
 import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
+import { readSubsessionLinks } from "../../sdk/subsession-relation";
 import {
 	filterAutoImportOAuthCredentials,
 	formatDiscoverySummary,
@@ -2301,8 +2302,18 @@ export class SelectorController {
 	showTreeSelector(): void {
 		const tree = getTreeForInternalRead(this.ctx.sessionManager);
 		const realLeafId = this.ctx.sessionManager.getLeafId();
+		const service = sessionSubsessions(this.ctx.session);
+		const children =
+			service?.knownChildLinks() ??
+			readSubsessionLinks(this.ctx.sessionManager.getEntries()).map(relation => ({
+				sessionId: relation.childSessionId,
+				label: relation.label ?? "Hosted session",
+				cwd: relation.workspace.cwd,
+				hostState: "offline" as const,
+				relation,
+			}));
 
-		if (tree.length === 0) {
+		if (tree.length === 0 && children.length === 0) {
 			this.ctx.showStatus("No entries in session");
 			return;
 		}
@@ -2428,6 +2439,13 @@ export class SelectorController {
 					this.ctx.ui.requestRender();
 				},
 				settings.get("treeFilterMode"),
+				{
+					children,
+					onSelect: sessionId => {
+						done();
+						this.ctx.showSessionObserver("Sessions", sessionId);
+					},
+				},
 			);
 			return { component: selector, focus: selector };
 		});
@@ -3428,13 +3446,20 @@ export class SelectorController {
 		});
 	}
 
-	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab, id?: string): void {
+	async showSessionObserver(
+		registry: SessionObserverRegistry,
+		jobs?: JobsObserver,
+		initial?: HubTab,
+		id?: string,
+	): Promise<void> {
 		const parent = this.ctx.session;
 		const service = sessionSubsessions(parent);
-		const hosted = () =>
-			this.ctx.session === parent && !parent.isDisposed && service === sessionSubsessions(parent)
-				? (service?.focusRoster() ?? [])
-				: [];
+		if (service) await service.loadRetainedChildren().catch(() => undefined);
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		const hosted = () => {
+			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
+			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? [])];
+		};
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		let cleanup: (() => void) | undefined;
 		let overlayHandle: OverlayHandle | undefined;

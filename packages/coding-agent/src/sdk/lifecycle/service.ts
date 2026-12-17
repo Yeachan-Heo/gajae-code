@@ -30,6 +30,7 @@ import {
 	sessionListSavedSessionRecap,
 	traverseSessionList,
 } from "../session-list";
+import type { SpawnRelationV1 } from "../subsession-relation";
 
 export type { SessionBindingAuthority, SessionEndpointAuthority } from "../session-authority";
 
@@ -286,6 +287,7 @@ export interface SessionLifecycleListEntry {
 	readonly locator?: { readonly cwd: string; readonly worktreeRoot: string | null; readonly stateRoot: string };
 	readonly role?: "master";
 	readonly spawnedBy?: { readonly masterSessionId: string };
+	readonly spawnRelation?: SpawnRelationV1;
 }
 
 export interface SessionLifecycleListResult {
@@ -969,6 +971,7 @@ function listResult(value: unknown): SessionLifecycleListResult | undefined {
 			locator?: { cwd: string; worktreeRoot: string | null; stateRoot: string };
 			role?: "master";
 			spawnedBy?: { masterSessionId: string };
+			spawnRelation?: SpawnRelationV1;
 		} = { sessionId: entry.sessionId, ...sessionEndpointProjection(entry), ...sessionOwnershipV1(entry) };
 		if (typeof entry.live === "boolean") item.live = entry.live;
 		if (typeof entry.terminalUncertain === "boolean") item.terminalUncertain = entry.terminalUncertain;
@@ -1033,6 +1036,7 @@ function scopedSearchRows(sessions: readonly SessionLifecycleListEntry[]): SdkSe
 				...(session.endpointGeneration === undefined ? {} : { endpointGeneration: session.endpointGeneration }),
 				...(session.role === undefined ? {} : { role: session.role }),
 				...(session.spawnedBy === undefined ? {} : { spawnedBy: session.spawnedBy }),
+				...(session.spawnRelation === undefined ? {} : { spawnRelation: session.spawnRelation }),
 			}),
 		);
 	}

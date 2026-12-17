@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { cloneSpawnRelation, isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 import { canonicalJson } from "./canonical-json";
 
 /** Nested hosted enrollment is disabled; the enrolled top-level parent is the root. */
@@ -155,6 +156,8 @@ export type SpawnAuthorityV1 = {
 	 */
 	endpointStateRootIdentity?: string;
 	closeState: SpawnAuthorityCloseState;
+	/** Durable parent→child relation, committed before seed delivery. */
+	relation?: SpawnRelationV1;
 	orphanedAt?: number;
 	orphanRecoveredAt?: number;
 	closeRequestedAt?: number;
@@ -317,6 +320,7 @@ const AUTHORITY_KEYS = new Set([
 	"endpointStateRoot",
 	"endpointStateRootIdentity",
 	"closeState",
+	"relation",
 	"orphanedAt",
 	"orphanRecoveredAt",
 	"closeRequestedAt",
@@ -465,6 +469,11 @@ export function isSpawnAuthorityV1(value: unknown): value is SpawnAuthorityV1 {
 			(authority.pid !== undefined && authority.processIncarnation !== undefined)) &&
 		typeof authority.closeState === "string" &&
 		CLOSE_STATES.has(authority.closeState as SpawnAuthorityCloseState) &&
+		(authority.relation === undefined ||
+			(isSpawnRelationV1(authority.relation) &&
+				authority.ownerKind === "parent" &&
+				authority.relation.parentSessionId === authority.ownerSessionId &&
+				authority.relation.childSessionId === authority.childId)) &&
 		(authority.orphanedAt === undefined || isTimestamp(authority.orphanedAt)) &&
 		(authority.orphanRecoveredAt === undefined || isTimestamp(authority.orphanRecoveredAt)) &&
 		(authority.closeRequestedAt === undefined || isTimestamp(authority.closeRequestedAt)) &&
@@ -598,6 +607,7 @@ function cloneAuthority(authority: SpawnAuthorityV1 | undefined): SpawnAuthority
 		: {
 				...authority,
 				...(authority.stateFileProof === undefined ? {} : { stateFileProof: { ...authority.stateFileProof } }),
+				...(authority.relation === undefined ? {} : { relation: cloneSpawnRelation(authority.relation) }),
 			};
 }
 
@@ -773,6 +783,40 @@ export class SpawnAuthorityStore {
 
 	authority(lifecycleIdentity: string): SpawnAuthorityV1 | undefined {
 		return cloneAuthority(this.#authorities.get(lifecycleIdentity));
+	}
+
+	/** Durable parent projections, newest first, with unique relation identities. */
+	relationsForParent(
+		parentSessionId: string,
+	): readonly { relation: SpawnRelationV1; closeState: SpawnAuthorityCloseState }[] {
+		const byId = new Map<string, { relation: SpawnRelationV1; closeState: SpawnAuthorityCloseState }>();
+		for (const authority of this.#authorities.values()) {
+			const relation = authority.relation;
+			if (!relation || relation.parentSessionId !== parentSessionId) continue;
+			byId.set(relation.relationId, {
+				relation: cloneSpawnRelation(relation),
+				closeState: authority.closeState,
+			});
+		}
+		return [...byId.values()].sort((left, right) => right.relation.createdAt - left.relation.createdAt);
+	}
+
+	/** Unique durable relation per child session id; conflicting duplicates are omitted. */
+	spawnRelationsByChild(): ReadonlyMap<string, SpawnRelationV1> {
+		const relations = new Map<string, SpawnRelationV1>();
+		const conflicted = new Set<string>();
+		for (const authority of this.#authorities.values()) {
+			const relation = authority.relation;
+			if (!relation) continue;
+			const prior = relations.get(relation.childSessionId);
+			if (prior !== undefined && prior.relationId !== relation.relationId) {
+				conflicted.add(relation.childSessionId);
+				continue;
+			}
+			relations.set(relation.childSessionId, cloneSpawnRelation(relation));
+		}
+		for (const childId of conflicted) relations.delete(childId);
+		return relations;
 	}
 
 	/**

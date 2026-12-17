@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import type { Message, TextContent } from "@gajae-code/ai/core";
+import { isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 import {
 	CURRENT_SESSION_VERSION,
 	type HeaderPatchRecord,
@@ -19,6 +20,8 @@ export interface SessionMetadata {
 	starred: boolean;
 	/** Path to the parent session (if this session was forked). */
 	parentSessionPath?: string;
+	/** Durable hosted-child provenance carried by the child header. */
+	spawnProvenance?: SpawnRelationV1;
 	created: Date;
 	modified: Date;
 	messageCount: number;
@@ -317,6 +320,7 @@ export interface SessionListHeader {
 	starredPatchVersion?: 1;
 	starred?: boolean;
 	parentSession?: string;
+	spawnProvenance?: SpawnRelationV1;
 	timestamp?: string;
 }
 
@@ -339,6 +343,7 @@ function parseSessionListHeader(
 			starredPatchVersion: parsedHeader.starredPatchVersion === 1 ? 1 : starredPatchVersion,
 			starred: typeof parsedHeader.starred === "boolean" ? parsedHeader.starred : inlineStarred,
 			parentSession: typeof parsedHeader.parentSession === "string" ? parsedHeader.parentSession : undefined,
+			...(isSpawnRelationV1(parsedHeader.spawnProvenance) ? { spawnProvenance: parsedHeader.spawnProvenance } : {}),
 			timestamp: typeof parsedHeader.timestamp === "string" ? parsedHeader.timestamp : undefined,
 		};
 	}
@@ -411,6 +416,7 @@ async function collectSessionFromFile(
 			title: header.title ?? shortSummary,
 			starred: header.starred === true,
 			parentSessionPath: header.parentSession,
+			...(header.spawnProvenance === undefined ? {} : { spawnProvenance: header.spawnProvenance }),
 			created: new Date(header.timestamp ?? ""),
 			modified: stats.mtime,
 			messageCount,

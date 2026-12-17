@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -13,7 +13,7 @@ import { logger, resolveEquivalentPath, resolveExistingEquivalentPath } from "@g
 import packageJson from "../../../package.json" with { type: "json" };
 import { FileLockAcquireError, withFileLock } from "../../config/file-lock";
 import type { ModelProfileErrorDetails } from "../../config/model-profile-contract";
-import { planLaunchWorktree } from "../../gjc-runtime/launch-worktree";
+import { type GjcLaunchWorktreePlan, planLaunchWorktree } from "../../gjc-runtime/launch-worktree";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionOwnerHolderSummary } from "../../session/session-ownership";
@@ -49,6 +49,7 @@ import {
 	type SessionListSavedSessionRecap,
 	sessionListSavedSessionRecap,
 } from "../session-list";
+import { cloneSpawnRelation, SPAWN_RELATION_VERSION, type SpawnRelationV1 } from "../subsession-relation";
 import {
 	type BrokerExitMode,
 	type BrokerExitReason,
@@ -99,6 +100,7 @@ import {
 	isCanonicalSessionId,
 	type LifecycleFailureArtifact,
 	markLifecycleRequestReceived,
+	prepareBrokerLaunchWorktree,
 	prepareSpawnChildHostLaunch,
 	processIncarnationForBroker,
 	readSessionLifecycleFailure,
@@ -164,11 +166,13 @@ import {
 } from "./publication-liveness-watchdog";
 import { sdkInternalRuntimeImage } from "./runtime";
 import {
+	canonicalSessionCwd,
 	type IndexedSession,
 	isSessionAuthorityEligible,
 	SessionIndex,
 	type SessionList,
 	sessionIndexStartupLockOptions,
+	sessionWorktreeRoot,
 } from "./session-index";
 import {
 	type ResolvedScopeV1,
@@ -193,6 +197,7 @@ import {
 import { createSpawnSubstrateProvider } from "./spawn-substrate";
 import type { BrokerTaskArtifactOwnerRetirementDisposition } from "./task-artifact-owner-validation";
 import { BrokerTransport } from "./transport";
+import { worktreeOccupant } from "./worktree-occupancy";
 
 export interface BrokerSettings {
 	agentDir: string;
@@ -642,7 +647,52 @@ type SpawnAdmissionInput = {
 	managedAttempt?: ManagedAttemptRef;
 	managedBinding?: ManagedDomainBinding;
 	managedNativeVector?: string;
+	label?: string;
+	spawningToolCallId?: string;
+	worktreePlan?: GjcLaunchWorktreePlan;
+	worktreeName?: string;
+	worktreeReceipt?: { created: boolean; reused: boolean; branch?: string };
 };
+
+function spawnRelationId(lifecycleIdentity: string): string {
+	return createHash("sha256").update("gjc-spawn-relation-v1\0").update(lifecycleIdentity).digest("hex").slice(0, 32);
+}
+
+function parentWorktreePlan(
+	input: Record<string, unknown>,
+	cwd: string,
+): { plan: GjcLaunchWorktreePlan; name?: string } | undefined | BrokerResponse {
+	const value = input.worktree;
+	if (value === undefined || value === false) return undefined;
+	let name: string | undefined;
+	if (value === true) {
+		// anonymous detached worktree
+	} else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+		const record = value as Record<string, unknown>;
+		if (!Object.keys(record).every(key => key === "name"))
+			return error("invalid_input", "worktree accepts only { name? }.");
+		if (record.name !== undefined) {
+			if (typeof record.name !== "string" || record.name.trim().length === 0 || record.name.length > 256)
+				return error("invalid_input", "worktree.name must be a nonempty name of at most 256 characters.");
+			name = record.name.trim();
+		}
+	} else {
+		return error("invalid_input", "worktree must be a boolean or { name? }.");
+	}
+	try {
+		const planned = planLaunchWorktree(
+			cwd,
+			name === undefined ? { enabled: true, detached: true, name: null } : { enabled: true, detached: false, name },
+		);
+		if (!planned.enabled) return error("invalid_input", "Lifecycle worktree target is invalid.");
+		return { plan: planned, ...(name === undefined ? {} : { name }) };
+	} catch (caught) {
+		return error(
+			"invalid_input",
+			`Unable to plan lifecycle worktree: ${caught instanceof Error ? caught.message : String(caught)}`,
+		);
+	}
+}
 
 function parseSpawnInput(
 	input: Record<string, unknown>,
@@ -2211,12 +2261,19 @@ export class Broker {
 		if (
 			!idempotencyKey ||
 			idempotencyKey.length > MAX_SPAWN_IDEMPOTENCY_KEY_LENGTH ||
-			Object.keys(input).some(key => !["task", "cwd"].includes(key)) ||
+			Object.keys(input).some(key => !["task", "cwd", "worktree", "label", "toolCallId"].includes(key)) ||
 			typeof input.task !== "string" ||
 			input.task.length === 0 ||
 			input.task.length > 1_000_000 ||
 			typeof input.cwd !== "string" ||
-			!path.isAbsolute(input.cwd)
+			!path.isAbsolute(input.cwd) ||
+			(input.label !== undefined &&
+				(typeof input.label !== "string" || input.label.trim().length === 0 || input.label.length > 256)) ||
+			(input.toolCallId !== undefined &&
+				(typeof input.toolCallId !== "string" ||
+					input.toolCallId.length === 0 ||
+					input.toolCallId.length > 256 ||
+					/[\r\n\t]/.test(input.toolCallId)))
 		)
 			return error(
 				"invalid_input",
@@ -2242,18 +2299,34 @@ export class Broker {
 			"subsession.spawn",
 			`${parent.lease.host.ownerSessionId}:${idempotencyKey}`,
 		);
+		const worktree = parentWorktreePlan(input, input.cwd);
+		if (worktree !== undefined && "ok" in worktree) return worktree;
+		const effectiveCwd = worktree?.plan ? path.resolve(worktree.plan.worktreePath) : input.cwd;
+		if (worktree?.plan && !this.#spawnAuthority?.claim(lifecycleIdentity)) {
+			const occupant = worktreeOccupant(this.index.listSessions().sessions, worktree.plan.worktreePath);
+			if (occupant)
+				return error(
+					"worktree_in_use",
+					`The requested worktree is already held by session ${occupant}. Choose another worktree name or stop that session.`,
+				);
+		}
 		const active = this.#spawnInFlight.get(lifecycleIdentity);
 		if (active) return error("spawn_in_progress", "subsession.spawn is already in progress");
 		const completion = Promise.withResolvers<BrokerResponse>();
 		const inFlight: SpawnInFlight = { completion: completion.promise, resolve: completion.resolve };
 		const admission: SpawnAdmissionInput = {
 			task: input.task,
-			cwd: input.cwd,
+			cwd: effectiveCwd,
 			masterCapability: "",
 			ownerSessionId: parent.lease.host.ownerSessionId,
 			attestationEpoch: parent.lease.epoch,
 			modelId: parent.context.modelId,
 			parent,
+			...(typeof input.label === "string" ? { label: input.label } : {}),
+			...(typeof input.toolCallId === "string" ? { spawningToolCallId: input.toolCallId } : {}),
+			...(worktree?.plan === undefined
+				? {}
+				: { worktreePlan: worktree.plan, ...(worktree.name === undefined ? {} : { worktreeName: worktree.name }) }),
 		};
 		this.#spawnInFlight.set(lifecycleIdentity, inFlight);
 		let owner = false;
@@ -3211,6 +3284,8 @@ export class Broker {
 			claimId: claim.claimId,
 			...(claim.childId === undefined ? {} : { sessionId: claim.childId }),
 			...(authorityRecord === undefined ? {} : { substrateKind: authorityRecord.substrateKind }),
+			...(authorityRecord?.relation === undefined ? {} : { relation: cloneSpawnRelation(authorityRecord.relation) }),
+			...(authorityRecord?.endpointCwd === undefined ? {} : { cwd: authorityRecord.endpointCwd }),
 			...(seed === undefined
 				? {}
 				: {
@@ -3312,11 +3387,87 @@ export class Broker {
 		let contextInstallationPending = false;
 		try {
 			if (current.state === "prepared") {
+				if (admission.worktreePlan) {
+					const occupant = worktreeOccupant(
+						this.index.listSessions().sessions,
+						admission.worktreePlan.worktreePath,
+					);
+					if (occupant)
+						return error(
+							"worktree_in_use",
+							`The requested worktree is already held by session ${occupant}. Choose another worktree name or stop that session.`,
+						);
+					try {
+						const prepared = await prepareBrokerLaunchWorktree(admission.worktreePlan, {
+							signal: admission.parent?.lease.signal,
+							deadlineAt: Date.now() + 60_000,
+						});
+						if (
+							!prepared.enabled ||
+							path.resolve(prepared.cwd) !== path.resolve(admission.worktreePlan.worktreePath)
+						)
+							throw new Error("Lifecycle worktree preparation did not preserve the durable worktree identity.");
+						admission.worktreeReceipt = {
+							created: prepared.created,
+							reused: prepared.reused,
+							...(prepared.branch ? { branch: prepared.branch } : {}),
+						};
+					} catch (caught) {
+						if ((caught as { code?: string }).code === "worktree_preparation_timeout")
+							return error(
+								"worktree_preparation_timeout",
+								"Worktree preparation exceeded its deadline before the child was launched.",
+							);
+						return error(
+							"spawn_failed",
+							`Unable to prepare lifecycle worktree: ${caught instanceof Error ? caught.message : String(caught)}`,
+						);
+					}
+					admission.parent?.lease.assertCurrent(admission.parent.connection);
+				}
 				// Only an exclusively owned, pre-launch claim may create a binding.
 				if (admission.parent)
 					this.parentConnections.bindChild(admission.parent.connection, admission.parent.lease, lifecycleIdentity);
+				const childId = current.childId ?? randomUUID();
+				const spawnRelation: SpawnRelationV1 | undefined = admission.parent
+					? {
+							version: SPAWN_RELATION_VERSION,
+							relationId: spawnRelationId(lifecycleIdentity),
+							parentSessionId: admission.parent.lease.host.ownerSessionId,
+							rootSessionId: current.parentRootSessionId ?? admission.parent.lease.host.ownerSessionId,
+							childSessionId: childId,
+							...(admission.label === undefined ? {} : { label: admission.label }),
+							...(admission.spawningToolCallId === undefined
+								? {}
+								: { spawningToolCallId: admission.spawningToolCallId }),
+							createdAt: current.createdAt,
+							workspace: {
+								cwd: await canonicalSessionCwd(admission.cwd),
+								worktreeRoot: await sessionWorktreeRoot(admission.cwd),
+								...(admission.worktreePlan === undefined
+									? {}
+									: {
+											worktree: {
+												path: path.resolve(admission.worktreePlan.worktreePath),
+												...(admission.worktreeName === undefined ? {} : { name: admission.worktreeName }),
+												...(admission.worktreePlan.branchName === null
+													? {}
+													: { branch: admission.worktreePlan.branchName }),
+												...(admission.worktreeReceipt === undefined
+													? {}
+													: {
+															created: admission.worktreeReceipt.created,
+															reused: admission.worktreeReceipt.reused,
+														}),
+											},
+										}),
+							},
+						}
+					: undefined;
 				const prep = prepareSpawnChildHostLaunch(this, {
 					cwd: admission.cwd,
+					childId,
+					...(spawnRelation === undefined ? {} : { spawnProvenance: spawnRelation }),
 					...(admission.parent
 						? {
 								inheritedContext: {
@@ -3759,6 +3910,7 @@ export class Broker {
 					lifecycleIdentity,
 					substrateKind: proof.substrateKind,
 					providerIdentity: proof.providerIdentity,
+					...(spawnRelation === undefined ? {} : { relation: cloneSpawnRelation(spawnRelation) }),
 					...(proof.nativeSessionId === undefined ? {} : { nativeSessionId: proof.nativeSessionId }),
 					...(proof.pid === undefined ? {} : { pid: proof.pid }),
 					...(proof.processIncarnation === undefined ? {} : { processIncarnation: proof.processIncarnation }),
@@ -6304,6 +6456,7 @@ export class Broker {
 			...(scope === undefined ? {} : { scope, observedAt: observedAt! }),
 		};
 		const spawnOwners = this.#spawnAuthority?.spawnOwnersByChild();
+		const spawnRelations = this.#spawnAuthority?.spawnRelationsByChild();
 		const sessions = snapshot.sessions.slice(snapshot.offset, snapshot.offset + snapshot.limit).map(session => {
 			const {
 				lifecycleRequestId: _lifecycleRequestId,
@@ -6313,10 +6466,12 @@ export class Broker {
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);
 			const spawnOwner = spawnOwnerForRow(session, spawnOwners);
+			const spawnRelation = spawnRelations?.get(session.sessionId);
 			return {
 				...publicSession,
 				...(incarnation === undefined ? {} : { endpointIncarnation: incarnation }),
 				...(spawnOwner === undefined ? {} : { spawnedBy: { masterSessionId: spawnOwner } }),
+				...(spawnRelation === undefined ? {} : { spawnRelation: cloneSpawnRelation(spawnRelation) }),
 			};
 		});
 		const offset = snapshot.offset + sessions.length;
@@ -6511,6 +6666,25 @@ export class Broker {
 				return { ok: true, result: { enrolled: true } };
 			} catch {
 				return error("not_owned", "Parent connection enrollment was denied.");
+			}
+		}
+		if (operation === "subsession.relations") {
+			if (Object.keys(input).length > 0)
+				return error("invalid_input", "subsession.relations accepts no caller-selected fields.");
+			try {
+				const lease = this.parentConnections.activeLease(connection);
+				const relations = this.#spawnAuthority?.relationsForParent(lease.host.ownerSessionId) ?? [];
+				return {
+					ok: true,
+					result: {
+						relations: relations.slice(0, 256).map(item => ({
+							relation: item.relation,
+							closeState: item.closeState,
+						})),
+					},
+				};
+			} catch {
+				return error("not_owned", "Parent connection is not enrolled.");
 			}
 		}
 		if (operation === "subsession.spawn") return this.#handleParentSpawn(input, idempotencyKey, connection);
