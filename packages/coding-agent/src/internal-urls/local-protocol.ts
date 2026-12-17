@@ -806,6 +806,98 @@ function topLevelMigrationNames(relativePaths: readonly string[]): string[] {
 	].sort((a, b) => a.localeCompare(b));
 }
 
+function isUnsupportedWindowsDirectorySyncError(error: unknown): boolean {
+	if (process.platform !== "win32") return false;
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "EPERM" || code === "EACCES";
+}
+
+async function syncDirectoryBarrier(directory: string): Promise<void> {
+	let handle: fs.FileHandle;
+	try {
+		handle = await fs.open(directory, "r");
+	} catch (error) {
+		if (isUnsupportedWindowsDirectorySyncError(error)) return;
+		throw error;
+	}
+	let syncError: unknown;
+	try {
+		await handle.sync();
+	} catch (error) {
+		if (!isUnsupportedWindowsDirectorySyncError(error)) syncError = error;
+	}
+	try {
+		await handle.close();
+	} catch (closeError) {
+		if (syncError) {
+			throw new AggregateError([syncError, closeError], "local:// migration directory sync and close failed");
+		}
+		throw closeError;
+	}
+	if (syncError) throw syncError;
+}
+
+async function syncFileDurably(filePath: string): Promise<void> {
+	const flags = fsSync.constants.O_RDWR | (process.platform === "win32" ? 0 : (fsSync.constants.O_NOFOLLOW ?? 0));
+	const handle = await fs.open(filePath, flags);
+	let syncError: unknown;
+	try {
+		await handle.sync();
+	} catch (error) {
+		syncError = error;
+	}
+	try {
+		await handle.close();
+	} catch (closeError) {
+		if (syncError) {
+			throw new AggregateError([syncError, closeError], "local:// migration file sync and close failed");
+		}
+		throw closeError;
+	}
+	if (syncError) throw syncError;
+}
+
+async function syncDirectoryTreeDurably(directory: string): Promise<void> {
+	const entries = await fs.readdir(directory, { withFileTypes: true });
+	for (const entry of entries) {
+		const entryPath = path.join(directory, entry.name);
+		if (entry.isDirectory()) {
+			await syncDirectoryTreeDurably(entryPath);
+			continue;
+		}
+		if (entry.isFile()) {
+			await syncFileDurably(entryPath);
+			continue;
+		}
+		throw new Error("Unsafe local:// migration destination");
+	}
+	await syncDirectoryBarrier(directory);
+}
+
+/**
+ * Makes every published migration entry durable before the legacy source is
+ * retired: file data first, then each containing directory and finally the
+ * local root so the published namespace entries survive power loss.
+ */
+async function syncDestinationDurability(localRoot: string, relativePaths: readonly string[]): Promise<void> {
+	for (const top of topLevelMigrationNames(relativePaths)) {
+		const destination = path.join(localRoot, top);
+		const stat = await fs.lstat(destination, { bigint: true });
+		if (stat.isSymbolicLink()) throw new Error("Unsafe local:// migration destination");
+		if (stat.isDirectory()) {
+			await syncDirectoryTreeDurably(destination);
+			continue;
+		}
+		if (stat.isFile()) {
+			await syncFileDurably(destination);
+			continue;
+		}
+		throw new Error("Unsafe local:// migration destination");
+	}
+	await syncDirectoryBarrier(localRoot);
+	await syncDirectoryBarrier(path.dirname(localRoot));
+}
+
 function migrationStagingPath(localRoot: string, scratchParent: string, source?: LegacyMigrationStagingSource): string {
 	const identity = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
 	const suffix = source ? `-${source}` : "";
@@ -1066,6 +1158,10 @@ async function recoverMigrationStaging(localRoot: string, scratchParent: string)
 			await fs.rm(stagedTop, { recursive: true, force: true });
 			recovered = true;
 		}
+		await syncDestinationDurability(
+			localRoot,
+			manifest.map(entry => entry.relativePath),
+		);
 		await fs.rmdir(staging);
 		await clearMigrationManifest(manifestPath);
 	}
@@ -1344,6 +1440,10 @@ async function migrateManagedLegacyLocal(
 				throw new Error("Legacy local:// migration destination verification failed");
 			}
 		}
+		await syncDestinationDurability(
+			localRoot,
+			captured.entries.map(entry => entry.relativePath),
+		);
 		try {
 			source.retire(captured.snapshot);
 		} catch (error) {
@@ -1448,6 +1548,10 @@ async function migrateArtifactsLegacyLocal(
 				legacyContentForTop(manifest, entry),
 			);
 		}
+		await syncDestinationDurability(
+			localRoot,
+			manifest.map(entry => entry.relativePath),
+		);
 		try {
 			await retireLegacyTree(legacySource.root, manifest);
 		} catch (error) {

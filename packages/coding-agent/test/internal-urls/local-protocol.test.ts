@@ -82,6 +82,35 @@ async function withForeignOwnerStat<T>(foreignPath: string, fn: () => Promise<T>
 	}
 }
 
+function trackFileSyncs(options: { failSync?: (target: string) => boolean; onSync?: (target: string) => void } = {}): {
+	syncs: string[];
+	restore: () => void;
+} {
+	const realOpen = fs.open.bind(fs) as (...parameters: unknown[]) => Promise<fs.FileHandle>;
+	const syncs: string[] = [];
+	const spy = vi.spyOn(fs, "open").mockImplementation((async (target: nodeFs.PathLike, ...args: unknown[]) => {
+		const handle = await realOpen(target, ...args);
+		const resolved = path.resolve(String(target));
+		return new Proxy(handle, {
+			get(fileHandle, property) {
+				if (property === "sync") {
+					return async () => {
+						options.onSync?.(resolved);
+						if (options.failSync?.(resolved)) {
+							throw Object.assign(new Error(`simulated sync failure for ${resolved}`), { code: "EIO" });
+						}
+						await fileHandle.sync();
+						syncs.push(resolved);
+					};
+				}
+				const value = Reflect.get(fileHandle, property, fileHandle);
+				return typeof value === "function" ? value.bind(fileHandle) : value;
+			},
+		}) as fs.FileHandle;
+	}) as unknown as typeof fs.open);
+	return { syncs, restore: () => spy.mockRestore() };
+}
+
 it("keeps explicit local roots under artifacts while managed roots stay external", async () => {
 	await withTempDir(async artifactsDir => {
 		const sessionId = `routing-${path.basename(artifactsDir)}`;
@@ -975,6 +1004,118 @@ it("keeps a sorted managed partial install recoverable after a destination confl
 		expect(await fs.readFile(path.join(localRoot, "02-second"), "utf8")).toBe("second");
 		expect(await fs.readFile(path.join(localRoot, ".gjc-local-legacy-migrated-v1"), "utf8")).toBe("verified\n");
 		expect(retired).toBe(1);
+	});
+});
+
+it("makes migrated managed files and namespace durable before retiring the legacy source", async () => {
+	const sessionId = `managed-durable-${crypto.randomUUID()}`;
+	const payload = Buffer.from("durable legacy payload");
+	const sha256 = createHash("sha256").update(payload).digest("hex");
+	const snapshot = { rootDev: "1", rootIno: "2", entries: [] } as never;
+	const observed = trackFileSyncs();
+	let retired = 0;
+	try {
+		await withLocalRoot(sessionId, async localRoot => {
+			const destinationDir = path.join(localRoot, "nested");
+			const destinationFile = path.join(destinationDir, "payload.txt");
+			const options = {
+				getSessionId: () => sessionId,
+				getManagedLegacyLocalMigrationSource: () => ({
+					hasLegacySourceSync: () => true,
+					capture: async () => ({
+						snapshot,
+						entries: [
+							{ relativePath: "", kind: "directory" as const },
+							{ relativePath: "nested", kind: "directory" as const },
+							{ relativePath: "nested/payload.txt", kind: "file" as const, bytes: payload, sha256 },
+						],
+					}),
+					retire: () => {
+						expect(observed.syncs).toContain(destinationFile);
+						expect(observed.syncs).toContain(destinationDir);
+						expect(observed.syncs).toContain(path.resolve(localRoot));
+						expect(observed.syncs).toContain(path.dirname(path.resolve(localRoot)));
+						retired++;
+					},
+				}),
+			};
+			await initializeLocalRoot(options);
+			expect(await fs.readFile(destinationFile)).toEqual(payload);
+			expect(retired).toBe(1);
+		});
+	} finally {
+		observed.restore();
+	}
+});
+
+it("syncs migrated artifact destinations before retiring the legacy tree", async () => {
+	await withTempDir(async sandbox => {
+		const sessionId = `artifacts-durable-${crypto.randomUUID()}`;
+		const artifactsDir = path.join(sandbox, "artifacts");
+		const legacyRoot = path.join(artifactsDir, "local");
+		const legacyFile = path.join(legacyRoot, "nested", "payload.txt");
+		const payload = Buffer.from("artifact legacy payload");
+		await fs.mkdir(path.dirname(legacyFile), { recursive: true });
+		await fs.writeFile(legacyFile, payload);
+		let destinationFile = "";
+		let destinationDir = "";
+		let sourcePresentAtDestinationSync: boolean | undefined;
+		const observed = trackFileSyncs({
+			onSync: target => {
+				if (target === destinationFile) sourcePresentAtDestinationSync = nodeFs.existsSync(legacyFile);
+			},
+		});
+		try {
+			await withLocalRoot(sessionId, async localRoot => {
+				destinationDir = path.join(localRoot, "nested");
+				destinationFile = path.join(destinationDir, "payload.txt");
+				await initializeLocalRoot(localOptions(sessionId, artifactsDir));
+				expect(await fs.readFile(destinationFile)).toEqual(payload);
+				expect(observed.syncs).toContain(destinationFile);
+				expect(observed.syncs).toContain(destinationDir);
+				expect(observed.syncs).toContain(path.resolve(localRoot));
+				expect(sourcePresentAtDestinationSync).toBe(true);
+				await expect(fs.lstat(legacyRoot)).rejects.toMatchObject({ code: "ENOENT" });
+			});
+		} finally {
+			observed.restore();
+		}
+	});
+});
+
+it("refuses to retire the legacy source when destination durability sync fails", async () => {
+	const sessionId = `managed-durable-failure-${crypto.randomUUID()}`;
+	const payload = Buffer.from("durable failure payload");
+	const sha256 = createHash("sha256").update(payload).digest("hex");
+	const snapshot = { rootDev: "1", rootIno: "2", entries: [] } as never;
+	let retired = 0;
+	await withLocalRoot(sessionId, async localRoot => {
+		const destinationFile = path.join(localRoot, "payload.txt");
+		const observed = trackFileSyncs({ failSync: target => target === destinationFile });
+		try {
+			const options = {
+				getSessionId: () => sessionId,
+				getManagedLegacyLocalMigrationSource: () => ({
+					hasLegacySourceSync: () => true,
+					capture: async () => ({
+						snapshot,
+						entries: [
+							{ relativePath: "", kind: "directory" as const },
+							{ relativePath: "payload.txt", kind: "file" as const, bytes: payload, sha256 },
+						],
+					}),
+					retire: () => retired++,
+				}),
+			};
+			await expect(initializeLocalRoot(options)).rejects.toMatchObject({ code: "EIO" });
+		} finally {
+			observed.restore();
+		}
+		expect(await fs.readFile(destinationFile)).toEqual(payload);
+		expect(retired).toBe(0);
+		await expect(fs.lstat(path.join(localRoot, ".gjc-local-legacy-migrated-v1"))).rejects.toMatchObject({
+			code: "ENOENT",
+		});
 	});
 });
 
