@@ -183,7 +183,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				JSON.stringify({
 					providers: {
 						[provider]: {
-							baseUrl,
+							baseUrl: baseUrl.replace(/\/v1$/, ""),
 							api: "openai-responses",
 							discovery: { type: "openai-models-list" },
 						},
@@ -545,6 +545,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const auth = registry.authStorage;
 			auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
 			const manager = savedModelSession(`${provider}/${modelId}`);
+			await auth.getApiKey(provider, manager.getSessionId(), {
+				credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
+			});
+			expect(auth.getSessionCredentialRowId(provider, manager.getSessionId())).toBe(fixture.wrongRowId);
 			manager.appendCustomEntry("auth-credential-pin", {
 				v: 1,
 				provider,

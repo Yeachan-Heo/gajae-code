@@ -3538,9 +3538,12 @@ export class ModelRegistry {
 			this.#models.filter(model => model.provider === provider && !staticIds?.has(model.id)).map(model => model.id),
 		);
 		if (!ids.size) return;
-		const baseUrl = this.#getProviderBaseUrlForDiscovery(provider);
-		const key = await this.#peekApiKeyForProvider(provider, { credentialSessionId, baseUrl });
-		const evidence = this.#discoveryManager.providerIds().has(provider)
+		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+		const baseUrl = configured
+			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+			: this.#getProviderBaseUrlForDiscovery(provider);
+		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl);
+		const evidence = configured
 			? this.#configuredDiscoveryEvidence.get(provider)
 			: this.#descriptorDiscoveryEvidence.get(provider);
 		// Keep the live catalog for the same account even if another owner replaced the
@@ -8679,12 +8682,19 @@ export class ModelRegistry {
 		} catch {
 			return undefined;
 		}
+		// AUTO masks a global pin. A pool peek without a row would use global rotation
+		// instead of the session affinity selected during resume.
+		const credentialRowId =
+			options.credentialRowId ??
+			(this.authStorage.hasSessionCredentialAuto(provider, options.credentialSessionId)
+				? this.authStorage.getSessionCredentialRowId(provider, options.credentialSessionId)
+				: undefined);
 		if (options.refreshOAuth && this.authStorage.hasOAuth(provider)) {
 			return this.authStorage.getApiKey(provider, options.credentialSessionId, {
 				baseUrl: options.baseUrl,
 				owner: this.#authStorageConfigOwner,
-				...(options.credentialRowId !== undefined
-					? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+				...(credentialRowId !== undefined
+					? { credentialSelector: { kind: "id" as const, value: String(credentialRowId) } }
 					: {}),
 			});
 		}
@@ -8692,8 +8702,8 @@ export class ModelRegistry {
 			baseUrl: options.baseUrl,
 			owner: this.#authStorageConfigOwner,
 			sessionId: options.credentialSessionId,
-			...(options.credentialRowId !== undefined
-				? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+			...(credentialRowId !== undefined
+				? { credentialSelector: { kind: "id" as const, value: String(credentialRowId) } }
 				: {}),
 		};
 		return options.ignoreCredentiallessFallback
