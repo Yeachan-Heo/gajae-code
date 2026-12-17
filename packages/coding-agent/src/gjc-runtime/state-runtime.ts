@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 // Subpath import keeps this module native-free for the gjc-state-gates shards:
 // the package barrel pulls procmgr/ptree → @gajae-code/natives.
 import * as logger from "@gajae-code/utils/logger";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import type { WorkflowHudSummary } from "../skill-state/active-state";
 import {
 	applyHandoffToActiveState,
@@ -57,6 +58,7 @@ import {
 	activeEntryPath,
 	activeSnapshotPath,
 	auditPath,
+	encodeSessionSegment,
 	modeStatePath,
 	sessionPlansDir,
 	sessionSpecsDir,
@@ -93,6 +95,7 @@ import {
 	isPathIdentityWithin,
 	isSamePathIdentity,
 	physicalPathIdentity,
+	readActiveEntriesStrict,
 	readExistingStateForMutation,
 	readWorkflowTransactionJournal,
 	reserveWorkflowRunDirectory,
@@ -182,6 +185,22 @@ function assertScopedWorkflowEnvelope(
 	if (!isPlainObject(value)) return;
 	if (skill === "deep-interview" && !matchesDeepInterviewIdentity(value, sessionId))
 		throw new StateCommandError(2, `${surface}: deep-interview state identity mismatch`);
+	assertSupportedWorkflowVersion(value, skill, surface);
+}
+
+function sessionIdsMayAliasByCase(a: string, b: string): boolean {
+	// Session directories are ASCII percent-encoded, so only case differences in
+	// the encoded segment can address the same directory on a case-insensitive
+	// filesystem. Raw Unicode normalization or case folding would falsely reject
+	// distinct paths such as NFC/NFD spellings or `ß` versus `SS`.
+	return encodeSessionSegment(a).toLowerCase() === encodeSessionSegment(b).toLowerCase();
+}
+
+function assertSupportedWorkflowVersion(
+	value: Record<string, unknown>,
+	skill: CanonicalGjcWorkflowSkill,
+	surface: string,
+): void {
 	try {
 		assertNotFutureWorkflowState(value, skill, surface);
 	} catch (error) {
@@ -1312,8 +1331,9 @@ async function syncWorkflowSkillState(options: {
 	phase: string | undefined;
 	payload: Record<string, unknown>;
 	receipt?: WorkflowStateReceipt;
-	/** Set only by `gjc state clear`, under the mode state lock; see `SyncSkillActiveStateOptions`. */
-	retireRegardlessOfRevision?: true;
+	resetSourceRevision?: boolean;
+	requireRetirement?: boolean;
+	strict?: boolean;
 }): Promise<void> {
 	try {
 		await syncSkillActiveState({
@@ -1332,9 +1352,11 @@ async function syncWorkflowSkillState(options: {
 			...(options.mode === "ralplan" && typeof options.payload.ralplan_generation === "string"
 				? { ralplanGeneration: options.payload.ralplan_generation, ralplanModeLockHeld: true }
 				: {}),
-			...(options.retireRegardlessOfRevision ? { retireRegardlessOfRevision: true } : {}),
+			...(options.resetSourceRevision ? { resetSourceRevision: true } : {}),
+			...(options.requireRetirement ? { requireRetirement: true } : {}),
 		});
-	} catch {
+	} catch (error) {
+		if (options.strict) throw error;
 		// HUD sync is best-effort and must not change command semantics.
 	}
 }
@@ -2273,9 +2295,18 @@ async function handleClear(
 					`existing state for ${mode} is corrupt or tampered (${existingRead.error}); use --force to overwrite`,
 				);
 			}
-			if (existingRead.kind === "valid")
-				assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `clear ${mode}`);
-			const existing = existingRead.kind === "valid" ? existingRead.value : {};
+			let existing = existingRead.kind === "valid" ? existingRead.value : {};
+			if (forced && mode === "deep-interview" && !matchesDeepInterviewIdentity(existing, sessionId)) {
+				// A case-only difference can address the same session directory on case-insensitive filesystems.
+				const storedSessionId = typeof existing.session_id === "string" ? existing.session_id : undefined;
+				if (storedSessionId !== undefined && sessionIdsMayAliasByCase(storedSessionId, sessionId))
+					throw new StateCommandError(2, `clear ${mode}: deep-interview state identity mismatch`);
+				// Clear writes an inactive envelope. Never carry foreign interview data into it.
+				assertSupportedWorkflowVersion(existing, mode, `clear ${mode}`);
+				existing = { session_id: sessionId };
+			} else {
+				assertScopedWorkflowEnvelope(existing, mode, sessionId, `clear ${mode}`);
+			}
 			// An explicit, unguarded recovery can replace an unreadable mode. Never
 			// invent a source digest or relax a supplied precondition for --force.
 			const forceRecovery = mode === "ralplan" && forced && !expectedActivatedAt && !expectedStateSha256;
@@ -2460,7 +2491,11 @@ async function handleClear(
 						"Forced Ralplan recovery could not reserve the old run directory. Do not reuse its run ID.";
 				}
 			}
-			const { warning: outOfBandWarning, stamped } = await writeJsonAtomic(cwd, filePath, cleared, "clear", {
+			const {
+				warning: outOfBandWarning,
+				stamped,
+				revision: stampedRevision,
+			} = await writeJsonAtomic(cwd, filePath, cleared, "clear", {
 				sessionId,
 				skill: mode,
 				mutationId,
@@ -2470,21 +2505,42 @@ async function handleClear(
 				lockHeld: true,
 			});
 			const stampedReceipt = isPlainObject(stamped.receipt) ? stamped.receipt : {};
+			// Carry the lock-owned revision onto the payload this clear wrote. Clear owns
+			// retirement, so removal does not compare this mode counter with the entry's
+			// independently advanced projection counter; confirm the entry really retired.
+			cleared.state_revision = stampedRevision;
 
 			// An Ultragoal retirement that proved the projection absent must not remove a later entry.
-			if (!absentProjection)
-				await syncWorkflowSkillState({
-					cwd,
-					mode,
-					sessionId,
-					threadId,
-					turnId,
-					active: false,
-					phase: "complete",
-					payload: cleared,
-					// The mode state was just retired under its lock; the entry goes with it whatever its revision.
-					retireRegardlessOfRevision: true,
-				});
+			if (!absentProjection) {
+				try {
+					await syncWorkflowSkillState({
+						cwd,
+						mode,
+						sessionId,
+						threadId,
+						turnId,
+						active: false,
+						phase: "complete",
+						payload: cleared,
+						// The mode state was just retired under its lock; the entry goes with it
+						// whatever its independently advanced projection revision.
+						resetSourceRevision: true,
+						requireRetirement: true,
+						strict: true,
+					});
+					const remainingEntries = await readActiveEntriesStrict(cwd, sessionId);
+					if (remainingEntries.some(entry => entry.skill === mode && entry.active !== false)) {
+						throw new Error(`active workflow entry for ${mode} remains after clear`);
+					}
+				} catch (error) {
+					if (error instanceof StateCommandError) throw error;
+					const message = sanitizeDisplayLine(error instanceof Error ? error.message : String(error));
+					throw new StateCommandError(
+						1,
+						`cleared ${mode} state but failed to retire the active workflow entry: ${message}`,
+					);
+				}
+			}
 			await touchStateActivityMarker(cwd, sessionId, filePath);
 			const warning = [outOfBandWarning, reservationWarning].filter(Boolean).join("\n");
 			return {

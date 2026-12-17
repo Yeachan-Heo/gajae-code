@@ -184,6 +184,13 @@ export type AskAnswerSourceResult = AskRemoteReceipt | string | undefined;
 export interface AskAnswerSource {
 	awaitAnswer(question: string, options: string[], signal?: AbortSignal): Promise<string | undefined>;
 	awaitAnswerRequest?(request: AskAnswerRequest, signal?: AbortSignal): Promise<AskAnswerSourceResult>;
+	/**
+	 * Whether this source's presentation surface also bridges durable workflow
+	 * gates for the session. Only sources that explicitly report a gate bridge
+	 * keep headless workflow-gate asks on the emitter; other interactive sources
+	 * keep their own answer path.
+	 */
+	bridgesWorkflowGates?(): boolean;
 }
 
 /** Session context for tool factories */
