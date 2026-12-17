@@ -347,7 +347,7 @@ fn fuzzy_find_sync_with_fs(
 		.skip_node_modules(true)
 		.follow_links(pi_walker::FollowLinks::Always)
 		.detail(pi_walker::WalkDetail::Minimal)
-		.order(pi_walker::WalkOrder::Path)
+		.order(pi_walker::WalkOrder::Unordered)
 		.emit_root(false)
 		.depth(1, usize::MAX)
 		.directory_errors(pi_walker::DirectoryErrorMode::SkipSkippable)

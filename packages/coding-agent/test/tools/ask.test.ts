@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
@@ -11,6 +12,7 @@ import {
 import type { AppendOrMergeResult } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import * as deepInterviewRecorder from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import * as deepInterviewRuntime from "@gajae-code/coding-agent/gjc-runtime/deep-interview-runtime";
+import { runDeepInterviewStageCommand } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-stage";
 import { deepInterviewCharacterCount } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
 import type { DeepInterviewExecutionApprovalRecord } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import * as stateRuntime from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
@@ -2162,6 +2164,485 @@ describe("AskTool multi-select inside a multi-question ask", () => {
 });
 
 describe("AskTool custom input", () => {
+	it("blocks an unchanged interview after Other while allowing a rephrased decision", async () => {
+		const tool = new AskTool(createSession());
+		const select = vi.fn(async (_prompt: string, options: string[]) => options[2]);
+		const context = createContext({ select, editor: async () => "잠금 의도가 뭐야?" });
+		const ask = (id: string, question: string) =>
+			tool.execute(
+				id,
+				{
+					questions: [{ id, question, options: [{ label: "Confirm" }, { label: "Revise" }] }],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
+		expect((await ask("first", question)).details?.customInput).toBe("잠금 의도가 뭐야?");
+		await expect(ask("retry", question)).rejects.toThrow("Other");
+		await expect(ask("blank-line", question.replace("\n", "\n\n"))).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(1);
+		select.mockImplementation(async (_prompt, options) => options[0]);
+		expect(
+			(await ask("reword", question.replace("Lock intent?", "Keep this goal?"))).details?.selectedOptions,
+		).toEqual(["Confirm"]);
+		await expect(ask("again", question)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the pending Other guard after an unrelated interview question is answered", async () => {
+		const tool = new AskTool(createSession());
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			if (call === 1) return options.find(option => option.includes("Other"))!;
+			return options[0];
+		});
+		const context = createContext({ select, editor: async () => "Which constraint?" });
+		const ask = (id: string, question: string) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question,
+							options: [{ label: "Budget" }, { label: "Timeline" }],
+							deepInterview: deepInterviewMeta(),
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		const pending =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const unrelated =
+			"Round 3 | Component: Delivery | Targeting: Constraints | Why now: next | Ambiguity: 30%\n\nWhich rollout matters most?";
+		expect((await ask("first", pending)).details?.customInput).toBe("Which constraint?");
+		expect((await ask("unrelated", unrelated)).details?.selectedOptions).toEqual(["Budget"]);
+		await expect(ask("repeat", pending)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("rejects a concurrent identical interview ask and leaves the post-Other guard intact", async () => {
+		const tool = new AskTool(createSession());
+		const selectStarted = Promise.withResolvers<void>();
+		const holdSelect = Promise.withResolvers<void>();
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			selectStarted.resolve();
+			await holdSelect.promise;
+			return options.find(option => option.includes("Other"))!;
+		});
+		const editor = vi.fn(async () => "잠금 의도가 뭐야?");
+		const context = createContext({ select, editor });
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
+		const params = {
+			questions: [{ id: "q", question, options: [{ label: "Confirm" }, { label: "Revise" }] }],
+		};
+		const first = tool.execute("first", params, undefined, undefined, context);
+		await selectStarted.promise;
+		await expect(tool.execute("duplicate", params, undefined, undefined, context)).rejects.toThrow("already open");
+		holdSelect.resolve();
+		expect((await first).details?.customInput).toBe("잠금 의도가 뭐야?");
+		await expect(tool.execute("retry", params, undefined, undefined, context)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(editor).toHaveBeenCalledTimes(1);
+	});
+
+	it("releases an in-flight interview reservation after failure", async () => {
+		const tool = new AskTool(createSession());
+		let fail = true;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			if (fail) {
+				fail = false;
+				throw new Error("renderer unavailable");
+			}
+			return options[0];
+		});
+		const context = createContext({ select });
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
+		const params = {
+			questions: [{ id: "q", question, options: [{ label: "Confirm" }, { label: "Revise" }] }],
+		};
+		await expect(tool.execute("failed", params, undefined, undefined, context)).rejects.toThrow(
+			"renderer unavailable",
+		);
+		const retried = await tool.execute("retried", params, undefined, undefined, context);
+		expect(retried.details?.selectedOptions).toEqual(["Confirm"]);
+	});
+
+	it("allows the same positive-round interview prompt after Other when only selection mode changes", async () => {
+		const tool = new AskTool(createSession());
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			if (call === 1) return options.find(option => option.includes("Other"))!;
+			const done = options.find(option => option.includes("Done selecting"));
+			if (done) return done;
+			return options.find(option => option.endsWith("Budget"))!;
+		});
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const ask = (id: string, multi: boolean) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question,
+							options: [{ label: "Budget" }, { label: "Timeline" }],
+							multi,
+							deepInterview: deepInterviewMeta(),
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		expect((await ask("single", false)).details?.customInput).toBe("Budget is fixed.");
+		expect((await ask("multi", true)).details?.selectedOptions).toEqual(["Budget"]);
+	});
+
+	it("blocks an interview whose only change after Other is the ambiguity score", async () => {
+		const tool = new AskTool(createSession());
+		const select = vi.fn(async (_prompt: string, options: string[]) =>
+			options.find(option => option.includes("Other")),
+		);
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const ask = (id: string, questionText: string, ambiguity: number) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question: questionText,
+							options: [
+								{ label: "Budget" },
+								{ label: "Timeline" },
+								{ label: `This is enough — stop at current ambiguity (${Math.round(ambiguity * 100)}%)` },
+							],
+							deepInterview: { ...deepInterviewMeta(), ambiguity },
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		expect((await ask("first", question, 0.42)).details?.customInput).toBe("Budget is fixed.");
+		await expect(ask("score-only", question.replace("Ambiguity: 42%", "Ambiguity: 17%"), 0.17)).rejects.toThrow(
+			"Other",
+		);
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("allows a corrected percentage-bearing Round 0 gate choice after Other", async () => {
+		const tool = new AskTool(createSession());
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			return call === 1 ? options.find(option => option.includes("Other"))! : options[0];
+		});
+		const context = createContext({ select, editor: async () => "Raise the target to 30%." });
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock the quota?";
+		const ask = (id: string, finalLabel: string) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question,
+							options: [{ label: "Confirm" }, { label: finalLabel }],
+							deepInterview: {
+								round: 0,
+								component: "review-topology",
+								dimension: "topology",
+								ambiguity: 1,
+								intent_contract: {
+									items: [{ id: "artifact:quota", category: "artifact", statement: "Set the quota" }],
+									confirmation_options: ["Confirm"],
+								},
+							},
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		expect((await ask("first", "Set target (25%)")).details?.customInput).toBe("Raise the target to 30%.");
+		expect((await ask("corrected", "Set target (30%)")).details?.selectedOptions).toEqual(["Confirm"]);
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("keys the post-Other guard on displayed option numbering", async () => {
+		const tool = new AskTool(createSession());
+		const select = vi.fn(async (_prompt: string, options: string[]) =>
+			options.find(option => option.includes("Other")),
+		);
+		const context = createContext({ select, editor: async () => "Lock intent." });
+		const question = "Round 0 | Topology confirmation | Ambiguity: not scored yet\n\nLock intent?";
+		const ask = (id: string, labels: string[]) =>
+			tool.execute(
+				id,
+				{ questions: [{ id, question, options: labels.map(label => ({ label })) }] },
+				undefined,
+				undefined,
+				context,
+			);
+		expect((await ask("first", ["Confirm", "Revise"])).details?.customInput).toBe("Lock intent.");
+		await expect(ask("numbered", ["1. Confirm", "2. Revise"])).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("allows the same interview decision after a deliberate interview reset", async () => {
+		const cwd = askFixture.path("reset-generation");
+		await fs.mkdir(cwd, { recursive: true });
+		const sessionId = "reset-generation-session";
+		const writeReset = (idea: string) =>
+			runDeepInterviewStageCommand(
+				"write",
+				[
+					"--session-id",
+					sessionId,
+					"--reset",
+					"--input",
+					JSON.stringify({ state: { initial_idea: idea } }),
+					"--json",
+				],
+				cwd,
+			);
+		expect((await writeReset("first interview")).status).toBe(0);
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			return call === 1 ? options.find(option => option.includes("Other"))! : options[0];
+		});
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const params = {
+			questions: [
+				{
+					id: "q",
+					question,
+					options: [{ label: "Budget" }, { label: "Timeline" }],
+					deepInterview: deepInterviewMeta(),
+				},
+			],
+		};
+		expect((await tool.execute("first", params, undefined, undefined, context)).details?.customInput).toBe(
+			"Budget is fixed.",
+		);
+		expect((await writeReset("second interview")).status).toBe(0);
+		const afterReset = await tool.execute("after-reset", params, undefined, undefined, context);
+		expect(afterReset.details?.selectedOptions).toEqual(["Budget"]);
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the post-Other guard across a generic incremental state write that supplies a new generation", async () => {
+		const cwd = askFixture.path("incremental-generation");
+		await fs.mkdir(cwd, { recursive: true });
+		const sessionId = "incremental-generation-session";
+		const seeded = await stateRuntime.runNativeStateCommand(
+			[
+				"write",
+				"--session-id",
+				sessionId,
+				"--mode",
+				"deep-interview",
+				"--replace",
+				"--input",
+				JSON.stringify({ state: { initial_idea: "first interview" } }),
+			],
+			cwd,
+		);
+		expect(seeded.status).toBe(0);
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const select = vi.fn(async (_prompt: string, options: string[]) =>
+			options.find(option => option.includes("Other")),
+		);
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const params = {
+			questions: [
+				{
+					id: "q",
+					question,
+					options: [{ label: "Budget" }, { label: "Timeline" }],
+					deepInterview: deepInterviewMeta(),
+				},
+			],
+		};
+		expect((await tool.execute("first", params, undefined, undefined, context)).details?.customInput).toBe(
+			"Budget is fixed.",
+		);
+		const written = await stateRuntime.runNativeStateCommand(
+			[
+				"write",
+				"--session-id",
+				sessionId,
+				"--mode",
+				"deep-interview",
+				"--input",
+				JSON.stringify({ interview_generation: 99, state: { initial_idea: "incremental" } }),
+			],
+			cwd,
+		);
+		expect(written.status).toBe(0);
+		await expect(tool.execute("retry", params, undefined, undefined, context)).rejects.toThrow("Other");
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it("keys the headless post-Other guard on the prompt published to the workflow gate", async () => {
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			emitGate: vi.fn(async (gate: OpenGateInput) => {
+				const prompt = typeof gate.context?.prompt === "string" ? gate.context.prompt : "";
+				return prompt.includes("$100")
+					? { selected: [], other: true, custom: "Raise the product cap to $200." }
+					: { selected: ["Budget"], other: false };
+			}),
+		};
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getWorkflowGateEmitter: () => gateEmitter,
+			} as Partial<ToolSession>),
+		);
+		const context = { hasUI: false, abort: () => {} } as unknown as AgentToolContext;
+		const ask = (id: string, question: string) =>
+			tool.execute(
+				id,
+				{
+					questions: [
+						{
+							id,
+							question,
+							options: [{ label: "Budget" }, { label: "Timeline" }],
+							deepInterview: deepInterviewMeta(),
+						},
+					],
+				},
+				undefined,
+				undefined,
+				context,
+			);
+		const question =
+			"Budget cap is $100.\n\nRound 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		expect((await ask("first", question)).details?.customInput).toBe("Raise the product cap to $200.");
+		const corrected = await ask("corrected", question.replace("$100", "$200"));
+		expect(corrected.details?.selectedOptions).toEqual(["Budget"]);
+		expect(gateEmitter.emitGate).toHaveBeenCalledTimes(2);
+		await expect(ask("repeat-original", question)).rejects.toThrow("Other");
+		expect(gateEmitter.emitGate).toHaveBeenCalledTimes(2);
+	});
+
+	it("allows the same interview decision after a generic state replacement", async () => {
+		const cwd = askFixture.path("replace-generation");
+		await fs.mkdir(cwd, { recursive: true });
+		const sessionId = "replace-generation-session";
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			return call === 1 ? options.find(option => option.includes("Other"))! : options[0];
+		});
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const params = {
+			questions: [
+				{
+					id: "q",
+					question,
+					options: [{ label: "Budget" }, { label: "Timeline" }],
+					deepInterview: deepInterviewMeta(),
+				},
+			],
+		};
+		expect((await tool.execute("first", params, undefined, undefined, context)).details?.customInput).toBe(
+			"Budget is fixed.",
+		);
+		const replaced = await stateRuntime.runNativeStateCommand(
+			[
+				"write",
+				"--session-id",
+				sessionId,
+				"--mode",
+				"deep-interview",
+				"--replace",
+				"--input",
+				JSON.stringify({ interview_generation: 0, state: { initial_idea: "replacement" } }),
+			],
+			cwd,
+		);
+		expect(replaced.status).toBe(0);
+		const afterReplace = await tool.execute("after-replace", params, undefined, undefined, context);
+		expect(afterReplace.details?.selectedOptions).toEqual(["Budget"]);
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("scopes the post-Other guard to the cwd-local interview state root", async () => {
+		const cwdA = askFixture.path("move-scope-a");
+		const cwdB = askFixture.path("move-scope-b");
+		await fs.mkdir(cwdA, { recursive: true });
+		await fs.mkdir(cwdB, { recursive: true });
+		let cwd = cwdA;
+		const session = createSession({ getSessionId: () => "move-scope-session" });
+		Object.defineProperty(session, "cwd", { get: () => cwd, configurable: true });
+		const tool = new AskTool(session);
+		let call = 0;
+		const select = vi.fn(async (_prompt: string, options: string[]) => {
+			call++;
+			return call === 1 ? options.find(option => option.includes("Other"))! : options[0];
+		});
+		const context = createContext({ select, editor: async () => "Budget is fixed." });
+		const question =
+			"Round 2 | Component: Scope | Targeting: Constraints | Why now: boundary | Ambiguity: 42%\n\nWhich constraint matters most?";
+		const params = {
+			questions: [
+				{
+					id: "q",
+					question,
+					options: [{ label: "Budget" }, { label: "Timeline" }],
+					deepInterview: deepInterviewMeta(),
+				},
+			],
+		};
+		expect((await tool.execute("first", params, undefined, undefined, context)).details?.customInput).toBe(
+			"Budget is fixed.",
+		);
+		cwd = cwdB;
+		const afterMove = await tool.execute("after-move", params, undefined, undefined, context);
+		expect(afterMove.details?.selectedOptions).toEqual(["Budget"]);
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+
+	it("allows repeated ordinary asks after Other", async () => {
+		const tool = new AskTool(createSession());
+		const context = createContext({ select: async () => "Other (type your own)", editor: async () => "item" });
+		const questions = [{ id: "item", question: "Next item?", options: [{ label: "Done" }] }];
+		for (const id of ["first", "second"]) {
+			expect((await tool.execute(id, { questions }, undefined, undefined, context)).details?.customInput).toBe(
+				"item",
+			);
+		}
+	});
+
 	it("routes custom input through editor and preserves raw multiline strings", async () => {
 		const tool = new AskTool(createSession());
 		const abort = vi.fn();

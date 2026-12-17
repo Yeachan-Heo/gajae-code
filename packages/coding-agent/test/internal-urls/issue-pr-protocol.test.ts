@@ -238,6 +238,30 @@ describe("pr://.../diff family", () => {
 		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("pr://owner/repo/<n>/diff scrubs token-shaped paths from the cache-hit listing", async () => {
+		const tokenPath = "src/AKIAABCDEFGHIJKLMNOP.ts";
+		const hexPath = "src/deadbeef0123456789abcdef00.ts";
+		const normalPath = "src/main.ts";
+		const tokenDiff = makePrDiff([
+			{ name: tokenPath, adds: 1, dels: 1 },
+			{ name: hexPath, adds: 1, dels: 1 },
+			{ name: normalPath, adds: 1, dels: 0, mode: "added" },
+		]);
+		const textSpy = vi.spyOn(git.github, "text").mockResolvedValue(tokenDiff);
+
+		const router = InternalUrlRouter.instance();
+		await router.resolve("pr://owner/example/78/diff");
+		const cached = await router.resolve("pr://owner/example/78/diff");
+
+		expect(textSpy).toHaveBeenCalledTimes(1);
+		expect(cached.notes?.[0]).toMatch(/^Cached:/);
+		expect(cached.content).not.toContain("AKIAABCDEFGHIJKLMNOP");
+		expect(cached.content).not.toContain("deadbeef0123456789abcdef00");
+		expect(cached.content).toContain(normalPath);
+		expect(cached.content).toContain("pr://owner/example/78/diff/1");
+		expect(cached.content).toContain("pr://owner/example/78/diff/3");
+	});
+
 	it("pr://owner/repo/<n>/diff renders an empty-file body when the PR has no changes", async () => {
 		vi.spyOn(git.github, "text").mockResolvedValue("");
 
