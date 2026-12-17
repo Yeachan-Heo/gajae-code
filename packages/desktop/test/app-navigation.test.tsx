@@ -1103,6 +1103,28 @@ suite("mounted desktop navigation", () => {
 		} finally { await context.close(); }
 	}, 30000);
 
+	test("selecting the sixth of six conversations keeps the explicit collapse action", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.evaluate(() => {
+				const snapshot = window.navigationFixture.snapshot();
+				const sessions = Array.from({ length: 6 }, (_, i) => ({ ...snapshot.sessions[0]!, id: `s${i}`, title: `Conversation ${i}` }));
+				window.navigationFixture.emit({ type: 'snapshot', snapshot: { ...snapshot, sessions } });
+			});
+			await page.waitForSelector('.show-more[aria-label="Show 1 more"]');
+			await page.click('.show-more');
+			const last = '.session-select[title="Conversation 0 · Idle"]';
+			await page.click(last);
+			await page.waitForSelector(`${last}[aria-current="page"]`);
+			await page.click('.show-less');
+			await page.waitForSelector('.show-less', { hidden: true });
+			expect(await page.$(`${last}[aria-current="page"]`)).not.toBeNull();
+			await page.click('.session-select[title="Conversation 5 · Idle"]');
+			await page.waitForSelector('.show-more[aria-label="Show 1 more"]');
+			expect(await page.$(last)).toBeNull();
+		} finally { await context.close(); }
+	}, 30000);
+
 	test("show less resets the page from intermediate and final pages while keeping the selected row", async () => {
 		const { context, page } = await fixture();
 		try {

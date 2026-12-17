@@ -2543,7 +2543,7 @@ export default function App() {
 					const visible = all.slice(0, pageSize);
 					if (selectedIndex >= pageSize) visible.push(all[selectedIndex]!);
 					const remaining = all.length - visible.length;
-					const expanded = visible.length > SESSION_PAGE + Number(selectedIndex >= SESSION_PAGE);
+					const expanded = limit !== undefined ? limit > SESSION_PAGE : selectedIndex > SESSION_PAGE;
 					return (
 						<section
 							className={`project-group ${dragProject === item.id ? "dragging" : ""} ${
