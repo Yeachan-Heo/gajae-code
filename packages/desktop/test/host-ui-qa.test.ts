@@ -12,6 +12,7 @@ import {
 	QA_MODEL_IDS,
 	QA_PROVIDER,
 } from "../scripts/qa-model-fixture";
+import { LOCAL_DRAFTS_KEY } from "../src/composer-draft";
 
 interface WrapperConfig {
 	serverUrl: string;
@@ -359,7 +360,8 @@ test("each harness run clears recovery storage on its first page load only", asy
 	// The harness must clear exactly the storage the app reads; a product rename must fail here.
 	const desktopSource = (file: string) => Bun.file(path.resolve(import.meta.dir, "../src", file)).text();
 	expect(await desktopSource("delivery-recovery.ts")).toContain(`indexedDB.open("${recoveryDatabase}"`);
-	expect(await desktopSource("App.tsx")).toContain(`localStorage.getItem("${composerDrafts}")`);
+	expect(LOCAL_DRAFTS_KEY).toBe(composerDrafts);
+	expect(await desktopSource("App.tsx")).toContain("localStorage.getItem(LOCAL_DRAFTS_KEY)");
 	const qa = await wrapper();
 	try {
 		const bootstrap = await fetch(qa.config.bootstrapUrl);

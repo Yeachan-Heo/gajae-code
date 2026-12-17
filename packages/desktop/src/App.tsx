@@ -558,6 +558,7 @@ export default function App() {
 					sessionId: entry.sessionId,
 					text,
 					revision,
+					repairedDeliveryId: repairedDeliveryBySession.current.get(entry.sessionId),
 					attachments: attachments.filter(item => item.status === "ready"),
 				});
 				updateRecoveries(recoveriesRef.current.map(item => (item.id === entry.id ? next : item)));
@@ -1054,6 +1055,8 @@ export default function App() {
 	const historyScope = `history:${dialogOwner}:${dialogGeneration.current}`;
 	const operatorScope = `operator:${dialogOwner}`;
 	useEffect(() => {
+		// A second interruption during startup must not strip the saved repair marker.
+		if (!recoveryReady) return;
 		try {
 			// Written from the authoritative refs, so each text is saved with its own revision.
 			localStorage.setItem(
@@ -1077,7 +1080,7 @@ export default function App() {
 				global: t("shell.draftSaveFailed"),
 			}));
 		}
-	}, [drafts]);
+	}, [drafts, recoveryReady]);
 	useEffect(() => {
 		if (dialog && dialogOwner !== selected) closeDialog();
 	}, [selected, dialogOwner, dialog, closeDialog]);

@@ -46,6 +46,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import * as stream from "node:stream";
 import { type DesktopMethod, MAX_FRAME_BYTES, parseRequest } from "@gajae-code/desktop-host/protocol";
+import { LOCAL_DRAFTS_KEY } from "../src/composer-draft";
 import { childDiagnostics } from "./child-diagnostics";
 import {
 	assertFixtureMode,
@@ -109,9 +110,8 @@ const root = path.resolve(import.meta.dir, "../../..");
 const token = crypto.randomUUID();
 // Identifies this harness run in page storage. Distinct from the token, which authorizes requests.
 const runId = crypto.randomUUID();
-// The app's own storage names (src/delivery-recovery.ts, src/App.tsx) and the harness marker.
+// The app's recovery database (src/delivery-recovery.ts) and the harness marker.
 const RECOVERY_DATABASE = "gjc.desktop.delivery-recovery";
-const COMPOSER_DRAFTS = "gjc.desktop.composer-drafts";
 const QA_RUN_MARKER = "gjc.desktop.qa-run";
 const allowed = new Set<DesktopMethod>([
 	"bootstrap",
@@ -287,7 +287,7 @@ function injection(base: string) {
 		try {
 			if (localStorage.getItem(${JSON.stringify(QA_RUN_MARKER)}) !== ${JSON.stringify(runId)}) {
 				indexedDB.deleteDatabase(${JSON.stringify(RECOVERY_DATABASE)});
-				localStorage.removeItem(${JSON.stringify(COMPOSER_DRAFTS)});
+				localStorage.removeItem(${JSON.stringify(LOCAL_DRAFTS_KEY)});
 				localStorage.setItem(${JSON.stringify(QA_RUN_MARKER)}, ${JSON.stringify(runId)});
 			}
 		} catch (error) {

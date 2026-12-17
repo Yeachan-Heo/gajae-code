@@ -399,6 +399,8 @@ async function interruptDraftSaves(page: Page, afterHandoff = false) {
 			if (names.includes("drafts") && mode === "readwrite") {
 				if (afterHandoff) {
 					if (names.includes("deliveries")) afterHandoff = false;
+				} else if (names.includes("deliveries") && document.body.dataset.allowOneRestore) {
+					delete document.body.dataset.allowOneRestore;
 				} else {
 					tx.addEventListener("abort", () => { document.body.dataset.draftAborted = "true"; });
 					queueMicrotask(() => tx.abort());
@@ -4068,12 +4070,47 @@ suite("mounted composer delivery recovery", () => {
 			await setComposerText(page, "unsent plus edit");
 			await waitLocalDraft(page, "a", "unsent plus edit");
 			await waitStoredDraft(page, "a", "", 0);
+			// Interrupt startup itself before IndexedDB can validate the local repair marker.
+			const held = await page.evaluateOnNewDocument(() => {
+				indexedDB.open = () => {
+					document.body.dataset.bootHeld = "true";
+					return new EventTarget() as IDBOpenDBRequest;
+				};
+			});
+			await page.reload();
+			await page.waitForSelector('body[data-boot-held="true"]');
+			await page.removeScriptToEvaluateOnNewDocument(held.identifier);
 			await page.reload(); await select(page);
 			await page.waitForFunction(() => !(document.querySelector('.composer button[type="submit"]') as HTMLButtonElement).disabled);
 			expect(await composerText(page)).toBe("unsent plus edit");
 			expect(await page.$$(".attachment-ready")).toHaveLength(1);
 			await waitStoredDraft(page, "a", "unsent plus edit", 1);
 			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "prompt")).toHaveLength(0);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("an earlier returned delivery preserves the later unsent repair across an interrupted flush", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const first = await send(page, "earlier");
+			await receipt(page, first, "queued");
+			await waitStoredDisposition(page, first.id, "queued");
+			await page.evaluate(() => window.fixture.emit({ type: "session", session: { id: "a", title: "Session A", projectId: "p", status: "running", starred: false, imageInput: { supported: true, blocked: false }, operatorRunning: false, controlGeneration: 1, messages: [], queued: [] } }));
+			await setComposerText(page, "later");
+			await waitStoredDraft(page, "a", "later");
+			await interruptDraftSaves(page, true);
+			await page.click('.composer button[type="submit"]');
+			await page.waitForFunction(() => document.body.textContent?.includes("Retry recovery"));
+			await setComposerText(page, "later edited");
+			await waitLocalDraft(page, "a", "later edited");
+			await page.evaluate(() => { document.body.dataset.allowOneRestore = "true"; });
+			await receipt(page, first, "removed");
+			await waitStoredDraft(page, "a", "earlier\n\nlater edited");
+			await page.reload(); await select(page);
+			await page.waitForFunction(() => !(document.querySelector('.composer button[type="submit"]') as HTMLButtonElement).disabled);
+			expect(await composerText(page)).toBe("earlier\n\nlater edited");
+			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "prompt")).toHaveLength(1);
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 
@@ -4115,7 +4152,7 @@ suite("mounted composer delivery recovery", () => {
 			expect(await page.$$(".attachment-ready")).toHaveLength(1);
 			// A newer edit after the restore, cut short in IndexedDB, still wins over the restored text.
 			await interruptDraftSaves(page);
-			await page.type(".composer textarea", " edited");
+			await setComposerText(page, "refused payload edited");
 			await waitLocalDraft(page, "a", "refused payload edited");
 			await page.reload(); await select(page);
 			expect(await composerText(page)).toBe("refused payload edited");
