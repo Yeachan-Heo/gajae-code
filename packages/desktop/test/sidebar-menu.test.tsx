@@ -96,6 +96,37 @@ suite("sidebar context menus", () => {
 		}
 	}, 30000);
 
+	test("activity moving a focused conversation beyond the page returns focus to its paging control", async () => {
+		const { context, page } = await fixture();
+		try {
+			const reorder = (promote: boolean) => page.evaluate(promote => {
+				const snapshot = window.navigationFixture.snapshot();
+				const sessions = Array.from({ length: 6 }, (_, i) => ({
+					...snapshot.sessions[0]!, id: `row${i}`, title: `Row ${i}`, projectId: 'p',
+					lastActivityAt: promote && i === 0 ? 10 : i,
+				}));
+				window.navigationFixture.emit({ type: 'snapshot', snapshot: { ...snapshot, sessions } });
+			}, promote);
+			const trigger = '.session-item[data-session-id="row1"] .session-menu-trigger';
+			for (const open of [false, true]) {
+				await reorder(false);
+				await page.waitForSelector(trigger);
+				await page.focus(trigger);
+				if (open) {
+					await page.keyboard.press('Enter');
+					await menuOpen(page);
+				}
+				await reorder(true);
+				await page.waitForSelector(trigger, { hidden: true });
+				if (open) {
+					await page.keyboard.press('Escape');
+					await menuClosed(page);
+				}
+				expect(await focused(page)).toBe('Show 1 more');
+			}
+		} finally { await context.close(); }
+	}, 30000);
+
 	test("Tab closes the menu back onto its trigger and the scrim is never a tab stop", async () => {
 		const { context, page } = await fixture();
 		try {

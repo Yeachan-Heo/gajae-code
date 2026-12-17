@@ -280,6 +280,20 @@ function displayOrder(sessions: readonly DesktopSession[]): DesktopSession[] {
 		return a === b ? 0 : a > b ? -1 : 1;
 	});
 }
+function sidebarFocusTarget(control: HTMLElement) {
+	return { control, group: control.closest<HTMLElement>(".project-group") };
+}
+
+function restoreSidebarFocus(target: { control: HTMLElement; group: HTMLElement | null } | null) {
+	if (!target || (document.activeElement && document.activeElement !== document.body)) return;
+	const { control, group } = target;
+	if (control.isConnected) control.focus();
+	// Activity may have displaced the unselected row beyond the current page.
+	if (document.activeElement === document.body && group?.isConnected) {
+		(group.querySelector<HTMLElement>(".show-more") ?? group.querySelector<HTMLElement>(".project-toggle"))?.focus();
+	}
+}
+
 /** Windows narrower than this start with the sidebar collapsed to its rail. */
 const NARROW_LAYOUT = "(max-width: 719px)";
 export default function App() {
@@ -758,20 +772,12 @@ export default function App() {
 	const orderedSessions = useMemo(() => displayOrder(snapshot?.sessions ?? []), [snapshot?.sessions]);
 	// Activity can move a row while it has keyboard focus. React re-inserts moved rows, which can
 	// drop focus to the document body; read the focused row during render and put focus back.
-	const focusedSessionRow = useRef<string | null>(null);
-	focusedSessionRow.current =
-		typeof document === "undefined"
-			? null
-			: (document.activeElement?.closest<HTMLElement>(".session-item")?.dataset.sessionId ?? null);
-	useLayoutEffect(() => {
-		const id = focusedSessionRow.current;
-		if (!id || (document.activeElement && document.activeElement !== document.body)) return;
-		for (const row of document.querySelectorAll<HTMLElement>(".session-item[data-session-id]"))
-			if (row.dataset.sessionId === id) {
-				row.querySelector<HTMLElement>(".session-select")?.focus();
-				return;
-			}
-	}, [orderedSessions]);
+	const activeControl = typeof document === "undefined" ? null : document.activeElement;
+	const rowFocus =
+		activeControl instanceof HTMLElement && activeControl.closest(".session-item")
+			? sidebarFocusTarget(activeControl)
+			: null;
+	useLayoutEffect(() => restoreSidebarFocus(rowFocus), [orderedSessions]);
 	const [menu, setMenu] = useState<
 		| { kind: "project"; id: string; x: number; y: number }
 		| { kind: "session"; id: string; projectId: string; x: number; y: number }
@@ -812,14 +818,14 @@ export default function App() {
 	 */
 	const menuEscapeAt = useRef(-1);
 	/** The control that opened the menu; focus returns to it when closing the menu leaves focus nowhere. */
-	const menuTrigger = useRef<HTMLElement | null>(null);
+	const menuTrigger = useRef<{ control: HTMLElement; group: HTMLElement | null } | null>(null);
 	const menuWasOpen = useRef(false);
 	/** Labels each workspace group by its heading. */
 	const projectHeadingPrefix = useId();
 	const openMenu = (next: NonNullable<typeof menu>, trigger: HTMLElement) => {
 		// A menu never opens over a pending heading drag, so the captured pointer cannot reorder later.
 		clearProjectDrag();
-		menuTrigger.current = trigger;
+		menuTrigger.current = sidebarFocusTarget(trigger);
 		setMenu(next);
 	};
 	const [notice, setNotice] = useState("");
@@ -2550,9 +2556,7 @@ export default function App() {
 		menuTrigger.current = null;
 		// Escape, Tab, the scrim and an item that only closes the menu leave focus on the removed menu;
 		// an item that moved focus on purpose (a dialog, the composer) keeps it.
-		const active = document.activeElement;
-		if (active && active !== document.body && active.isConnected) return;
-		if (trigger?.isConnected) trigger.focus();
+		restoreSidebarFocus(trigger);
 	}, [menu]);
 	/** Roving focus over the enabled items: arrows wrap, Home/End jump, a letter finds the next match. */
 	const moveMenuFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
