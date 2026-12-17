@@ -538,6 +538,8 @@ export async function openLifecycleSessionManager(
 			const inspected = await SessionManager.inspectSessionTailReadOnly(source.path, hostStorage);
 			if (inspected.kind === "error" || inspected.identity.sessionId !== source.id)
 				throw new Error("The host-supplied session store has no resumable transcript for this session.");
+			if (!source.identity || inspected.identity.sha256 !== source.identity.sha256)
+				throw new Error("Lifecycle saved session authority changed before the session host consumed it.");
 			const opened = await SessionManager.openExistingStrict(
 				inspected.identity,
 				SessionManager.explicitDestination(path.join(agentDir, "sessions")),

@@ -9,8 +9,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { openLifecycleSessionManager } from "../src/commands/sdk";
-import { deriveLifecycleDeadlines, type SessionLifecycleLaunchRequest } from "../src/sdk/broker/lifecycle";
-import { HOST_SESSION_STORAGE_MODULE_ENV } from "../src/session/host-session-storage";
+import {
+	deriveLifecycleDeadlines,
+	type SessionLifecycleLaunchRequest,
+	type SessionLifecycleTranscriptIdentity,
+} from "../src/sdk/broker/lifecycle";
+import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
+import { SessionManager } from "../src/session/session-manager";
 import { HOST_STORE_KEY, type RecordingStorage } from "./fixtures/host-session-storage-module";
 
 const moduleFile = path.join(import.meta.dir, "fixtures", "host-session-storage-module.ts");
@@ -29,6 +34,7 @@ describe("lifecycle host with a host-supplied session store", () => {
 		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = moduleFile;
 		process.env.GJC_SESSION_ID = "host-store-fixture";
 		process.env.GJC_LIFECYCLE_REQUEST_ID = "host-store-marker";
+		resetHostSessionStorageForTests();
 		(globalThis as unknown as Record<symbol, unknown>)[HOST_STORE_KEY] = undefined;
 	});
 
@@ -59,6 +65,19 @@ describe("lifecycle host with a host-supplied session store", () => {
 	}
 
 	const store = () => (globalThis as unknown as Record<symbol, RecordingStorage>)[HOST_STORE_KEY];
+
+	async function admittedIdentity(sessionFile: string): Promise<SessionLifecycleTranscriptIdentity> {
+		const inspected = await SessionManager.inspectSessionTailReadOnly(sessionFile, store());
+		if (inspected.kind === "error") throw new Error("Expected an inspectable host-store transcript");
+		return {
+			dev: inspected.identity.dev.toString(),
+			ino: inspected.identity.ino.toString(),
+			size: inspected.identity.size,
+			mtimeMs: inspected.identity.mtimeMs,
+			mtimeNs: inspected.identity.mtimeNs.toString(),
+			sha256: inspected.identity.sha256,
+		};
+	}
 
 	it("creates and resumes a session entirely through the supplied store", async () => {
 		const agentDir = path.join(root, "agent");
@@ -94,9 +113,10 @@ describe("lifecycle host with a host-supplied session store", () => {
 		const onDisk = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
 		expect(onDisk).toEqual([]);
 
+		const sessionIdentity = await admittedIdentity(sessionFile);
 		store().readPaths.clear();
 		const resumed = await openLifecycleSessionManager(
-			request("session.resume", { sessionId, sessionPath: sessionFile }),
+			request("session.resume", { sessionId, sessionPath: sessionFile, sessionIdentity }),
 			root,
 			agentDir,
 		);
@@ -109,6 +129,48 @@ describe("lifecycle host with a host-supplied session store", () => {
 		} finally {
 			await resumed.sessionManager.close();
 		}
+	});
+
+	it("refuses to resume when the host-store transcript changed after broker admission", async () => {
+		const agentDir = path.join(root, "agent");
+		const created = await openLifecycleSessionManager(request("session.create"), root, agentDir);
+		const manager = created.sessionManager;
+		if (!manager) throw new Error("Expected the host store to produce a session manager");
+		manager.appendMessage({ role: "user", content: "sealed hello", timestamp: Date.now() });
+		manager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "sealed reply" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await manager.flush();
+		const sessionFile = manager.getSessionFile();
+		const sessionId = manager.getSessionId();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await manager.close();
+
+		const sessionIdentity = await admittedIdentity(sessionFile);
+		const stored = store().readTextSync(sessionFile);
+		store().writeTextSync(sessionFile, stored.replace("sealed hello", "replaced hello"));
+
+		await expect(
+			openLifecycleSessionManager(
+				request("session.resume", { sessionId, sessionPath: sessionFile, sessionIdentity }),
+				root,
+				agentDir,
+			),
+		).rejects.toThrow("Lifecycle saved session authority changed before the session host consumed it.");
 	});
 
 	it("refuses to fork through a host store and never falls back to files", async () => {

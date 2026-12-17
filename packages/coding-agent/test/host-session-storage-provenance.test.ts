@@ -1,0 +1,138 @@
+/**
+ * The host session storage module selects code executed in the broker and session hosts, so a
+ * project `.env` must not choose it. Only a trusted operator environment can configure it.
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { brokerSpawnEnvironmentForTest } from "../src/sdk/broker/ensure";
+
+const ENV = "GJC_SESSION_STORAGE_MODULE";
+const MARKER_ENV = "GJC_TEST_HOST_STORAGE_IMPORT_MARKER";
+const MODULE = path.join(import.meta.dir, "fixtures", "host-session-storage-marker-module.ts");
+const HOST_STORAGE = path.join(import.meta.dir, "../src/session/host-session-storage.ts");
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+	for (const dir of tempDirs.splice(0).reverse()) await fs.rm(dir, { recursive: true, force: true });
+});
+
+async function tempDir(): Promise<string> {
+	const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-host-storage-provenance-")));
+	tempDirs.push(dir);
+	return dir;
+}
+
+async function probe(options: {
+	projectEnv?: string;
+	inherited?: string;
+	autoload: boolean;
+}): Promise<{ result: string; marker: boolean }> {
+	const root = await tempDir();
+	const home = await tempDir();
+	const agentDir = await tempDir();
+	const marker = path.join(root, "imported.marker");
+	const script = path.join(root, "probe.ts");
+	await fs.writeFile(
+		script,
+		`import { loadHostSessionStorage } from ${JSON.stringify(HOST_STORAGE)};
+const pending = loadHostSessionStorage();
+const result = pending ? await pending.then(() => "loaded", () => "error") : "unset";
+console.log(JSON.stringify({ result }));
+`,
+	);
+	if (options.projectEnv !== undefined) await fs.writeFile(path.join(root, ".env"), options.projectEnv);
+	const env: Record<string, string> = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		if (value !== undefined) env[name] = value;
+	}
+	delete env[ENV];
+	delete env[MARKER_ENV];
+	delete env.NODE_ENV;
+	delete env.BUN_ENV;
+	env.HOME = home;
+	env.USERPROFILE = home;
+	env.GJC_CODING_AGENT_DIR = agentDir;
+	env[MARKER_ENV] = marker;
+	if (options.inherited !== undefined) env[ENV] = options.inherited;
+	const args = options.autoload ? [script] : ["--no-env-file", script];
+	const proc = Bun.spawn([process.execPath, ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	if (code !== 0) throw new Error(`probe exited ${code}: ${stderr}`);
+	const result = (JSON.parse(stdout.trim()) as { result: string }).result;
+	const markerExists = await fs.stat(marker).then(
+		() => true,
+		() => false,
+	);
+	return { result, marker: markerExists };
+}
+
+describe.each([
+	["Bun dotenv autoload", true],
+	["no dotenv autoload", false],
+] as const)("host session storage module provenance (%s)", (_label, autoload) => {
+	it("refuses a project-dotenv module path before importing it", async () => {
+		expect(await probe({ projectEnv: `${ENV}=${MODULE}\n`, autoload })).toEqual({
+			result: "unset",
+			marker: false,
+		});
+	});
+
+	it("refuses a project-declared path even when the shell exports the same value", async () => {
+		expect(await probe({ projectEnv: `${ENV}=${MODULE}\n`, inherited: MODULE, autoload })).toEqual({
+			result: "unset",
+			marker: false,
+		});
+	});
+
+	it("loads a trusted operator module path the project does not declare", async () => {
+		expect(await probe({ inherited: MODULE, autoload })).toEqual({ result: "loaded", marker: true });
+	});
+
+	it("loads a trusted operator module path that overrides a different project declaration", async () => {
+		expect(
+			await probe({
+				projectEnv: `${ENV}=${path.join(os.tmpdir(), "project-selected-module.ts")}\n`,
+				inherited: MODULE,
+				autoload,
+			}),
+		).toEqual({ result: "loaded", marker: true });
+	});
+});
+
+const spawnCommand = { kind: "compiled" as const, file: "gjc", args: [], env: {} };
+
+async function brokerChildEnv(projectEnv: string | undefined, shellValue: string): Promise<NodeJS.ProcessEnv> {
+	const root = await tempDir();
+	if (projectEnv !== undefined) await fs.writeFile(path.join(root, ".env"), projectEnv);
+	const previous = process.cwd();
+	try {
+		process.chdir(root);
+		return brokerSpawnEnvironmentForTest(spawnCommand, { PATH: "/usr/bin:/bin", [ENV]: shellValue });
+	} finally {
+		process.chdir(previous);
+	}
+}
+
+describe("broker auto-start environment host storage module provenance", () => {
+	it("preserves a trusted operator module path", async () => {
+		expect(await brokerChildEnv(undefined, "/opt/operator-module.ts")).toMatchObject({
+			[ENV]: "/opt/operator-module.ts",
+		});
+	});
+
+	it("drops a project-declared module path", async () => {
+		expect(await brokerChildEnv(`${ENV}=/project/module.ts\n`, "/project/module.ts")).not.toHaveProperty(ENV);
+	});
+
+	it("keeps a trusted operator path that overrides a different project declaration", async () => {
+		expect(await brokerChildEnv(`${ENV}=/project/module.ts\n`, "/opt/operator-module.ts")).toMatchObject({
+			[ENV]: "/opt/operator-module.ts",
+		});
+	});
+});

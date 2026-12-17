@@ -16,6 +16,7 @@ import {
 	withFileLock,
 } from "../../config/file-lock";
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
+import { HOST_SESSION_STORAGE_MODULE_ENV } from "../../session/host-session-storage";
 import { SdkClient, SdkClientError } from "../client/client";
 import { type BrokerStartupExitRecord, clearBrokerStartupExitRecord, readBrokerStartupExitRecord } from "./broker-exit";
 import {
@@ -801,6 +802,33 @@ function trustedBrokerTestSignalDirectory(
 	return accepted;
 }
 
+/**
+ * The host session storage module path from operator configuration only. A value a project
+ * dotenv supplied is rejected, and an unreadable snapshot refuses; the path is imported by
+ * the broker and its session hosts.
+ */
+function trustedHostSessionStorageModule(environment: NodeJS.ProcessEnv): string | undefined {
+	let raw: string | undefined;
+	for (const name of Object.keys(environment)) {
+		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		const value = environment[name];
+		if (value !== undefined) raw = value;
+	}
+	if (!raw) return undefined;
+	let accepted: string | undefined;
+	for (const snapshot of brokerSignalSnapshots()) {
+		if (snapshot.incomplete) return undefined;
+		const trusted = trustedCoordinatorEnv(
+			HOST_SESSION_STORAGE_MODULE_ENV,
+			{ [HOST_SESSION_STORAGE_MODULE_ENV]: raw },
+			snapshot,
+		);
+		if (trusted === undefined) return undefined;
+		accepted = trusted;
+	}
+	return accepted;
+}
+
 /** Drop a project-dotenv signal directory. Keep a trusted directory as the value that was accepted. */
 function scrubUntrustedBrokerTestSignalDirectory(environment: NodeJS.ProcessEnv): void {
 	const trusted = trustedBrokerTestSignalDirectory(environment);
@@ -1416,8 +1444,15 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 	// the broker's process.env into unrelated session hosts. Keep user tmux
 	// configuration (for example GJC_TMUX_SESSION, GJC_TMUX_COMMAND, GJC_MOUSE,
 	// and GJC_TMUX_PROFILE) intact. Windows environment names are case-insensitive.
+	// The process-wide host storage module is preserved only from trusted operator
+	// configuration, never from a project dotenv.
+	const trustedHostStorageModule = trustedHostSessionStorageModule(environment);
 	for (const name of Object.keys(environment)) {
 		const normalizedName = name.toUpperCase();
+		if (normalizedName === HOST_SESSION_STORAGE_MODULE_ENV) {
+			delete environment[name];
+			continue;
+		}
 		if (BROKER_SESSION_ENV_PRESERVED_NAMES.has(normalizedName)) continue;
 		if (
 			BROKER_SESSION_ENV_NAMES.has(normalizedName) ||
@@ -1425,6 +1460,7 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 		)
 			delete environment[name];
 	}
+	if (trustedHostStorageModule !== undefined) environment[HOST_SESSION_STORAGE_MODULE_ENV] = trustedHostStorageModule;
 	scrubUntrustedBrokerTestSignalDirectory(environment);
 	return environment;
 }

@@ -383,6 +383,10 @@ function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void
  * An unset permission mode means `allow`, so a restrictive runtime value is kept
  * even when the project declares it: dropping it could discard an operator's `deny`.
  * A blank mode is removed so a user or agent `.env` value can fill it.
+ * `GJC_SESSION_STORAGE_MODULE` names a module the SDK broker and session hosts import
+ * to build transcript storage. A repository `.env` must not select code imported into
+ * them; a shell export is kept unless it is the same string the project declares, or
+ * the project declaration is dynamic.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -396,6 +400,7 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"GJC_AGY_PERMISSION_MODE",
 	"GJC_DEVIN_CLI_PATH",
 	"GJC_DEVIN_PERMISSION_MODE",
+	"GJC_SESSION_STORAGE_MODULE",
 ] as const;
 
 /**
