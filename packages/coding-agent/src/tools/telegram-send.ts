@@ -60,13 +60,19 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 	private async resolveContainedFile(
 		requested: string,
 	): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+		const confinement = getActiveWorkspaceConfinement();
 		let root: string;
 		try {
 			root = await fs.promises.realpath(this.session.cwd);
 		} catch {
 			return { ok: false, error: "workspace root is unavailable" };
 		}
-		const absolute = path.isAbsolute(requested) ? requested : path.resolve(root, requested);
+		const absolute = path.resolve(root, requested);
+		// A confined session must not probe host paths outside its root, not even by
+		// reporting whether they exist. Lexically outside requests look missing.
+		if (confinement?.escapes(absolute)) {
+			return { ok: false, error: `file not found: ${requested}` };
+		}
 		let real: string;
 		try {
 			real = await fs.promises.realpath(absolute);
@@ -75,6 +81,7 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 		}
 		const rel = path.relative(root, real);
 		if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+			if (confinement) return { ok: false, error: `file not found: ${requested}` };
 			return { ok: false, error: "path escapes the workspace root; only files inside the project can be sent" };
 		}
 		let stat: fs.Stats;

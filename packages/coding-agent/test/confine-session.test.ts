@@ -3,8 +3,10 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getBundledModel } from "@gajae-code/ai";
 import { parseArgs } from "../src/cli/args";
-import type { Settings } from "../src/config/settings";
+import { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
 import {
 	confineBunConfigRefusal,
@@ -12,6 +14,7 @@ import {
 	createSessionManager,
 	SessionNotFoundError,
 } from "../src/main";
+import { AgentRegistry } from "../src/registry/agent-registry";
 import { createAgentSession } from "../src/sdk/session";
 import {
 	buildStoredSessionEntries,
@@ -20,6 +23,7 @@ import {
 	isSupportedSessionVersion,
 } from "../src/sdk/session-readonly/format";
 import { SESSION_LIST_PREFIX_BYTES } from "../src/sdk/session-readonly/metadata";
+import { AuthStorage } from "../src/session/auth-storage";
 import {
 	CONFINEMENT_UNSUPPORTED_ERROR,
 	isConfinementSupported,
@@ -792,6 +796,87 @@ describe("--confine session selection", () => {
 	});
 });
 describe("--confine scope adoption guard", () => {
+	it("closes a replacement unconfined transcript without unlinking it", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-open-replace-"));
+		const file = path.join(dir, "transcript.jsonl");
+		const replacementFile = path.join(dir, "replacement.jsonl");
+		writeTranscript(file, "confined-session", dir, true);
+		writeTranscript(replacementFile, "replacement-session", dir, false);
+		SessionManagerTestHooks.beforeExplicitSourceInspection = async () => {
+			await fs.rename(replacementFile, file);
+		};
+		try {
+			await expect(
+				SessionManager.open(
+					file,
+					SessionManager.explicitDestination(dir),
+					undefined,
+					"copy-retain",
+					"shadow",
+					undefined,
+					"resume",
+				),
+			).rejects.toThrow(/unconfined transcript/);
+			expect(fsSync.existsSync(file)).toBe(true);
+			const after = await fs.readFile(file, "utf8");
+			expect(after).toContain('"id":"replacement-session"');
+		} finally {
+			SessionManagerTestHooks.beforeExplicitSourceInspection = undefined;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses late confinement after createAgentSession binds the manager", async () => {
+		const temp = await fs.mkdtemp(path.join(os.tmpdir(), "confine-late-bind-"));
+		const workspace = path.join(temp, "workspace");
+		const agentDir = path.join(temp, "agent");
+		await fs.mkdir(workspace);
+		await fs.mkdir(agentDir);
+		const auth = await AuthStorage.create(path.join(temp, "auth.db"));
+		auth.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), undefined, {
+			automaticRefresh: false,
+		});
+		try {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			const sessionManager = SessionManager.inMemory(workspace);
+			const { session } = await createAgentSession({
+				cwd: workspace,
+				agentDir,
+				authStorage: auth,
+				modelRegistry,
+				model,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				agentRegistry: new AgentRegistry(),
+				sessionManager,
+				disableExtensionDiscovery: true,
+				toolNames: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+				skipIgnoreFiles: true,
+			});
+			try {
+				expect(session.sessionManager).toBe(sessionManager);
+				expect(() => session.sessionManager.confineToCwd()).toThrow(/bound this session/);
+				expect(session.sessionManager.isFilesystemConfined()).toBe(false);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await modelRegistry.dispose();
+			auth.close();
+			await fs.rm(temp, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects direct manager setSessionFile across scopes before migration or state changes", async () => {
 		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-direct-switch-"));
 		const root = path.join(parent, "project");

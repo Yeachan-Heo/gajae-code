@@ -150,6 +150,9 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 		// Stores of user and service data under the system paths stay closed: the system
 		// keychains, and Homebrew's service databases and configuration (TLS roots excepted).
 		'(deny file-read* (subpath "/Library/Keychains"))',
+		// The Data volume is mounted beneath /System on macOS and holds the user's files,
+		// so the /System read grant must not expose it through that pathname.
+		'(deny file-read* (subpath "/System/Volumes/Data"))',
 		'(deny file-read* (subpath "/opt/homebrew/var") (subpath "/opt/homebrew/etc") (subpath "/usr/local/var") (subpath "/usr/local/etc"))',
 		'(allow file-read* (regex #"^/(opt/homebrew|usr/local)/etc/(openssl[^/]*|ca-certificates)(/|$)"))',
 		// The root-owned links `/etc`, `/var`, `/tmp` and the files behind them that

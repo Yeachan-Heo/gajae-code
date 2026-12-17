@@ -319,6 +319,36 @@ describe("--confine shell sandbox", () => {
 		},
 	);
 	it.skipIf(process.platform !== "darwin")(
+		"denies a user's file reached through the /System/Volumes/Data pathname",
+		async () => {
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-data-volume-")));
+			const secret = path.join(os.homedir(), `.gjc-confine-data-secret-${process.pid}`);
+			const dataSecret = `/System/Volumes/Data${secret}`;
+			await fs.writeFile(secret, "hidden");
+			try {
+				// The host reads the same file through the Data-volume path; the sandbox must not.
+				expect(await fs.readFile(dataSecret, "utf8")).toBe("hidden");
+				const proc = Bun.spawn(
+					[
+						"/bin/sh",
+						"-c",
+						sandboxedShellCommand(
+							`cat ${JSON.stringify(dataSecret)} >/dev/null 2>&1 || echo data-volume-denied`,
+							root,
+						),
+					],
+					{ cwd: root, stdout: "pipe", stderr: "pipe" },
+				);
+				const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+				expect(stdout).toContain("data-volume-denied");
+				expect(stdout).not.toContain("hidden");
+			} finally {
+				await fs.rm(secret, { force: true });
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform !== "darwin")(
 		"runs a bash tool command of a confined session inside the container",
 		async () => {
 			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-tool-")));
@@ -374,6 +404,22 @@ describe("--confine shell sandbox", () => {
 		expect(pathWith(undefined, developerBin)).toBe(`${developerBin}:/usr/bin:/bin:/usr/sbin:/sbin`);
 		expect(pathWith("/bin", developerBin)).toBe(`/bin:${developerBin}`);
 		expect(pathWith("/usr/bin", "/Users/u/Developer/usr/bin")).toBe("/usr/bin");
+	});
+	it("keeps the macOS Data volume closed after the /System read grant", () => {
+		const root = path.join(os.tmpdir(), "confine-profile-data");
+		const profile = confineSandboxProfile(root, confinedShellContainer(root));
+		const lines = profile.split("\n");
+		const systemRead = lines.indexOf('(allow file-read* (subpath "/System"))');
+		const dataDeny = lines.findIndex(
+			line => line.startsWith("(deny file-read*") && line.includes('(subpath "/System/Volumes/Data")'),
+		);
+		expect(systemRead).toBeGreaterThanOrEqual(0);
+		expect(dataDeny).toBeGreaterThan(systemRead);
+		expect(
+			lines
+				.slice(dataDeny + 1)
+				.some(line => line.startsWith("(allow file-read*") && line.includes('(subpath "/System')),
+		).toBe(false);
 	});
 	it("lets the sandbox read the developer-tool cache but never write it, and closes terminal devices", () => {
 		const root = path.join(os.tmpdir(), "confine-profile");

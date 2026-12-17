@@ -7272,6 +7272,7 @@ export class AgentSession {
 		});
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
+		this.sessionManager.bindAgentSession();
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
 		this.sessionManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), config.obfuscator);
@@ -25283,6 +25284,7 @@ export class AgentSession {
 					exactRetirement = await this.#prepareExactMcpControlRetirement(previousManager.getSessionId(), true);
 					if (exactRetirement && !exactRetirement.canCommit())
 						throw new Error("Exact MCP control retirement changed before session adoption");
+					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
 					adopted = true;
 					if (!exactRetirement) revokeExactMcpControls(this);

@@ -8119,6 +8119,7 @@ export const SessionManagerTestHooks: {
 	beforeStrictMissingCheck?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeAcceptance?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeReturn?: (filePath: string, storage: SessionStorage) => void;
+	beforeExplicitSourceInspection?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedSourceStat?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeExistingSessionHydration?: (filePath: string) => void | Promise<void>;
 	beforeManagedMissingInit?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
@@ -8458,6 +8459,8 @@ export class SessionManager {
 		if (file !== undefined) this.#ownershipClaims?.recordTranscript();
 	}
 	#flushed: boolean = false;
+	/** Once an AgentSession binds this manager, its filesystem scope can no longer change. */
+	#agentSessionBound = false;
 	// Both truthy states require a rewrite on persist; only true denotes outstanding writes on flush.
 	#needsFullRewriteOnNextPersist: boolean | "migration" = false;
 	#readOnlyResume = false;
@@ -19112,9 +19115,20 @@ export class SessionManager {
 		if (refusal) throw new Error(refusal);
 	}
 
+	/**
+	 * Bind this manager to an AgentSession. Tools and caches are prepared from the
+	 * scope present at binding, so the scope may not change afterwards.
+	 */
+	bindAgentSession(): void {
+		this.#agentSessionBound = true;
+	}
+
 	/** Mark a new session as cwd-confined before its header is written. */
 	confineToCwd(): void {
 		assertConfinementSupported();
+		if (this.#agentSessionBound) {
+			throw new Error("Cannot change filesystem scope after an AgentSession has bound this session.");
+		}
 		if (this.#sessionFile && this.#flushed) {
 			throw new Error("Cannot confine a session after its transcript has been published.");
 		}
@@ -24887,19 +24901,11 @@ export class SessionManager {
 			// The manager took its own share of the claim; this one only covered the open.
 			admission?.release();
 		}
-		// Backstop for a transcript changed after the bounded header inspection.
+		// Backstop for a transcript changed after the bounded header inspection. The
+		// pathname may now name an unrelated replacement transcript: close only, never
+		// unlink, because this open cannot prove it created that file.
 		if (confinement !== "none" && !manager.isFilesystemConfined()) {
-			const sessionFile = manager.getSessionFile();
 			await manager.close();
-			if (sessionFile && storage.existsSync(sessionFile)) {
-				try {
-					storage.unlinkSync(sessionFile);
-				} catch (cleanupError) {
-					logger.warn("Rejected confined open transcript cleanup failed", {
-						error: toError(cleanupError).message,
-					});
-				}
-			}
 			throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
 		}
 		return manager;
@@ -25147,6 +25153,7 @@ export class SessionManager {
 		// owner-only and reparse guards accept.
 		if (storage instanceof FileSessionStorage) filePath = canonicalizeTrustedPath(filePath);
 		if (destination.kind === "explicit" || !(storage instanceof FileSessionStorage)) {
+			await SessionManagerTestHooks.beforeExplicitSourceInspection?.(filePath, storage);
 			let sourceSize: number | undefined;
 			try {
 				sourceSize = storage.statSync(filePath).size;
