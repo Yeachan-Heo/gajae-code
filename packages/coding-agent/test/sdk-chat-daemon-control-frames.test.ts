@@ -100,6 +100,7 @@ async function withRuntime(
 		await index.append({
 			type: "host_registered",
 			sessionId: SESSION_ID,
+			notificationsOptOut: false,
 			locator: { cwd: agentDir, worktreeRoot: null, stateRoot },
 			endpointGeneration: GENERATION,
 			pid: process.pid,

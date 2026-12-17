@@ -427,6 +427,7 @@ async function withAttachedSessionRuntime(run: (harness: AttachedRuntimeHarness)
 		await index.append({
 			type: "host_registered",
 			sessionId: SESSION_ID,
+			notificationsOptOut: false,
 			locator: { cwd: agentDir, worktreeRoot: null, stateRoot },
 			endpointGeneration: GENERATION,
 			pid: process.pid,
@@ -510,6 +511,7 @@ async function withAttachedSessionRuntime(run: (harness: AttachedRuntimeHarness)
 				await index.append({
 					type: "host_registered",
 					sessionId: SESSION_ID,
+					notificationsOptOut: false,
 					locator: { cwd: agentDir, worktreeRoot: null, stateRoot },
 					endpointGeneration: GENERATION + 1,
 					pid: process.pid,
@@ -551,6 +553,7 @@ async function withAttachedDiscordRuntime(
 		await index.append({
 			type: "host_registered",
 			sessionId: SESSION_ID,
+			notificationsOptOut: false,
 			locator: { cwd: agentDir, worktreeRoot: null, stateRoot },
 			endpointGeneration: GENERATION,
 			pid: process.pid,
@@ -747,6 +750,7 @@ test("chat daemon startup isolates an unreachable indexed endpoint from a health
 			await index.append({
 				type: "host_registered",
 				sessionId: session.sessionId,
+				notificationsOptOut: false,
 				locator: { cwd: agentDir, worktreeRoot: null, stateRoot },
 				endpointGeneration: 1,
 				pid: process.pid,
