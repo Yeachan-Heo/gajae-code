@@ -11,6 +11,7 @@ import {
 	type Model,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProvider } from "@gajae-code/ai/utils/oauth/types";
 import type { Component, OverlayHandle, SlashCommand } from "@gajae-code/tui";
@@ -2977,10 +2978,17 @@ export class SelectorController {
 			? `${copyOAuthUrlKey} or command palette → Copy OAuth URL copies the URL exactly.`
 			: "Command palette → Copy OAuth URL copies the URL exactly.";
 		const oauthUrlCopyLease = createOAuthUrlCopyLease(this.ctx);
-		if (providerId === "opencodex") {
-			this.ctx.showStatus("Checking the local OpenCodex proxy…");
-		}
 		try {
+			if (providerId === "opencodex") {
+				this.ctx.showStatus("Checking the local OpenCodex proxy…");
+				await checkOpenCodexStatus(message => this.ctx.showStatus(message));
+				await this.ctx.session.modelRegistry.refreshProvider(
+					"opencodex",
+					"online",
+					this.ctx.session.credentialSessionId,
+				);
+				return;
+			}
 			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
 			if (!baseUrl) throw new Error("Login requires a single known provider origin");
 			await this.ctx.session.modelRegistry.authStorage.login(
@@ -3064,17 +3072,10 @@ export class SelectorController {
 			}
 
 			this.ctx.chatContainer.addChild(new Spacer(1));
-			const successMessage =
-				providerId === "opencodex"
-					? `${theme.status.success} OpenCodex proxy status checked`
-					: `${theme.status.success} Successfully logged in to ${providerId}`;
+			const successMessage = `${theme.status.success} Successfully logged in to ${providerId}`;
 			this.ctx.chatContainer.addChild(new Text(theme.fg("success", successMessage), 1, 0));
-			if (providerId !== "opencodex") {
-				this.ctx.chatContainer.addChild(
-					new Text(theme.fg("dim", `Credentials saved to ${getAgentDbPath()}`), 1, 0),
-				);
-				await this.#handlePostLoginModelProfileRecommendation(providerId);
-			}
+			this.ctx.chatContainer.addChild(new Text(theme.fg("dim", `Credentials saved to ${getAgentDbPath()}`), 1, 0));
+			await this.#handlePostLoginModelProfileRecommendation(providerId);
 			this.ctx.ui.requestRender();
 		} catch (error: unknown) {
 			if (isSqliteCorruptionError(error)) this.ctx.showError(CREDENTIAL_STORE_UNREADABLE_MESSAGE);
