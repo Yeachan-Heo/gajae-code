@@ -129,6 +129,10 @@ export interface SyncSkillActiveStateOptions {
 	handoff_at?: string;
 	active_subskills?: ActiveSubskillEntry[];
 	sourceRevision?: number;
+	/** Forced reset: allow retiring an active entry whose source revision is newer than the reset source revision. */
+	resetSourceRevision?: boolean;
+	/** Deactivation must confirm the authoritative active entry was retired (not stale-skipped). */
+	requireRetirement?: boolean;
 	/** Internal seed path: retain the authoritative entry receipt if snapshot rebuilding fails. */
 	bestEffortSnapshot?: boolean;
 }
@@ -993,13 +997,18 @@ async function persistActiveEntry(
 	cwd: string,
 	sessionScope: ActiveSessionScope | undefined,
 	entry: SkillActiveEntry,
+	options?: { resetSourceRevision?: boolean; requireRetirement?: boolean },
 ): Promise<GuardedWriteResult | undefined> {
 	if (entry.active === false) {
-		await removeActiveEntry(cwd, sessionScope, entry.skill, {
+		const removal = await removeActiveEntry(cwd, sessionScope, entry.skill, {
 			cwd,
 			audit: activeStateWriterAudit("remove-active-entry", sessionScope),
 			sourceRevision: entry.source_state_revision,
+			...(options?.resetSourceRevision ? { resetSourceRevision: true } : {}),
 		});
+		if (options?.requireRetirement && removal.reason === "stale-source") {
+			throw new Error(`active workflow entry for ${entry.skill} was not retired (newer source revision)`);
+		}
 		return undefined;
 	}
 	return await writeActiveEntry(cwd, sessionScope, entry.skill, entry, {
@@ -1087,7 +1096,10 @@ export async function syncSkillActiveState(
 	};
 	const sessionScope = { sessionId: options.sessionId };
 	await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry);
-	const entryWrite = await persistActiveEntry(options.cwd, sessionScope, entry);
+	const entryWrite = await persistActiveEntry(options.cwd, sessionScope, entry, {
+		resetSourceRevision: options.resetSourceRevision,
+		requireRetirement: options.requireRetirement,
+	});
 	try {
 		await rebuildActiveState(options.cwd, sessionScope);
 	} catch (error) {

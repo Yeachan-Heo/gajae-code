@@ -86,6 +86,7 @@ import {
 	isPathIdentityWithin,
 	isSamePathIdentity,
 	physicalPathIdentity,
+	readActiveEntriesStrict,
 	readExistingStateForMutation,
 	readWorkflowTransactionJournal,
 	type StateWriterAuditContext,
@@ -157,6 +158,12 @@ function assertScopedWorkflowEnvelope(
 	if (skill === "deep-interview" && !matchesDeepInterviewIdentity(value, sessionId))
 		throw new StateCommandError(2, `${surface}: deep-interview state identity mismatch`);
 	assertSupportedWorkflowVersion(value, skill, surface);
+}
+
+function sessionIdsMayAliasByCase(a: string, b: string): boolean {
+	const left = a.normalize("NFC");
+	const right = b.normalize("NFC");
+	return left.toLowerCase() === right.toLowerCase() || left.toUpperCase() === right.toUpperCase();
 }
 
 function assertSupportedWorkflowVersion(
@@ -1273,6 +1280,9 @@ async function syncWorkflowSkillState(options: {
 	phase: string | undefined;
 	payload: Record<string, unknown>;
 	receipt?: WorkflowStateReceipt;
+	resetSourceRevision?: boolean;
+	requireRetirement?: boolean;
+	strict?: boolean;
 }): Promise<void> {
 	try {
 		await syncSkillActiveState({
@@ -1287,8 +1297,11 @@ async function syncWorkflowSkillState(options: {
 			hud: buildHudForMode(options.mode, options.payload),
 			...(options.receipt ? { receipt: options.receipt } : {}),
 			sourceRevision: existingStateRevision(options.payload),
+			...(options.resetSourceRevision ? { resetSourceRevision: true } : {}),
+			...(options.requireRetirement ? { requireRetirement: true } : {}),
 		});
-	} catch {
+	} catch (error) {
+		if (options.strict) throw error;
 		// HUD sync is best-effort and must not change command semantics.
 	}
 }
@@ -1791,6 +1804,10 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 			}
 			let existing = existingRead.kind === "valid" ? existingRead.value : {};
 			if (forced && mode === "deep-interview" && !matchesDeepInterviewIdentity(existing, sessionId)) {
+				// A case-only difference can address the same session directory on case-insensitive filesystems.
+				const storedSessionId = typeof existing.session_id === "string" ? existing.session_id : undefined;
+				if (storedSessionId !== undefined && sessionIdsMayAliasByCase(storedSessionId, sessionId))
+					throw new StateCommandError(2, `clear ${mode}: deep-interview state identity mismatch`);
 				// Clear writes an inactive envelope. Never carry foreign interview data into it.
 				assertSupportedWorkflowVersion(existing, mode, `clear ${mode}`);
 				existing = { session_id: sessionId };
@@ -1825,7 +1842,11 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 				mutationId,
 			});
 			cleared.receipt = receipt;
-			const { warning: outOfBandWarning, stamped } = await writeJsonAtomic(cwd, filePath, cleared, "clear", {
+			const {
+				warning: outOfBandWarning,
+				stamped,
+				revision: stampedRevision,
+			} = await writeJsonAtomic(cwd, filePath, cleared, "clear", {
 				sessionId,
 				skill: mode,
 				mutationId,
@@ -1835,17 +1856,34 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 				lockHeld: true,
 			});
 			const stampedReceipt = isPlainObject(stamped.receipt) ? stamped.receipt : {};
-
-			await syncWorkflowSkillState({
-				cwd,
-				mode,
-				sessionId,
-				threadId,
-				turnId,
-				active: false,
-				phase: "complete",
-				payload: cleared,
-			});
+			// Carry the lock-owned revision onto the payload so active-entry cleanup fences on
+			// the revision this clear actually wrote, then confirm the entry really retired.
+			cleared.state_revision = stampedRevision;
+			try {
+				await syncWorkflowSkillState({
+					cwd,
+					mode,
+					sessionId,
+					threadId,
+					turnId,
+					active: false,
+					phase: "complete",
+					payload: cleared,
+					resetSourceRevision: forced,
+					requireRetirement: true,
+					strict: true,
+				});
+				const remainingEntries = await readActiveEntriesStrict(cwd, sessionId);
+				if (remainingEntries.some(entry => entry.skill === mode && entry.active !== false)) {
+					throw new Error(`active workflow entry for ${mode} remains after clear`);
+				}
+			} catch (error) {
+				if (error instanceof StateCommandError) throw error;
+				throw new StateCommandError(
+					1,
+					`cleared ${mode} state but failed to retire the active workflow entry: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
 			await touchStateActivityMarker(cwd, sessionId, filePath);
 			return {
 				status: 0,

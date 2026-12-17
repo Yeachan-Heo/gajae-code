@@ -129,6 +129,13 @@ export interface StateWriterOptions {
 	/** Advance a cache source revision under the target lock when the value carries none. */
 	advanceSourceRevision?: boolean;
 	/**
+	 * Authoritative reset: delete an active entry under the target lock even when
+	 * its persisted source revision is newer than a reset (rolled-back) source
+	 * revision. Callers must only use this for explicit forced resets; the entry
+	 * lock still serializes the read/delete against active-entry writers.
+	 */
+	resetSourceRevision?: boolean;
+	/**
 	 * Cross-process lock tuning for read-modify-write paths that route through
 	 * `withWorkflowStateLock` / `updateJsonAtomic`. Omit for the hardened
 	 * `withFileLock` defaults.
@@ -171,6 +178,7 @@ export class StatePublicationUncertainError extends Error {
 export interface DeleteResult {
 	path: string;
 	deleted: boolean;
+	reason?: "absent" | "stale-source";
 }
 
 export interface ActiveSessionScope {
@@ -1538,18 +1546,19 @@ export async function removeActiveEntry(
 		filePath,
 		async () => {
 			const current = await readJsonIfPresent(filePath);
+			if (current === undefined) return { path: filePath, deleted: false, reason: "absent" };
 			const incomingSourceRevision = options?.sourceRevision;
 			if (
-				current !== undefined &&
+				!options?.resetSourceRevision &&
 				incomingSourceRevision !== undefined &&
 				incomingSourceRevision < persistedSourceRevision(current)
 			) {
-				return { path: filePath, deleted: false };
+				return { path: filePath, deleted: false, reason: "stale-source" };
 			}
 			const deleted = await atomicRemove(filePath);
 			if (deleted) await maybeAudit(filePath, options);
 			if (deleted) invalidateActiveStateCacheForScope(cwd, sessionScope);
-			return { path: filePath, deleted };
+			return deleted ? { path: filePath, deleted: true } : { path: filePath, deleted: false, reason: "absent" };
 		},
 		options?.lock,
 	);
