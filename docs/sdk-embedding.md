@@ -429,6 +429,22 @@ swaps and queues accepted preset updates before admitting waiting refreshes. Out
 that window settings swaps remain synchronous and preset updates use the normal catalog
 queue. Late recovery after startup extensions repeats validation and refreshes displaced
 provider catalogs.
+A provider-setup commit on the same registry (a models.yml write and its offline reload)
+keeps its queue slot during this window and runs once the restore releases. A restore
+that sees such a commit releases, waits for the reload, and repeats cleanup and
+discovery against the committed config. If the latest commit's reload failed or left a
+models.yml config error, the restore fails startup instead of using the previous configuration,
+until a later commit or full reload succeeds without one. If any commit was pending when the
+restore started, was queued after the model was selected, or interrupted its
+selection (including a settings fallback or a late recovery after extensions load), the SDK rebinds the exact
+selected provider/model to the committed catalog before building the agent. It never
+reselects another model there. A discovered model must also be listed by the provider's
+current endpoint; if it was not, the SDK fetches that provider's catalog once. Startup
+fails if the model is missing, has no current-endpoint listing, is no longer
+authenticated, or changed API.
+Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
+same-scope refresh queued after a commit while they hold it: the commit waits for the
+holder and the refresh waits for the commit.
 Concurrent opt-in resumes for different scopes take turns.
 Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
 skip this lookup. Qualify the credential selector to discover models through that account.
