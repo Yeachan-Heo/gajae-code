@@ -69,6 +69,8 @@ export interface OpenAiRemoteCompactionResponse extends OpenAiRemoteCompactionPr
 export interface RemoteCompactionRequest {
 	systemPrompt: string;
 	prompt: string;
+	/** Maximum tokens the endpoint should use for the returned summary. */
+	maxTokens?: number;
 }
 
 export interface RemoteCompactionResponse {
@@ -591,6 +593,7 @@ export async function requestRemoteCompaction(
 	const sanitizedRequest: RemoteCompactionRequest = {
 		systemPrompt: neutralizeReservedControlTokens(request.systemPrompt),
 		prompt: neutralizeReservedControlTokens(request.prompt),
+		...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
 	};
 	const response = await fetch(endpoint, {
 		method: "POST",

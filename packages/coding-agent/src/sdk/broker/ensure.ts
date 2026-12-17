@@ -978,6 +978,10 @@ function brokerSpawnLogPath(agentDir: string): string {
 	return path.join(agentDir, "sdk", `broker-spawn.${randomUUID()}.log`);
 }
 
+function brokerStderrLogPath(agentDir: string, pid: number): string {
+	return path.join(agentDir, "sdk", `broker-${pid}.log`);
+}
+
 /** Opens an isolated, bounded-lifetime diagnostic sink for one broker spawn. */
 export async function openBrokerSpawnLog(agentDir: string): Promise<BrokerSpawnLog | undefined> {
 	try {
@@ -1026,6 +1030,14 @@ async function waitForBrokerExitBeforeReadingSpawnLog(
 async function removeBrokerSpawnLog(spawnLogPath: string): Promise<void> {
 	try {
 		await fs.unlink(spawnLogPath);
+	} catch {
+		// Diagnostics are best-effort and must not affect broker ownership.
+	}
+}
+
+async function retainBrokerSpawnLog(spawnLogPath: string, agentDir: string, pid: number): Promise<void> {
+	try {
+		await fs.rename(spawnLogPath, brokerStderrLogPath(agentDir, pid));
 	} catch {
 		// Diagnostics are best-effort and must not affect broker ownership.
 	}
@@ -1660,6 +1672,7 @@ async function ensureBrokerOnce(
 	// waits for the exact lock generation to release, then rechecks discovery.
 	// Fixture leases always spawn their own.
 	let spawnLog: BrokerSpawnLog | undefined;
+	let retainedBrokerPid: number | undefined;
 	const releaseSpawnLock = initiator === "fixture-lease" ? async () => {} : await acquireSpawnLock(settings.agentDir);
 	let spawnLockReleased = false;
 	try {
@@ -1681,7 +1694,10 @@ async function ensureBrokerOnce(
 				? await withBrokerStartupLock(
 						settings.agentDir,
 						fenceDeadline => reconcileBrokerGenerationForStartup(settings, fenceDeadline),
-						{ deadlineAt: deadline },
+						{
+							deadlineAt: deadline,
+							onContended: () => void emitBrokerStartupTestSignal("retirement-fence-contended"),
+						},
 					)
 				: observed;
 		if (discoveredUnderLock) return { kind: "external-discovery", discovery: discoveredUnderLock };
@@ -1794,6 +1810,7 @@ async function ensureBrokerOnce(
 					}
 				}
 				if (await owner.markReady(discovered)) {
+					retainedBrokerPid = discovered.pid;
 					return initiator === "fixture-lease"
 						? { kind: "local-started-fixture", discovery: discovered, owner, child }
 						: { kind: "local-started-discovery", discovery: discovered };
@@ -2001,7 +2018,11 @@ async function ensureBrokerOnce(
 		}
 		throw failure;
 	} finally {
-		if (spawnLog) await removeBrokerSpawnLog(spawnLog.path);
+		if (spawnLog) {
+			if (retainedBrokerPid !== undefined)
+				await retainBrokerSpawnLog(spawnLog.path, settings.agentDir, retainedBrokerPid);
+			else await removeBrokerSpawnLog(spawnLog.path);
+		}
 		if (!spawnLockReleased) await releaseSpawnLock();
 	}
 }
