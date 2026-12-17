@@ -104,10 +104,15 @@ export class SessionHub extends Container {
 			if (job.kind === "task" && !isJobFailure(job)) continue;
 			if (isJobFailure(job)) failedKeys.add(`${job.id}\u0000${job.generation}`);
 		}
-		const running =
-			snapshot.monitors.filter(monitor => monitor.status === "running" && !monitor.backgrounded).length +
-			(snapshot.jobs ?? []).filter(job => job.kind !== "task" && job.status === "running").length +
-			(snapshot.crons ?? []).filter(cron => cron.firing === true).length;
+		const runningKeys = new Set<string>();
+		const jobIdentity = (job: { id: string; generation?: string }) => `${job.id}\u0000${job.generation ?? ""}`;
+		for (const monitor of snapshot.monitors) {
+			if (monitor.status === "running" && !monitor.backgrounded) runningKeys.add(jobIdentity(monitor));
+		}
+		for (const job of snapshot.jobs ?? []) {
+			if (job.kind !== "task" && job.status === "running") runningKeys.add(jobIdentity(job));
+		}
+		const running = runningKeys.size + (snapshot.crons ?? []).filter(cron => cron.firing === true).length;
 		const failed = failedKeys.size;
 		const attention = snapshot.failedUnacknowledged || failed > 0 ? Math.max(1, failed) : 0;
 		const summary =
@@ -218,7 +223,9 @@ export class SessionHub extends Container {
 			if (!this.#jobs) return `${back}  Tab:tabs  ?:help`;
 			if (this.#jobs.confirming) return "y:confirm  n/Esc:cancel";
 			if (this.#jobs.inDetail)
-				return `${this.#help ? "Tab/Shift+Tab:tabs  j/k:select  Enter:choose  Esc:list  ?:close" : "j/k:select  Enter:choose  Esc:list  Tab:tabs  ?:help"}  ${this.#backHint("main")}`;
+				return this.#help
+					? "Tab/Shift+Tab:tabs  j/k:select  Enter:choose  Esc:list  ?:close"
+					: "j/k:select  Enter:choose  Esc:list  Tab:tabs  ?:help";
 			return this.#help
 				? "Tab/Shift+Tab:tabs  j/k:select  Enter:detail  Esc:main  ?:close"
 				: `j/k:select  Enter:detail  ${this.#backHint("main")}  Tab:tabs  ?:help`;
@@ -261,19 +268,9 @@ export class SessionHub extends Container {
 	override render(width: number) {
 		const height = Math.max(1, process.stdout.rows || 40);
 		const bordered = height >= 10;
-		let header: string[];
-		let bodyHeight: number;
-		let hint: string | undefined;
-		if (bordered) {
-			header = this.#headerLines(width);
-			bodyHeight = Math.max(1, height - 7);
-			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
-		} else {
-			const tabsLine = this.#headerLines(width)[1] ?? "";
-			header = height >= 4 ? [tabsLine] : [];
-			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
-			bodyHeight = Math.max(1, height - header.length - (hint ? 1 : 0));
-		}
+		const headerRows = bordered ? 0 : height >= 4 ? 1 : 0;
+		const hintVisible = bordered || height >= 6;
+		const bodyHeight = bordered ? Math.max(1, height - 7) : Math.max(1, height - headerRows - (hintVisible ? 1 : 0));
 		let body: string[];
 		if (this.#tab === "Sessions") body = this.#renderSessions(width, bodyHeight);
 		else if (this.#tab === "Jobs") body = this.#renderJobs(width, bodyHeight);
@@ -285,6 +282,16 @@ export class SessionHub extends Container {
 			];
 		}
 		body = Array.from({ length: bodyHeight }, (_, index) => truncateToWidth(body[index] ?? "", width));
+		let header: string[];
+		let hint: string | undefined;
+		if (bordered) {
+			header = this.#headerLines(width);
+			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
+		} else {
+			const tabsLine = this.#headerLines(width)[1] ?? "";
+			header = height >= 4 ? [tabsLine] : [];
+			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
+		}
 		const lines = [
 			...(bordered ? new DynamicBorder().render(width) : []),
 			...header,

@@ -21,6 +21,7 @@ const DEFINITE_REJECTION_CODES = new Set([
 	"capacity",
 	"closed",
 	"aborted",
+	"busy",
 ]);
 const UNCONFIRMED_CODES = new Set(["client_ref_conflict", "uncertain_after_send", "connection_closed", "timeout"]);
 

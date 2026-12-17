@@ -41,7 +41,7 @@ export function taskHubState(status: ObservableSession["status"]): HubSessionSta
 export function hostedHubState(hostState: HostedSessionSummary["hostState"], running = false): HubSessionState {
 	switch (hostState) {
 		case "open":
-			return running ? "Running" : "Finished";
+			return running ? "Running" : "Waiting";
 		case "closing":
 			return "Waiting";
 		case "closed":

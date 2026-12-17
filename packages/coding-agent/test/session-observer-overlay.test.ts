@@ -889,3 +889,65 @@ describe("SessionObserverOverlayComponent explicit refresh ownership", () => {
 		}
 	});
 });
+
+describe("SessionObserverOverlayComponent hosted roster polling", () => {
+	test("retries failed and running hosted state queries until terminal", async () => {
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		const turn = { clientRef: "turn", commandId: "command", turnId: "turn" };
+		const child = {
+			sessionId: "child",
+			label: "Child",
+			cwd: "/repo",
+			hostState: "open" as const,
+			handle: "handle",
+			turn,
+		};
+		const outcomes = ["fail", "running", "terminal"] as const;
+		let calls = 0;
+		const service = {
+			assertFocus() {},
+			subscribeFocus() {
+				return () => {};
+			},
+			async read() {
+				return { entries: [], truncated: false, retentionGap: false };
+			},
+			async result() {
+				const outcome = outcomes[calls++] ?? "terminal";
+				if (outcome === "fail") throw new Error("query failed");
+				return outcome === "running" ? { status: "in_flight" } : { status: "terminal_ok" };
+			},
+			async steer() {
+				return "queued";
+			},
+			async prompt() {
+				return turn;
+			},
+		};
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			startOnRoster: true,
+			hosted: () => [child],
+			service: service as never,
+			requestRender: () => {},
+		});
+		const roster = () => overlay.renderHubRoster(80, 24, { focused: true }).join("\n");
+		expect(roster()).toContain("Waiting");
+		await Bun.sleep(0);
+		expect(roster()).not.toContain("Finished");
+		expect(roster()).toContain("Unavailable");
+		expect(calls).toBe(1);
+		overlay.refreshFromRegistry();
+		await Bun.sleep(0);
+		expect(calls).toBe(2);
+		expect(roster()).toContain("Running");
+		overlay.refreshFromRegistry();
+		await Bun.sleep(0);
+		expect(calls).toBe(3);
+		expect(roster()).toContain("Finished");
+		overlay.refreshFromRegistry();
+		await Bun.sleep(0);
+		expect(calls).toBe(3);
+		overlay.dispose();
+	});
+});
