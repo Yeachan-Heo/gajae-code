@@ -145,6 +145,64 @@ describe("auth-broker wire surface", () => {
 		);
 	});
 
+	test("credential import and upsert responses omit pre-existing legacy local-inference keys", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const legacyCases = [
+			{
+				provider: "vllm",
+				credential: { type: "api_key" as const, key: "legacy-loopback-secret", origin: "http://127.0.0.1:8000" },
+			},
+			{
+				provider: "sglang",
+				credential: { type: "api_key" as const, key: "legacy-unbound-secret" },
+			},
+		];
+		const routes = [
+			{
+				path: "/v1/credential",
+				call: (provider: string, credential: { type: "api_key"; key: string; origin: string }) =>
+					client.uploadCredential(provider, credential),
+			},
+			{
+				path: "/v1/credential/if-absent",
+				call: (provider: string, credential: { type: "api_key"; key: string; origin: string }) =>
+					client.uploadCredentialIfAbsent(provider, credential),
+			},
+			{
+				path: "/v1/credential/if-provider-empty",
+				call: (provider: string, credential: { type: "api_key"; key: string; origin: string }) =>
+					client.uploadCredentialIfProviderEmpty(provider, credential),
+			},
+		] as const;
+		for (const { provider, credential } of legacyCases) {
+			const fresh = {
+				type: "api_key" as const,
+				key: `remote-${provider}-secret`,
+				origin: "https://models.example.test",
+			};
+			for (const route of routes) {
+				await storage!.set(provider, credential);
+				const called = await route.call(provider, fresh);
+				expect(JSON.stringify(called)).not.toContain(credential.key);
+				expect(
+					called.entries.some(
+						entry => entry.credential.type === "api_key" && entry.credential.key === credential.key,
+					),
+				).toBe(false);
+
+				await storage!.set(provider, credential);
+				const response = await fetch(`${handle!.url}${route.path}`, {
+					method: "POST",
+					headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+					body: JSON.stringify({ provider, credential: fresh }),
+				});
+				expect(response.status).toBe(200);
+				const body = await response.text();
+				expect(body).not.toContain(credential.key);
+			}
+		}
+	});
+
 	test("head client rejects legacy broker snapshots that expose local-inference keys", async () => {
 		const legacySnapshot = {
 			generation: 3,

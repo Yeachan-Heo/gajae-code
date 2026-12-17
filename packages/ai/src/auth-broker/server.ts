@@ -12,7 +12,7 @@
 import * as crypto from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import { isNoAuthBrowserOriginRequest, timingSafeEqual } from "../auth-gateway/http";
-import type { AuthCredential, AuthStorage } from "../auth-storage";
+import type { AuthCredential, AuthCredentialSnapshotEntry, AuthStorage } from "../auth-storage";
 import type { Provider } from "../types";
 import { assertAuthenticatedOrLoopback, hostHeaderMatchesBind, parseBind } from "../utils/parse-bind";
 import { AUTH_BROKER_EPOCH_HEADER } from "./client";
@@ -305,6 +305,11 @@ function computeRotatesInMs(
 	return Math.max(0, rotatesAt - serverNowMs);
 }
 
+/** Drop restricted local-inference rows from every outbound credential-entry payload. */
+function outboundBrokerCredentialEntries<T extends AuthCredentialSnapshotEntry>(entries: readonly T[]): T[] {
+	return entries.filter(entry => !isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential));
+}
+
 function buildSnapshot(
 	storage: AuthStorage,
 	refresher: AuthBrokerRefresher | undefined,
@@ -316,12 +321,10 @@ function buildSnapshot(
 	const { wire, nextSweepAt } = resolveRefresherSchedule(refresher, serverNowMs);
 	// The same loopback origin names a different listener on each broker client.
 	// Keep local inference keys in the host store, not in pull or stream snapshots.
-	const credentials: SnapshotEntry[] = base.credentials
-		.filter(({ provider, credential }) => !isBrokerRestrictedLocalInferenceCredential(provider, credential))
-		.map(entry => ({
-			...entry,
-			rotatesInMs: computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs),
-		}));
+	const credentials: SnapshotEntry[] = outboundBrokerCredentialEntries(base.credentials).map(entry => ({
+		...entry,
+		rotatesInMs: computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs),
+	}));
 	return {
 		...(includeEpoch ? { epoch } : {}),
 		generation: base.generation,
@@ -796,7 +799,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const response: CredentialIfAbsentUploadResponse = {
 							inserted: result.inserted,
 							reason: result.reason,
-							entries: result.entries,
+							entries: outboundBrokerCredentialEntries(result.entries),
 						};
 						return json(200, response);
 					} catch (error) {
@@ -826,7 +829,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const response: CredentialIfAbsentUploadResponse = {
 							inserted: result.inserted,
 							reason: result.reason,
-							entries: result.entries,
+							entries: outboundBrokerCredentialEntries(result.entries),
 						};
 						return json(200, response);
 					} catch (error) {
@@ -869,7 +872,9 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							peer,
 							providerTotal: entries.length,
 						});
-						const response: CredentialUploadResponse = { entries };
+						const response: CredentialUploadResponse = {
+							entries: outboundBrokerCredentialEntries(entries),
+						};
 						return json(200, response);
 					} catch (error) {
 						const message = cleanReason(error) ?? "Credential upload failed";
