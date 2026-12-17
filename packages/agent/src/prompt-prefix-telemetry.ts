@@ -9,6 +9,7 @@
  */
 
 import type { Context, Message, Model, PromptPrefixChange, PromptPrefixTelemetry } from "@gajae-code/ai";
+import { seedDigest } from "./seed-snapshot";
 
 /**
  * Per-call request options that provider adapters use when serializing the
@@ -26,8 +27,11 @@ interface PromptPrefixObservation {
 	optionsHash: bigint;
 	systemHash: bigint;
 	toolsHash: bigint;
-	messageHashes: bigint[];
+	messageHashes: BigUint64Array;
+	words: Uint32Array;
 	messageRoles: Message["role"][];
+	messageCsv: string;
+	hash: string;
 }
 
 /** Tool schemas can carry bigint bounds (e.g. 64-bit integer limits), which plain JSON.stringify rejects. */
@@ -70,49 +74,96 @@ export class PromptPrefixTracker {
 		context: Context,
 		options: PromptPrefixRequestOptions = {},
 	): PromptPrefixTelemetry {
-		const current: PromptPrefixObservation = {
-			modelKey: `${model.provider}/${model.id}`,
-			optionsHash: hashJson([options.toolChoice ?? null, options.reasoning ?? null, options.serviceTier ?? null]),
-			systemHash: hashJson(context.systemPrompt ?? []),
-			toolsHash: hashJson(context.tools ?? []),
-			messageHashes: context.messages.map(hashJson),
-			messageRoles: context.messages.map(message => message.role),
-		};
+		const modelKey = `${model.provider}/${model.id}`;
+		const optionsHash = hashJson([
+			options.toolChoice ?? null,
+			options.reasoning ?? null,
+			options.serviceTier ?? null,
+		]);
+		const systemHash = hashJson(context.systemPrompt ?? []);
+		const toolsHash = hashJson(context.tools ?? []);
+		const count = context.messages.length;
 		const previous = this.#previous;
-		this.#previous = current;
-
-		let reusedMessages = 0;
-		if (previous && previous.modelKey === current.modelKey) {
-			const max = Math.min(previous.messageHashes.length, current.messageHashes.length);
-			while (
-				reusedMessages < max &&
-				previous.messageHashes[reusedMessages] === current.messageHashes[reusedMessages]
-			)
-				reusedMessages++;
+		// Consume the old buffers in place. On serialization failure observe resets the lineage.
+		this.#previous = undefined;
+		const roles = previous?.messageRoles ?? [];
+		const previousMessages = roles.length;
+		let messageHashes = previous?.messageHashes;
+		if (!messageHashes || count > messageHashes.length || count * 4 < messageHashes.length) {
+			messageHashes = new BigUint64Array(count + (count >>> 2));
 		}
+		const words = previous?.messageHashes === messageHashes ? previous.words : new Uint32Array(messageHashes.buffer);
+		const current: PromptPrefixObservation = {
+			modelKey,
+			optionsHash,
+			systemHash,
+			toolsHash,
+			messageHashes,
+			words,
+			messageRoles: roles,
+			messageCsv: "",
+			hash: "",
+		};
+		let reusedMessages = 0;
+		let divergedRole = count < previousMessages ? roles[count] : undefined;
+		const oldWords = previous?.modelKey === modelKey ? previous.words : undefined;
+		for (let index = 0; index < count; index++) {
+			const message = context.messages[index];
+			const digest = seedDigest(message)?.telemetry ?? hashJson(message);
+			if (oldWords && index === reusedMessages && index < previousMessages) {
+				// Compare both native-order halves without boxing bigint reads. Save them
+				// before writing because the views share storage except during resize.
+				const offset = index * 2;
+				const a = oldWords[offset];
+				const b = oldWords[offset + 1];
+				messageHashes[index] = digest;
+				if (a === words[offset] && b === words[offset + 1]) reusedMessages++;
+				else divergedRole = roles[index];
+			} else {
+				messageHashes[index] = digest;
+			}
+			roles[index] = message.role;
+		}
+		roles.length = count;
 
 		let change: PromptPrefixChange;
 		if (!previous) change = "initial";
 		else if (previous.modelKey !== current.modelKey) change = "model";
 		else if (previous.toolsHash !== current.toolsHash) change = "tools";
 		else if (previous.systemHash !== current.systemHash) change = "system";
-		else if (reusedMessages < previous.messageHashes.length) change = "messages";
+		else if (reusedMessages < previousMessages) change = "messages";
 		else if (previous.optionsHash !== current.optionsHash) change = "options";
 		else change = "append";
 
-		const hash = Bun.hash
-			.xxHash64(
-				`${current.modelKey}|${current.optionsHash}|${current.toolsHash}|${current.systemHash}|${current.messageHashes.join(",")}`,
-			)
-			.toString(16)
-			.padStart(16, "0");
+		// Keep only the last request's decimal digests, never message JSON. The
+		// legacy hash needs the exact comma-separated bytes, not a rolling hash.
+		if (previous && reusedMessages === previousMessages) {
+			current.messageCsv = previous.messageCsv;
+			if (reusedMessages < count) {
+				const suffix = messageHashes.subarray(reusedMessages, count).join(",");
+				current.messageCsv += reusedMessages ? `,${suffix}` : suffix;
+			}
+		} else {
+			current.messageCsv = messageHashes.subarray(0, count).join(",");
+		}
+		if (previous && change === "append" && reusedMessages === count) {
+			current.hash = previous.hash;
+		} else {
+			current.hash = Bun.hash
+				.xxHash64(
+					`${current.modelKey}|${current.optionsHash}|${current.toolsHash}|${current.systemHash}|${current.messageCsv}`,
+				)
+				.toString(16)
+				.padStart(16, "0");
+		}
+		this.#previous = current;
 		return {
-			hash,
-			messages: current.messageHashes.length,
+			hash: current.hash,
+			messages: count,
 			reusedMessages,
-			previousMessages: previous?.messageHashes.length ?? 0,
+			previousMessages,
 			change,
-			...(change === "messages" && previous ? { divergedRole: previous.messageRoles[reusedMessages] } : {}),
+			...(change === "messages" ? { divergedRole } : {}),
 		};
 	}
 }
