@@ -1248,6 +1248,109 @@ describe("legacy agent repair regressions", () => {
 		expect((await executeActions(retried.actions, { project: true }))[0].status).toBe("updated");
 		expect(await fs.readFile(destination, "utf-8")).toContain("User body");
 	});
+
+	test("non-force repair skips an unrelated protected identity at the destination", async () => {
+		const existing = "---\nname: critic\ndescription: Custom critic\n---\nCustom critic prompt";
+		await writeDestAgentContent("claude-code-executor", existing);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		await executeActions(planned.actions, { project: true });
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		expect(await fs.readFile(destination, "utf-8")).toBe(existing);
+	});
+
+	test("base-to-head restart restores a nonempty truncated legacy prompt from the complete candidate", async () => {
+		const complete =
+			"---\nname: executor\ndescription: Full legacy agent\n---\nComplete prompt body that must survive recovery.\n";
+		const truncated = complete.slice(0, complete.length - 20);
+		await writeDestAgentContent("claude-code-executor", truncated);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", complete)] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect(planned.actions[0].reason).toContain("truncated");
+		expect(planned.actions[0].agent?.content).toContain("Complete prompt body that must survive recovery.");
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		const persisted = await fs.readFile(path.join(dest.agentsDir, "claude-code-executor.md"), "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("Complete prompt body that must survive recovery.");
+	});
+
+	test("repair refuses an edit made after the final destination snapshot", async () => {
+		const content = "---\nname: executor\n---\nOriginal";
+		await writeDestAgentContent("claude-code-executor", content);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const edited = "---\nname: executor\n---\nConcurrent edit";
+		const readFile = fs.readFile;
+		let destinationReads = 0;
+		const injected = spyOn(fs, "readFile").mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
+			const result = await readFile(...args);
+			if (String(args[0]) === destination && ++destinationReads === 2) {
+				await fs.writeFile(destination, edited);
+			}
+			return result;
+		}) as typeof fs.readFile);
+		try {
+			const [executed] = await executeActions(planned.actions, { project: true });
+			expect(executed.status).toBe("failed_io");
+			expect(executed.reason).toContain("changed during repair");
+			expect(await fs.readFile(destination, "utf-8")).toBe(edited);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		} finally {
+			injected.mockRestore();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"retry after a failed non-protected create durability barrier re-syncs the directory",
+		async () => {
+			const input = {
+				results: [result({ agentCandidates: [agent("custom-agent")] })],
+				destinations: dest,
+				force: false,
+			};
+			const planned = await planMigration(input);
+			const destination = path.join(dest.agentsDir, "custom-agent.md");
+			const open = fs.open;
+			let syncs = 0;
+			let failFirstSync = true;
+			const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+				const handle = await open(...args);
+				if (String(args[0]) === dest.agentsDir) {
+					const sync = handle.sync.bind(handle);
+					handle.sync = async () => {
+						syncs++;
+						if (failFirstSync && syncs === 1) throw new Error("directory sync failure");
+						await sync();
+					};
+				}
+				return handle;
+			});
+			try {
+				expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("failed_io");
+				expect(await fs.readFile(destination, "utf-8")).toContain("name: custom-agent");
+				failFirstSync = false;
+				const retried = await planMigration(input);
+				expect(retried.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+				expect(retried.actions[0].agent?.syncDirectory).toBe(true);
+				expect((await executeActions(retried.actions, { project: true }))[0].status).toBe("skipped_exists");
+				expect(syncs).toBe(2);
+			} finally {
+				injected.mockRestore();
+			}
+		},
+	);
 });
 
 describe("executeActions — instruction destination safety", () => {

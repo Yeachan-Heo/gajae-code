@@ -959,42 +959,62 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					level: "off",
 				});
 				const existingName = typeof existingFrontmatter.name === "string" ? existingFrontmatter.name : "";
+				const existingNameLower = existingName.toLowerCase();
+				// Repair only the persisted legacy identity of this candidate's own role
+				// (or an exact source-prefixed legacy mapping). An unrelated protected
+				// role at this destination must retain the normal non-force skip behavior.
+				const matchesProtectedRole =
+					protectedNameBefore !== undefined && existingNameLower === protectedNameBefore.toLowerCase();
 				// The first candidate may already use the prefixed filename. Repair its
 				// persisted identity before a later protected candidate hits duplicate handling.
-				const legacyDestination = MIGRATE_SOURCES.some(
-					source => name.toLowerCase() === `${source}-${existingName}`.toLowerCase(),
-				);
-				if ((protectedNameBefore || legacyDestination) && PROTECTED_AGENT_NAMES.has(existingName.toLowerCase())) {
-					// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
-					const document = existingContent?.match(
-						/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
-					);
-					let preservedContent: string;
-					try {
-						if (!document) throw new Error("missing frontmatter delimiters");
-						if (!document[4].trim()) throw new Error("empty prompt in partial destination");
-						const metadata = parseFrontmatterMetadata(document[2]);
-						if (!metadata) {
-							throw new Error("frontmatter must be a mapping");
+				const matchesLegacyMapping =
+					PROTECTED_AGENT_NAMES.has(existingNameLower) &&
+					name.toLowerCase() === `${candidate.source}-${existingName}`.toLowerCase();
+				if (matchesProtectedRole || matchesLegacyMapping) {
+					const existing = existingContent ?? "";
+					// A base-version write could be interrupted after a valid header and a
+					// nonempty body prefix. A strict prefix of the complete source candidate
+					// is evidence of that interruption, not a completed customized prompt.
+					const truncatedLegacyContent =
+						existing.length > 0 &&
+						((existing.length < candidate.content.length && candidate.content.startsWith(existing)) ||
+							(existing.length < agentContent.length && agentContent.startsWith(existing)));
+					let repairedContent: string;
+					let repairReason = "repaired legacy protected-role frontmatter";
+					if (truncatedLegacyContent) {
+						repairedContent = agentContent;
+						repairReason = "restored truncated legacy protected-role agent from complete source candidate";
+					} else {
+						// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
+						const document = existing.match(
+							/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
+						);
+						try {
+							if (!document) throw new Error("missing frontmatter delimiters");
+							if (!document[4].trim()) throw new Error("empty prompt in partial destination");
+							const metadata = parseFrontmatterMetadata(document[2]);
+							if (!metadata) {
+								throw new Error("frontmatter must be a mapping");
+							}
+							repairedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
+						} catch {
+							actions.push({
+								...base,
+								operation: "fail",
+								status: "failed_invalid_destination",
+								reason:
+									"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+							});
+							plannedAgents.set(collisionKey, { name, destination });
+							continue;
 						}
-						preservedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
-					} catch {
-						actions.push({
-							...base,
-							operation: "fail",
-							status: "failed_invalid_destination",
-							reason:
-								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
-						});
-						plannedAgents.set(collisionKey, { name, destination });
-						continue;
 					}
 					actions.push({
 						...base,
 						operation: "update",
 						status: "updated",
-						reason: "repaired legacy protected-role frontmatter",
-						agent: { content: preservedContent, expectedContent: existingContent },
+						reason: repairReason,
+						agent: { content: repairedContent, expectedContent: existingContent },
 					});
 				} else if (protectedNameBefore && !existingName) {
 					actions.push({
@@ -1016,8 +1036,12 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						...base,
 						operation: "skip",
 						status: "skipped_exists",
-						...(protectedNameBefore && existingName === name
-							? { agent: { content: existingContent ?? "", syncDirectory: true } }
+						...(existingName === name
+							? {
+									// An earlier create may have linked this destination before its
+									// directory durability barrier failed; re-sync on retry.
+									agent: { content: existingContent ?? "", syncDirectory: true },
+								}
 							: {}),
 					});
 				}

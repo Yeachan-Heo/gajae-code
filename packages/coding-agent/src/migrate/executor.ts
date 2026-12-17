@@ -6,9 +6,11 @@
  * the offending action flips to `failed_io`, already-written actions remain, and
  * remaining actions still run (no rollback). Dry-run never calls this.
  */
+import * as nodeCrypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { exactReplacePath, type NativeExactFileIdentity } from "@gajae-code/natives";
 import { getTrustedHomeDir } from "@gajae-code/utils";
 import { upsertMCPServer } from "../runtime-mcp/config-writer";
 import { copyExtendedAttributes } from "./fs-metadata";
@@ -19,6 +21,25 @@ function trustedSkillDestinationBase(destination: string): string {
 	const skillsRoot = path.dirname(skillDir);
 	const scopeRoot = path.dirname(skillsRoot);
 	return path.basename(scopeRoot) === ".gjc" ? path.dirname(scopeRoot) : scopeRoot;
+}
+
+async function captureExactFileIdentity(file: string, label: string): Promise<NativeExactFileIdentity> {
+	const [bytes, stat, parent] = await Promise.all([
+		fs.readFile(file),
+		fs.lstat(file, { bigint: true }),
+		fs.stat(path.dirname(file), { bigint: true }),
+	]);
+	if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`${label} is not a regular file`);
+	return {
+		dev: stat.dev,
+		ino: stat.ino,
+		nlink: stat.nlink,
+		parentDev: parent.dev,
+		parentIno: parent.ino,
+		size: stat.size,
+		mtimeNs: stat.mtimeNs,
+		sha256: nodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+	};
 }
 
 /** Publish agent repairs only after their complete contents have reached disk. */
@@ -32,6 +53,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 	const directory =
 		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
 	const tempFile = `${destination}.tmp-${crypto.randomUUID()}`;
+	let preserveTemp = false;
 	try {
 		const handle = await fs.open(
 			tempFile,
@@ -46,23 +68,55 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 		} finally {
 			await handle.close();
 		}
-		const current = await fs.lstat(destination);
-		if (
-			!current.isFile() ||
-			current.isSymbolicLink() ||
-			current.ino !== original.ino ||
-			current.dev !== original.dev ||
-			current.mtimeMs !== original.mtimeMs ||
-			current.ctimeMs !== original.ctimeMs ||
-			(expectedContent !== undefined && (await fs.readFile(destination, "utf-8")) !== expectedContent)
-		) {
-			throw new Error("agent destination changed during repair");
+		if (expectedContent !== undefined) {
+			const expectedHash = nodeCrypto.createHash("sha256").update(expectedContent).digest("hex");
+			const [sourceIdentity, destinationIdentity] = await Promise.all([
+				captureExactFileIdentity(tempFile, "staged agent replacement"),
+				captureExactFileIdentity(destination, "agent destination"),
+			]);
+			if (destinationIdentity.sha256 !== expectedHash) {
+				throw new Error("agent destination changed after planning; rerun migration");
+			}
+			// Identity-checked atomic exchange: an edit after the snapshot above makes
+			// the native exchange reject instead of overwriting the newer document.
+			const replaced = exactReplacePath(tempFile, destination, sourceIdentity, destinationIdentity);
+			if (!replaced.ok) {
+				if (
+					replaced.detachedPath ||
+					replaced.retainedSuccessorPath ||
+					replaced.retainedPlaceholderPath ||
+					replaced.retainedUnknownPath
+				) {
+					preserveTemp = true;
+				}
+				if (replaced.code === "identity_mismatch") {
+					throw new Error("agent destination changed during repair; rerun migration");
+				}
+				if (replaced.code === "atomic_unavailable") {
+					throw new Error(
+						"conditional agent replacement is unavailable; restore the existing document or use --force",
+					);
+				}
+				throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
+			}
+		} else {
+			const current = await fs.lstat(destination);
+			if (
+				!current.isFile() ||
+				current.isSymbolicLink() ||
+				current.ino !== original.ino ||
+				current.dev !== original.dev ||
+				current.mtimeMs !== original.mtimeMs ||
+				current.ctimeMs !== original.ctimeMs
+			) {
+				throw new Error("agent destination changed during repair");
+			}
+			await fs.rename(tempFile, destination);
 		}
-		await fs.rename(tempFile, destination);
 		await directory?.sync();
 	} finally {
 		try {
-			await fs.rm(tempFile, { force: true });
+			if (!preserveTemp) await fs.rm(tempFile, { force: true });
 		} finally {
 			await directory?.close();
 		}
