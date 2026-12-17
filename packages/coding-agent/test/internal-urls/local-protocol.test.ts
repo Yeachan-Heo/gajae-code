@@ -1150,6 +1150,44 @@ it("fails closed for real managed payloads above the 64 MiB safe size without wr
 	});
 });
 
+it("rejects migration manifests above the recovery size limit before persisting staging", async () => {
+	const sessionId = `managed-manifest-oversize-${crypto.randomUUID()}`;
+	const snapshot = { rootDev: "1", rootIno: "2", entries: [] } as never;
+	let retired = 0;
+	// Many tiny files serialize into a manifest larger than startup recovery reads.
+	const empty = Buffer.alloc(0);
+	const emptySha256 = createHash("sha256").update(empty).digest("hex");
+	const longSegment = "a".repeat(900);
+	const entries = Array.from({ length: 20_000 }, (_, index) => ({
+		relativePath: `${longSegment}/${index}`,
+		kind: "file" as const,
+		bytes: empty,
+		sha256: emptySha256,
+	}));
+	await withLocalRoot(sessionId, async localRoot => {
+		const options = {
+			getSessionId: () => sessionId,
+			getManagedLegacyLocalMigrationSource: () => ({
+				hasLegacySourceSync: () => true,
+				capture: async () => ({
+					snapshot,
+					entries: [{ relativePath: "", kind: "directory" as const }, ...entries],
+				}),
+				retire: () => retired++,
+			}),
+		};
+		await expect(initializeLocalRoot(options)).rejects.toThrow("manifest exceeds the safe size limit");
+		const stagingName = createHash("sha256").update(path.resolve(localRoot)).digest("hex").slice(0, 20);
+		const staging = path.join(path.dirname(localRoot), `.gjc-local-migration-${stagingName}-artifacts`);
+		await expect(fs.lstat(staging)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.lstat(`${staging}.manifest`)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.lstat(path.join(localRoot, ".gjc-local-legacy-migrated-v1"))).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		expect(retired).toBe(0);
+	});
+});
+
 it("migrates oversized pre-persistence managed roots by streaming instead of buffering them", async () => {
 	const sessionId = `managed-legacy-oversize-${crypto.randomUUID()}`;
 	await withTempDir(async sandbox => {
@@ -1921,8 +1959,8 @@ describe("LocalProtocolHandler", () => {
 			const writeSpy = vi.spyOn(fs, "writeFile").mockImplementation((async (file, data, writeOptions) => {
 				if (
 					!failedOnce &&
-					path.dirname(String(file)) === localRoot &&
-					path.basename(String(file)).startsWith(".gjc-local-legacy-migrated-v1")
+					path.dirname(String(file)) === path.dirname(localRoot) &&
+					path.basename(String(file)).startsWith(".gjc-local-migration-marker-")
 				) {
 					failedOnce = true;
 					// Simulate abrupt termination halfway through writing the marker bytes.
@@ -2096,6 +2134,7 @@ describe("LocalProtocolHandler", () => {
 			const options = localOptions(sessionId, path.join(os.tmpdir(), `unused-artifacts-${sessionId}`));
 			const originalWriteSync = nodeFs.writeFileSync.bind(nodeFs);
 			let failedOnce = false;
+			let failedTemp: string | undefined;
 			const writeSpy = vi.spyOn(nodeFs, "writeFileSync").mockImplementation(((
 				file: nodeFs.PathOrFileDescriptor,
 				data: string | NodeJS.ArrayBufferView,
@@ -2103,10 +2142,11 @@ describe("LocalProtocolHandler", () => {
 			) => {
 				if (
 					!failedOnce &&
-					path.dirname(String(file)) === localRoot &&
-					path.basename(String(file)).startsWith(".gjc-local-legacy-migrated-v1")
+					path.dirname(String(file)) === path.dirname(localRoot) &&
+					path.basename(String(file)).startsWith(".gjc-local-migration-marker-")
 				) {
 					failedOnce = true;
+					failedTemp = String(file);
 					originalWriteSync(file, "abse", writeOptions);
 					throw Object.assign(new Error("sync marker write failed"), { code: "EIO" });
 				}
@@ -2117,7 +2157,10 @@ describe("LocalProtocolHandler", () => {
 			} finally {
 				writeSpy.mockRestore();
 			}
+			expect(failedTemp).toBeDefined();
+			expect(path.dirname(failedTemp ?? "")).toBe(path.dirname(localRoot));
 			await expect(fs.lstat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await fs.readdir(localRoot)).toEqual([]);
 			expect(resolveLocalUrlToPath("local://note.txt", options)).toBe(path.join(localRoot, "note.txt"));
 			expect(await fs.readFile(marker, "utf8")).toBe("absent\n");
 		});

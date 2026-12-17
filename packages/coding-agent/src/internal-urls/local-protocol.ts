@@ -297,6 +297,7 @@ function isSettledRecreatedManagedRoot(localRoot: string, rootStat: DirectoryIde
 
 const LEGACY_MIGRATION_MARKER = ".gjc-local-legacy-migrated-v1";
 const MAX_LEGACY_LOCAL_BYTES = 64 * 1024 * 1024;
+const MAX_LEGACY_MIGRATION_MANIFEST_BYTES = 16n * 1024n * 1024n;
 const LEGACY_MIGRATION_STAGING_SOURCES = ["temporary", "artifacts"] as const;
 type LegacyMigrationStagingSource = (typeof LEGACY_MIGRATION_STAGING_SOURCES)[number];
 
@@ -837,7 +838,11 @@ function migrationManifestValue(entries: readonly MigrationContentEntry[]): stri
 async function writeMigrationManifest(manifestPath: string, entries: readonly MigrationContentEntry[]): Promise<void> {
 	const root = entries.find(entry => entry.relativePath === "");
 	if (root?.kind !== "directory") throw new Error("Legacy local:// migration snapshot is incomplete");
-	await fs.writeFile(manifestPath, migrationManifestValue(entries), { mode: 0o600, flag: "wx" });
+	const value = migrationManifestValue(entries);
+	if (Buffer.byteLength(value, "utf8") > Number(MAX_LEGACY_MIGRATION_MANIFEST_BYTES)) {
+		throw new Error("Legacy local:// migration manifest exceeds the safe size limit");
+	}
+	await fs.writeFile(manifestPath, value, { mode: 0o600, flag: "wx" });
 }
 
 function readPersistedMigrationManifest(raw: string): MigrationContentEntry[] {
@@ -904,7 +909,7 @@ async function readMigrationManifest(manifestPath: string): Promise<MigrationCon
 	let snapshot: LegacyEntrySnapshot;
 	try {
 		snapshot = await snapshotRegularFile(manifestPath, "migration manifest", {
-			maxBytes: 16n * 1024n * 1024n,
+			maxBytes: MAX_LEGACY_MIGRATION_MANIFEST_BYTES,
 			sizeLimitError: "Unsafe local:// migration manifest",
 		});
 	} catch (error) {
@@ -1098,7 +1103,12 @@ async function retireLegacyTree(legacyRoot: string, manifest: readonly LegacyEnt
 
 /** Exclusive marker write; a settled marker from a concurrent initializer (e.g. the sync resolver's `absent`) is accepted. */
 function migrationMarkerTempPath(marker: string): string {
-	return path.join(path.dirname(marker), `${path.basename(marker)}.${process.pid}.${randomUUID()}.tmp`);
+	// Stage beside the session root so an interrupted marker publish cannot leave
+	// a temp file that local:// listings expose or GC classifies as user data.
+	return path.join(
+		path.dirname(path.dirname(marker)),
+		`.gjc-local-migration-marker-${process.pid}-${randomUUID()}.tmp`,
+	);
 }
 
 async function writeMigrationMarker(marker: string, value: string): Promise<void> {
