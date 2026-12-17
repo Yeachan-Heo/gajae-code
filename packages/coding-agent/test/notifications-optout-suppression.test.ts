@@ -10,7 +10,7 @@ import { ChatDaemonRuntime } from "../src/sdk/bus/chat-daemon-runtime";
 import { getNotificationConfig, tokenFingerprint } from "../src/sdk/bus/config";
 import type { DiscordProvider, DiscordThread } from "../src/sdk/bus/discord-provider";
 import { createNotificationsExtension } from "../src/sdk/bus/index";
-import { NotificationSessionController } from "../src/sdk/bus/session-control";
+import { NotificationSessionController, type NotificationSessionRuntime } from "../src/sdk/bus/session-control";
 import type { SlackProviderClient } from "../src/sdk/bus/slack-provider";
 import { acquireDaemonOwnership, type BotApi, TelegramNotificationDaemon } from "../src/sdk/bus/telegram-daemon";
 import {
@@ -1021,6 +1021,177 @@ describe("notification opt-out suppression (#8383)", () => {
 					expect(legacyDelivered.some(frame => frame.type === "activity")).toBe(false);
 				} finally {
 					await legacyRouter.stop();
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
+
+	test("same-ID transcript switch fences an attached notification router before queued consent reconciliation", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-same-id-transcript-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": BOT_TOKEN,
+					"notifications.telegram.chatId": "42",
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const rollback = new SdkStartupRollbackTracker();
+				const capability = new SdkStartupCapability(rollback, "immediate", "optout-same-id-transcript-req");
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+				attachLifecycleStartupCapability(api, capability);
+				const controller = new NotificationSessionController({
+					eligible: true,
+					getConfig: () => getNotificationConfig(settings),
+				});
+				const attachSpy = spyOn(controller, "attachRuntime");
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: false,
+					controller,
+					ensureTelegramDaemon: async () => "attached",
+				});
+				const attachedRuntime = attachSpy.mock
+					.calls[0]?.[0] as unknown as NotificationSessionRuntime<ExtensionContext>;
+				if (!attachedRuntime) throw new Error("Missing attached notification runtime");
+
+				const sessionId = `optout-same-id-transcript-${Date.now()}`;
+				let sessionFile = path.join(cwd, ".gjc", "agent", "sessions", "transcript-a.jsonl");
+				let sessionName = "Transcript A title";
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionFile: () => sessionFile,
+						getSessionName: () => sessionName,
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+
+				const delivered: Array<Record<string, unknown>> = [];
+				let routerAttached = false;
+				const router = new SessionRouter({
+					agentDir,
+					observer: true,
+					excludeNotificationsOptOut: true,
+					deps: {
+						onAttachmentReady: () => {
+							routerAttached = true;
+						},
+						onNotificationFrame: (_, frame) => {
+							delivered.push(frame.body as Record<string, unknown>);
+						},
+						onFrame: (_, frame) => {
+							delivered.push(frame.body as Record<string, unknown>);
+						},
+					},
+				});
+				const priorEntered = Promise.withResolvers<void>();
+				const priorRelease = Promise.withResolvers<void>();
+				let switchPromise: Promise<void> | undefined;
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "lifecycle endpoint file");
+					// Explicitly opt transcript A in after startup (GJC_NOTIFICATIONS=0).
+					await controller.setLocalEnabled(ctx, true);
+					const index = await new SessionIndex(agentDir).open();
+					await waitFor(
+						() => {
+							void index.refresh();
+							return (
+								index.listSessions().sessions.find(session => session.sessionId === sessionId)
+									?.notificationsOptOut === false
+							);
+						},
+						8_000,
+						"transcript A opted-in registration",
+					);
+
+					await router.start();
+					await waitFor(() => routerAttached, 4_000, "notification router attachment");
+
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const sdkFrames: Array<Record<string, unknown>> = [];
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", ev => sdkFrames.push(JSON.parse(String((ev as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+
+					// Hold a prior controller operation in flight so B's reconciliation and
+					// its consent hook remain queued behind it.
+					const originalReprove = attachedRuntime.reproveOwnership;
+					attachedRuntime.reproveOwnership = async binding => {
+						priorEntered.resolve();
+						await priorRelease.promise;
+						await originalReprove?.(binding);
+					};
+					const prior = controller.reconcileCurrentSession(ctx);
+					await priorEntered.promise;
+
+					const deliveredBeforeSwitch = delivered.length;
+					sessionFile = path.join(cwd, ".gjc", "agent", "sessions", "transcript-b.jsonl");
+					sessionName = "Transcript B changed title";
+					switchPromise = Promise.resolve(
+						handlers.get("session_switch")!(
+							{
+								type: "session_switch",
+								previousSessionFile: path.join(cwd, ".gjc", "agent", "sessions", "transcript-a.jsonl"),
+							},
+							ctx,
+						),
+					);
+
+					// The live identity observer publishes B's changed title to ordinary SDK
+					// clients while the prior operation still blocks B's consent hook.
+					await waitFor(
+						() =>
+							sdkFrames.some(
+								frame => frame.type === "identity_header" && frame.title === "Transcript B changed title",
+							),
+						4_000,
+						"successor identity header on ordinary SDK client",
+					);
+					await sleep(300);
+					expect(
+						delivered
+							.slice(deliveredBeforeSwitch)
+							.filter(frame => frame.type === "identity_header" && frame.title === "Transcript B changed title"),
+					).toEqual([]);
+
+					priorRelease.resolve();
+					await prior;
+					await switchPromise;
+					await index.refresh();
+					expect(
+						index.listSessions().sessions.find(session => session.sessionId === sessionId)?.notificationsOptOut,
+					).toBe(true);
+					expect(
+						delivered
+							.slice(deliveredBeforeSwitch)
+							.filter(frame => frame.type === "identity_header" && frame.title === "Transcript B changed title"),
+					).toEqual([]);
+				} finally {
+					priorRelease.resolve();
+					await switchPromise?.catch(() => undefined);
+					await router.stop();
 					for (const ws of openSockets.splice(0)) ws.close();
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
 					await cleanupFixtureRoot(cleanup).catch(() => undefined);

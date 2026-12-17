@@ -94,6 +94,13 @@ export interface NotificationSessionRuntime<Context extends NotificationSessionC
 	 * persisted consent row.
 	 */
 	revokeDaemonConsent?(binding: BoundNotificationSession<Context>): Promise<void> | void;
+	/**
+	 * Synchronously fence host notification-router delivery at a same-ID
+	 * transcript-file transition, before any wait or queued reconciliation.
+	 * The fence stays active until the new transcript's consent is persisted and
+	 * validated.
+	 */
+	fenceTranscriptDelivery?(binding: BoundNotificationSession<Context>): void;
 }
 
 export interface NotificationSessionStatus {
@@ -214,6 +221,17 @@ export class NotificationSessionController {
 		const binding = this.bind(context);
 		try {
 			return this.#query(binding);
+		} finally {
+			binding.unbind();
+		}
+	}
+
+	/** Synchronously fence host notification-router delivery at a transcript transition. */
+	fenceTranscriptDelivery<Context extends NotificationSessionContext>(context: Context): void {
+		const binding = this.bind(context);
+		try {
+			const runtime = this.#runtime as NotificationSessionRuntime<Context> | undefined;
+			runtime?.fenceTranscriptDelivery?.(binding);
 		} finally {
 			binding.unbind();
 		}

@@ -1953,6 +1953,12 @@ export interface UpdateCommandDependencies {
 export type PostUpdateRecoverySpawn = (argv: string[]) => Promise<number>;
 export type PostUpdateRecoverySupportCheck = (runtimePath: string) => Promise<boolean>;
 export type LegacyRecoveryDaemonKinds = () => Promise<NotificationProvider[]>;
+export interface PostUpdateRecoveryCommandResult {
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+}
+export type PreReplaceRetirementSpawn = (argv: string[]) => Promise<number | PostUpdateRecoveryCommandResult>;
 
 /**
  * A complete, non-quarantined provider with provider-level desired intent is a
@@ -2013,6 +2019,16 @@ async function spawnPostUpdateRecovery(argv: string[]): Promise<number> {
 	return await child.exited;
 }
 
+async function spawnPreReplaceRetirementCommand(argv: string[]): Promise<PostUpdateRecoveryCommandResult> {
+	const child = Bun.spawn(argv, { stdin: "inherit", stdout: "pipe", stderr: "pipe" });
+	const [exitCode, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	return { exitCode, stdout, stderr };
+}
+
 async function supportsUpdateRecovery(runtimePath: string): Promise<boolean> {
 	const child = Bun.spawn([runtimePath, "update", "--help"], { stdout: "pipe", stderr: "pipe" });
 	const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
@@ -2064,18 +2080,80 @@ async function supportsUpdateRetireOnly(runtimePath: string): Promise<boolean> {
 /** Retire daemons only; never restart one from a staged candidate before replacement. */
 export async function runPreReplaceRetirementForTest(
 	runtimePath: string,
-	spawn: PostUpdateRecoverySpawn = spawnPostUpdateRecovery,
+	spawn: PreReplaceRetirementSpawn = spawnPreReplaceRetirementCommand,
 	supportsRetirement: PostUpdateRecoverySupportCheck = supportsUpdateRetireOnly,
 ): Promise<void> {
+	const normalize = async (argv: string[]): Promise<PostUpdateRecoveryCommandResult> => {
+		const result = await spawn(argv);
+		return typeof result === "number" ? { exitCode: result, stdout: "", stderr: "" } : result;
+	};
 	if (await supportsRetirement(runtimePath)) {
-		const exitCode = await spawn([runtimePath, "update", "update-recovery", "--retire-only"]);
-		if (exitCode !== 0) throw new Error(`pre-update daemon retirement exited ${exitCode}`);
+		const result = await normalize([runtimePath, "update", "update-recovery", "--retire-only"]);
+		if (result.stdout) process.stdout.write(result.stdout);
+		if (result.stderr) process.stderr.write(result.stderr);
+		if (result.exitCode !== 0) throw new Error(`pre-update daemon retirement exited ${result.exitCode}`);
 		return;
 	}
 	// Older candidates predate --retire-only: stop every persisted daemon owner
 	// without invoking full recovery (which could restart from this candidate).
-	const exitCode = await spawn([runtimePath, "daemon", "stop", "--all", "--force"]);
-	if (exitCode !== 0) throw new Error(`pre-update daemon stop exited ${exitCode}`);
+	const result = await normalize([runtimePath, "daemon", "stop", "--all", "--force", "--json"]);
+	if (result.exitCode === 0) return;
+	if (isVerifiedLegacyUnconfiguredStopNoop(result.stdout)) return;
+	throw new Error(`pre-update daemon stop exited ${result.exitCode}`);
+}
+
+const LEGACY_DAEMON_KINDS = ["telegram", "discord", "slack"] as const;
+
+/**
+ * Legacy candidates with base-era controllers reject `daemon stop --all` when a
+ * provider is unconfigured, even with no live owner. Accept only a structured
+ * failure proving every selected target is unconfigured with no advertised
+ * owner; any configured or live-owner failure stays fail-closed.
+ */
+function isVerifiedLegacyUnconfiguredStopNoop(stdout: string): boolean {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(stdout);
+	} catch {
+		return false;
+	}
+	let results: unknown;
+	if (Array.isArray(parsed)) results = parsed;
+	else if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+		const envelope = parsed as Record<string, unknown>;
+		const error = envelope.error;
+		if (envelope.schema !== "gjc.command-error" || envelope.ok !== false || envelope.complete === false) return false;
+		if (!error || typeof error !== "object" || Array.isArray(error)) return false;
+		results = (error as Record<string, unknown>).partialResults;
+	} else return false;
+	if (!Array.isArray(results) || results.length !== LEGACY_DAEMON_KINDS.length) return false;
+	const seen = new Set<string>();
+	for (const raw of results) {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+		const result = raw as Record<string, unknown>;
+		if (result.action !== "stop" || result.ok !== false) return false;
+		if (
+			typeof result.kind !== "string" ||
+			!(LEGACY_DAEMON_KINDS as readonly string[]).includes(result.kind) ||
+			seen.has(result.kind)
+		)
+			return false;
+		seen.add(result.kind);
+		for (const phase of ["before", "after"] as const) {
+			const status = result[phase];
+			if (!status || typeof status !== "object" || Array.isArray(status)) return false;
+			const projected = status as Record<string, unknown>;
+			if (
+				projected.kind !== result.kind ||
+				projected.configured !== false ||
+				projected.health !== "not_configured" ||
+				"pid" in projected ||
+				"ownerId" in projected
+			)
+				return false;
+		}
+	}
+	return seen.size === LEGACY_DAEMON_KINDS.length;
 }
 
 async function runPreReplaceRetirement(runtimePath: string): Promise<void> {

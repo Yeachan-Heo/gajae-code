@@ -1323,10 +1323,16 @@ interface SessionRuntime {
 	notificationsActive: boolean;
 	/** Fail-closed local opt-out state independent of a stale persisted consent row. */
 	notificationDeliveryRevoked: boolean;
+	/** Whether this host persists transcript-scoped notification consent. */
+	notificationConsentScoped: boolean;
+	/** Monotonic fence epoch advanced at each same-ID transcript transition. */
+	notificationTranscriptFence: number;
 	/** Live notification-router connections withheld while notification delivery is revoked. */
 	notificationRouterConnections: () => string[];
 	/** Revoke live notification delivery and notify attached notification routers. */
 	revokeNotificationDelivery: () => void;
+	/** Synchronously fence router delivery at a same-ID transcript transition. */
+	fenceNotificationDelivery: () => void;
 	/** Provider ownership state is independent from the already-published core SDK runtime. */
 	notificationOwnerState: "ready" | "retry" | "blocked";
 	/**
@@ -9172,8 +9178,11 @@ export function createNotificationsExtension(
 			disposeGateListener: () => {},
 			notificationsActive: false,
 			notificationDeliveryRevoked: notificationsOptOut,
+			notificationConsentScoped: needsConsent && !hardOptOut,
+			notificationTranscriptFence: 0,
 			notificationRouterConnections: () => [],
 			revokeNotificationDelivery: () => {},
+			fenceNotificationDelivery: () => {},
 			notificationOwnerState: "ready",
 			enableNotifications: () => {},
 			disposeGateTerminalController: () => {},
@@ -9318,6 +9327,11 @@ export function createNotificationsExtension(
 					// A lost router must not prevent local teardown or notifying its peers.
 				}
 			}
+		};
+		initializedRuntime.fenceNotificationDelivery = () => {
+			if (!initializedRuntime.notificationConsentScoped) return;
+			initializedRuntime.notificationTranscriptFence++;
+			initializedRuntime.revokeNotificationDelivery();
 		};
 		runtimes.set(id, initializedRuntime);
 		activeRuntimeId = id;
@@ -10226,9 +10240,11 @@ export function createNotificationsExtension(
 						initializedRuntime.setDaemonConsent = async consent => {
 							const expected = registration;
 							const optOut = !consent;
+							const fence = initializedRuntime.notificationTranscriptFence;
 							if (!expected || expected.notificationsOptOut === optOut) {
 								if (optOut) initializedRuntime.revokeNotificationDelivery();
-								else initializedRuntime.notificationDeliveryRevoked = false;
+								else if (initializedRuntime.notificationTranscriptFence === fence)
+									initializedRuntime.notificationDeliveryRevoked = false;
 								return;
 							}
 							// Fail closed before awaiting persistence: a slow or failing append
@@ -10238,7 +10254,8 @@ export function createNotificationsExtension(
 							const updated = await index.append({ ...host, notificationsOptOut: optOut }, indexSeq);
 							if (registration === expected) {
 								registration = updated;
-								if (!optOut) initializedRuntime.notificationDeliveryRevoked = false;
+								if (!optOut && initializedRuntime.notificationTranscriptFence === fence)
+									initializedRuntime.notificationDeliveryRevoked = false;
 							}
 						};
 					}
@@ -10549,6 +10566,9 @@ export function createNotificationsExtension(
 		revokeDaemonConsent: binding => {
 			runtimes.get(binding.sessionId)?.revokeNotificationDelivery();
 		},
+		fenceTranscriptDelivery: binding => {
+			runtimes.get(binding.sessionId)?.fenceNotificationDelivery();
+		},
 		activate: binding => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (!runtime || runtime.stopping) return;
@@ -10818,10 +10838,12 @@ export function createNotificationsExtension(
 		const newId = sessionId(ctx);
 		const prevId = activeRuntimeId ?? sessionIdFromFile(event.previousSessionFile);
 		if (prevId === newId) {
-			// Keep the SDK lifecycle owner, but detach delivery before awaiting
-			// startup or reconciling a different transcript with the same header.
+			// Keep the SDK lifecycle owner, but fence router delivery synchronously
+			// before any await or queued reconciliation, then detach local resources
+			// for the new transcript.
 			const current = runtimes.get(newId);
 			if (current && event.previousSessionFile !== ctx.sessionManager.getSessionFile?.()) {
+				controller.fenceTranscriptDelivery(ctx);
 				// Inbound authority may already exist even without active local adapters.
 				suspendNotificationPolicy(current);
 				if (current.notificationsActive) await stopSession(newId, "notifications", current);

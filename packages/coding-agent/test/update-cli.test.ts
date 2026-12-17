@@ -1581,7 +1581,105 @@ describe("update-cli managed notification recovery", () => {
 			},
 			async () => false,
 		);
-		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force"]]);
+		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
+	});
+
+	function legacyStopStatus(kind: "telegram" | "discord" | "slack", overrides: Record<string, unknown> = {}) {
+		return {
+			kind,
+			configured: false,
+			health: "not_configured",
+			runtime: { mode: "compiled", execPath: "/older/gjc", reloadPicksUpSourceEdits: false },
+			...overrides,
+		};
+	}
+
+	function legacyStopFailureEnvelope(results: Array<Record<string, unknown>>): {
+		exitCode: number;
+		stdout: string;
+		stderr: string;
+	} {
+		return {
+			exitCode: 1,
+			stdout: JSON.stringify({
+				schema: "gjc.command-error",
+				version: 1,
+				ok: false,
+				command: ["daemon", "stop"],
+				error: { code: "daemon_mixed", partialResults: results },
+				omittedOptional: [],
+				complete: true,
+				evidence: { status: "inline" },
+				continuation: null,
+			}),
+			stderr: "",
+		};
+	}
+
+	it("accepts a verified legacy all-unconfigured stop no-op when retiring before replacement", async () => {
+		const argv: string[][] = [];
+		const results = (["telegram", "discord", "slack"] as const).map(kind => ({
+			kind,
+			action: "stop",
+			ok: false,
+			before: legacyStopStatus(kind),
+			after: legacyStopStatus(kind),
+		}));
+		await runPreReplaceRetirementForTest(
+			"/older/gjc",
+			async args => {
+				argv.push(args);
+				return legacyStopFailureEnvelope(results);
+			},
+			async () => false,
+		);
+		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
+	});
+
+	it("rejects a legacy stop failure when a live daemon owner cannot be retired", async () => {
+		const results = [
+			{
+				kind: "telegram",
+				action: "stop",
+				ok: false,
+				before: legacyStopStatus("telegram", {
+					configured: true,
+					health: "running",
+					pid: 4242,
+					ownerId: "owner-1",
+				}),
+				after: legacyStopStatus("telegram", {
+					configured: true,
+					health: "running",
+					pid: 4242,
+					ownerId: "owner-1",
+				}),
+			},
+			...(["discord", "slack"] as const).map(kind => ({
+				kind,
+				action: "stop",
+				ok: false,
+				before: legacyStopStatus(kind),
+				after: legacyStopStatus(kind),
+			})),
+		];
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/older/gjc",
+				async () => legacyStopFailureEnvelope(results),
+				async () => false,
+			),
+		).rejects.toThrow("pre-update daemon stop exited 1");
+	});
+
+	it("rejects a legacy stop failure with unverifiable output", async () => {
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/older/gjc",
+				async () => ({ exitCode: 1, stdout: "old daemon did not exit after SIGKILL\n", stderr: "" }),
+				async () => false,
+			),
+		).rejects.toThrow("pre-update daemon stop exited 1");
 	});
 
 	it("uses canonical global provider completeness, including globally disabled configured credentials", () => {
