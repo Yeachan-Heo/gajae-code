@@ -2779,10 +2779,19 @@ export class DesktopHost {
 			if ((live.busy && !handoff) || !this.#ownsView(live) || latchedCopy(live.sdk)) return;
 			const view = this.#captureView(live);
 			if (!view) return;
-			await live.sdk.sessionManager.flush();
+			const manager = live.sdk.sessionManager;
+			const activityAtStart = live.metadata.lastActivityAt;
+			await manager.flush();
+			if (!this.#ownsView(live)) return;
+			// This handoff replaces the usual flush. A vanished transcript must not prevent
+			// final view cleanup just because its display timestamp is unavailable.
+			const file = manager.getSessionFile();
+			const stat = file ? await fs.stat(file).catch(() => undefined) : undefined;
 			if (!this.#ownsView(live)) return;
 			const tail = await this.#transcriptTail(live);
 			if (!this.#ownsView(live)) return;
+			if (stat?.isFile() && live.sdk.sessionManager === manager && live.sdk.sessionId === view.sessionId)
+				this.#settleActivity(live, activityAtStart, stat.mtime.getTime());
 			this.#recordView(live, view, tail);
 			await this.#save();
 		});
@@ -2891,9 +2900,12 @@ export class DesktopHost {
 		const tail = await this.#transcriptTail(live);
 		if (owner && !this.#ownsView(owner)) return;
 		assertCurrent();
-		// Replace the live prompt's provisional rank with the same committed file time /resume
-		// reads. A later prompt may have arrived while this flush yielded.
-		const modified = stat.mtime.getTime();
+		this.#settleActivity(live, activityAtStart, stat.mtime.getTime());
+		this.#recordView(live, view, tail);
+	}
+	// Replace the live prompt's provisional rank with the same committed file time /resume
+	// reads. A later prompt may have arrived while this flush yielded.
+	#settleActivity(live: SessionCandidate, activityAtStart: number | undefined, modified: number): void {
 		if (
 			live.metadata.lastActivityAt === activityAtStart &&
 			!live.sdk.isStreaming &&
@@ -2901,7 +2913,6 @@ export class DesktopHost {
 			modified >= 0
 		)
 			live.metadata.lastActivityAt = modified;
-		this.#recordView(live, view, tail);
 	}
 	#cancelQuestions(owner?: LiveSession): void {
 		const failures: unknown[] = [];

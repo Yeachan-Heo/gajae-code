@@ -200,8 +200,9 @@ async function launchFinalView({
 			return result;
 		},
 	});
-	const readCatalog = (): Promise<{ sessions: Array<{ id: string; view?: SdkSessionView }> }> =>
-		Bun.file(path.join(fixture.dataDir, "catalog.json")).json();
+	const readCatalog = (): Promise<{
+		sessions: Array<{ id: string; view?: SdkSessionView; lastActivityAt?: number }>;
+	}> => Bun.file(path.join(fixture.dataDir, "catalog.json")).json();
 	return { ...fixture, created, model, readCatalog };
 }
 
@@ -785,10 +786,13 @@ describe("desktop workspace layout", () => {
 				expect((await readCatalog()).sessions.find(item => item.id === session.id)?.view).toEqual(initial);
 			}
 			expect(sdk.isStreaming).toBe(false);
+			const transcript = sdk.sessionManager.getSessionFile()!;
 			closing = call("project.close", { projectId: project.id });
 			await closing;
 			// Check persistence before joining disposal, so a missing handoff fails on the stale view.
-			expect((await readCatalog()).sessions.find(item => item.id === session.id)?.view).toEqual(final);
+			const saved = (await readCatalog()).sessions.find(item => item.id === session.id);
+			expect(saved?.view).toEqual(final);
+			expect(saved?.lastActivityAt).toBe((await fs.stat(transcript)).mtime.getTime());
 			await disposed.promise;
 			expect(responded).toBe(false);
 			expect(disposal).toHaveBeenCalledTimes(1);
