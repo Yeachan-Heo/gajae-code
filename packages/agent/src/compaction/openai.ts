@@ -3,10 +3,13 @@
  *
  * Provider-side conversation summarization endpoints. Two flavors:
  *
- * - **OpenAI remote compaction** (`/responses/compact`): preserves encrypted
- *   reasoning across compactions by submitting the full responses-API native
- *   history and storing the returned `compaction` / `compaction_summary`
- *   item in `preserveData` so future turns can replay the encrypted state.
+ * - **OpenAI remote compaction**: preserves encrypted reasoning across
+ *   compactions by submitting the full responses-API native history and storing
+ *   the returned `compaction` / `compaction_summary` item in `preserveData` so
+ *   future turns can replay the encrypted state. The public API serves it at
+ *   `/responses/compact`; the ChatGPT Codex backend answers that path with 404
+ *   and instead compacts inline: a streamed `/codex/responses` request whose
+ *   input ends with a `compaction_trigger` item returns one `compaction` item.
  * - **Generic remote compaction**: a thin POST helper for self-hosted
  *   summarization endpoints that accept `{ systemPrompt, prompt }` and reply
  *   with `{ summary, shortSummary? }`.
@@ -35,6 +38,7 @@ import {
 	isDefaultOpenAIBaseUrl,
 	logger,
 	readEndpointConfiguration,
+	readSseJson,
 } from "@gajae-code/utils";
 
 const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
@@ -124,11 +128,13 @@ export function resolveOpenAiCompactEndpointForTest(
 	return resolveOpenAiCompactEndpoint(model, authCredentialType, endpointConfiguration);
 }
 
+/** The Codex backend compacts through its ordinary responses endpoint (see the module doc). */
 function resolveOpenAiCodexCompactEndpoint(baseUrl: string | undefined): string {
 	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : CODEX_BASE_URL;
 	const endpoint = new URL(rawBase);
 	const pathname = endpoint.pathname.replace(/\/+$/, "");
-	endpoint.pathname = `${/\/codex(?:\/v\d+)?$/.test(pathname) ? pathname : `${pathname}/codex`}/responses/compact`;
+	if (/\/codex\/responses$/.test(pathname)) return endpoint.toString();
+	endpoint.pathname = `${/\/codex(?:\/v\d+)?$/.test(pathname) ? pathname : `${pathname}/codex`}/responses`;
 	return endpoint.toString();
 }
 
@@ -546,6 +552,10 @@ export async function requestOpenAiRemoteCompaction(
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 	}
 
+	if (model.provider === "openai-codex") {
+		return requestCodexInlineCompaction(model, endpoint, headers, request, signal);
+	}
+
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers,
@@ -580,6 +590,95 @@ export async function requestOpenAiRemoteCompaction(
 		);
 	}
 	return { provider: model.provider, replacementHistory, compactionItem };
+}
+
+/** Kept user messages share this budget, newest first, as codex-rs `RETAINED_MESSAGE_TOKEN_BUDGET`. */
+const CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000;
+
+/**
+ * The user messages a Codex inline compaction keeps beside its checkpoint. The backend returns the
+ * checkpoint alone, so the replacement history is rebuilt here as codex-rs does: the user's own
+ * messages, newest first within the budget, in their original order, followed by the checkpoint.
+ */
+function retainCodexCompactionUserMessages(input: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+	const retained: Array<Record<string, unknown>> = [];
+	let tokens = 0;
+	for (let index = input.length - 1; index >= 0; index--) {
+		const item = input[index];
+		if (item?.type !== "message" || !shouldKeepOpenAiCompactOutputUserMessage(item)) continue;
+		const itemTokens = Math.ceil(JSON.stringify(item).length / 4);
+		if (tokens + itemTokens > CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET) break;
+		tokens += itemTokens;
+		retained.push(item);
+	}
+	return retained.reverse();
+}
+
+type CodexCompactionStreamEvent = {
+	type?: string;
+	item?: Record<string, unknown>;
+	response?: { error?: { code?: string; message?: string } | null };
+	error?: { code?: string; message?: string };
+	message?: string;
+};
+
+/**
+ * Compact on the ChatGPT Codex backend: stream the history with a trailing `compaction_trigger`
+ * item and take the single `compaction` item the response returns.
+ */
+async function requestCodexInlineCompaction(
+	model: Model,
+	endpoint: string,
+	headers: Record<string, string>,
+	request: OpenAiRemoteCompactionRequest,
+	signal: AbortSignal | undefined,
+): Promise<OpenAiRemoteCompactionResponse> {
+	const body = {
+		...request,
+		input: [...request.input, { type: "compaction_trigger" }],
+		stream: true,
+		store: false,
+	};
+	const response = await fetch(endpoint, {
+		method: "POST",
+		headers: { ...headers, accept: "text/event-stream" },
+		body: JSON.stringify(body),
+		signal,
+	});
+	if (!response.ok) {
+		throw new Error(`Remote compaction failed (${response.status} ${response.statusText})`);
+	}
+	if (!response.body) throw new Error("Remote compaction response has no body");
+
+	const outputTypes: string[] = [];
+	let compactionItem: OpenAiRemoteCompactionItem | undefined;
+	let completed = false;
+	for await (const event of readSseJson<CodexCompactionStreamEvent>(response.body, signal)) {
+		if (event.type === "response.output_item.done" && event.item) {
+			const type = typeof event.item.type === "string" ? event.item.type : typeof event.item.type;
+			outputTypes.push(type);
+			if (type === "compaction" && typeof event.item.encrypted_content === "string") {
+				compactionItem = event.item as OpenAiRemoteCompactionItem;
+			}
+		} else if (event.type === "response.completed") {
+			completed = true;
+		} else if (event.type === "response.failed" || event.type === "response.incomplete" || event.type === "error") {
+			const error = event.response?.error ?? event.error;
+			const detail = error?.message ?? event.message ?? event.type;
+			throw new Error(`Remote compaction failed (${error?.code ?? event.type}: ${detail})`);
+		}
+	}
+	if (!completed) throw new Error("Remote compaction stream ended before response.completed");
+	if (!compactionItem) {
+		throw new Error(
+			`Remote compaction response missing compaction item (rawOutputLength=${outputTypes.length}, outputTypes=${outputTypes.join(",")}, replacementHistoryLength=0)`,
+		);
+	}
+	return {
+		provider: model.provider,
+		replacementHistory: [...retainCodexCompactionUserMessages(request.input), compactionItem],
+		compactionItem,
+	};
 }
 
 export async function requestRemoteCompaction(
