@@ -4,6 +4,7 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
 import type { ActiveSubskillEntry, SkillActiveEntry, SkillActiveState } from "../skill-state/active-state";
 import {
@@ -131,8 +132,9 @@ export interface StateWriterOptions {
 	/**
 	 * Authoritative reset: delete an active entry under the target lock even when
 	 * its persisted source revision is newer than a reset (rolled-back) source
-	 * revision. Callers must only use this for explicit forced resets; the entry
-	 * lock still serializes the read/delete against active-entry writers.
+	 * revision. Callers must only use this for explicit forced resets or an
+	 * authoritative clear that already retired the mode state under its lock; the
+	 * entry lock still serializes the read/delete against active-entry writers.
 	 */
 	resetSourceRevision?: boolean;
 	/**
@@ -1603,7 +1605,7 @@ async function readActiveEntriesFromDir(
 		if (raw === undefined) continue;
 		const skill = isPlainObject(raw) ? safeString(raw.skill).trim() : "";
 		if (!skill) {
-			if (strict) throw new Error(`active entry at ${filePath} is not a skill entry record`);
+			if (strict) throw new Error(`active entry at ${sanitizeDisplayLine(filePath)} is not a skill entry record`);
 			continue;
 		}
 		entries.push(raw as SkillActiveEntry);

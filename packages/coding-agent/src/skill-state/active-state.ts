@@ -139,7 +139,7 @@ export interface SyncSkillActiveStateOptions {
 	handoff_at?: string;
 	active_subskills?: ActiveSubskillEntry[];
 	sourceRevision?: number;
-	/** Forced reset: allow retiring an active entry whose source revision is newer than the reset source revision. */
+	/** Authoritative reset (forced reset or clear under the mode-state lock): allow retiring an active entry whose source revision is newer. */
 	resetSourceRevision?: boolean;
 	/** Deactivation must confirm the authoritative active entry was retired (not stale-skipped). */
 	requireRetirement?: boolean;

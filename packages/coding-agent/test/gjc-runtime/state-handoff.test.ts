@@ -2768,6 +2768,116 @@ describe("gjc state handoff", () => {
 		});
 	});
 
+	it("ordinary clear retires a newer active entry whose projection revision advanced independently", async () => {
+		await withTempCwd(async cwd => {
+			const activeEntryPath = path.join(sessionStateDir(cwd, TEST_SESSION_ID), "active", "deep-interview.json");
+			for (let i = 0; i < 5; i++) {
+				await writeActiveEntry(
+					cwd,
+					{ sessionId: TEST_SESSION_ID },
+					"deep-interview",
+					{
+						skill: "deep-interview",
+						phase: "interviewing",
+						active: true,
+						session_id: TEST_SESSION_ID,
+						hud: { version: 1, summary: `hud replay ${i}` },
+					},
+					{ cwd },
+				);
+			}
+			const advanced = await readJson(activeEntryPath);
+			expect(advanced?.source_state_revision).toBeGreaterThan(1);
+			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			await writeJson(statePath, {
+				session_id: TEST_SESSION_ID,
+				active: true,
+				current_phase: "interviewing",
+				state: { transcript: "live" },
+			});
+			const result = await runNativeStateCommand(
+				["clear", "--mode", "deep-interview", "--session-id", TEST_SESSION_ID, "--json"],
+				cwd,
+			);
+			expect(result.status, result.stderr).toBe(0);
+			expect(await readJson(statePath)).toMatchObject({
+				session_id: TEST_SESSION_ID,
+				active: false,
+				current_phase: "complete",
+			});
+			await expect(fs.access(activeEntryPath)).rejects.toThrow();
+			const active = await readJson(activeSnapshotPath(cwd, TEST_SESSION_ID));
+			const skills = (active?.active_skills as Array<Record<string, unknown>> | undefined) ?? [];
+			expect(skills.some(entry => entry.skill === "deep-interview" && entry.active !== false)).toBe(false);
+		});
+	});
+
+	it("clear sanitizes terminal control characters from malformed active-entry filenames", async () => {
+		await withTempCwd(async cwd => {
+			const activeDir = path.join(sessionStateDir(cwd, TEST_SESSION_ID), "active");
+			await fs.mkdir(activeDir, { recursive: true });
+			await fs.writeFile(path.join(activeDir, "bad\u001b[31m\nspoof.json"), "{}");
+			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			await writeJson(statePath, {
+				session_id: TEST_SESSION_ID,
+				active: true,
+				current_phase: "interviewing",
+				state: { transcript: "live" },
+			});
+			const result = await runNativeStateCommand(
+				["clear", "--mode", "deep-interview", "--session-id", TEST_SESSION_ID, "--json"],
+				cwd,
+			);
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain("not a skill entry record");
+			expect(result.stderr).not.toContain("\u001b");
+			expect(result.stderr).not.toContain("\nspoof");
+			expect(result.stderr).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+		});
+	});
+
+	it("force-clears mismatched interviews for Unicode session ids with distinct encoded paths", async () => {
+		await withTempCwd(async cwd => {
+			for (const [selected, stored] of [
+				["e\u0301", "\u00e9"],
+				["\u00df", "SS"],
+				["\u00e9", "\u00c9"],
+			] as const) {
+				const statePath = modeStatePath(cwd, selected, "deep-interview");
+				const otherPath = modeStatePath(cwd, stored, "deep-interview");
+				await writeJson(otherPath, {
+					session_id: stored,
+					active: true,
+					current_phase: "interviewing",
+					state: { transcript: "other" },
+				});
+				await writeJson(statePath, {
+					session_id: stored,
+					active: true,
+					current_phase: "interviewing",
+					state: { transcript: "foreign" },
+				});
+				const result = await runNativeStateCommand(
+					["clear", "--force", "--mode", "deep-interview", "--session-id", selected, "--json"],
+					cwd,
+				);
+				expect(result.status, result.stderr).toBe(0);
+				const cleared = await readJson(statePath);
+				expect(cleared).toMatchObject({
+					session_id: selected,
+					active: false,
+					current_phase: "complete",
+				});
+				expect(cleared).not.toHaveProperty("state");
+				expect(await readJson(otherPath)).toMatchObject({
+					session_id: stored,
+					active: true,
+					state: { transcript: "other" },
+				});
+			}
+		});
+	});
+
 	it("rejects clearing a future workflow envelope without downgrading it", async () => {
 		await withTempCwd(async cwd => {
 			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "ralplan");

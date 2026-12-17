@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 // Subpath import keeps this module native-free for the gjc-state-gates shards:
 // the package barrel pulls procmgr/ptree → @gajae-code/natives.
 import * as logger from "@gajae-code/utils/logger";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import type { WorkflowHudSummary } from "../skill-state/active-state";
 import {
 	applyHandoffToActiveState,
@@ -56,6 +57,7 @@ import {
 	activeEntryPath,
 	activeSnapshotPath,
 	auditPath,
+	encodeSessionSegment,
 	modeStatePath,
 	sessionPlansDir,
 	sessionSpecsDir,
@@ -186,9 +188,11 @@ function assertScopedWorkflowEnvelope(
 }
 
 function sessionIdsMayAliasByCase(a: string, b: string): boolean {
-	const left = a.normalize("NFC");
-	const right = b.normalize("NFC");
-	return left.toLowerCase() === right.toLowerCase() || left.toUpperCase() === right.toUpperCase();
+	// Session directories are ASCII percent-encoded, so only case differences in
+	// the encoded segment can address the same directory on a case-insensitive
+	// filesystem. Raw Unicode normalization or case folding would falsely reject
+	// distinct paths such as NFC/NFD spellings or `ß` versus `SS`.
+	return encodeSessionSegment(a).toLowerCase() === encodeSessionSegment(b).toLowerCase();
 }
 
 function assertSupportedWorkflowVersion(
@@ -2492,8 +2496,9 @@ async function handleClear(
 				lockHeld: true,
 			});
 			const stampedReceipt = isPlainObject(stamped.receipt) ? stamped.receipt : {};
-			// Carry the lock-owned revision onto the payload so active-entry cleanup fences on
-			// the revision this clear actually wrote, then confirm the entry really retired.
+			// Carry the lock-owned revision onto the payload this clear wrote. Clear owns
+			// retirement, so removal does not compare this mode counter with the entry's
+			// independently advanced projection counter; confirm the entry really retired.
 			cleared.state_revision = stampedRevision;
 
 			// An Ultragoal retirement that proved the projection absent must not remove a later entry.
@@ -2508,7 +2513,9 @@ async function handleClear(
 						active: false,
 						phase: "complete",
 						payload: cleared,
-						resetSourceRevision: forced,
+						// The mode state was just retired under its lock; the entry goes with it
+						// whatever its independently advanced projection revision.
+						resetSourceRevision: true,
 						requireRetirement: true,
 						strict: true,
 					});
@@ -2518,9 +2525,10 @@ async function handleClear(
 					}
 				} catch (error) {
 					if (error instanceof StateCommandError) throw error;
+					const message = sanitizeDisplayLine(error instanceof Error ? error.message : String(error));
 					throw new StateCommandError(
 						1,
-						`cleared ${mode} state but failed to retire the active workflow entry: ${error instanceof Error ? error.message : String(error)}`,
+						`cleared ${mode} state but failed to retire the active workflow entry: ${message}`,
 					);
 				}
 			}
