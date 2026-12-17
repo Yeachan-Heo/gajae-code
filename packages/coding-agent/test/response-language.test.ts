@@ -25,6 +25,8 @@ const KOREAN_NOTE = "테스트를 확인해서 의도를 파악하겠습니다."
 
 const user = (text: string): LanguageEvidence => ({ kind: "user", text });
 const summary = (text: string): LanguageEvidence => ({ kind: "summary", text });
+const branchSummary = (text: string): LanguageEvidence => ({ kind: "branchSummary", text });
+const assistant = (text: string): LanguageEvidence => ({ kind: "assistant", text });
 
 describe("userLanguageOf", () => {
 	it("names the script the user writes in", () => {
@@ -53,6 +55,10 @@ describe("userLanguageOf", () => {
 
 	it("does not take Korean quoted in an English question as the user's language", () => {
 		expect(userLanguageOf([user("what does the error message 파일 없음 mean in this tool output")])).toBeUndefined();
+		// Tied script and Latin evidence ("go" = 2, "가자" = 2) does not establish a new language.
+		expect(userLanguageOf([user("go 가자")])).toBeUndefined();
+		// Once Korean is established, a tied follow-up retains it.
+		expect(userLanguageOf([user("이거 고쳐줘"), user("go 가자")])).toBe("Korean");
 	});
 
 	it("keeps a Korean user's language through English terms and a pasted error", () => {
@@ -91,6 +97,49 @@ describe("userLanguageOf", () => {
 		expect(userLanguageOf([summary("- User language: Chinese\n\n## User Language\n\nNot shown here")])).toBe(
 			"Chinese",
 		);
+	});
+
+	it("uses a branch summary only as a fallback when the destination has no language evidence", () => {
+		// Root rewind or neutral destination: branch summary provides fallback.
+		expect(userLanguageOf([branchSummary("- User language: Korean"), user("ok")])).toBe("Korean");
+		// Retained Japanese destination: abandoned Korean branch summary must not override it.
+		expect(
+			userLanguageOf([user("テストを実行してください"), branchSummary("- User language: Korean"), user("ok")]),
+		).toBe("Japanese");
+		// Retained English destination: abandoned Korean branch summary must not override it.
+		expect(
+			userLanguageOf([
+				user("please run the tests and fix the failures"),
+				branchSummary("- User language: Korean"),
+				user("ok"),
+			]),
+		).toBeUndefined();
+	});
+
+	it("falls back to legacy summary text or earlier assistant replies when a summary has no language metadata", () => {
+		expect(userLanguageOf([summary("## 목표\n빌드 오류를 수정합니다."), user("ok")])).toBe("Korean");
+		expect(userLanguageOf([summary('## Goal\nUser asked "이 버그를 고쳐줘"'), user("ok")])).toBe("Korean");
+		expect(userLanguageOf([summary("## Goal\nFix the build"), assistant("설정을 확인했습니다."), user("ok")])).toBe(
+			"Korean",
+		);
+		// An English session with a legacy summary quoting a Korean error string does not false-positive
+		// when earlier assistant replies in view are English.
+		expect(
+			userLanguageOf([
+				summary('## Goal\nFix error "파일 없음" in parser'),
+				assistant("I checked the parser and found the root cause."),
+				user("ok"),
+			]),
+		).toBeUndefined();
+	});
+
+	it("scrubs pathological unclosed brackets and delimiters in linear time", () => {
+		const started = performance.now();
+		expect(userLanguageOf([user(`${"[".repeat(50_000)} 고쳐줘`)])).toBe("Korean");
+		expect(userLanguageOf([user(`${"[]((".repeat(10_000)} 고쳐줘`)])).toBe("Korean");
+		expect(userLanguageOf([user(`${"<".repeat(50_000)} 고쳐줘`)])).toBe("Korean");
+		expect(userLanguageOf([user(`${"“".repeat(50_000)} 고쳐줘`)])).toBe("Korean");
+		expect(performance.now() - started).toBeLessThan(1_000);
 	});
 });
 
@@ -434,6 +483,124 @@ describe("AgentSession response-language reminder", () => {
 		expect(modelMessages).toHaveLength(2);
 		expect(remindedRequests(modelMessages)).toBe(1);
 		expect(JSON.stringify(modelMessages[1])).toContain("compacted summary");
+		expect(textOf(modelMessages[1].at(-1)!)).toContain(`${REMINDER} Korean`);
+	});
+
+	it("keeps the destination branch language on a cross-language rewind with summary", async () => {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			api => {
+				api.on("session_before_tree", () => ({
+					summary: { summary: "Abandoned Korean branch.\n\n- User language: Korean" },
+				}));
+			},
+			tempDir,
+			new EventBus(),
+			runtime,
+			"branch-summary-cross-lang",
+		);
+		const { session, modelMessages } = createSession(
+			[
+				{ text: "確認しました。" },
+				{ text: "확인했습니다." },
+				{ text: ENGLISH_NOTE, tools: ["probe"] },
+				{ text: "完了しました。" },
+			],
+			{ runner: (manager, registry) => new ExtensionRunner([extension], runtime, tempDir, manager, registry) },
+		);
+		await session.prompt("テストを実行してください");
+		await session.prompt("이제 한국어로 고쳐줘");
+		const koreanUser = session.sessionManager
+			.getEntries()
+			.findLast(entry => entry.type === "message" && entry.message.role === "user")!;
+		await session.navigateTree(koreanUser.id, { summarize: true });
+		await session.prompt("ok");
+		expect(textOf(modelMessages.at(-1)!.at(-1)!)).toContain(`${REMINDER} Japanese`);
+		expect(textOf(modelMessages.at(-1)!.at(-1)!)).not.toContain(`${REMINDER} Korean`);
+	});
+
+	it("does not inject the abandoned branch's language when rewinding to a retained English turn", async () => {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			api => {
+				api.on("session_before_tree", () => ({ summary: { summary: "Checked the build." } }));
+			},
+			tempDir,
+			new EventBus(),
+			runtime,
+			"branch-summary-en",
+		);
+		const { session, modelMessages } = createSession(
+			[
+				{ text: "Checked." },
+				{ text: "확인했습니다." },
+				{ text: ENGLISH_NOTE, tools: ["probe"] },
+				{ text: "All done." },
+			],
+			{ runner: (manager, registry) => new ExtensionRunner([extension], runtime, tempDir, manager, registry) },
+		);
+		await session.prompt("please run the tests and fix the failures");
+		await session.prompt("이제 한국어로 설명해줘");
+		const koreanUser = session.sessionManager
+			.getEntries()
+			.findLast(entry => entry.type === "message" && entry.message.role === "user")!;
+		await session.navigateTree(koreanUser.id, { summarize: true });
+		await session.prompt("ok");
+		expect(remindedRequests(modelMessages)).toBe(0);
+	});
+
+	it("removes a prior turn's reminder from provider context when the user switches language", async () => {
+		const { session, modelMessages } = createSession([
+			{ text: ENGLISH_NOTE, tools: ["probe"] },
+			{ text: "확인했습니다." },
+			{ text: ENGLISH_NOTE, tools: ["probe"] },
+			{ text: "確認しました。" },
+		]);
+		await session.prompt("고쳐줘");
+		const firstTurnCalls = modelMessages.length;
+		expect(remindedRequests(modelMessages)).toBe(1);
+		await session.prompt("テストを実行してください");
+		const secondTurn = modelMessages.slice(firstTurnCalls);
+		// The first request of the Japanese turn must not carry the stale Korean reminder.
+		expect(JSON.stringify(secondTurn[0])).not.toContain(`${REMINDER} Korean`);
+		// After drifting on the Japanese turn, the new reminder names Japanese only.
+		expect(JSON.stringify(secondTurn[1])).toContain(`${REMINDER} Japanese`);
+		expect(JSON.stringify(secondTurn[1])).not.toContain(`${REMINDER} Korean`);
+	});
+
+	it("reminds after resuming a pre-metadata compaction summary with no retained user message", async () => {
+		const history: AgentMessage[] = [
+			{
+				role: "compactionSummary",
+				summary: "## Goal\nFix the build failure",
+				tokensBefore: 100,
+				timestamp: 1,
+			} as AgentMessage,
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "빌드 설정을 먼저 확인했습니다." }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2,
+			},
+			{ role: "user", content: [{ type: "text", text: "ok" }], timestamp: 3 },
+		];
+		const { session, modelMessages } = createSession(
+			[{ text: ENGLISH_NOTE, tools: ["probe"] }, { text: "확인했습니다." }],
+			{ history },
+		);
+		await session.agent.continue();
+		expect(remindedRequests(modelMessages)).toBe(1);
 		expect(textOf(modelMessages[1].at(-1)!)).toContain(`${REMINDER} Korean`);
 	});
 

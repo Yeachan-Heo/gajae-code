@@ -604,7 +604,13 @@ import { operatorErrorMessage } from "./operator-error-message";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
 import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
-import { isInLanguage, isLatinReply, type LanguageEvidence, userLanguageOf } from "./response-language";
+import {
+	inspectUserLanguage,
+	isInLanguage,
+	isLatinReply,
+	type LanguageEvidence,
+	userLanguageOf,
+} from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
 import { formatSessionDumpText } from "./session-dump-format";
 import type {
@@ -625,6 +631,7 @@ import type {
 } from "./session-manager";
 import {
 	associateSessionMessageEntryId,
+	buildSessionContext,
 	createReadonlySessionManager,
 	GraphSuccessorUnavailableError,
 	getLatestCompactionEntry,
@@ -5170,6 +5177,7 @@ export class AgentSession {
 	#responseLanguageReminders = false;
 	#responseLanguageReminderQueued: CustomMessage | undefined;
 	#responseLanguageReminderDelivered = false;
+	#languageEvidenceByMessage = new WeakMap<AgentMessage, { content: unknown; item: LanguageEvidence }>();
 	#delegationHint: DelegationHintController;
 	#pendingTtsrInjections: Rule[] = [];
 	/**
@@ -12165,28 +12173,104 @@ export class AgentSession {
 		if (claims?.size === 0) this.#perToolTtsrClaims.delete(toolCallId);
 	}
 
-	#userLanguage(): string | undefined {
+	#languageEvidenceOf(messages: readonly AgentMessage[], excludeAssistant?: AgentMessage): LanguageEvidence[] {
 		const evidence: LanguageEvidence[] = [];
-		for (const message of this.agent.state.messages) {
+		for (const message of messages) {
 			if (message.role === "user") {
 				if (message.synthetic === true || message.attribution === "agent") continue;
-				evidence.push({ kind: "user", text: this.#extractUserMessageText(message.content) });
-			} else if (message.role === "compactionSummary" || message.role === "branchSummary") {
-				evidence.push({ kind: "summary", text: message.summary });
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.content) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "user", text: this.#extractUserMessageText(message.content) };
+					this.#languageEvidenceByMessage.set(message, { content: message.content, item });
+					evidence.push(item);
+				}
+			} else if (message.role === "compactionSummary") {
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.summary) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "summary", text: message.summary };
+					this.#languageEvidenceByMessage.set(message, { content: message.summary, item });
+					evidence.push(item);
+				}
+			} else if (message.role === "branchSummary") {
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.summary) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "branchSummary", text: message.summary };
+					this.#languageEvidenceByMessage.set(message, { content: message.summary, item });
+					evidence.push(item);
+				}
 			} else if (message.role === "custom" && message.customType === "handoff") {
-				evidence.push({ kind: "summary", text: this.#extractUserMessageText(message.content) });
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.content) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "summary", text: this.#extractUserMessageText(message.content) };
+					this.#languageEvidenceByMessage.set(message, { content: message.content, item });
+					evidence.push(item);
+				}
+			} else if (message.role === "assistant" && message !== excludeAssistant) {
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.content) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = {
+						kind: "assistant",
+						text: this.#extractUserMessageText(message.content),
+					};
+					this.#languageEvidenceByMessage.set(message, { content: message.content, item });
+					evidence.push(item);
+				}
 			}
 		}
-		return userLanguageOf(evidence);
+		return evidence;
+	}
+
+	#userLanguage(
+		messages: readonly AgentMessage[] = this.agent.state.messages,
+		excludeAssistant?: AgentMessage,
+	): string | undefined {
+		return inspectUserLanguage(this.#languageEvidenceOf(messages, excludeAssistant)).language;
 	}
 
 	/**
 	 * Keep an unsent reminder in the request that is actually about to reach the
-	 * provider. History maintenance filters request-scoped custom messages, so a
-	 * reminder queued before maintenance can be dropped before its first request;
-	 * reinsert it here and only then mark it delivered.
+	 * provider, and drop any prior reminder whose target language no longer matches
+	 * after the user switches languages. History maintenance filters request-scoped
+	 * custom messages, so a reminder queued before maintenance can be dropped before
+	 * its first request; reinsert it here and only then mark it delivered.
 	 */
 	#deliverQueuedResponseLanguageReminder(context: AgentContext): void {
+		const isLanguageReminder = (message: AgentMessage): boolean =>
+			message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE;
+		if (
+			!this.#responseLanguageReminderQueued &&
+			!context.messages.some(isLanguageReminder) &&
+			!this.agent.state.messages.some(isLanguageReminder)
+		) {
+			return;
+		}
+		const current = inspectUserLanguage(this.#languageEvidenceOf(context.messages));
+		if (current.hasEvidence) {
+			const isStale = (message: AgentMessage): boolean => {
+				if (!isLanguageReminder(message)) return false;
+				const reminderLanguage = (message as CustomMessage & { details?: { language?: string } }).details?.language;
+				return reminderLanguage !== undefined && reminderLanguage !== current.language;
+			};
+			for (let i = context.messages.length - 1; i >= 0; i--) {
+				if (isStale(context.messages[i]!)) context.messages.splice(i, 1);
+			}
+			if (this.agent.state.messages.some(isStale)) {
+				this.agent.replaceMessages(this.agent.state.messages.filter(message => !isStale(message)));
+			}
+			if (this.#responseLanguageReminderQueued && isStale(this.#responseLanguageReminderQueued)) {
+				this.#responseLanguageReminderQueued = undefined;
+			}
+		}
 		const reminder = this.#responseLanguageReminderQueued;
 		if (!reminder || this.#responseLanguageReminderDelivered) return;
 		if (!context.messages.includes(reminder)) context.messages.push(reminder);
@@ -12205,19 +12289,20 @@ export class AgentSession {
 			return undefined;
 		const reply = this.agent.state.messages.findLast(message => message.role === "assistant");
 		if (!reply?.content.some(content => content.type === "toolCall")) return undefined;
-		const language = this.#userLanguage();
-		if (!language) return undefined;
 		// What the user reads of this message: its text and the intents shown for its tool calls.
 		const shown = [
 			this.#extractUserMessageText(reply.content),
 			...reply.content.flatMap(content => (content.type === "toolCall" && content.intent ? [content.intent] : [])),
 		].join("\n");
-		if (isInLanguage(shown, language) || !isLatinReply(shown)) return undefined;
+		if (!isLatinReply(shown)) return undefined;
+		const language = this.#userLanguage(this.agent.state.messages, reply);
+		if (!language || isInLanguage(shown, language)) return undefined;
 		const reminder: CustomMessage = {
 			role: "custom",
 			customType: RESPONSE_LANGUAGE_REMINDER_TYPE,
 			content: prompt.render(responseLanguageReminderTemplate, { language }),
 			display: false,
+			details: { language },
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
@@ -37000,11 +37085,19 @@ export class AgentSession {
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
 			if (summaryText) {
-				// The common ancestor may be the only language-bearing message.
-				// It is neither sent to the summarizer nor retained on a root rewind.
-				const language = this.#userLanguage();
-				if (language && userLanguageOf([{ kind: "summary", text: summaryText }]) !== language) {
-					summaryText += `\n\n- User language: ${language}`;
+				// Only record the abandoned branch's language as a fallback when the
+				// destination branch itself has no language evidence (e.g. a root rewind
+				// where the common ancestor is neither retained nor sent to the summarizer).
+				const destinationMessages =
+					newLeafId === null
+						? []
+						: buildSessionContext(this.sessionManager.getBranch(newLeafId), newLeafId).messages;
+				const destination = inspectUserLanguage(this.#languageEvidenceOf(destinationMessages));
+				if (!destination.hasEvidence && !destination.language) {
+					const language = this.#userLanguage();
+					if (language && userLanguageOf([{ kind: "summary", text: summaryText }]) !== language) {
+						summaryText += `\n\n- User language: ${language}`;
+					}
 				}
 				// Create summary at target position (can be null for root)
 				const summaryId = this.sessionManager.branchWithSummary(

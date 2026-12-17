@@ -43,23 +43,101 @@ const RECORDED_LANGUAGE_HEADING = /^[ \t]{0,3}#{1,6}[ \t]+[*_]*User language[*_]
 const RECORDED_LANGUAGE_NEXT_HEADING = /^[ \t]{0,3}#{1,6}[ \t]/;
 const UNRECORDED_LANGUAGE = /^(?:not shown here|none|unknown|n\/a)\b/i;
 
-/** What is left of a message once code, quoted text, links and markup are removed. */
-function proseOf(text: string): string {
+/** Strip Markdown links and images (`[label](url)`, `[label][ref]`, with optional `!`) in linear time. */
+function stripMarkdownLinksInLine(line: string): string {
+	let pos = line.indexOf("[");
+	if (pos === -1) return line;
+	let out = "";
+	let lastEmit = 0;
+	let noMoreCloseParen = false;
+	while (pos !== -1) {
+		const close = line.indexOf("]", pos + 1);
+		if (close === -1) break;
+		const start = pos > lastEmit && line[pos - 1] === "!" ? pos - 1 : pos;
+		const next = line[close + 1];
+		if (next === "(") {
+			if (!noMoreCloseParen) {
+				const end = line.indexOf(")", close + 2);
+				if (end !== -1) {
+					out += `${line.slice(lastEmit, start)} `;
+					lastEmit = end + 1;
+					pos = line.indexOf("[", lastEmit);
+					continue;
+				}
+				noMoreCloseParen = true;
+			}
+			pos = line.indexOf("[", close + 2);
+		} else if (next === "[") {
+			const end = line.indexOf("]", close + 2);
+			if (end === -1) break;
+			out += `${line.slice(lastEmit, start)} `;
+			lastEmit = end + 1;
+			pos = line.indexOf("[", lastEmit);
+		} else {
+			pos = line.indexOf("[", close + 1);
+		}
+	}
+	return lastEmit === 0 ? line : out + line.slice(lastEmit);
+}
+
+/** Strip paired single-line delimiters (such as `<...>`, `"..."`, `“...”`) in linear time. */
+function stripDelimitedInLine(line: string, open: string, close: string): string {
+	let i = line.indexOf(open);
+	if (i === -1) return line;
+	let out = "";
+	let last = 0;
+	while (i !== -1) {
+		const end = line.indexOf(close, i + open.length);
+		if (end === -1) break;
+		out += `${line.slice(last, i)} `;
+		last = end + close.length;
+		i = line.indexOf(open, last);
+	}
+	return last === 0 ? line : out + line.slice(last);
+}
+
+/** Extract single-line quoted spans (`"..."` and `“...”`) in linear time. */
+function extractQuotedInLine(line: string, open: string, close: string, out: string[]): void {
+	let i = line.indexOf(open);
+	while (i !== -1) {
+		const end = line.indexOf(close, i + open.length);
+		if (end === -1) break;
+		out.push(line.slice(i + open.length, end));
+		i = line.indexOf(open, end + close.length);
+	}
+}
+
+function stripCode(text: string): string {
 	return (
 		text
 			// Fenced code, closed or cut off.
 			.replace(/```[\s\S]*?(?:```|$)/g, " ")
 			// Inline code, closed or cut off.
 			.replace(/`[^`\n]*(?:`|$)/g, " ")
-			// Markdown images and links, label included: a label is usually a page or file title.
-			.replace(/!?\[[^\]\n]*\]\([^)\n]*\)/g, " ")
-			.replace(/!?\[[^\]\n]*\]\[[^\]\n]*\]/g, " ")
-			// Block quotes and quoted text are someone else's words.
-			.replace(/^[ \t]*>.*$/gm, " ")
-			.replace(/"[^"\n]*"|“[^”\n]*”/g, " ")
-			.replace(/<[^>\n]*>/g, " ")
-			.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ")
 	);
+}
+
+/** What is left of a message once code, links, markup and optionally quoted text are removed. */
+function proseWithoutCodeOrLinks(text: string, stripQuotes: boolean): string {
+	const cleaned = stripCode(text)
+		// Block quotes are someone else's words.
+		.replace(/^[ \t]*>.*$/gm, " ");
+	const lines = cleaned.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		let line = stripMarkdownLinksInLine(lines[i]!);
+		if (stripQuotes) {
+			line = stripDelimitedInLine(line, '"', '"');
+			line = stripDelimitedInLine(line, "“", "”");
+		}
+		line = stripDelimitedInLine(line, "<", ">");
+		lines[i] = line;
+	}
+	return lines.join("\n").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ");
+}
+
+/** What is left of a message once code, quoted text, links and markup are removed. */
+function proseOf(text: string): string {
+	return proseWithoutCodeOrLinks(text, true);
 }
 
 function countMatches(text: string, pattern: RegExp): number {
@@ -75,20 +153,40 @@ function latinWords(prose: string): string[] {
 	return words;
 }
 
+interface ProseStats {
+	readonly hangul: number;
+	readonly kana: number;
+	readonly han: number;
+	readonly latinWordCount: number;
+	readonly latinLetters: number;
+}
+
+function analyzeProse(prose: string): ProseStats {
+	const words = latinWords(prose);
+	let latinLetters = 0;
+	for (const word of words) latinLetters += word.length;
+	return {
+		hangul: countMatches(prose, HANGUL),
+		kana: countMatches(prose, KANA),
+		han: countMatches(prose, HAN),
+		latinWordCount: words.length,
+		latinLetters,
+	};
+}
+
 /**
- * The tracked script with the most letters in `prose`. Han without kana is Chinese unless `current` is
+ * The tracked script with the most letters in `stats`. Han without kana is Chinese unless `current` is
  * Japanese: a Japanese user often writes a kanji-only note such as `修正希望`.
  */
-function dominantScript(
-	prose: string,
+function dominantScriptFromStats(
+	stats: ProseStats,
 	current: UserScript | undefined,
 ): { script: UserScript; letters: number } | undefined {
-	const hangul = countMatches(prose, HANGUL);
-	const kana = countMatches(prose, KANA);
-	const han = countMatches(prose, HAN);
-	const hanScript = kana > 0 || current === JAPANESE ? JAPANESE : CHINESE;
+	const hanScript = stats.kana > 0 || current === JAPANESE ? JAPANESE : CHINESE;
 	const dominant =
-		hangul >= kana + han ? { script: KOREAN, letters: hangul } : { script: hanScript, letters: kana + han };
+		stats.hangul >= stats.kana + stats.han
+			? { script: KOREAN, letters: stats.hangul }
+			: { script: hanScript, letters: stats.kana + stats.han };
 	return dominant.letters > 0 ? dominant : undefined;
 }
 
@@ -96,27 +194,59 @@ function dominantScript(
 export type LanguageEvidence =
 	/** The user's own words. */
 	| { kind: "user"; text: string }
-	/** A summary or handoff document that may record the user's language. */
-	| { kind: "summary"; text: string };
+	/** A compaction summary or handoff document that replaces earlier messages. */
+	| { kind: "summary"; text: string }
+	/** A branch summary attached after retained destination messages; fallback only when destination has no evidence. */
+	| { kind: "branchSummary"; text: string }
+	/** An earlier assistant reply in view; fallback only after a legacy summary without language metadata. */
+	| { kind: "assistant"; text: string };
+
+export interface LanguageInspection {
+	/** The tracked script language to remind in, or `undefined` when Latin-script or unknown. */
+	readonly language: string | undefined;
+	/** Whether any explicit user message, tagged summary, or used branch-summary fallback established language evidence. */
+	readonly hasEvidence: boolean;
+}
 
 /**
- * What a user message says about the user's language: the script it is written in, `"latin"` when it is
+ * What a message's prose says about its language: the tracked script it is written in, `"latin"` when it is
  * Latin prose with no tracked script, or `undefined` when it says nothing (too short, code, a paste the
  * user's script outweighs).
  */
-function scriptOfUserMessage(text: string, current: UserScript | undefined): UserScript | "latin" | undefined {
-	const prose = proseOf(text);
-	const words = latinWords(prose);
-	const dominant = dominantScript(prose, current);
+function scriptOfStats(stats: ProseStats, current: UserScript | undefined): UserScript | "latin" | undefined {
+	const dominant = dominantScriptFromStats(stats, current);
 	if (dominant) {
 		if (dominant.letters < MIN_SCRIPT_LETTERS) return undefined;
-		// The script has to outweigh the Latin prose around it, so Korean quoted in an English question
-		// does not read as the user's language. A user who wrote in the script before keeps it when they
-		// mix in English terms or a pasted error line.
-		const latinLetters = words.reduce((total, word) => total + word.length, 0);
-		return dominant.script === current || dominant.letters >= latinLetters ? dominant.script : undefined;
+		// The script has to strictly outweigh the Latin prose around it, so Korean quoted in an English
+		// question or a tied pair like "go 가자" does not read as the user's language. A user who wrote
+		// in the script before keeps it when they mix in English terms or a pasted error line.
+		return dominant.script === current || dominant.letters > stats.latinLetters ? dominant.script : undefined;
 	}
-	return words.length >= MIN_LATIN_WORDS ? "latin" : undefined;
+	return stats.latinWordCount >= MIN_LATIN_WORDS ? "latin" : undefined;
+}
+
+function trackedScriptOfStats(stats: ProseStats): UserScript | undefined {
+	const seen = scriptOfStats(stats, undefined);
+	return seen && seen !== "latin" ? seen : undefined;
+}
+
+function legacySummaryScripts(text: string): {
+	readonly prose: UserScript | undefined;
+	readonly quoted: UserScript | undefined;
+} {
+	const prose = trackedScriptOfStats(analyzeProse(proseWithoutCodeOrLinks(text, false)));
+	if (prose) return { prose, quoted: undefined };
+	const codeStripped = stripCode(text);
+	const quotes: string[] = [];
+	for (const line of codeStripped.split("\n")) {
+		extractQuotedInLine(line, '"', '"', quotes);
+		extractQuotedInLine(line, "“", "”", quotes);
+	}
+	const quoted =
+		quotes.length > 0
+			? trackedScriptOfStats(analyzeProse(proseWithoutCodeOrLinks(quotes.join(" "), false)))
+			: undefined;
+	return { prose: undefined, quoted };
 }
 
 function recordedLanguageValues(text: string): string[] {
@@ -156,31 +286,102 @@ function recordedScript(text: string): UserScript | "latin" | undefined {
 	return script;
 }
 
+interface SummaryAnalysis {
+	readonly recorded: UserScript | "latin" | undefined;
+	legacy?: { readonly prose: UserScript | undefined; readonly quoted: UserScript | undefined };
+}
+
+const proseStatsCache = new WeakMap<LanguageEvidence, ProseStats>();
+const summaryAnalysisCache = new WeakMap<LanguageEvidence, SummaryAnalysis>();
+
+function cachedProseStats(item: LanguageEvidence): ProseStats {
+	let stats = proseStatsCache.get(item);
+	if (!stats) {
+		stats = analyzeProse(proseOf(item.text));
+		proseStatsCache.set(item, stats);
+	}
+	return stats;
+}
+
+function cachedSummaryAnalysis(item: LanguageEvidence): SummaryAnalysis {
+	let analysis = summaryAnalysisCache.get(item);
+	if (!analysis) {
+		analysis = { recorded: recordedScript(item.text) };
+		summaryAnalysisCache.set(item, analysis);
+	}
+	return analysis;
+}
+
 /** Consecutive Latin-only user messages that mean the user now writes in a Latin-script language. */
 const LATIN_SWITCH_MESSAGES = 2;
 
 /**
- * The language a reminder should name, or `undefined` when the user writes in Latin script or their
- * language is unknown.
+ * Inspect the conversation evidence to determine both the tracked language to remind in and whether
+ * explicit user/summary evidence was present.
  *
  * Reads the conversation in order: each user message in a tracked script sets the language, and a recorded
- * `User language:` line in a summary or handoff stands in for the messages it replaced. One Latin-only user
- * message is not enough to change it: it is as likely a pasted log as a switch to English. Two in a row,
- * or a summary that records a Latin-script language, mean the user now writes in that language.
+ * `User language:` line in a compaction summary or handoff stands in for the messages it replaced. A branch
+ * summary acts only as a fallback when the destination branch has no language evidence. Pre-metadata legacy
+ * summaries without a recorded language fall back to earlier assistant replies in view or the summary's own
+ * prose/quoted user words when no explicit evidence is present.
  */
-export function userLanguageOf(evidence: Iterable<LanguageEvidence>): string | undefined {
+export function inspectUserLanguage(evidence: Iterable<LanguageEvidence>): LanguageInspection {
 	let script: UserScript | undefined;
 	let latinMessages = 0;
+	let hasEvidence = false;
+	let sawUntaggedSummary = false;
+	let legacySummaryProseScript: UserScript | undefined;
+	let legacySummaryQuotedScript: UserScript | undefined;
+	let assistantFallbackScript: UserScript | undefined;
+	let sawLatinAssistant = false;
+
 	for (const item of evidence) {
 		if (item.kind === "summary") {
-			const recorded = recordedScript(item.text);
-			if (recorded === undefined) continue;
-			script = recorded === "latin" ? undefined : recorded;
-			latinMessages = 0;
+			const analysis = cachedSummaryAnalysis(item);
+			if (analysis.recorded !== undefined) {
+				script = analysis.recorded === "latin" ? undefined : analysis.recorded;
+				latinMessages = 0;
+				hasEvidence = true;
+				sawUntaggedSummary = false;
+				legacySummaryProseScript = undefined;
+				legacySummaryQuotedScript = undefined;
+				assistantFallbackScript = undefined;
+				sawLatinAssistant = false;
+				continue;
+			}
+			sawUntaggedSummary = true;
+			if (!analysis.legacy) analysis.legacy = legacySummaryScripts(item.text);
+			if (analysis.legacy.prose) legacySummaryProseScript = analysis.legacy.prose;
+			if (analysis.legacy.quoted) legacySummaryQuotedScript = analysis.legacy.quoted;
 			continue;
 		}
-		const seen = scriptOfUserMessage(item.text, script);
+		if (item.kind === "branchSummary") {
+			// A branch summary describes an abandoned side-branch, attached after the destination
+			// branch's retained messages. Only use it as a fallback when the destination branch
+			// itself has no language evidence yet (e.g. a root rewind).
+			const hasLegacyFallback =
+				sawUntaggedSummary &&
+				(assistantFallbackScript !== undefined ||
+					legacySummaryProseScript !== undefined ||
+					(!sawLatinAssistant && legacySummaryQuotedScript !== undefined));
+			if (hasEvidence || hasLegacyFallback) continue;
+			const analysis = cachedSummaryAnalysis(item);
+			if (analysis.recorded === undefined) continue;
+			script = analysis.recorded === "latin" ? undefined : analysis.recorded;
+			latinMessages = 0;
+			hasEvidence = true;
+			continue;
+		}
+		if (item.kind === "assistant") {
+			if (!sawUntaggedSummary || hasEvidence) continue;
+			const seen = scriptOfStats(cachedProseStats(item), assistantFallbackScript);
+			if (seen === "latin") sawLatinAssistant = true;
+			else if (seen !== undefined) assistantFallbackScript = seen;
+			continue;
+		}
+		const seen = scriptOfStats(cachedProseStats(item), script);
 		if (seen === undefined) continue;
+		hasEvidence = true;
 		if (seen === "latin") {
 			latinMessages++;
 			if (latinMessages >= LATIN_SWITCH_MESSAGES) script = undefined;
@@ -189,7 +390,26 @@ export function userLanguageOf(evidence: Iterable<LanguageEvidence>): string | u
 			latinMessages = 0;
 		}
 	}
-	return script?.language;
+
+	if (hasEvidence) {
+		return { language: script?.language, hasEvidence: true };
+	}
+	if (sawUntaggedSummary) {
+		const fallback =
+			assistantFallbackScript ??
+			legacySummaryProseScript ??
+			(sawLatinAssistant ? undefined : legacySummaryQuotedScript);
+		return { language: fallback?.language, hasEvidence: false };
+	}
+	return { language: undefined, hasEvidence: false };
+}
+
+/**
+ * The language a reminder should name, or `undefined` when the user writes in Latin script or their
+ * language is unknown.
+ */
+export function userLanguageOf(evidence: Iterable<LanguageEvidence>): string | undefined {
+	return inspectUserLanguage(evidence).language;
 }
 
 /**
