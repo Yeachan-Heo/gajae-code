@@ -216,6 +216,49 @@ async function openWritableReceiptStore(agentDir: string): Promise<ManagedSessio
 	return new ManagedSessionDescendantStore(root, path.join(root.canonicalPath, SEED_DIR));
 }
 
+/**
+ * Move the profile-owned cleanup authority with a committed successor transcript.
+ * The receipt keeps binding the verified seed row, while its transcript locator
+ * and cleanup proof advance to the successor's new workspace path.
+ */
+export async function relocateRestartSeedProvenance(input: {
+	agentDir: string;
+	seedId: string;
+	sourceSessionId: string;
+	sourceArtifact: string;
+	successorSessionId: string;
+	intentDigest: string;
+	previousSessionFile: string;
+	nextSessionFile: string;
+}): Promise<boolean> {
+	const expected: RestartSeedIdentity = {
+		seedId: input.seedId,
+		sourceSessionId: input.sourceSessionId,
+		sourceArtifact: input.sourceArtifact,
+	};
+	const nextFile = path.resolve(input.nextSessionFile);
+	const relativePath = `${input.seedId}.json`;
+	const store = await openWritableReceiptStore(input.agentDir);
+	try {
+		const snapshot = store.readExpectedBounded(relativePath, MAX_RECORD_BYTES);
+		if (!snapshot) return false;
+		const record = JSON.parse(snapshot.bytes.toString("utf8")) as Partial<RestartSeedProvenance> | null;
+		if (!matchesReceipt(record, expected, input.successorSessionId)) return false;
+		if (!record.cleanupSha256 || record.cleanupSha256 !== cleanupProof(record, input.intentDigest)) return false;
+		if (record.successorFile === nextFile) return true;
+		if (record.successorFile !== path.resolve(input.previousSessionFile)) return false;
+		const relocated: RestartSeedProvenance = { ...record, successorFile: nextFile };
+		relocated.cleanupSha256 = cleanupProof(relocated, input.intentDigest);
+		await syncSuccessorDirectory(nextFile);
+		const bytes = Buffer.from(JSON.stringify(relocated));
+		if (bytes.byteLength > MAX_RECORD_BYTES) throw new Error("Restart seed provenance record is too large.");
+		store.replaceExpected(relativePath, bytes, snapshot);
+		return true;
+	} finally {
+		store.close();
+	}
+}
+
 function openReceiptStore(agentDir: string): ManagedSessionDescendantStore | undefined {
 	try {
 		const root = managedDirectoryRoot(agentDir);

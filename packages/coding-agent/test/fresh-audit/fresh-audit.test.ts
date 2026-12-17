@@ -5533,6 +5533,61 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it("retries pending restart cleanup after the successor moves", async () => {
+		await submit();
+		const { session, sessionManager } = ctx;
+		const cwd = sessionManager.getCwd();
+		const sourceId = sessionManager.getSessionId();
+		if (!session.sessionFile) throw new Error("missing saved source transcript");
+		const agentDir = session.getSessionAgentDir();
+		const audit = await runFreshAudit(session);
+		const started = await runNativeRalplanCommand(["--session-id", sourceId, "Plan the moved cleanup"], cwd);
+		expect(started.status, started.stderr).toBe(0);
+		const interrupted = vi
+			.spyOn(retirement, "completeRestartCleanup")
+			.mockRejectedValueOnce(new Error("interruption after seed receipt"));
+		try {
+			const restarted = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+			expect(restarted?.previousSessionId).toBe(sourceId);
+		} finally {
+			interrupted.mockRestore();
+		}
+		const [pending] = await retirement.readRestartCleanupIntents(cwd, sourceId);
+		expect(pending.status).toBe("pending");
+		const successorId = sessionManager.getSessionId();
+		const successorFile = session.sessionFile;
+		if (!successorFile || successorId === sourceId) throw new Error("missing saved successor transcript");
+		const settings = session.settings;
+		const target = path.join(ctx.tempDir, "moved-cleanup");
+		fs.mkdirSync(target);
+		const movedCwd = fs.realpathSync(target);
+		await sessionManager.moveTo(movedCwd);
+		const movedFile = session.sessionFile;
+		if (!movedFile) throw new Error("missing moved successor transcript");
+		expect(movedFile).not.toBe(successorFile);
+		const sourcePointer = path.join(sessionStateDir(cwd, successorId), "fresh-audit-restart-source.json");
+		const movedPointer = path.join(sessionStateDir(movedCwd, successorId), "fresh-audit-restart-source.json");
+		expect(await Bun.file(sourcePointer).exists()).toBe(true);
+		expect(await Bun.file(movedPointer).exists()).toBe(true);
+		await session.dispose();
+
+		const movedManager = await SessionManager.open(movedFile, SessionManager.managedDestination(movedCwd, agentDir));
+		const { session: reopened } = await createLifecycleSession(movedCwd, settings, movedManager, agentDir);
+		try {
+			await reopened.workflowGateToolRestoration;
+			const [settled] = await retirement.readRestartCleanupIntents(cwd, sourceId);
+			expect(settled.status).toBe("complete");
+			const live = listActiveSkills(await readVisibleSkillActiveState(cwd, sourceId, { bypassCache: true })).map(
+				entry => entry.skill,
+			);
+			expect(live).not.toContain("ralplan");
+			expect(await Bun.file(movedPointer).exists()).toBe(false);
+			expect(await Bun.file(sourcePointer).exists()).toBe(false);
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
 	it("refuses public delivery and does not trust a copied seed in another session's transcript", async () => {
 		await submit();
 		await runFreshAudit(ctx.session);

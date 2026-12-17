@@ -21996,7 +21996,11 @@ export class SessionManager {
 	}
 
 	/** @internal Only a verified cleanup may publish a warning that is transparent to continuation. */
-	appendRestartCleanupWarning(intent: FreshAuditRestartCleanupIntent, agentDir: string): string {
+	appendRestartCleanupWarning(
+		intent: FreshAuditRestartCleanupIntent,
+		agentDir: string,
+		cleanupCwd: string = this.getCwd(),
+	): string {
 		const entry: CustomMessageEntry = {
 			type: "custom_message",
 			customType: FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
@@ -22008,7 +22012,7 @@ export class SessionManager {
 			parentId: this.#leafId,
 			timestamp: new Date().toISOString(),
 		};
-		recordRestartWarning(agentDir, this.#sessionId, intent, restartCleanupDigest(this.getCwd(), intent), entry);
+		recordRestartWarning(agentDir, this.#sessionId, intent, restartCleanupDigest(cleanupCwd, intent), entry);
 		this.#appendEntry(entry);
 		return entry.id;
 	}

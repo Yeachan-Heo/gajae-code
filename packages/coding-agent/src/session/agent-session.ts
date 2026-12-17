@@ -412,6 +412,7 @@ import {
 	type FreshAuditRestartCleanupIntent,
 	matchesRestartCleanupWarning,
 	recoverRestartCleanup,
+	relocateRestartCleanupPointer,
 } from "../fresh-audit/restart-cleanup";
 import { isRestartSeedMessage } from "../fresh-audit/seed-provenance";
 import {
@@ -7475,6 +7476,20 @@ export class AgentSession {
 		// fence refuses every later persist) and rebinds the postmortem finalizer, which
 		// otherwise keeps writing terminal state to the launch root's cwd/session file.
 		this.#unregisterAfterMoveListener = this.sessionManager.registerAfterMoveListener(async move => {
+			try {
+				await relocateRestartCleanupPointer({
+					previousCwd: move.previousCwd,
+					newCwd: move.newCwd,
+					sessionId: this.sessionId,
+					agentDir: this.getSessionAgentDir(),
+					previousSessionFile: move.previousSessionFile,
+					nextSessionFile: this.sessionManager.getSessionFile() ?? undefined,
+				});
+			} catch (error) {
+				logger.warn("Failed to relocate restart cleanup authority after session move", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 			try {
 				// A move can promote an explicit --session-dir destination to managed
 				// storage without changing the session id. Its local root changes from
@@ -18794,6 +18809,7 @@ export class AgentSession {
 		identity: FreshAuditTransitionIdentity,
 		intent: FreshAuditRestartCleanupIntent,
 		assertCurrent: () => void,
+		cleanupCwd: string = identity.manager.getCwd(),
 	): Promise<void> {
 		assertCurrent();
 		const { manager, sessionId } = identity;
@@ -18801,7 +18817,7 @@ export class AgentSession {
 		const existing = manager
 			.getActivePathEntriesCanonical()
 			.find(entry => matchesRestartCleanupWarning(entry, intent.seedId, agentDir, sessionId));
-		const id = existing?.id ?? manager.appendRestartCleanupWarning(intent, agentDir);
+		const id = existing?.id ?? manager.appendRestartCleanupWarning(intent, agentDir, cleanupCwd);
 		await manager.ensureOnDisk();
 		assertCurrent();
 		await manager.flush();
@@ -18836,7 +18852,8 @@ export class AgentSession {
 					open.warning = warning;
 					this.emitNotice("warning", warning, "restart-cleanup");
 				},
-				onUnresolved: intent => this.publishRestartCleanupWarning(identity, intent, assertCurrent),
+				onUnresolved: (intent, _outcome, cleanupCwd) =>
+					this.publishRestartCleanupWarning(identity, intent, assertCurrent, cleanupCwd),
 			});
 			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");

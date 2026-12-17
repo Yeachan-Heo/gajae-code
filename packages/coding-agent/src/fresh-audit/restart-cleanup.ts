@@ -60,7 +60,12 @@ import {
 	readVisibleSkillActiveStateWithStatus,
 	type SkillActiveEntry,
 } from "../skill-state/active-state";
-import { committedRestartCleanup, hasRestartWarningReceipt, recordRestartCleanupSettlement } from "./seed-provenance";
+import {
+	committedRestartCleanup,
+	hasRestartWarningReceipt,
+	recordRestartCleanupSettlement,
+	relocateRestartSeedProvenance,
+} from "./seed-provenance";
 import { type FreshAuditTransitionIdentity, matchesFreshAuditTransitionIdentity } from "./seed-transition";
 
 /** Workflows whose live run or ledger would be stacked by a restart. */
@@ -187,6 +192,8 @@ interface FreshAuditRestartSourcePointer {
 	sourceSessionId: string;
 	successorSessionId: string;
 	seedId: string;
+	/** Workspace holding the source intent; preserved when the successor moves. */
+	sourceCwd: string;
 }
 
 export type FreshAuditRestartCleanupRecovery =
@@ -495,7 +502,9 @@ async function readSourcePointer(cwd: string, sessionId: string): Promise<FreshA
 		raw.sourceSessionId === sessionId ||
 		raw.successorSessionId !== sessionId ||
 		typeof raw.seedId !== "string" ||
-		!SEED_ID.test(raw.seedId)
+		!SEED_ID.test(raw.seedId) ||
+		!isNonEmptyString(raw.sourceCwd) ||
+		!path.isAbsolute(raw.sourceCwd)
 	) {
 		throw new Error(`restart source pointer at ${filePath} is malformed`);
 	}
@@ -1545,6 +1554,7 @@ export async function prepareRestartCleanup(input: {
 		sourceSessionId,
 		successorSessionId,
 		seedId: input.seedId,
+		sourceCwd: path.resolve(cwd),
 	};
 	try {
 		assertCleanupWriteSize(intent, 1, MAX_INTENT_BYTES);
@@ -1586,6 +1596,78 @@ export async function abandonRestartCleanup(cwd: string, intent: FreshAuditResta
 		restartCleanupIntentPath(cwd, intent.sourceSessionId, intent.seedId),
 		intent.sourceSessionId,
 	);
+}
+
+/**
+ * Keep a pending restart cleanup discoverable after a committed successor move.
+ * The intent stays in the source workspace; the successor's pointer carries that
+ * workspace and is copied into the new workspace while the source workspace keeps
+ * its authoritative pointer until settlement.
+ */
+export async function relocateRestartCleanupPointer(input: {
+	previousCwd: string;
+	newCwd: string;
+	sessionId: string;
+	agentDir?: string;
+	previousSessionFile?: string;
+	nextSessionFile?: string;
+}): Promise<boolean> {
+	const previous = path.resolve(input.previousCwd);
+	const next = path.resolve(input.newCwd);
+	if (previous === next) return false;
+	const pointer = await readSourcePointer(input.previousCwd, input.sessionId);
+	if (!pointer) return false;
+	const sourceCwd = path.resolve(pointer.sourceCwd);
+	if (input.agentDir && input.previousSessionFile && input.nextSessionFile) {
+		const intent = await readRestartCleanupIntent(sourceCwd, pointer.sourceSessionId, pointer.seedId).catch(
+			() => undefined,
+		);
+		if (intent && intent.successorSessionId === input.sessionId) {
+			await relocateRestartSeedProvenance({
+				agentDir: input.agentDir,
+				seedId: intent.seedId,
+				sourceSessionId: intent.sourceSessionId,
+				sourceArtifact: intent.sourceArtifact,
+				successorSessionId: intent.successorSessionId,
+				intentDigest: restartCleanupDigest(sourceCwd, intent),
+				previousSessionFile: input.previousSessionFile,
+				nextSessionFile: input.nextSessionFile,
+			});
+		}
+	}
+	if (next !== sourceCwd) {
+		const existing = await readSourcePointer(input.newCwd, input.sessionId).catch(() => undefined);
+		if (!existing) {
+			const relocated: FreshAuditRestartSourcePointer = {
+				version: 1,
+				kind: "fresh_audit_restart_source",
+				sourceSessionId: pointer.sourceSessionId,
+				successorSessionId: pointer.successorSessionId,
+				seedId: pointer.seedId,
+				sourceCwd: pointer.sourceCwd,
+			};
+			const published = await writeGuardedJsonAtomic(
+				restartSourcePointerPath(input.newCwd, input.sessionId),
+				relocated,
+				writerOptions(input.newCwd, input.sessionId, "write", MAX_POINTER_BYTES),
+			);
+			if (!published.written) throw new Error("Could not relocate restart cleanup pointer.");
+		} else if (
+			existing.sourceSessionId !== pointer.sourceSessionId ||
+			existing.seedId !== pointer.seedId ||
+			path.resolve(existing.sourceCwd) !== sourceCwd
+		) {
+			throw new Error("Relocated restart cleanup pointer conflicts with another restart.");
+		}
+	}
+	if (previous !== sourceCwd) {
+		await removeIfPresent(
+			input.previousCwd,
+			restartSourcePointerPath(input.previousCwd, input.sessionId),
+			input.sessionId,
+		);
+	}
+	return true;
 }
 
 /**
@@ -1862,9 +1944,18 @@ export async function recoverRestartCleanup(
 		/** Tell the reopened successor when the profile lacks a receipt. */
 		onUnverified?: () => Promise<void> | void;
 		/** Tell the reopened session about runs the cleanup left open or unconfirmed; see {@link completeRestartCleanup}. */
-		onUnresolved?: (intent: FreshAuditRestartCleanupIntent, outcome: SupersedeOutcome) => Promise<void> | void;
+		onUnresolved?: (
+			intent: FreshAuditRestartCleanupIntent,
+			outcome: SupersedeOutcome,
+			workspaceCwd: string,
+		) => Promise<void> | void;
 	},
 ): Promise<FreshAuditRestartCleanupRecovery[]> {
+	interface PendingCleanup {
+		intent: FreshAuditRestartCleanupIntent;
+		workspaceCwd: string;
+		pointerCwd?: string;
+	}
 	const results: FreshAuditRestartCleanupRecovery[] = [];
 	const fail = (location: string, error: unknown) =>
 		results.push({ status: "failed", location, error: error instanceof Error ? error.message : String(error) });
@@ -1874,17 +1965,17 @@ export async function recoverRestartCleanup(
 		throw error;
 	};
 	// As the source: every restart from it that is still pending, each its own intent, read on its own.
-	const pending: FreshAuditRestartCleanupIntent[] = [];
+	const pending: PendingCleanup[] = [];
 	try {
 		const own = await readRestartCleanupIntentsIsolated(cwd, sessionId);
 		for (const failure of own.failed) results.push({ status: "failed", ...failure });
 		for (const intent of own.intents) {
 			if (intent.status === "pending") {
-				pending.push(intent);
+				pending.push({ intent, workspaceCwd: cwd });
 				continue;
 			}
 			try {
-				await pruneSettled(intent);
+				await pruneSettled(intent, cwd);
 			} catch (error) {
 				fail(restartCleanupIntentPath(cwd, sessionId, intent.seedId), error);
 			}
@@ -1896,45 +1987,61 @@ export async function recoverRestartCleanup(
 	try {
 		const pointer = await readSourcePointer(cwd, sessionId).catch(lookupFailed);
 		if (pointer) {
-			const source = await readRestartCleanupIntent(cwd, pointer.sourceSessionId, pointer.seedId).catch(
+			const workspaceCwd = path.resolve(pointer.sourceCwd);
+			const source = await readRestartCleanupIntent(workspaceCwd, pointer.sourceSessionId, pointer.seedId).catch(
 				lookupFailed,
 			);
 			options.assertCurrent?.();
 			if (!source) {
-				await options.onUnverified?.();
-				fail(restartSourcePointerPath(cwd, sessionId), "Restart cleanup source is unavailable");
+				if (workspaceCwd !== path.resolve(cwd)) {
+					const authoritative = await readSourcePointer(workspaceCwd, sessionId).catch(lookupFailed);
+					if (!authoritative) {
+						// The source workspace settled and pruned its pointer after this successor moved.
+						await removeIfPresent(cwd, restartSourcePointerPath(cwd, sessionId), sessionId);
+					} else {
+						await options.onUnverified?.();
+						fail(restartSourcePointerPath(cwd, sessionId), "Restart cleanup source is unavailable");
+					}
+				} else {
+					await options.onUnverified?.();
+					fail(restartSourcePointerPath(cwd, sessionId), "Restart cleanup source is unavailable");
+				}
 			} else if (source.successorSessionId !== sessionId) {
 				// A conflicting record is not proof that this successor's work has settled.
 				await options.onUnverified?.();
 				results.push({ status: "uncommitted", intent: source });
-			} else if (source.status === "pending") pending.push(source);
-			else await pruneSettled(source);
+			} else if (source.status === "pending") pending.push({ intent: source, workspaceCwd, pointerCwd: cwd });
+			else await pruneSettled(source, workspaceCwd, cwd);
 		}
 	} catch (error) {
 		fail(restartSourcePointerPath(cwd, sessionId), error);
 	}
 	// Each intent is recovered on its own: one that fails is left for the next open, the others still finish.
-	for (const intent of pending) {
+	for (const entry of pending) {
 		try {
-			await recoverOne(intent);
+			await recoverOne(entry);
 		} catch (error) {
-			fail(restartCleanupIntentPath(cwd, intent.sourceSessionId, intent.seedId), error);
+			fail(restartCleanupIntentPath(entry.workspaceCwd, entry.intent.sourceSessionId, entry.intent.seedId), error);
 		}
 	}
 	return results;
 
-	async function pruneSettled(intent: FreshAuditRestartCleanupIntent): Promise<void> {
+	async function pruneSettled(
+		intent: FreshAuditRestartCleanupIntent,
+		workspaceCwd: string,
+		pointerCwd?: string,
+	): Promise<void> {
 		const { sourceSessionId, successorSessionId, seedId } = intent;
 		const asSource = sourceSessionId === sessionId;
-		const file = restartCleanupIntentPath(cwd, sourceSessionId, seedId);
+		const file = restartCleanupIntentPath(workspaceCwd, sourceSessionId, seedId);
 		await withWorkflowStateLock(
 			file,
 			async () => {
-				const current = await readRestartCleanupIntent(cwd, sourceSessionId, seedId).catch(
+				const current = await readRestartCleanupIntent(workspaceCwd, sourceSessionId, seedId).catch(
 					asSource ? undefined : lookupFailed,
 				);
 				if (!current) return; // A concurrent source open may already have pruned both files.
-				const digest = restartCleanupDigest(cwd, current);
+				const digest = restartCleanupDigest(workspaceCwd, current);
 				if (
 					current.status !== "complete" ||
 					current.successorSessionId !== successorSessionId ||
@@ -1950,19 +2057,22 @@ export async function recoverRestartCleanup(
 					throw error;
 				}
 				// Keep the intent until pointer removal can finish, including after an interrupted settle.
-				await removeSettledRestartPointer(cwd, current, options.assertCurrent);
+				await removeSettledRestartPointer(workspaceCwd, current, options.assertCurrent);
+				if (pointerCwd && path.resolve(pointerCwd) !== path.resolve(workspaceCwd)) {
+					await removeSettledRestartPointer(pointerCwd, current, options.assertCurrent);
+				}
 				if (asSource) {
 					options.assertCurrent?.();
-					await removeIfPresent(cwd, file, sourceSessionId);
+					await removeIfPresent(workspaceCwd, file, sourceSessionId);
 				}
 			},
-			{ cwd },
+			{ cwd: workspaceCwd },
 		);
 	}
 
-	async function recoverOne(intent: FreshAuditRestartCleanupIntent): Promise<void> {
+	async function recoverOne({ intent, workspaceCwd, pointerCwd }: PendingCleanup): Promise<void> {
 		options.assertCurrent?.();
-		if (!committedRestartCleanup(options.agentDir, intent, restartCleanupDigest(cwd, intent))) {
+		if (!committedRestartCleanup(options.agentDir, intent, restartCleanupDigest(workspaceCwd, intent))) {
 			// A different profile can reopen this transcript. It cannot withdraw
 			// another profile's pending work merely because it lacks the receipt.
 			if (intent.successorSessionId === sessionId) {
@@ -1974,10 +2084,17 @@ export async function recoverRestartCleanup(
 			return;
 		}
 		const report = options.onUnresolved;
-		const { outcome, settled } = await completeRestartCleanup(cwd, intent, sessionId, {
+		const { outcome, settled } = await completeRestartCleanup(workspaceCwd, intent, sessionId, {
 			agentDir: options.agentDir,
-			...(report ? { onUnresolved: (unresolved: SupersedeOutcome) => report(intent, unresolved) } : {}),
+			...(report
+				? {
+						onUnresolved: (unresolved: SupersedeOutcome) => report(intent, unresolved, workspaceCwd),
+					}
+				: {}),
 		});
+		if (settled && pointerCwd && path.resolve(pointerCwd) !== path.resolve(workspaceCwd)) {
+			await removeSettledRestartPointer(pointerCwd, intent, options.assertCurrent);
+		}
 		if (outcome.failed.length > 0) {
 			logger.warn("Restart cleanup could not close every superseded workflow", {
 				failureCount: outcome.failed.length,
