@@ -256,7 +256,7 @@ function textResult(
 /** Creates the model-facing MCP adapter with Router-owned live session authority. */
 export function createSdkMcpServer(options: SdkMcpServerOptions = {}) {
 	const agentDir = options.agentDir ?? getAgentDir();
-	const router = options.router ?? new SessionRouter({ agentDir });
+	const router = options.router ?? new SessionRouter({ agentDir, gateResponder: true });
 	const lifecycleService = options.lifecycleService ?? createBrokerSessionLifecycleService(agentDir);
 	let startPromise: Promise<void> | undefined;
 	let closePromise: Promise<void> | undefined;

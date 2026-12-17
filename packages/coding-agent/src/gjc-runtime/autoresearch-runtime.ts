@@ -631,6 +631,36 @@ export async function autoresearchClear(
 	);
 }
 
+/**
+ * Ensure a head-identity exists for a resumed legacy mission before emitting a
+ * new receipt so the retirement matcher can associate the new event without
+ * adopting historical untagged rows. Callers must hold the mission lock.
+ */
+async function ensureAutoresearchMissionGenerationUnderLock(input: {
+	cwd: string;
+	sessionId: string;
+	mission: AutoresearchMission | null;
+	slug?: string;
+}): Promise<AutoresearchMission | null> {
+	const { mission } = input;
+	if (!mission) return null;
+	const slug = input.slug?.trim() || mission.slug;
+	if (slug !== mission.slug) return mission;
+	if (typeof mission.missionId === "string" && mission.missionId.trim() !== "") return mission;
+	const upgraded: AutoresearchMission = {
+		...mission,
+		missionId: crypto.randomUUID(),
+		updatedAt: new Date().toISOString(),
+	};
+	await persistAutoresearchMission({
+		cwd: input.cwd,
+		sessionId: input.sessionId,
+		mission: upgraded,
+		lockHeld: true,
+	});
+	return upgraded;
+}
+
 function belongsToAutoresearchMission(event: AutoresearchLedgerEvent, mission: AutoresearchMission): boolean {
 	// Legacy missions/verdicts cannot establish a generation identity. Fail closed.
 	if (typeof mission.missionId !== "string" || mission.missionId.trim() === "") return false;
@@ -978,7 +1008,12 @@ export async function autoresearchRecordCritic(input: {
 		paths.missionPath,
 		async () => {
 			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
-			const mission = await readAutoresearchMission(input.cwd, sessionId);
+			const mission = await ensureAutoresearchMissionGenerationUnderLock({
+				cwd: input.cwd,
+				sessionId,
+				mission: await readAutoresearchMission(input.cwd, sessionId),
+				slug: input.slug,
+			});
 			const slug = input.slug?.trim() || mission?.slug;
 			const missionId = mission && slug === mission.slug ? mission.missionId : undefined;
 			const receipt: AutoresearchCriticReceipt = {
@@ -1030,7 +1065,12 @@ export async function autoresearchIssueVerdict(input: {
 		paths.missionPath,
 		async () => {
 			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
-			const mission = await readAutoresearchMission(input.cwd, sessionId);
+			const mission = await ensureAutoresearchMissionGenerationUnderLock({
+				cwd: input.cwd,
+				sessionId,
+				mission: await readAutoresearchMission(input.cwd, sessionId),
+				slug: input.slug,
+			});
 			const ledger = await readAutoresearchLedger(input.cwd, sessionId);
 			const latestCriticEvent = mission
 				? [...ledger]

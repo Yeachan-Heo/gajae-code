@@ -2,13 +2,20 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import path from "node:path";
+import type { AgentToolContext } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai";
 import { VERSION } from "@gajae-code/utils";
+import { initializeExtensions } from "../src/modes/runtime-init";
+import { createAgentSession } from "../src/sdk";
 import { Broker } from "../src/sdk/broker/broker";
 import { brokerOwnerForTest } from "../src/sdk/broker/ensure";
 import { SessionLifecycleService } from "../src/sdk/lifecycle";
 import { createSdkMcpServer } from "../src/sdk/mcp";
 import { OPERATIONS } from "../src/sdk/protocol/operation-registry";
 import type { SessionRouter } from "../src/sdk/router";
+import { SessionManager } from "../src/session/session-manager";
+import { cleanupFixtureRoot, type FixtureRootCleanup } from "./helpers/fixture-broker-cleanup";
+import { createNotificationFixtureRoot, isolatedNotificationSettings } from "./helpers/notification-settings";
 
 const dirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -365,3 +372,138 @@ test("MCP rejects malformed session.list continuation pages without returning pa
 		await mcp.close();
 	}
 });
+
+test("MCP default router admits a headless MCP-only ask, list, and answer flow", async () => {
+	const repo = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-mcp-gate-"));
+	const agentDir = path.join(repo, ".gjc", "agent");
+	const priorNotifications = process.env.GJC_NOTIFICATIONS;
+	const priorNotificationsToken = process.env.GJC_NOTIFICATIONS_TOKEN;
+	const priorSdkDisable = process.env.GJC_SDK_DISABLE;
+	delete process.env.GJC_NOTIFICATIONS;
+	delete process.env.GJC_NOTIFICATIONS_TOKEN;
+	delete process.env.GJC_SDK_DISABLE;
+	let cleanup: FixtureRootCleanup | undefined;
+	let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+	let mcp: ReturnType<typeof createSdkMcpServer> | undefined;
+	try {
+		cleanup = await createNotificationFixtureRoot(repo, agentDir);
+		const created = await createAgentSession({
+			cwd: repo,
+			agentDir,
+			sessionManager: SessionManager.inMemory(repo),
+			settings: isolatedNotificationSettings(agentDir, { "notifications.enabled": false }),
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		session = created.session;
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		const hostSession = session;
+		mcp = createSdkMcpServer({ agentDir });
+		let initial: unknown;
+		const attachDeadline = Date.now() + 5_000;
+		while (Date.now() < attachDeadline) {
+			initial = await mcp.callTool("gjc_session_query", {
+				sessionId: hostSession.sessionId,
+				query: "workflow.gates.list",
+				input: {},
+			});
+			if ((initial as { ok?: unknown } | null)?.ok === true) break;
+			await Bun.sleep(20);
+		}
+		expect(initial).toMatchObject({ ok: true });
+
+		const emitter = hostSession.getWorkflowGateEmitter();
+		if (!emitter) throw new Error("headless host is missing its workflow-gate emitter");
+		const channelDeadline = Date.now() + 5_000;
+		while (emitter.hasRemoteGateAnswerChannel?.() !== true) {
+			if (Date.now() > channelDeadline)
+				throw new Error("default MCP router did not negotiate a gate-answer channel");
+			await Bun.sleep(10);
+		}
+
+		const ask = hostSession.getToolByName("ask");
+		if (!ask) throw new Error("headless host is missing its ask tool");
+		const askSettled = ask
+			.execute(
+				"mcp-only-ask",
+				{
+					questions: [{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] }],
+				},
+				undefined,
+				undefined,
+				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+			)
+			.then(
+				result => ({ ok: true as const, result }),
+				error => ({ ok: false as const, error }),
+			);
+
+		const gateDeadline = Date.now() + 5_000;
+		let gateId: string | undefined;
+		while (gateId === undefined && Date.now() < gateDeadline) {
+			const listed = await mcp.callTool("gjc_session_query", {
+				sessionId: hostSession.sessionId,
+				query: "workflow.gates.list",
+				input: {},
+			});
+			const page = (listed as { page?: { items?: unknown[] } } | null)?.page;
+			const items = Array.isArray(page?.items) ? page.items : [];
+			const gate = items.find(
+				item =>
+					typeof item === "object" &&
+					item !== null &&
+					(item as Record<string, unknown>).tag === "pending" &&
+					(item as Record<string, unknown>).stage === "deep-interview",
+			);
+			if (gate && typeof (gate as Record<string, unknown>).gate_id === "string")
+				gateId = (gate as Record<string, unknown>).gate_id as string;
+			else await Bun.sleep(10);
+		}
+		if (gateId === undefined) {
+			const early = await Promise.race([askSettled, Bun.sleep(10).then(() => undefined)]);
+			if (early && !early.ok) throw new Error(`Ask rejected before opening a gate: ${String(early.error)}`);
+		}
+		expect(gateId).toBeDefined();
+
+		const answer = await mcp.callTool("gjc_session_control", {
+			sessionId: hostSession.sessionId,
+			operation: "workflow.gate_answer",
+			input: { id: gateId, response: { selected: ["JWT"] }, expectedSessionId: hostSession.sessionId },
+		});
+		expect(answer).toMatchObject({ ok: true, result: { status: "accepted" } });
+
+		const settled = await askSettled;
+		expect(settled.ok).toBe(true);
+		if (!settled.ok) throw settled.error;
+		expect(JSON.stringify((settled.result as { details?: unknown }).details)).toContain("JWT");
+	} finally {
+		try {
+			await mcp?.close();
+		} finally {
+			try {
+				if (session) {
+					await session.extensionRunner?.emit({ type: "session_shutdown" });
+					await session.dispose();
+				}
+			} finally {
+				try {
+					if (cleanup) await cleanupFixtureRoot(cleanup);
+					else fs.rmSync(repo, { recursive: true, force: true });
+				} finally {
+					if (priorNotifications === undefined) delete process.env.GJC_NOTIFICATIONS;
+					else process.env.GJC_NOTIFICATIONS = priorNotifications;
+					if (priorNotificationsToken === undefined) delete process.env.GJC_NOTIFICATIONS_TOKEN;
+					else process.env.GJC_NOTIFICATIONS_TOKEN = priorNotificationsToken;
+					if (priorSdkDisable === undefined) delete process.env.GJC_SDK_DISABLE;
+					else process.env.GJC_SDK_DISABLE = priorSdkDisable;
+				}
+			}
+		}
+	}
+}, 60_000);

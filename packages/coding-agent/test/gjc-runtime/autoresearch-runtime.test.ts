@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	AUTORESEARCH_LEDGER_EVENT_KINDS,
 	type AutoresearchClearReceipt,
+	type AutoresearchLedgerEvent,
 	type AutoresearchMode,
 	autoresearchClear,
 	autoresearchDashboardText,
@@ -635,6 +636,91 @@ describe("autoresearch ledger", () => {
 		expect(rewritten.mission.missionId).toBeDefined();
 		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
 		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(true);
+	});
+
+	it("assigns and persists a generation ID before issuing a verdict for a legacy mission", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		const createdAt = "2026-01-01T00:00:00.000Z";
+		await Bun.write(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt,
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+		);
+		const legacyLedger: AutoresearchLedgerEvent[] = [
+			{
+				eventId: "legacy-created",
+				event: "mission_created",
+				timestamp: createdAt,
+				slug: "tokenizer-mission",
+				mode: "web",
+				objective: "Legacy mission",
+			},
+			{
+				eventId: "legacy-verdict",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "tokenizer-mission",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["stale legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			},
+		];
+		await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
+
+		// Resuming via read preserves the legacy mission's missing identity and keeps
+		// historical untagged verdicts unassociated.
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).mission?.missionId).toBeUndefined();
+		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
+
+		const inconclusive = await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "inconclusive" },
+			evidence: ["follow-up remains"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const upgraded = await autoresearchRead(root, TEST_SESSION_ID);
+		const generationId = upgraded.mission?.missionId;
+		expect(generationId).toBeDefined();
+		expect(inconclusive.missionId).toBe(generationId);
+		expect(upgraded.ledger.slice(0, 2)).toEqual(legacyLedger);
+		expect(upgraded.ledger[upgraded.ledger.length - 1]).toMatchObject({
+			event: "verdict_issued",
+			missionId: generationId,
+			verdictReceipt: { missionId: generationId },
+		});
+		// The newly issued inconclusive verdict does not adopt the stale legacy one.
+		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
+
+		const conclusive = await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		expect(conclusive.missionId).toBe(generationId);
+		const retired = await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID);
+		expect(retired?.cleared).toBe(true);
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(false);
 	});
 
 	it("does not retire a recycled slug from a previous mission generation", async () => {
