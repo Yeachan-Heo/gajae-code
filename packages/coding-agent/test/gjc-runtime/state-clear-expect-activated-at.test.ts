@@ -9,6 +9,7 @@ import {
 	prepareRestartCleanup,
 	readRestartCleanupIntent,
 	recoverRestartCleanup,
+	renderSupersedeFailure,
 	restartCleanupDigest,
 	restartCleanupIntentDir,
 	restartCleanupIntentPath,
@@ -732,6 +733,46 @@ describe("gjc state clear --expect-activated-at", () => {
 			const result = await clear(cwd, " ");
 			expect(result.status).toBe(2);
 			expect(await liveActivatedAt(cwd)).toBeDefined();
+		});
+	});
+});
+
+describe("restart cleanup failure clear advice", () => {
+	it("binds suggested clear advice to the superseded run so a replacement survives", async () => {
+		await withTempCwd(async cwd => {
+			const first = await startRalplan(cwd);
+			const statePath = modeStatePath(cwd, SESSION_ID, "ralplan");
+			const captured = await captureRestartTargets(cwd, SESSION_ID);
+			if (!Array.isArray(captured)) throw new Error("expected captured workflow");
+			const target = captured.find(item => item.skill === "ralplan");
+			if (!target?.activatedAt || !target.stateSha256) throw new Error("missing captured run identity");
+			expect(target.activatedAt).toBe(first);
+			expect(target.stateSha256).toBe(await modeStateDigest(statePath));
+
+			expect((await clear(cwd)).status).toBe(0);
+			await Bun.sleep(5);
+			const replacement = await startRalplan(cwd);
+			expect(replacement).not.toBe(first);
+			const replacementDigest = await modeStateDigest(statePath);
+
+			const outcome = await supersedeActiveWorkflows(cwd, SESSION_ID, "audit", [target]);
+			expect(outcome.superseded).toEqual([]);
+			expect(outcome.failed).toMatchObject([
+				{
+					skill: "ralplan",
+					kind: "unconfirmed",
+					activatedAt: first,
+					stateSha256: target.stateSha256,
+				},
+			]);
+
+			const message = renderSupersedeFailure(outcome.failed[0]);
+			const command = message.match(/`([^`]+)`/)?.[1];
+			if (!command) throw new Error("expected guarded clear advice");
+			const result = await runNativeStateCommand(command.split(" ").slice(2), cwd);
+			expect(result.status).toBe(STATE_CLEAR_PRECONDITION_FAILED_STATUS);
+			expect(await liveActivatedAt(cwd)).toBe(replacement);
+			expect(await modeStateDigest(statePath)).toBe(replacementDigest);
 		});
 	});
 });

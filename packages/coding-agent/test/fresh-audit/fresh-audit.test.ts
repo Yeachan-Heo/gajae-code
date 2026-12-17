@@ -359,14 +359,55 @@ describe("isolateCriticForPremiseAudit", () => {
 });
 
 describe("renderSupersedeFailure", () => {
-	it("suggests a clear command for a conservative session ID", () => {
+	const activatedAt = "2026-12-17T00:00:00.000Z";
+	const stateSha256 = "a".repeat(64);
+	const identity = { activatedAt, stateSha256 };
+
+	it("suggests a clear command bound to the captured run for a conservative session ID", () => {
 		const message = retirement.renderSupersedeFailure({
 			skill: "ralplan",
 			sessionId: "session-safe_1.2-3",
 			error: "clear failed",
 			kind: "close",
+			...identity,
 		});
-		expect(message).toContain("gjc state clear --mode ralplan --session-id session-safe_1.2-3 --force");
+		expect(message).toContain(
+			`gjc state clear --mode ralplan --session-id session-safe_1.2-3 --expect-activated-at ${activatedAt} --expect-state-sha256 ${stateSha256} --force`,
+		);
+	});
+
+	it("checks the captured run before suggesting an unforced clear", () => {
+		const message = retirement.renderSupersedeFailure({
+			skill: "ralplan",
+			sessionId: "session-safe_1.2-3",
+			error: "run unconfirmed",
+			kind: "unconfirmed",
+			...identity,
+		});
+		const command = message.match(/`([^`]+)`/)?.[1];
+		expect(command).toBe(
+			`gjc state clear --mode ralplan --session-id session-safe_1.2-3 --expect-activated-at ${activatedAt} --expect-state-sha256 ${stateSha256}`,
+		);
+		expect(message).toContain("only if it is the superseded run");
+	});
+
+	it.each([
+		{},
+		{ activatedAt },
+		{ stateSha256 },
+		{ activatedAt: "stale; touch /tmp/pwned", stateSha256 },
+		{ activatedAt, stateSha256: "bad digest" },
+	])("omits the executable clear advice without a trusted run identity: %j", partial => {
+		const message = retirement.renderSupersedeFailure({
+			skill: "ralplan",
+			sessionId: "session-safe_1.2-3",
+			error: "clear failed",
+			kind: "close",
+			...partial,
+		});
+		expect(message).not.toContain("gjc state clear");
+		expect(message).not.toContain("--force");
+		expect(message).toContain("Inspect the run or retry guarded cleanup");
 	});
 
 	it.each([
@@ -381,6 +422,7 @@ describe("renderSupersedeFailure", () => {
 			sessionId,
 			error: "clear failed",
 			kind: "close",
+			...identity,
 		});
 		expect(message).not.toContain("gjc state clear");
 		expect(message).not.toContain("--session-id");

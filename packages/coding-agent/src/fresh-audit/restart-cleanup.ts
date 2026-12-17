@@ -82,6 +82,19 @@ export interface SupersedeFailure {
 	error: string;
 	/** `close`: a live run's clear failed. `unconfirmed`: state could not rule a run out. */
 	kind: "close" | "unconfirmed";
+	/** Activation stamp of the superseded run, when its identity was captured. */
+	activatedAt?: string;
+	/** Mode-state digest of the superseded run, when its identity was captured. */
+	stateSha256?: string;
+}
+
+/** Identity that binds manual clear advice to a captured run, when both parts were captured. */
+function runIdentity(
+	target: SupersedeTarget | undefined,
+	activatedAt = target?.activatedAt,
+): Pick<SupersedeFailure, "activatedAt" | "stateSha256"> {
+	if (!activatedAt || !target?.stateSha256) return {};
+	return { activatedAt, stateSha256: target.stateSha256 };
 }
 
 /**
@@ -557,6 +570,10 @@ export async function supersedeActiveWorkflows(
 	const outcome: SupersedeOutcome = { superseded: [], failed: [] };
 	const planTarget = targets === "unknown" ? undefined : targets.find(target => target.planSha256);
 	const unresolvedSkills = new Set<string>();
+	const capturedTarget = (skill: SupersededSkill): SupersedeTarget | undefined =>
+		targets === "unknown"
+			? undefined
+			: targets.find(target => target.skill === skill && target.activatedAt && target.stateSha256);
 	const reportUnconfirmed = (skills: readonly SupersededSkill[], error: string, readFailed = false) => {
 		for (const skill of skills) {
 			// A failed observation cannot settle a clear that still has exact capture proof.
@@ -569,7 +586,13 @@ export async function supersedeActiveWorkflows(
 						target.stateSha256 &&
 						(skill === "ralplan" ? target.ralplanGeneration : target.planSha256 || target.activatedAt),
 				);
-			outcome.failed.push({ skill, sessionId, error, kind: retry ? "close" : "unconfirmed" });
+			outcome.failed.push({
+				skill,
+				sessionId,
+				error,
+				kind: retry ? "close" : "unconfirmed",
+				...runIdentity(capturedTarget(skill)),
+			});
 		}
 	};
 	let live: SkillActiveEntry[] = [];
@@ -612,9 +635,12 @@ export async function supersedeActiveWorkflows(
 			continue;
 		}
 		const phase = entry.phase ? { phase: entry.phase } : {};
-		const reportReadFailure = (cause: unknown) => {
+		const reportReadFailure = (
+			cause: unknown,
+			identity: Pick<SupersedeFailure, "activatedAt" | "stateSha256"> = {},
+		) => {
 			const error = cause instanceof Error ? cause.message : String(cause);
-			outcome.failed.push({ skill, ...phase, sessionId, error, kind: "close" });
+			outcome.failed.push({ skill, ...phase, sessionId, error, kind: "close", ...identity });
 		};
 		let target = targets.find(target => target.skill === skill && target.activatedAt === entry.activated_at);
 		if (!target) {
@@ -633,6 +659,7 @@ export async function supersedeActiveWorkflows(
 					sessionId,
 					error: "the run was written after the restart, so it was left open; close it if it is the superseded run",
 					kind: "unconfirmed",
+					...runIdentity(capturedTarget(skill)),
 				});
 			}
 			continue;
@@ -651,10 +678,12 @@ export async function supersedeActiveWorkflows(
 					? "the run's mode state could not be confirmed to match its active entry when the restart began, so it was left open; close it if it is the superseded run"
 					: "the run has no activation timestamp, so it cannot be told apart from a later run and was left open; close it if it is the superseded run",
 				kind: "unconfirmed",
+				...runIdentity(target),
 			});
 			continue;
 		}
 		let activatedAt = entry.activated_at;
+		const identity = () => runIdentity(target, activatedAt);
 		let { error, changed, successionFenced } = await clearRun(cwd, sessionId, activatedAt, target);
 		try {
 			for (let attempt = 0; changed && changed !== "plan"; attempt++) {
@@ -668,11 +697,18 @@ export async function supersedeActiveWorkflows(
 				({ error, changed, successionFenced } = await clearRun(cwd, sessionId, activatedAt, target));
 			}
 		} catch (cause) {
-			reportReadFailure(cause);
+			reportReadFailure(cause, identity());
 			continue;
 		}
 		if (successionFenced) {
-			outcome.failed.push({ skill, ...phase, sessionId, error: ULTRAGOAL_SUCCESSION_FENCED, kind: "unconfirmed" });
+			outcome.failed.push({
+				skill,
+				...phase,
+				sessionId,
+				error: ULTRAGOAL_SUCCESSION_FENCED,
+				kind: "unconfirmed",
+				...identity(),
+			});
 			continue;
 		}
 		if (changed) {
@@ -690,16 +726,24 @@ export async function supersedeActiveWorkflows(
 							sessionId,
 							error: ULTRAGOAL_SUCCESSION_FENCED,
 							kind: "unconfirmed",
+							...identity(),
 						});
 						continue;
 					}
 					if (retirement === "projection-open") {
-						outcome.failed.push({ skill, ...phase, sessionId, error: ULTRAGOAL_PROJECTION_OPEN, kind: "close" });
+						outcome.failed.push({
+							skill,
+							...phase,
+							sessionId,
+							error: ULTRAGOAL_PROJECTION_OPEN,
+							kind: "close",
+							...identity(),
+						});
 						continue;
 					}
 					closedElsewhere = retirement === "retired";
 				} catch (caught) {
-					reportReadFailure(caught);
+					reportReadFailure(caught, identity());
 					continue;
 				}
 			} else if (changed !== "plan") {
@@ -709,7 +753,7 @@ export async function supersedeActiveWorkflows(
 						closedElsewhere = mode.kind === "absent" || !potentiallyLiveMode(skill, mode.value);
 					}
 				} catch (cause) {
-					reportReadFailure(cause);
+					reportReadFailure(cause, identity());
 					continue;
 				}
 			}
@@ -728,6 +772,7 @@ export async function supersedeActiveWorkflows(
 				sessionId,
 				error: `the run changed before it could be closed (${error}); close it if it is the superseded run`,
 				kind: "unconfirmed",
+				...identity(),
 			});
 			continue;
 		}
@@ -743,7 +788,7 @@ export async function supersedeActiveWorkflows(
 			if (projection === "still-live") error = "the clear reported success but the run's active entry is still live";
 		}
 		if (error !== undefined) {
-			outcome.failed.push({ skill, ...phase, sessionId, error, kind: "close" });
+			outcome.failed.push({ skill, ...phase, sessionId, error, kind: "close", ...identity() });
 			continue;
 		}
 		outcome.superseded.push({
@@ -784,6 +829,7 @@ export async function supersedeActiveWorkflows(
 			sessionId,
 			error: "it has no active-state entry but its mode state could still be active, so the run was left open; close it if it is the superseded run",
 			kind: "unconfirmed",
+			...runIdentity(capturedTarget(skill)),
 		});
 	}
 	const planFailure = outcome.failed.find(failure => failure.skill === "ultragoal");
@@ -796,7 +842,7 @@ export async function supersedeActiveWorkflows(
 	) {
 		const reportPlanFailure = (kind: SupersedeFailure["kind"], error: string) => {
 			if (planFailure) Object.assign(planFailure, { kind, error });
-			else outcome.failed.push({ skill: "ultragoal", sessionId, error, kind });
+			else outcome.failed.push({ skill: "ultragoal", sessionId, error, kind, ...runIdentity(planTarget) });
 		};
 		try {
 			const retirement = await retireAlreadyClearedUltragoal(cwd, sessionId, planTarget);
@@ -1651,6 +1697,16 @@ function restartCleanupSettlementDigest(
 
 /** Only transcript-controlled IDs that need no shell quoting may appear in a suggested command. */
 const DISPLAYED_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** Only shell-safe captured activation stamps and mode-state digests may appear in a suggested command. */
+const DISPLAYED_ACTIVATION_AT = /^[A-Za-z0-9][A-Za-z0-9._:+-]*$/;
+const DISPLAYED_STATE_SHA256 = /^(?:[0-9a-f]{64}|absent)$/;
+
+function renderClearIdentity(failure: SupersedeFailure): { activatedAt: string; stateSha256: string } | undefined {
+	const { activatedAt, stateSha256 } = failure;
+	if (!activatedAt || !stateSha256) return undefined;
+	if (!DISPLAYED_ACTIVATION_AT.test(activatedAt) || !DISPLAYED_STATE_SHA256.test(stateSha256)) return undefined;
+	return { activatedAt, stateSha256 };
+}
 
 /** One line for a run a cleanup could not close or confirm closed, with how to close it. */
 export function renderSupersedeFailure(failure: SupersedeFailure): string {
@@ -1667,8 +1723,27 @@ export function renderSupersedeFailure(failure: SupersedeFailure): string {
 				: "Check it first, and close it from the previous session only if it is the superseded run."
 		}`;
 	}
+	const identity = renderClearIdentity(failure);
+	if (!identity) {
+		return `${description} ${
+			failure.kind === "close"
+				? "Inspect the run or retry guarded cleanup if it is stale."
+				: "Inspect it first or retry guarded cleanup only if it is the superseded run."
+		}`;
+	}
 	// An unconfirmed run may be a newer one, so only a failed close of the superseded run suggests `--force`.
-	const clear = `gjc state clear --mode ${failure.skill} --session-id ${failure.sessionId}${failure.kind === "close" ? " --force" : ""}`;
+	const clear = [
+		"gjc state clear",
+		"--mode",
+		failure.skill,
+		"--session-id",
+		failure.sessionId,
+		"--expect-activated-at",
+		identity.activatedAt,
+		"--expect-state-sha256",
+		identity.stateSha256,
+		...(failure.kind === "close" ? ["--force"] : []),
+	].join(" ");
 	return `${description} ${failure.kind === "close" ? `Close it with \`${clear}\` if it is stale.` : `Check it first, and close it with \`${clear}\` only if it is the superseded run.`}`;
 }
 
