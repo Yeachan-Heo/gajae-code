@@ -437,9 +437,179 @@ describe("concurrent models.yml writers", () => {
 			expect(cyclic.find("cyclic", "cyclic-model")).toBeDefined();
 			await cyclic.refreshStatic();
 			expect(cyclic.find("cyclic", "cyclic-model")).toBeDefined();
+			let notified = 0;
+			const unsubscribe = cyclic.onCatalogChanged(() => notified++);
+			const release = await cyclic.reserveSavedModelRestore("restoring-scope");
+			try {
+				await cyclic.saveCustomModelProfile("reserved", profile);
+			} finally {
+				release();
+			}
+			unsubscribe();
+			// Profile views hear about the write, and the unchanged rows keep the published catalog.
+			expect(notified).toBeGreaterThan(0);
+			const published = cyclic.getAll();
+			await cyclic.refreshStatic();
+			expect(cyclic.getAll()).toBe(published);
+			expect(cyclic.getModelProfile("reserved")?.displayName).toBe("Concurrent");
 		} finally {
 			await cyclic.dispose();
 		}
+	});
+
+	it("a catalog listener that releases and reloads during a reserved profile write keeps the published catalog", async () => {
+		syncFs.writeFileSync(modelsPath, JSON.stringify({}));
+		await registry.refreshStatic();
+		const published = registry.getAll();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		let reloading: Promise<void> | undefined;
+		let visible: string | undefined;
+		const unsubscribe = registry.onCatalogChanged(() => {
+			if (reloading) return;
+			unsubscribe();
+			visible = registry.getModelProfile("reserved")?.displayName;
+			release();
+			reloading = registry.refreshStatic();
+		});
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			unsubscribe();
+			release();
+		}
+		await reloading;
+		expect(visible).toBe("Concurrent");
+		expect(registry.getAll()).toBe(published);
+		expect(registry.getModelProfile("reserved")?.displayName).toBe("Concurrent");
+	});
+
+	it("rebuilds when an editor splits a shared YAML alias cycle after a reserved profile write", async () => {
+		const withBody = (body: string[]) =>
+			[
+				"providers:",
+				"  cyclic:",
+				"    baseUrl: https://cyclic.example.test/v1",
+				"    api: openai-completions",
+				"    apiKey: sk-cyclic",
+				"    compat:",
+				"      extraBody:",
+				...body.map(line => `        ${line}`),
+				"    models:",
+				"      - id: cyclic-model",
+				"",
+			].join("\n");
+		syncFs.writeFileSync(modelsPath, withBody(["left: &both", "  self: *both", "right: *both"]));
+		await registry.refreshStatic();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		const published = registry.getAll();
+		const document = YAML.parse(await Bun.file(modelsPath).text()) as { profiles: unknown };
+		const split = YAML.parse(withBody(["left: &l", "  self: *l", "right: &r", "  self: *r"])) as Record<
+			string,
+			unknown
+		>;
+		expect(YAML.stringify({ ...split, profiles: document.profiles })).toContain("*r");
+		syncFs.writeFileSync(modelsPath, YAML.stringify({ ...split, profiles: document.profiles }, null, 2));
+		await registry.refreshStatic();
+		expect(registry.getAll()).not.toBe(published);
+		expect(registry.getModelProfile("reserved")?.displayName).toBe("Concurrent");
+	});
+
+	it("keeps the published catalog after a reserved profile write when a large scalar sits deep in extraBody", async () => {
+		let extraBody: Record<string, unknown> = { payload: "x".repeat(4 * 1024 * 1024) };
+		for (let depth = 0; depth < 10; depth++) extraBody = { nested: extraBody };
+		syncFs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					large: {
+						baseUrl: "https://large.example.test/v1",
+						api: "openai-completions",
+						apiKey: "sk-large",
+						compat: { extraBody },
+						models: [{ id: "large-model" }],
+					},
+				},
+			}),
+		);
+		await registry.refreshStatic();
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		const published = registry.getAll();
+		await registry.refreshStatic();
+		expect(registry.getAll()).toBe(published);
+		expect(registry.find("large", "large-model")).toBeDefined();
+	});
+
+	for (const placement of ["value", "map key"] as const) {
+		it(`keeps the published catalog after a reserved profile write when a large escape-heavy ${placement} is in extraBody`, async () => {
+			// JSON escaping would double this string past the key budget; the raw string fits.
+			const quotes = '"'.repeat(17 * 1024 * 1024);
+			const extraBody = placement === "value" ? { payload: quotes } : { [quotes]: true };
+			syncFs.writeFileSync(
+				modelsPath,
+				JSON.stringify({
+					providers: {
+						quoted: {
+							baseUrl: "https://quoted.example.test/v1",
+							api: "openai-completions",
+							apiKey: "sk-quoted",
+							compat: { extraBody },
+							models: [{ id: "quoted-model" }],
+						},
+					},
+				}),
+			);
+			await registry.refreshStatic();
+			const release = await registry.reserveSavedModelRestore("restoring-scope");
+			try {
+				await registry.saveCustomModelProfile("reserved", profile);
+			} finally {
+				release();
+			}
+			const published = registry.getAll();
+			await registry.refreshStatic();
+			expect(registry.getAll()).toBe(published);
+			expect(registry.find("quoted", "quoted-model")).toBeDefined();
+		});
+	}
+
+	it("rebuilds when another writer replaced an infinite value with null before a reserved profile write", async () => {
+		const withLimit = (limit: string) =>
+			[
+				"providers:",
+				"  bounded:",
+				"    baseUrl: https://bounded.example.test/v1",
+				"    api: openai-completions",
+				"    apiKey: sk-bounded",
+				"    compat:",
+				"      extraBody:",
+				`        limit: ${limit}`,
+				"    models:",
+				"      - id: bounded-model",
+				"",
+			].join("\n");
+		syncFs.writeFileSync(modelsPath, withLimit(".inf"));
+		await registry.refreshStatic();
+		const loaded = registry.getAll();
+		syncFs.writeFileSync(modelsPath, withLimit("null"));
+		const release = await registry.reserveSavedModelRestore("restoring-scope");
+		try {
+			await registry.saveCustomModelProfile("reserved", profile);
+		} finally {
+			release();
+		}
+		await registry.refreshStatic();
+		expect(registry.getAll()).not.toBe(loaded);
+		expect(registry.find("bounded", "bounded-model")).toBeDefined();
 	});
 
 	it("rebuilds when models.yml is removed after a reserved profile write", async () => {

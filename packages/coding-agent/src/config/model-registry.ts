@@ -2531,16 +2531,108 @@ interface ModelsConfigContentKey {
 	profiles: string;
 }
 
-// `rows` holds the catalog inputs: a missing file loads the same rows as an empty document. Map order
-// is significant (later case-variant overrides win), so keys keep their document order.
-// Undefined when the value cannot be serialized (a YAML alias cycle in `extraBody`): callers then rebuild.
+// Bounds the key of a document whose aliases repeat large scalars (an alias bomb), in UTF-16 code units.
+const MODELS_CONFIG_KEY_BUDGET = 32 * 1024 * 1024;
+
+interface ModelsConfigKeyState {
+	objects: Map<object, number>;
+	parts: string[];
+	units: number;
+}
+
+// Charges each emitted token once, before it is kept.
+function emitModelsConfigKeyToken(state: ModelsConfigKeyState, token: string): void {
+	state.units += token.length;
+	if (state.units > MODELS_CONFIG_KEY_BUDGET) throw new RangeError("Models config key budget exceeded");
+	state.parts.push(token);
+}
+
+// Length-prefixed, so the raw string is kept as is: no escaped copy is allocated.
+function emitModelsConfigKeyString(state: ModelsConfigKeyState, value: string): void {
+	emitModelsConfigKeyToken(state, `s${value.length}:`);
+	emitModelsConfigKeyToken(state, value);
+}
+
+// Serializes a parsed YAML value without losing what JSON would merge: map keys keep document order
+// (later case-variant overrides win), non-finite numbers and -0 stay distinct from null and 0, and a
+// node an alias repeats encodes as a reference to its first visit, so sharing and cycles both count.
+function encodeModelsConfigValue(value: unknown, state: ModelsConfigKeyState): void {
+	switch (typeof value) {
+		case "undefined":
+			emitModelsConfigKeyToken(state, "u");
+			return;
+		case "string":
+			emitModelsConfigKeyString(state, value);
+			return;
+		case "number":
+			emitModelsConfigKeyToken(state, Object.is(value, -0) ? "n-0" : `n${value}`);
+			return;
+		case "boolean":
+			emitModelsConfigKeyToken(state, value ? "t" : "f");
+			return;
+		case "object": {
+			if (value === null) {
+				emitModelsConfigKeyToken(state, "null");
+				return;
+			}
+			const seen = state.objects.get(value);
+			if (seen !== undefined) {
+				emitModelsConfigKeyToken(state, `@${seen}`);
+				return;
+			}
+			state.objects.set(value, state.objects.size);
+			if (value instanceof Date) {
+				emitModelsConfigKeyToken(state, `d${value.getTime()}`);
+				return;
+			}
+			if (Array.isArray(value)) {
+				emitModelsConfigKeyToken(state, "[");
+				value.forEach((item, index) => {
+					if (index > 0) emitModelsConfigKeyToken(state, ",");
+					encodeModelsConfigValue(item, state);
+				});
+				emitModelsConfigKeyToken(state, "]");
+				return;
+			}
+			const prototype = Object.getPrototypeOf(value);
+			if (prototype !== Object.prototype && prototype !== null)
+				throw new TypeError("Unsupported models config value");
+			emitModelsConfigKeyToken(state, "{");
+			let first = true;
+			for (const [key, item] of Object.entries(value)) {
+				if (!first) emitModelsConfigKeyToken(state, ",");
+				first = false;
+				emitModelsConfigKeyString(state, key);
+				encodeModelsConfigValue(item, state);
+			}
+			emitModelsConfigKeyToken(state, "}");
+			return;
+		}
+		default:
+			throw new TypeError("Unsupported models config value");
+	}
+}
+
+function encodeModelsConfigKey(value: unknown): string {
+	const state: ModelsConfigKeyState = { objects: new Map(), parts: [], units: 0 };
+	encodeModelsConfigValue(value, state);
+	return state.parts.join("");
+}
+
+// `rows` holds the catalog inputs: a missing file loads the same rows as an empty document.
+// Undefined when the value has no supported encoding, exceeds the key budget, or nests past the
+// stack: callers then rebuild.
 function modelsConfigContentKey(
 	value: ModelsConfig | undefined,
 	empty: ModelsConfig,
 ): ModelsConfigContentKey | undefined {
 	const { profiles, ...rows } = value ?? empty;
 	try {
-		return { present: value !== undefined, rows: JSON.stringify(rows), profiles: JSON.stringify(profiles ?? null) };
+		return {
+			present: value !== undefined,
+			rows: encodeModelsConfigKey(rows),
+			profiles: encodeModelsConfigKey(profiles ?? null),
+		};
 	} catch {
 		return undefined;
 	}
@@ -5240,6 +5332,9 @@ export class ModelRegistry {
 			} else {
 				this.#staticModelsLoaded = false;
 			}
+			// Profile views refresh without a catalog rebuild. Listeners run last: one may release the
+			// reservation and reload, which must see the content just published.
+			this.#invalidateCanonicalIndex();
 			return;
 		}
 		this.#reloadStaticModels();
