@@ -196,6 +196,35 @@ interface LegacyPiMirrorState {
 	sources: Map<string, string>;
 }
 
+interface LegacyPiLifecycleState {
+	roots: Set<PrivateMirrorRoot>;
+	released: boolean;
+}
+
+/** Lifecycle owner for the mirror roots and in-memory source snapshots retained by legacy module loads. */
+export interface LegacyPiModuleLifecycle {
+	/** Idempotently release every mirror root and source snapshot retained by this owner. */
+	release(): Promise<void>;
+}
+
+const legacyPiLifecycleStates = new WeakMap<LegacyPiModuleLifecycle, LegacyPiLifecycleState>();
+
+/** Create a lifecycle owner for one extension-loading scope, such as an SDK session. */
+export function createLegacyPiModuleLifecycle(): LegacyPiModuleLifecycle {
+	const state: LegacyPiLifecycleState = { roots: new Set(), released: false };
+	const lifecycle: LegacyPiModuleLifecycle = {
+		async release() {
+			if (state.released) return;
+			state.released = true;
+			const roots = [...state.roots];
+			state.roots.clear();
+			await Promise.allSettled(roots.map(root => releaseMirrorRoot(root)));
+		},
+	};
+	legacyPiLifecycleStates.set(lifecycle, state);
+	return lifecycle;
+}
+
 function getMirrorPath(sourcePath: string, state: LegacyPiMirrorState): string {
 	const extension = path.extname(sourcePath) || ".js";
 	const digest = Bun.hash(sourcePath).toString(36);
@@ -276,7 +305,9 @@ function belongsToPrivateMirrorRoot(root: PrivateMirrorRoot, stat: fsSync.BigInt
 }
 
 const retainedMirrorRoots = new Set<PrivateMirrorRoot>();
+const mirrorSourcesByRoot = new Map<string, ReadonlyMap<string, string>>();
 let mirrorCleanupRegistered = false;
+let mirrorModuleDispatcherInstalled = false;
 
 function retainMirrorRoot(root: PrivateMirrorRoot): void {
 	retainedMirrorRoots.add(root);
@@ -293,6 +324,7 @@ function retainMirrorRoot(root: PrivateMirrorRoot): void {
 			} catch {}
 		}
 		retainedMirrorRoots.clear();
+		mirrorSourcesByRoot.clear();
 	});
 	postmortem.register("legacy-pi-mirror-roots", async () => {
 		const roots = [...retainedMirrorRoots];
@@ -343,6 +375,14 @@ async function removePrivateMirrorRoot(root: PrivateMirrorRoot): Promise<boolean
 	}
 }
 
+/** Release one mirror root and its source snapshot, retaining exit cleanup only if removal failed. */
+async function releaseMirrorRoot(root: PrivateMirrorRoot): Promise<boolean> {
+	mirrorSourcesByRoot.delete(path.resolve(root.path));
+	const removed = await removePrivateMirrorRoot(root);
+	if (removed) retainedMirrorRoots.delete(root);
+	return removed;
+}
+
 /**
  * Resolve the temp root and require every POSIX ancestor to be owner-protected against
  * cross-user replacement: owned by root or the current user, and group/other-writable
@@ -373,22 +413,32 @@ async function assertSafePosixTempParent(tempRoot: string): Promise<string> {
 	return canonical;
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * Register the authoritative rewritten source snapshot for one verified mirror root.
+ * The shared dispatcher below serves every active root from this removable registry, so each
+ * extension load does not register another permanent Bun plugin callback.
+ */
+function registerMirrorSources(root: PrivateMirrorRoot, sources: ReadonlyMap<string, string>): void {
+	installMirrorModuleDispatcher();
+	mirrorSourcesByRoot.set(path.resolve(root.path), sources);
 }
 
 /**
- * Bind module loading to the rewritten sources already written through the verified mirror root.
- * If the root path is replaced after final validation, Bun still receives these exact contents
- * instead of opening attacker-controlled bytes at the same path.
+ * Bind module loading to the rewritten sources already written through each verified mirror root.
+ * If a root path is replaced after final validation, Bun still receives those exact contents
+ * instead of opening attacker-controlled bytes at the same path. The registry entry is removed
+ * when the owning lifecycle releases the root, so repeated loads do not accumulate plugins or
+ * source-map closures.
  */
-function installMirrorModulePlugin(root: PrivateMirrorRoot, sources: ReadonlyMap<string, string>): void {
-	const baseName = path.basename(root.path);
+function installMirrorModuleDispatcher(): void {
+	if (mirrorModuleDispatcherInstalled) return;
+	mirrorModuleDispatcherInstalled = true;
 	Bun.plugin({
-		name: `gjc:legacy-pi-mirror-${baseName}`,
+		name: "gjc:legacy-pi-mirror",
 		setup(build) {
-			build.onLoad({ filter: new RegExp(`${escapeRegExp(baseName)}[\\\\/]`), namespace: "file" }, args => {
-				const contents = sources.get(path.resolve(args.path));
+			build.onLoad({ filter: /[\\/]gjc-legacy-pi-mirror-[^\\/]+[\\/]/, namespace: "file" }, args => {
+				const resolvedPath = path.resolve(args.path);
+				const contents = mirrorSourcesByRoot.get(path.dirname(resolvedPath))?.get(resolvedPath);
 				if (contents === undefined) {
 					throw new Error("Legacy extension mirror module is not from the verified mirror");
 				}
@@ -463,28 +513,40 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 
 /** @internal Test-only seam invoked after mirroring and before import. */
 export interface LoadLegacyPiModuleOptions {
+	/** Lifecycle owner that releases this load's mirror root and source snapshot. */
+	lifecycle?: LegacyPiModuleLifecycle;
 	beforeImportForTest?: (rootPath: string) => void | Promise<void>;
 	afterFinalValidationForTest?: (rootPath: string) => void | Promise<void>;
 }
 
 export async function loadLegacyPiModule(resolvedPath: string, options?: LoadLegacyPiModuleOptions): Promise<unknown> {
+	const lifecycleState = options?.lifecycle ? legacyPiLifecycleStates.get(options.lifecycle) : undefined;
+	if (options?.lifecycle && !lifecycleState) {
+		throw new Error("Legacy extension module lifecycle was not created by createLegacyPiModuleLifecycle");
+	}
+	if (lifecycleState?.released) {
+		throw new Error("Legacy extension module lifecycle has already been released");
+	}
 	const root = await createPrivateMirrorRoot();
+	lifecycleState?.roots.add(root);
 	// Register before mirroring/import: extension top-level code can call process.exit() before
 	// import resolves, and only the synchronous exit hook can reclaim the root then.
 	retainMirrorRoot(root);
 	try {
 		const state: LegacyPiMirrorState = { root, seen: new Map(), sources: new Map() };
 		const mirroredEntry = await mirrorLegacyPiFile(resolvedPath, state);
-		installMirrorModulePlugin(root, state.sources);
+		registerMirrorSources(root, state.sources);
 		if (options?.beforeImportForTest) await options.beforeImportForTest(root.path);
 		await assertPrivateMirrorRoot(root);
 		if (options?.afterFinalValidationForTest) await options.afterFinalValidationForTest(root.path);
 		const module = await import(`${toImportSpecifier(mirroredEntry)}?mtime=${Date.now()}`);
 		// Extensions can retain import.meta paths and read them during factory invocation or later
-		// callbacks, so keep the mirror for the extension's process lifetime and let postmortem/GC reclaim it.
+		// callbacks, so keep the mirror for the owner's lifetime and let its lifecycle, postmortem,
+		// or GC reclaim it. Without an explicit owner it stays retained until process exit.
 		return module;
 	} catch (error) {
-		if (await removePrivateMirrorRoot(root)) retainedMirrorRoots.delete(root);
+		lifecycleState?.roots.delete(root);
+		await releaseMirrorRoot(root);
 		throw error;
 	}
 }
