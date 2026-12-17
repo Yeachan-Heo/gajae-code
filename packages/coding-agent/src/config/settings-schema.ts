@@ -1399,7 +1399,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "appearance",
 			label: "Clear on Shrink",
-			description: "Clear empty rows when content shrinks (may cause flicker)",
+			description:
+				"Clear empty rows when content shrinks by replaying the frame; may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed (may cause flicker)",
 		},
 	},
 
