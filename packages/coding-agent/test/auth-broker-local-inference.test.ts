@@ -114,4 +114,40 @@ describe("auth-broker migrate local-inference isolation", () => {
 			origin: "https://models.example.test",
 		});
 	});
+
+	test("prefers configured models.yml endpoint over a conflicting remote env URL and skips the loopback key", async () => {
+		using _output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+		await Bun.write(
+			path.join(agentDir, "models.yml"),
+			["providers:", "  vllm:", "    baseUrl: http://127.0.0.1:8000/v1", ""].join("\n"),
+		);
+		process.env.VLLM_API_KEY = "env-vllm-configured-loopback";
+		process.env.VLLM_BASE_URL = "https://remote.example/v1";
+
+		await runAuthBrokerCommand({ action: "migrate", flags: { fromLocal: true, includeEnv: true, json: true } });
+
+		expect(brokerStore!.listAuthCredentials("vllm")).toEqual([]);
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const snapshot = await client.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("expected snapshot");
+		expect(snapshot.snapshot.credentials.some(entry => entry.provider === "vllm")).toBe(false);
+	});
+
+	test("prefers configured remote models.yml endpoint over a conflicting loopback env URL and uploads the key", async () => {
+		using _output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+		await Bun.write(
+			path.join(agentDir, "models.yml"),
+			["providers:", "  vllm:", "    baseUrl: https://configured.example.test/v1", ""].join("\n"),
+		);
+		process.env.VLLM_API_KEY = "env-vllm-configured-remote";
+		process.env.VLLM_BASE_URL = "http://127.0.0.1:8000/v1";
+
+		await runAuthBrokerCommand({ action: "migrate", flags: { fromLocal: true, includeEnv: true, json: true } });
+
+		expect(brokerStore!.listAuthCredentials("vllm")[0]?.credential).toEqual({
+			type: "api_key",
+			key: "env-vllm-configured-remote",
+			origin: "https://configured.example.test",
+		});
+	});
 });

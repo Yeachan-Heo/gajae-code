@@ -608,17 +608,17 @@ function brokerAlreadyHas(existing: Map<string, Set<string>>, provider: string, 
 }
 
 async function resolveLocalInferenceMigrationBaseUrl(provider: string): Promise<string | undefined> {
-	const envBaseUrl = $pickCredentialEnv(`${provider.toUpperCase()}_BASE_URL`);
-	if (envBaseUrl !== undefined) return envBaseUrl;
 	try {
 		const text = await fs.readFile(path.join(getAgentDir(), "models.yml"), "utf8");
 		const config: unknown = Bun.YAML.parse(text);
-		if (!isRecord(config) || !isRecord(config.providers)) return undefined;
-		const entry = config.providers[provider];
-		return isRecord(entry) && typeof entry.baseUrl === "string" ? entry.baseUrl : undefined;
+		if (isRecord(config) && isRecord(config.providers)) {
+			const entry = config.providers[provider];
+			if (isRecord(entry) && typeof entry.baseUrl === "string" && entry.baseUrl) return entry.baseUrl;
+		}
 	} catch {
-		return undefined;
+		// Missing or malformed models.yml falls back to the environment endpoint.
 	}
+	return $pickCredentialEnv(`${provider.toUpperCase()}_BASE_URL`);
 }
 
 async function envMigrationCredential(provider: string, envValue: string): Promise<AuthCredential> {
