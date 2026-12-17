@@ -49,6 +49,8 @@ export interface RecursiveDeleteGuardOptions {
 	directoryId?: (target: string) => string | undefined;
 	/** Preloaded mount table for a Windows POSIX shell. Defaults to reading the shell's fstab. */
 	posixMounts?: WindowsPosixMounts;
+	/** Trusted execution-account name used for Cygwin per-user fstab.d selection. Defaults to the process account. */
+	accountIdentity?: string;
 	/** Preloaded mount points for Linux find traversal checks. Defaults to reading /proc/self/mountinfo. */
 	linuxMountPoints?: string[];
 }
@@ -148,8 +150,8 @@ interface Context {
 	windowsShellConfigured: boolean;
 	/** Verified mount configuration for a Windows POSIX shell. */
 	posixMounts?: WindowsPosixMounts;
-	/** Environment used to select the active mount configuration. */
-	guardEnv?: Record<string, string | undefined>;
+	/** Trusted execution-account name used to select the active Cygwin fstab.d entry. */
+	accountIdentity?: string;
 	darwin: boolean;
 	linux: boolean;
 	realpath: boolean;
@@ -1297,20 +1299,23 @@ export function parseWindowsPosixMounts(lines: Iterable<string>): WindowsPosixMo
 }
 
 export interface WindowsPosixMountLoadOptions {
-	/** Environment used to select the active Cygwin user's fstab.d entry. */
-	env?: Record<string, string | undefined>;
+	/** Trusted execution-account name used to select the active Cygwin user's fstab.d entry. */
+	accountIdentity?: string;
 }
 
-function activeCygwinIdentity(env: Record<string, string | undefined> | undefined): string | undefined {
-	if (!env) return undefined;
-	for (const key of ["USER", "LOGNAME", "USERNAME"]) {
-		const value = env[key];
-		if (!value) continue;
-		const trimmed = value.trim();
-		if (!trimmed || trimmed === "." || trimmed === ".." || /[\\/]/u.test(trimmed)) continue;
-		return trimmed;
+function normalizeCygwinIdentity(identity: string | undefined): string | undefined {
+	if (!identity) return undefined;
+	const trimmed = identity.trim();
+	if (!trimmed || trimmed === "." || trimmed === ".." || /[\\/]/u.test(trimmed)) return undefined;
+	return trimmed;
+}
+
+function trustedExecutionAccountIdentity(): string | undefined {
+	try {
+		return normalizeCygwinIdentity(os.userInfo().username);
+	} catch {
+		return undefined;
 	}
-	return undefined;
 }
 
 export function loadWindowsPosixMounts(
@@ -1336,7 +1341,7 @@ export function loadWindowsPosixMounts(
 		const fstabDir = pathApi.join(etc, "fstab.d");
 		const entries = fs.readdirSync(fstabDir);
 		if (entries.length > 0) {
-			const identity = activeCygwinIdentity(options.env);
+			const identity = normalizeCygwinIdentity(options.accountIdentity ?? trustedExecutionAccountIdentity());
 			if (!identity) {
 				configurationUnverified = true;
 			} else {
@@ -1345,6 +1350,7 @@ export function loadWindowsPosixMounts(
 					exact.length > 0 ? exact : entries.filter(entry => entry.toLowerCase() === identity.toLowerCase());
 				if (matches.length > 1) configurationUnverified = true;
 				else if (matches.length === 1) readMountFile(pathApi.join(fstabDir, matches[0]!), true);
+				else configurationUnverified = true;
 			}
 		}
 	} catch (error) {
@@ -1681,7 +1687,8 @@ function contextForWindowsPosixRoot(ctx: Context, root: string): Context {
 	return {
 		...ctx,
 		posixRoot,
-		posixMounts: ctx.posixMounts ?? loadWindowsPosixMounts(posixRoot, path.win32, { env: ctx.guardEnv }),
+		posixMounts:
+			ctx.posixMounts ?? loadWindowsPosixMounts(posixRoot, path.win32, { accountIdentity: ctx.accountIdentity }),
 		targets,
 	};
 }
@@ -1995,7 +2002,12 @@ function resolveExecutableIdentity(program: string, state: State, ctx: Context):
 			const stat = fs.statSync(candidate);
 			if (!stat.isFile()) continue;
 			const real = fs.realpathSync(candidate);
-			return { base: executable(real, ctx), pathQualified, unresolved: false };
+			const resolvedBase = executable(real, ctx);
+			// BusyBox exposes applets as symlinks to the busybox binary. Bash runs
+			// the invoked applet name, not the symlink target, so preserve it for
+			// dispatch instead of treating the command as an explicit busybox wrapper.
+			const base = resolvedBase === "busybox" && lexical !== "busybox" ? lexical : resolvedBase;
+			return { base, pathQualified, unresolved: false };
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT" || code === "ENOTDIR") continue;
@@ -2255,7 +2267,9 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0)
 			const innerText = textOf(innerName, action.child, ctx);
 			if (innerText === undefined) return [unknown()];
 			const innerBase = resolveExecutableIdentity(innerText, inner.child, ctx).base;
-			if (innerBase === "rm" || innerBase === "find" || SHELLS.has(innerBase)) return [unknown()];
+			if (innerBase === "rm" || innerBase === "find" || innerBase === "xargs" || SHELLS.has(innerBase)) {
+				return [unknown()];
+			}
 		}
 	}
 	return deletes ? [...fixed, ...startPaths(args, state, ctx)] : undefined;
@@ -2359,6 +2373,36 @@ function pathContainsMount(root: string, mountPoint: string): boolean {
 	const normalizedMount = mountPoint === "/" ? "/" : mountPoint.replace(/\/+$/u, "");
 	if (normalizedRoot === "/") return normalizedMount.startsWith("/");
 	return normalizedMount === normalizedRoot || normalizedMount.startsWith(`${normalizedRoot}/`);
+}
+
+function checkLinuxRmMountTraversal(operands: Expansion[], state: State, ctx: Context): string | undefined {
+	if (!ctx.linux) return undefined;
+	if (!ctx.realpath && ctx.linuxMountPoints === undefined) return undefined;
+	const mountPoints = ctx.linuxMountPoints ?? loadLinuxMountPoints();
+	if (!mountPoints) return "the recursive deletion's mount topology cannot be checked";
+	for (const operand of operands) {
+		const text = operand.text;
+		if (text === undefined) return "the recursive deletion's mount topology cannot be checked";
+		let targetText = text;
+		if (operand.globbed) {
+			const parent = ctx.pathApi.dirname(targetText);
+			if (/(^|[^\\])[*?[]/u.test(parent)) return "the recursive deletion's mount topology cannot be checked";
+			targetText = parent;
+		}
+		const absolute = ctx.pathApi.isAbsolute(targetText);
+		if (!absolute && state.cwdUnknown) return "the recursive deletion's mount topology cannot be checked";
+		const targets = absolute ? [targetText] : state.cwds.map(cwd => ctx.pathApi.resolve(cwd, targetText));
+		for (const target of targets) {
+			for (const form of canonical(ctx.pathApi.resolve(target), ctx)) {
+				for (const mountPoint of mountPoints) {
+					if (!pathContainsMount(form, mountPoint)) continue;
+					const hit = protectedHit(mountPoint, ctx);
+					if (hit) return `the recursive deletion crosses a mounted alias: ${hit}`;
+				}
+			}
+		}
+	}
+	return undefined;
 }
 
 function checkLinuxFindMountTraversal(starts: Expansion[], state: State, ctx: Context): string | undefined {
@@ -3130,6 +3174,8 @@ function checkOperands(operands: Expansion[] | undefined, state: State, ctx: Con
 		const problem = checkOperand(operand, state, ctx);
 		if (problem) return refusal(problem);
 	}
+	const mountProblem = checkLinuxRmMountTraversal(operands ?? [], state, ctx);
+	if (mountProblem) return refusal(mountProblem);
 	return undefined;
 }
 
@@ -3718,6 +3764,7 @@ function checkUnwrappedSimple(
 			innerCommand.splitString ||
 			commandWordGlobbed(innerName, state, ctx) ||
 			(innerBase && SHELLS.has(innerBase)) ||
+			innerBase === "xargs" ||
 			(innerName && !innerBase)
 		) {
 			return refusal("a nested xargs command cannot be checked");
@@ -4388,6 +4435,10 @@ export function checkRecursiveDeletion(
 	const windows = platform === "win32";
 	const pathApi = windows ? path.win32 : path.posix;
 	const cwd = pathApi.resolve(options.cwd);
+	const accountIdentity =
+		options.accountIdentity !== undefined
+			? normalizeCygwinIdentity(options.accountIdentity)
+			: trustedExecutionAccountIdentity();
 	const ctx: Context = {
 		accountHome: pathApi.resolve(options.home ?? getTrustedHomeDir()),
 		targets: new Map(),
@@ -4399,7 +4450,7 @@ export function checkRecursiveDeletion(
 		realpath: platform === process.platform,
 		directoryId: options.directoryId ?? (platform === process.platform ? directoryId : undefined),
 		linuxMountPoints: options.linuxMountPoints,
-		guardEnv: options.env ?? process.env,
+		accountIdentity,
 		linksMayChange: false,
 		requiresFreshShell: false,
 	};
@@ -4408,8 +4459,7 @@ export function checkRecursiveDeletion(
 		if (posixRoot) {
 			ctx.posixRoot = canonical(pathApi.resolve(posixRoot), ctx).at(-1) ?? pathApi.resolve(posixRoot);
 			ctx.posixMounts =
-				options.posixMounts ??
-				loadWindowsPosixMounts(ctx.posixRoot, path.win32, { env: options.env ?? process.env });
+				options.posixMounts ?? loadWindowsPosixMounts(ctx.posixRoot, path.win32, { accountIdentity });
 		} else if (options.posixMounts) {
 			ctx.posixMounts = options.posixMounts;
 		}

@@ -185,6 +185,16 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("echo /tmp/build-output | xargs find", options).block).toBe(false);
 	});
 
+	it("fails closed for nested xargs commands and their input modes", () => {
+		for (const command of [
+			`printf '%s\\n' "$HOME" | xargs -a /etc/passwd xargs rm -rf`,
+			"echo /home/agent | xargs xargs rm -rf",
+			"echo /tmp/build-output | xargs -a /etc/passwd xargs rm -rf",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+	});
+
 	it("refuses unknown find actions but permits literal searches", () => {
 		expect(checkRecursiveDeletion(`find "$HOME" "$(printf '%s' -delete)"`, options).block).toBe(true);
 		expect(checkRecursiveDeletion(`find "$HOME" -name '*.ts' -print`, options).block).toBe(false);
@@ -841,15 +851,23 @@ describe("recursive deletion preflight (parser only)", () => {
 				sessionRoot: "D:/Users/Alice/sub",
 				env: { HOME: "D:/Users/Alice", USER: "Alice", PATH: "C:\\cygwin64\\bin" },
 			};
-			const aliceMounts = loadWindowsPosixMounts(root, path, { env: { USER: "Alice" } });
+			const aliceMounts = loadWindowsPosixMounts(root, path, { accountIdentity: "Alice" });
 			expect(checkRecursiveDeletion("rm -rf /home/alice/sub", { ...windows, posixMounts: aliceMounts }).block).toBe(
 				true,
 			);
-			const unknownMounts = loadWindowsPosixMounts(root, path, { env: {} });
+			const unknownMounts = loadWindowsPosixMounts(root, path, { accountIdentity: "" });
 			expect(unknownMounts.configurationUnverified).toBe(true);
 			expect(
 				checkRecursiveDeletion("rm -rf /tmp/build-output", { ...windows, posixMounts: unknownMounts }).block,
 			).toBe(true);
+			// Caller-supplied environment values must not select another account's fstab.d entry.
+			const callerSelected = loadWindowsPosixMounts(root, path, { env: { USER: "Bob" } } as never);
+			expect(callerSelected.configurationUnverified).toBe(true);
+			expect(
+				checkRecursiveDeletion("rm -rf /home/alice/sub", { ...windows, posixMounts: callerSelected }).block,
+			).toBe(true);
+			const missingMounts = loadWindowsPosixMounts(root, path, { accountIdentity: "Carol" });
+			expect(missingMounts.configurationUnverified).toBe(true);
 		} finally {
 			await fs.promises.rm(root, { recursive: true, force: true });
 		}
@@ -1135,6 +1153,21 @@ describe("recursive deletion preflight (parser only)", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")("treats BusyBox applet symlinks as the invoked applet", async () => {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-busybox-"));
+		try {
+			const busybox = path.join(root, "busybox");
+			await fs.promises.writeFile(busybox, "#!/bin/sh\n");
+			await fs.promises.symlink(busybox, path.join(root, "rm"));
+			const local = { ...options, env: { HOME: home, PATH: root } };
+			expect(checkRecursiveDeletion("rm -rf /home/agent", local).block).toBe(true);
+			expect(checkRecursiveDeletion("busybox rm -rf /home/agent", local).block).toBe(true);
+			expect(checkRecursiveDeletion("rm -rf /tmp/build-output", local).block).toBe(false);
+		} finally {
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses find deletion through a nested mount alias", () => {
 		const directoryId = (dir: string) => (dir === home || dir === "/tmp/traverse/mounted" ? "9:9" : undefined);
 		expect(
@@ -1146,6 +1179,31 @@ describe("recursive deletion preflight (parser only)", () => {
 		).toBe(true);
 		expect(
 			checkRecursiveDeletion("find /tmp/traverse -delete", {
+				...options,
+				directoryId,
+				linuxMountPoints: ["/var/elsewhere"],
+			}).block,
+		).toBe(false);
+	});
+
+	it("refuses recursive rm through a nested mount alias", () => {
+		const directoryId = (dir: string) => (dir === home || dir === "/tmp/traverse/mounted" ? "9:9" : undefined);
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/traverse", {
+				...options,
+				directoryId,
+				linuxMountPoints: ["/tmp/traverse/mounted"],
+			}).block,
+		).toBe(true);
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/traverse/*", {
+				...options,
+				directoryId,
+				linuxMountPoints: ["/tmp/traverse/mounted"],
+			}).block,
+		).toBe(true);
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/traverse", {
 				...options,
 				directoryId,
 				linuxMountPoints: ["/var/elsewhere"],
