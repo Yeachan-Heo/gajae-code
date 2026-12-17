@@ -16,7 +16,6 @@ import {
 import { renderPublicCommandHelp } from "../src/cli/public-command-help";
 import Sdk, { parseSdkInternalArgv, watchSessionHostClientAttachment } from "../src/commands/sdk.js";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../src/sdk/broker/discovery.js";
-import { brokerLaunchEnvProvenanceArgs } from "../src/sdk/broker/launch-environment-provenance.js";
 import { reapDeadSessionRegistrations } from "../src/sdk/broker/lifecycle.js";
 import { SessionIndex } from "../src/sdk/broker/session-index.js";
 import { SDK_STATE_VERSION } from "../src/sdk/broker/state-version.js";
@@ -1029,14 +1028,6 @@ describe("SDK serve CLI and discovery", () => {
 		expect(parseSdkInternalArgv(["broker-internal", "--agent-dir", "/tmp/a"])).toEqual({
 			action: "broker-internal",
 			agentDir: "/tmp/a",
-		});
-		const provenance = { kind: "filtered" as const, dirs: ["/tmp/project"], modes: { NODE_ENV: "production" } };
-		const provenanceArg = brokerLaunchEnvProvenanceArgs(provenance)[0];
-		expect(provenanceArg).toBeDefined();
-		expect(parseSdkInternalArgv(["broker-internal", "--agent-dir", "/tmp/a", provenanceArg!])).toEqual({
-			action: "broker-internal",
-			agentDir: "/tmp/a",
-			launchEnvProvenance: provenance,
 		});
 		expect(parseSdkInternalArgv(["session-host-internal"])).toEqual({ action: "session-host-internal" });
 		expect(() => parseSdkInternalArgv(["broker-internal"])).toThrow(CliParseError);

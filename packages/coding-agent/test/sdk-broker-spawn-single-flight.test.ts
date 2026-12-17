@@ -28,7 +28,10 @@ import {
 	setEnsureBrokerTimingForTest,
 	withBrokerStartupLock,
 } from "../src/sdk/broker/ensure";
-import { brokerLaunchEnvProvenanceArgs } from "../src/sdk/broker/launch-environment-provenance";
+import {
+	BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+	brokerLaunchEnvProvenanceFrame,
+} from "../src/sdk/broker/launch-environment-provenance";
 import { brokerLockHostIdentity } from "../src/sdk/broker/lock-host-identity";
 import { BrokerStartupError } from "../src/sdk/broker/startup-failure";
 
@@ -293,14 +296,31 @@ it("concurrent process replacement composes stale-generation fencing with single
 
 it("independent broker bootstrap children serialize before Broker.start", async () => {
 	const dir = await temp();
-	const provenanceArgs = brokerLaunchEnvProvenanceArgs({ kind: "trusted" });
+	const provenanceFrame = brokerLaunchEnvProvenanceFrame({ kind: "trusted" });
 	const children = Array.from({ length: 3 }, () =>
-		Bun.spawn([process.execPath, "run", cli, "sdk", "broker-internal", "--agent-dir", dir, ...provenanceArgs], {
-			cwd: import.meta.dir,
-			stdout: "pipe",
-			stderr: "pipe",
-		}),
+		Bun.spawn(
+			[
+				process.execPath,
+				"run",
+				cli,
+				"sdk",
+				"broker-internal",
+				"--agent-dir",
+				dir,
+				BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+			],
+			{
+				cwd: import.meta.dir,
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		),
 	);
+	for (const child of children) {
+		child.stdin.write(provenanceFrame);
+		child.stdin.end();
+	}
 	let discovery: BrokerDiscovery | null = null;
 	try {
 		const deadline = Date.now() + 10_000;

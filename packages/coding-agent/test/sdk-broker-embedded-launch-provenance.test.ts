@@ -9,8 +9,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type BrokerDiscovery, readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { launchBrokerViaPosixTrampoline } from "../src/sdk/broker/ensure";
 import {
-	brokerLaunchEnvProvenanceArgs,
+	BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+	brokerLaunchEnvProvenanceFrame,
 	type ProjectEnvLaunchProvenance,
 	UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL,
 } from "../src/sdk/broker/launch-environment-provenance";
@@ -58,20 +60,23 @@ function cleanCommandEnv(home: string, extra: Record<string, string>): Record<st
 async function startSourceBroker(input: {
 	agentDir: string;
 	env: Record<string, string>;
-	provenanceArgs?: string[];
+	provenance?: ProjectEnvLaunchProvenance;
 }): Promise<{ child: Bun.Subprocess; discovery: BrokerDiscovery }> {
 	const command = resolveSdkInternalSpawnCommand("broker-internal");
 	if (command.kind !== "bun-source") throw new Error("Expected a source-mode SDK internal command.");
+	const frame = brokerLaunchEnvProvenanceFrame(input.provenance);
 	const child = Bun.spawn(
-		[command.file, ...command.args, "--agent-dir", input.agentDir, ...(input.provenanceArgs ?? [])],
+		[command.file, ...command.args, "--agent-dir", input.agentDir, BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG],
 		{
 			cwd: command.cwd,
 			env: input.env,
-			stdin: "ignore",
+			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 		},
 	);
+	child.stdin.write(frame);
+	child.stdin.end();
 	children.push(child);
 	const deadline = Date.now() + 30_000;
 	for (;;) {
@@ -148,7 +153,7 @@ test("a head source broker rejects a provenance marker that does not match its a
 	const { discovery } = await startSourceBroker({
 		agentDir,
 		env,
-		provenanceArgs: brokerLaunchEnvProvenanceArgs(provenance),
+		provenance,
 	});
 	expect(discovery.filtersSessionEnv).toBe(1);
 	expect(discovery.filtersEmbeddedLaunchEnv).toBeUndefined();
@@ -235,3 +240,63 @@ test("a head source launcher filters the saved snapshot and its broker verifies 
 		filtersEmbeddedLaunchEnv: 1,
 	});
 }, 60_000);
+
+test("broker launch provenance travels over stdin and never appears in broker argv", async () => {
+	if (process.platform !== "linux") return;
+	const root = await tempRoot("gjc-broker-argv-secret-");
+	const project = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	const home = path.join(root, "home");
+	await Promise.all([project, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+	const hook = path.join(project, "hook.sh");
+	const secret = "project-only-secret-value";
+	await Bun.write(hook, "exit 0\n");
+	await Bun.write(path.join(project, ".env.production"), `BASH_ENV=${hook}\nPROBE_LAUNCH_ENV=${secret}\n`);
+	const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+	const script = `
+		import * as fs from "node:fs";
+		const snapshot = { ...process.env };
+		delete process.env.NODE_ENV;
+		const { ensureBroker, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+		setBrokerLaunchEnvironment(snapshot);
+		const discovery = await ensureBroker({ agentDir: ${JSON.stringify(agentDir)} });
+		try {
+			const args = fs.readFileSync("/proc/" + discovery.pid + "/cmdline", "utf8").split("\\0").filter(Boolean);
+			process.stdout.write(JSON.stringify({
+				argsContainSecret: args.some(arg => arg.includes(${JSON.stringify(secret)})),
+				argsContainProvenance: args.some(
+					arg => arg.includes("GJC_LAUNCH_ENV_PROVENANCE") || arg.startsWith("--launch-env-provenance="),
+				),
+				filtersEmbeddedLaunchEnv: discovery.filtersEmbeddedLaunchEnv,
+			}));
+		} finally {
+			process.kill(discovery.pid, "SIGKILL");
+		}
+	`;
+	const env = cleanCommandEnv(home, { NODE_ENV: "production" });
+	const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: project, env });
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	expect(JSON.parse(result.stdout.toString())).toEqual({
+		argsContainSecret: false,
+		argsContainProvenance: false,
+		filtersEmbeddedLaunchEnv: 1,
+	});
+}, 60_000);
+
+test("broker launch provenance rejects payloads above its bounded transport limit before spawn", async () => {
+	const value = "s".repeat(300 * 1024);
+	const provenance: ProjectEnvLaunchProvenance = {
+		kind: "filtered",
+		dirs: ["/tmp/project"],
+		modes: {},
+		declarations: { values: { HUGE: value }, dynamic: [] },
+	};
+	expect(() => brokerLaunchEnvProvenanceFrame(provenance)).toThrow(RangeError);
+	expect(() => brokerLaunchEnvProvenanceFrame({ kind: "trusted" })).not.toThrow();
+	if (process.platform !== "win32") {
+		const root = await tempRoot("gjc-broker-oversized-provenance-");
+		await expect(launchBrokerViaPosixTrampoline(path.join(root, "agent"), { env: {}, provenance })).rejects.toThrow(
+			/transport limit/,
+		);
+	}
+});

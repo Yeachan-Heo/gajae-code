@@ -227,6 +227,10 @@ export interface CapturedProjectEnvFile {
 }
 export type CapturedProjectEnvFiles = ReadonlyMap<string, CapturedProjectEnvFile>;
 
+/** Per-file and aggregate read bounds for the startup dotenv capture. */
+export const PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES = 256 * 1024;
+export const PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES = 1024 * 1024;
+
 export function projectEnvDeclarationsFromSnapshot(snapshot: ProjectEnvSnapshot): ProjectEnvDeclarations {
 	return {
 		values: { ...snapshot.values },
@@ -396,14 +400,20 @@ export function projectEnvLayerFiles(nodeEnv: string | undefined): string[] {
  * missing file is complete and empty; any other failure is `incomplete`.
  * `maxFileBytes` additionally bounds the read.
  */
-function readEnvFile(filePath: string, maxFileBytes?: number): { content?: string; incomplete: boolean } {
+function readEnvFile(
+	filePath: string,
+	maxFileBytes?: number,
+): { content?: string; incomplete: boolean; bytesRead?: number } {
 	let fileDescriptor: number | undefined;
 	try {
 		fileDescriptor = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
 		const initialStat = fs.fstatSync(fileDescriptor);
 		if (!initialStat.isFile()) return { incomplete: true };
-		if (maxFileBytes === undefined) return { content: fs.readFileSync(fileDescriptor, "utf-8"), incomplete: false };
-		if (initialStat.size > maxFileBytes) return { incomplete: true };
+		if (maxFileBytes === undefined) {
+			const content = fs.readFileSync(fileDescriptor, "utf-8");
+			return { content, incomplete: false, bytesRead: Buffer.byteLength(content, "utf8") };
+		}
+		if (initialStat.size > maxFileBytes) return { incomplete: true, bytesRead: 0 };
 
 		const buffer = Buffer.allocUnsafe(maxFileBytes + 1);
 		let bytesRead = 0;
@@ -413,14 +423,14 @@ function readEnvFile(filePath: string, maxFileBytes?: number): { content?: strin
 			bytesRead += count;
 		}
 		if (bytesRead > maxFileBytes || fs.fstatSync(fileDescriptor).size > maxFileBytes) {
-			return { incomplete: true };
+			return { incomplete: true, bytesRead: 0 };
 		}
-		return { content: buffer.subarray(0, bytesRead).toString("utf-8"), incomplete: false };
+		return { content: buffer.subarray(0, bytesRead).toString("utf-8"), incomplete: false, bytesRead };
 	} catch (error) {
 		if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-			return { incomplete: false };
+			return { incomplete: false, bytesRead: 0 };
 		}
-		return { incomplete: true };
+		return { incomplete: true, bytesRead: 0 };
 	} finally {
 		if (fileDescriptor !== undefined) fs.closeSync(fileDescriptor);
 	}
@@ -616,6 +626,7 @@ export function projectEnvDirs(cwd: string): string[] {
 
 function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFiles {
 	const files = new Map<string, CapturedProjectEnvFile>();
+	let remainingBytes = PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES;
 	for (const dir of dirs) {
 		let entries: string[];
 		try {
@@ -626,7 +637,13 @@ function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFile
 		for (const file of entries) {
 			if (file !== ".env" && !file.startsWith(".env.")) continue;
 			const filePath = path.join(dir, file);
-			files.set(filePath, readEnvFile(filePath));
+			const limit = Math.min(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES, Math.max(0, remainingBytes));
+			const read = readEnvFile(filePath, limit);
+			remainingBytes -= read.bytesRead ?? 0;
+			files.set(filePath, {
+				...(read.content === undefined ? {} : { content: read.content }),
+				incomplete: read.incomplete,
+			});
 		}
 	}
 	return files;

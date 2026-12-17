@@ -18,7 +18,7 @@ import {
 	verifyForeignBrokerLaunch,
 } from "../src/exec/bash-shell-guardian";
 import { signalOwnedProcessAlone } from "../src/exec/bash-shell-release";
-import { brokerLaunchEnvProvenanceArgs } from "../src/sdk/broker/launch-environment-provenance";
+import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "../src/sdk/broker/launch-environment-provenance";
 
 type ProcessDouble = { pid: number; incarnation: string; children: () => NativeProcess[] };
 
@@ -583,13 +583,6 @@ describe("bash-shell-guardian", () => {
 	});
 
 	describe("sdkBrokerAgentDirFromArgs", () => {
-		const provenanceArg = brokerLaunchEnvProvenanceArgs({
-			kind: "filtered",
-			dirs: ["/a"],
-			modes: { NODE_ENV: "production" },
-			declarations: { values: {}, dynamic: [] },
-		})[0]!;
-
 		it("reads the agent dir from compiled and source broker launches", () => {
 			expect(sdkBrokerAgentDirFromArgs(["/bin/gjc", "sdk", "broker-internal", "--agent-dir", "/a"])).toBe("/a");
 			expect(
@@ -605,21 +598,15 @@ describe("bash-shell-guardian", () => {
 				]),
 			).toBe("/b");
 			expect(
-				sdkBrokerAgentDirFromArgs(["/bin/gjc", "sdk", "broker-internal", "--agent-dir", "/a", provenanceArg]),
-			).toBe("/a");
-			expect(
 				sdkBrokerAgentDirFromArgs([
-					"bun",
-					"--no-env-file",
-					"--config=/x/bunfig.toml",
-					"/x/cli.ts",
+					"gjc",
 					"sdk",
 					"broker-internal",
 					"--agent-dir",
-					"/b",
-					provenanceArg,
+					"/a",
+					BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
 				]),
-			).toBe("/b");
+			).toBe("/a");
 		});
 
 		it("rejects other sdk commands and malformed broker argv", () => {
@@ -640,11 +627,9 @@ describe("bash-shell-guardian", () => {
 					"broker-internal",
 					"--agent-dir",
 					"/a",
-					"--launch-env-provenance=not-valid!",
+					BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+					"--extra",
 				]),
-			).toBeUndefined();
-			expect(
-				sdkBrokerAgentDirFromArgs(["gjc", "sdk", "broker-internal", "--agent-dir", "/a", provenanceArg, "--extra"]),
 			).toBeUndefined();
 		});
 	});
@@ -673,41 +658,6 @@ describe("bash-shell-guardian", () => {
 				},
 			);
 			expect([...spared].sort()).toEqual([10, 11, 12]);
-		});
-
-		it("spares an own broker launch that appends a validated provenance argument", async () => {
-			const provenanceArg = brokerLaunchEnvProvenanceArgs({
-				kind: "filtered",
-				dirs: ["/agent"],
-				modes: { NODE_ENV: "production" },
-				declarations: { values: {}, dynamic: [] },
-			})[0]!;
-			const checks: Array<[number, string, string]> = [];
-			const spared = await findSparedSdkBrokerPids([owned(10, "b", [...brokerArgv("/agent"), provenanceArg])], {
-				readDiscovery: async () => ({ pid: 10, incarnation: "b" }),
-				lineage: () => new Set([10]),
-				incarnationOf: () => "b",
-				expectedBrokerArgv: brokerArgv,
-				executableMatches: (pid, incarnation, command) => {
-					checks.push([pid, incarnation, command]);
-					return true;
-				},
-				environMatches: async () => true,
-			});
-			expect([...spared]).toEqual([10]);
-			expect(checks).toEqual([[10, "b", "/bin/gjc"]]);
-			expect(
-				(
-					await findSparedSdkBrokerPids([owned(10, "b", [...brokerArgv("/agent"), provenanceArg, "--extra"])], {
-						readDiscovery: async () => ({ pid: 10, incarnation: "b" }),
-						lineage: () => new Set([10]),
-						incarnationOf: () => "b",
-						expectedBrokerArgv: brokerArgv,
-						executableMatches: () => true,
-						environMatches: async () => true,
-					})
-				).size,
-			).toBe(0);
 		});
 
 		for (const { name, expected, forged } of [
@@ -769,6 +719,18 @@ describe("bash-shell-guardian", () => {
 			});
 			expect([...spared].sort()).toEqual([10, 11]);
 			expect(calls).toEqual([[10, "b", process.execPath]]);
+		});
+
+		it("spares a broker launch that appends only the stdin-provenance marker", async () => {
+			const deps = {
+				...launchDeps,
+				readDiscovery: async () => ({ pid: 10, incarnation: "b" }),
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			};
+			const withMarker = [...brokerArgv("/agent"), BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG];
+			expect([...(await findSparedSdkBrokerPids([owned(10, "b", withMarker)], deps))]).toEqual([10]);
+			expect([...(await findSparedSdkBrokerPids([owned(10, "b", [...withMarker, "--extra"])], deps))]).toEqual([]);
 		});
 
 		it("rejects altered source-mode launch options, command, or CLI path", async () => {

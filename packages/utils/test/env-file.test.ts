@@ -3,7 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import fc from "fast-check";
-import { canonicalEnvKey, parseEnvFileContent, projectEnvSnapshot } from "../src/env-file";
+import {
+	canonicalEnvKey,
+	PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES,
+	PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES,
+	parseEnvFileContent,
+	projectEnvSnapshot,
+} from "../src/env-file";
 import { lcgUnit } from "./helpers/prng";
 
 const tempDirs: string[] = [];
@@ -759,5 +765,59 @@ describe("projectEnvSnapshot saved startup environment", () => {
 		} finally {
 			Object.defineProperty(process, "platform", { value: original, configurable: true });
 		}
+	});
+});
+
+describe("startup project dotenv capture bounds", () => {
+	async function capturedEntries(
+		cwd: string,
+	): Promise<Record<string, { incomplete: boolean; hasContent: boolean; length: number }>> {
+		const runner = tempDir("gjc-env-capture-runner-");
+		const source = path.resolve(import.meta.dir, "../src/env-file.ts");
+		const script = path.join(runner, "capture-probe.ts");
+		await Bun.write(
+			script,
+			`import * as path from "node:path";\n` +
+				`import { startupProjectEnvCapturedFiles } from ${JSON.stringify(source)};\n` +
+				`console.log(JSON.stringify(Object.fromEntries([...startupProjectEnvCapturedFiles()].map(([file, value]) => [path.basename(file), { incomplete: value.incomplete, hasContent: value.content !== undefined, length: value.content?.length ?? 0 }]))));\n`,
+		);
+		const proc = Bun.spawn([process.execPath, "--no-env-file", script], {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 10_000,
+			killSignal: "SIGKILL",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout.trim());
+	}
+
+	test("bounds per-file reads and marks an oversized inactive layer incomplete", async () => {
+		const cwd = tempDir("gjc-env-capture-file-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAFE=1\n");
+		fs.writeFileSync(path.join(cwd, ".env.backup"), "x".repeat(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES + 1));
+
+		expect(await capturedEntries(cwd)).toEqual({
+			".env": { incomplete: false, hasContent: true, length: 7 },
+			".env.backup": { incomplete: true, hasContent: false, length: 0 },
+		});
+	});
+
+	test("caps aggregate capture bytes across many layers", async () => {
+		const cwd = tempDir("gjc-env-capture-total-");
+		const layerCount = 5;
+		for (let index = 0; index < layerCount; index++) {
+			fs.writeFileSync(path.join(cwd, `.env.layer${index}`), "x".repeat(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES));
+		}
+
+		const entries = Object.values(await capturedEntries(cwd));
+		const capturedBytes = entries.reduce((sum, entry) => sum + entry.length, 0);
+		expect(capturedBytes).toBeLessThanOrEqual(PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES);
+		expect(entries.some(entry => entry.incomplete)).toBe(true);
 	});
 });

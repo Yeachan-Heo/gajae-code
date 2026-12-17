@@ -31,7 +31,11 @@ import {
 	readBrokerRestartIntent,
 } from "./discovery";
 import { BROKER_HANDOFF_ABORT, BROKER_HANDOFF_ACKNOWLEDGEMENT, BROKER_HANDOFF_COMMIT } from "./hop";
-import { brokerLaunchEnvProvenanceArgs } from "./launch-environment-provenance";
+import {
+	BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+	brokerLaunchEnvProvenanceFrame,
+	writeBrokerLaunchEnvProvenanceFrame,
+} from "./launch-environment-provenance";
 import { brokerLockHostIdentity } from "./lock-host-identity";
 import {
 	isProcessIncarnation,
@@ -125,14 +129,18 @@ function spawnBrokerDirect(
 		env: NodeJS.ProcessEnv;
 		cwd?: string;
 		detached: boolean;
+		provenance?: ProjectEnvLaunchProvenance;
 	},
 ): BrokerSpawnResult {
+	const frame = brokerLaunchEnvProvenanceFrame(options.provenance);
 	const child = spawn(brokerFile, Array.from(brokerArgs), {
 		detached: options.detached,
-		stdio: ["ignore", "ignore", options.stdioFd ?? "ignore"],
+		stdio: ["pipe", "ignore", options.stdioFd ?? "ignore"],
 		env: options.env,
 		...(options.cwd ? { cwd: options.cwd } : {}),
 	});
+	child.stdin?.on("error", () => {});
+	writeBrokerLaunchEnvProvenanceFrame(child.stdin, frame, { end: true });
 	return { process: child, realBrokerPid: child.pid };
 }
 
@@ -256,10 +264,16 @@ export async function awaitBrokerLauncherForTest(
  */
 export async function launchBrokerViaHop(
 	message: BrokerHopMessage,
-	options: { env: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number },
+	options: {
+		env: NodeJS.ProcessEnv;
+		cwd?: string;
+		timeoutMs?: number;
+		provenance?: ProjectEnvLaunchProvenance;
+	},
 ): Promise<BrokerLaunchResult> {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_LAUNCHER_TIMEOUT_MS;
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("Windows broker hop startup deadline elapsed.");
+	const frame = brokerLaunchEnvProvenanceFrame(options.provenance);
 	const hopCmd = resolveHopInvocation(JSON.stringify(message));
 	const hop = spawn(hopCmd.file, hopCmd.args, {
 		detached: false,
@@ -268,6 +282,8 @@ export async function launchBrokerViaHop(
 		env: options.env,
 		...(options.cwd ? { cwd: options.cwd } : {}),
 	});
+	hop.stdin?.on("error", () => {});
+	writeBrokerLaunchEnvProvenanceFrame(hop.stdin, frame);
 	let stdout = "";
 	let stderr = "";
 	let acknowledgementSent = false;
@@ -289,7 +305,6 @@ export async function launchBrokerViaHop(
 	hop.stderr?.on("data", chunk => {
 		stderr = appendBoundedOutput(stderr, chunk);
 	});
-	hop.stdin?.on("error", () => {});
 	const wait = await awaitLauncherCloseBeforeDeadline(hop, timeoutMs, () => {
 		hop.stdout?.destroy();
 		endBrokerLauncherInput(hop);
@@ -389,20 +404,19 @@ export async function launchBrokerViaPosixTrampoline(
 	const timeoutMs = options.timeoutMs ?? DEFAULT_LAUNCHER_TIMEOUT_MS;
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
 		throw new Error("POSIX broker trampoline startup deadline elapsed.");
+	const frame = brokerLaunchEnvProvenanceFrame(options.provenance);
 	const command = resolveSdkInternalSpawnCommand("broker-trampoline-internal");
 	const trampolineEnvironment = { ...options.env };
 	if (options.retainChildUntilPublication) trampolineEnvironment.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION = "1";
 	else delete trampolineEnvironment.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION;
-	const child = spawn(
-		command.file,
-		[...command.args, "--agent-dir", agentDir, ...brokerLaunchEnvProvenanceArgs(options.provenance)],
-		{
-			detached: true,
-			stdio: ["pipe", "pipe", options.stderrFd ?? "ignore"],
-			env: trampolineEnvironment,
-			...(options.cwd ? { cwd: options.cwd } : {}),
-		},
-	);
+	const child = spawn(command.file, [...command.args, "--agent-dir", agentDir], {
+		detached: true,
+		stdio: ["pipe", "pipe", options.stderrFd ?? "ignore"],
+		env: trampolineEnvironment,
+		...(options.cwd ? { cwd: options.cwd } : {}),
+	});
+	child.stdin?.on("error", () => {});
+	writeBrokerLaunchEnvProvenanceFrame(child.stdin, frame);
 	if (options.retainChildUntilPublication) return await launchBrokerViaRetainedPosixTrampoline(child, timeoutMs);
 	let stdout = "";
 	let acknowledgementSent = false;
@@ -1761,12 +1775,7 @@ async function ensureBrokerOnce(
 		// preventing false attribution from foreign brokers with colliding PIDs.
 		const spawnAttemptNonce = (await import("node:crypto")).randomUUID();
 		const launch = brokerSpawnLaunch(command, settings.env);
-		const brokerArgs = [
-			...command.args,
-			"--agent-dir",
-			settings.agentDir,
-			...brokerLaunchEnvProvenanceArgs(launch.provenance),
-		];
+		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir, BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG];
 		const env = launch.environment;
 		const cwd = brokerWorkingDirectory(command, settings.agentDir);
 		env[BROKER_SPAWN_ATTEMPT_NONCE_ENV] = spawnAttemptNonce;
@@ -1783,6 +1792,7 @@ async function ensureBrokerOnce(
 				{
 					env,
 					cwd,
+					provenance: launch.provenance,
 					timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				},
 			);
@@ -1814,6 +1824,7 @@ async function ensureBrokerOnce(
 				env,
 				cwd,
 				detached: process.platform !== "win32",
+				provenance: launch.provenance,
 			});
 			spawnResult.process.once("error", error => {
 				spawnError = error;

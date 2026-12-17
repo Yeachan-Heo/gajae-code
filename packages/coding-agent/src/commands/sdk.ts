@@ -50,10 +50,10 @@ import {
 } from "../sdk/broker/ensure";
 import { waitForBrokerHandoffAcknowledgement, waitForBrokerHandoffDecision } from "../sdk/broker/hop";
 import {
-	brokerLaunchEnvProvenanceArgs,
-	isBrokerLaunchEnvProvenanceArg,
+	BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
 	type ProjectEnvLaunchProvenance,
-	parseBrokerLaunchEnvProvenanceArg,
+	readBrokerLaunchEnvProvenanceFrame,
+	writeBrokerLaunchEnvProvenanceFrame,
 } from "../sdk/broker/launch-environment-provenance";
 import {
 	LifecycleFailurePublicationCleanupError,
@@ -1701,16 +1701,8 @@ export async function runSessionHost(
 }
 
 export type SdkInternalArgv =
-	| {
-			action: "broker-internal";
-			agentDir: string;
-			launchEnvProvenance?: ProjectEnvLaunchProvenance;
-	  }
-	| {
-			action: "broker-trampoline-internal";
-			agentDir: string;
-			launchEnvProvenance?: ProjectEnvLaunchProvenance;
-	  }
+	| { action: "broker-internal"; agentDir: string; launchEnvProvenanceStdin?: true }
+	| { action: "broker-trampoline-internal"; agentDir: string }
 	| { action: "session-host-internal" }
 	| { action: "stderr-drain-internal"; logPath: string; maxBytes: number };
 
@@ -1718,25 +1710,25 @@ export type SdkInternalArgv =
 export function parseSdkInternalArgv(argv: readonly string[]): SdkInternalArgv {
 	if (argv[0] === "session-host-internal" && argv.length === 1) return { action: "session-host-internal" };
 	if (
-		(argv[0] === "broker-internal" || argv[0] === "broker-trampoline-internal") &&
-		(argv.length === 3 || argv.length === 4) &&
+		argv[0] === "broker-internal" &&
+		(argv.length === 3 || (argv.length === 4 && argv[3] === BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG)) &&
 		argv[1] === "--agent-dir" &&
 		typeof argv[2] === "string" &&
 		isSafeSdkInternalAgentDir(argv[2])
-	) {
-		let launchEnvProvenance: ProjectEnvLaunchProvenance | undefined;
-		if (argv.length === 4) {
-			const arg = argv[3] as string;
-			if (!isBrokerLaunchEnvProvenanceArg(arg)) throw new CliParseError("Invalid internal SDK invocation.");
-			launchEnvProvenance = parseBrokerLaunchEnvProvenanceArg(arg);
-			if (launchEnvProvenance === undefined) throw new CliParseError("Invalid internal SDK invocation.");
-		}
+	)
 		return {
-			action: argv[0],
+			action: "broker-internal",
 			agentDir: argv[2],
-			...(launchEnvProvenance === undefined ? {} : { launchEnvProvenance }),
+			...(argv.length === 4 ? { launchEnvProvenanceStdin: true as const } : {}),
 		};
-	}
+	if (
+		argv[0] === "broker-trampoline-internal" &&
+		argv.length === 3 &&
+		argv[1] === "--agent-dir" &&
+		typeof argv[2] === "string" &&
+		isSafeSdkInternalAgentDir(argv[2])
+	)
+		return { action: "broker-trampoline-internal", agentDir: argv[2] };
 	if (
 		argv[0] === "stderr-drain-internal" &&
 		argv.length === 5 &&
@@ -1949,6 +1941,7 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 	if (internal.action === "broker-trampoline-internal") {
 		if (process.platform === "win32") throw new CliParseError("Broker trampoline is unavailable on Windows.");
 		const retainChildUntilPublication = process.env.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION === "1";
+		const launchProvenance = await readBrokerLaunchEnvProvenanceFrame(process.stdin);
 		const command = resolveSdkInternalSpawnCommand("broker-internal");
 		const brokerEnvironment = gjcChildInheritedEnv(command.env);
 		delete brokerEnvironment.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION;
@@ -1957,19 +1950,16 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 		try {
 			child = spawn(
 				command.file,
-				[
-					...command.args,
-					"--agent-dir",
-					internal.agentDir,
-					...brokerLaunchEnvProvenanceArgs(internal.launchEnvProvenance),
-				],
+				[...command.args, "--agent-dir", internal.agentDir, BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG],
 				{
 					detached: true,
-					stdio: ["ignore", "ignore", "inherit"],
+					stdio: ["pipe", "ignore", "inherit"],
 					env: brokerEnvironment,
 					...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
 				},
 			);
+			child.stdin?.on("error", () => {});
+			writeBrokerLaunchEnvProvenanceFrame(child.stdin, launchProvenance.frame, { end: true });
 		} catch (error) {
 			throw new Error("Broker trampoline could not start broker.", { cause: error });
 		}
@@ -1996,12 +1986,12 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 			throw error;
 		}
 		if (retainChildUntilPublication) {
-			const decision = await waitForBrokerHandoffDecision(process.stdin);
+			const decision = await waitForBrokerHandoffDecision(process.stdin, undefined, launchProvenance.remainder);
 			if (decision === "abort") {
 				await reapBrokerTrampolineChild(child, child.pid, incarnation);
 				return;
 			}
-		} else if (!(await waitForBrokerHandoffAcknowledgement(process.stdin))) {
+		} else if (!(await waitForBrokerHandoffAcknowledgement(process.stdin, launchProvenance.remainder))) {
 			await reapBrokerTrampolineChild(child, child.pid, incarnation);
 			throw new Error("Broker trampoline handoff was not acknowledged; its direct child was reaped.");
 		}
@@ -2027,10 +2017,15 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 		return;
 	}
 	const agentDir = path.resolve(internal.agentDir);
+	let launchEnvProvenance: ProjectEnvLaunchProvenance | undefined;
+	if (!publicBrokerRun && internal.launchEnvProvenanceStdin === true) {
+		const launchProvenance = await readBrokerLaunchEnvProvenanceFrame(process.stdin);
+		launchEnvProvenance = launchProvenance.provenance;
+		process.stdin.destroy();
+	}
 	const embeddedLaunchEnvVerified =
 		publicBrokerRun ||
-		(internal.launchEnvProvenance !== undefined &&
-			projectEnvLaunchProvenanceMatches(process.env, internal.launchEnvProvenance));
+		(launchEnvProvenance !== undefined && projectEnvLaunchProvenanceMatches(process.env, launchEnvProvenance));
 	const spawnAttemptNonce = process.env.GJC_SDK_BROKER_SPAWN_ATTEMPT_NONCE;
 	let broker: Broker | undefined;
 	let runningBroker: Broker | undefined;

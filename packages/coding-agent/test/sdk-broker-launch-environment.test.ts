@@ -7,6 +7,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir } from "@gajae-code/utils";
+import { projectEnvLaunchProvenanceMatches, withoutProjectEnv } from "@gajae-code/utils/shell-config";
 import { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import {
 	resolveSdkInternalSpawnCommandForTest,
@@ -284,4 +285,20 @@ test("the launch environment of an SDK child follows the same rule", () => {
 	expect(launchEnvironment("win32")).toEqual({ PROVIDER_API_KEY: "k" });
 	expect(launchEnvironment("win32", compiled)).toEqual({ PROVIDER_API_KEY: "k", Gjc_Compiled: "1", pi_compiled: "1" });
 	expect(launchEnvironment("linux")).toEqual(mixedCase);
+});
+
+test("an incomplete launch capture never verifies filtering and fails closed", () => {
+	const declarations = { values: {}, dynamic: [], incomplete: true };
+	expect(
+		projectEnvLaunchProvenanceMatches(
+			{ BASH_ENV: "hook.sh" },
+			{ kind: "filtered", dirs: ["/tmp/project"], modes: {}, declarations },
+		),
+	).toBe(false);
+	expect(
+		withoutProjectEnv({ BASH_ENV: "hook.sh", SAFE: "1", PATH: "/usr/bin" }, "linux", "live", undefined, {
+			dirs: ["/tmp/project"],
+			declarations,
+		}),
+	).toEqual({ PATH: "/usr/bin" });
 });

@@ -18,7 +18,7 @@ import {
 	resolveBrokerLaunchMode,
 	withBrokerStartupLock,
 } from "./ensure";
-import { brokerLaunchEnvProvenanceArgs } from "./launch-environment-provenance";
+import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "./launch-environment-provenance";
 import { observeProcessIncarnation } from "./process-incarnation";
 import { resolveSdkInternalSpawnCommand } from "./runtime";
 
@@ -212,7 +212,7 @@ export async function launchAuthorizedBrokerSuccessor(
 													...command.args,
 													"--agent-dir",
 													options.agentDir,
-													...brokerLaunchEnvProvenanceArgs(provenance),
+													BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
 												],
 											},
 											cwd,
@@ -220,6 +220,7 @@ export async function launchAuthorizedBrokerSuccessor(
 										{
 											env,
 											cwd,
+											provenance,
 											timeoutMs,
 										},
 									)

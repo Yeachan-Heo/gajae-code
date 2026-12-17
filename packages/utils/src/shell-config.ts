@@ -221,9 +221,14 @@ function projectDeclaredNames(
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
 		const key = canonicalEnvKey(name);
+		if (!denies(key) || env[name] === undefined) continue;
+		// An unreadable or oversized project layer could declare any denied key; fail closed.
+		if (snapshot.incomplete) {
+			names.push(name);
+			continue;
+		}
 		const dynamic = snapshot.dynamic.has(key);
-		if (!denies(key) || (snapshot.values[key] === undefined && !dynamic)) continue;
-		if (env[name] === undefined) continue;
+		if (snapshot.values[key] === undefined && !dynamic) continue;
 		// A saved startup environment may predate the application's deletion of live keys.
 		if (!dynamic && (source === "startup" ? env[name] !== snapshot.values[key] : $inheritedEnv(name) !== undefined))
 			continue;
@@ -330,7 +335,7 @@ export function projectEnvLaunchProvenanceMatches(
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
 	if (provenance.kind === "trusted") return true;
-	if (provenance.declarations === undefined) return false;
+	if (provenance.declarations === undefined || provenance.declarations.incomplete) return false;
 	const startupEnv: Record<string, string | undefined> = { ...env, ...provenance.modes };
 	const expected = withoutProjectEnv(env, platform, "startup", startupEnv, {
 		dirs: provenance.dirs,
