@@ -1,7 +1,8 @@
-Executes bash command in shell session for terminal operations like git, bun, cargo, python.
+Executes bash commands in a bash-compatible shell session for terminal operations like git, bun, cargo, python.
 
 <instruction>
 - Use `cwd` to set working directory, not `cd dir && …`
+- Always use bash syntax, even on Windows where this tool still runs a bash-compatible shell, not PowerShell or cmd: use `VAR=value cmd`, `rm`, `ls`, `cat` (not `$env:VAR=…`, `set VAR=…`, `Remove-Item`, `dir`, `type`).
 {{#when restrictionProfile "==" "read-only"}}
 - Do not pass `env` overrides or `pty: true`; read-only bash rejects both.
 - Shell control operators such as `;`, `|`, `&`, `<`, `>`, and command substitution are blocked.
