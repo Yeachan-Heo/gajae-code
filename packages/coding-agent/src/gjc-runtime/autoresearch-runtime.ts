@@ -479,6 +479,9 @@ export async function autoresearchWrite(input: {
 			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
 			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
 			await retireLegacyOrphanedArtifactsUnderLock(input.cwd, resolvedSessionId, paths, existing);
+			if (existing) {
+				assertSuccessorIntakeAllowed(existing, await readAutoresearchLedger(input.cwd, resolvedSessionId));
+			}
 			const now = new Date().toISOString();
 			const sameMission = existing?.slug === slug;
 			const mission: AutoresearchMission = {
@@ -661,17 +664,76 @@ async function ensureAutoresearchMissionGenerationUnderLock(input: {
 	return upgraded;
 }
 
+function hasAutoresearchMissionIdentity(value: unknown): value is string {
+	return typeof value === "string" && value.trim() !== "";
+}
+
 function belongsToAutoresearchMission(event: AutoresearchLedgerEvent, mission: AutoresearchMission): boolean {
 	// Legacy missions/verdicts cannot establish a generation identity. Fail closed.
-	if (typeof mission.missionId !== "string" || mission.missionId.trim() === "") return false;
-	if (typeof event.missionId !== "string" || event.missionId !== mission.missionId) return false;
+	if (!hasAutoresearchMissionIdentity(mission.missionId)) return false;
+	if (!hasAutoresearchMissionIdentity(event.missionId) || event.missionId !== mission.missionId) return false;
 	const receipt = (event.verdictReceipt ?? event.criticReceipt) as { missionId?: unknown } | undefined;
-	if (typeof receipt?.missionId !== "string" || receipt.missionId !== mission.missionId) return false;
+	if (!hasAutoresearchMissionIdentity(receipt?.missionId) || receipt.missionId !== mission.missionId) return false;
 	if (typeof event.slug !== "string") return false;
 	if (event.slug !== mission.slug) return false;
 	const eventTime = Date.parse(event.timestamp);
 	const missionCreatedAt = Date.parse(mission.createdAt);
 	return Number.isFinite(eventTime) && Number.isFinite(missionCreatedAt) && eventTime >= missionCreatedAt;
+}
+
+function findLatestAutoresearchVerdictEvent(
+	ledger: AutoresearchLedgerEvent[],
+	mission: AutoresearchMission,
+): AutoresearchLedgerEvent | undefined {
+	for (let index = ledger.length - 1; index >= 0; index -= 1) {
+		const event = ledger[index]!;
+		if (event.event === "verdict_issued" && event.verdictReceipt && event.slug === mission.slug) return event;
+	}
+	return undefined;
+}
+
+function verdictEventDisposition(event: AutoresearchLedgerEvent | undefined): unknown {
+	const receipt = event?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
+	const status = receipt?.status;
+	return status && typeof status === "object" && !Array.isArray(status)
+		? (status as Record<string, unknown>).disposition
+		: undefined;
+}
+
+/**
+ * A base-era conclusive verdict lacks the generation identity needed to prove
+ * it belongs to the current mission. Fail-closed provenance still refuses to
+ * adopt it, but cleanup must surface the ambiguity instead of silently leaving
+ * the working set behind for a successor mission.
+ */
+function isUnidentifiedLegacyConclusiveVerdict(event: AutoresearchLedgerEvent, mission: AutoresearchMission): boolean {
+	if (verdictEventDisposition(event) !== "conclusive") return false;
+	if (event.slug !== mission.slug) return false;
+	const receipt = event.verdictReceipt as { missionId?: unknown } | undefined;
+	return (
+		!hasAutoresearchMissionIdentity(mission.missionId) ||
+		!hasAutoresearchMissionIdentity(event.missionId) ||
+		!hasAutoresearchMissionIdentity(receipt?.missionId)
+	);
+}
+
+const LEGACY_AUTORESEARCH_CLEANUP_REQUIRED_REASON =
+	"conclusive legacy verdict cannot be identity-matched; handoff cleanup is incomplete";
+
+function legacyAutoresearchCleanupRequiredError(mission: AutoresearchMission): AutoresearchCommandError {
+	return new AutoresearchCommandError(
+		1,
+		`autoresearch mission "${mission.slug}" has a ${LEGACY_AUTORESEARCH_CLEANUP_REQUIRED_REASON}. ` +
+			"Run `gjc autoresearch clear` before starting another autoresearch mission.",
+	);
+}
+
+function assertSuccessorIntakeAllowed(mission: AutoresearchMission | null, ledger: AutoresearchLedgerEvent[]): void {
+	if (!mission) return;
+	const latestVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
+	if (!latestVerdict || verdictEventDisposition(latestVerdict) !== "conclusive") return;
+	if (!isUnidentifiedLegacyConclusiveVerdict(latestVerdict, mission)) return;
+	throw legacyAutoresearchCleanupRequiredError(mission);
 }
 
 /** Retire a conclusive mission's full working set after its canonical skill handoff was dispatched. */
@@ -691,16 +753,14 @@ export async function autoresearchRetireConclusiveMissionAfterHandoff(
 			const mission = await readAutoresearchMission(cwd, resolvedSessionId);
 			if (!mission) return undefined;
 			const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
-			const latestVerdict = [...ledger]
-				.reverse()
-				.find(
-					event =>
-						event.event === "verdict_issued" &&
-						event.verdictReceipt &&
-						belongsToAutoresearchMission(event, mission),
-				);
-			const verdictReceipt = latestVerdict?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
-			if (verdictReceipt?.status.disposition !== "conclusive") return undefined;
+			const latestVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
+			if (verdictEventDisposition(latestVerdict) !== "conclusive") return undefined;
+			if (!latestVerdict || !belongsToAutoresearchMission(latestVerdict, mission)) {
+				if (latestVerdict && isUnidentifiedLegacyConclusiveVerdict(latestVerdict, mission)) {
+					throw legacyAutoresearchCleanupRequiredError(mission);
+				}
+				return undefined;
+			}
 			const retirement = await clearAutoresearchMissionUnderLock({
 				cwd,
 				resolvedSessionId,
@@ -865,6 +925,9 @@ export async function autoresearchIntake(input: {
 			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
 			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
 			await retireLegacyOrphanedArtifactsUnderLock(input.cwd, resolvedSessionId, paths, existing);
+			if (existing) {
+				assertSuccessorIntakeAllowed(existing, await readAutoresearchLedger(input.cwd, resolvedSessionId));
+			}
 			const now = new Date().toISOString();
 			const sameMission = existing?.slug === parsed.slug;
 			const mission: AutoresearchMission = {

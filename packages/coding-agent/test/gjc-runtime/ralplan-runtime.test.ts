@@ -3286,6 +3286,47 @@ describe("ralplan crash-gap dedupe repair", () => {
 		expect(await fs.readFile(indexPath, "utf-8")).toBe(indexBefore);
 	});
 
+	it("preserves an approval-required execution boundary through artifact-only final crash-gap repair", async () => {
+		const root = await tempDir();
+		const seed = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", "approval-required", "plan bounded findings"],
+			root,
+		);
+		expect(seed.status, seed.stderr).toBe(0);
+		const runId = (JSON.parse(seed.stdout ?? "{}") as { run_id: string }).run_id;
+		const runDir = ralplanRunDir(root, runId);
+		const artifactPath = path.join(runDir, "stage-01-final.md");
+		await fs.writeFile(artifactPath, "# bounded final\n", "utf-8");
+		const statePath = ralplanStatePath(root);
+		const state = JSON.parse(await fs.readFile(statePath, "utf-8")) as Record<string, unknown>;
+		state.current_phase = "final";
+		await fs.writeFile(statePath, JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(state, statePath)));
+
+		const repaired = await writeRalplanArtifact(root, runId, "final", 1, "# bounded final");
+		expect(repaired.status, repaired.stderr).toBe(0);
+		const expectedAdmission = {
+			configuredTarget: "off",
+			effectiveTarget: "off",
+			degradationReason: "admission_unavailable",
+			source: "ledger",
+			executionBoundary: "approval-required",
+		};
+		expect(JSON.parse(repaired.stdout ?? "{}").auto_handoff).toEqual(expectedAdmission);
+		const repairedRows = (await fs.readFile(path.join(runDir, "index.jsonl"), "utf-8"))
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		expect(repairedRows).toEqual([
+			expect.objectContaining({ stage: "final", stage_n: 1, auto_handoff: expectedAdmission }),
+		]);
+		const stateAfter = JSON.parse(await fs.readFile(statePath, "utf-8"));
+		expect(stateAfter).toMatchObject({
+			execution_boundary: "approval-required",
+			auto_handoff: expectedAdmission,
+		});
+		expect(stateAfter.final_publication_pending).toBeUndefined();
+	});
+
 	it("repairs a final-stage crash gap and recreates pending-approval.md", async () => {
 		const root = await tempDir();
 		const runId = "repair-final-no-ledger";

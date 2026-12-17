@@ -2183,12 +2183,13 @@ function parseRalplanFinalAdmission(value: unknown): RalplanAutoHandoffResolutio
 	};
 }
 
-function unavailableRalplanFinalAdmission(): RalplanAutoHandoffResolution {
+function unavailableRalplanFinalAdmission(executionBoundary?: RalplanExecutionBoundary): RalplanAutoHandoffResolution {
 	return {
 		configuredTarget: "off",
 		effectiveTarget: "off",
 		degradationReason: "admission_unavailable",
 		source: "ledger",
+		...(executionBoundary ? { executionBoundary } : {}),
 	};
 }
 
@@ -2352,7 +2353,12 @@ async function repairMissingStageArtifactLedger(
 				sha256: record.sha256,
 				createdAt: typeof record.created_at === "string" ? record.created_at : createdAt,
 				...(resolved.stage === "final"
-					? { autoHandoff: parseRalplanFinalAdmission(record.auto_handoff) ?? unavailableRalplanFinalAdmission() }
+					? {
+							autoHandoff:
+								parseRalplanFinalAdmission(record.auto_handoff) ??
+								finalAdmission ??
+								unavailableRalplanFinalAdmission(),
+						}
 					: {}),
 			};
 		}
@@ -2842,15 +2848,23 @@ async function writeResolvedArtifact(
 				repositoryBinding,
 			);
 		}
-		if (resolved.stage === "final") await ensureFinalPendingApproval(persistCwd, resolved, onDiskArtifact);
+		let recoveryFinalAdmission: RalplanAutoHandoffResolution | undefined;
+		if (resolved.stage === "final") {
+			await ensureFinalPendingApproval(persistCwd, resolved, onDiskArtifact);
+			// Preserve the authenticated run boundary while keeping automatic
+			// handoff disabled so recovered approval-required finals stay verifiable.
+			recoveryFinalAdmission = unavailableRalplanFinalAdmission(
+				await readRalplanExecutionBoundary(persistCwd, resolved.sessionId, resolved.runId),
+			);
+		}
 		const repairedArtifact = await repairMissingStageArtifactLedger(
 			persistCwd,
 			resolved,
 			onDiskArtifact,
-			resolved.stage === "final" ? unavailableRalplanFinalAdmission() : undefined,
+			recoveryFinalAdmission,
 		);
 		if (resolved.stage === "final") {
-			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, unavailableRalplanFinalAdmission());
+			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, recoveryFinalAdmission!);
 		} else {
 			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}

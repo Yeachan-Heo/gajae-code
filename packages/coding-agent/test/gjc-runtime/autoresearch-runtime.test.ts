@@ -628,10 +628,20 @@ describe("autoresearch ledger", () => {
 		];
 		await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
 
-		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
+		await expect(autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
 		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(true);
 
-		// A head rewrite of the same slug assigns a new generation but must not adopt the old verdict.
+		// Successor intake is refused until the ambiguous legacy working set is explicitly cleared.
+		await expect(autoresearchWrite(baseMission(root))).rejects.toThrow(/gjc autoresearch clear/);
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(true);
+
+		const cleared = await autoresearchClear(root, TEST_SESSION_ID);
+		expect(cleared.cleared).toBe(true);
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(false);
+
+		// A fresh head rewrite assigns its own generation rather than adopting the stale verdict.
 		const rewritten = await autoresearchWrite(baseMission(root));
 		expect(rewritten.mission.missionId).toBeDefined();
 		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
@@ -684,9 +694,11 @@ describe("autoresearch ledger", () => {
 		await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
 
 		// Resuming via read preserves the legacy mission's missing identity and keeps
-		// historical untagged verdicts unassociated.
+		// historical untagged verdicts unassociated; the ambiguous handoff surfaces cleanup failure.
 		expect((await autoresearchRead(root, TEST_SESSION_ID)).mission?.missionId).toBeUndefined();
-		expect(await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).toBeUndefined();
+		await expect(autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID)).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
 
 		const inconclusive = await autoresearchIssueVerdict({
 			cwd: root,
@@ -721,6 +733,74 @@ describe("autoresearch ledger", () => {
 		const retired = await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID);
 		expect(retired?.cleared).toBe(true);
 		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(false);
+	});
+
+	it("blocks successor intake after an unidentifiable legacy conclusive verdict until explicit clear", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		const createdAt = "2026-01-01T00:00:00.000Z";
+		await Bun.write(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt,
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+		);
+		const legacyLedger = [
+			{
+				eventId: "legacy-created",
+				event: "mission_created",
+				timestamp: createdAt,
+				slug: "tokenizer-mission",
+				mode: "web",
+				objective: "Legacy mission",
+			},
+			{
+				eventId: "legacy-verdict",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "tokenizer-mission",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy conclusive verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			},
+		];
+		await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
+		const legacyStore = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		await legacyStore.saveConfig(legacyStore.config!);
+		await legacyStore.startRun({ command: "legacy run" });
+		expect(legacyStore.runs).toHaveLength(1);
+
+		await expect(autoresearchWrite({ ...baseMission(root), slug: "successor-mission" })).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
+		const specPath = await writeSpec(root, HANDBOFF_SPEC);
+		await expect(autoresearchIntake({ cwd: root, sessionId: TEST_SESSION_ID, specPath })).rejects.toThrow(
+			/gjc autoresearch clear/,
+		);
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).mission?.slug).toBe("tokenizer-mission");
+		expect(await Bun.file(path.join(paths.dir, "runs.jsonl")).exists()).toBe(true);
+
+		const cleared = await autoresearchClear(root, TEST_SESSION_ID);
+		expect(cleared.cleared).toBe(true);
+		const successor = await autoresearchWrite({ ...baseMission(root), slug: "successor-mission" });
+		expect(successor.mission.slug).toBe("successor-mission");
+		const successorStore = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		expect(successorStore.runs).toEqual([]);
+		expect(successorStore.config?.name).toBe("successor-mission");
 	});
 
 	it("does not retire a recycled slug from a previous mission generation", async () => {

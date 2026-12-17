@@ -5,3 +5,5 @@
 - Same-mission autoresearch rewrites retain critic and verdict identity; passive workflow-gate observers no longer qualify as answer channels.
 - Autoresearch handoffs bind Ralplan to plan-only or explicit-approval admission, overriding automatic execution handoff for that run.
 - Clearing a bounded Ralplan run expires its execution boundary so a later seed starts a fresh run.
+- Conclusive legacy autoresearch handoffs without mission identity surface cleanup failure and block successor intake until explicit clear.
+- Artifact-only crash-gap repair preserves a bounded Ralplan run's execution boundary without enabling automatic handoff.

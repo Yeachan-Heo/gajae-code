@@ -981,6 +981,72 @@ describe("SkillTool", () => {
 		}
 	});
 
+	it("surfaces cleanup failure when a legacy conclusive autoresearch mission cannot be identity-matched", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			const paths = getAutoresearchPaths(cwd, sessionId);
+			await fs.mkdir(paths.dir, { recursive: true });
+			const createdAt = "2026-01-01T00:00:00.000Z";
+			await Bun.write(
+				paths.missionPath,
+				JSON.stringify({
+					objective: "Legacy mission",
+					mode: "web",
+					deliverables: [],
+					constraints: [],
+					assumptions: [],
+					slug: "tokenizer-mission",
+					intake: "cold",
+					createdAt,
+					updatedAt: "2026-01-01T00:03:00.000Z",
+				}),
+			);
+			const legacyLedger = [
+				{
+					eventId: "legacy-verdict",
+					event: "verdict_issued",
+					timestamp: "2026-01-01T00:01:00.000Z",
+					slug: "tokenizer-mission",
+					verdictReceipt: {
+						receiptId: "legacy-receipt",
+						status: { disposition: "conclusive" },
+						evidence: ["legacy verdict"],
+						caveats: [],
+						evaluator: "mission-agent",
+						issuedAt: "2026-01-01T00:01:00.000Z",
+					},
+				},
+			];
+			await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			const result = await tool.execute("legacy-handoff-cleanup-failure", { name: "ralplan" });
+
+			expect(captured).toHaveLength(1);
+			expect(result.details).toMatchObject({ name: "ralplan", autoresearchMissionRetirementFailed: true });
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("Do not retry the handoff");
+			expect(text).toContain("gjc autoresearch clear");
+			expect(await Bun.file(paths.missionPath).exists()).toBe(true);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	it("retains a conclusive autoresearch mission when callee dispatch fails", async () => {
 		const cwd = await makeTempCwd();
 		const sessionId = "s1";
