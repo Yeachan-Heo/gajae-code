@@ -229,7 +229,7 @@ export class TranscriptViewerOverlay extends Container {
 		this.#viewportHeight = Math.max(5, available - Number(showRange));
 		this.#contentOrigin = header.length + 2;
 		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
-		if (this.#followTailPending) {
+		if (this.#followTailPending || this.#followTailActive) {
 			this.#scrollOffset = maxScroll;
 			this.#followTailPending = false;
 		}
@@ -261,7 +261,7 @@ export class TranscriptViewerOverlay extends Container {
 		this.#viewportHeight = Math.max(1, viewportHeight);
 		this.#contentOrigin = 0;
 		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
-		if (this.#followTailPending) {
+		if (this.#followTailPending || this.#followTailActive) {
 			this.#scrollOffset = maxScroll;
 			this.#followTailPending = false;
 		}

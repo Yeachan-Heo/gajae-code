@@ -164,17 +164,37 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	get composing(): boolean {
 		return this.#composing;
 	}
-
 	get childCount(): number {
 		return this.#rows().filter(row => row.key !== "main").length;
 	}
+
 	get mainLabel(): string {
 		return this.#registry.getSessions().find(row => row.kind === "main")?.label ?? "Main";
 	}
 	get rosterSelectionKey(): string | undefined {
 		return this.#rosterKey ?? this.#selectedKey;
 	}
+	get controlAllowed(): boolean {
+		return this.#controlGate?.().allowed ?? true;
+	}
+	controlDisabledReason(): string {
+		return this.#controlGate?.().reason ?? "Read-only attach · press c to enable controls.";
+	}
+	showNotice(text: string): void {
+		this.#notice = text;
+		this.#requestRender();
+	}
+	#attachTarget(key = this.#selectedKey): { sessionId: string; hostState: string } | undefined {
+		if (!this.#attachHintEnabled || !key?.startsWith("GJC:")) return undefined;
+		const child = (this.#hosted?.() ?? []).find(row => hostedKey(row) === key);
+		if (!child) return undefined;
+		return { sessionId: child.sessionId, hostState: child.hostState };
+	}
+	attachActionHint(): string {
+		return this.#attachTarget() ? "a:attach  " : "";
+	}
 	get composerMode(): "steer" | "prompt" | undefined {
+		if (!this.controlAllowed) return undefined;
 		if (this.#selectedKey?.startsWith("GJC:")) {
 			const child = this.#child();
 			if (!child || !("handle" in child) || child.hostState !== "open" || !this.#detail) return undefined;
@@ -216,6 +236,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#notice = "";
 	#intervene?: (id: string, text: string) => Promise<void>;
 	#requestRender: () => void;
+	#controlGate?: () => { allowed: boolean; reason?: string };
+	#attachHintEnabled = true;
+	#copyToClipboard?: (text: string) => void;
+	readonly #backLabel: string;
 
 	constructor(
 		registry: SessionObserverRegistry,
@@ -227,6 +251,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
+			controlGate?: () => { allowed: boolean; reason?: string };
+			backLabel?: string;
+			attachHint?: boolean;
+			copyToClipboard?: (text: string) => void;
 		} = {},
 	) {
 		// The option closures run during the base constructor's initial refresh,
@@ -246,12 +274,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			getFooterLines: () => (box.component ? box.component.#footerLines() : []),
 			get footerControls() {
 				const detail = box.component ? box.component.#detail : undefined;
-				if (detail)
-					return `${detail.running ? "i:steer  " : "i:prompt  "}Esc:roster  G:follow  [/]:sessions  j/k:select  Enter:expand`;
+				const allowed = box.component ? box.component.controlAllowed : true;
+				if (detail) {
+					const action = allowed ? (detail.running ? "i:steer  " : "i:prompt  ") : "c:enable controls  ";
+					const attach = box.component?.attachActionHint() ?? "";
+					return `${action}${attach}Esc:roster  G:follow  [/]:sessions  j/k:select  Enter:expand`;
+				}
 				const canSteer = box.component
-					? box.component.#intervene && box.component.#task()?.status === "active"
+					? allowed && box.component.#intervene && box.component.#task()?.status === "active"
 					: false;
-				return `j/k:select  Enter:expand  [/]:sessions  s:sessions  ${canSteer ? "i:steer  " : ""}Esc:${options.startOnRoster ? "roster" : "main"}`;
+				const back = box.component ? box.component.#backLabel : (options.backLabel ?? "main");
+				return `j/k:select  Enter:expand  [/]:sessions  s:sessions  ${canSteer ? "i:steer  " : ""}Esc:${options.startOnRoster ? "roster" : back}`;
 			},
 		});
 		box.component = this;
@@ -262,6 +295,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#observeKeys = observeKeys;
 		this.#intervene = options.intervene;
 		this.#requestRender = options.requestRender ?? (() => {});
+		this.#controlGate = options.controlGate;
+		this.#attachHintEnabled = options.attachHint !== false;
+		this.#copyToClipboard = options.copyToClipboard;
+		this.#backLabel = options.backLabel ?? "main";
 		this.#composer.onEscape = () => {
 			this.#composing = false;
 			this.#recipient = undefined;
@@ -424,11 +461,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return this.#hosted?.().find(row => hostedKey(row) === this.#selectedKey);
 	}
 	#assertRecipient(detail: HostedFocus) {
+		if (!this.controlAllowed) throw new Error(this.controlDisabledReason());
 		if (this.#disposed || this.#detail !== detail || this.#child()?.hostState !== "open" || !detail.running)
 			throw new Error("Child or run unavailable; draft retained.");
 		detail.service.assertFocus(detail.target);
 	}
 	#assertPromptable(detail: HostedFocus) {
+		if (!this.controlAllowed) throw new Error(this.controlDisabledReason());
 		if (this.#disposed || this.#detail !== detail || this.#child()?.hostState !== "open")
 			throw new Error("Host closed or attachment unavailable; draft retained.");
 		detail.service.assertFocus(detail.target);
@@ -471,6 +510,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const task = this.#task();
 		const recipient = this.#recipient;
 		if (!text.trim() || this.#sending) return;
+		if (!this.controlAllowed) {
+			this.#notice = this.controlDisabledReason();
+			if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+			this.#requestRender();
+			return;
+		}
 		this.#sending = true;
 		this.#notice = "Sending… Navigation locked";
 		this.#requestRender();
@@ -520,7 +565,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
 			const start = Math.max(0, selected - 7);
 			return [
-				line(`Sessions [${sessions.filter(row => row.key !== "main").length}] — j/k:select  Enter:focus  Esc:main`),
+				line(
+					`Sessions [${sessions.filter(row => row.key !== "main").length}] — j/k:select  Enter:focus  Esc:${this.#backLabel}`,
+				),
 				...sessions
 					.slice(start, start + 15)
 					.map((row, index) => line(`${index + start === selected ? ">" : " "} ${row.text}`)),
@@ -554,15 +601,28 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 
 	hubHelp(): string {
 		if (this.#composing) return this.hubHint();
-		if (this.onRoster) return "Tab/Shift+Tab:tabs  j/k:select  Enter:focus  Esc:main  ?:close";
-		return `Tab/Shift+Tab:tabs  j/k:select  Enter:expand  PgUp/PgDn:page  g/G:top/bottom  y:copy  r:raw  ${this.composerMode === "prompt" ? "i:prompt" : this.composerMode === "steer" ? "i:steer" : "i:unavailable"}  [/]:cycle  s:roster  Esc:roster  ?:close`;
+		if (this.onRoster) return `Tab/Shift+Tab:tabs  j/k:select  Enter:focus  Esc:${this.#backLabel}  ?:close`;
+		const action = !this.controlAllowed
+			? "c:enable controls  "
+			: this.composerMode === "prompt"
+				? "i:prompt  "
+				: this.composerMode === "steer"
+					? "i:steer  "
+					: "i:unavailable  ";
+		return `Tab/Shift+Tab:tabs  j/k:select  Enter:expand  PgUp/PgDn:page  g/G:top/bottom  y:copy  r:raw  ${action}${this.attachActionHint()}[/]:cycle  s:roster  Esc:roster  ?:close`;
 	}
 	hubHint(): string {
 		if (this.#composing)
 			return `Enter:${this.#recipient && !this.#recipient.running ? "send prompt" : "queue steer"}  Esc:leave composer`;
-		if (this.onRoster) return "j/k:select  Enter:focus  Esc:main";
-		const action = this.composerMode === "prompt" ? "i:prompt  " : this.composerMode === "steer" ? "i:steer  " : "";
-		return `${action}j/k:select  Enter:expand  G:follow  [/]:cycle  s:roster  Esc:roster`;
+		if (this.onRoster) return `j/k:select  Enter:focus  Esc:${this.#backLabel}`;
+		const action = !this.controlAllowed
+			? "c:enable controls  "
+			: this.composerMode === "prompt"
+				? "i:prompt  "
+				: this.composerMode === "steer"
+					? "i:steer  "
+					: "";
+		return `${action}${this.attachActionHint()}j/k:select  Enter:expand  G:follow  [/]:cycle  s:roster  Esc:roster`;
 	}
 	#hubStyledHeader(left: string, right: string, width: number): string {
 		const rightWidth = right ? visibleWidth(right) : 0;
@@ -623,9 +683,21 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			"",
 			width,
 		);
+		const attachTarget = this.#attachTarget(key);
 		return [
 			header,
 			...(row.cwd ? [truncateToWidth(theme.fg("dim", `cwd: ${sanitizeText(row.cwd)}`), width)] : []),
+			...(attachTarget
+				? [
+						truncateToWidth(
+							theme.fg(
+								"dim",
+								`attach from another terminal: gjc attach ${sanitizeText(attachTarget.sessionId)}`,
+							),
+							width,
+						),
+					]
+				: []),
 			theme.fg("dim", "Enter:focus to open transcript"),
 		];
 	}
@@ -681,6 +753,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					width,
 				),
 			);
+			const attachTarget = this.#attachTarget(key);
+			if (attachTarget)
+				header.push(
+					truncateToWidth(
+						theme.fg(
+							"dim",
+							`attach from another terminal: gjc attach ${sanitizeText(attachTarget.sessionId)} (a:copy)`,
+						),
+						width,
+					),
+				);
 			if (this.#detail?.status && this.#detail.status !== "Loading transcript…")
 				header.push(truncateToWidth(theme.fg("dim", sanitizeText(this.#detail.status)), width));
 			else if (!this.#detail)
@@ -838,6 +921,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		if (keyData === "i") {
+			if (!this.controlAllowed) {
+				this.#notice = this.controlDisabledReason();
+				if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+				this.#requestRender();
+				return;
+			}
 			const reason = this.#unavailableReason();
 			if (reason) {
 				this.#notice = reason;
@@ -872,6 +961,20 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (keyData === "[" || matchesKey(keyData, "left") || matchesKey(keyData, "shift+tab")) {
 			this.#cycle(-1);
 			return;
+		}
+		if (keyData === "a" && this.#attachHintEnabled) {
+			const target = this.#attachTarget();
+			if (target) {
+				const command = `gjc attach ${target.sessionId}`;
+				this.#copyToClipboard?.(command);
+				const suffix = this.#copyToClipboard ? " (copied)" : "";
+				this.#notice =
+					target.hostState === "open"
+						? `Attach from another terminal: ${command}${suffix}`
+						: `Child host is ${target.hostState}; once running, attach with: ${command}${suffix}`;
+				this.#requestRender();
+				return;
+			}
 		}
 		if (keyData === "G") this.#newOutput = false;
 		if (this.#selectedKey?.startsWith("GJC:") && matchesKey(keyData, "escape")) {

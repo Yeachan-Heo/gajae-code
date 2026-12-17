@@ -47,6 +47,9 @@ async function main(): Promise<void> {
 		"packages/coding-agent/src/modes/components/session-observer-overlay.ts",
 		"packages/coding-agent/src/modes/components/jobs-overlay.ts",
 		"packages/coding-agent/src/modes/hosted-focus.ts",
+		"packages/coding-agent/src/modes/attached-session-mode.ts",
+		"packages/coding-agent/src/modes/attach-pending.ts",
+		"packages/coding-agent/src/sdk/attached-session.ts",
 	]) {
 		sourceHashes[file] = sha256(await fs.readFile(path.resolve(file), "utf8"));
 	}

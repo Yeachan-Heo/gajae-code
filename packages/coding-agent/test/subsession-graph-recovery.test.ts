@@ -329,6 +329,7 @@ describe("durable subsession graph and recovery", () => {
 
 	test("tree selector toggles to the child graph and opens a retained child by session id", () => {
 		const selected: string[] = [];
+		const copiedAttach: string[] = [];
 		const onSelect = (sessionId: string) => selected.push(sessionId);
 		const child = relation({
 			childSessionId: "worktree-child",
@@ -365,6 +366,7 @@ describe("durable subsession graph and recovery", () => {
 					},
 				],
 				onSelect: onSelect,
+				onAttach: sessionId => copiedAttach.push(`gjc attach ${sessionId}`),
 			},
 		);
 		selector.handleInput("\t");
@@ -373,6 +375,12 @@ describe("durable subsession graph and recovery", () => {
 		expect(rendered).toContain("worktree task-graph (task-graph)");
 		expect(rendered).toContain("deleted-child");
 		expect(rendered).toContain("(1/2)");
+		expect(rendered).toContain("Attach from another terminal: gjc attach worktree-child  a:copy command");
+		selector.handleInput("a");
+		expect(copiedAttach).toEqual(["gjc attach worktree-child"]);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
+			"Copied attach command: gjc attach worktree-child",
+		);
 		selector.handleInput("\n");
 		expect(selected).toEqual(["worktree-child"]);
 		selector.handleInput("\x1b");

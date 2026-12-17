@@ -2445,6 +2445,10 @@ export class SelectorController {
 						done();
 						this.ctx.showSessionObserver("Sessions", sessionId);
 					},
+					onAttach: sessionId => {
+						this.clipboard(`gjc attach ${sessionId}`);
+						this.ctx.ui.requestRender();
+					},
 				},
 			);
 			return { component: selector, focus: selector };
@@ -3476,6 +3480,7 @@ export class SelectorController {
 			hosted,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
+			copyToClipboard: this.clipboard,
 			intervene: async (id, text) => {
 				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");
 				await steerFocusedSubagent(parent.getAsyncJobManager(), parent.getAgentId(), id, text);

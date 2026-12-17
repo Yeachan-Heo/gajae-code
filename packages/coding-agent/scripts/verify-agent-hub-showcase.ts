@@ -55,6 +55,16 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"irc-elision": ["elided"],
 	"irc-empty": ["No IRC observations yet"],
 	"return-main-draft": ["main draft preserved"],
+	"attach-read-only-refusal": ["Mode: READ-ONLY", "Read-only attach · press c to enable controls."],
+	"attach-control-composer": ["Mode: CONTROL", "Prompt Review · GJC · idle", "Keep the review read-only"],
+	"attach-pending-gate": ["Pending interactions [3]", "[WORKFLOW GATE]"],
+	"attach-close-confirm": ["Mode: CONTROL", "Close session review-2?", "Press y to confirm"],
+	"attach-reconnecting": ["reconnecting…", "Mode: READ-ONLY"],
+	"attach-unavailable": ["unavailable", "Mode: READ-ONLY"],
+	"attach-generation-replaced": ["Session host generation changed; live view refreshed.", "Generation 8"],
+	"attach-roster": ["Sessions [1]", "detach"],
+	"attach-read-only-scroll": ["Attach transcript line"],
+	"attach-cjk-narrow": ["리뷰 세션", "한국어"],
 };
 
 async function verifyEntry(
@@ -122,7 +132,7 @@ async function verifyEntry(
 		for (const state of ["Running", "Waiting", "Finished", "Error", "Paused", "Closed"])
 			expect(terminalTxt.includes(state), `${key} missing state ${state}`);
 	}
-	if (entry.stateId === "sessions-cjk-narrow") {
+	if (entry.stateId === "sessions-cjk-narrow" || entry.stateId === "attach-cjk-narrow") {
 		expect(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(terminalTxt), `${key} missing narrow CJK label`);
 	}
 	if (entry.stateId === "return-main-draft") {
@@ -161,7 +171,7 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 	// Verify source hash binding on one metadata file and ensure scrolling states differ.
 	const firstMeta = JSON.parse(await readText(path.join(root, String(entries[0]!.metadata_path))));
 	expect(firstMeta.hashes?.source?.fixture === fixtureHash, "metadata fixture hash binding");
-	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll"] as const) {
+	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll", "attach-read-only-scroll"] as const) {
 		for (const viewport of [
 			{ columns: 80, rows: 24 },
 			{ columns: 120, rows: 36 },
