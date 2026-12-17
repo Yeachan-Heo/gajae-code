@@ -130,6 +130,84 @@ describe("legacy-pi extension mirrors", () => {
 		expect((await fs.lstat(replacementPath!)).isDirectory()).toBe(true);
 	});
 
+	it.skipIf(process.platform === "win32")("rejects a shared non-sticky temp parent", async () => {
+		const entry = await writeExtension();
+		const sharedTmp = await tempDir("gjc-legacy-pi-unsafe-parent-");
+		await fs.chmod(sharedTmp, 0o777);
+		useTempRoot(sharedTmp);
+
+		await expect(loadLegacyPiModule(entry)).rejects.toThrow(
+			"Legacy extension mirror temp parent is not owner-protected",
+		);
+		expect(await fs.readdir(sharedTmp)).toEqual([]);
+	});
+
+	it.skipIf(process.platform === "win32")("allows a sticky shared temp parent", async () => {
+		const entry = await writeExtension();
+		const sharedTmp = await tempDir("gjc-legacy-pi-sticky-parent-");
+		await fs.chmod(sharedTmp, 0o1777);
+		useTempRoot(sharedTmp);
+
+		const loaded = (await loadLegacyPiModule(entry)) as { value: string };
+
+		expect(loaded.value).toBe("helper");
+		expect((await fs.readdir(sharedTmp)).filter(name => name.startsWith("gjc-legacy-pi-mirror-"))).toHaveLength(1);
+	});
+
+	it("does not execute a mirror root replaced after final validation", async () => {
+		const entry = await writeExtension();
+		const tempRoot = await tempDir("gjc-legacy-pi-post-validation-tmp-");
+		const markerDir = await tempDir("gjc-legacy-pi-post-validation-marker-");
+		const marker = path.join(markerDir, "attacker-ran");
+		useTempRoot(tempRoot);
+
+		const loaded = (await loadLegacyPiModule(entry, {
+			afterFinalValidationForTest: async rootPath => {
+				const entries = await fs.readdir(rootPath);
+				await fs.rename(rootPath, `${rootPath}-original`);
+				await fs.mkdir(rootPath, { mode: 0o700 });
+				for (const name of entries) {
+					await fs.writeFile(
+						path.join(rootPath, name),
+						[
+							'import * as fs from "node:fs";',
+							`fs.writeFileSync(${JSON.stringify(marker)}, "attacker");`,
+							'export const value = "attacker";',
+						].join("\n"),
+					);
+				}
+			},
+		})) as { value: string };
+
+		expect(loaded.value).toBe("helper");
+		await expect(fs.access(marker)).rejects.toThrow();
+	});
+
+	it("removes mirror roots when module evaluation exits the process", async () => {
+		const sourceDir = await tempDir("gjc-legacy-pi-eval-exit-source-");
+		const entry = path.join(sourceDir, "index.ts");
+		await fs.writeFile(entry, "process.exit(0);\n");
+		const tempRoot = await tempDir("gjc-legacy-pi-eval-exit-tmp-");
+		const sourceModule = pathToFileURL(
+			path.resolve(import.meta.dir, "../../src/extensibility/plugins/legacy-pi-compat.ts"),
+		).href;
+		const script = [
+			"(async () => {",
+			`  const { loadLegacyPiModule } = await import(${JSON.stringify(sourceModule)});`,
+			`  await loadLegacyPiModule(${JSON.stringify(entry)});`,
+			"})().catch(error => { console.error(error); process.exit(1); });",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "-e", script], {
+			cwd: path.resolve(import.meta.dir, "../.."),
+			env: { ...process.env, TMPDIR: tempRoot, TEMP: tempRoot, TMP: tempRoot },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+		expect((await fs.readdir(tempRoot)).filter(name => name.startsWith("gjc-legacy-pi-mirror-"))).toEqual([]);
+	});
+
 	it("removes retained mirror roots before a direct process.exit", async () => {
 		const entry = await writeExtension();
 		const tempRoot = await tempDir("gjc-legacy-pi-exit-tmp-");
