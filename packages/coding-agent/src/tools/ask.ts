@@ -296,16 +296,20 @@ export function withExecutionApprovalOptionLabel<T extends { label: string; is_a
 	const labeled = options.map(option =>
 		option.is_approval_option === true ? { ...option, label: approvalLabel } : option,
 	);
+	assertDistinctApprovalOptionLabels(labeled.map(option => option.label));
+	return labeled;
+}
+
+function assertDistinctApprovalOptionLabels(labels: readonly string[]): void {
 	const seen = new Set<string>();
-	for (const option of labeled) {
-		const normalized = normalizedOptionLabel(option.label);
+	for (const label of labels) {
+		const normalized = normalizedOptionLabel(label);
 		if (seen.has(normalized))
 			throw new ToolError(
 				"Invalid approval gate: option labels must be distinct from each other and from the runtime approval option",
 			);
 		seen.add(normalized);
 	}
-	return labeled;
 }
 
 function approvalStageOf(q: { workflowGate?: { stage: string } }): "ralplan" | "deep-interview" {
@@ -888,9 +892,13 @@ async function askSingleQuestion(
 				// If input was dismissed (undefined), keep prior selectedOptions/customInput intact
 			}
 		} else {
+			// Prefer the exact displayed label so an option whose own text ends with
+			// the recommended suffix is not rewritten into a different option.
+			const exactDisplayIndex = displayLabels.indexOf(choice);
 			const stripped = stripRecommendedSuffix(choice);
-			if (optionLabels.includes(stripped)) {
-				selectedOptions = [stripped];
+			const optionIndex = exactDisplayIndex >= 0 ? exactDisplayIndex : optionLabels.indexOf(stripped);
+			if (optionIndex >= 0) {
+				selectedOptions = [optionLabels[optionIndex]!];
 				customInput = undefined;
 			} else {
 				// A remote answer (e.g. a typed Telegram reply) that is not one of the
@@ -1839,11 +1847,21 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				const otherOptionLabel = shouldNumberOptions
 					? formatNumberedOptionLabel(OTHER_OPTION, optionLabels.length)
 					: OTHER_OPTION;
+				if (isExecutionApprovalQuestion)
+					assertDistinctApprovalOptionLabels([
+						...optionLabels,
+						otherOptionLabel,
+						...(clarificationOptionLabel ? [clarificationOptionLabel] : []),
+					]);
 				const remoteSelectorOptions = [
 					...optionLabels,
 					otherOptionLabel,
 					...(clarificationOptionLabel ? [clarificationOptionLabel] : []),
 				];
+				const rawOptionByNumberedLabel =
+					shouldNumberOptions && isExecutionApprovalQuestion
+						? new Map(optionLabels.map((label, index) => [label, rawOptionLabels[index]!] as const))
+						: undefined;
 				const initialSelection =
 					shouldNumberOptions && options?.previous
 						? {
@@ -1926,6 +1944,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				});
 				const selectedOptions = shouldNumberOptions
 					? displaySelectedOptions.map(selected => {
+							const rawOption = rawOptionByNumberedLabel?.get(selected);
+							if (rawOption !== undefined) return rawOption;
 							const displayIndex = optionLabels.indexOf(selected);
 							return displayIndex >= 0 ? (rawOptionLabels[displayIndex] ?? selected) : selected;
 						})

@@ -152,6 +152,7 @@ async function ask(
 	approvalOption: { label: string; is_approval_option?: boolean } = { label: "Approve execution via ultragoal" },
 	otherLabel = "Keep planning",
 	pick: (options: readonly string[]) => string = () => approvalOption.label,
+	question = "Approve this published artifact for execution?",
 ): Promise<readonly string[]> {
 	let shown: readonly string[] = [];
 	const toolCallId = `provider-${id}-${++askInvocationCounter}`;
@@ -163,7 +164,7 @@ async function ask(
 		questions: [
 			{
 				id,
-				question: "Approve this published artifact for execution?",
+				question,
 				options: [approvalOption, { label: otherLabel }],
 				workflowGate,
 			},
@@ -444,6 +445,80 @@ describe("non-Crystal user-gated execution approval", () => {
 				expect(shown).toEqual([]);
 				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
 				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+			});
+		});
+
+		it(`${stage}: a numbered display label collision with the approval option is rejected before display (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				const approvalLabel = executionApprovalOptionLabel(
+					stage,
+					await captureExecutionApprovalPresentation(cwd, sessionId, stage),
+				);
+				let shown: readonly string[] = [];
+				await expect(
+					ask(
+						cwd,
+						manager,
+						stage,
+						"approve-report",
+						false,
+						{ label: "Continue", is_approval_option: true },
+						`1. ${approvalLabel}`,
+						options => {
+							shown = options;
+							return options[1]!;
+						},
+						"Round 2 | Mode | Ambiguity: 10%\nApprove this published spec for execution?",
+					),
+				).rejects.toThrow(/distinct/);
+				expect(shown).toEqual([]);
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+			});
+		});
+
+		it(`${stage}: a numbered approval selector keeps marked and unmarked option identity (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				const approvalLabel = executionApprovalOptionLabel(
+					stage,
+					await captureExecutionApprovalPresentation(cwd, sessionId, stage),
+				);
+				const question = "Round 2 | Mode | Ambiguity: 10%\nApprove this published spec for execution?";
+				const shown = await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report",
+					false,
+					{ label: "Continue", is_approval_option: true },
+					"Keep planning",
+					options => options[1]!,
+					question,
+				);
+				expect(shown[0]).toBe(`1. ${approvalLabel}`);
+				expect(shown[1]).toBe("2. Keep planning");
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report-2",
+					false,
+					{ label: "Continue", is_approval_option: true },
+					"Keep planning",
+					options => options[0]!,
+					question,
+				);
+				const record = await approval(cwd, sessionId, stage);
+				expect(record.status).toBe("pending");
+				if (stage === "deep-interview") {
+					const result = await consume(cwd, sessionId);
+					expect(result.status, result.stderr).toBe(0);
+				}
+				const result = await handoff(cwd, sessionId, stage);
+				expect(result.status, result.stderr).toBe(0);
 			});
 		});
 
