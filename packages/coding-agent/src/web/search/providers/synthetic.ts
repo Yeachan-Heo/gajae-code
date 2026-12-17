@@ -31,7 +31,7 @@ export function findApiKey(
 	sessionId?: string,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	return authStorage.getApiKey("synthetic", sessionId, { signal });
+	return authStorage.getApiKey("synthetic", sessionId, { signal, baseUrl: SYNTHETIC_SEARCH_URL });
 }
 
 /** Call Synthetic search API. */

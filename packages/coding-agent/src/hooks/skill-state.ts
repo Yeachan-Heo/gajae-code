@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import { resolveSkillScopeTrust, type SkillDiscoverySettings } from "../config/skill-settings-defaults";
@@ -9,21 +11,33 @@ import {
 	resolveSkillActivationAmbiguityThreshold,
 } from "../gjc-runtime/deep-interview-threshold";
 import { captureRepositoryBinding, publicRepositoryBinding } from "../gjc-runtime/repository-binding";
-import { activeSnapshotPath, modeStatePath as sessionModeStatePath } from "../gjc-runtime/session-layout";
+import {
+	activeEntryPath,
+	activeSnapshotPath,
+	modeStatePath as sessionModeStatePath,
+} from "../gjc-runtime/session-layout";
 import { resolveGjcSessionForRead } from "../gjc-runtime/session-resolution";
+import { reserveRalplanRunDirectory } from "../gjc-runtime/state-runtime";
 import { ModeStateSchema, SkillActiveStateSchema } from "../gjc-runtime/state-schema";
 import {
 	deleteIfOwned,
 	type GuardedStateWriteReceipt,
 	guardedStateWriteReceipt,
 	matchesGuardedStateWriteReceipt,
+	persistedStateRevision,
 	readActiveEntries,
+	readExistingStateForMutation,
 	rebuildActiveSnapshot,
+	removeFileAudited,
+	withWorkflowStateLock,
+	workflowEnvelopeChecksumStatus,
 	writeActiveEntry,
 	writeGuardedJsonAtomic,
 	writeGuardedWorkflowEnvelopeAtomic,
+	writeTextAtomic,
 } from "../gjc-runtime/state-writer";
 import { isUltragoalBypassPrompt, verifyUltragoalDurableCompletionState } from "../gjc-runtime/ultragoal-guard";
+import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "../gjc-runtime/ultragoal-runtime";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { buildSessionContext, loadEntriesFromFile, type SessionEntry } from "../session/session-manager";
 import {
@@ -39,7 +53,7 @@ import { readWorkflowGuardContext } from "../skill-state/workflow-mutation-guard
 // Re-export for existing callers and tests that imported it from this module.
 export { initialPhaseForSkill };
 
-import { WORKFLOW_STATE_VERSION } from "../skill-state/workflow-state-contract";
+import { buildWorkflowStateReceipt, WORKFLOW_STATE_VERSION } from "../skill-state/workflow-state-contract";
 import {
 	compareSkillKeywordMatches,
 	GJC_SKILL_KEYWORD_DEFINITIONS,
@@ -385,11 +399,11 @@ interface SeedSkillActivationStateInput {
 
 interface SeedSkillActivationWrite {
 	state: SkillActiveState;
-	modeWrite: GuardedStateWriteReceipt;
+	undoModeWrite(entry?: GuardedStateWriteReceipt): Promise<boolean>;
 	activeEntryWrite: GuardedStateWriteReceipt;
 	activeStateWrite?: GuardedStateWriteReceipt;
 	/** Active upstream pipeline entries superseded by this seed; rollback restores them. */
-	supersededEntries: SkillActiveEntry[];
+	supersededEntries: SupersededPlanningEntry[];
 }
 
 async function seedSkillActivationState(
@@ -401,7 +415,10 @@ async function seedSkillActivationState(
 	const resolvedSessionId = await resolveBoundarySessionId(input.cwd, input.sessionId);
 	const nowIso = input.nowIso ?? new Date().toISOString();
 	const phase = initialPhaseForSkill(skill);
+	const ralplanGeneration = skill === "ralplan" ? randomUUID() : undefined;
 	const initializedStatePath = modeStatePath(input.cwd, skill, resolvedSessionId);
+	const entryPath = activeEntryPath(input.cwd, resolvedSessionId, skill);
+	const lockOptions = { cwd: input.cwd };
 	const entry: SkillActiveEntry = {
 		skill,
 		phase,
@@ -412,6 +429,7 @@ async function seedSkillActivationState(
 		...(input.threadId ? { thread_id: input.threadId } : {}),
 		...(input.turnId ? { turn_id: input.turnId } : {}),
 		...(input.activeSubskills ? { active_subskills: input.activeSubskills } : {}),
+		...(ralplanGeneration ? { ralplan_generation: ralplanGeneration } : {}),
 	};
 	const state: SkillActiveState = {
 		version: 1,
@@ -445,6 +463,8 @@ async function seedSkillActivationState(
 		...(input.threadId ? { thread_id: input.threadId } : {}),
 		...(input.turnId ? { turn_id: input.turnId } : {}),
 		...(repositoryBinding ? { repository_binding: repositoryBinding } : {}),
+		// Reserve the artifact run at activation; first writes must not default to the old session-named run.
+		...(ralplanGeneration ? { run_id: ralplanGeneration, ralplan_generation: ralplanGeneration } : {}),
 	};
 	if (skill === "deep-interview") {
 		// Seed with the CLI seed's precedence (invocation flags, the session
@@ -467,25 +487,142 @@ async function seedSkillActivationState(
 		modeState.threshold_source = resolved.source;
 	}
 
-	const modeWrite = guardedStateWriteReceipt(
-		await writeGuardedWorkflowEnvelopeAtomic(initializedStatePath, modeState, {
+	const activationReceipt =
+		skill === "ultragoal" || skill === "ralplan"
+			? buildWorkflowStateReceipt({
+					cwd: input.cwd,
+					skill,
+					owner: "gjc-hook",
+					command: source,
+					sessionId: resolvedSessionId,
+					nowIso,
+					mutationId: `${skill}:activate:${randomUUID()}`,
+				})
+			: undefined;
+	const writeMode = async (expectedRevision: number, lockHeld = false) => {
+		if (ralplanGeneration) await reserveRalplanRunDirectory(input.cwd, resolvedSessionId, ralplanGeneration, false);
+		return writeGuardedWorkflowEnvelopeAtomic(initializedStatePath, modeState, {
 			cwd: input.cwd,
 			policy: "source",
-			expectedRevision: 0,
+			expectedRevision,
+			lockHeld,
 			receipt: {
 				cwd: input.cwd,
 				skill,
 				owner: "gjc-hook",
 				command: source,
 				sessionId: resolvedSessionId,
+				...(activationReceipt ? { mutationId: activationReceipt.mutation_id } : {}),
 			},
 			audit: { category: "state", verb: "write", owner: "gjc-hook", skill, sessionId: resolvedSessionId },
-		}),
+		});
+	};
+	let predecessorMode: string | undefined;
+	let predecessorEntry: Buffer | undefined;
+	const modeWrite = guardedStateWriteReceipt(
+		skill === "ralplan" || skill === "ultragoal"
+			? await withWorkflowStateLock(
+					initializedStatePath,
+					async () => {
+						if (skill === "ultragoal") {
+							// Do not take the plan lock under the mode lock. Bind this seed
+							// to a single atomic image of the completed plan, if present.
+							const plan = await readUltragoalPlanSnapshot(input.cwd, resolvedSessionId);
+							bindUltragoalPlanningToCompletedPlan(modeState, plan);
+						}
+						const current = await readExistingStateForMutation(initializedStatePath);
+						if (current.kind !== "valid") return writeMode(0, true);
+						const revision = persistedStateRevision(current.value);
+						// Native Ralplan can be active without a revision. A missing
+						// projection must not let the create-only write replace it.
+						if (revision === 0 && current.value.active === true)
+							throw new Error(`Workflow activation mode state is already active: ${initializedStatePath}`);
+						// A clear or handoff leaves a sealed inactive envelope.
+						const retired =
+							current.value.active === false &&
+							current.value.version === WORKFLOW_STATE_VERSION &&
+							current.value.skill === skill &&
+							current.value.session_id === resolvedSessionId &&
+							workflowEnvelopeChecksumStatus(current.value) === "match";
+						if (!retired) return writeMode(0, true);
+						predecessorMode = await readFile(initializedStatePath, "utf8");
+						// Handoff retains an inactive projection. Capture it before committing
+						// the new mode, using the same mode -> entry order as retirement.
+						return withWorkflowStateLock(
+							entryPath,
+							async () => {
+								const projected = await readExistingStateForMutation(entryPath);
+								if (
+									projected.kind === "valid" &&
+									projected.value.active === false &&
+									projected.value.skill === skill &&
+									projected.value.session_id === resolvedSessionId
+								) {
+									predecessorEntry = await readFile(entryPath);
+								}
+								return writeMode(revision, true);
+							},
+							lockOptions,
+						);
+					},
+					lockOptions,
+				)
+			: await writeMode(0),
 	);
 	if (!modeWrite) throw new Error(`Workflow activation mode write was not persisted: ${initializedStatePath}`);
-	let supersededEntries: SkillActiveEntry[] = [];
-	try {
-		supersededEntries = await captureSupersededPlanningEntries(input.cwd, resolvedSessionId, skill);
+	const predecessor = predecessorMode;
+	const undoUnderModeLock = async (entry?: GuardedStateWriteReceipt): Promise<boolean> => {
+		const current = await readExistingStateForMutation(modeWrite.path);
+		if (
+			current.kind !== "valid" ||
+			current.value.active !== true ||
+			!matchesGuardedStateWriteReceipt(current.value, modeWrite)
+		)
+			return false;
+		return withWorkflowStateLock(
+			entryPath,
+			async () => {
+				const projected = await readExistingStateForMutation(entryPath);
+				if (projected.kind === "corrupt" || ((entry || predecessorEntry) && projected.kind === "absent"))
+					return false;
+				const unchangedPredecessor =
+					!entry &&
+					projected.kind === "valid" &&
+					predecessorEntry !== undefined &&
+					(await readFile(entryPath).catch(() => undefined))?.equals(predecessorEntry) === true;
+				if (projected.kind === "valid" && !unchangedPredecessor) {
+					if (projected.value.active !== true) return false;
+					if (ralplanGeneration && projected.value.ralplan_generation !== ralplanGeneration) return false;
+					// If publication threw, identify its partial entry while still holding
+					// the same mode lock. A returned seed must match the entire entry receipt.
+					const receipt = projected.value.receipt as { mutation_id?: unknown } | undefined;
+					if (
+						entry
+							? !matchesGuardedStateWriteReceipt(projected.value, entry)
+							: !activationReceipt || receipt?.mutation_id !== activationReceipt.mutation_id
+					)
+						return false;
+				}
+				if (predecessor === undefined) await removeFileAudited(modeWrite.path, lockOptions);
+				else await writeTextAtomic(modeWrite.path, predecessor, lockOptions);
+				if (projected.kind === "valid" && !unchangedPredecessor) await removeFileAudited(entryPath, lockOptions);
+				return true;
+			},
+			lockOptions,
+		);
+	};
+	const undoModeWrite = async (entry?: GuardedStateWriteReceipt): Promise<boolean> => {
+		if (activationReceipt) return withWorkflowStateLock(modeWrite.path, () => undoUnderModeLock(entry), lockOptions);
+		return (
+			await deleteIfOwned(modeWrite.path, {
+				...lockOptions,
+				predicate: current => matchesGuardedStateWriteReceipt(current, modeWrite),
+			})
+		).deleted;
+	};
+	const supersededEntries: SupersededPlanningEntry[] = [];
+	const publish = async () => {
+		const captured = await captureSupersededPlanningEntries(input.cwd, resolvedSessionId, skill);
 		const activeEntryResult = await syncSkillActiveState({
 			cwd: input.cwd,
 			skill,
@@ -496,11 +633,23 @@ async function seedSkillActivationState(
 			turnId: input.turnId,
 			active_subskills: input.activeSubskills,
 			source,
-			receipt: undefined,
+			receipt: activationReceipt,
 			sourceRevision: modeWrite.revision,
+			...(ralplanGeneration ? { ralplanGeneration, ralplanModeLockHeld: true } : {}),
+			...(skill === "ultragoal" ? { lockedUltragoalModeWrite: modeWrite } : {}),
 			nowIso,
 			bestEffortSnapshot: true,
+			hookPipelineSupersession: {
+				expectedEntry: upstream => captured.get(upstream)?.entry,
+				onRemoved: upstream => {
+					const removed = captured.get(upstream);
+					if (removed && removed.entry.active !== false) supersededEntries.push(removed);
+				},
+			},
 		});
+		if (skill === "ultragoal" && !activeEntryResult) {
+			throw new Error("Ultragoal activation was superseded before its projection was published");
+		}
 		const activeEntryWrite = activeEntryResult ? guardedStateWriteReceipt(activeEntryResult) : undefined;
 		if (!activeEntryWrite) throw new Error(`Workflow activation entry write was not persisted: ${skill}`);
 		let activeStateWrite: GuardedStateWriteReceipt | undefined;
@@ -517,37 +666,95 @@ async function seedSkillActivationState(
 		} catch {
 			// Corrupt derived active-state is reported by recovery diagnostics; activation remains fail-open.
 		}
-		return { state, modeWrite, activeEntryWrite, activeStateWrite, supersededEntries };
+		return { state, undoModeWrite, activeEntryWrite, activeStateWrite, supersededEntries };
+	};
+	try {
+		if (!activationReceipt) return await publish();
+		return await withWorkflowStateLock(
+			modeWrite.path,
+			async () => {
+				const current = await readExistingStateForMutation(modeWrite.path);
+				if (
+					current.kind !== "valid" ||
+					current.value.active !== true ||
+					!matchesGuardedStateWriteReceipt(current.value, modeWrite)
+				) {
+					const label = skill === "ralplan" ? "Ralplan" : "Ultragoal";
+					throw new Error(`${label} activation was superseded before its projection was published`);
+				}
+				try {
+					return await publish();
+				} catch (error) {
+					await undoUnderModeLock();
+					throw error;
+				}
+			},
+			{ cwd: input.cwd },
+		);
 	} catch (error) {
-		// The invocation is being rejected: remove the owned mode receipt so a retry
-		// does not wedge on a revision-1 mode file with no visible active entry.
-		await deleteIfOwned(modeWrite.path, {
-			cwd: input.cwd,
-			predicate: current => matchesGuardedStateWriteReceipt(current, modeWrite),
-		});
-		// syncSkillActiveState removes the upstream pipeline entries it supersedes
-		// before persisting; if a later write throws, restore them so a rejected
-		// invocation does not silently clear the prior workflow.
+		// Undo the failed seed only while it still owns the mode and projection.
+		if (!activationReceipt) await undoModeWrite();
+		// Restore any upstream entries already removed after publication, so a
+		// rejected invocation does not silently clear the prior workflow.
 		await restoreSupersededPlanningEntries(input.cwd, resolvedSessionId, supersededEntries);
 		throw error;
 	}
 }
+
+interface SupersededPlanningEntry {
+	entry: SkillActiveEntry;
+	legacyRalplanMode?: string;
+	pinnedMode?: string;
+}
+
 /**
- * Snapshot the active upstream planning-pipeline entries that seeding `skill`
- * will supersede (e.g. an active deep-interview when ralplan is seeded). The
- * seed's rollback re-writes these entries so a prompt that was never accepted
- * does not silently clear the existing workflow.
+ * Capture the canonical entries, including writer stamps. The visible view can
+ * rewrite fields, collapse upstream skills, or contain snapshot-only rows.
  */
 async function captureSupersededPlanningEntries(
 	cwd: string,
 	sessionId: string,
 	skill: string,
-): Promise<SkillActiveEntry[]> {
-	const upstream = upstreamPlanningPipelineSkills(skill);
-	if (upstream.length === 0) return [];
-	const visible = await readCanonicalVisibleSkillActiveState(cwd, sessionId);
-	if (!visible) return [];
-	return listActiveSkills(visible).filter(entry => upstream.includes(entry.skill));
+): Promise<Map<string, SupersededPlanningEntry>> {
+	const resolvedCwd = path.resolve(cwd);
+	const captured = new Map<string, SupersededPlanningEntry>();
+	for (const upstream of upstreamPlanningPipelineSkills(skill)) {
+		// Do not take an upstream mode lock under the successor's mode lock.
+		// Capture the actual entry between two observations of its mode.
+		const modePath = sessionModeStatePath(resolvedCwd, sessionId, upstream);
+		const before = await readFile(modePath, "utf8").catch(() => undefined);
+		const raw = await readExistingStateForMutation(activeEntryPath(resolvedCwd, sessionId, upstream));
+		if (
+			raw.kind !== "valid" ||
+			raw.value.skill !== upstream ||
+			(raw.value.session_id !== undefined && raw.value.session_id !== sessionId)
+		)
+			continue;
+		const entry = raw.value as unknown as SkillActiveEntry;
+		const stableMode =
+			before !== undefined && (await readFile(modePath, "utf8").catch(() => undefined)) === before
+				? before
+				: undefined;
+		let legacyRalplanMode: string | undefined;
+		let pinnedMode: string | undefined;
+		if (upstream === "ralplan") {
+			if (entry.ralplan_generation === undefined) legacyRalplanMode = stableMode;
+		} else if (stableMode) {
+			try {
+				const mode = JSON.parse(stableMode) as Record<string, unknown>;
+				if (
+					mode.active === true &&
+					mode.skill === upstream &&
+					(mode.session_id === undefined || mode.session_id === sessionId)
+				)
+					pinnedMode = stableMode;
+			} catch {
+				// Unreadable mode state cannot identify an active upstream run.
+			}
+		}
+		captured.set(upstream, { entry, legacyRalplanMode, pinnedMode });
+	}
+	return captured;
 }
 
 /**
@@ -558,14 +765,63 @@ async function captureSupersededPlanningEntries(
 async function restoreSupersededPlanningEntries(
 	cwd: string,
 	sessionId: string,
-	superseded: readonly SkillActiveEntry[],
+	superseded: readonly SupersededPlanningEntry[],
 ): Promise<void> {
 	if (superseded.length === 0) return;
+	const resolvedCwd = path.resolve(cwd);
 	const existingEntries = await readActiveEntries(cwd, { sessionId });
 	const existingSkills = new Set(existingEntries.map(entry => entry.skill));
-	for (const entry of superseded) {
+	for (const { entry, legacyRalplanMode, pinnedMode } of superseded) {
 		if (existingSkills.has(entry.skill)) continue;
-		await writeActiveEntry(cwd, { sessionId }, entry.skill, entry);
+		const entryPath = activeEntryPath(resolvedCwd, sessionId, entry.skill);
+		const restoreEntryIfAbsent = () =>
+			withWorkflowStateLock(
+				entryPath,
+				async () => {
+					if ((await readExistingStateForMutation(entryPath)).kind !== "absent") return;
+					await writeActiveEntry(cwd, { sessionId }, entry.skill, entry, { cwd, lockHeld: true });
+				},
+				{ cwd },
+			);
+		// The successor's mode lock has been released. Use the upstream
+		// mode -> entry order, as retirement does, then create only if absent.
+		const modePath = sessionModeStatePath(resolvedCwd, sessionId, entry.skill);
+		await withWorkflowStateLock(
+			modePath,
+			async () => {
+				const mode = await readExistingStateForMutation(modePath);
+				if (mode.kind !== "valid" || mode.value.active !== true) return;
+				const checksum = workflowEnvelopeChecksumStatus(mode.value);
+				if (entry.skill === "ralplan" && legacyRalplanMode !== undefined) {
+					if (
+						(mode.value.skill !== undefined && mode.value.skill !== "ralplan") ||
+						(mode.value.session_id !== undefined && mode.value.session_id !== sessionId) ||
+						mode.value.ralplan_generation !== undefined ||
+						checksum === "mismatch" ||
+						(await readFile(modePath, "utf8").catch(() => undefined)) !== legacyRalplanMode
+					)
+						return;
+				} else if (pinnedMode !== undefined) {
+					if (
+						mode.value.skill !== entry.skill ||
+						(mode.value.session_id !== undefined && mode.value.session_id !== sessionId) ||
+						checksum === "mismatch" ||
+						(await readFile(modePath, "utf8").catch(() => undefined)) !== pinnedMode
+					)
+						return;
+				} else if (
+					entry.skill !== "ralplan" ||
+					mode.value.skill !== "ralplan" ||
+					mode.value.session_id !== sessionId ||
+					!entry.ralplan_generation ||
+					mode.value.ralplan_generation !== entry.ralplan_generation ||
+					checksum !== "match"
+				)
+					return;
+				await restoreEntryIfAbsent();
+			},
+			{ cwd },
+		);
 	}
 }
 
@@ -619,7 +875,7 @@ export async function ensureWorkflowSkillActivationSeed(
 	const noRollback = async () => false;
 	if (!isGjcWorkflowSkill(skill)) return { state: null, seeded: false, rollback: noRollback };
 	const resolvedSessionId = await resolveBoundarySessionId(input.cwd, input.sessionId);
-	const existing = await readVisibleSkillActiveState(input.cwd, resolvedSessionId, input.stateDir);
+	const existing = await readCanonicalVisibleSkillActiveState(input.cwd, resolvedSessionId, { bypassCache: true });
 	const alreadyActive = listActiveSkills(existing).some(
 		entry =>
 			entry.skill === skill &&
@@ -642,18 +898,19 @@ export async function ensureWorkflowSkillActivationSeed(
 		state,
 		seeded: true,
 		rollback: async () => {
-			const modeRemoved = await deleteIfOwned(seed.modeWrite.path, {
-				cwd: input.cwd,
-				predicate: current => matchesGuardedStateWriteReceipt(current, seed.modeWrite),
-			});
-			if (!modeRemoved.deleted) {
+			if (!(await seed.undoModeWrite(seed.activeEntryWrite))) {
 				await rebuildActiveSnapshot(input.cwd, { sessionId: resolvedSessionId }, { cwd: input.cwd });
 				return false;
 			}
-			const entryRemoved = await deleteIfOwned(seed.activeEntryWrite.path, {
-				cwd: input.cwd,
-				predicate: current => matchesGuardedStateWriteReceipt(current, seed.activeEntryWrite),
-			});
+			const entryRemoved =
+				skill === "ralplan" ||
+				skill === "ultragoal" ||
+				(
+					await deleteIfOwned(seed.activeEntryWrite.path, {
+						cwd: input.cwd,
+						predicate: current => matchesGuardedStateWriteReceipt(current, seed.activeEntryWrite),
+					})
+				).deleted;
 			if (seed.activeStateWrite) {
 				const activeStateWrite = seed.activeStateWrite;
 				await deleteIfOwned(activeStateWrite.path, {
@@ -666,7 +923,7 @@ export async function ensureWorkflowSkillActivationSeed(
 			// workflow; skills that were re-seeded in the meantime are skipped.
 			await restoreSupersededPlanningEntries(input.cwd, resolvedSessionId, seed.supersededEntries);
 			await rebuildActiveSnapshot(input.cwd, { sessionId: resolvedSessionId }, { cwd: input.cwd });
-			return entryRemoved.deleted;
+			return entryRemoved;
 		},
 	};
 }

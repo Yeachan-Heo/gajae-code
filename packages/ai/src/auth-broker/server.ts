@@ -32,6 +32,8 @@ import type {
 	SnapshotStreamSnapshotEvent,
 } from "./types";
 import {
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
 	DEFAULT_AUTH_BROKER_BIND,
 	DEFAULT_REFRESH_INTERVAL_MS,
 	DEFAULT_REFRESH_SKEW_MS,
@@ -41,6 +43,7 @@ import {
 import {
 	credentialDisableRequestSchema,
 	credentialRefreshRequestSchema,
+	credentialReplaceRequestSchema,
 	credentialUploadRequestSchema,
 } from "./wire-schemas";
 
@@ -617,7 +620,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 			try {
 				if (req.method === "GET" && pathname === "/v1/healthz") {
 					const body: HealthzResponse = { ok: true, version };
-					return json(200, body);
+					return json(200, body, {
+						[AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER]: AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
+						"Cache-Control": "no-store",
+					});
 				}
 				const allow = await bearerAllowList(req.signal);
 				if (isNoAuthBrowserOriginRequest(req, allow)) {
@@ -703,6 +709,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							req.signal,
 							refreshRequest,
 							refreshRequest.expectedRevision,
+							refreshRequest.rejectedAccessToken,
 						);
 						const body: CredentialRefreshResponse = { entry };
 						logger.info("auth-broker credential refreshed", {
@@ -798,6 +805,19 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const message = cleanReason(error) ?? "Credential import failed";
 						logger.warn("auth-broker upload-if-provider-empty failed", { provider, type: credential.type, peer });
 						return json(500, { error: message });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/replace") {
+					const parsed = await parseBody(req, credentialReplaceRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, credentials } = parsed.data;
+					try {
+						// AuthStorage.set replaces all provider rows in one SQLite transaction.
+						await opts.storage.set(provider, credentials);
+						return json(200, { ok: true });
+					} catch {
+						logger.warn("auth-broker credential replacement failed", { provider, peer });
+						return json(500, { error: "Credential replacement failed" });
 					}
 				}
 				if (req.method === "POST" && pathname === "/v1/credential") {

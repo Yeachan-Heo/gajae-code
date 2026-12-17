@@ -184,6 +184,13 @@ export type AskAnswerSourceResult = AskRemoteReceipt | string | undefined;
 export interface AskAnswerSource {
 	awaitAnswer(question: string, options: string[], signal?: AbortSignal): Promise<string | undefined>;
 	awaitAnswerRequest?(request: AskAnswerRequest, signal?: AbortSignal): Promise<AskAnswerSourceResult>;
+	/**
+	 * Whether this source's presentation surface also bridges durable workflow
+	 * gates for the session. Only sources that explicitly report a gate bridge
+	 * keep headless workflow-gate asks on the emitter; other interactive sources
+	 * keep their own answer path.
+	 */
+	bridgesWorkflowGates?(): boolean;
 }
 
 /** Session context for tool factories */
@@ -319,6 +326,19 @@ export interface ToolSession {
 	bashAllowedPrefixes?: string[];
 	/** Restriction policy for sessions that deliberately expose a narrow bash surface. */
 	bashRestrictionProfile?: BashRestrictionProfile;
+	/**
+	 * `find` leaves symlinks out of its results instead of classifying each one
+	 * by its target's metadata.
+	 */
+	findSkipsSymlinks?: boolean;
+	/**
+	 * Tools read no ignore file (`.gitignore`, `.ignore`, git excludes, the global
+	 * excludes file): recursive `find` and `search` walk as `gitignore: false`,
+	 * whatever the call asks, and `read` has no suffix-match fallback for a missing
+	 * path (that fallback walks the workspace applying them). A workspace ignore
+	 * file may be a symlink to anything, and the walker opens it before any path check.
+	 */
+	skipIgnoreFiles?: boolean;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */

@@ -141,7 +141,7 @@ If this raw bundled skill is loaded by GJC's native skill loader through `/skill
 
 ## Corrupt current-session state recovery
 
-When deep-interview detects its own current-session state is corrupt, tampered, unreadable, or stale on resume, run `gjc deep-interview clear --force` before reseeding or restarting. Scope the clear to the current session via `--session-id` or `GJC_SESSION_ID`; it clears only deep-interview state for that session and never clears other skills or sessions.
+When deep-interview detects its own current-session state is corrupt, tampered, unreadable, or stale on resume, preserve it for repair or start a new interview in a fresh session. Only on explicit user approval, run `gjc deep-interview clear --force` scoped to the current session via `--session-id` or `GJC_SESSION_ID`. Clearing leaves the interview inactive and does not permit same-session reseeding.
 
 ## Phase 0: Resolve Ambiguity Threshold (blocking prerequisite)
 
@@ -863,7 +863,7 @@ After the spec is written, mark it `pending approval` and present execution opti
 
 **Question:** "Your spec is ready (ambiguity: {score}%). How would you like to proceed?"
 
-The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-interview", kind: "execution" }`. Keep the recognized ultragoal option label so an explicit selection creates the user-origin pending approval record. Concrete `ask` input:
+The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-interview", kind: "execution" }`. Mark the ultragoal option with `"is_approval_option": true` (and no other option) so an explicit selection creates the user-origin pending approval record. The runtime replaces that option's label with its own fixed approval text naming the spec it executes; other labels may be written in the user's language and every option label must be distinct. Concrete `ask` input:
 
 ```json
 {
@@ -873,7 +873,7 @@ The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-int
     "workflowGate": { "stage": "deep-interview", "kind": "execution" },
     "options": [
       { "label": "Refine with ralplan consensus (Recommended — default for almost all specs)" },
-      { "label": "Execute with ultragoal (only when spec is already implementation-ready and really simple)" },
+      { "label": "Execute with ultragoal (only when spec is already implementation-ready and really simple)", "is_approval_option": true },
       { "label": "Continue research with autoresearch (research continuation, not execution)" },
       { "label": "Refine further" }
     ],

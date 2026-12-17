@@ -1,17 +1,22 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 // Subpath import keeps this module native-free for the gjc-state-gates shards:
 // the package barrel pulls procmgr/ptree → @gajae-code/natives.
 import * as logger from "@gajae-code/utils/logger";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import type { WorkflowHudSummary } from "../skill-state/active-state";
 import {
 	applyHandoffToActiveState,
 	CANONICAL_GJC_WORKFLOW_SKILLS,
 	type CanonicalGjcWorkflowSkill,
 	listActiveSkills,
+	projectionRecordDigest,
 	readVisibleSkillActiveState,
+	readVisibleSkillActiveStateWithStatus,
+	type SkillActiveEntry,
 	syncSkillActiveState,
 } from "../skill-state/active-state";
 import { initialPhaseForSkill } from "../skill-state/initial-phase";
@@ -43,12 +48,16 @@ import {
 	assertDeepInterviewStructuredResponseWithinLimit,
 	type DeepInterviewIntentManifest,
 	MAX_DEEP_INTERVIEW_STRUCTURED_RESPONSE_LENGTH,
+	matchesDeepInterviewIdentity,
 	mergeDeepInterviewEnvelope,
 	normalizeDeepInterviewEnvelope,
 } from "./deep-interview-state";
+import { captureRepositoryBinding, publicRepositoryBinding } from "./repository-binding";
 import {
+	activeEntryPath,
 	activeSnapshotPath,
 	auditPath,
+	encodeSessionSegment,
 	modeStatePath,
 	sessionPlansDir,
 	sessionSpecsDir,
@@ -85,17 +94,21 @@ import {
 	isPathIdentityWithin,
 	isSamePathIdentity,
 	physicalPathIdentity,
+	readActiveEntriesStrict,
 	readExistingStateForMutation,
 	readWorkflowTransactionJournal,
+	reserveWorkflowRunDirectory,
 	type StateWriterAuditContext,
 	softDelete,
 	updateWorkflowTransactionJournal,
 	type WorkflowEnvelopeIntegrityMismatch,
 	type WorkflowTransactionJournal,
 	withWorkflowStateLock,
+	workflowEnvelopeChecksumStatus,
 	writeArtifact,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "./state-writer";
+import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "./ultragoal-runtime";
 import {
 	anchorInputFileArgs,
 	assertSafePathComponent,
@@ -123,6 +136,12 @@ export interface StateCommandResult {
 const SKILL_ACTIVE_STATE_FILE = "skill-active-state.json";
 const KNOWN_MODES: readonly string[] = CANONICAL_GJC_WORKFLOW_SKILLS;
 
+/**
+ * Exit status of `gjc state clear` when a supplied precondition does not match;
+ * nothing was changed.
+ */
+export const STATE_CLEAR_PRECONDITION_FAILED_STATUS = 3;
+
 class StateCommandError extends CommandError {
 	constructor(exitStatus: number, message: string) {
 		super(exitStatus, message);
@@ -131,9 +150,19 @@ class StateCommandError extends CommandError {
 }
 
 const GRAPH_FORMATS = new Set(["ascii", "mermaid", "dot"]);
-function assertKnownFlags(classification: StateArgvClassification): void {
+function assertStateFlags(classification: StateArgvClassification): void {
 	const [unknownFlag] = classification.unknownFlags;
 	if (unknownFlag) throw new StateCommandError(2, `unknown gjc state flag: ${unknownFlag}`);
+	for (const name of CLEAR_PRECONDITION_FLAGS) {
+		const [flag, duplicate] = classification.flags.filter(flag => flag.name === name);
+		if (!flag) continue;
+		if (classification.effectiveAction !== "clear")
+			throw new StateCommandError(2, `${name} applies only to gjc state clear`);
+		if (duplicate) throw new StateCommandError(2, `${name} may only be specified once`);
+		const value = flag.value?.trim();
+		if (flag.malformed || !value || value.startsWith("-"))
+			throw new StateCommandError(2, `${name} requires a separate, non-empty value`);
+	}
 }
 
 function isKnownMode(mode: string): mode is CanonicalGjcWorkflowSkill {
@@ -146,8 +175,31 @@ function assertKnownMode(mode: string): asserts mode is CanonicalGjcWorkflowSkil
 	}
 }
 
-function assertNoFutureWorkflowEnvelope(value: unknown, skill: CanonicalGjcWorkflowSkill, surface: string): void {
+function assertScopedWorkflowEnvelope(
+	value: unknown,
+	skill: CanonicalGjcWorkflowSkill,
+	sessionId: string,
+	surface: string,
+): void {
 	if (!isPlainObject(value)) return;
+	if (skill === "deep-interview" && !matchesDeepInterviewIdentity(value, sessionId))
+		throw new StateCommandError(2, `${surface}: deep-interview state identity mismatch`);
+	assertSupportedWorkflowVersion(value, skill, surface);
+}
+
+function sessionIdsMayAliasByCase(a: string, b: string): boolean {
+	// Session directories are ASCII percent-encoded, so only case differences in
+	// the encoded segment can address the same directory on a case-insensitive
+	// filesystem. Raw Unicode normalization or case folding would falsely reject
+	// distinct paths such as NFC/NFD spellings or `ß` versus `SS`.
+	return encodeSessionSegment(a).toLowerCase() === encodeSessionSegment(b).toLowerCase();
+}
+
+function assertSupportedWorkflowVersion(
+	value: Record<string, unknown>,
+	skill: CanonicalGjcWorkflowSkill,
+	surface: string,
+): void {
 	try {
 		assertNotFutureWorkflowState(value, skill, surface);
 	} catch (error) {
@@ -468,6 +520,27 @@ function stateDirFor(cwd: string, sessionId: string): string {
 function modeStateFile(cwd: string, mode: string, sessionId: string): string {
 	return modeStatePath(cwd, sessionId, mode);
 }
+
+/** `modeStateDigest` of a mode state file that does not exist. */
+export const ABSENT_MODE_STATE_DIGEST = "absent";
+
+/**
+ * SHA-256 of a mode state file's bytes, including workflow runtime writes
+ * that do not stamp a state revision.
+ */
+export async function modeStateDigest(filePath: string): Promise<string> {
+	try {
+		return createHash("sha256")
+			.update(await fs.readFile(filePath))
+			.digest("hex");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return ABSENT_MODE_STATE_DIGEST;
+		throw error;
+	}
+}
+
+/** Clear guards: bind to the mode digest, optionally also to the live activation. */
+const CLEAR_PRECONDITION_FLAGS = ["--expect-activated-at", "--expect-state-sha256"] as const;
 
 function activeStateFile(cwd: string, sessionId: string): string {
 	return activeSnapshotPath(cwd, sessionId);
@@ -1257,6 +1330,9 @@ async function syncWorkflowSkillState(options: {
 	phase: string | undefined;
 	payload: Record<string, unknown>;
 	receipt?: WorkflowStateReceipt;
+	resetSourceRevision?: boolean;
+	requireRetirement?: boolean;
+	strict?: boolean;
 }): Promise<void> {
 	try {
 		await syncSkillActiveState({
@@ -1270,9 +1346,16 @@ async function syncWorkflowSkillState(options: {
 			source: "gjc-state-cli",
 			hud: buildHudForMode(options.mode, options.payload),
 			...(options.receipt ? { receipt: options.receipt } : {}),
-			sourceRevision: existingStateRevision(options.payload),
+			// Both callers hold the Ultragoal mode lock. Its entry has an independent counter.
+			...(options.mode !== "ultragoal" ? { sourceRevision: existingStateRevision(options.payload) } : {}),
+			...(options.mode === "ralplan" && typeof options.payload.ralplan_generation === "string"
+				? { ralplanGeneration: options.payload.ralplan_generation, ralplanModeLockHeld: true }
+				: {}),
+			...(options.resetSourceRevision ? { resetSourceRevision: true } : {}),
+			...(options.requireRetirement ? { requireRetirement: true } : {}),
 		});
-	} catch {
+	} catch (error) {
+		if (options.strict) throw error;
 		// HUD sync is best-effort and must not change command semantics.
 	}
 }
@@ -1297,6 +1380,10 @@ export async function reconcileWorkflowSkillState(options: {
 	phase: string;
 	payload: Record<string, unknown>;
 	sourceRevision?: number;
+	/** Exact plan bytes observed by native Ultragoal reconciliation while holding plan ownership. */
+	ultragoalPlanSha256?: string;
+	/** Mode-only inactive repair must confirm the plan is still absent under the mode lock. */
+	verifyUltragoalPlanAbsent?: () => Promise<boolean>;
 }): Promise<{ stateFile: string }> {
 	options = { ...options, cwd: await physicalPathIdentity(options.cwd) };
 	const { gjcSessionId: sessionId } = resolveGjcSessionForWrite(options.cwd, {
@@ -1310,26 +1397,177 @@ export async function reconcileWorkflowSkillState(options: {
 	);
 }
 
+export const ULTRAGOAL_PLAN_RECONCILE_COMMAND = "gjc ultragoal plan (reconcile)";
+
+export function ultragoalProjectionDigest(entry: SkillActiveEntry): string {
+	return createHash("sha256")
+		.update(JSON.stringify([entry.activated_at, entry.receipt?.mutation_id]))
+		.digest("hex");
+}
+
+export function isUltragoalPlanningAfterPlan(
+	state: Record<string, unknown>,
+	sessionId: string,
+	completedPlanSha256: string,
+): boolean {
+	if (
+		state.skill !== "ultragoal" ||
+		state.session_id !== sessionId ||
+		state.active !== true ||
+		state.current_phase !== "goal-planning" ||
+		state.ultragoal_planning_after_plan_sha256 !== completedPlanSha256 ||
+		workflowEnvelopeChecksumStatus(state) !== "match"
+	) {
+		return false;
+	}
+	const receipt = persistedWorkflowReceipt(state.receipt, "ultragoal");
+	if (!receipt) return false;
+	if (receipt.owner === "gjc-hook") {
+		return (
+			(receipt.command === "gjc-skill-invocation" || receipt.command === "gjc-skill-state-hook") &&
+			receipt.mutation_id.startsWith("ultragoal:activate:")
+		);
+	}
+	if (receipt.owner === "gjc-runtime") {
+		return (
+			receipt.command === "gjc ultragoal (reconcile)" &&
+			receipt.mutation_id === `ultragoal:reconcile:${receipt.mutated_at}`
+		);
+	}
+	if (receipt.owner !== "gjc-state-cli") return false;
+	if (receipt.command === "gjc state ultragoal write") {
+		return receipt.mutation_id === `ultragoal:${receipt.mutated_at}`;
+	}
+	const caller = state.handoff_from;
+	return (
+		typeof caller === "string" &&
+		state.handoff_at === receipt.mutated_at &&
+		receipt.command === `gjc state ${caller} handoff --to ultragoal` &&
+		receipt.mutation_id === `${caller}:handoff:ultragoal:${receipt.mutated_at}`
+	);
+}
+
+async function bindUltragoalModePlanning(
+	cwd: string,
+	sessionId: string,
+	state: Record<string, unknown>,
+	planBacked = false,
+): Promise<boolean> {
+	const planning = !planBacked && state.active === true && state.current_phase === "goal-planning";
+	if (planning) {
+		// Read the atomic file image under the mode lock, without taking the
+		// plan lock. A read failure must not publish an unbound planning mode.
+		bindUltragoalPlanningToCompletedPlan(state, await readUltragoalPlanSnapshot(cwd, sessionId));
+	} else {
+		delete state.ultragoal_planning_after_plan_sha256;
+	}
+	return planning;
+}
+
+function isLegacyUltragoalReconcile(receipt: WorkflowStateReceipt): boolean {
+	return (
+		receipt.owner === "gjc-runtime" &&
+		receipt.command === "gjc ultragoal (reconcile)" &&
+		receipt.verb === "reconcile" &&
+		receipt.mutation_id === `ultragoal:reconcile:${receipt.mutated_at}`
+	);
+}
+
+/** Legacy entries used the plan/ledger counter, not the mode revision. Match the
+ * older writer receipt instead, then recheck the full entry digest under lock. */
+async function legacyUltragoalPredecessor(
+	cwd: string,
+	sessionId: string,
+	mode: Record<string, unknown>,
+	receipt: WorkflowStateReceipt,
+): Promise<string | undefined> {
+	const revision = existingStateRevision(mode);
+	if (
+		!revision ||
+		!Number.isSafeInteger(revision) ||
+		revision < 2 ||
+		mode.session_id !== sessionId ||
+		!isLegacyUltragoalReconcile(receipt) ||
+		receipt.to_phase !== mode.current_phase ||
+		receipt.storage_path !== modeStateFile(cwd, "ultragoal", sessionId)
+	)
+		return;
+	const current = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, "ultragoal"));
+	if (current.kind !== "valid") return;
+	const entry = current.value;
+	const previous = persistedWorkflowReceipt(entry.receipt, "ultragoal");
+	const source = entry.source_state_revision;
+	const stamp = existingStateRevision(entry);
+	if (
+		entry.skill !== "ultragoal" ||
+		entry.session_id !== sessionId ||
+		entry.active !== true ||
+		!previous ||
+		!isLegacyUltragoalReconcile(previous) ||
+		previous.mutation_id === receipt.mutation_id ||
+		previous.storage_path !== receipt.storage_path ||
+		previous.to_phase !== entry.phase ||
+		typeof source !== "number" ||
+		!Number.isSafeInteger(source) ||
+		!stamp ||
+		!Number.isSafeInteger(stamp) ||
+		stamp < 1 ||
+		stamp > source ||
+		typeof entry.updated_at !== "string" ||
+		entry.activated_at !== entry.updated_at ||
+		!(
+			Date.parse(previous.mutated_at) <= Date.parse(entry.updated_at) &&
+			Date.parse(entry.updated_at) <= Date.parse(receipt.mutated_at)
+		)
+	)
+		return;
+	return projectionRecordDigest(entry);
+}
+
 async function reconcileWorkflowSkillStateUnlocked(
 	options: Parameters<typeof reconcileWorkflowSkillState>[0],
 	sessionId: string,
 ): Promise<{ stateFile: string }> {
 	const { cwd, mode, threadId, turnId, active, payload } = options;
 	const filePath = modeStateFile(cwd, mode, sessionId);
+	if (options.verifyUltragoalPlanAbsent) {
+		if (mode !== "ultragoal" || active || options.ultragoalPlanSha256) {
+			throw new StateCommandError(2, "absent-plan reconciliation requires inactive Ultragoal mode");
+		}
+		if (!(await options.verifyUltragoalPlanAbsent())) return { stateFile: filePath };
+	}
 	if (mode === "deep-interview") assertDeepInterviewStructuredResponseWithinLimit(payload);
 	const existingRead = await readExistingStateForMutation(filePath);
 	if (existingRead.kind === "valid")
-		assertNoFutureWorkflowEnvelope(existingRead.value, mode, `runtime reconciliation of ${mode}`);
-	assertNoFutureWorkflowEnvelope(payload, mode, `runtime reconciliation of ${mode}`);
+		assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `runtime reconciliation of ${mode}`);
+	assertScopedWorkflowEnvelope(payload, mode, sessionId, `runtime reconciliation of ${mode}`);
 	const existingPayload = existingRead.kind === "valid" ? migrateWorkflowState(existingRead.value, mode).state : {};
-	const nowIsoStr = nowIso();
-	const mutationId = `${mode}:reconcile:${nowIsoStr}`;
-
-	const trimmedPhase = options.phase.trim();
-	const manifestStates = new Set(getSkillManifest(mode).states.map(state => state.id));
-	if (!manifestStates.has(trimmedPhase)) {
-		throw new StateCommandError(2, `unknown ${mode} phase "${trimmedPhase}" for reconciliation`);
+	const ralplanClearFrom = mode === "ralplan" ? ralplanClearSourceDigest(existingPayload) : undefined;
+	const freshRalplan = ralplanClearFrom !== undefined && active;
+	const planSha256 = mode === "ultragoal" ? options.ultragoalPlanSha256 : undefined;
+	if (planSha256 && !active && options.phase === "complete") {
+		const retirement = existingPayload.ultragoal_retirement_from;
+		if (
+			(existingRead.kind === "valid" && isUltragoalPlanningAfterPlan(existingRead.value, sessionId, planSha256)) ||
+			(existingPayload.active === false && isPlainObject(retirement) && retirement.plan_sha256 === planSha256)
+		) {
+			// A completed plan can stay on disk through the next activation. Only
+			// its receipt-bound clear may finish an interrupted retirement. Check
+			// under the mode lock even if status prepared its payload before either.
+			return { stateFile: filePath };
+		}
 	}
+	const command = planSha256 ? ULTRAGOAL_PLAN_RECONCILE_COMMAND : `gjc ${mode} (reconcile)`;
+	const nowIsoStr = nowIso();
+	const mutationId = planSha256 ? `ultragoal:reconcile:${randomUUID()}` : `${mode}:reconcile:${nowIsoStr}`;
+
+	const requestedPhase = options.phase.trim();
+	const manifestStates = new Set(getSkillManifest(mode).states.map(state => state.id));
+	const keepRetiredRalplan = ralplanClearFrom !== undefined && !active;
+	if (!manifestStates.has(requestedPhase) && !(keepRetiredRalplan && requestedPhase === "complete")) {
+		throw new StateCommandError(2, `unknown ${mode} phase "${requestedPhase}" for reconciliation`);
+	}
+	const trimmedPhase = keepRetiredRalplan ? "complete" : requestedPhase;
 
 	const fromPhase =
 		typeof existingPayload.current_phase === "string" ? existingPayload.current_phase.trim() : undefined;
@@ -1337,7 +1575,7 @@ async function reconcileWorkflowSkillStateUnlocked(
 		cwd,
 		skill: mode,
 		owner: "gjc-runtime",
-		command: `gjc ${mode} (reconcile)`,
+		command,
 		sessionId,
 		nowIso: nowIsoStr,
 		mutationId,
@@ -1347,17 +1585,22 @@ async function reconcileWorkflowSkillStateUnlocked(
 	receipt.from_phase = fromPhase;
 	receipt.to_phase = trimmedPhase;
 
-	const merged =
-		mode === "deep-interview"
-			? // Enforce the deterministic ambiguity floor on every reconcile so a
-				// self-reported score can never undercut persisted contradiction evidence.
-				(applyAmbiguityFloorToEnvelope(mergeDeepInterviewEnvelope(existingPayload, payload)).envelope as Record<
-					string,
-					unknown
-				>)
-			: mergeWithNullDelete(existingPayload, payload);
-	assertNoFutureWorkflowEnvelope(merged, mode, `runtime reconciliation of ${mode}`);
-	assertHandoffLineageUnchanged(existingPayload, merged, "runtime reconciliation");
+	let merged: Record<string, unknown>;
+	if (freshRalplan) {
+		merged = mergeWithNullDelete({}, payload);
+	} else if (ralplanClearFrom !== undefined) {
+		merged = buildRalplanRetirementState(existingPayload, sessionId, ralplanClearFrom);
+	} else if (mode === "deep-interview") {
+		// A self-reported score can never undercut persisted contradiction evidence.
+		merged = applyAmbiguityFloorToEnvelope(mergeDeepInterviewEnvelope(existingPayload, payload)).envelope;
+	} else {
+		merged = mergeWithNullDelete(existingPayload, payload);
+	}
+	assertScopedWorkflowEnvelope(merged, mode, sessionId, `runtime reconciliation of ${mode}`);
+	if (freshRalplan) assertHandoffLineageUnchanged({}, merged, "runtime reconciliation");
+	else if (!keepRetiredRalplan) assertHandoffLineageUnchanged(existingPayload, merged, "runtime reconciliation");
+	if (mode === "ralplan" && !freshRalplan)
+		assertRalplanRunIdUnchanged(existingPayload, merged, "runtime reconciliation");
 	if (mode === "deep-interview") {
 		assertDeepInterviewEnvelopeInputLimits(merged);
 		assertDeepInterviewEvidenceUnchanged(existingPayload, merged, "runtime reconciliation");
@@ -1365,53 +1608,108 @@ async function reconcileWorkflowSkillStateUnlocked(
 	merged.skill = mode;
 	merged.current_phase = trimmedPhase;
 	merged.active = active;
+	const ultragoalPlanning =
+		mode === "ultragoal" && (await bindUltragoalModePlanning(cwd, sessionId, merged, Boolean(planSha256)));
 	if (mode === "deep-interview")
 		assertApprovedDeepInterviewLifecycleUnchanged(existingPayload, merged, "runtime reconciliation");
 	merged.version = WORKFLOW_STATE_VERSION;
-	merged.updated_at = nowIsoStr;
-	merged.receipt = receipt;
 	if (sessionId && typeof merged.session_id !== "string") merged.session_id = sessionId;
+	const ralplanGeneration = mode === "ralplan" && !keepRetiredRalplan ? randomUUID() : undefined;
+	if (ralplanGeneration) {
+		if (freshRalplan) await seedRalplanAfterRetirement(cwd, existingPayload, merged, ralplanGeneration);
+		merged.ralplan_generation = ralplanGeneration;
+		delete merged.ralplan_clear_from_sha256;
+	}
 
-	const validation = validateWorkflowStateEnvelope(mode, merged);
-	if (!validation.valid) throw new StateCommandError(2, validation.error ?? `invalid ${mode} state envelope`);
-
-	if (existingRead.kind === "corrupt") await fs.rm(filePath, { force: true });
-	const writeResult = await writeGuardedWorkflowEnvelopeAtomic(filePath, merged, {
-		cwd,
-		policy: "source",
-		lockHeld: true,
-		receipt: {
+	const verifiedPredecessor =
+		planSha256 && existingRead.kind === "valid" && workflowEnvelopeChecksumStatus(existingRead.value) === "match";
+	const priorReceipt =
+		verifiedPredecessor && isDeepStrictEqual(merged, existingRead.value)
+			? persistedWorkflowReceipt(existingRead.value.receipt, mode)
+			: undefined;
+	let sourceRevision = options.sourceRevision ?? existingStateRevision(merged);
+	if (!priorReceipt) {
+		// Only a plan-backed reconcile can attest to its immediate predecessor. An ordinary
+		// write (even one that keeps these fields) cannot carry this proof into a later refresh.
+		if (planSha256 && active && (existingRead.kind === "absent" || verifiedPredecessor)) {
+			const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId).catch(() => undefined);
+			const entry = listActiveSkills(read?.state).find(item => item.skill === "ultragoal");
+			if (read && (entry || read.status === "read" || read.status === "discarded" || read.status === "absent")) {
+				const canonical = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, mode));
+				merged.ultragoal_plan_reconcile_from = {
+					plan_sha256: planSha256,
+					state_sha256: await modeStateDigest(filePath),
+					projection_sha256: entry ? ultragoalProjectionDigest(entry) : null,
+					entry_sha256:
+						canonical.kind === "valid" &&
+						canonical.value.skill === mode &&
+						canonical.value.session_id === sessionId
+							? projectionRecordDigest(canonical.value)
+							: null,
+				};
+			} else {
+				delete merged.ultragoal_plan_reconcile_from;
+			}
+		} else if (mode === "ultragoal") {
+			delete merged.ultragoal_plan_reconcile_from;
+		}
+		merged.updated_at = nowIsoStr;
+		merged.receipt = receipt;
+		const validation = validateWorkflowStateEnvelope(mode, merged);
+		if (!validation.valid) throw new StateCommandError(2, validation.error ?? `invalid ${mode} state envelope`);
+		if (ralplanGeneration) await reserveRalplanModeRun(cwd, sessionId, existingPayload, merged);
+		if (existingRead.kind === "corrupt") await fs.rm(filePath, { force: true });
+		const writeResult = await writeGuardedWorkflowEnvelopeAtomic(filePath, merged, {
 			cwd,
-			skill: mode,
-			owner: "gjc-runtime",
-			command: `gjc ${mode} (reconcile)`,
-			sessionId,
-			nowIso: nowIsoStr,
-			mutationId,
-			verb: "reconcile",
-			forced: true,
-			fromPhase,
-			toPhase: trimmedPhase,
-		},
-		audit: {
-			category: "state",
-			verb: "reconcile",
-			owner: "gjc-runtime",
-			sessionId,
-			skill: mode,
-			mutationId,
-			forced: true,
-			fromPhase,
-			toPhase: trimmedPhase,
-		},
-	});
-	const sourceRevision = options.sourceRevision ?? writeResult.revision;
+			policy: "source",
+			lockHeld: true,
+			receipt: {
+				cwd,
+				skill: mode,
+				owner: "gjc-runtime",
+				command,
+				sessionId,
+				nowIso: nowIsoStr,
+				mutationId,
+				verb: "reconcile",
+				forced: true,
+				fromPhase,
+				toPhase: trimmedPhase,
+			},
+			audit: {
+				category: "state",
+				verb: "reconcile",
+				owner: "gjc-runtime",
+				sessionId,
+				skill: mode,
+				mutationId,
+				forced: true,
+				fromPhase,
+				toPhase: trimmedPhase,
+			},
+		});
+		sourceRevision = options.sourceRevision ?? writeResult.revision;
+	}
 
 	// Reconciliation drives the active-state/HUD update directly (not via the
 	// best-effort syncWorkflowSkillState wrapper) so a failed HUD/active-state write
 	// is surfaced to the caller and recorded as a reconcile failure, rather than
 	// silently leaving a stale chip behind a freshly reconciled mode-state.
-	await syncSkillActiveState({
+	const predecessor = merged.ultragoal_plan_reconcile_from;
+	let previousEntry: string | undefined;
+	if (priorReceipt && active && planSha256) {
+		if (priorReceipt.command === ULTRAGOAL_PLAN_RECONCILE_COMMAND) {
+			if (
+				isPlainObject(predecessor) &&
+				predecessor.plan_sha256 === planSha256 &&
+				typeof predecessor.entry_sha256 === "string"
+			)
+				previousEntry = predecessor.entry_sha256;
+		} else if (predecessor === undefined) {
+			previousEntry = await legacyUltragoalPredecessor(cwd, sessionId, merged, priorReceipt);
+		}
+	}
+	const projection = await syncSkillActiveState({
 		cwd,
 		skill: mode,
 		active,
@@ -1421,9 +1719,30 @@ async function reconcileWorkflowSkillStateUnlocked(
 		turnId,
 		source: "gjc-runtime-reconcile",
 		hud: buildHudForMode(mode, merged),
-		receipt,
-		sourceRevision,
+		receipt: priorReceipt ?? receipt,
+		...(priorReceipt && active
+			? {
+					repairProjection: {
+						allowMissing: true,
+						predecessorSha256: previousEntry,
+					},
+				}
+			: {}),
+		...(planSha256
+			? {
+					nowIso: (priorReceipt ?? receipt).mutated_at,
+					handoff_from: typeof merged.handoff_from === "string" ? merged.handoff_from : undefined,
+					handoff_at: typeof merged.handoff_at === "string" ? merged.handoff_at : undefined,
+				}
+			: {}),
+		// Plan and ledger revisions do not order hook or handoff entries. These Ultragoal
+		// reconciles own the mode lock, so let the entry writer advance its own counter.
+		...(planSha256 || ultragoalPlanning ? {} : { sourceRevision }),
+		...(ralplanGeneration ? { ralplanGeneration, ralplanModeLockHeld: true } : {}),
 	});
+	if (planSha256 && active && !priorReceipt && !projection?.written) {
+		throw new Error("the active Ultragoal plan projection was not published");
+	}
 	await touchStateActivityMarker(cwd, sessionId, filePath);
 	return { stateFile: filePath };
 }
@@ -1548,10 +1867,11 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 				);
 			}
 			if (existingRead.kind === "valid")
-				assertNoFutureWorkflowEnvelope(existingRead.value, mode, `generic state write for ${mode}`);
-			assertNoFutureWorkflowEnvelope(payload, mode, `generic state write for ${mode}`);
+				assertScopedWorkflowEnvelope(existingRead.value, mode, sessionId, `generic state write for ${mode}`);
+			assertScopedWorkflowEnvelope(payload, mode, sessionId, `generic state write for ${mode}`);
 			const existingPayload =
 				existingRead.kind === "valid" ? migrateWorkflowState(existingRead.value, mode).state : {};
+			const ralplanClearFrom = mode === "ralplan" ? ralplanClearSourceDigest(existingPayload) : undefined;
 			const nowIsoStr = nowIso();
 			const mutationId = `${mode}:${nowIsoStr}`;
 			const receipt = buildWorkflowStateReceipt({
@@ -1589,7 +1909,8 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 			} else if (hasFlag(args, "--replace")) {
 				merged = { ...payload };
 			} else {
-				merged = mergeWithNullDelete(existingPayload, payload);
+				const base = ralplanClearFrom === undefined ? existingPayload : { active: false };
+				merged = mergeWithNullDelete(base, payload);
 				// Flatten payload.state.* into the top-level envelope so downstream consumers
 				// see a single canonical structure with the receipt at top level.
 				if (payload.state && typeof payload.state === "object" && !Array.isArray(payload.state)) {
@@ -1597,29 +1918,31 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 					delete merged.state;
 				}
 			}
-			assertNoFutureWorkflowEnvelope(merged, mode, `generic state write for ${mode}`);
+			assertScopedWorkflowEnvelope(merged, mode, sessionId, `generic state write for ${mode}`);
 			const preDefaultValidation = validateWorkflowStateEnvelope(mode, merged);
 			if (!preDefaultValidation.valid) {
 				throw new StateCommandError(2, preDefaultValidation.error ?? `invalid ${mode} state envelope`);
 			}
-			assertHandoffLineageUnchanged(existingPayload, merged, "generic state write");
-			if (
-				mode === "ralplan" &&
-				typeof existingPayload.run_id === "string" &&
-				existingPayload.run_id.trim() !== "" &&
-				merged.run_id !== existingPayload.run_id
-			)
-				throw new StateCommandError(2, "Ralplan run identity cannot change through generic state write");
+			const freshRalplan = ralplanClearFrom !== undefined && merged.active !== false;
+			if (freshRalplan) {
+				assertHandoffLineageUnchanged({}, merged, "generic state write");
+			} else if (ralplanClearFrom !== undefined) {
+				merged = buildRalplanRetirementState(existingPayload, sessionId, ralplanClearFrom);
+			} else {
+				assertHandoffLineageUnchanged(existingPayload, merged, "generic state write");
+			}
+			if (mode === "ralplan" && !freshRalplan)
+				assertRalplanRunIdUnchanged(existingPayload, merged, "generic state write");
 			if (mode === "deep-interview") {
 				assertDeepInterviewEvidenceUnchanged(existingPayload, merged, "generic state write");
 			}
 			merged.skill = mode;
-			if (incomingPhase) {
+			if (incomingPhase && (ralplanClearFrom === undefined || freshRalplan)) {
 				merged.current_phase = incomingPhase;
 			} else if (typeof merged.current_phase !== "string" || !merged.current_phase.trim()) {
 				const retainedPhase =
 					typeof existingPayload.current_phase === "string" ? existingPayload.current_phase.trim() : "";
-				merged.current_phase = retainedPhase || initialPhaseForSkill(mode);
+				merged.current_phase = (!freshRalplan && retainedPhase) || initialPhaseForSkill(mode);
 			} else {
 				merged.current_phase = merged.current_phase.trim();
 			}
@@ -1630,9 +1953,10 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 				assertApprovedDeepInterviewLifecycleUnchanged(existingPayload, merged, "generic state write");
 			}
 			merged.version = WORKFLOW_STATE_VERSION;
-			const existingAdmissionMarker = isPlainObject(existingPayload.final_admission_phase_transition)
-				? existingPayload.final_admission_phase_transition
-				: undefined;
+			const existingAdmissionMarker =
+				ralplanClearFrom === undefined && isPlainObject(existingPayload.final_admission_phase_transition)
+					? existingPayload.final_admission_phase_transition
+					: undefined;
 			delete merged.final_admission_phase_transition;
 			if (
 				existingAdmissionMarker &&
@@ -1646,12 +1970,18 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 			merged.updated_at = nowIsoStr;
 			merged.receipt = receipt;
 			if (sessionId && typeof merged.session_id !== "string") merged.session_id = sessionId;
+			if (mode === "ralplan" && (ralplanClearFrom === undefined || freshRalplan)) {
+				const generation = randomUUID();
+				if (freshRalplan) await seedRalplanAfterRetirement(cwd, existingPayload, merged, generation);
+				merged.ralplan_generation = generation;
+				delete merged.ralplan_clear_from_sha256;
+			}
 
 			const fromPhase =
 				typeof existingPayload.current_phase === "string" ? existingPayload.current_phase.trim() : undefined;
 			const toPhase = merged.current_phase as string;
 			const manifestStates = new Set(getSkillManifest(mode).states.map(state => state.id));
-			if (!manifestStates.has(toPhase) && !forced) {
+			if (!manifestStates.has(toPhase) && !forced && (ralplanClearFrom === undefined || freshRalplan)) {
 				throw new StateCommandError(2, `unknown ${mode} phase "${toPhase}"; use --force to bypass`);
 			}
 			if (fromPhase && toPhase && isKnownWorkflowState(mode, fromPhase) && isKnownWorkflowState(mode, toPhase)) {
@@ -1695,6 +2025,10 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 
 			const validation = validateWorkflowStateEnvelope(mode, merged);
 			if (!validation.valid) throw new StateCommandError(2, validation.error ?? `invalid ${mode} state envelope`);
+			if (mode === "ralplan" && (ralplanClearFrom === undefined || freshRalplan)) {
+				await reserveRalplanModeRun(cwd, sessionId, existingPayload, merged);
+			}
+			if (mode === "ultragoal") await bindUltragoalModePlanning(cwd, sessionId, merged);
 
 			const {
 				warning: outOfBandWarning,
@@ -1751,7 +2085,178 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	);
 }
 
-async function handleClear(args: readonly string[], cwd: string): Promise<StateCommandResult> {
+/** Original mode digest recorded by a verified Ralplan clear, even if projection retirement was interrupted. */
+export function ralplanClearSourceDigest(state: Record<string, unknown>): string | undefined {
+	const digest = state.ralplan_clear_from_sha256;
+	return state.active === false &&
+		state.current_phase === "complete" &&
+		state.skill === "ralplan" &&
+		(isSha256(digest) || digest === ABSENT_MODE_STATE_DIGEST) &&
+		workflowEnvelopeChecksumStatus(state) === "match"
+		? digest
+		: undefined;
+}
+
+/** A pre-marker CLI clear kept the run payload but stamped an inactive, complete envelope. */
+async function hasLegacyRalplanClearReceipt(
+	state: Record<string, unknown>,
+	statePath: string,
+	activePath: string,
+	sessionId: string,
+): Promise<boolean> {
+	if (
+		state.active !== false ||
+		state.current_phase !== "complete" ||
+		state.skill !== "ralplan" ||
+		(state.session_id !== undefined && state.session_id !== sessionId) ||
+		state.ralplan_clear_from_sha256 !== undefined
+	) {
+		return false;
+	}
+	const receipt = persistedWorkflowReceipt(state.receipt, "ralplan");
+	const checksum = receipt?.content_sha256;
+	return (
+		receipt?.owner === "gjc-state-cli" &&
+		receipt.command === "gjc state ralplan clear" &&
+		receipt.mutated_at === state.updated_at &&
+		Number.isFinite(Date.parse(receipt.mutated_at)) &&
+		receipt.mutation_id === `ralplan:clear:${receipt.mutated_at}` &&
+		checksum?.algorithm === "sha256" &&
+		typeof checksum.computed_at === "string" &&
+		Number.isFinite(Date.parse(checksum.computed_at)) &&
+		workflowEnvelopeChecksumStatus(state) === "match" &&
+		(await isSamePathIdentity(receipt.storage_path, statePath)) &&
+		(await isSamePathIdentity(receipt.state_path, activePath)) &&
+		(await isSamePathIdentity(checksum.covered_path, statePath))
+	);
+}
+
+async function seedRalplanAfterRetirement(
+	cwd: string,
+	retired: Record<string, unknown>,
+	replacement: Record<string, unknown>,
+	runId: string,
+): Promise<void> {
+	if (
+		typeof retired.run_id === "string" &&
+		typeof replacement.run_id === "string" &&
+		replacement.run_id.trim() === retired.run_id.trim()
+	) {
+		throw new StateCommandError(2, "cannot reuse a retired Ralplan run ID");
+	}
+	// Allocate a new identity rather than selecting any pre-existing artifact directory.
+	replacement.run_id = runId;
+	replacement.repository_binding = publicRepositoryBinding(await captureRepositoryBinding(cwd, { displayPath: cwd }));
+}
+
+/** Claim the artifact directory before making its run ID visible in mode state. Hold the mode lock. */
+export async function reserveRalplanRunDirectory(
+	cwd: string,
+	sessionId: string,
+	runId: string,
+	allowExisting: boolean,
+): Promise<void> {
+	assertSafePathComponent(runId, "ralplan run-id");
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	if (!(await reserveWorkflowRunDirectory(runDir, allowExisting))) {
+		throw new StateCommandError(2, `cannot reselect historical Ralplan run ${runId}; use a fresh run ID`);
+	}
+}
+
+async function reserveRalplanModeRun(
+	cwd: string,
+	sessionId: string,
+	previous: Record<string, unknown>,
+	next: Record<string, unknown>,
+): Promise<void> {
+	const runId = next.run_id;
+	if (typeof runId !== "string" || !runId.trim()) return;
+	await reserveRalplanRunDirectory(cwd, sessionId, runId, runId === previous.run_id);
+}
+
+function assertRalplanRunIdUnchanged(
+	existing: Record<string, unknown>,
+	updated: Record<string, unknown>,
+	surface: string,
+): void {
+	const runId = existing.run_id;
+	if (typeof runId === "string" && runId.trim() !== "" && updated.run_id !== runId) {
+		throw new StateCommandError(2, `Ralplan run identity cannot change through ${surface}`);
+	}
+}
+
+function buildRalplanRetirementState(
+	existing: Record<string, unknown>,
+	sessionId: string,
+	clearFrom: string,
+): Record<string, unknown> {
+	// Retain only the authority needed to retire a matching projection and recognize historical artifact retries.
+	return {
+		skill: "ralplan",
+		version: WORKFLOW_STATE_VERSION,
+		session_id: sessionId,
+		active: false,
+		current_phase: "complete",
+		run_id: existing.run_id,
+		ralplan_generation: existing.ralplan_generation,
+		repository_binding: existing.repository_binding ?? existing.repositoryBinding,
+		ralplan_clear_from_sha256: clearFrom,
+	};
+}
+
+function discardUltragoalPlanProjection(state: Record<string, unknown>): void {
+	for (const key of [
+		"status",
+		"goals",
+		"counts",
+		"active_goal_id",
+		"ledger_path",
+		"brief_path",
+		"goals_path",
+		"gjc_objective",
+		"nudge_budget",
+		"nudge_count",
+		"nudge_remaining",
+		"nudge_goal_id",
+		"nudge_target_kind",
+		"latestLedgerEvent",
+		"ultragoal_plan_reconcile_from",
+	]) {
+		delete state[key];
+	}
+}
+
+async function handleClear(
+	args: readonly string[],
+	cwd: string,
+	ultragoal?: {
+		capturedStateSha256: string;
+		capturedProjectionSha256: string | null;
+		projectionSha256: string | null;
+		retire?: {
+			planSha256: string;
+			publish: (projection: SkillActiveEntry | null) => Promise<boolean | "projection-changed">;
+		};
+	},
+): Promise<StateCommandResult> {
+	const expectedActivatedAt = hasFlag(args, "--expect-activated-at")
+		? flagValue(args, "--expect-activated-at")?.trim()
+		: undefined;
+	if (hasFlag(args, "--expect-activated-at") && !expectedActivatedAt)
+		throw new StateCommandError(2, "--expect-activated-at requires the activation timestamp of the run to clear");
+	const expectedStateSha256 = hasFlag(args, "--expect-state-sha256")
+		? flagValue(args, "--expect-state-sha256")?.trim()
+		: undefined;
+	if (hasFlag(args, "--expect-state-sha256") && !expectedStateSha256)
+		throw new StateCommandError(
+			2,
+			`--expect-state-sha256 requires the SHA-256 of the mode state to clear, or ${ABSENT_MODE_STATE_DIGEST}`,
+		);
+	// Different runs can publish the same activation timestamp.
+	if (expectedActivatedAt && !expectedStateSha256)
+		throw new StateCommandError(2, "--expect-activated-at requires --expect-state-sha256");
+
+	const retireUltragoal = ultragoal?.retire;
 	const selectors = await resolveSelectors(args, cwd, "clear");
 	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
 	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
@@ -1763,6 +2268,15 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 
 	const filePath = modeStateFile(cwd, mode, sessionId);
 	const forced = hasFlag(args, "--force");
+	const absentProjection = ultragoal?.projectionSha256 === null;
+	if (
+		ultragoal &&
+		(mode !== "ultragoal" ||
+			!expectedStateSha256 ||
+			(absentProjection ? !!expectedActivatedAt || !retireUltragoal : !expectedActivatedAt))
+	) {
+		throw new StateCommandError(2, "retiring an Ultragoal run requires both clear preconditions");
+	}
 	return await withWorkflowStateLock(
 		filePath,
 		async () => {
@@ -1773,37 +2287,206 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 					`existing state for ${mode} is corrupt or tampered (${existingRead.error}); use --force to overwrite`,
 				);
 			}
-			if (existingRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingRead.value, mode, `clear ${mode}`);
-			const existing = existingRead.kind === "valid" ? existingRead.value : {};
+			let existing = existingRead.kind === "valid" ? existingRead.value : {};
+			if (forced && mode === "deep-interview" && !matchesDeepInterviewIdentity(existing, sessionId)) {
+				// A case-only difference can address the same session directory on case-insensitive filesystems.
+				const storedSessionId = typeof existing.session_id === "string" ? existing.session_id : undefined;
+				if (storedSessionId !== undefined && sessionIdsMayAliasByCase(storedSessionId, sessionId))
+					throw new StateCommandError(2, `clear ${mode}: deep-interview state identity mismatch`);
+				// Clear writes an inactive envelope. Never carry foreign interview data into it.
+				assertSupportedWorkflowVersion(existing, mode, `clear ${mode}`);
+				existing = { session_id: sessionId };
+			} else {
+				assertScopedWorkflowEnvelope(existing, mode, sessionId, `clear ${mode}`);
+			}
+			// An explicit, unguarded recovery can replace an unreadable mode. Never
+			// invent a source digest or relax a supplied precondition for --force.
+			const forceRecovery = mode === "ralplan" && forced && !expectedActivatedAt && !expectedStateSha256;
+			const actual =
+				expectedStateSha256 || (mode === "ralplan" && !(forceRecovery && existingRead.kind === "corrupt"))
+					? await modeStateDigest(filePath)
+					: undefined;
+			// A crashed clear may have committed the mode write without retiring its projection.
+			// Resume only the exact digest that clear recorded, never an arbitrary inactive state.
+			const ralplanClearFrom = mode === "ralplan" ? ralplanClearSourceDigest(existing) : undefined;
+			if (
+				expectedStateSha256 &&
+				actual !== expectedStateSha256 &&
+				(!expectedActivatedAt || ralplanClearFrom !== expectedStateSha256)
+			) {
+				throw new StateCommandError(
+					STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+					`the ${mode} mode state changed since it was read (sha256 ${actual}, expected ${expectedStateSha256}); left unchanged`,
+				);
+			}
+			let live: SkillActiveEntry | undefined;
+			if (absentProjection) {
+				const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+				if (
+					(await readExistingStateForMutation(activeEntryPath(cwd, sessionId, mode))).kind !== "absent" ||
+					existingRead.kind !== "valid" ||
+					existing.active !== true ||
+					workflowEnvelopeChecksumStatus(existing) !== "match" ||
+					read.status === "failed" ||
+					read.status === "recovered" ||
+					(read.status === "unresolved" && (!read.unresolvedSkills || read.unresolvedSkills.includes(mode))) ||
+					listActiveSkills(read.state).some(entry => entry.skill === mode)
+				) {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						"Cannot confirm an unprojected Ultragoal mode; left unchanged",
+					);
+				}
+			}
+			if (expectedActivatedAt) {
+				const read = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
+				if (read.status === "failed") {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						`the workflow state is unreadable, so the live ${mode} run cannot be confirmed; left unchanged`,
+					);
+				}
+				live = listActiveSkills(read.state).find(entry => entry.skill === mode);
+				if (live?.activated_at !== expectedActivatedAt) {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						live
+							? `the live ${mode} run was activated at ${live.activated_at || "an unknown time"}, not ${expectedActivatedAt}; left unchanged`
+							: `no live ${mode} run; nothing was cleared`,
+					);
+				}
+				// The display reader can merge noncanonical rows. Check the actual deletion target too.
+				const canonical = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, mode));
+				if (
+					canonical.kind !== "valid" ||
+					canonical.value.skill !== mode ||
+					canonical.value.session_id !== sessionId ||
+					canonical.value.active !== true ||
+					canonical.value.activated_at !== expectedActivatedAt ||
+					canonical.value.ralplan_generation !== live.ralplan_generation ||
+					(isPlainObject(canonical.value.receipt) ? canonical.value.receipt.mutation_id : undefined) !==
+						live.receipt?.mutation_id
+				) {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						`the canonical ${mode} projection changed; left unchanged`,
+					);
+				}
+				if (ultragoal && ultragoal.projectionSha256 !== ultragoalProjectionDigest(live)) {
+					throw new StateCommandError(
+						STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+						"the live ultragoal projection changed since it was read; left unchanged",
+					);
+				}
+				if (mode === "ralplan") {
+					const checksummedMode = workflowEnvelopeChecksumStatus(existing) === "match";
+					const legacyGeneration =
+						existing.ralplan_generation === undefined && live.ralplan_generation === undefined;
+					const generationMatches =
+						typeof existing.ralplan_generation === "string" &&
+						typeof live.ralplan_generation === "string" &&
+						existing.ralplan_generation === live.ralplan_generation;
+					const legacyModeStateProvesRun =
+						checksummedMode &&
+						existing.skill === "ralplan" &&
+						existing.session_id === sessionId &&
+						(ralplanClearFrom !== undefined || existing.active === true);
+					if (
+						(ralplanClearFrom === undefined && !checksummedMode) ||
+						(legacyGeneration ? !legacyModeStateProvesRun : !generationMatches)
+					) {
+						throw new StateCommandError(
+							STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+							"the live ralplan projection does not match the mode state generation; left unchanged",
+						);
+					}
+				}
+			}
 			const staleReason = await describeStaleClearState(cwd, sessionId, mode, existing);
-			if (staleReason && !forced) {
+			// A bound clear already identifies the run, so a terminal phase alone does not
+			// refuse it (for example, Ultragoal can remain live after a failed goal).
+			const bound = (expectedActivatedAt !== undefined || absentProjection) && expectedStateSha256 !== undefined;
+			if (staleReason && !forced && !bound) {
 				throw new StateCommandError(
 					2,
 					`existing state for ${mode} is stale (${staleReason}); use --force to clear`,
 				);
 			}
+			// Retire authoritative workflow state only after both clear preconditions pass.
+			const planRetired = await retireUltragoal?.publish(live ?? null);
+			if (planRetired === "projection-changed") {
+				throw new StateCommandError(
+					STATE_CLEAR_PRECONDITION_FAILED_STATUS,
+					"the live ultragoal projection does not match the retired plan; left unchanged",
+				);
+			}
 			const clearedAt = nowIso();
+			const clearSource = ralplanClearFrom ?? actual;
+			const clearedBase =
+				mode === "ralplan" && clearSource !== undefined
+					? buildRalplanRetirementState(existing, sessionId, clearSource)
+					: existing;
 			const cleared: Record<string, unknown> = {
 				skill: mode,
-				...existing,
+				...clearedBase,
 				active: false,
 				current_phase: "complete",
 				updated_at: clearedAt,
 				version: WORKFLOW_STATE_VERSION,
 			};
 			cleared.skill = mode;
+			if (planRetired) discardUltragoalPlanProjection(cleared);
+			if (mode === "ultragoal") {
+				if (!ultragoal && bound && live) {
+					// A bound manual clear may finish before an audit restart reaches
+					// the same run. Record exactly which mode and entry it cleared.
+					cleared.ultragoal_clear_from = {
+						state_sha256: actual,
+						projection_sha256: ultragoalProjectionDigest(live),
+					};
+				} else {
+					delete cleared.ultragoal_clear_from;
+				}
+			}
+			if (ultragoal) {
+				// If publication stops before removing the entry, recovery still needs
+				// both the captured source and the actual projection this clear matched.
+				cleared.session_id = sessionId;
+				cleared.ultragoal_retirement_from = {
+					...(retireUltragoal ? { plan_sha256: retireUltragoal.planSha256 } : {}),
+					state_sha256: ultragoal.capturedStateSha256,
+					captured_projection_sha256: ultragoal.capturedProjectionSha256,
+					projection_sha256: ultragoal.projectionSha256,
+				};
+			} else if (mode === "ultragoal") {
+				delete cleared.ultragoal_retirement_from;
+			}
 			const mutationId = `${mode}:clear:${clearedAt}`;
 			const receipt = buildWorkflowStateReceipt({
 				cwd,
 				skill: mode,
 				owner: "gjc-state-cli",
-				command: `gjc state ${mode} clear`,
+				command: ultragoal ? "gjc state ultragoal clear (retire)" : `gjc state ${mode} clear`,
 				sessionId,
 				nowIso: clearedAt,
 				mutationId,
 			});
 			cleared.receipt = receipt;
-			const { warning: outOfBandWarning, stamped } = await writeJsonAtomic(cwd, filePath, cleared, "clear", {
+			let reservationWarning: string | undefined;
+			if (mode === "ralplan") {
+				try {
+					await reserveRalplanModeRun(cwd, sessionId, existing, cleared);
+				} catch (error) {
+					if (!forceRecovery) throw error;
+					reservationWarning =
+						"Forced Ralplan recovery could not reserve the old run directory. Do not reuse its run ID.";
+				}
+			}
+			const {
+				warning: outOfBandWarning,
+				stamped,
+				revision: stampedRevision,
+			} = await writeJsonAtomic(cwd, filePath, cleared, "clear", {
 				sessionId,
 				skill: mode,
 				mutationId,
@@ -1813,18 +2496,44 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 				lockHeld: true,
 			});
 			const stampedReceipt = isPlainObject(stamped.receipt) ? stamped.receipt : {};
+			// Carry the lock-owned revision onto the payload this clear wrote. Clear owns
+			// retirement, so removal does not compare this mode counter with the entry's
+			// independently advanced projection counter; confirm the entry really retired.
+			cleared.state_revision = stampedRevision;
 
-			await syncWorkflowSkillState({
-				cwd,
-				mode,
-				sessionId,
-				threadId,
-				turnId,
-				active: false,
-				phase: "complete",
-				payload: cleared,
-			});
+			// An Ultragoal retirement that proved the projection absent must not remove a later entry.
+			if (!absentProjection) {
+				try {
+					await syncWorkflowSkillState({
+						cwd,
+						mode,
+						sessionId,
+						threadId,
+						turnId,
+						active: false,
+						phase: "complete",
+						payload: cleared,
+						// The mode state was just retired under its lock; the entry goes with it
+						// whatever its independently advanced projection revision.
+						resetSourceRevision: true,
+						requireRetirement: true,
+						strict: true,
+					});
+					const remainingEntries = await readActiveEntriesStrict(cwd, sessionId);
+					if (remainingEntries.some(entry => entry.skill === mode && entry.active !== false)) {
+						throw new Error(`active workflow entry for ${mode} remains after clear`);
+					}
+				} catch (error) {
+					if (error instanceof StateCommandError) throw error;
+					const message = sanitizeDisplayLine(error instanceof Error ? error.message : String(error));
+					throw new StateCommandError(
+						1,
+						`cleared ${mode} state but failed to retire the active workflow entry: ${message}`,
+					);
+				}
+			}
 			await touchStateActivityMarker(cwd, sessionId, filePath);
+			const warning = [outOfBandWarning, reservationWarning].filter(Boolean).join("\n");
 			return {
 				status: 0,
 				stdout: renderCliWriteReceipt({
@@ -1837,7 +2546,7 @@ async function handleClear(args: readonly string[], cwd: string): Promise<StateC
 					status: typeof stampedReceipt.status === "string" ? stampedReceipt.status : undefined,
 					content_sha256: stampedReceipt.content_sha256,
 				}),
-				...(outOfBandWarning ? { stderr: `${outOfBandWarning}\n` } : {}),
+				...(warning ? { stderr: `${warning}\n` } : {}),
 			};
 		},
 		{ cwd },
@@ -2155,18 +2864,45 @@ export async function executionApprovalLineage(
 	cwd = await physicalPathIdentity(cwd);
 	const current = await readExistingStateForMutation(modeStateFile(cwd, stage, sessionId));
 	if (current.kind !== "valid") throw new StateCommandError(2, "execution approval requires valid workflow state");
-	assertNoFutureWorkflowEnvelope(current.value, stage, "execution approval");
+	assertScopedWorkflowEnvelope(current.value, stage, sessionId, "execution approval");
 	if (await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, modeStateFile(cwd, stage, sessionId), stage))
 		throw new StateCommandError(2, "execution approval refuses tampered workflow state");
 	let interview = current.value;
 	if (stage === "ralplan") {
 		const upstream = current.value.handoff_from;
-		if (upstream && upstream !== "deep-interview")
+		if (upstream && upstream !== "deep-interview" && upstream !== "ultragoal")
 			throw new StateCommandError(2, "execution approval has unsupported upstream lineage");
+		// Backward handoff from ultragoal: validate ultragoal state and return ordinary lineage
+		if (upstream === "ultragoal") {
+			const ultragoalPath = modeStateFile(cwd, "ultragoal", sessionId);
+			const ultragoalRead = await readExistingStateForMutation(ultragoalPath);
+			if (ultragoalRead.kind !== "valid")
+				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+			assertScopedWorkflowEnvelope(ultragoalRead.value, "ultragoal", sessionId, "execution approval upstream");
+			if (await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, ultragoalPath, "ultragoal"))
+				throw new StateCommandError(2, "execution approval refuses tampered upstream state");
+			// For Ultragoal return validation, authenticate against the DIRECT ultragoal handoff_at,
+			// not a stale ancestor upstream_handoff_at preserved from earlier in the lineage chain
+			// (e.g., from DI->RP->UG->RP flow, use UG->RP handoff_at, not DI->RP upstream_handoff_at)
+			const expectedHandoffAt = current.value.handoff_at;
+
+			const matchesReturn =
+				ultragoalRead.value.active === false &&
+				ultragoalRead.value.current_phase === "handoff" &&
+				ultragoalRead.value.handoff_to === stage &&
+				ultragoalRead.value.handoff_at === expectedHandoffAt;
+			if (
+				typeof expectedHandoffAt !== "string" ||
+				!expectedHandoffAt.trim() ||
+				(!matchesReturn && !(await isPendingRalplanReentry(cwd, sessionId, current.value, ultragoalRead.value)))
+			)
+				throw new StateCommandError(2, "execution approval cannot authenticate Ultragoal approval lineage");
+			return "ordinary";
+		}
 		if (!(await hasCurrentDeepInterviewHandoff(cwd, sessionId, "ralplan", current.value))) return "ordinary";
 		const read = await readExistingStateForMutation(modeStateFile(cwd, "deep-interview", sessionId));
 		if (read.kind !== "valid") throw new StateCommandError(2, "execution approval upstream state is unavailable");
-		assertNoFutureWorkflowEnvelope(read.value, "deep-interview", "execution approval upstream");
+		assertScopedWorkflowEnvelope(read.value, "deep-interview", sessionId, "execution approval upstream");
 		if (
 			await warnAndAuditOutOfBandIfNeeded(
 				cwd,
@@ -2227,14 +2963,27 @@ export function nonCrystalExecutionApprovalRecordPath(
 	return path.join(sessionStateDir(cwd, sessionId), `${stage}-ordinary-execution-approval.json`);
 }
 
-async function nonCrystalApprovalPublication(cwd: string, sessionId: string, stage: ExecutionApprovalStage) {
+async function nonCrystalApprovalPublication(
+	cwd: string,
+	sessionId: string,
+	stage: ExecutionApprovalStage,
+	retryMutationId?: string,
+) {
 	if ((await executionApprovalLineage(cwd, sessionId, stage)) !== "ordinary")
 		throw new StateCommandError(2, "ordinary execution approval cannot authorize Crystal lineage");
 	const statePath = modeStateFile(cwd, stage, sessionId);
 	const read = await readExistingStateForMutation(statePath);
 	if (read.kind !== "valid") throw new StateCommandError(2, "execution approval state is unavailable");
 	const state = read.value;
-	if (state.active !== true || !["final", "handoff"].includes(String(state.current_phase)))
+	assertScopedWorkflowEnvelope(state, stage, sessionId, "execution approval publication");
+	const recoveringHandoff =
+		stage === "ralplan" &&
+		retryMutationId !== undefined &&
+		state.active === false &&
+		state.current_phase === "handoff" &&
+		state.handoff_to === "ultragoal" &&
+		persistedWorkflowReceipt(state.receipt, stage)?.mutation_id === retryMutationId;
+	if (!recoveringHandoff && (state.active !== true || !["final", "handoff"].includes(String(state.current_phase))))
 		throw new StateCommandError(2, "execution approval requires an active final publication");
 	if (stage === "ralplan") {
 		const final = await verifiedRalplanFinalEvidence(cwd, sessionId, state);
@@ -2288,6 +3037,7 @@ export async function captureExecutionApprovalPresentation(
 	const read = await readExistingStateForMutation(statePath);
 	if (read.kind !== "valid") throw new StateCommandError(2, "execution approval state is unavailable");
 	const envelope = read.value;
+	assertScopedWorkflowEnvelope(envelope, "deep-interview", sessionId, "execution approval publication");
 	if (stage === "ralplan") {
 		const ralplanRead = await readExistingStateForMutation(modeStateFile(cwd, "ralplan", sessionId));
 		if (ralplanRead.kind !== "valid")
@@ -2503,11 +3253,17 @@ async function assertNonCrystalApprovalCurrent(
 	sessionId: string,
 	stage: ExecutionApprovalStage,
 	status: "pending" | "consumed",
+	retryMutationId?: string,
 ) {
 	const record = await readNonCrystalApproval(cwd, sessionId, stage);
 	if (!record || record.status !== status || (status === "pending" && Date.parse(record.expires_at) <= Date.now()))
 		throw new StateCommandError(2, "ordinary execution approval is missing, expired or consumed");
-	const publication = await nonCrystalApprovalPublication(cwd, sessionId, stage);
+	const publication = await nonCrystalApprovalPublication(
+		cwd,
+		sessionId,
+		stage,
+		status === "consumed" ? retryMutationId : undefined,
+	);
 	// Alias-era records persisted absolute state and artifact paths under the
 	// invocation's symlink spelling. Authenticate both by physical identity.
 	if (
@@ -2519,7 +3275,7 @@ async function assertNonCrystalApprovalCurrent(
 	for (const key of ["artifact_sha256", "run_id"] as const)
 		if (record[key] !== publication[key])
 			throw new StateCommandError(2, "ordinary execution approval publication is stale");
-	if (record.state_revision !== publication.state_revision) {
+	if (retryMutationId !== undefined || record.state_revision !== publication.state_revision) {
 		const current = await readExistingStateForMutation(publication.state_path);
 		const sanctionedPhaseTransition =
 			stage === "ralplan" &&
@@ -2860,6 +3616,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 			const current = await readExistingStateForMutation(statePath);
 			if (current.kind !== "valid")
 				throw new StateCommandError(2, "deep-interview execution approval requires valid current state");
+			assertScopedWorkflowEnvelope(current.value, "deep-interview", options.sessionId, "execution approval");
 			const envelope = normalizeDeepInterviewEnvelope(current.value) as Record<string, unknown>;
 			const ralplanApproval =
 				options.approvalStage === "ralplan" &&
@@ -3987,10 +4744,39 @@ async function assertDeepInterviewExecutionLineage(
 		const upstreamRead = await readExistingStateForMutation(upstreamPath);
 		if (upstreamRead.kind !== "valid")
 			throw new StateCommandError(2, "execution handoff cannot authenticate Deep Interview approval lineage");
-		assertNoFutureWorkflowEnvelope(upstreamRead.value, upstream, `execution handoff upstream ${upstream}`);
+		assertScopedWorkflowEnvelope(upstreamRead.value, upstream, sessionId, `execution handoff upstream ${upstream}`);
 		const upstreamState = migrateWorkflowState(upstreamRead.value, upstream).state;
 		if (upstreamState.version !== WORKFLOW_STATE_VERSION)
 			throw new StateCommandError(2, "execution handoff requires current upstream workflow state version");
+		if (caller === "ralplan" && currentSkill === caller && upstream === "ultragoal") {
+			if (await isPendingRalplanReentry(cwd, sessionId, existingCaller, upstreamRead.value)) return;
+			// A completed return can retain the earlier RP→UG edge. Only the authenticated
+			// direct return belongs to the active plan; do not follow its historical reverse edge.
+			if (upstreamState.handoff_from === caller) {
+				const at = existingCaller.handoff_at;
+				if (
+					existingCaller.active !== true ||
+					existingCaller.handoff_from !== upstream ||
+					typeof at !== "string" ||
+					!at.trim() ||
+					upstreamState.active !== false ||
+					upstreamState.current_phase !== "handoff" ||
+					upstreamState.handoff_to !== caller ||
+					upstreamState.handoff_at !== at ||
+					!(await handoffReceiptMatches(
+						upstreamState.receipt,
+						upstream,
+						upstreamPath,
+						activeStateFile(cwd, sessionId),
+						`${upstream}:handoff:${caller}:${at}`,
+						at,
+					)) ||
+					(await warnAndAuditOutOfBandIfNeeded(cwd, sessionId, upstreamPath, upstream))
+				)
+					throw new StateCommandError(2, "execution handoff cannot authenticate Ultragoal return lineage");
+				return;
+			}
+		}
 		if (upstream === "ralplan" && !(await verifiedRalplanFinalEvidence(cwd, sessionId, upstreamState)))
 			throw new StateCommandError(2, "execution handoff cannot traverse a stuck or unverifiable Ralplan final");
 		if (upstream === "deep-interview") {
@@ -4104,6 +4890,52 @@ async function handoffJournalPathsMatch(
 	return new Set(recorded).size === 3 && expected.every(value => recorded.includes(value));
 }
 
+/**
+ * Normalize UG→RP backward handoff lineage by clearing the reverse edge.
+ * When Ultragoal returns to Ralplan, we must clear the previous handoff_from and
+ * upstream_handoff_at edges to prevent cycle detection errors on re-entry.
+ * This normalization applies at all three completion paths: exactRecovery,
+ * pending-callee recovery, and normal handoff.
+ */
+function normalizeUltragoalRalplanReturnLineage(state: Record<string, unknown>): Record<string, unknown> {
+	const normalized = { ...state };
+	delete normalized.handoff_from;
+	delete normalized.upstream_handoff_at;
+	return normalized;
+}
+
+// Ralplan still carries the return timestamp. Only the new Ultragoal receipt
+// identifies the interrupted forward transition, exactly as in recovery.
+async function isPendingRalplanReentry(
+	cwd: string,
+	sessionId: string,
+	ralplan: Record<string, unknown>,
+	ultragoal: Record<string, unknown>,
+): Promise<boolean> {
+	if (ralplan.active !== true || ralplan.handoff_from !== "ultragoal" || ultragoal.active !== true) return false;
+	const calleePath = modeStateFile(cwd, "ultragoal", sessionId);
+	const activePath = activeStateFile(cwd, sessionId);
+	const pending = await findPendingHandoffRecovery({
+		cwd,
+		sessionId,
+		caller: "ralplan",
+		callee: "ultragoal",
+		callerPath: modeStateFile(cwd, "ralplan", sessionId),
+		calleePath,
+		activePath,
+		calleeState: ultragoal,
+	});
+	if (!pending) return false;
+	return handoffReceiptMatches(
+		ultragoal.receipt,
+		"ultragoal",
+		calleePath,
+		activePath,
+		pending.mutationId,
+		pending.handoffAt,
+	);
+}
+
 async function findPendingHandoffRecovery(options: {
 	cwd: string;
 	sessionId: string;
@@ -4126,7 +4958,7 @@ async function findPendingHandoffRecovery(options: {
 		const journalPath = path.join(transactionsDir, name);
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(await fs.readFile(journalPath, "utf-8"));
+			parsed = JSON.parse(await Bun.file(journalPath).text());
 		} catch (error) {
 			throw new StateCommandError(
 				2,
@@ -4219,6 +5051,9 @@ async function syncHandoffRetryProjection(options: {
 				? { handoff_at: options.calleeState.handoff_at }
 				: { handoff_at: options.handoffAt }),
 			...(calleeReceipt ? { receipt: calleeReceipt } : {}),
+			...(options.callee === "ralplan" && typeof options.calleeState.ralplan_generation === "string"
+				? { ralplanGeneration: options.calleeState.ralplan_generation }
+				: {}),
 		},
 	});
 }
@@ -4352,15 +5187,16 @@ async function handleHandoffUnlocked(
 		);
 	}
 	const existingCaller = callerRead.kind === "valid" ? callerRead.value : {};
-	if (callerRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingCaller, caller, `handoff from ${caller}`);
+	if (callerRead.kind === "valid")
+		assertScopedWorkflowEnvelope(existingCaller, caller, sessionId, `handoff from ${caller}`);
 	if (
 		!forced &&
 		existingCaller.active !== true &&
 		!(existingCaller.current_phase === "handoff" && existingCaller.handoff_to === callee)
 	)
 		throw new StateCommandError(2, `gjc state ${caller} handoff: caller is not active`);
+	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 	if (caller === "deep-interview" && callee === "ultragoal") {
-		const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 		if ((!exactRecovery && existingCaller.active !== true) || existingCaller.current_phase !== "handoff")
 			throw new StateCommandError(2, "deep-interview execution handoff requires active handoff phase");
 		if (existingCaller.version !== WORKFLOW_STATE_VERSION)
@@ -4384,14 +5220,15 @@ async function handleHandoffUnlocked(
 	if (caller === "ralplan" && (await hasDurableRalplanPlanningStuck(cwd, sessionId, existingCaller)))
 		throw new StateCommandError(2, "planning-stuck Ralplan is terminal and cannot hand off");
 	let ralplanExecutionFinal: VerifiedRalplanFinalEvidence | undefined;
+	let requiresOrdinaryApproval = false;
 	if (caller === "ralplan" && callee === "ultragoal") {
 		ralplanExecutionFinal = await verifiedRalplanFinalEvidence(cwd, sessionId, existingCaller);
 		if (!ralplanExecutionFinal)
 			throw new StateCommandError(2, "Ralplan execution handoff requires non-stuck verified final plan evidence");
-		if (
+		requiresOrdinaryApproval =
 			(await executionApprovalLineage(cwd, sessionId, "ralplan")) === "ordinary" &&
-			!(await hasSanctionedRalplanFinalAdmission(cwd, sessionId, existingCaller))
-		)
+			!(await hasSanctionedRalplanFinalAdmission(cwd, sessionId, existingCaller));
+		if (requiresOrdinaryApproval && !exactRecovery)
 			await assertNonCrystalApprovalCurrent(cwd, sessionId, "ralplan", "consumed");
 	}
 	if (callee === "ultragoal" && caller !== "deep-interview")
@@ -4522,8 +5359,7 @@ async function handleHandoffUnlocked(
 	}
 	const calleeRead = await readExistingStateForMutation(calleePath);
 	if (calleeRead.kind === "valid")
-		assertNoFutureWorkflowEnvelope(calleeRead.value, workflowCallee, `handoff to ${workflowCallee}`);
-	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
+		assertScopedWorkflowEnvelope(calleeRead.value, workflowCallee, sessionId, `handoff to ${workflowCallee}`);
 	const callerReceiptForRetry = isPlainObject(existingCaller.receipt) ? existingCaller.receipt : undefined;
 	const retryMutationId =
 		callerReceiptForRetry && typeof callerReceiptForRetry.mutation_id === "string"
@@ -4631,6 +5467,31 @@ async function handleHandoffUnlocked(
 				throw new StateCommandError(2, "handoff recovery journal identity mismatch");
 		}
 		const retryCalleeState = calleeRead.value;
+		// Only the matching persisted pair may validate consumed consent against an inactive final.
+		if (requiresOrdinaryApproval) {
+			if (
+				retryCalleeState.active !== true ||
+				!(await handoffReceiptMatches(
+					retryCalleeState.receipt,
+					workflowCallee,
+					calleePath,
+					activePath,
+					retryMutationId,
+					retryAt,
+				))
+			)
+				throw new StateCommandError(2, "handoff retry cannot authenticate the persisted callee receipt");
+			await assertNonCrystalApprovalCurrent(cwd, sessionId, "ralplan", "consumed", retryMutationId);
+		}
+		// Apply return cleanup for backward handoff (UG->RP) to clear reverse edge,
+		// matching the main path logic to prevent cycle detection errors on re-entry.
+		const needsReturnCleanup =
+			caller === "ultragoal" &&
+			workflowCallee === "ralplan" &&
+			(Object.hasOwn(existingCaller, "handoff_from") || Object.hasOwn(existingCaller, "upstream_handoff_at"));
+		const normalizedExistingCaller = needsReturnCleanup
+			? normalizeUltragoalRalplanReturnLineage(existingCaller)
+			: existingCaller;
 		await syncHandoffRetryProjection({
 			cwd,
 			sessionId,
@@ -4638,12 +5499,50 @@ async function handleHandoffUnlocked(
 			callee: workflowCallee,
 			callerPath,
 			calleePath,
-			callerState: existingCaller,
+			callerState: normalizedExistingCaller,
 			calleeState: retryCalleeState,
 			threadId,
 			turnId,
 			handoffAt: retryAt,
 		});
+		// A canonical write advances the revision and appends an audit entry even on an exact retry.
+		if (needsReturnCleanup) {
+			const callerReceiptForWrite = isPlainObject(normalizedExistingCaller.receipt)
+				? normalizedExistingCaller.receipt
+				: undefined;
+			const mergedNormalizedCaller: Record<string, unknown> = {
+				...normalizedExistingCaller,
+				skill: caller,
+				version: WORKFLOW_STATE_VERSION,
+				active: normalizedExistingCaller.active,
+				current_phase: normalizedExistingCaller.current_phase,
+				handoff_to: normalizedExistingCaller.handoff_to,
+				handoff_at: retryAt,
+				updated_at: retryAt,
+				...(callerReceiptForWrite ? { receipt: callerReceiptForWrite } : {}),
+			};
+			await writeJsonAtomic(cwd, callerPath, mergedNormalizedCaller, "handoff", {
+				sessionId,
+				skill: caller,
+				mutationId: retryMutationId,
+				force: callerReceiptForRetry?.forced === true,
+				fromPhase: typeof existingCaller.current_phase === "string" ? existingCaller.current_phase : undefined,
+				toPhase:
+					typeof normalizedExistingCaller.current_phase === "string"
+						? normalizedExistingCaller.current_phase
+						: undefined,
+				lockHeld: options.callerLockHeld,
+			});
+			if (retryJournal && retryJournal.status === "pending") {
+				const journalSteps = new Set(
+					(retryJournal.steps ?? []).filter((step): step is string => typeof step === "string"),
+				);
+				if (!journalSteps.has("caller-mode-state")) {
+					journalSteps.add("caller-mode-state");
+					await updateWorkflowTransactionJournal(cwd, sessionId, retryMutationId, { steps: [...journalSteps] });
+				}
+			}
+		}
 		if (retryJournal?.status === "pending") {
 			const steps = new Set((retryJournal.steps ?? []).filter((step): step is string => typeof step === "string"));
 			steps.add("callee-mode-state");
@@ -4747,6 +5646,14 @@ async function handleHandoffUnlocked(
 			updated_at: handoffAt,
 			receipt: callerReceipt,
 		};
+		// Match the normal handoff's reverse-edge cleanup in both directions.
+		if (
+			(caller === "ultragoal" && workflowCallee === "ralplan") ||
+			(caller === "ralplan" && workflowCallee === "ultragoal" && recoveryCallerState.handoff_from === "ultragoal")
+		) {
+			delete recoveryCallerState.handoff_from;
+			delete recoveryCallerState.upstream_handoff_at;
+		}
 		const callerWrite = await writeJsonAtomic(cwd, callerPath, recoveryCallerState, "handoff", {
 			sessionId,
 			skill: caller,
@@ -4833,6 +5740,19 @@ async function handleHandoffUnlocked(
 	calleeReceipt.forced = forced;
 
 	const calleeInitial = initialPhaseForSkill(workflowCallee);
+	const retiredRalplan =
+		workflowCallee === "ralplan" &&
+		(ralplanClearSourceDigest(existingCallee) !== undefined ||
+			(await hasLegacyRalplanClearReceipt(existingCallee, calleePath, activePath, sessionId)));
+	if (
+		workflowCallee === "ralplan" &&
+		!retiredRalplan &&
+		existingCallee.active === false &&
+		existingCallee.current_phase === "complete" &&
+		existingCallee.run_id !== undefined
+	) {
+		throw new StateCommandError(2, "handoff cannot reuse an inactive complete Ralplan run without a verified clear");
+	}
 	const normalizedCallee =
 		workflowCallee === "deep-interview"
 			? (normalizeDeepInterviewEnvelope(migrateWorkflowState(existingCallee, workflowCallee).state) as Record<
@@ -4840,8 +5760,12 @@ async function handleHandoffUnlocked(
 					unknown
 				>)
 			: migrateWorkflowState(existingCallee, workflowCallee).state;
+	// When a workflow that was previously a caller (had handoff_from) is handed off to again,
+	// clear the old reverse edge so cycle detection works for re-entry. This handles both
+	// backward handoff and same-run re-entry scenarios (e.g., RP->UG->RP->UG).
 	const mergedCalleeState: Record<string, unknown> = {
-		...normalizedCallee,
+		// A verified clear ended that Ralplan run. Do not carry its state into a fresh handoff.
+		...(retiredRalplan ? {} : normalizedCallee),
 		skill: workflowCallee,
 		version: WORKFLOW_STATE_VERSION,
 		active: true,
@@ -4851,6 +5775,33 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: calleeReceipt,
 	};
+	const ralplanGeneration = workflowCallee === "ralplan" ? randomUUID() : undefined;
+	if (ralplanGeneration) {
+		mergedCalleeState.ralplan_generation = ralplanGeneration;
+		delete mergedCalleeState.ralplan_clear_from_sha256;
+		if (retiredRalplan) {
+			await seedRalplanAfterRetirement(cwd, existingCallee, mergedCalleeState, ralplanGeneration);
+			await reserveRalplanRunDirectory(cwd, sessionId, ralplanGeneration, false);
+		} else {
+			await reserveRalplanModeRun(cwd, sessionId, existingCallee, mergedCalleeState);
+		}
+	}
+	if (workflowCallee === "ultragoal") {
+		// Retirement takes the plan lock before this mode lock. Read the atomic
+		// marker without taking the plan lock: the mode clear may not have landed yet.
+		const plan = await readUltragoalPlanSnapshot(cwd, sessionId);
+		bindUltragoalPlanningToCompletedPlan(mergedCalleeState, plan);
+		const retiredClear = existingCallee.ultragoal_retirement_from !== undefined;
+		const archivedPlan = plan?.plan.supersededPlanSha256;
+		if (retiredClear || archivedPlan) {
+			// A new handoff does not adopt the archive or its interrupted-clear authority.
+			discardUltragoalPlanProjection(mergedCalleeState);
+			delete mergedCalleeState.ultragoal_retirement_from;
+		}
+	}
+	// Explicitly clear handoff_from and upstream_handoff_at from previous caller state
+	// to prevent cycle detection errors on same-run re-entry
+	delete mergedCalleeState.upstream_handoff_at;
 	if (sessionId && typeof mergedCalleeState.session_id !== "string") {
 		mergedCalleeState.session_id = sessionId;
 	}
@@ -4880,6 +5831,24 @@ async function handleHandoffUnlocked(
 		updated_at: handoffAt,
 		receipt: callerReceipt,
 	};
+	// Clear reverse edge for backward handoff (ultragoal->ralplan) to prevent cycle detection.
+	// For forward handoffs (e.g., DI->RP->UG), preserve lineage UNLESS the caller previously
+	// returned from a handoff (has stale handoff_from). Same-run re-entry after return
+	// (e.g., RP->UG->RP->UG) must clear the stale return edge to avoid cycle validation errors.
+	if (caller === "ultragoal" && workflowCallee === "ralplan") {
+		delete mergedCallerState.handoff_from;
+		delete mergedCallerState.upstream_handoff_at;
+	} else if (
+		caller === "ralplan" &&
+		workflowCallee === "ultragoal" &&
+		mergedCallerState.handoff_from === "ultragoal"
+	) {
+		// When RP handoffs to UG after returning from UG, clear the stale return edge.
+		// This prevents cycle detection during same-run re-entry scenarios.
+		// Only clear if the reverse edge is specifically from ultragoal (not from DI or other sources).
+		delete mergedCallerState.handoff_from;
+		delete mergedCallerState.upstream_handoff_at;
+	}
 
 	await beginWorkflowTransactionJournal({
 		cwd,
@@ -4962,6 +5931,7 @@ async function handleHandoffUnlocked(
 			handoff_from: caller,
 			handoff_at: handoffAt,
 			receipt: calleeReceipt,
+			ralplanGeneration,
 		},
 	});
 	await updateWorkflowTransactionJournal(cwd, sessionId, mutationId, {
@@ -5244,6 +6214,7 @@ async function handleApproveExecutionRecordLocked(
 	const current = await readExistingStateForMutation(statePath);
 	if (current.kind !== "valid")
 		throw new StateCommandError(2, "approve-execution requires valid active deep-interview state");
+	assertScopedWorkflowEnvelope(current.value, "deep-interview", selectors.gjcSessionId, "approve-execution");
 	const envelope = normalizeDeepInterviewEnvelope(current.value) as Record<string, unknown>;
 	if (envelope.version !== WORKFLOW_STATE_VERSION)
 		throw new StateCommandError(2, "approve-execution requires current deep-interview state version");
@@ -5909,7 +6880,8 @@ async function handleMigrate(args: readonly string[], cwd: string): Promise<Stat
 		throw new StateCommandError(2, `${mismatchWarning}; use --force to migrate tampered mode-state`);
 	}
 	const existingRead = await readExistingStateForMutation(filePath);
-	if (existingRead.kind === "valid") assertNoFutureWorkflowEnvelope(existingRead.value, mode, `migration of ${mode}`);
+	if (existingRead.kind === "valid")
+		assertScopedWorkflowEnvelope(existingRead.value, mode, selectors.gjcSessionId, `migration of ${mode}`);
 	const result = await migrateAndPersistLegacyState({
 		cwd,
 		skill: mode,
@@ -5923,21 +6895,25 @@ async function handleMigrate(args: readonly string[], cwd: string): Promise<Stat
 	};
 }
 
-export async function runNativeStateCommand(args: string[], cwd = process.cwd()): Promise<StateCommandResult> {
+export async function runNativeStateCommand(
+	args: string[],
+	cwd = process.cwd(),
+	options: { ultragoalClear?: Parameters<typeof handleClear>[2] } = {},
+): Promise<StateCommandResult> {
 	try {
 		// `--input @file` resolves against the cwd as spelled; only workflow state
 		// identity uses the canonical physical root (#7562).
 		args = anchorInputFileArgs(args, path.resolve(cwd));
-		cwd = await physicalPathIdentity(cwd);
 		const parsed = classifyStateArgv(args);
-		assertKnownFlags(parsed);
+		assertStateFlags(parsed);
+		cwd = await physicalPathIdentity(cwd);
 		switch (parsed.effectiveAction) {
 			case "read":
 				return await handleRead(args, cwd);
 			case "write":
 				return await handleWrite(args, cwd);
 			case "clear":
-				return await handleClear(args, cwd);
+				return await handleClear(args, cwd, options.ultragoalClear);
 			case "contract":
 				return await handleContract(args, cwd);
 			case "approve-execution":

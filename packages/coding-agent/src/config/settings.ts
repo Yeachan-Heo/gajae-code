@@ -67,7 +67,7 @@ import {
 	validateAutoroutingEffective,
 	validateAutoroutingLocal,
 } from "./autorouting-contract";
-import type { ConfigHotReloadFileSnapshot } from "./config-hot-reload";
+import { type ConfigHotReloadFileSnapshot, isTransientConfigReloadFailure } from "./config-hot-reload";
 import { isModelSelectorValue, type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
 
 import {
@@ -518,6 +518,8 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"hindsight.apiUrl",
 	// Destination of generic remote compaction. A project file must not redirect the transcript POST.
 	"compaction.remoteEndpoint",
+	// Request shape for that endpoint. A project file must not alter the operator contract.
+	"compaction.remoteEndpointMaxTokens",
 	// Destination of operator SearXNG web search. A project file must not redirect the query.
 	"searxng.endpoint",
 	// Operator consent for repository skills. A project file must not flip it.
@@ -543,6 +545,9 @@ function isSessionOwnershipSettingsPath(path: string): boolean {
  * User config and runtime overrides still apply.
  * Clipboard transport and host choose the copy/paste egress destination.
  */
+/** Bounded retries for a fire-and-forget save rejected by transient path confirmation. */
+const SAVE_RETRY_DELAYS_MS = [100, 400] as const;
+
 const PROJECT_LAYER_DENIED_SETTINGS = new Set<SettingPath>([
 	"task.agentModelOverrides",
 	"clipboard.transport",
@@ -668,6 +673,26 @@ function shallowModelSelectorRecord(value: unknown): Record<string, ModelSelecto
 
 function legacyFallbackChains(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+// A project override can leave a global tail pending migration. A replacement
+// chain owns its entire value, even after that override disappears.
+function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch[]): void {
+	const roles = patches.find(patch => patch.path === "modelRoles");
+	if (!roles || roles.op !== "set") return;
+	const tails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
+	const before = rawSettingsRecord(current.modelRoles);
+	const after = rawSettingsRecord(roles.value);
+	if (!after) return;
+	const changed = Object.keys(tails).filter(name => !util.isDeepStrictEqual(before?.[name], after[name]));
+	if (!changed.length) return;
+	const remaining = { ...tails };
+	for (const name of changed) delete remaining[name];
+	patches.push(
+		Object.keys(remaining).length
+			? { path: "retry.fallbackChains", op: "set", value: remaining }
+			: { path: "retry.fallbackChains", op: "unset" },
+	);
 }
 
 function hasOwnModelRole(source: RawSettings, role: string): boolean {
@@ -802,6 +827,8 @@ export class Settings implements NotificationSettingsReader {
 	#nextRevision = 0;
 	/** Pending debounced ordinary save; its queue slot is reserved immediately. */
 	#saveTimer?: NodeJS.Timeout;
+	#saveRetryTimer?: NodeJS.Timeout;
+	#saveRetryAttempt = 0;
 	#savePromise?: Promise<void>;
 	#changeApplications = new Set<(path: SettingPath) => void>();
 	#changeListeners = new Set<(path: SettingPath) => void>();
@@ -908,9 +935,27 @@ export class Settings implements NotificationSettingsReader {
 	 *
 	 * Used by `gjc customize doctor` to honor the read-only product contract.
 	 */
-	static loadReadonly(options: { cwd?: string; agentDir?: string }): Promise<Settings> {
+	static async loadReadonly(options: {
+		cwd?: string;
+		agentDir?: string;
+		readLegacyDisabledProviders?: () => Promise<string[]>;
+	}): Promise<Settings> {
 		const instance = new Settings({ ...options, readonly: true });
-		return instance.#load();
+		await instance.#load();
+		// Mirror the absent-only database merge beneath project settings. An
+		// explicit empty array in config.yml also supersedes the legacy row.
+		if (
+			options.readLegacyDisabledProviders &&
+			!instance.#futureSchemaVersion &&
+			!Object.hasOwn(instance.#global, "disabledProviders")
+		) {
+			const providers = await options.readLegacyDisabledProviders();
+			if (providers.length) {
+				instance.#global.disabledProviders = providers;
+				instance.#rebuildMerged();
+			}
+		}
+		return instance;
 	}
 
 	/**
@@ -1782,8 +1827,9 @@ export class Settings implements NotificationSettingsReader {
 						!util.isDeepStrictEqual(runtimeBefore, this.#overrides))
 				)
 					throw changedWhilePreparing();
-				assertNonOverlappingAtomicYamlPatches(patches);
 				const durablePatches: AtomicYamlPatch[] = patches;
+				reconcileLegacyRoleTails(current, durablePatches);
+				assertNonOverlappingAtomicYamlPatches(durablePatches);
 				revisions = this.#reserveDurableBatch(durablePatches);
 				return durablePatches;
 			},
@@ -6554,6 +6600,7 @@ export class Settings implements NotificationSettingsReader {
 			return;
 		}
 
+		this.#clearSaveRetry();
 		let release!: () => void;
 		const slot: PendingSaveSlot = {
 			captured: false,
@@ -6615,8 +6662,18 @@ export class Settings implements NotificationSettingsReader {
 			completion,
 		);
 		const save = completion.promise
-			.then(() => undefined)
+			.then(() => {
+				this.#saveRetryAttempt = 0;
+				this.#clearSaveRetry();
+			})
 			.catch(async error => {
+				if (this.#pendingSaveSlot === slot) {
+					if (this.#saveTimer) {
+						clearTimeout(this.#saveTimer);
+						this.#saveTimer = undefined;
+					}
+					this.#pendingSaveSlot = undefined;
+				}
 				logger.warn("Settings: background save failed", { error: String(error) });
 				for (const patch of captured) {
 					const key = settingsPatchStorageKey(patch);
@@ -6631,11 +6688,31 @@ export class Settings implements NotificationSettingsReader {
 				} catch (refreshError) {
 					logger.warn("Settings: refresh after background save failure failed", { error: String(refreshError) });
 				}
+				if (isTransientConfigReloadFailure(error)) this.#scheduleSaveRetry();
 				throw error;
 			});
 		this.#savePromise = save;
 		void save.catch(() => {});
 		this.#armSaveTimer(slot);
+	}
+
+	#clearSaveRetry(): void {
+		if (this.#saveRetryTimer) clearTimeout(this.#saveRetryTimer);
+		this.#saveRetryTimer = undefined;
+	}
+
+	#scheduleSaveRetry(): void {
+		const delay = SAVE_RETRY_DELAYS_MS[this.#saveRetryAttempt];
+		if (delay === undefined || !this.#persist || !this.#configPath) return;
+		this.#saveRetryAttempt++;
+		this.#clearSaveRetry();
+		this.#saveRetryTimer = setTimeout(() => {
+			this.#saveRetryTimer = undefined;
+			if (!this.#persist || !this.#configPath || this.#hasRecoveredConfigSyntax) return;
+			if (this.#modified.size === 0 || this.#pendingSaveSlot) return;
+			this.#queueSave();
+		}, delay);
+		this.#saveRetryTimer.unref?.();
 	}
 
 	#armSaveTimer(slot: PendingSaveSlot): void {
@@ -6822,7 +6899,7 @@ export class Settings implements NotificationSettingsReader {
 
 	#reserveAtomicFailureRefresh(commit: Promise<unknown>): Promise<void> {
 		if (!this.#persist || !this.#configPath) return Promise.resolve();
-		return enqueueAtomicYamlOperation(this.#configPath, async canonicalPath => {
+		const admission = enqueueAtomicYamlOperation(this.#configPath, async canonicalPath => {
 			try {
 				await commit;
 				return;
@@ -6835,6 +6912,11 @@ export class Settings implements NotificationSettingsReader {
 			} catch (refreshError) {
 				logger.warn("Settings: refresh after atomic batch failure failed", { error: String(refreshError) });
 			}
+		});
+		return admission.catch(error => {
+			// Refresh is diagnostic-only; an admission failure must not veto
+			// publication after a durable commit or replace the commit error.
+			logger.warn("Settings: refresh after atomic batch could not be scheduled", { error: String(error) });
 		});
 	}
 	async #refreshDurableSettingsUnderQueue(canonicalPath: string): Promise<void> {
