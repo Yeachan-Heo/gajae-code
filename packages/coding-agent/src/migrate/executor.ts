@@ -13,6 +13,13 @@ import * as path from "node:path";
 import { exactReplacePath, type NativeExactFileIdentity } from "@gajae-code/natives";
 import { getTrustedHomeDir } from "@gajae-code/utils";
 import { upsertMCPServer } from "../runtime-mcp/config-writer";
+import {
+	type AgentTransactionMarker,
+	cleanupRetainedAgentTransaction,
+	removeAgentTransactionMarker,
+	restoreRetainedAgentPredecessor,
+	writeAgentTransactionMarker,
+} from "./agent-transaction";
 import { copyExtendedAttributes } from "./fs-metadata";
 import type { MigrateAction } from "./types";
 
@@ -70,6 +77,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 		}
 		if (expectedContent !== undefined) {
 			const expectedHash = nodeCrypto.createHash("sha256").update(expectedContent).digest("hex");
+			await cleanupRetainedAgentTransaction(destination);
 			const [sourceIdentity, destinationIdentity] = await Promise.all([
 				captureExactFileIdentity(tempFile, "staged agent replacement"),
 				captureExactFileIdentity(destination, "agent destination"),
@@ -77,27 +85,48 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 			if (destinationIdentity.sha256 !== expectedHash) {
 				throw new Error("agent destination changed after planning; rerun migration");
 			}
-			// Identity-checked atomic exchange: an edit after the snapshot above makes
-			// the native exchange reject instead of overwriting the newer document.
-			const replaced = exactReplacePath(tempFile, destination, sourceIdentity, destinationIdentity);
-			if (!replaced.ok) {
-				if (
-					replaced.detachedPath ||
-					replaced.retainedSuccessorPath ||
-					replaced.retainedPlaceholderPath ||
-					replaced.retainedUnknownPath
-				) {
-					preserveTemp = true;
+			const marker: AgentTransactionMarker = {
+				version: 1,
+				destination: path.basename(destination),
+				destinationDev: destinationIdentity.dev.toString(),
+				destinationIno: destinationIdentity.ino.toString(),
+				destinationSha256: expectedHash,
+				sourceDev: sourceIdentity.dev.toString(),
+				sourceIno: sourceIdentity.ino.toString(),
+				sourceSha256: nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex"),
+				stagedName: path.basename(tempFile),
+			};
+			let markerWritten = false;
+			let keepMarker = false;
+			let markerPath: string | undefined;
+			try {
+				markerPath = await writeAgentTransactionMarker(destination, marker);
+				markerWritten = true;
+				// Identity-checked atomic exchange: an edit after the snapshot above makes
+				// the native exchange reject instead of overwriting the newer document.
+				const replaced = exactReplacePath(tempFile, destination, sourceIdentity, destinationIdentity);
+				if (!replaced.ok) {
+					if (
+						replaced.detachedPath ||
+						replaced.retainedSuccessorPath ||
+						replaced.retainedPlaceholderPath ||
+						replaced.retainedUnknownPath
+					) {
+						preserveTemp = true;
+						keepMarker = true;
+					}
+					if (replaced.code === "identity_mismatch") {
+						throw new Error("agent destination changed during repair; rerun migration");
+					}
+					if (replaced.code === "atomic_unavailable") {
+						throw new Error(
+							"conditional agent replacement is unavailable; restore the existing document or use --force",
+						);
+					}
+					throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
 				}
-				if (replaced.code === "identity_mismatch") {
-					throw new Error("agent destination changed during repair; rerun migration");
-				}
-				if (replaced.code === "atomic_unavailable") {
-					throw new Error(
-						"conditional agent replacement is unavailable; restore the existing document or use --force",
-					);
-				}
-				throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
+			} finally {
+				if (markerWritten && !keepMarker && markerPath) await removeAgentTransactionMarker(markerPath);
 			}
 		} else {
 			const current = await fs.lstat(destination);
@@ -359,16 +388,29 @@ export async function executeActions(
 	const out: MigrateAction[] = [];
 	for (const action of actions) {
 		const reconcileDirectory =
-			action.type === "agent" && action.operation === "skip" && action.agent?.syncDirectory && action.destination;
+			action.type === "agent" &&
+			action.operation === "skip" &&
+			action.destination &&
+			action.agent &&
+			(action.agent.syncDirectory || action.agent.recoverRetained || action.agent.cleanupRetained);
 		if (action.operation !== "create" && action.operation !== "update" && !reconcileDirectory) {
 			out.push(action);
 			continue;
 		}
 		try {
 			if (reconcileDirectory) {
-				if (process.platform !== "win32") {
+				if (action.type === "agent" && action.destination && action.agent?.recoverRetained) {
+					await restoreRetainedAgentPredecessor(
+						action.destination,
+						action.agent.expectedContent ?? action.agent.content,
+						action.agent.recoverRetained,
+					);
+				} else if (action.type === "agent" && action.destination && action.agent?.cleanupRetained) {
+					await cleanupRetainedAgentTransaction(action.destination);
+				}
+				if (action.agent?.syncDirectory && process.platform !== "win32") {
 					const directory = await fs.open(
-						path.dirname(reconcileDirectory),
+						path.dirname(action.destination as string),
 						fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
 					);
 					try {
@@ -410,6 +452,15 @@ export async function executeActions(
 				await writeHookModuleNoFollow(action.destination, action.hook.content, action.operation === "create");
 				out.push(action);
 			} else if (action.type === "agent" && action.agent && action.destination) {
+				if (action.agent.recoverRetained) {
+					await restoreRetainedAgentPredecessor(
+						action.destination,
+						action.agent.expectedContent ?? action.agent.content,
+						action.agent.recoverRetained,
+					);
+				} else if (action.agent.cleanupRetained) {
+					await cleanupRetainedAgentTransaction(action.destination);
+				}
 				await writeAgentFileNoFollow(
 					action.destination,
 					action.agent.content,

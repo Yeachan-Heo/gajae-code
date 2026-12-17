@@ -6,6 +6,7 @@
  * `.gjc/plans/ralplan/` for the full taxonomy and force/collision semantics.
  */
 import type { MCPServerConfig } from "../runtime-mcp/types";
+import type { RetainedAgentRecovery } from "./agent-transaction";
 
 /** Supported migration sources. */
 export type MigrateSource = "claude-code" | "codex" | "opencode";
@@ -181,6 +182,10 @@ export interface MigrateAction {
 		expectedContent?: string;
 		/** Retry the directory durability barrier even when identity is already repaired. */
 		syncDirectory?: boolean;
+		/** Restore a verified retained predecessor before applying this action. */
+		recoverRetained?: RetainedAgentRecovery;
+		/** Remove a completed or aborted transaction marker and its retained files. */
+		cleanupRetained?: boolean;
 	};
 	hook?: { content: string };
 	instruction?: { content: string };

@@ -1,0 +1,387 @@
+/**
+ * Crash-recovery helpers for agent replacement transactions.
+ *
+ * The native identity-checked replacement can leave the previous destination at
+ * a deterministic hidden predecessor name if Windows terminates between the
+ * predecessor retirement and the successor publication. A transaction marker
+ * records the exact identities involved so planning and execution can restore
+ * that predecessor instead of mistaking the vacant canonical path for a fresh
+ * import.
+ */
+import * as nodeCrypto from "node:crypto";
+import type { BigIntStats, Dirent } from "node:fs";
+import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+
+export interface AgentTransactionMarker {
+	version: 1;
+	destination: string;
+	destinationDev: string;
+	destinationIno: string;
+	destinationSha256: string;
+	sourceDev: string;
+	sourceIno: string;
+	sourceSha256: string;
+	stagedName: string;
+}
+
+export interface RetainedAgentRecovery {
+	predecessorPath: string;
+	markerPath?: string;
+}
+
+export interface LegacyRetainedPredecessor {
+	path: string;
+	content: string;
+}
+
+const MARKER_PREFIX = ".gjc-migrate-agent-transaction-";
+const LEGACY_PREDECESSOR_PATTERN = /^\.gjc-exact-replace-destination-([0-9a-f]+)-([0-9a-f]+)$/;
+const UINT64_MASK = (1n << 64n) - 1n;
+
+function isEnoent(error: unknown): boolean {
+	return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function sha256(content: string): string {
+	return nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function toHexU64(value: bigint): string {
+	return (value & UINT64_MASK).toString(16);
+}
+
+function destinationKey(destination: string): string {
+	const basename =
+		process.platform === "win32" ? path.basename(destination).toLowerCase() : path.basename(destination);
+	return nodeCrypto.createHash("sha256").update(basename).digest("hex").slice(0, 24);
+}
+
+export function agentTransactionMarkerPath(destination: string): string {
+	return path.join(path.dirname(destination), `${MARKER_PREFIX}${destinationKey(destination)}`);
+}
+
+function nativeRetainedPredecessorPath(destination: string, destinationDev: string, destinationIno: string): string {
+	return path.join(
+		path.dirname(destination),
+		`.gjc-exact-replace-destination-${toHexU64(BigInt(destinationDev))}-${toHexU64(BigInt(destinationIno))}`,
+	);
+}
+
+function nativeRetainedSourcePath(destination: string, sourceDev: string, sourceIno: string): string {
+	return path.join(
+		path.dirname(destination),
+		`.gjc-exact-replace-source-${toHexU64(BigInt(sourceDev))}-${toHexU64(BigInt(sourceIno))}`,
+	);
+}
+
+function requireStringField(record: Record<string, unknown>, key: string): string {
+	const value = record[key];
+	if (typeof value !== "string" || value.length === 0) {
+		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+	}
+	return value;
+}
+
+function requireDecimalField(record: Record<string, unknown>, key: string): string {
+	const value = requireStringField(record, key);
+	if (!/^(0|[1-9][0-9]*)$/.test(value)) {
+		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+	}
+	return value;
+}
+
+function requireSha256Field(record: Record<string, unknown>, key: string): string {
+	const value = requireStringField(record, key);
+	if (!/^[0-9a-f]{64}$/.test(value)) {
+		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+	}
+	return value;
+}
+
+function requireComponentField(record: Record<string, unknown>, key: string): string {
+	const value = requireStringField(record, key);
+	if (value !== path.basename(value) || value === "." || value === ".." || value.includes("\\")) {
+		throw new Error(`retained agent transaction marker has an invalid ${key}`);
+	}
+	return value;
+}
+
+export async function readAgentTransactionMarker(markerPath: string): Promise<AgentTransactionMarker | undefined> {
+	let content: string;
+	try {
+		content = await fs.readFile(markerPath, "utf-8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		throw new Error("retained agent transaction marker is not valid JSON");
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		throw new Error("retained agent transaction marker must be an object");
+	}
+	const record = parsed as Record<string, unknown>;
+	if (record.version !== 1) {
+		throw new Error("retained agent transaction marker has an unsupported version");
+	}
+	return {
+		version: 1,
+		destination: requireComponentField(record, "destination"),
+		destinationDev: requireDecimalField(record, "destinationDev"),
+		destinationIno: requireDecimalField(record, "destinationIno"),
+		destinationSha256: requireSha256Field(record, "destinationSha256"),
+		sourceDev: requireDecimalField(record, "sourceDev"),
+		sourceIno: requireDecimalField(record, "sourceIno"),
+		sourceSha256: requireSha256Field(record, "sourceSha256"),
+		stagedName: requireComponentField(record, "stagedName"),
+	};
+}
+
+export async function writeAgentTransactionMarker(
+	destination: string,
+	marker: AgentTransactionMarker,
+): Promise<string> {
+	const markerPath = agentTransactionMarkerPath(destination);
+	const handle = await fs.open(
+		markerPath,
+		fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+		0o600,
+	);
+	try {
+		await handle.writeFile(JSON.stringify(marker), "utf-8");
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+	return markerPath;
+}
+
+export async function removeAgentTransactionMarker(markerPath: string): Promise<void> {
+	await fs.rm(markerPath, { force: true });
+}
+
+async function readRegularFileWithIdentity(
+	file: string,
+	label: string,
+): Promise<{ content: string; sha256: string; dev: bigint; ino: bigint }> {
+	const stat = await fs.lstat(file, { bigint: true });
+	if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`${label} is not a regular file`);
+	const content = await fs.readFile(file, "utf-8");
+	return { content, sha256: sha256(content), dev: stat.dev, ino: stat.ino };
+}
+
+async function removeVerifiedRetainedFile(
+	file: string,
+	expectedDev: bigint,
+	expectedIno: bigint,
+	expectedSha256: string,
+): Promise<void> {
+	let stat: BigIntStats;
+	try {
+		stat = await fs.lstat(file, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	if (!stat.isFile() || stat.isSymbolicLink()) {
+		throw new Error("retained agent transaction residue is not a regular file");
+	}
+	if (stat.dev !== expectedDev || stat.ino !== expectedIno) {
+		throw new Error("refusing to remove a retained transaction file with an unexpected identity");
+	}
+	const content = await fs.readFile(file, "utf-8");
+	if (sha256(content) !== expectedSha256) {
+		throw new Error("refusing to remove a retained transaction file with unexpected contents");
+	}
+	await fs.rm(file, { force: true });
+}
+
+function markerDestinationNameMatches(marker: AgentTransactionMarker, destination: string): boolean {
+	const actual = path.basename(destination);
+	return process.platform === "win32"
+		? actual.toLowerCase() === marker.destination.toLowerCase()
+		: actual === marker.destination;
+}
+
+async function cleanupMarkerResidue(destination: string, marker: AgentTransactionMarker): Promise<void> {
+	const dir = path.dirname(destination);
+	await removeVerifiedRetainedFile(
+		nativeRetainedPredecessorPath(destination, marker.destinationDev, marker.destinationIno),
+		BigInt(marker.destinationDev),
+		BigInt(marker.destinationIno),
+		marker.destinationSha256,
+	);
+	await removeVerifiedRetainedFile(
+		nativeRetainedSourcePath(destination, marker.sourceDev, marker.sourceIno),
+		BigInt(marker.sourceDev),
+		BigInt(marker.sourceIno),
+		marker.sourceSha256,
+	);
+	await removeVerifiedRetainedFile(
+		path.join(dir, marker.stagedName),
+		BigInt(marker.sourceDev),
+		BigInt(marker.sourceIno),
+		marker.sourceSha256,
+	);
+}
+
+/**
+ * Inspect a transaction marker for a destination whose canonical path is
+ * absent. Returns the verified predecessor contents and recovery paths.
+ */
+export async function findRetainedTransactionPredecessor(
+	destination: string,
+): Promise<
+	| { kind: "none" }
+	| { kind: "found"; content: string; recovery: RetainedAgentRecovery }
+	| { kind: "invalid"; reason: string }
+> {
+	const markerPath = agentTransactionMarkerPath(destination);
+	let marker: AgentTransactionMarker | undefined;
+	try {
+		marker = await readAgentTransactionMarker(markerPath);
+	} catch (error) {
+		return { kind: "invalid", reason: (error as Error).message };
+	}
+	if (!marker) return { kind: "none" };
+	if (!markerDestinationNameMatches(marker, destination)) {
+		return { kind: "invalid", reason: "retained agent transaction marker belongs to a different destination" };
+	}
+	const predecessorPath = nativeRetainedPredecessorPath(destination, marker.destinationDev, marker.destinationIno);
+	let retained: { content: string; sha256: string; dev: bigint; ino: bigint };
+	try {
+		retained = await readRegularFileWithIdentity(predecessorPath, "retained agent predecessor");
+	} catch (error) {
+		if (isEnoent(error)) {
+			return { kind: "invalid", reason: "retained agent transaction marker has no retained predecessor" };
+		}
+		return { kind: "invalid", reason: (error as Error).message };
+	}
+	if (
+		retained.dev !== BigInt(marker.destinationDev) ||
+		retained.ino !== BigInt(marker.destinationIno) ||
+		retained.sha256 !== marker.destinationSha256
+	) {
+		return { kind: "invalid", reason: "retained agent predecessor does not match the transaction marker" };
+	}
+	return { kind: "found", content: retained.content, recovery: { predecessorPath, markerPath } };
+}
+
+/**
+ * Find identity-verified native predecessors that predate transaction markers.
+ */
+export async function findLegacyRetainedPredecessors(agentsDir: string): Promise<LegacyRetainedPredecessor[]> {
+	let entries: Dirent[];
+	try {
+		entries = await fs.readdir(agentsDir, { withFileTypes: true });
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const found: LegacyRetainedPredecessor[] = [];
+	for (const entry of entries) {
+		if (!entry.isFile() || entry.isSymbolicLink()) continue;
+		const match = LEGACY_PREDECESSOR_PATTERN.exec(entry.name);
+		if (!match) continue;
+		const filePath = path.join(agentsDir, entry.name);
+		let stat: BigIntStats;
+		try {
+			stat = await fs.lstat(filePath, { bigint: true });
+		} catch {
+			continue;
+		}
+		if (!stat.isFile() || stat.isSymbolicLink()) continue;
+		if (toHexU64(stat.dev) !== match[1] || toHexU64(stat.ino) !== match[2]) continue;
+		try {
+			found.push({ path: filePath, content: await fs.readFile(filePath, "utf-8") });
+		} catch {
+			// Concurrently removed or unreadable retained file: ignore it.
+		}
+	}
+	return found;
+}
+
+/**
+ * Restore a verified retained predecessor to the canonical destination without
+ * overwriting a destination that appeared concurrently.
+ */
+export async function restoreRetainedAgentPredecessor(
+	destination: string,
+	expectedContent: string,
+	recovery: RetainedAgentRecovery,
+): Promise<void> {
+	const expectedSha = sha256(expectedContent);
+	let marker: AgentTransactionMarker | undefined;
+	if (recovery.markerPath) {
+		marker = await readAgentTransactionMarker(recovery.markerPath);
+		if (!marker) throw new Error("retained agent transaction marker disappeared before recovery");
+		if (!markerDestinationNameMatches(marker, destination)) {
+			throw new Error("retained agent transaction marker belongs to a different destination");
+		}
+		if (marker.destinationSha256 !== expectedSha) {
+			throw new Error("retained agent predecessor no longer matches the planned content");
+		}
+	}
+	const predecessor = await readRegularFileWithIdentity(recovery.predecessorPath, "retained agent predecessor");
+	if (predecessor.content !== expectedContent) {
+		throw new Error("retained agent predecessor changed after planning; rerun migration");
+	}
+	if (marker) {
+		const expectedName = `.gjc-exact-replace-destination-${toHexU64(BigInt(marker.destinationDev))}-${toHexU64(BigInt(marker.destinationIno))}`;
+		if (path.basename(recovery.predecessorPath) !== expectedName) {
+			throw new Error("retained agent predecessor name does not match the transaction marker");
+		}
+		if (
+			predecessor.dev !== BigInt(marker.destinationDev) ||
+			predecessor.ino !== BigInt(marker.destinationIno) ||
+			predecessor.sha256 !== marker.destinationSha256
+		) {
+			throw new Error("retained agent predecessor does not match the transaction marker");
+		}
+	}
+	try {
+		const stat = await fs.lstat(destination);
+		if (stat) throw new Error("destination appeared before the retained predecessor could be restored");
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	await fs.link(recovery.predecessorPath, destination);
+	await fs.rm(recovery.predecessorPath, { force: true });
+	if (marker && recovery.markerPath) {
+		await cleanupMarkerResidue(destination, marker);
+		await removeAgentTransactionMarker(recovery.markerPath);
+	}
+}
+
+/**
+ * Finish or clean up a retained transaction whose canonical destination is
+ * already present. Fails closed if the destination does not match either the
+ * recorded old or new identity.
+ */
+export async function cleanupRetainedAgentTransaction(destination: string): Promise<boolean> {
+	const markerPath = agentTransactionMarkerPath(destination);
+	const marker = await readAgentTransactionMarker(markerPath);
+	if (!marker) return false;
+	if (!markerDestinationNameMatches(marker, destination)) {
+		throw new Error("retained agent transaction marker belongs to a different destination");
+	}
+	const current = await readRegularFileWithIdentity(destination, "agent destination");
+	if (current.sha256 === marker.sourceSha256) {
+		await cleanupMarkerResidue(destination, marker);
+		await removeAgentTransactionMarker(markerPath);
+		return true;
+	}
+	if (current.sha256 === marker.destinationSha256) {
+		await cleanupMarkerResidue(destination, marker);
+		await removeAgentTransactionMarker(markerPath);
+		return true;
+	}
+	throw new Error(
+		"retained agent transaction does not match the current destination; restore the existing document or resolve the retained files before migrating",
+	);
+}

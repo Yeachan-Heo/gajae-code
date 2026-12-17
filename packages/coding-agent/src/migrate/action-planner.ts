@@ -14,6 +14,13 @@ import { isEnoent, parseFrontmatter, parseFrontmatterMetadata } from "@gajae-cod
 import { YAML } from "bun";
 import { readMCPConfigFile, validateServerName } from "../runtime-mcp/config-writer";
 import { PROTECTED_AGENT_NAMES } from "./adapters";
+import {
+	agentTransactionMarkerPath,
+	findLegacyRetainedPredecessors,
+	findRetainedTransactionPredecessor,
+	type RetainedAgentRecovery,
+	readAgentTransactionMarker,
+} from "./agent-transaction";
 import { isSupportedHookEvent, renderHookModule } from "./hook-module";
 import { mapMcpEntry } from "./mcp-mapper";
 import { slugify } from "./skill-normalizer";
@@ -927,6 +934,8 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 
 			let exists = false;
 			let existingContent: string | undefined;
+			let recoveredRetained: RetainedAgentRecovery | undefined;
+			let cleanupRetained = false;
 			try {
 				const stat = await fs.lstat(destination);
 				exists = true;
@@ -952,6 +961,78 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
 				}
+				const transaction = await findRetainedTransactionPredecessor(destination);
+				if (transaction.kind === "found") {
+					exists = true;
+					existingContent = transaction.content;
+					recoveredRetained = transaction.recovery;
+				} else if (transaction.kind === "invalid") {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason: `retained agent transaction could not be recovered: ${transaction.reason}; restore the existing document or resolve the retained files`,
+					});
+					plannedAgents.set(collisionKey, { name, destination });
+					continue;
+				} else {
+					// Recover predecessors left by the earlier markerless replacement path.
+					const legacyMatches: Array<{ path: string; content: string }> = [];
+					try {
+						const allowedNames = new Set<string>([name.toLowerCase()]);
+						if (protectedNameBefore) allowedNames.add(protectedNameBefore.toLowerCase());
+						const predecessors = await findLegacyRetainedPredecessors(input.destinations.agentsDir);
+						for (const predecessor of predecessors) {
+							try {
+								const { frontmatter } = parseFrontmatter(predecessor.content, { level: "off" });
+								const persistedName =
+									typeof frontmatter.name === "string" ? frontmatter.name.trim().toLowerCase() : "";
+								if (persistedName && allowedNames.has(persistedName)) legacyMatches.push(predecessor);
+							} catch {
+								// Ignore unparseable retained files; they are not identity matches.
+							}
+						}
+					} catch (scanError) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_io",
+							reason: `failed to inspect retained agent predecessors: ${(scanError as Error).message}`,
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					if (legacyMatches.length > 1) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"multiple retained agent predecessors match this destination; resolve the retained files before migrating",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					if (legacyMatches.length === 1) {
+						exists = true;
+						existingContent = legacyMatches[0]!.content;
+						recoveredRetained = { predecessorPath: legacyMatches[0]!.path };
+					}
+				}
+			}
+			if (exists && !recoveredRetained) {
+				try {
+					if (await readAgentTransactionMarker(agentTransactionMarkerPath(destination))) cleanupRetained = true;
+				} catch (markerError) {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason: `retained agent transaction could not be recovered: ${(markerError as Error).message}; restore the existing document or resolve the retained files`,
+					});
+					plannedAgents.set(collisionKey, { name, destination });
+					continue;
+				}
 			}
 
 			if (exists && !input.force) {
@@ -972,49 +1053,59 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					name.toLowerCase() === `${candidate.source}-${existingName}`.toLowerCase();
 				if (matchesProtectedRole || matchesLegacyMapping) {
 					const existing = existingContent ?? "";
-					// A base-version write could be interrupted after a valid header and a
-					// nonempty body prefix. A strict prefix of the complete source candidate
-					// is evidence of that interruption, not a completed customized prompt.
-					const truncatedLegacyContent =
+					// A strict prefix can be an interrupted base-version write or a user who
+					// intentionally shortened the prompt while keeping legacy frontmatter.
+					// Never restore over that ambiguity without an explicit --force choice.
+					const ambiguousLegacyPrefix =
 						existing.length > 0 &&
 						((existing.length < candidate.content.length && candidate.content.startsWith(existing)) ||
 							(existing.length < agentContent.length && agentContent.startsWith(existing)));
+					if (ambiguousLegacyPrefix) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination is a strict prefix of the imported agent and may be an interrupted write or an intentional prompt edit; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
+					const document = existing.match(
+						/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
+					);
 					let repairedContent: string;
-					let repairReason = "repaired legacy protected-role frontmatter";
-					if (truncatedLegacyContent) {
-						repairedContent = agentContent;
-						repairReason = "restored truncated legacy protected-role agent from complete source candidate";
-					} else {
-						// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
-						const document = existing.match(
-							/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
-						);
-						try {
-							if (!document) throw new Error("missing frontmatter delimiters");
-							if (!document[4].trim()) throw new Error("empty prompt in partial destination");
-							const metadata = parseFrontmatterMetadata(document[2]);
-							if (!metadata) {
-								throw new Error("frontmatter must be a mapping");
-							}
-							repairedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
-						} catch {
-							actions.push({
-								...base,
-								operation: "fail",
-								status: "failed_invalid_destination",
-								reason:
-									"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
-							});
-							plannedAgents.set(collisionKey, { name, destination });
-							continue;
+					try {
+						if (!document) throw new Error("missing frontmatter delimiters");
+						if (!document[4].trim()) throw new Error("empty prompt in partial destination");
+						const metadata = parseFrontmatterMetadata(document[2]);
+						if (!metadata) {
+							throw new Error("frontmatter must be a mapping");
 						}
+						repairedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
+					} catch {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
 					}
 					actions.push({
 						...base,
 						operation: "update",
 						status: "updated",
-						reason: repairReason,
-						agent: { content: repairedContent, expectedContent: existingContent },
+						reason: "repaired legacy protected-role frontmatter",
+						agent: {
+							content: repairedContent,
+							expectedContent: existingContent,
+							...(recoveredRetained ? { recoverRetained: recoveredRetained } : {}),
+							...(cleanupRetained ? { cleanupRetained: true } : {}),
+						},
 					});
 				} else if (protectedNameBefore && !existingName) {
 					actions.push({
@@ -1032,17 +1123,31 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						reason: "agent destination has an empty prompt; restore the existing document or use --force",
 					});
 				} else {
+					const agentPayload = recoveredRetained
+						? {
+								content: existingContent ?? "",
+								expectedContent: existingContent ?? "",
+								syncDirectory: true,
+								recoverRetained: recoveredRetained,
+							}
+						: cleanupRetained || existingName === name
+							? {
+									content: existingContent ?? "",
+									...(cleanupRetained ? { cleanupRetained: true } : {}),
+									...(existingName === name
+										? {
+												// An earlier create may have linked this destination before its
+												// directory durability barrier failed; re-sync on retry.
+												syncDirectory: true,
+											}
+										: {}),
+								}
+							: undefined;
 					actions.push({
 						...base,
 						operation: "skip",
 						status: "skipped_exists",
-						...(existingName === name
-							? {
-									// An earlier create may have linked this destination before its
-									// directory durability barrier failed; re-sync on retry.
-									agent: { content: existingContent ?? "", syncDirectory: true },
-								}
-							: {}),
+						...(agentPayload ? { agent: agentPayload } : {}),
 					});
 				}
 			} else {
@@ -1050,7 +1155,11 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					...base,
 					operation: exists ? "update" : "create",
 					status: exists ? "updated" : "imported",
-					agent: { content: agentContent },
+					agent: {
+						content: agentContent,
+						...(recoveredRetained ? { recoverRetained: recoveredRetained } : {}),
+						...(cleanupRetained ? { cleanupRetained: true } : {}),
+					},
 				});
 			}
 			plannedAgents.set(collisionKey, { name, destination });

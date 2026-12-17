@@ -1,10 +1,12 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as nodeCrypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { planMigration } from "../src/migrate/action-planner";
+import { writeAgentTransactionMarker } from "../src/migrate/agent-transaction";
 import { executeActions } from "../src/migrate/executor";
 import type {
 	AdapterResult,
@@ -119,6 +121,48 @@ function getTestXattr(filePath: string, name: string): Buffer | null {
 	const value = Buffer.alloc(size);
 	const actual = Number(linuxXattr.getxattr(filePath, name, value, size));
 	return actual < 0 ? null : value.subarray(0, actual);
+}
+
+function hexU64(value: bigint): string {
+	return BigInt.asUintN(64, value).toString(16);
+}
+
+function testSha256(content: string): string {
+	return nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+async function moveDestinationToRetainedPredecessor(destination: string): Promise<{
+	predecessorPath: string;
+	oldStat: { dev: bigint; ino: bigint };
+	oldContent: string;
+}> {
+	const oldStat = await fs.lstat(destination, { bigint: true });
+	const oldContent = await fs.readFile(destination, "utf-8");
+	const predecessorPath = path.join(
+		path.dirname(destination),
+		`.gjc-exact-replace-destination-${hexU64(oldStat.dev)}-${hexU64(oldStat.ino)}`,
+	);
+	await fs.rename(destination, predecessorPath);
+	return { predecessorPath, oldStat, oldContent };
+}
+
+async function writeRetainedTransactionMarker(
+	destination: string,
+	oldStat: { dev: bigint; ino: bigint },
+	oldContent: string,
+	newContent: string,
+): Promise<string> {
+	return writeAgentTransactionMarker(destination, {
+		version: 1,
+		destination: path.basename(destination),
+		destinationDev: oldStat.dev.toString(),
+		destinationIno: oldStat.ino.toString(),
+		destinationSha256: testSha256(oldContent),
+		sourceDev: "111",
+		sourceIno: "222",
+		sourceSha256: testSha256(newContent),
+		stagedName: `${path.basename(destination)}.tmp-simulated`,
+	});
 }
 
 function posixAclValue(): Buffer {
@@ -1039,6 +1083,77 @@ describe("legacy agent repair regressions", () => {
 		expect((await fs.stat(destination)).mode & 0o777).toBe(0o640);
 	});
 
+	test.skipIf(process.platform !== "darwin")(
+		"legacy repair preserves custom Darwin ACLs differing from parent defaults",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const sibling = path.join(dest.agentsDir, "sibling.md");
+			await fs.writeFile(sibling, "sibling", "utf-8");
+			const installed = Bun.spawnSync(["/bin/chmod", "+a", "everyone deny delete", destination], {
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (installed.exitCode !== 0) {
+				throw new Error(`failed to install Darwin ACL fixture: ${new TextDecoder().decode(installed.stderr)}`);
+			}
+			const aclLines = (file: string): string[] => {
+				const result = Bun.spawnSync(["/bin/ls", "-le", file], { stdout: "pipe", stderr: "pipe" });
+				if (result.exitCode !== 0) {
+					throw new Error(`failed to inspect Darwin ACL: ${new TextDecoder().decode(result.stderr)}`);
+				}
+				return new TextDecoder()
+					.decode(result.stdout)
+					.split(/\r?\n/)
+					.filter(line => /^\s+\d+:/.test(line))
+					.map(line => line.trim());
+			};
+			expect(aclLines(sibling)).toEqual([]);
+			const before = aclLines(destination);
+			expect(before.length).toBeGreaterThan(0);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor")] })],
+				destinations: dest,
+				force: false,
+			});
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+			expect(aclLines(destination)).toEqual(before);
+		},
+	);
+
+	test.skipIf(process.platform !== "win32")(
+		"legacy repair preserves custom Windows DACLs differing from parent defaults",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const sibling = path.join(dest.agentsDir, "sibling.md");
+			await fs.writeFile(sibling, "sibling", "utf-8");
+			const user = process.env.USERNAME;
+			if (!user) throw new Error("Missing Windows username");
+			const runIcacls = (args: string[]): string => {
+				const result = Bun.spawnSync(["icacls", ...args], { stdout: "pipe", stderr: "pipe" });
+				if (result.exitCode !== 0) {
+					throw new Error(`icacls failed (${result.exitCode}): ${new TextDecoder().decode(result.stderr)}`);
+				}
+				return new TextDecoder().decode(result.stdout);
+			};
+			runIcacls([destination, "/inheritance:r", "/grant:r", `${user}:(F)`]);
+			const normalize = (output: string, file: string): string => output.split(file).join("<file>");
+			const before = normalize(runIcacls([destination]), destination);
+			const siblingAcl = normalize(runIcacls([sibling]), sibling);
+			expect(before).not.toBe(siblingAcl);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor")] })],
+				destinations: dest,
+				force: false,
+			});
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+			expect(normalize(runIcacls([destination]), destination)).toBe(before);
+		},
+	);
+
 	test("complete legacy header with an empty prompt is rejected", async () => {
 		for (const body of ["", " \n\t"]) {
 			const content = `---\nname: executor\ndescription: interrupted\n---\n${body}`;
@@ -1263,23 +1378,123 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readFile(destination, "utf-8")).toBe(existing);
 	});
 
-	test("base-to-head restart restores a nonempty truncated legacy prompt from the complete candidate", async () => {
+	test("strict-prefix legacy prompt edit is preserved unless --force is requested", async () => {
 		const complete =
 			"---\nname: executor\ndescription: Full legacy agent\n---\nComplete prompt body that must survive recovery.\n";
-		const truncated = complete.slice(0, complete.length - 20);
-		await writeDestAgentContent("claude-code-executor", truncated);
+		// A user can intentionally shorten only the prompt while leaving legacy
+		// protected-role frontmatter intact. This is byte-identical to an
+		// interrupted base-version write, so non-force migration must not overwrite it.
+		const shortened = complete.slice(0, complete.length - 20);
+		await writeDestAgentContent("claude-code-executor", shortened);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
 		const planned = await planMigration({
 			results: [result({ agentCandidates: [agent("executor", complete)] })],
 			destinations: dest,
 			force: false,
 		});
-		expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
-		expect(planned.actions[0].reason).toContain("truncated");
-		expect(planned.actions[0].agent?.content).toContain("Complete prompt body that must survive recovery.");
-		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
-		const persisted = await fs.readFile(path.join(dest.agentsDir, "claude-code-executor.md"), "utf-8");
+		expect(planned.actions[0]).toMatchObject({
+			operation: "fail",
+			status: "failed_invalid_destination",
+		});
+		expect(planned.actions[0].reason).toContain("strict prefix");
+		expect(planned.actions[0].reason).toContain("--force");
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("failed_invalid_destination");
+		expect(await fs.readFile(destination, "utf-8")).toBe(shortened);
+
+		const forced = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", complete)] })],
+			destinations: dest,
+			force: true,
+		});
+		expect(forced.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect((await executeActions(forced.actions, { project: true }))[0].status).toBe("updated");
+		const persisted = await fs.readFile(destination, "utf-8");
 		expect(persisted).toContain("name: claude-code-executor");
 		expect(persisted).toContain("Complete prompt body that must survive recovery.");
+	});
+
+	test("retained transaction predecessor restores customized protected agent before repair", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		const candidate = agent(
+			"executor",
+			"---\nname: executor\ndescription: source\n---\nSource prompt that must not replace edits",
+		);
+		await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, candidate.content);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(moved.predecessorPath);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		const persisted = await fs.readFile(destination, "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("User customized protected prompt");
+		const entries = await fs.readdir(dest.agentsDir);
+		expect(entries).toContain("claude-code-executor.md");
+		expect(entries).not.toContain(path.basename(moved.predecessorPath));
+		expect(entries.some(name => name.startsWith(".gjc-migrate-agent-transaction-"))).toBe(false);
+	});
+
+	test("retained transaction predecessor restores customized agent instead of creating source candidate", async () => {
+		const oldContent = "---\nname: custom-agent\ndescription: mine\n---\nMy customized prompt";
+		await writeDestAgentContent("custom-agent", oldContent);
+		const destination = path.join(dest.agentsDir, "custom-agent.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		const candidate = agent("custom-agent", "---\nname: custom-agent\ndescription: source\n---\nSource prompt");
+		await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, candidate.content);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(moved.predecessorPath);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+	});
+
+	test("markerless retained predecessor restores customized agent instead of creating source candidate", async () => {
+		const oldContent = "---\nname: custom-agent\ndescription: mine\n---\nMy customized prompt";
+		await writeDestAgentContent("custom-agent", oldContent);
+		const destination = path.join(dest.agentsDir, "custom-agent.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		const candidate = agent("custom-agent", "---\nname: custom-agent\ndescription: source\n---\nSource prompt");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(moved.predecessorPath);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+	});
+
+	test("completed retained transaction marker is cleaned on retry", async () => {
+		const oldContent = "---\nname: executor\n---\nOld prompt";
+		const newContent = "---\nname: claude-code-executor\n---\nOld prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, newContent);
+		await fs.writeFile(destination, newContent, "utf-8");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
 	test("repair refuses an edit made after the final destination snapshot", async () => {
