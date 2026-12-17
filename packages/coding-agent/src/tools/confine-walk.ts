@@ -18,10 +18,12 @@ import { sandboxExecAvailable } from "./confine-sandbox";
 import {
 	CONFINE_WALK_WORKER_ARG,
 	type ConfineWalkMatch,
+	type ConfineWalkOperation,
 	type ConfineWalkRequest,
 	type ConfineWalkResponse,
 	type ConfineWalkResult,
 } from "./confine-walk-protocol";
+import { WorkspaceConfinement } from "./workspace-confine";
 
 const STDERR_LIMIT = 8 * 1024;
 
@@ -47,16 +49,19 @@ function abortError(signal: AbortSignal): Error {
 }
 
 async function runWalk(
-	request: ConfineWalkRequest,
+	operation: ConfineWalkOperation,
 	signal: AbortSignal | undefined,
 	onMatch?: (match: ConfineWalkMatch) => void,
 ): Promise<ConfineWalkResult> {
 	if (signal?.aborted) throw abortError(signal);
 	// A concurrent writer can swap a checked path even when the session has no shell.
 	if (!sandboxExecAvailable()) {
-		const operation = request.op === "directory" ? "directory listing" : request.op;
-		throw new Error(`Confined ${operation} is unavailable on this platform: a process sandbox is required`);
+		const name = operation.op === "directory" ? "directory listing" : operation.op;
+		throw new Error(`Confined ${name} is unavailable on this platform: a process sandbox is required`);
 	}
+	// The worker sandboxes itself to the pinned root, never to a fresh resolution of its name.
+	const pinned = WorkspaceConfinement.forRoot(operation.root).verifiedRoot();
+	const request: ConfineWalkRequest = { ...operation, root: pinned.realPath, rootId: pinned.id };
 	const proc = Bun.spawn(confineWalkWorkerArgv(), {
 		stdin: new Blob([JSON.stringify(request)]),
 		stdout: "pipe",

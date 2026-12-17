@@ -1,4 +1,5 @@
 import { CString, dlopen, FFIType, type Pointer, ptr } from "bun:ffi";
+import * as fs from "node:fs";
 import { buildDirectoryTree } from "../workspace-tree";
 import { confineWalkProfile } from "./confine-sandbox";
 import type { ConfineWalkMatch, ConfineWalkRequest, ConfineWalkResponse } from "./confine-walk-protocol";
@@ -45,6 +46,14 @@ export async function runConfineWalkWorker(): Promise<void> {
 		const natives = await import("@gajae-code/natives");
 		const writable = request.op === "astEdit" && request.options.dryRun === false;
 		enterSandbox(confineWalkProfile(request.root, writable));
+		// The profile names the root the session pinned; walk only if that path is still
+		// the pinned directory itself.
+		const root = fs.lstatSync(request.root, { bigint: true });
+		if (!root.isDirectory() || `${root.dev}:${root.ino}` !== request.rootId) {
+			throw new Error(
+				`The confined session root (${request.root}) was moved or replaced after the session started.`,
+			);
+		}
 		const stream = (error: Error | null, match: ConfineWalkMatch | null | undefined) => {
 			if (!error && match) write({ type: "match", match });
 		};

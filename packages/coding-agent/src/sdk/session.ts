@@ -2219,8 +2219,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}));
 		liveSessionManager = sessionManager;
 		// List the root before anything runs host git: a resumed root may already hold
-		// git config that an earlier confined session wrote.
-		if (sessionManager.isFilesystemConfined()) WorkspaceConfinement.forRoot(sessionManager.getCwd());
+		// git config that an earlier confined session wrote. Its identity is pinned here,
+		// before the model runs, and every tool, shell profile, and walk worker of the
+		// session checks against that pin; a root that cannot be pinned starts nothing.
+		if (sessionManager.isFilesystemConfined()) WorkspaceConfinement.forRoot(sessionManager.getCwd()).verifiedRoot();
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		const includeProjectPlugins = !sessionManager.isFilesystemConfined();

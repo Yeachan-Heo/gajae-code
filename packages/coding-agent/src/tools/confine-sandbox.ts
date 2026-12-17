@@ -2,16 +2,23 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { postmortem } from "@gajae-code/utils";
+import { WorkspaceConfinement } from "./workspace-confine";
 
 const UNSAFE_PROFILE_PATH = /[\u0000-\u001f"()#]/;
 
 /**
  * The private, per-process home and temp directory a confined shell sees in place of the
  * host's, like a fresh container's. Only the session root is shared with the host.
+ * Both paths are canonical, and each directory's identity is recorded when it is
+ * created: a profile is built from these paths and never from a fresh resolution of
+ * them, which a link planted in their place would redirect.
  */
 export interface ConfinedShellContainer {
 	readonly home: string;
 	readonly tmp: string;
+	/** `"<dev>:<ino>"` of `home` and `tmp`, compared before every command. */
+	readonly homeId: string;
+	readonly tmpId: string;
 }
 
 const containers = new Map<string, ConfinedShellContainer>();
@@ -68,19 +75,52 @@ export function removeStaleConfinedShellContainers(tmpdir: string): void {
  */
 export function confinedShellContainer(root: string): ConfinedShellContainer {
 	const key = path.resolve(root);
-	let container = containers.get(key);
-	if (container) return container;
+	const existing = containers.get(key);
+	if (existing) return existing;
 	if (!containerParent) {
 		const tmpdir = fs.realpathSync(os.tmpdir());
 		removeStaleConfinedShellContainers(tmpdir);
 		containerParent = fs.mkdtempSync(path.join(tmpdir, `gjc-confine-${process.pid}-`));
 	}
 	const dir = fs.mkdtempSync(path.join(containerParent, "c-"));
-	container = { home: path.join(dir, "home"), tmp: path.join(dir, "tmp") };
-	fs.mkdirSync(container.home, { mode: 0o700 });
-	fs.mkdirSync(container.tmp, { mode: 0o700 });
+	const home = path.join(dir, "home");
+	const tmp = path.join(dir, "tmp");
+	fs.mkdirSync(home, { mode: 0o700 });
+	fs.mkdirSync(tmp, { mode: 0o700 });
+	const container = { home, tmp, homeId: directoryId(home), tmpId: directoryId(tmp) };
 	containers.set(key, container);
 	return container;
+}
+
+/** `"<dev>:<ino>"` of the directory at `dir` itself; throws when `dir` is not a directory (a link included). */
+function directoryId(dir: string): string {
+	const stat = fs.lstatSync(dir, { bigint: true });
+	if (!stat.isDirectory()) throw new Error(`Not a directory: ${dir}`);
+	return `${stat.dev}:${stat.ino}`;
+}
+
+/**
+ * Fail when a container directory is no longer the one created for it. The sandbox
+ * cannot rename, remove, or replace either directory (see {@link pinnedEntryDeny}); this
+ * catches anything that did anyway before a command runs with a profile that names it.
+ */
+function assertContainerIntact(container: ConfinedShellContainer): void {
+	for (const [dir, id] of [
+		[container.home, container.homeId],
+		[container.tmp, container.tmpId],
+	] as const) {
+		let current: string | undefined;
+		try {
+			current = directoryId(dir);
+		} catch {
+			current = undefined;
+		}
+		if (current !== id) {
+			throw new Error(
+				`The confined shell's private directory ${dir} was moved or replaced; restart the session to get a new one.`,
+			);
+		}
+	}
 }
 
 /**
@@ -109,8 +149,13 @@ const SYSTEM_READ_SUBPATHS = [
  * directory, and reach the network. It cannot read the host user's files, other
  * processes' state or environment, the keychain, or launchd and other host services
  * that would run work outside the sandbox.
+ *
+ * `root` and the container's paths go into the profile as given; they must be canonical
+ * (the root as {@link WorkspaceConfinement} pinned it). Seatbelt checks every access
+ * against the resolved path, so a link later planted at one of these names leads
+ * nowhere the profile does not already allow.
  */
-export function confineSandboxProfile(root: string, container: ConfinedShellContainer): string {
+export function confineSandboxProfile(root: string, container: Pick<ConfinedShellContainer, "home" | "tmp">): string {
 	const confinedRoot = seatbeltPath(root);
 	const home = seatbeltPath(container.home);
 	const tmp = seatbeltPath(container.tmp);
@@ -158,6 +203,7 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 		'(allow file-read* (literal "/private/var/run/resolv.conf") (literal "/private/var/db/xcode_select_link"))',
 		'(allow file-read* (subpath "/private/var/db/timezone"))',
 		...writable.map(dir => `(allow file-read* file-write* (subpath ${quote(dir)}))`),
+		pinnedEntryDeny(writable),
 		GJC_CONTROL_WRITE_DENY,
 		BUN_CONFIG_WRITE_DENY,
 		// git and realpath(3) stat every ancestor of the working directory. Metadata
@@ -178,7 +224,18 @@ export function confineSandboxProfile(root: string, container: ConfinedShellCont
 }
 
 /**
- * gjc writes its session state and reads project configuration under `.gjc` from the
+ * `(subpath DIR)` also covers DIR's own directory entry, so without this the sandbox
+ * could rename DIR away, or remove it, and put a link to any host directory in its
+ * place. The root and the container directories keep their names and identities; what
+ * lies beneath them stays writable, and so do their times, modes, and attributes, which
+ * archive tools restore. Later rules win, so this follows the rules that allow writing.
+ */
+function pinnedEntryDeny(dirs: readonly string[]): string {
+	return `(deny file-write-unlink file-write-create ${dirs.map(dir => `(literal ${quote(dir)})`).join(" ")})`;
+}
+
+/**
+ * gjc keeps its session state and reads project configuration under `.gjc` from the
  * unsandboxed host by pathname, so sandboxed code may read `.gjc` at any depth but not
  * create, change, or replace it (a symlink there would redirect the host's writes).
  * Matched without case: the default macOS volume resolves `.GJC` to the same directory.
@@ -211,7 +268,8 @@ const ANCESTOR_IGNORE_FILES = [".gitignore", ".ignore", ".rgignore", ".git", ".g
  * and the walk cannot lead it outside. Above the root only metadata and ignore files
  * are readable, which keeps parent `.gitignore` rules in effect. The user's global git
  * excludes are not read, as in the confined shell. With `writable`, files beneath the
- * root may also be written, for an `ast_edit` apply.
+ * root may also be written, for an `ast_edit` apply. `root` must be the canonical root
+ * {@link WorkspaceConfinement} pinned, as for {@link confineSandboxProfile}.
  */
 export function confineWalkProfile(root: string, writable = false): string {
 	const confinedRoot = seatbeltPath(root);
@@ -229,7 +287,12 @@ export function confineWalkProfile(root: string, writable = false): string {
 		),
 		'(allow file-read* file-write* (literal "/dev/null"))',
 		...(writable
-			? [`(allow file-write* (subpath ${quote(confinedRoot)}))`, GJC_CONTROL_WRITE_DENY, BUN_CONFIG_WRITE_DENY]
+			? [
+					`(allow file-write* (subpath ${quote(confinedRoot)}))`,
+					pinnedEntryDeny([confinedRoot]),
+					GJC_CONTROL_WRITE_DENY,
+					BUN_CONFIG_WRITE_DENY,
+				]
 			: []),
 	].join("\n");
 }
@@ -316,7 +379,7 @@ const HOST_ENV_PASSTHROUGH = /^(?:LANG|LC_[A-Z]+|TERM|COLORTERM|TZ|USER|LOGNAME)
  */
 export function confinedShellEnv(
 	root: string,
-	container: ConfinedShellContainer,
+	container: Pick<ConfinedShellContainer, "home" | "tmp">,
 	commandEnv: Readonly<Record<string, string | undefined>> = {},
 	hostEnv: Readonly<Record<string, string | undefined>> = process.env,
 	developerBin: string | undefined = selectedDeveloperToolsBin(),
@@ -385,6 +448,9 @@ export function sandboxExecAvailable(): boolean {
  * Run `command` inside the confined-session sandbox with a cleared environment.
  * Every argument is quoted separately, so metacharacters in the command stay inside
  * the sandboxed process instead of being parsed by the outer shell.
+ *
+ * The profile names the root {@link WorkspaceConfinement} pinned for `root`, checked
+ * to still be that directory, and the container created for it.
  */
 export function sandboxedShellCommand(
 	command: string,
@@ -396,8 +462,10 @@ export function sandboxedShellCommand(
 			`Confined sessions require a process sandbox, which this build only provides on macOS (got ${process.platform}).`,
 		);
 	}
+	const pinnedRoot = WorkspaceConfinement.forRoot(root).verifiedRoot().realPath;
 	const container = confinedShellContainer(root);
-	const env = confinedShellEnv(root, container, commandEnv);
+	assertContainerIntact(container);
+	const env = confinedShellEnv(pinnedRoot, container, commandEnv);
 	const assignments = Object.entries(env)
 		.filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
 		.map(([key, value]) => shellQuote(`${key}=${value}`));
@@ -407,7 +475,7 @@ export function sandboxedShellCommand(
 		...assignments,
 		TRUSTED_SANDBOX_EXEC,
 		"-p",
-		shellQuote(confineSandboxProfile(root, container)),
+		shellQuote(confineSandboxProfile(pinnedRoot, container)),
 		"/bin/sh",
 		"-c",
 		shellQuote(command),
@@ -423,13 +491,9 @@ function ancestorsOf(dir: string): string[] {
 	return ancestors;
 }
 
+/** `value` for a profile, which the caller has already made canonical; it is never resolved again here. */
 function seatbeltPath(value: string): string {
-	let resolved = path.resolve(value);
-	try {
-		resolved = fs.realpathSync(value);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-	}
+	const resolved = path.resolve(value);
 	if (UNSAFE_PROFILE_PATH.test(resolved)) {
 		throw new Error(`Confined session root cannot be expressed in a sandbox profile: ${resolved}`);
 	}

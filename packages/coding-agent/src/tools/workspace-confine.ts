@@ -29,7 +29,7 @@ function rootSpellings(root: string): string[] {
 }
 
 /** `root` as the native helpers see it: its canonical path and the directory identity pinned for it. */
-interface PinnedRoot {
+export interface PinnedRoot {
 	realPath: string;
 	/** `"<dev>:<ino>"`; the native helpers compare it with `fstat` on the root descriptor they open. */
 	id: string;
@@ -70,15 +70,20 @@ const NATIVE_REASON_CODES: Record<string, string> = {
  *    A root or parent swapped after stage 1 fails the operation instead of
  *    redirecting it.
  *
- * The root's identity is pinned on the first operation and kept for the
- * lifetime of the instance. {@link WorkspaceConfinement.forRoot} hands out
- * one instance per root for the whole process, so every tool call of a
- * session checks against the same pin.
+ * The root's identity is pinned when the instance is created, which a confined
+ * session does as it starts, and kept for the lifetime of the instance.
+ * {@link WorkspaceConfinement.forRoot} hands out one instance per root for the
+ * whole process, so every tool call, shell profile, and walk worker of a session
+ * checks against the same pin rather than resolving the root's name again.
  */
 export class WorkspaceConfinement {
 	static readonly #byRoot = new Map<string, WorkspaceConfinement>();
 
-	/** The process-wide boundary for `root`; created and pinned on first use. */
+	/**
+	 * The process-wide boundary for `root`; created and pinned on first use. A root that
+	 * cannot be pinned (missing, or not a directory) stays unpinned for the life of the
+	 * process: every operation then fails rather than pinning whatever is there later.
+	 */
 	static forRoot(root: string): WorkspaceConfinement {
 		const resolved = path.resolve(root);
 		let confinement = WorkspaceConfinement.#byRoot.get(resolved);
@@ -106,10 +111,38 @@ export class WorkspaceConfinement {
 	}
 
 	readonly root: string;
-	#pinned: Promise<PinnedRoot> | undefined;
+	readonly #pin: PinnedRoot | Error;
 
 	private constructor(root: string) {
 		this.root = root;
+		this.#pin = pinRoot(root);
+	}
+
+	/** The pinned root; throws when `root` could not be pinned. */
+	get #pinned(): PinnedRoot {
+		if (this.#pin instanceof Error) throw this.#pin;
+		return this.#pin;
+	}
+
+	/**
+	 * The pinned root, after checking that its canonical path still names the pinned
+	 * directory itself (not a link to it, and not another directory moved into its
+	 * place). Sandbox profiles are built from this path, never from the root's name.
+	 */
+	verifiedRoot(): PinnedRoot {
+		const pinned = this.#pinned;
+		let stat: fsSync.BigIntStats | undefined;
+		try {
+			stat = fsSync.lstatSync(pinned.realPath, { bigint: true });
+		} catch {
+			stat = undefined;
+		}
+		if (!stat?.isDirectory() || `${stat.dev}:${stat.ino}` !== pinned.id) {
+			throw new Error(
+				`The confined session root (${pinned.realPath}) was moved or replaced after the session started; restart the session in the directory you mean to confine.`,
+			);
+		}
+		return pinned;
 	}
 
 	/** Lexical check only; use {@link realpathEscapes} before touching the path. */
@@ -184,16 +217,6 @@ export class WorkspaceConfinement {
 		this.#native(candidate, () => confinedMkdirAll(target.root.realPath, target.root.id, target.relative));
 	}
 
-	#pin(): Promise<PinnedRoot> {
-		this.#pinned ??= (async () => {
-			const realPath = await fs.realpath(this.root);
-			const stat = await fs.stat(realPath, { bigint: true });
-			if (!stat.isDirectory()) throw new Error(`Confined session root is not a directory: ${realPath}`);
-			return { realPath, id: `${stat.dev}:${stat.ino}` };
-		})();
-		return this.#pinned;
-	}
-
 	/**
 	 * Stage 1: admit `candidate` and express it relative to the pinned root,
 	 * or return `undefined` when it escapes. With `followFinal` false the last
@@ -208,7 +231,8 @@ export class WorkspaceConfinement {
 			const relative = path.join(parent.relative, path.basename(absolute));
 			return relative === "" || relativePathEscapesRoot(relative) ? undefined : { root: parent.root, relative };
 		}
-		const [root, existing] = await Promise.all([this.#pin(), nearestExistingPath(absolute)]);
+		const root = this.#pinned;
+		const existing = await nearestExistingPath(absolute);
 		if (existing === undefined) return undefined;
 		let realExisting: string;
 		try {
@@ -340,6 +364,18 @@ export async function confinedStorageRefusal(
 		}
 	}
 	return undefined;
+}
+
+/** The canonical path and identity of the directory `root` names now. */
+function pinRoot(root: string): PinnedRoot | Error {
+	try {
+		const realPath = fsSync.realpathSync(root);
+		const stat = fsSync.statSync(realPath, { bigint: true });
+		if (!stat.isDirectory()) return new Error(`Confined session root is not a directory: ${realPath}`);
+		return { realPath, id: `${stat.dev}:${stat.ino}` };
+	} catch (error) {
+		return new Error(`Confined session root cannot be opened: ${root}`, { cause: error });
+	}
 }
 
 /** The lexical path and, when it exists, its canonical path. */

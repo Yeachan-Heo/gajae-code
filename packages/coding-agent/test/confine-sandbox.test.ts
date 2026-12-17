@@ -13,7 +13,7 @@ import {
 	removeStaleConfinedShellContainers,
 	sandboxedShellCommand,
 } from "../src/tools/confine-sandbox";
-import { confineWalkWorkerArgv } from "../src/tools/confine-walk";
+import { confinedAstEdit, confineWalkWorkerArgv } from "../src/tools/confine-walk";
 import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
@@ -386,7 +386,83 @@ describe("--confine shell sandbox", () => {
 			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
-	it.skipIf(process.platform !== "darwin")("pins the Seatbelt launcher to the trusted absolute executable", () => {
-		expect(sandboxedShellCommand("printf ok", os.tmpdir())).toContain("/usr/bin/sandbox-exec");
-	});
+	it.skipIf(process.platform !== "darwin")(
+		"pins the Seatbelt launcher to the trusted absolute executable",
+		async () => {
+			// A root of its own: the process keeps every root it confines listed for its lifetime.
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-launcher-path-"));
+			try {
+				expect(sandboxedShellCommand("printf ok", root)).toContain("/usr/bin/sandbox-exec");
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform !== "darwin")(
+		"keeps the root and the container directories in place, so no command can swap one for a link",
+		async () => {
+			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-pinned-")));
+			const root = path.join(parent, "repo");
+			await fs.mkdir(root);
+			await fs.writeFile(path.join(parent, "secret.txt"), "hidden");
+			try {
+				const run = async (script: string) => {
+					const proc = Bun.spawn(["/bin/sh", "-c", sandboxedShellCommand(script, root)], {
+						cwd: root,
+						stdout: "pipe",
+						stderr: "pipe",
+					});
+					const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+					return stdout;
+				};
+				const first = await run(
+					[
+						'rmdir "$PWD" 2>/dev/null && echo removed-root',
+						'mv "$PWD" "$TMPDIR/r" 2>/dev/null && echo moved-root',
+						'mv "$HOME" "$TMPDIR/h" 2>/dev/null && echo moved-home',
+						'mv "$TMPDIR" "$HOME/t" 2>/dev/null && echo moved-tmp',
+						'echo x > "$HOME/f"; rm -rf "$HOME" 2>/dev/null; [ -d "$HOME" ] && echo home-kept',
+						'ln -s / "$HOME" 2>/dev/null && echo linked-home',
+						"touch . && chmod 755 . && echo root-metadata-ok",
+					].join("; "),
+				);
+				expect(first).not.toMatch(/removed-root|moved-root|moved-home|moved-tmp|linked-home/);
+				expect(first).toContain("home-kept");
+				expect(first).toContain("root-metadata-ok");
+				const second = await run(
+					`cat ${JSON.stringify(path.join(parent, "secret.txt"))} 2>/dev/null || echo denied`,
+				);
+				expect(second).toBe("denied\n");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform !== "darwin")(
+		"refuses to run anything once the root or a container directory is not the one pinned",
+		async () => {
+			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-swapped-")));
+			const root = path.join(parent, "repo");
+			await fs.mkdir(root);
+			try {
+				sandboxedShellCommand("true", root);
+				const { home } = confinedShellContainer(root);
+				await fs.rename(home, `${home}.moved`);
+				await fs.symlink("/", home);
+				expect(() => sandboxedShellCommand("true", root)).toThrow("was moved or replaced");
+				await fs.unlink(home);
+				await fs.rename(`${home}.moved`, home);
+				expect(sandboxedShellCommand("true", root)).toContain("/usr/bin/sandbox-exec");
+
+				await fs.rename(root, path.join(parent, "moved"));
+				await fs.symlink(os.homedir(), root);
+				expect(() => sandboxedShellCommand("true", root)).toThrow("was moved or replaced");
+				await expect(
+					confinedAstEdit(root, { rewrites: { "a($A)": "b($A)" }, path: root, dryRun: true }),
+				).rejects.toThrow("was moved or replaced");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
 });
