@@ -79,6 +79,17 @@ describe("userLanguageOf", () => {
 		expect(userLanguageOf([...english, user("다시 한국어로 답해줘")])).toBe("Korean");
 	});
 
+	it("does not combine English messages separated by neutral input", () => {
+		const messages = [
+			user("이거 고쳐줘"),
+			user("from now on please answer in English"),
+			user("ok"),
+			user("now run the tests"),
+		];
+		expect(userLanguageOf(messages)).toBe("Korean");
+		expect(userLanguageOf([...messages, user("please continue with the fix")])).toBeUndefined();
+	});
+
 	it("reads the language a summary or handoff records for the messages it replaced", () => {
 		const recorded = "## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Fixed the build";
 		expect(userLanguageOf([summary(recorded), user("continue")])).toBe("Korean");
@@ -161,6 +172,11 @@ describe("isLatinReply", () => {
 		].join("\n");
 		expect(isLatinReply(reply)).toBe(false);
 	});
+
+	it("ignores Hangul inside bare filesystem paths", () => {
+		expect(isLatinReply("I found failure in src/테스트/log.txt; let me check the fix")).toBe(true);
+		expect(isLatinReply("I found failure in C:\\테스트\\log.txt and will fix the issue")).toBe(true);
+	});
 });
 
 describe("AgentSession response-language reminder", () => {
@@ -197,13 +213,14 @@ describe("AgentSession response-language reminder", () => {
 		options: {
 			guard?: boolean;
 			tools?: string[];
+			toolFactory?: (name: string) => AgentTool;
 			history?: AgentMessage[];
 			contextWindow?: number;
 			settings?: Record<string, unknown>;
 			runner?: (manager: SessionManager, registry: ModelRegistry) => ExtensionRunner;
 		} = {},
 	) {
-		const tools = (options.tools ?? ["probe"]).map(echoTool);
+		const tools = (options.tools ?? ["probe"]).map(name => options.toolFactory?.(name) ?? echoTool(name));
 		const bundledModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const model =
 			options.contextWindow === undefined ? bundledModel : { ...bundledModel, contextWindow: options.contextWindow };
@@ -326,6 +343,52 @@ describe("AgentSession response-language reminder", () => {
 		expect(remindedRequests(modelMessages)).toBe(0);
 	});
 
+	it("reminds when a Hangul path in the English tool intent is not prose", async () => {
+		const { session, modelMessages } = createSession([
+			{
+				text: "",
+				tools: ["probe"],
+				intent: "Checked failure in src/테스트/log.txt and will fix it",
+			},
+			{ text: "확인했습니다." },
+		]);
+		await session.prompt("고쳐줘");
+		expect(remindedRequests(modelMessages)).toBe(1);
+	});
+
+	it("reminds at the next model request when a steer interrupts tool execution", async () => {
+		let current: AgentSession | undefined;
+		let steered = false;
+		const { session, modelMessages } = createSession(
+			[
+				{ text: ENGLISH_NOTE, tools: ["probe"] },
+				{ text: ENGLISH_NOTE, tools: ["probe"] },
+				{ text: "확인했습니다." },
+			],
+			{
+				toolFactory: name =>
+					({
+						name,
+						label: name,
+						description: "Echo",
+						parameters: z.object({}),
+						execute: async () => {
+							if (!steered) {
+								steered = true;
+								await current!.steer("계속 진행해 주세요");
+							}
+							return { content: [{ type: "text", text: `${name} output` }], details: {} };
+						},
+					}) as unknown as AgentTool,
+			},
+		);
+		current = session;
+		await session.prompt("고쳐줘");
+		expect(JSON.stringify(modelMessages[1])).toContain(`${REMINDER} Korean`);
+		// The steered user message re-arms the cap, but the reminder is not repeated within it.
+		expect(modelMessages[2]!.filter(message => textOf(message).includes(REMINDER))).toHaveLength(1);
+	});
+
 	it("reminds once per user message, and again after the user writes in Korean", async () => {
 		const { session, modelMessages } = createSession([
 			{ text: ENGLISH_NOTE, tools: ["probe"] },
@@ -366,6 +429,32 @@ describe("AgentSession response-language reminder", () => {
 			new EventBus(),
 			runtime,
 			"branch-summary",
+		);
+		const { session, modelMessages } = createSession(
+			[{ text: "확인했습니다." }, { text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }],
+			{ runner: (manager, registry) => new ExtensionRunner([extension], runtime, tempDir, manager, registry) },
+		);
+		await session.prompt("고쳐줘");
+		const root = session.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "user")!;
+		await session.navigateTree(root.id, { summarize: true });
+		await session.prompt("ok");
+		expect(textOf(modelMessages.at(-1)!.at(-1)!)).toContain(`${REMINDER} Korean`);
+	});
+
+	it("records language on a root rewind when the untagged branch summary is Korean prose", async () => {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			api => {
+				api.on("session_before_tree", () => ({
+					summary: { summary: "## 목표\n빌드 오류를 수정했습니다." },
+				}));
+			},
+			tempDir,
+			new EventBus(),
+			runtime,
+			"branch-summary-untagged-korean",
 		);
 		const { session, modelMessages } = createSession(
 			[{ text: "확인했습니다." }, { text: ENGLISH_NOTE, tools: ["probe"] }, { text: "끝" }],

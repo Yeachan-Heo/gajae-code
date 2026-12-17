@@ -37,6 +37,14 @@ const MIN_LATIN_WORDS = 3;
 /** A Latin word of ordinary prose: not an acronym, an identifier, a path, or a version. */
 const PROSE_WORD = /^\p{Script=Latin}\p{Ll}+(?:['’-]\p{Script=Latin}\p{Ll}*)*$/u;
 
+/** Whitespace-delimited tokens that look like filesystem paths (`src/테스트/log.txt`, `/tmp/log`, `C:\\dir\\file`); not prose. */
+function stripFilesystemPaths(text: string): string {
+	return text
+		.split(/\s+/)
+		.filter(token => !token.includes("/") && !token.includes("\\"))
+		.join(" ");
+}
+
 /** `User language:` lines and split-turn `## User Language` headings summaries and handoffs record. */
 const RECORDED_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User language[*_]*:[*_]*[ \t]*(.*)$/i;
 const RECORDED_LANGUAGE_HEADING = /^[ \t]{0,3}#{1,6}[ \t]+[*_]*User language[*_]*:?[*_]*[ \t]*(.*)$/i;
@@ -132,7 +140,7 @@ function proseWithoutCodeOrLinks(text: string, stripQuotes: boolean): string {
 		line = stripDelimitedInLine(line, "<", ">");
 		lines[i] = line;
 	}
-	return lines.join("\n").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " ");
+	return stripFilesystemPaths(lines.join("\n").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, " "));
 }
 
 /** What is left of a message once code, quoted text, links and markup are removed. */
@@ -275,6 +283,15 @@ function recordedLanguageValues(text: string): string[] {
 	return values;
 }
 
+/**
+ * The language a summary explicitly records in the form the branch-summary reader recognizes, or
+ * `undefined` when it records none or records Latin script.
+ */
+export function recordedSummaryLanguage(text: string): string | undefined {
+	const script = recordedScript(text);
+	return script === undefined || script === "latin" ? undefined : script.language;
+}
+
 function recordedScript(text: string): UserScript | "latin" | undefined {
 	let script: UserScript | "latin" | undefined;
 	for (const recorded of recordedLanguageValues(text)) {
@@ -380,7 +397,11 @@ export function inspectUserLanguage(evidence: Iterable<LanguageEvidence>): Langu
 			continue;
 		}
 		const seen = scriptOfStats(cachedProseStats(item), script);
-		if (seen === undefined) continue;
+		if (seen === undefined) {
+			// Neutral input breaks a switch streak while keeping the tracked language.
+			latinMessages = 0;
+			continue;
+		}
 		hasEvidence = true;
 		if (seen === "latin") {
 			latinMessages++;

@@ -609,7 +609,7 @@ import {
 	isInLanguage,
 	isLatinReply,
 	type LanguageEvidence,
-	userLanguageOf,
+	recordedSummaryLanguage,
 } from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
 import { formatSessionDumpText } from "./session-dump-format";
@@ -12247,6 +12247,9 @@ export class AgentSession {
 	#deliverQueuedResponseLanguageReminder(context: AgentContext): void {
 		const isLanguageReminder = (message: AgentMessage): boolean =>
 			message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE;
+		// A steer consumed after tool execution skips the step-boundary provider, so
+		// evaluate the prior tool-call reply here as well at the request boundary.
+		this.#responseLanguageReminder(context.messages);
 		if (
 			!this.#responseLanguageReminderQueued &&
 			!context.messages.some(isLanguageReminder) &&
@@ -12280,14 +12283,14 @@ export class AgentSession {
 	}
 
 	/** Remind once per user turn when the last tool-calling reply drifted into Latin script. */
-	#responseLanguageReminder(): CustomMessage | undefined {
+	#responseLanguageReminder(messages: readonly AgentMessage[] = this.agent.state.messages): CustomMessage | undefined {
 		if (
 			!this.#responseLanguageReminders ||
 			this.#responseLanguageReminderDelivered ||
 			this.#responseLanguageReminderQueued
 		)
 			return undefined;
-		const reply = this.agent.state.messages.findLast(message => message.role === "assistant");
+		const reply = messages.findLast(message => message.role === "assistant");
 		if (!reply?.content.some(content => content.type === "toolCall")) return undefined;
 		// What the user reads of this message: its text and the intents shown for its tool calls.
 		const shown = [
@@ -12295,7 +12298,7 @@ export class AgentSession {
 			...reply.content.flatMap(content => (content.type === "toolCall" && content.intent ? [content.intent] : [])),
 		].join("\n");
 		if (!isLatinReply(shown)) return undefined;
-		const language = this.#userLanguage(this.agent.state.messages, reply);
+		const language = this.#userLanguage(messages, reply);
 		if (!language || isInLanguage(shown, language)) return undefined;
 		const reminder: CustomMessage = {
 			role: "custom",
@@ -37095,7 +37098,7 @@ export class AgentSession {
 				const destination = inspectUserLanguage(this.#languageEvidenceOf(destinationMessages));
 				if (!destination.hasEvidence && !destination.language) {
 					const language = this.#userLanguage();
-					if (language && userLanguageOf([{ kind: "summary", text: summaryText }]) !== language) {
+					if (language && recordedSummaryLanguage(summaryText) !== language) {
 						summaryText += `\n\n- User language: ${language}`;
 					}
 				}
