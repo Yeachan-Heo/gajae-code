@@ -7,23 +7,17 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection, InitializeRequest } from "@agentclientprotocol/sdk";
-import acpProtocolSchema from "@agentclientprotocol/sdk/schema/schema.json" with { type: "json" };
+import type { InitializeRequest } from "@agentclientprotocol/sdk/unstable";
 import { getConfigRootDir, setAgentDir } from "@gajae-code/utils";
-import { fromJSONSchema } from "zod/v4";
-import type * as z from "zod/v4/core";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { ACP_TERMINAL_AUTH_FLAG, prepareAcpTerminalAuthArgs } from "../src/modes/acp/terminal-auth";
-import { expectAcpStructure } from "./helpers/acp-schema";
+import { acpDefinitionSchema, expectAcpStructure } from "./helpers/acp-schema";
 
 const cleanupRoots: string[] = [];
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
-const zInitializeResponse = fromJSONSchema({
-	$schema: acpProtocolSchema.$schema,
-	$ref: "#/$defs/InitializeResponse",
-	$defs: acpProtocolSchema.$defs,
-} as unknown as z.JSONSchema.JSONSchema);
+const zInitializeResponse = acpDefinitionSchema("InitializeResponse");
 
 afterEach(async () => {
 	if (originalAgentDir) {
@@ -51,7 +45,7 @@ async function createAgent(): Promise<AcpAgent> {
 		sessionUpdate: async () => {},
 		signal: abortController.signal,
 		closed: Promise.withResolvers<void>().promise,
-	} as unknown as AgentSideConnection;
+	} as unknown as AcpClientPeer;
 
 	return new AcpAgent(connection, { agentDir });
 }

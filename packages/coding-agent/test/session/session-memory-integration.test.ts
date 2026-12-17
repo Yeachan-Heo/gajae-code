@@ -1008,6 +1008,41 @@ describe("bounded provider context traversal", () => {
 			await manager.close();
 		}
 	});
+	it("keeps legacy IRC transcript-only when cold provider state precedes a partially committed clear", async () => {
+		const storage = new MemorySessionStorage();
+		const file = "/sessions/partial-clear.jsonl";
+		const records = [
+			{ type: "session", version: 5, id: "partial-clear", timestamp: "0", cwd: "/cwd" },
+			{ type: "thinking_level_change", id: "level", parentId: null, timestamp: "0", thinkingLevel: "high" },
+			{ type: "custom", id: "kept", parentId: "level", timestamp: "0", customType: "node", data: {} },
+			{
+				type: "compaction",
+				id: "compact",
+				parentId: "kept",
+				timestamp: "0",
+				summary: "summary",
+				firstKeptEntryId: "kept",
+				tokensBefore: 1,
+			},
+		];
+		storage.writeTextSync(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		const destination = SessionManager.explicitDestination("/sessions");
+		const manager = await SessionManager.open(file, destination, storage, "copy-retain", "enabled");
+		// Only the root landed; the post-clear settings append never committed.
+		manager.appendContextClearEntry();
+		manager.appendCustomMessageEntry("irc:incoming", "legacy question", true);
+		await manager.flush();
+		await manager.close();
+		const resumed = await SessionManager.open(file, destination, storage, "copy-retain", "enabled");
+		try {
+			expect(resumed.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			expect(resumed.buildSessionContext().messages).toMatchObject([
+				{ content: "legacy question", display: true, details: { excludeFromContext: true } },
+			]);
+		} finally {
+			await resumed.close();
+		}
+	});
 	it("preserves pre-compaction provider state across retirement and exact reopen", async () => {
 		const storage = new MemorySessionStorage();
 		const sessionFile = "/sessions/provider-state.jsonl";

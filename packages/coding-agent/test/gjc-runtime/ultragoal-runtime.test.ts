@@ -10,8 +10,17 @@ import {
 	sessionStateDir,
 	sessionUltragoalDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
-import { reconcileWorkflowSkillState } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import {
+	modeStateDigest,
+	reconcileWorkflowSkillState,
+	runNativeStateCommand,
+	ultragoalProjectionDigest,
+} from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
+import * as stateWriter from "@gajae-code/coding-agent/gjc-runtime/state-writer";
+import {
+	isUltragoalAskBlocked,
+	isUltragoalPauseBlocked,
+	readUltragoalVerificationState,
 	validateCompletionReceipt,
 	verifyUltragoalDurableCompletionState,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-guard";
@@ -19,8 +28,10 @@ import {
 import {
 	addUltragoalSubgoal,
 	buildUltragoalHudSummary,
+	checkpointAndContinueUltragoalGoal,
 	checkpointUltragoalGoal,
 	createUltragoalPlan,
+	getUltragoalPaths,
 	getUltragoalStatus,
 	hashStructuredValue,
 	readUltragoalLedger,
@@ -28,14 +39,19 @@ import {
 	recordUltragoalReviewBlockers,
 	resolveCliReplayCommand,
 	resolveGitBase,
+	retireUltragoalPlan,
 	runNativeUltragoalCommand,
+	selectUltragoalNudgeTarget,
 	startNextUltragoalGoal,
 	type UltragoalCommandResult,
 	UltragoalReviewBlockerRecursionCapError,
 	validateExecutorQaRedTeamEvidenceForReview,
 	validateUltragoalQualityGateReadOnly,
 	waitForReplayProcessWithTimeout,
+	withExistingUltragoalPlanOwnership,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
+import { projectUltragoalRun } from "@gajae-code/coding-agent/gjc-runtime/workflow-recovery-projection";
+import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/skill-state/active-state";
 import { PNG_SIGNATURE, pngChunk } from "../helpers/png";
 import { readJson } from "../helpers/read-json";
@@ -1190,6 +1206,134 @@ describe("native GJC ultragoal runtime", () => {
 		expect(result.stdout).toContain("No ultragoal plan found");
 		expect(status.exists).toBe(false);
 		expect(status.status).toBe("missing");
+	});
+
+	it.each([
+		{ supersededPlanSha256: "x" },
+		{ supersededPlanSha256: "" },
+		{ supersededPlanSha256: 42 },
+		{ supersededPlanSha256: null },
+		{ supersededPlanSha256: "A".repeat(64) },
+		{ supersededProjectionSha256: null },
+		{ supersededProjectionSha256: "b".repeat(64) },
+		{ supersededPlanSha256: "a".repeat(64) },
+		{ supersededPlanSha256: "a".repeat(64), supersededProjectionSha256: "invalid" },
+	])("rejects a malformed retirement marker through native status and completion guards (%j)", async marker => {
+		const root = await tempDir();
+		const create = await runNativeUltragoalCommand(["create-goals", "--brief", "Ship the fix"], root);
+		expect(create.status).toBe(0);
+		const control = await runNativeUltragoalCommand(["status", "--json"], root);
+		expect(control.status).toBe(0);
+		expect(JSON.parse(control.stdout ?? "{}")).toMatchObject({ exists: true, status: "pending" });
+
+		const mode = Bun.file(sessionModeStatePath(root, TEST_SESSION_ID, "ultragoal"));
+		const activeEntry = Bun.file(activeEntryPath(root, TEST_SESSION_ID, "ultragoal"));
+		const [priorMode, priorEntry] = await Promise.all([mode.text(), activeEntry.text()]);
+		const goalsPath = getUltragoalPaths(root, TEST_SESSION_ID).goalsPath;
+		const plan = await Bun.file(goalsPath).json();
+		await Bun.write(goalsPath, JSON.stringify({ ...plan, ...marker }));
+
+		const malformed = await runNativeUltragoalCommand(["status", "--json"], root);
+		expect(malformed.status).toBe(1);
+		expect(malformed.stdout).toBeUndefined();
+		expect(malformed.stderr).toContain(
+			`Invalid ultragoal plan: ${marker.supersededPlanSha256 === "a".repeat(64) ? "supersededProjectionSha256" : "supersededPlanSha256"}`,
+		);
+		await expect(startNextUltragoalGoal({ cwd: root })).rejects.toThrow("Invalid ultragoal plan");
+		expect(await mode.text()).toBe(priorMode);
+		expect(await activeEntry.text()).toBe(priorEntry);
+		expect(await isUltragoalAskBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({
+			active: true,
+			source: "durable_state_unreadable",
+		});
+		expect(await isUltragoalPauseBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({ blocked: true });
+	});
+
+	it("does not release completion or ask guards for an unauthenticated retirement marker", async () => {
+		const root = await tempDir();
+		const create = await runNativeUltragoalCommand(["create-goals", "--brief", "Ship the fix"], root);
+		expect(create.status).toBe(0);
+		const goalsPath = getUltragoalPaths(root, TEST_SESSION_ID).goalsPath;
+		const plan = await Bun.file(goalsPath).json();
+		await Bun.write(
+			goalsPath,
+			JSON.stringify({
+				...plan,
+				supersededPlanSha256: "a".repeat(64),
+				supersededProjectionSha256: null,
+			}),
+		);
+		expect(await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).toMatchObject({
+			state: "unreadable_fail_closed",
+		});
+		expect(await isUltragoalAskBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({
+			active: true,
+			source: "durable_state_unreadable",
+		});
+		expect(await isUltragoalPauseBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({ blocked: true });
+		expect(
+			await readUltragoalVerificationState({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				currentGoal: { objective: plan.gjcObjective },
+			}),
+		).toMatchObject({ state: "unreadable_fail_closed" });
+	});
+
+	it("releases completion and ask guards for a durable retirement matching the marker", async () => {
+		const root = await tempDir();
+		const create = await runNativeUltragoalCommand(["create-goals", "--brief", "Ship the fix"], root);
+		expect(create.status).toBe(0);
+		const goalsPath = getUltragoalPaths(root, TEST_SESSION_ID).goalsPath;
+		const modePath = sessionModeStatePath(root, TEST_SESSION_ID, "ultragoal");
+		const plan = await Bun.file(goalsPath).json();
+		const live = (await readVisibleSkillActiveState(root, TEST_SESSION_ID))?.active_skills?.find(
+			entry => entry.skill === "ultragoal",
+		);
+		if (!live?.activated_at) throw new Error("expected an active Ultragoal projection");
+		const projectionSha256 = ultragoalProjectionDigest(live);
+		const planSha256 = await modeStateDigest(goalsPath);
+		const stateSha256 = await modeStateDigest(modePath);
+		const cleared = await runNativeStateCommand(
+			[
+				"clear",
+				"--mode",
+				"ultragoal",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--expect-activated-at",
+				live.activated_at,
+				"--expect-state-sha256",
+				stateSha256,
+			],
+			root,
+			{
+				ultragoalClear: {
+					capturedStateSha256: stateSha256,
+					capturedProjectionSha256: projectionSha256,
+					projectionSha256,
+					retire: {
+						planSha256,
+						publish: entry =>
+							withExistingUltragoalPlanOwnership(root, TEST_SESSION_ID, () =>
+								retireUltragoalPlan(root, TEST_SESSION_ID, planSha256, entry),
+							),
+					},
+				},
+			},
+		);
+		expect(cleared.status, cleared.stderr).toBe(0);
+		expect(await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).toMatchObject({
+			state: "inactive",
+		});
+		expect(await isUltragoalAskBlocked(root, { sessionId: TEST_SESSION_ID })).toMatchObject({ active: false });
+		expect(
+			await readUltragoalVerificationState({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				currentGoal: { objective: plan.gjcObjective },
+			}),
+		).toMatchObject({ state: "inactive" });
 	});
 
 	it("creates a durable aggregate plan and ledger", async () => {
@@ -3228,6 +3372,115 @@ describe("native GJC ultragoal runtime", () => {
 		});
 		expect(receipt.quality_gate_hash).toEqual(expect.any(String));
 		expect(receipt).not.toHaveProperty("goals");
+	});
+
+	it("selects the next pending story and advances again after a native checkpoint", async () => {
+		const root = await fs.realpath(await tempDir());
+		await createUltragoalPlan({
+			cwd: root,
+			brief: "@goal: First\nFirst step\n@goal: Second\nSecond step\n@goal: Third\nThird step",
+		});
+		await startNextUltragoalGoal({ cwd: root });
+		const gate = await passingLiveQualityGate(root);
+		const partial = await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "complete",
+			evidence: "First story verified",
+			qualityGateJson: gate,
+		});
+		expect(partial.goals.map(goal => goal.status)).toEqual(["complete", "pending", "pending"]);
+		expect(selectUltragoalNudgeTarget(partial)).toEqual({ goalId: "G002", targetKind: "story" });
+		const status = await runNativeUltragoalCommand(["status", "--json"], root);
+		expect(status.status, status.stderr).toBe(0);
+		expect(JSON.parse(status.stdout ?? "{}")).toMatchObject({ status: "pending", currentGoal: { id: "G002" } });
+
+		const selected = await runNativeUltragoalCommand(["complete-goals", "--json"], root);
+		expect(selected.status, selected.stderr).toBe(0);
+		expect(JSON.parse(selected.stdout ?? "{}")).toMatchObject({ next_action: "execute-goal", goal_id: "G002" });
+		const checkpoint = await runNativeUltragoalCommand(
+			[
+				"checkpoint",
+				"--goal-id",
+				"G002",
+				"--status",
+				"complete",
+				"--evidence",
+				"Second story verified",
+				"--quality-gate-json",
+				gate,
+				"--json",
+			],
+			root,
+		);
+		expect(checkpoint.status, checkpoint.stderr).toBe(0);
+		expect(JSON.parse(checkpoint.stdout ?? "{}")).toMatchObject({
+			goal_id: "G002",
+			all_complete: false,
+			next_goal_id: "G003",
+			next_goal_status: "active",
+			started_next: true,
+		});
+		expect((await readUltragoalPlan(root))?.goals.map(goal => goal.status)).toEqual([
+			"complete",
+			"complete",
+			"active",
+		]);
+	});
+
+	it("creates an initial plan for review-start and reuses the same open blockers on replay", async () => {
+		const root = await fs.realpath(await tempDir());
+		const review = () => runNativeUltragoalCommand(["review", "--mode", "review-start", "--json"], root);
+		const first = await review();
+		expect(first.status, first.stderr).toBe(0);
+		const plan = await readUltragoalPlan(root);
+		expect(plan?.goals[0]).toMatchObject({ status: "pending", steering: { kind: "review_blocker" } });
+		const ledger = Bun.file(getUltragoalPaths(root, TEST_SESSION_ID).ledgerPath);
+		const recorded = await ledger.text();
+		expect(recorded).toContain("review_blockers_recorded");
+		const replay = await review();
+		expect(replay.status, replay.stderr).toBe(0);
+		expect((await readUltragoalPlan(root))?.goals).toEqual(plan?.goals);
+		expect(await ledger.text()).toBe(recorded);
+	});
+
+	it.each(["blocker", "advance"])("fences delayed %s after native plan replacement", async route => {
+		const cwd = await fs.realpath(await tempDir());
+		await createUltragoalPlan({ cwd, brief: "@goal Original work\n@goal Additional work" });
+		await startNextUltragoalGoal({ cwd });
+		const qualityGateJson = await passingLiveQualityGate(cwd);
+		const paths = getUltragoalPaths(cwd, TEST_SESSION_ID);
+		const bytes = () =>
+			Promise.all([paths.goalsPath, paths.briefPath, paths.ledgerPath].map(file => fs.readFile(file, "utf8")));
+		let replacement: string[] | undefined;
+		const lock = stateWriter.withWorkflowStateLock;
+		const cut = spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
+			const result = await lock(file, fn, options);
+			if (file === paths.goalsPath && !replacement) {
+				cut.mockRestore();
+				await createUltragoalPlan({ cwd, brief: "Replacement work" });
+				replacement = await bytes();
+			}
+			return result;
+		});
+		try {
+			const common = { cwd, goalId: "G001", evidence: "Verified original work" };
+			const delayed =
+				route === "blocker"
+					? recordUltragoalReviewBlockers({ ...common, title: "Review", objective: "Revise old work" })
+					: checkpointAndContinueUltragoalGoal({
+							...common,
+							status: "complete",
+							advanceNext: true,
+							qualityGateJson,
+						});
+			await expect(delayed).rejects.toThrow("Ultragoal plan changed");
+		} finally {
+			cut.mockRestore();
+		}
+		if (!replacement) throw new Error("Checkpoint did not publish");
+		expect(await bytes()).toEqual(replacement);
+		expect((await startNextUltragoalGoal({ cwd })).goal?.title).toContain("Replacement");
 	});
 
 	it("prints checkpoint-specific help with receipt guidance", async () => {
@@ -6362,6 +6615,190 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			const stillActive = active?.active_skills?.find(e => e.skill === "ultragoal" && e.active === true);
 			expect(stillActive).toBeUndefined();
 		});
+	});
+
+	it("protects completed plan history from native commands during a new planning activation", async () => {
+		const root = await fs.realpath(await tempDir());
+		const native = (...args: string[]) => runNativeUltragoalCommand([...args, "--json"], root);
+		const paths = getUltragoalPaths(root, TEST_SESSION_ID);
+		const readFiles = (...files: string[]) => Promise.all(files.map(file => fs.readFile(file, "utf8")));
+		const readEvidence = () => readFiles(paths.goalsPath, paths.briefPath, paths.ledgerPath);
+		const readPlanning = () => readFiles(modeStatePath(root), activeEntryPath(root, TEST_SESSION_ID, "ultragoal"));
+		const checkpoint = (evidence: string, gate: string) =>
+			native(
+				"checkpoint",
+				"--goal-id",
+				"G001",
+				"--status",
+				"complete",
+				"--evidence",
+				evidence,
+				"--quality-gate-json",
+				gate,
+			);
+
+		const created = await native("create-goals", "--brief", "Ship the fix");
+		expect(created.status, created.stderr).toBe(0);
+		const started = await native("complete-goals");
+		expect(started.status, started.stderr).toBe(0);
+		const completed = await checkpoint("Verified the final story", await passingLiveQualityGate(root));
+		expect(completed.status, completed.stderr).toBe(0);
+		const historical = await native("complete-goals");
+		expect(historical.status, historical.stderr).toBe(0);
+		expect(JSON.parse(historical.stdout ?? "{}")).toMatchObject({ all_complete: true, next_action: "none" });
+		const priorEvidence = await readEvidence();
+
+		const steer = [
+			"steer",
+			"--kind",
+			"add_subgoal",
+			"--title",
+			"Delayed steering",
+			"--objective",
+			"Add a goal",
+			"--evidence",
+			"A follow-up emerged",
+			"--rationale",
+			"Verify the follow-up",
+		];
+		const lock = stateWriter.withWorkflowStateLock;
+		let planning: string[] | undefined;
+		const race = spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
+			if (file === paths.goalsPath && !planning) {
+				const activation = await ensureWorkflowSkillActivationSeed({
+					cwd: root,
+					sessionId: TEST_SESSION_ID,
+					skill: "ultragoal",
+				});
+				expect(activation.seeded).toBe(true);
+				planning = await readPlanning();
+			}
+			return lock(file, fn, options);
+		});
+		try {
+			const delayed = await native(...steer);
+			expect(delayed.status).toBe(1);
+			expect(delayed.stderr).toContain("create-goals");
+		} finally {
+			race.mockRestore();
+		}
+		if (!planning) throw new Error("Expected planning activation before steering publication");
+		expect(JSON.parse(planning[0])).toMatchObject({ active: true, current_phase: "goal-planning" });
+		expect(await readEvidence()).toEqual(priorEvidence);
+		expect(await readPlanning()).toEqual(planning);
+
+		for (const command of [
+			["complete-goals"],
+			["checkpoint", "--goal-id", "G001", "--status", "complete", "--evidence", "Verified the final story"],
+			["steer", "--kind", "annotate_ledger", "--evidence", "New planning", "--rationale", "Record a detail"],
+			steer,
+			[
+				"record-review-blockers",
+				"--goal-id",
+				"G001",
+				"--objective",
+				"Review the next export",
+				"--evidence",
+				"New planning",
+			],
+		]) {
+			const blocked = await native(...command);
+			expect(blocked.status, command.join(" ")).toBe(1);
+			expect(blocked.stderr).toContain("create-goals");
+			expect(await readEvidence()).toEqual(priorEvidence);
+			expect(await readPlanning()).toEqual(planning);
+		}
+
+		const replacement = await native("create-goals", "--brief", "Ship the replacement");
+		expect(replacement.status, replacement.stderr).toBe(0);
+		expect((await readUltragoalPlan(root))?.goals).toMatchObject([
+			{ title: "Ship the replacement", status: "pending" },
+		]);
+		const nextGoal = await native("complete-goals");
+		expect(nextGoal.status, nextGoal.stderr).toBe(0);
+		expect(JSON.parse(nextGoal.stdout ?? "{}")).toMatchObject({
+			all_complete: false,
+			next_action: "execute-goal",
+			goal_id: "G001",
+		});
+		const verified = await checkpoint("Replacement verified", await passingLiveQualityGate(root));
+		expect(verified.status, verified.stderr).toBe(0);
+		expect(JSON.parse(verified.stdout ?? "{}")).toMatchObject({
+			all_complete: true,
+			goal_id: "G001",
+			status: "complete",
+		});
+	});
+
+	it("keeps completed history out of compaction recovery during a legacy Ultragoal handoff", async () => {
+		const cwd = await fs.realpath(await tempDir());
+		const sessionId = TEST_SESSION_ID;
+		const { goalsPath, ledgerPath } = getUltragoalPaths(cwd, sessionId);
+		const plan = {
+			version: 1,
+			gjcObjective: "Previous Ultragoal objective",
+			createdAt: "2025-01-01T00:00:00.000Z",
+			updatedAt: "2025-01-01T01:00:00.000Z",
+			goals: [{ id: "G001", title: "Previous story", status: "complete" }],
+		};
+		const planText = JSON.stringify(plan);
+		await Bun.write(goalsPath, planText);
+		await Bun.write(ledgerPath, '{"event":"goal_checkpointed","status":"complete","goalId":"G001"}\n');
+		const recover = () => projectUltragoalRun({ cwd, sessionId });
+		const history = {
+			objective: plan.gjcObjective,
+			nextAction: { actionClass: "final-aggregate-checkpoint" },
+		};
+		expect(await recover()).toMatchObject(history);
+
+		const seed = await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "autoresearch" });
+		expect(seed.seeded).toBe(true);
+		const handoff = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ultragoal", "--session-id", sessionId],
+			cwd,
+		);
+		expect(handoff.status, handoff.stderr).toBe(0);
+		const legacy = await readModeState(cwd);
+		expect(legacy.ultragoal_planning_after_plan_sha256).toBe(await modeStateDigest(goalsPath));
+		expect(await recover()).toBeUndefined();
+
+		// Recreate the base writer's callee envelope: no plan binding, but a
+		// checksummed mode receipt carrying the actual handoff identity and paths.
+		delete legacy.ultragoal_planning_after_plan_sha256;
+		const file = modeStatePath(cwd);
+		const writeMode = (state: Record<string, unknown>) =>
+			Bun.write(file, JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(state, file)));
+		await writeMode(legacy);
+		const legacyText = await Bun.file(file).text();
+		expect(await recover()).toBeUndefined();
+		expect(await getUltragoalStatus(cwd, sessionId)).toMatchObject({ status: "goal-planning", goals: [] });
+		expect(await Bun.file(goalsPath).text()).toBe(planText);
+		expect(await Bun.file(file).text()).toBe(legacyText);
+
+		const receipt = legacy.receipt as Record<string, unknown>;
+		for (const override of [
+			{ active: false },
+			{ session_id: "different-session" },
+			{ ultragoal_planning_after_plan_sha256: "b".repeat(64) },
+			{ ultragoal_planning_after_plan_sha256: null },
+			{ receipt: { ...receipt, command: "gjc state ultragoal write" } },
+			{ receipt: { ...receipt, mutation_id: "previous-handoff" } },
+			{ receipt: { ...receipt, storage_path: sessionModeStatePath(cwd, "different-session", "ultragoal") } },
+		]) {
+			await writeMode({ ...legacy, ...override });
+			expect(await recover(), JSON.stringify(override)).toMatchObject(history);
+		}
+		await Bun.write(file, JSON.stringify({ ...JSON.parse(legacyText), objective: "tampered after stamping" }));
+		expect(await recover()).toMatchObject(history);
+
+		await Bun.write(file, legacyText);
+		const newer = new Date(Date.parse(String(legacy.handoff_at)) + 1).toISOString();
+		for (const updatedAt of [newer, legacy.handoff_at, undefined, "invalid"]) {
+			await Bun.write(goalsPath, JSON.stringify({ ...plan, updatedAt }));
+			expect(await recover()).toMatchObject(history);
+		}
+		await Bun.write(goalsPath, JSON.stringify({ ...plan, goals: [{ ...plan.goals[0], status: "active" }] }));
+		expect(await recover()).toMatchObject({ nextAction: { actionClass: "continue-current-goal", goalId: "G001" } });
 	});
 
 	it("reconcileWorkflowSkillState bypasses transition-edge validation but keeps phase validation (AC3)", async () => {

@@ -11,6 +11,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { $credentialEnv } from "./env";
 
 type CacheKey = string | bigint | number;
 
@@ -93,8 +94,9 @@ function isXcodeBin(command: string): boolean {
 // Resolve the active Xcode developer directory once, without spawning any process.
 // Priority: $DEVELOPER_DIR env → /var/db/xcode_select_link symlink → common fallback paths.
 function getDeveloperDirs(): string | null {
-	// 1. Explicit env override
-	const envDir = process.env.DEVELOPER_DIR;
+	// 1. Explicit env override. The directory decides which programs run, so a
+	// value the project `.env` declares is not used.
+	const envDir = $credentialEnv("DEVELOPER_DIR");
 	if (envDir && fs.existsSync(envDir)) {
 		return envDir;
 	}

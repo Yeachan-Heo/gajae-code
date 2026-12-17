@@ -2223,10 +2223,10 @@ export const SETTINGS_SCHEMA = {
 			description: "Fixed token limit for context maintenance; overrides percentage if set",
 			options: [
 				{ value: "default", label: "Default", description: "Use percentage-based threshold" },
-				{ value: "25000", label: "25K tokens", description: "Quarter of a 200K window" },
-				{ value: "50000", label: "50K tokens", description: "Half of a 200K window" },
-				{ value: "100000", label: "100K tokens", description: "Half of a 200K window" },
-				{ value: "150000", label: "150K tokens", description: "Three-quarters of a 200K window" },
+				{ value: "25000", label: "25K tokens", description: "1/8 of a 200K window" },
+				{ value: "50000", label: "50K tokens", description: "1/4 of a 200K window" },
+				{ value: "100000", label: "100K tokens", description: "1/2 of a 200K window" },
+				{ value: "150000", label: "150K tokens", description: "3/4 of a 200K window" },
 				{ value: "200000", label: "200K tokens", description: "Full standard context window" },
 				{ value: "300000", label: "300K tokens", description: "Large context window" },
 				{ value: "500000", label: "500K tokens", description: "Very large context window" },
@@ -2319,6 +2319,17 @@ export const SETTINGS_SCHEMA = {
 	"compaction.autoContinue": { type: "boolean", default: true },
 
 	"compaction.remoteEndpoint": { type: "string", default: undefined },
+
+	"compaction.remoteEndpointMaxTokens": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "context",
+			label: "Remote Compaction Output Cap",
+			description:
+				"Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+		},
+	},
 
 	// Below-threshold maintenance pruning (Finding 13). Internal/measurement-only:
 	// keep the runtime setting for targeted experiments, but do not expose it in
@@ -4174,6 +4185,8 @@ export const SETTINGS_SCHEMA = {
 			"parallel",
 			"searxng",
 			"keenable",
+			"specstream",
+			"sofya",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4236,6 +4249,8 @@ export const SETTINGS_SCHEMA = {
 					label: "Keenable",
 					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
 				},
+				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
+				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 			],
 		},
 	},
@@ -4805,6 +4820,7 @@ export interface CompactionSettings {
 	autoContinue: boolean;
 	remoteEnabled: boolean;
 	remoteEndpoint: string | undefined;
+	remoteEndpointMaxTokens: boolean;
 	maintenancePruningEnabled: boolean;
 	maintenancePruningMinSavingsTokens: number;
 	idleEnabled: boolean;

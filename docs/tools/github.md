@@ -50,7 +50,7 @@ The tool returns a single text result built by `buildTextResult()` in `packages/
   - `pr_checkout` adds `checkouts: GhPrCheckoutSummary[]`.
   - `run_watch` adds `watch: GhRunWatchViewDetails`, which drives the custom live/result renderer in `packages/coding-agent/src/tools/gh-renderer.ts`.
 - Artifact trailer: when `artifactId` is present, the text body gets an appended line like `Full failed-job logs: artifact://<id>`.
-  - `run_watch` allocates artifacts with `session.allocateOutputArtifact("github")`; persistent sessions therefore save failed-log bodies as `<artifact-dir>/<id>.github.log`.
+  - `run_watch` allocates artifacts with `session.allocateOutputArtifact("github")`; when it returns a writable path, failed-log bodies are saved as `<artifact-dir>/<id>.github.log`. Sessions whose artifacts live in a managed store return no path, so no artifact is saved and no trailer is added.
 
 `run_watch` is the only streaming op. It emits `onUpdate` snapshots while polling, then returns one final text result.
 
@@ -209,7 +209,7 @@ Push target resolution reads the `branch.<name>.gjcPrHeadRef`, `pushRemote`/`rem
 | Optional fields | `repo`, `branch`, `run`, `tail` |
 | `gh` command | Repo resolution: `gh repo view --json nameWithOwner -q .nameWithOwner` when `repo` and run URL repo are both absent. Single-run mode uses `gh api --method GET /repos/<repo>/actions/runs/<runId>` and `gh api --method GET /repos/<repo>/actions/runs/<runId>/jobs`. Commit mode uses `gh api --method GET /repos/<repo>/branches/<branch>`, `gh api --method GET /repos/<repo>/actions/runs`, `gh api --method GET /repos/<repo>/actions/runs/<runId>/jobs`, and `gh api /repos/<repo>/actions/jobs/<jobId>/logs` for failed jobs. |
 | Batching | Implicit batching only in commit mode: all workflow runs for one commit are tracked together. |
-| Output | Streaming watch snapshots via `onUpdate`, then a final text report. On failure, appends `Full failed-job logs: artifact://<id>` and sets `details.artifactId`. |
+| Output | Streaming watch snapshots via `onUpdate`, then a final text report. On failure, when the session returns a writable artifact path, appends `Full failed-job logs: artifact://<id>` and sets `details.artifactId`. |
 
 Watch flow:
 - `run` parsing accepts either a decimal run ID or a full run URL. URL repo must match explicit `repo` when both are given.

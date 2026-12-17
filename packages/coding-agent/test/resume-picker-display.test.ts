@@ -115,3 +115,81 @@ describe("resume picker display", () => {
 		);
 	});
 });
+
+describe("resume picker directory navigation", () => {
+	it("groups the all-directories view by cwd with counts and recent activity", async () => {
+		const now = Date.now();
+		const local = {
+			...info("local", "Local", "local note"),
+			cwd: "/work/current",
+			modified: new Date(now - 3 * 60 * 60 * 1000),
+		};
+		const remoteOne = {
+			...info("remote-one", "Remote one", "remote note one"),
+			cwd: "/work/other",
+			modified: new Date(now - 2 * 60 * 60 * 1000),
+		};
+		const remoteTwo = {
+			...info("remote-two", "Remote two", "remote note two"),
+			cwd: "/work/other",
+			modified: new Date(now - 5 * 60 * 1000),
+		};
+		const component = picker([local]);
+		component.setAllSessionsLoader(async () => [local, remoteOne, remoteTwo]);
+		component.handleInput("\u001b[D");
+		await Promise.resolve();
+		const raw = Bun.stripANSI(component.render(100).join("\n"));
+		expect(raw).toContain("All directories");
+		expect(raw).toContain("/work/other");
+		expect(raw).toContain("2 sessions");
+		expect(raw).toContain("5 minutes ago");
+		expect(raw).toContain("/work/current");
+		expect(raw).toContain("1 session");
+		expect(raw).toContain("3 hours ago");
+		expect(raw).not.toContain("Tab");
+		expect(raw).toContain("Enter or →");
+		// Most recent activity sorts directories first.
+		expect(raw.indexOf("/work/other")).toBeLessThan(raw.indexOf("/work/current"));
+	});
+
+	it("describes the arrow and Enter hints without any Tab scope toggle", () => {
+		const component = picker([info("one", "One", "one note")]);
+		component.setAllSessionsLoader(async () => [info("one", "One", "one note")]);
+		const raw = Bun.stripANSI(component.render(120).join("\n"));
+		expect(raw).toContain("Current directory");
+		expect(raw).toContain("← all directories");
+		expect(raw).toContain("Enter to select");
+		expect(raw).not.toContain("Tab");
+	});
+});
+
+describe("resume picker search", () => {
+	function select(sessions: SessionInfo[], query: string): string | undefined {
+		let selected: string | undefined;
+		const selector = new SessionSelectorComponent(
+			sessions,
+			session => {
+				selected = session;
+			},
+			() => {},
+			() => {},
+			async () => true,
+		);
+		for (const char of query) selector.handleInput(char);
+		selector.handleInput("\r");
+		return selected;
+	}
+
+	it("keeps non-contiguous fuzzy matches selectable", () => {
+		const target = info("a1", "resume flow", "pick up where we left off");
+		const other = info("b2", "unrelated", "nothing here");
+		// "rsm" is an ordered subsequence of "resume", never a contiguous substring.
+		expect(select([other, target], "rsm")).toBe(target.path);
+	});
+
+	it("keeps token matches whose tokens are not adjacent in the search text", () => {
+		const target = info("a1", "deploy notes", "fix the staging rollout");
+		const other = info("b2", "unrelated", "nothing here");
+		expect(select([other, target], "rollout deploy")).toBe(target.path);
+	});
+});
