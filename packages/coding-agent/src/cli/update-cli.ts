@@ -1552,7 +1552,7 @@ export interface BinaryUpdateFlow {
 	replace(options: BinaryReplacementOptions): Promise<InstalledVersionVerification>;
 	verifyInstalledVersion(expectedVersion: string): Promise<InstalledVersionVerification>;
 	/** Called once fsync has succeeded, right before replacement begins. */
-	beforeReplace?(): void;
+	beforeReplace?(tempPath: string): void | Promise<void>;
 }
 
 function binaryStagingPath(targetPath: string, stamp: string): string {
@@ -1756,7 +1756,7 @@ export async function runBinaryUpdateFlow(
 		await flow.download(url, tempPath);
 		await flow.fsync(tempPath);
 
-		flow.beforeReplace?.();
+		await flow.beforeReplace?.(tempPath);
 		verification = await flow.replace({
 			targetPath,
 			tempPath,
@@ -1892,6 +1892,7 @@ async function updateViaBinaryAt(
 	targetPath: string,
 	expectedVersion: string,
 	registry?: string,
+	recoverBeforeReplace: (runtimePath: string) => Promise<void> = runPostUpdateRecovery,
 ): Promise<InstalledVersionVerification> {
 	const linuxLibc = process.platform === "linux" ? detectLinuxLibc() : undefined;
 	if (linuxLibc !== undefined) assertSupportedLinuxLibc(linuxLibc);
@@ -1907,7 +1908,13 @@ async function updateViaBinaryAt(
 		fsync: fsyncFile,
 		replace: replaceBinaryForUpdate,
 		verifyInstalledVersion: version => verifyInstalledRuntime(version, targetPath),
-		beforeReplace: () => console.log(chalk.dim("Installing update...")),
+		beforeReplace: async tempPath => {
+			console.log(chalk.dim("Installing update..."));
+			// Retire old-generation daemons before the replacement rename so an
+			// interruption after publication cannot leave an opt-out-blind daemon
+			// attached to a resumed opted-out session.
+			await recoverBeforeReplace(tempPath);
+		},
 	});
 
 	if (verification.cleanupWarning)
@@ -2087,6 +2094,7 @@ async function performUpdate(
 	target: UpdateTarget,
 	expectedVersion: string,
 	registry?: string,
+	recoverBeforeReplace?: (runtimePath: string) => Promise<void>,
 ): Promise<InstalledVersionVerification> {
 	if (target.method === "migrate") {
 		if (target.previousPath) {
@@ -2096,10 +2104,10 @@ async function performUpdate(
 				),
 			);
 		}
-		return await updateViaBinaryAt(target.path, expectedVersion, registry);
+		return await updateViaBinaryAt(target.path, expectedVersion, registry, recoverBeforeReplace);
 	}
 	if (target.method === "binary") {
-		return await updateViaBinaryAt(target.path, expectedVersion, registry);
+		return await updateViaBinaryAt(target.path, expectedVersion, registry, recoverBeforeReplace);
 	}
 	const fallbackPath = defaultUserBinaryPath();
 	console.log(
@@ -2107,7 +2115,7 @@ async function performUpdate(
 			`Package-manager updates are no longer the default. Installing a standalone binary at ${fallbackPath}.`,
 		),
 	);
-	return await updateViaBinaryAt(fallbackPath, expectedVersion, registry);
+	return await updateViaBinaryAt(fallbackPath, expectedVersion, registry, recoverBeforeReplace);
 }
 
 /** How the update command should proceed after comparing versions. */
@@ -2193,7 +2201,11 @@ export async function runUpdateCommand(
 	const lookupRelease = deps.getLatestRelease ?? getLatestRelease;
 	const resolveTarget = deps.resolveUpdateTarget ?? resolveUpdateTarget;
 	const verifyTarget = deps.verifyMigrationTarget ?? verifyMigrationTarget;
-	const update = deps.performUpdate ?? performUpdate;
+	const recoverPostUpdate = deps.runPostUpdateRecovery ?? runPostUpdateRecovery;
+	const update =
+		deps.performUpdate ??
+		((target: UpdateTarget, expectedVersion: string, registry?: string) =>
+			performUpdate(target, expectedVersion, registry, recoverPostUpdate));
 	const refreshDefaults = deps.refreshInstalledDefaultSkills ?? refreshInstalledDefaultSkills;
 	const exit = deps.exit ?? process.exit;
 	const writeStdout = deps.writeStdout ?? (text => process.stdout.write(text));
@@ -2333,7 +2345,7 @@ export async function runUpdateCommand(
 			} else {
 				printSuccessfulVerification(release.version);
 			}
-			await (deps.runPostUpdateRecovery ?? runPostUpdateRecovery)(verification.path);
+			await recoverPostUpdate(verification.path);
 		} else if (!deps.performUpdate) throw new Error("verified installed runtime path is unavailable");
 	} catch (err) {
 		record("update_install_failed", { channel, result: "failed", installMethod: target.method });

@@ -1257,4 +1257,139 @@ describe("notification opt-out suppression (#8383)", () => {
 			}
 		});
 	}, 20_000);
+
+	test("SDK-only opted-out host fences a resident legacy notification router from replay and live delivery", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFY: "off", GJC_NOTIFICATIONS: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-sdk-only-router-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+
+				createSdkSessionRuntimeExtension(api, {
+					agentDir,
+					createTransport: input => createSdkWebSocketTransport(input),
+				});
+
+				const sessionId = `optout-sdk-only-router-${Date.now()}`;
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Ordinary opted-out",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+
+				const legacyDelivered: Array<Record<string, unknown>> = [];
+				let legacyAttached = false;
+				// Base-version notification routers have no opt-out filter and do not
+				// advertise NOTIFICATION_ROUTER_CAPABILITY; they attach by observer marker.
+				const legacyRouter = new SessionRouter({
+					agentDir,
+					observer: true,
+					deps: {
+						onAttachmentReady: () => {
+							legacyAttached = true;
+						},
+						onNotificationFrame: (_, frame) => {
+							legacyDelivered.push(frame.body as Record<string, unknown>);
+						},
+						onFrame: (_, frame) => {
+							legacyDelivered.push(frame.body as Record<string, unknown>);
+						},
+					},
+				});
+
+				const sdkFrames: Array<Record<string, unknown>> = [];
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "sdk-only endpoint file");
+					const index = await new SessionIndex(agentDir).open();
+					await waitFor(
+						() => {
+							void index.refresh();
+							return index.listSessions().sessions.some(session => session.sessionId === sessionId);
+						},
+						8_000,
+						"sdk-only broker registration in SessionIndex",
+					);
+					await index.refresh();
+					expect(
+						index.listSessions().sessions.find(session => session.sessionId === sessionId)?.notificationsOptOut,
+					).toBe(true);
+
+					await legacyRouter.start();
+					await waitFor(() => legacyAttached, 4_000, "legacy router attachment");
+
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const sdk = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(sdk);
+					sdk.addEventListener("message", ev => sdkFrames.push(JSON.parse(String((ev as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						sdk.addEventListener("open", () => resolve());
+						sdk.addEventListener("error", () => reject(new Error("ws error")));
+					});
+					sdk.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [] }));
+					sdk.send(JSON.stringify({ type: "event_replay", id: "sdk-only-replay", fromSeq: 0 }));
+					await waitFor(
+						() => sdkFrames.some(frame => frame.type === "event_replay_result" && frame.id === "sdk-only-replay"),
+						4_000,
+						"ordinary SDK replay",
+					);
+					const replay = sdkFrames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "sdk-only-replay",
+					);
+					const replayed = (replay?.events ?? []) as Array<{
+						kind?: string;
+						name?: string;
+						payload?: { type?: string; name?: string };
+					}>;
+					expect(
+						replayed.some(
+							ev =>
+								ev.kind === "session_ready" ||
+								ev.name === "session_ready" ||
+								ev.payload?.name === "session_ready",
+						),
+					).toBe(true);
+
+					await sleep(100);
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await handlers.get("agent_end")!({ type: "agent_end", stopReason: "complete", messages: [] }, ctx);
+					await waitFor(
+						() =>
+							sdkFrames.some(
+								frame =>
+									frame.kind === "agent_end" ||
+									(frame.payload as { type?: string } | undefined)?.type === "agent_end",
+							),
+						4_000,
+						"ordinary SDK live lifecycle",
+					);
+					await sleep(100);
+
+					const leaked = JSON.stringify(legacyDelivered);
+					expect(leaked).not.toContain("session_ready");
+					expect(leaked).not.toContain("agent_start");
+					expect(leaked).not.toContain("agent_end");
+				} finally {
+					await legacyRouter.stop();
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
 });

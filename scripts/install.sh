@@ -717,10 +717,24 @@ run_installed_recovery() {
     fi
 }
 
+# Package-manager installs replace the installed package in place. Retire any
+# resident old-generation daemon before that replacement begins so an
+# interruption between replacement and post-install recovery cannot leave an
+# opt-out-blind daemon attached to a resumed opted-out session. Stop only:
+# restarting from the old binary could spawn the same opt-out-blind daemon.
+run_pre_replace_recovery() {
+    installed=$(resolve_installed_gjc) || return 0
+    if ! "$installed" daemon stop --all --force >/dev/null 2>&1; then
+        die "Pre-install daemon stop failed for ${installed}. Existing install was not changed."
+    fi
+    "$installed" notify recovery >/dev/null 2>&1 || true
+}
+
 install_dev() {
     echo "Building and installing GJC from the current checkout..."
     cd "$DEV_REPO_ROOT" || die "--dev could not enter the GJC checkout at ${DEV_REPO_ROOT}."
     bun run build || die "--dev build failed."
+    run_pre_replace_recovery
     bun run install:dev:bin || die "--dev install failed."
     run_installed_recovery
     echo ""
@@ -755,12 +769,14 @@ install_via_bun() {
             die "Expected package at ${TMP_DIR}/packages/coding-agent"
         fi
 
+        run_pre_replace_recovery
         bun install -g "$TMP_DIR/packages/coding-agent" || {
             rm -rf "$TMP_DIR"
             die "Failed to install from source"
         }
         rm -rf "$TMP_DIR"
     else
+        run_pre_replace_recovery
         bun install -g "$PACKAGE" || die "Failed to install $PACKAGE"
     fi
     run_installed_recovery

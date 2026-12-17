@@ -75,6 +75,19 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(recoveryIndex).toBeLessThan(publishIndex);
 	});
 
+	test("retires existing daemons before source package replacement", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		const bunInstallIndex = installer.indexOf("function Install-ViaBun");
+		expect(bunInstallIndex).toBeGreaterThan(-1);
+		const block = installer.slice(bunInstallIndex, installer.indexOf("function Install-Binary", bunInstallIndex));
+		const packageInstall = block.indexOf("bun install -g $packagePath");
+		const packageInstallOther = block.indexOf("bun install -g $Package");
+		expect(packageInstall).toBeGreaterThan(-1);
+		expect(packageInstallOther).toBeGreaterThan(-1);
+		expect(block.slice(0, packageInstall).lastIndexOf("Invoke-PreReplaceRecovery")).toBeGreaterThan(-1);
+		expect(block.slice(0, packageInstallOther).lastIndexOf("Invoke-PreReplaceRecovery")).toBeGreaterThan(-1);
+	});
+
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {
 		const script = [
 			"$errors = $null",

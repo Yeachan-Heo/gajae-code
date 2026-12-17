@@ -141,6 +141,8 @@ import {
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
+	canDeliverSdkEvent,
+	NOTIFICATION_ADAPTER_CAPABILITIES,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
 	TURN_STREAM_CAPABILITY,
@@ -569,6 +571,10 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((item: unknown) => typeof item === "string");
 }
 
+function sdkFrameKind(frame: SdkFrame): string {
+	return typeof frame.kind === "string" ? frame.kind : typeof frame.type === "string" ? frame.type : "event";
+}
+
 export class SessionSdkSessionRuntime {
 	readonly host: SessionSdkHost;
 	readonly transport: SessionSdkTransport;
@@ -577,6 +583,7 @@ export class SessionSdkSessionRuntime {
 	readonly #btwControllers = new Map<string, Set<AbortController>>();
 	#btwStopping = false;
 	readonly #connectionCapabilitiesProvider: (connectionId: string) => ReadonlySet<string> | undefined;
+	readonly #connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
 	readonly #connectionDisposer?: () => void;
 	readonly #malformedDisposer?: () => void;
 	readonly #capabilitiesDisposer?: () => void;
@@ -585,6 +592,7 @@ export class SessionSdkSessionRuntime {
 
 	constructor(options: SessionSdkRuntimeOptions) {
 		this.transport = options.transport;
+		this.#connectionEventBlocked = options.connectionEventBlocked;
 		this.#connectionCapabilitiesProvider =
 			options.connectionCapabilities ?? (connectionId => this.#connectionCapabilities.get(connectionId));
 		this.host = new SessionSdkHost({
@@ -678,7 +686,23 @@ export class SessionSdkSessionRuntime {
 				? frame
 				: { kind: typeof frame.type === "string" ? frame.type : "event", payload: frame };
 		const event = this.host.emitEvent(eventInput);
-		this.transport.broadcastFrame?.(event);
+		const kind = String(event.kind);
+		if (
+			!this.#connectionEventBlocked ||
+			![...this.#connectionIds].some(connectionId => this.#connectionEventBlocked!(connectionId, kind))
+		) {
+			this.transport.broadcastFrame?.(event);
+			return;
+		}
+		// Live delivery and replay must share the same per-connection fence: a
+		// blocked notification adapter must not receive this frame through the
+		// transport-wide broadcast while ordinary SDK clients continue to.
+		const recipients = [...this.#connectionIds].filter(
+			connectionId =>
+				this.#connectionEventBlocked!(connectionId, kind) !== true &&
+				canDeliverSdkEvent(kind, this.#connectionCapabilitiesProvider(connectionId)),
+		);
+		this.sendFrameToConnections(recipients, event);
 	}
 
 	/**
@@ -693,6 +717,7 @@ export class SessionSdkSessionRuntime {
 	 * disturb the turn producing the content.
 	 */
 	sendFrameTo(connectionId: string, frame: SdkFrame): void {
+		if (this.#connectionEventBlocked?.(connectionId, sdkFrameKind(frame)) === true) return;
 		try {
 			const result = this.transport.sendFrame(connectionId, frame);
 			if (result instanceof Promise) result.catch(() => undefined);
@@ -707,12 +732,12 @@ export class SessionSdkSessionRuntime {
 	}
 
 	/** Snapshot connections that negotiated every capability in the requirement set. */
-	connectionIdsWithCapabilities(required: readonly string[]): string[] {
+	connectionIdsWithCapabilities(required: readonly string[], kind?: string): string[] {
 		return [...this.#connectionIds].flatMap(connectionId => {
 			const capabilities = this.#connectionCapabilitiesProvider(connectionId);
-			return capabilities !== undefined && required.every(capability => capabilities.has(capability))
-				? [connectionId]
-				: [];
+			if (capabilities === undefined || !required.every(capability => capabilities.has(capability))) return [];
+			if (kind !== undefined && this.#connectionEventBlocked?.(connectionId, kind) === true) return [];
+			return [connectionId];
 		});
 	}
 
@@ -729,7 +754,9 @@ export class SessionSdkSessionRuntime {
 			// Same contract as sendFrameTo: delivery failure never disturbs the turn.
 			return;
 		}
+		const kind = sdkFrameKind(frame);
 		for (const connectionId of recipients) {
+			if (this.#connectionEventBlocked?.(connectionId, kind) === true) continue;
 			try {
 				this.transport.sendSerializedFrame(connectionId, serialized);
 			} catch {
@@ -744,7 +771,7 @@ export class SessionSdkSessionRuntime {
 		frame: SdkFrame,
 		excluding: ReadonlySet<string> = new Set(),
 	): void {
-		const recipients = this.connectionIdsWithCapabilities(required).filter(
+		const recipients = this.connectionIdsWithCapabilities(required, sdkFrameKind(frame)).filter(
 			connectionId => !excluding.has(connectionId),
 		);
 		this.sendFrameToConnections(recipients, frame);
@@ -5710,8 +5737,21 @@ function isNotificationsEnvOptedOut(env: NodeJS.ProcessEnv): boolean {
 	return notify === "off" || notify === "0" || notify === "false";
 }
 
+/** True when this SDK-only host must withhold delivery from notification-adapter connections. */
+function isNotificationAdapterConnection(
+	runtime: Pick<SessionSdkSessionRuntime, "hasConnectionCapability"> | undefined,
+	connectionId: string,
+): boolean {
+	return (
+		runtime !== undefined &&
+		NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => runtime.hasConnectionCapability(connectionId, capability))
+	);
+}
+
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
+	const notificationsOptedOut = (): boolean =>
+		options.notificationsOptOut === true || isNotificationsEnvOptedOut(process.env);
 	const acceptedImages = new Map<
 		string,
 		{
@@ -6303,7 +6343,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// correlation. Whether it also counts as demand is the observer capability's
 			// concern, not delivery's.
 			const observers = current.runtime
-				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY], event.type)
 				.filter(connectionId => !delivered.has(connectionId));
 			if (observers.length === 0) return;
 			if (!isMessageUpdate) {
@@ -7380,7 +7420,10 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const current = lifecycleStateForContext(ctx, "agent_start");
 		const activeInvocation = current?.activeInvocation;
 		if (!current) return;
-		const streamConnections = current.runtime.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]);
+		const streamConnections = current.runtime.connectionIdsWithCapabilities(
+			[TURN_STREAM_CAPABILITY],
+			typeof event?.type === "string" ? event.type : "event",
+		);
 		const batch = activeInvocation
 			? current.openLifecycleBatches.find(candidate =>
 					candidate.invocations.some(
@@ -8431,6 +8474,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		runtime = new SessionSdkSessionRuntime({
 			secureLocalAuthority,
 			transport,
+			connectionEventBlocked: connectionId =>
+				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
 			onBrokerRegistered: options.onBrokerRegistered,
 			allocateEventGeneration: (sessionId, floor) =>
 				allocateSessionEventGeneration(options.agentDir, sessionId, floor),
@@ -8750,8 +8795,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								processIncarnation: effectiveIncarnation,
 								direct,
 							});
-							const notificationsOptOut =
-								options.notificationsOptOut === true || isNotificationsEnvOptedOut(process.env);
+							const notificationsOptOut = notificationsOptedOut();
 							const published = await index.append({
 								type: "host_registered",
 								...input,

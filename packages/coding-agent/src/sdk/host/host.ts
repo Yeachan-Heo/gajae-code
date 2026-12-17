@@ -164,6 +164,22 @@ export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notificati
  */
 export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
+/**
+ * Capability markers that identify a notification-adapter connection, including
+ * legacy pre-observer daemons that predate the observer/positioned/router
+ * capabilities and only advertise the older daemon protocol markers.
+ */
+export const NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	NOTIFICATION_ROUTER_CAPABILITY,
+	SESSION_HOST_OBSERVER_CAPABILITY,
+	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
+	TOOL_ACTIVITY_CAPABILITY,
+	"tool_activity_v1",
+	CLIENT_PING_PONG_CAPABILITY,
+	"ask_controls_v1",
+	"ask_selected_ack_v1",
+	"ephemeral_turn_v1",
+];
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],

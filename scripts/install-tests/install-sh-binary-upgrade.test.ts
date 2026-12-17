@@ -671,6 +671,39 @@ describe("install.sh binary-first contract", () => {
 		expect(fs.readFileSync(invocationLog, "utf8").trim().split("\n")).toContain("update update-recovery");
 	});
 
+	test("--source retires an existing daemon before replacing the package", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-order.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\\n' "bun install -g" >> "$GJC_ORDER_LOG"; exit 0; fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(
+			["--source"],
+			{ GJC_FAKE_GJC_LOG: orderLog, GJC_ORDER_LOG: orderLog },
+		);
+		expect(result.exitCode).toBe(0);
+		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
+		const installIndex = lines.indexOf("bun install -g");
+		expect(installIndex).toBeGreaterThan(0);
+		const before = lines.slice(0, installIndex);
+		expect(before).toContain("daemon stop --all --force");
+		expect(before).not.toContain("update update-recovery");
+		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
+	});
+
 	test("--source without bun fails and never downloads bun", async () => {
 		writeCurlShim(sandbox.shimDir, { assets: {} });
 		const result = await runInstaller(["--source"], {

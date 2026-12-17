@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -1791,6 +1792,115 @@ describe("update-cli managed notification recovery", () => {
 			},
 		});
 		expect(calls).toEqual(["stop", "recovery"]);
+	});
+
+	it("runs post-update recovery on the staged candidate before replacing the binary", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/999.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await writeFixtureFile(targetPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const recovery: Array<{ path: string; target: string; candidate: string }> = [];
+		try {
+			await runUpdateCommand(
+				{ force: true, check: false },
+				{
+					getLatestRelease: async () => ({
+						tag: "v999.0.0",
+						version: "999.0.0",
+						registry: DEFAULT_NPM_REGISTRY,
+						warnings: [],
+					}),
+					resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+					runPostUpdateRecovery: async runtimePath => {
+						recovery.push({
+							path: runtimePath,
+							target: await fs.readFile(targetPath, "utf8"),
+							candidate: await fs.readFile(runtimePath, "utf8"),
+						});
+					},
+					refreshInstalledDefaultSkills: async () => {},
+				},
+			);
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+		}
+
+		expect(recovery).toHaveLength(2);
+		expect(recovery[0]!.path).not.toBe(targetPath);
+		expect(recovery[0]!.path).toMatch(/\.new\./u);
+		expect(recovery[0]!.target).toBe(oldBinary);
+		expect(recovery[0]!.candidate).toBe(newBinary);
+		expect(recovery[1]!.path).toBe(targetPath);
+		expect(recovery[1]!.target).toBe(newBinary);
+		expect(await fs.readFile(targetPath, "utf8")).toBe(newBinary);
+	});
+
+	it("keeps the existing binary when pre-replace recovery fails", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/999.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await writeFixtureFile(targetPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const priorExitCode = process.exitCode;
+		process.exitCode = 0;
+		try {
+			await expect(
+				runUpdateCommand(
+					{ force: true, check: false },
+					{
+						getLatestRelease: async () => ({
+							tag: "v999.0.0",
+							version: "999.0.0",
+							registry: DEFAULT_NPM_REGISTRY,
+							warnings: [],
+						}),
+						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+						runPostUpdateRecovery: async () => {
+							throw new Error("daemon recovery blocked");
+						},
+						refreshInstalledDefaultSkills: async () => {},
+						recordTelemetryEvent: () => {},
+						exit: () => {
+							throw new Error("exit called");
+						},
+					},
+				),
+			).rejects.toThrow("exit called");
+			expect(errorSpy.mock.calls.flat().join("\n")).toContain("daemon recovery blocked");
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+			process.exitCode = priorExitCode ?? 0;
+		}
+		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
 	});
 });
 

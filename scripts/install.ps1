@@ -693,6 +693,22 @@ function Resolve-InstalledGjc {
     return $null
 }
 
+function Invoke-PreReplaceRecovery {
+    $existingGjc = Resolve-InstalledGjc
+    if (-not $existingGjc) { return }
+    try {
+        # Stop only: restarting from the old binary could spawn the same
+        # opt-out-blind daemon we are retiring before the package replacement.
+        & $existingGjc daemon stop --all --force | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "daemon stop exited $LASTEXITCODE"
+        }
+    } catch {
+        throw "Pre-install daemon stop failed for $existingGjc. Existing install was not changed. $($_.Exception.Message)"
+    }
+    try { & $existingGjc notify recovery | Out-Null } catch {}
+}
+
 function Install-ViaBun {
     Write-Host "Installing from source via existing bun..."
     if ($Ref) {
@@ -737,6 +753,11 @@ function Install-ViaBun {
                 throw "Expected package at $packagePath"
             }
 
+            # Package-manager installs replace the installed package in place.
+            # Retire any resident old-generation daemon before replacement so an
+            # interruption before post-install recovery cannot leave an
+            # opt-out-blind daemon attached to a resumed opted-out session.
+            Invoke-PreReplaceRecovery
             bun install -g $packagePath
             if ($LASTEXITCODE -ne 0) {
                 throw "Failed to install from $packagePath via bun"
@@ -745,6 +766,7 @@ function Install-ViaBun {
             Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue
         }
     } else {
+        Invoke-PreReplaceRecovery
         bun install -g $Package
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to install $Package via bun"
