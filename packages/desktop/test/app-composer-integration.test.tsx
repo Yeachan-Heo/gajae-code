@@ -2405,7 +2405,7 @@ suite("mounted composer delivery recovery", () => {
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 
-	test("the run status lives in the sidebar row, not in the conversation header", async () => {
+	test("the run status agrees with the sidebar in the existing workspace caption, without another status row", async () => {
 		const { context, page } = await fixture();
 		try {
 			await select(page);
@@ -2426,12 +2426,14 @@ suite("mounted composer delivery recovery", () => {
 				}) as unknown as Promise<void>,
 			);
 			await page.waitForFunction(() => document.body.textContent?.includes("Working"));
-			// The composer's stop action and the sidebar row already say a turn is running; a
-			// third copy in the header only pushed the conversation down.
-			const occurrences = await page.evaluate(
-				() => (document.body.textContent ?? "").split("Working").length - 1,
-			);
-			expect(occurrences).toBe(1);
+			const labels = await page.evaluate(() => ({
+				sidebar: document.querySelector('.session-select[aria-current="page"]')?.getAttribute("aria-label"),
+				caption: document.querySelector(".toolbar-title small")?.textContent,
+				title: document.querySelector(".toolbar-title h1")?.textContent,
+			}));
+			expect(labels.sidebar).toContain("Session A · Working");
+			expect(labels.caption).toEndWith(" · Working");
+			expect(labels.title).toBe("Session A");
 			expect(await page.$(".main-pane .session-status")).toBeNull();
 		} finally { await closeFixture(context, page); }
 	}, 30000);
@@ -2745,7 +2747,6 @@ suite("mounted composer delivery recovery", () => {
 			expect(goal.status).toBe("Active goal");
 			expect(goal.objective).toBe("Ship the desktop parity work");
 			expect(await page.$eval(".goal-objective", el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true);
-			expect(await page.$eval(".toolbar-title small", el => el.textContent)).toContain("Working");
 			expect(goal.actions).toEqual(["Pause goal", "Complete goal", "Drop goal"]);
 			// A running turn owns the session, so the actions are disabled instead of failing silently.
 			const busyDisabled = await page.evaluate(() =>
