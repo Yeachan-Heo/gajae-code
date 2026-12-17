@@ -27,7 +27,7 @@ test("OpenCodex login reports proxy status without an origin or credential write
 	expect(text).not.toContain("Credentials saved");
 });
 
-test("OpenCodex URL-only login awaits model refresh after successful proxy status without writing credentials", async () => {
+test("OpenCodex URL-only login forces an online model refresh after successful proxy status without writing credentials", async () => {
 	const healthy = async (input: string | URL | Request) => {
 		const url = new URL(String(input));
 		return Response.json({ ok: true, version: "opencodex", port: Number(url.port) });
@@ -67,7 +67,7 @@ test("OpenCodex URL-only login awaits model refresh after successful proxy statu
 	try {
 		await Bun.sleep(0);
 		expect(completed).toBe(false);
-		expect(refresh.mock.calls).toEqual([["online-if-uncached", "opencodex-url-only-session"]]);
+		expect(refresh.mock.calls).toEqual([["online", "opencodex-url-only-session"]]);
 	} finally {
 		refreshFinished.resolve();
 		await pendingLogin;

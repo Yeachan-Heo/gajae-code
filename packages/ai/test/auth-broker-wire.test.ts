@@ -69,17 +69,19 @@ describe("auth-broker wire surface", () => {
 		}
 	});
 
-	for (const [provider, origin] of [
-		["vllm", "http://127.0.0.1:8000"],
-		["sglang", "http://127.0.0.1:30000"],
+	for (const [provider, origins] of [
+		["vllm", ["http://127.0.0.1:8000", "http://models.localhost:8000", "http://localhost.:8000"]],
+		["sglang", ["http://127.0.0.1:30000", "http://models.localhost.:30000"]],
 	] as const) {
 		test(`${provider} loopback keys stay local while shared endpoints remain brokered`, async () => {
 			const client = new AuthBrokerClient({ url: handle!.url, token });
-			await storage!.set(provider, { type: "api_key", key: "local-fixture", origin });
-			const local = await client.fetchSnapshot();
-			if (local.status !== 200) throw new Error("expected snapshot");
-			expect(local.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
-			expect(storage!.get(provider)).toMatchObject({ key: "local-fixture", origin });
+			for (const origin of origins) {
+				await storage!.set(provider, { type: "api_key", key: "local-fixture", origin });
+				const local = await client.fetchSnapshot();
+				if (local.status !== 200) throw new Error("expected snapshot");
+				expect(local.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+				expect(storage!.get(provider)).toMatchObject({ key: "local-fixture", origin });
+			}
 
 			const shared = { type: "api_key" as const, key: "shared-fixture", origin: "https://models.example.test" };
 			await storage!.set(provider, shared);
@@ -88,6 +90,88 @@ describe("auth-broker wire surface", () => {
 			expect(remote.snapshot.credentials.find(entry => entry.provider === provider)?.credential).toEqual(shared);
 		});
 	}
+
+	test("broker rejects remote loopback-local-inference writes before committing", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		for (const [provider, origin] of [
+			["vllm", "http://127.0.0.1:8000"],
+			["sglang", "http://models.localhost.:30000"],
+		] as const) {
+			const credential = { type: "api_key" as const, key: "local-secret", origin };
+			for (const write of [
+				() => client.uploadCredential(provider, credential),
+				() => client.uploadCredentialIfAbsent(provider, credential),
+				() => client.uploadCredentialIfProviderEmpty(provider, credential),
+				() => client.replaceCredentials(provider, [credential]),
+			]) {
+				await expect(write()).rejects.toThrow(`Loopback ${provider} API keys stay in client-local storage`);
+			}
+			expect(store!.listAuthCredentials(provider)).toEqual([]);
+			const snapshot = await client.fetchSnapshot();
+			if (snapshot.status !== 200) throw new Error("expected snapshot");
+			expect(snapshot.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+		}
+	});
+
+	test("remote login rejects a loopback local-inference write without contacting the broker", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const initial = await client.fetchSnapshot();
+		if (initial.status !== 200) throw new Error("expected snapshot");
+		const remote = new RemoteAuthCredentialStore({
+			client,
+			initialSnapshot: initial.snapshot,
+			streamSnapshots: false,
+			presentationPath: path.join(tempDir, "presentations.json"),
+		});
+		const remoteStorage = new AuthStorage(remote);
+		const replace = vi.spyOn(client, "replaceCredentials");
+		try {
+			await remoteStorage.reload();
+			await expect(
+				remoteStorage.set("vllm", { type: "api_key", key: "local-secret", origin: "http://models.localhost:8000" }),
+			).rejects.toThrow(/Loopback vllm API keys stay in client-local storage/);
+			expect(replace).not.toHaveBeenCalled();
+			expect(remoteStorage.get("vllm")).toBeUndefined();
+			expect(store!.listAuthCredentials("vllm")).toEqual([]);
+		} finally {
+			remoteStorage.close();
+			remote.close();
+		}
+	});
+
+	test("SSE stream snapshots also omit *.localhost local-inference keys", async () => {
+		await storage!.set("vllm", { type: "api_key", key: "vllm-local", origin: "http://models.localhost:8000" });
+		await storage!.set("sglang", { type: "api_key", key: "sglang-local", origin: "http://models.localhost.:30000" });
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const controller = new AbortController();
+		const iter = client.openSnapshotStream({ signal: controller.signal });
+		try {
+			const first = await iter.next();
+			if (first.done) throw new Error("expected snapshot frame");
+			expect(first.value.kind).toBe("snapshot");
+			if (first.value.kind === "snapshot") {
+				expect(first.value.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+			}
+			const shared = { type: "api_key" as const, key: "shared-remote", origin: "https://models.example.test" };
+			await storage!.set("vllm", shared);
+			const next = await nextMatching(
+				iter,
+				event =>
+					event.kind === "snapshot" &&
+					event.credentials.some(
+						entry =>
+							entry.provider === "vllm" &&
+							entry.credential.type === "api_key" &&
+							entry.credential.key === shared.key,
+					),
+			);
+			if (next.kind !== "snapshot") throw new Error("expected snapshot frame");
+			expect(next.credentials.some(entry => entry.provider === "sglang")).toBe(false);
+		} finally {
+			controller.abort();
+			await iter.return(undefined).catch(() => {});
+		}
+	});
 
 	test("GET /v1/healthz returns ok without auth", async () => {
 		const res = await fetch(`${handle!.url}/v1/healthz`);

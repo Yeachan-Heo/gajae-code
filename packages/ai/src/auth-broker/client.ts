@@ -93,6 +93,18 @@ export type FetchSnapshotResult =
 	| { status: 200; snapshot: SnapshotResponse; generation: number }
 	| { status: 304; generation: number; epoch?: string };
 
+function parseBrokerErrorDetail(text: string): string | undefined {
+	try {
+		const parsed: unknown = JSON.parse(text);
+		if (typeof parsed === "object" && parsed !== null && "error" in parsed && typeof parsed.error === "string") {
+			return parsed.error;
+		}
+	} catch {
+		// Non-JSON error bodies keep only the status line.
+	}
+	return undefined;
+}
+
 function parseSnapshotTag(header: string | null): { epoch?: string; generation: number } | undefined {
 	if (!header) return undefined;
 	let value = header.trim();
@@ -453,10 +465,11 @@ export class AuthBrokerClient {
 				});
 				if (!response.ok && response.status !== 304) {
 					const text = await response.text();
-					throw new AuthBrokerError(`Auth broker request failed: ${response.status} ${response.statusText}`, {
-						status: response.status,
-						body: text,
-					});
+					const detail = parseBrokerErrorDetail(text);
+					throw new AuthBrokerError(
+						`Auth broker request failed: ${response.status} ${response.statusText}${detail ? `: ${detail}` : ""}`,
+						{ status: response.status, body: text },
+					);
 				}
 				return response;
 			} catch (error) {

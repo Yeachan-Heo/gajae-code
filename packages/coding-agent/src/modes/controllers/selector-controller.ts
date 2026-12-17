@@ -2959,7 +2959,7 @@ export class SelectorController {
 			if (providerId === "opencodex") {
 				this.ctx.showStatus("Checking the local OpenCodex proxy…");
 				await checkOpenCodexStatus(message => this.ctx.showStatus(message));
-				await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
+				await this.ctx.session.modelRegistry.refresh("online", this.ctx.session.credentialSessionId);
 				return;
 			}
 			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);

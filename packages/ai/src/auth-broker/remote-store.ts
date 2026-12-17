@@ -40,6 +40,10 @@ import {
 	AuthBrokerError,
 	AuthBrokerStreamUnsupportedError,
 } from "./client";
+import {
+	isLoopbackBoundLocalInferenceCredential,
+	loopbackLocalInferenceCredentialError,
+} from "./local-inference-credentials";
 import { cleanReason } from "./redact";
 
 import {
@@ -983,6 +987,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * any concurrent peer (refresh, generation bump) stays in sync.
 	 */
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		await this.#client.uploadCredential(provider, credential);
 		await this.refreshSnapshot();
 		return this.listAuthCredentials(provider);
@@ -992,6 +997,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		const { inserted, reason } = await this.#client.uploadCredentialIfAbsent(provider, credential);
 		await this.refreshSnapshot();
 		return { inserted, reason, provider, entries: this.listAuthCredentials(provider) };
@@ -1001,6 +1007,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		let response: { inserted: boolean; reason: AuthCredentialIfAbsentResult["reason"] };
 		try {
 			response = await this.#client.uploadCredentialIfProviderEmpty(provider, credential);
@@ -1023,6 +1030,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, credentials);
 		try {
 			await this.#client.replaceCredentials(provider, credentials);
 		} catch (error) {
@@ -1036,6 +1044,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		await this.refreshSnapshot();
 		return this.listAuthCredentials(provider);
+	}
+
+	#assertNoLoopbackLocalInferenceWrite(provider: string, credentials: readonly AuthCredential[]): void {
+		if (credentials.some(credential => isLoopbackBoundLocalInferenceCredential(provider, credential))) {
+			throw new Error(loopbackLocalInferenceCredentialError(provider));
+		}
 	}
 
 	#removeCredentialEntry(credentialId: number): void {

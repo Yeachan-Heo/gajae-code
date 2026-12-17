@@ -12,11 +12,14 @@
 import * as crypto from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import { isNoAuthBrowserOriginRequest, timingSafeEqual } from "../auth-gateway/http";
-import type { AuthStorage } from "../auth-storage";
+import type { AuthCredential, AuthStorage } from "../auth-storage";
 import type { Provider } from "../types";
-import { isLoopbackEndpointUrl } from "../utils/loopback-transport";
 import { assertAuthenticatedOrLoopback, hostHeaderMatchesBind, parseBind } from "../utils/parse-bind";
 import { AUTH_BROKER_EPOCH_HEADER } from "./client";
+import {
+	isLoopbackBoundLocalInferenceCredential,
+	loopbackLocalInferenceCredentialError,
+} from "./local-inference-credentials";
 import { cleanReason } from "./redact";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
 import type {
@@ -309,12 +312,7 @@ function buildSnapshot(
 	// The same loopback origin names a different listener on each broker client.
 	// Keep local inference keys in the host store, not in pull or stream snapshots.
 	const credentials: SnapshotEntry[] = base.credentials
-		.filter(({ provider, credential }) => {
-			if (provider !== "vllm" && provider !== "sglang") return true;
-			if (credential.type !== "api_key" || credential.origin === undefined) return true;
-			const origin = URL.parse(credential.origin);
-			return origin !== null && !isLoopbackEndpointUrl(origin);
-		})
+		.filter(({ provider, credential }) => !isLoopbackBoundLocalInferenceCredential(provider, credential))
 		.map(entry => ({
 			...entry,
 			rotatesInMs: computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs),
@@ -330,6 +328,14 @@ function buildSnapshot(
 }
 
 /** Build the payload-free credential inventory projection for the metadata route. */
+function rejectLoopbackLocalInferenceWrite(
+	provider: string,
+	credentials: readonly AuthCredential[],
+): Response | undefined {
+	if (!credentials.some(credential => isLoopbackBoundLocalInferenceCredential(provider, credential))) return undefined;
+	return json(400, { error: loopbackLocalInferenceCredentialError(provider) });
+}
+
 function buildCredentialMetadata(
 	storage: AuthStorage,
 	epoch: string,
@@ -761,6 +767,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
+					const rejected = rejectLoopbackLocalInferenceWrite(provider, [credential]);
+					if (rejected) return rejected;
 					try {
 						const result = await opts.storage.importCredentialIfAbsent(provider, credential);
 						logger.info("auth-broker credential import-if-absent", {
@@ -787,6 +795,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
+					const rejected = rejectLoopbackLocalInferenceWrite(provider, [credential]);
+					if (rejected) return rejected;
 					try {
 						// Checked and inserted in the broker store's transaction: a row another client
 						// committed first makes this skipped-existing, never an update of that row.
@@ -815,6 +825,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialReplaceRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credentials } = parsed.data;
+					const rejected = rejectLoopbackLocalInferenceWrite(provider, credentials);
+					if (rejected) return rejected;
 					try {
 						// AuthStorage.set replaces all provider rows in one SQLite transaction.
 						await opts.storage.set(provider, credentials);
@@ -828,6 +840,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
+					const rejected = rejectLoopbackLocalInferenceWrite(provider, [credential]);
+					if (rejected) return rejected;
 					try {
 						const entries = opts.storage.upsertCredential(provider, credential);
 						const identity =
