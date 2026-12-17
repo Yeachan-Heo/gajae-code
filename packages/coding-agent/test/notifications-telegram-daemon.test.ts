@@ -1011,7 +1011,21 @@ describe("Telegram daemon retained owner lifecycle", () => {
 		["the same serving epoch", SERVING_EPOCH, undefined, "reloaded", false],
 		["a failed completion write", SERVING_EPOCH, undefined, "reloaded", true],
 		["an abandoned reload reservation", SERVING_EPOCH, { requesterPid: 703 }, "reloaded", false],
+		[
+			"a reused requester PID",
+			SERVING_EPOCH,
+			{ requesterPid: 707, requesterIncarnation: "linux:799" },
+			"reloaded",
+			false,
+		],
 		["a live requester", SERVING_EPOCH, { requesterPid: 707 }, "blocked_identity", false],
+		[
+			"a live requester with matching incarnation",
+			SERVING_EPOCH,
+			{ requesterPid: 707, requesterIncarnation: "linux:707" },
+			"blocked_identity",
+			false,
+		],
 		["a completed attempt", SERVING_EPOCH, {}, "blocked_identity", false],
 		["a different predecessor", SERVING_EPOCH, { requesterPid: 703, ownerId: "earlier" }, "blocked_identity", false],
 	] as const)("reload handoff with %s", async (_description, servingEpoch, attempt, expected, failWrite) => {
@@ -1063,6 +1077,9 @@ describe("Telegram daemon retained owner lifecycle", () => {
 						if (signal === "SIGTERM") alive.delete(pid);
 					},
 					spawn: (_command, args) => {
+						const reservation = JSON.parse(fs.readFileSync(attemptPath, "utf8")) as Record<string, unknown>;
+						expect(reservation.requesterPid).toBe(launcherPid);
+						expect(reservation.requesterIncarnation).toBe(`linux:${launcherPid}`);
 						if (failWrite) {
 							// Fail the atomic rename only after the reservation succeeded.
 							fs.unlinkSync(attemptPath);
@@ -1093,13 +1110,210 @@ describe("Telegram daemon retained owner lifecycle", () => {
 				expect(signals).toEqual([]);
 				return;
 			}
-			if (!failWrite) expect(await Bun.file(attemptPath).json()).not.toHaveProperty("requesterPid");
+			if (!failWrite) {
+				const completed = await Bun.file(attemptPath).json();
+				expect(completed).not.toHaveProperty("requesterPid");
+				expect(completed).not.toHaveProperty("requesterIncarnation");
+			}
 			expect(signals).toEqual([[predecessorPid, "SIGTERM"]]);
 			expect(await readDaemonState(daemonSettings)).toMatchObject({
 				pid: successorPid,
 				ownerId: successorOwnerId,
 				ownershipPhase: "ready",
 				generation: DAEMON_GENERATION,
+			});
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("recovers an abandoned attested legacy generation-3 reload reservation", async () => {
+		const agentDir = tempAgentDir();
+		try {
+			const daemonSettings = settings(agentDir);
+			const predecessorPid = 704;
+			const launcherPid = 705;
+			const successorPid = 706;
+			const alive = new Set([predecessorPid]);
+			const signals: Array<[number, NodeJS.Signals]> = [];
+			let successorOwnerId: string | undefined;
+			const legacyState = {
+				pid: predecessorPid,
+				ownerId: "legacy-predecessor",
+				tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+				chatId: "42",
+				startedAt: 5_000,
+				heartbeatAt: 5_000,
+				version: DAEMON_VERSION,
+				generation: 3,
+			};
+			const paths = daemonPaths(agentDir);
+			fs.mkdirSync(paths.dir, { recursive: true });
+			fs.writeFileSync(paths.state, `${JSON.stringify(legacyState, null, 2)}\n`);
+			fs.writeFileSync(paths.lock, "");
+			const lockStat = fs.statSync(paths.lock);
+			const stateDigest = crypto
+				.createHash("sha256")
+				.update(`${JSON.stringify({ ...legacyState, heartbeatAt: 0 }, null, 2)}\n`)
+				.digest("hex");
+			await Bun.write(
+				`${paths.state}.legacy-migration.json`,
+				JSON.stringify({
+					stateDigest,
+					lock: {
+						size: 0,
+						mtimeMs: lockStat.mtimeMs,
+						dev: lockStat.dev,
+						ino: lockStat.ino,
+						ctimeMs: lockStat.ctimeMs,
+					},
+					pid: predecessorPid,
+					incarnation: `linux:${predecessorPid}`,
+					heartbeatAt: 4_999,
+					observedAt: 4_999,
+					tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+					chatId: "42",
+				}),
+			);
+			const attemptPath = path.join(paths.dir, "telegram-daemon.reload-attempt.json");
+			await Bun.write(
+				attemptPath,
+				JSON.stringify({
+					lastReloadAt: 4_999,
+					targetGeneration: DAEMON_GENERATION,
+					ownerId: "legacy-predecessor",
+					requesterPid: 703,
+				}),
+			);
+			const result = await ensureTelegramDaemonRunningDetailed(
+				{ settings: daemonSettings },
+				{
+					pid: launcherPid,
+					now: () => 5_000,
+					pidAlive: value => alive.has(value),
+					pidIncarnation: value => `linux:${value}`,
+					sendSignal: (pid, signal) => {
+						signals.push([pid, signal]);
+						if (signal === "SIGTERM") alive.delete(pid);
+					},
+					spawn: (_command, args) => {
+						successorOwnerId = args[args.indexOf("--owner-id") + 1];
+						alive.add(successorPid);
+						return { pid: successorPid, unref: () => {} };
+					},
+					sleep: async () => {
+						const ownerId = successorOwnerId;
+						if (!ownerId) return;
+						await renewDaemonHeartbeat({
+							settings: daemonSettings,
+							ownerId,
+							acquisitionId: ownerId,
+							pid: successorPid,
+							pidIncarnation: value => `linux:${value}`,
+							now: () => 5_000,
+						});
+					},
+					waitStepMs: 1,
+					readinessTimeoutMs: 10,
+				},
+			);
+			expect(result).toBe("reloaded");
+			expect(signals).toEqual([[predecessorPid, "SIGTERM"]]);
+			expect(await readDaemonState(daemonSettings)).toMatchObject({
+				pid: successorPid,
+				ownerId: successorOwnerId,
+				ownershipPhase: "ready",
+				generation: DAEMON_GENERATION,
+			});
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("attaches when a compatible replacement owns the daemon before automatic reload capture", async () => {
+		const agentDir = tempAgentDir();
+		try {
+			const daemonSettings = settings(agentDir);
+			const predecessorPid = 704;
+			const launcherPid = 705;
+			const replacementPid = 708;
+			const alive = new Set([predecessorPid, replacementPid]);
+			const signals: Array<[number, NodeJS.Signals]> = [];
+			let spawns = 0;
+			let replaced = false;
+			await writeDaemonOwner(agentDir, {
+				pid: predecessorPid,
+				incarnation: `linux:${predecessorPid}`,
+				ownerId: "predecessor",
+				acquisitionId: "predecessor",
+				ownershipPhase: "ready",
+				tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+				chatId: "42",
+				startedAt: 5_000,
+				heartbeatAt: 5_000,
+				version: DAEMON_VERSION,
+				generation: DAEMON_GENERATION - 1,
+				servingEpoch: SERVING_EPOCH,
+			});
+			const attemptPath = path.join(daemonPaths(agentDir).dir, "telegram-daemon.reload-attempt.json");
+			await Bun.write(
+				attemptPath,
+				JSON.stringify({
+					lastReloadAt: 4_999,
+					targetGeneration: DAEMON_GENERATION,
+					ownerId: "predecessor",
+					requesterPid: 703,
+				}),
+			);
+			const baseFs = fs.promises as unknown as TelegramDaemonFs;
+			const fsImpl: TelegramDaemonFs = {
+				...baseFs,
+				readEndpointFile: readNotificationEndpointFile,
+				exactUnlink: async (file, identity) =>
+					exactUnlinkNotificationFile(file, identity, `transition-test-${crypto.randomUUID()}`),
+				rename: async (oldPath, newPath) => {
+					await baseFs.rename(oldPath, newPath);
+					if (replaced || path.resolve(String(newPath)) !== path.resolve(attemptPath)) return;
+					replaced = true;
+					await writeDaemonOwner(agentDir, {
+						pid: replacementPid,
+						incarnation: `linux:${replacementPid}`,
+						ownerId: "manual-successor",
+						acquisitionId: "manual-successor",
+						ownershipPhase: "ready",
+						tokenFingerprint: tokenFingerprint(BOT_TOKEN),
+						chatId: "42",
+						startedAt: 5_000,
+						heartbeatAt: 5_000,
+						version: DAEMON_VERSION,
+						generation: DAEMON_GENERATION,
+						servingEpoch: SERVING_EPOCH,
+					});
+				},
+			};
+			const result = await ensureTelegramDaemonRunningDetailed(
+				{ settings: daemonSettings },
+				{
+					fs: fsImpl,
+					pid: launcherPid,
+					now: () => 5_000,
+					pidAlive: value => alive.has(value),
+					pidIncarnation: value => `linux:${value}`,
+					sendSignal: (pid, signal) => signals.push([pid, signal]),
+					spawn: () => {
+						spawns++;
+						return { pid: 709, unref: () => {} };
+					},
+					waitStepMs: 1,
+					readinessTimeoutMs: 10,
+				},
+			);
+			expect(result).toBe("attached");
+			expect(signals).toEqual([]);
+			expect(spawns).toBe(0);
+			expect(await readDaemonState(daemonSettings)).toMatchObject({
+				pid: replacementPid,
+				ownerId: "manual-successor",
 			});
 		} finally {
 			fs.rmSync(agentDir, { recursive: true, force: true });

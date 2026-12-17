@@ -3489,17 +3489,44 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					ownerId?: string;
 					targetGeneration?: number;
 					requesterPid?: number;
+					requesterIncarnation?: string;
 				}>(fsImpl, reloadAttemptPath).catch(() => undefined);
 				const reloadNow = now();
-				const requesterPid = previousAttempt?.requesterPid;
-				const abandoned =
-					typeof requesterPid === "number" &&
-					Number.isSafeInteger(requesterPid) &&
-					requesterPid > 0 &&
-					currentState?.ownershipPhase === "ready" &&
+				const previousRequesterPid = previousAttempt?.requesterPid;
+				let requesterAbandoned = false;
+				if (
+					typeof previousRequesterPid === "number" &&
+					Number.isSafeInteger(previousRequesterPid) &&
+					previousRequesterPid > 0
+				) {
+					if (!pidAlive(previousRequesterPid)) {
+						requesterAbandoned = true;
+					} else {
+						const storedIncarnation = previousAttempt?.requesterIncarnation;
+						const currentIncarnation = pidIncarnation(previousRequesterPid);
+						if (
+							isProcessIncarnation(storedIncarnation) &&
+							isProcessIncarnation(currentIncarnation) &&
+							currentIncarnation !== storedIncarnation
+						)
+							requesterAbandoned = true;
+					}
+				}
+				const predecessorUnchanged =
+					currentState !== undefined &&
 					currentState.ownerId === previousAttempt?.ownerId &&
 					pidAlive(currentState.pid) &&
-					!pidAlive(requesterPid);
+					(currentState.ownershipPhase === "ready" ||
+						(spawned.legacyReloadRequired === true && isGeneration3ReleaseDaemonState(currentState)));
+				const abandoned = requesterAbandoned && predecessorUnchanged;
+				const predecessor =
+					currentState &&
+					Number.isSafeInteger(currentState.pid) &&
+					currentState.pid > 0 &&
+					typeof currentState.ownerId === "string" &&
+					currentState.ownerId.length > 0
+						? { ownerId: currentState.ownerId, pid: currentState.pid }
+						: undefined;
 				const cooldownApplies =
 					!abandoned &&
 					previousAttempt?.targetGeneration === DAEMON_GENERATION &&
@@ -3545,12 +3572,24 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					ownerId: currentState?.ownerId ?? "",
 					targetGeneration: DAEMON_GENERATION,
 				};
-				// Only an interrupted controller leaves a requester PID. A completed
-				// failure must still throttle retries after the requesting session exits.
-				await writeJsonAtomic(fsImpl, reloadAttemptPath, { ...attempt, requesterPid: deps.pid ?? process.pid });
+				// Only an interrupted controller leaves a requester PID/incarnation. A
+				// completed failure must still throttle retries after the requesting
+				// session exits. The incarnation prevents a reused PID from looking live.
+				const requesterPid = deps.pid ?? process.pid;
+				const requesterIncarnation = pidIncarnation(requesterPid);
+				await writeJsonAtomic(fsImpl, reloadAttemptPath, {
+					...attempt,
+					requesterPid,
+					...(isProcessIncarnation(requesterIncarnation) ? { requesterIncarnation } : {}),
+				});
 				const controller = new TelegramDaemonController(input.settings, telegramControllerDeps(deps));
 				try {
-					const upgrade = await controller.reloadForGenerationUpgrade({}, spawned.legacyReloadRequired === true);
+					const upgrade = await controller.reloadForGenerationUpgrade(
+						{},
+						spawned.legacyReloadRequired === true,
+						predecessor,
+					);
+					if (upgrade.outcome === "attached") return "attached" as const;
 					return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
 				} finally {
 					await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt).catch(error => {
