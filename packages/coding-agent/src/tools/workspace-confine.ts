@@ -366,12 +366,15 @@ export function hostGitRefusal(directory: string): string | undefined {
  * pathname, so a directory the model can write would let it plant a symlink that
  * redirects those host reads and writes to any host file. A directory outside the root
  * (as written and as resolved) is fine, and so is one beneath the root's top-level
- * `.gjc`, which the model can neither write beneath nor rename.
+ * `.gjc`, which the model can neither write beneath nor rename, unless
+ * `allowControlDirectory` is false: the model can still read there, so storage holding
+ * secrets may not lie there either.
  */
 export async function confinedStorageRefusal(
 	root: string,
 	directory: string,
 	label: string,
+	{ allowControlDirectory = true }: { allowControlDirectory?: boolean } = {},
 ): Promise<string | undefined> {
 	const spellings = rootSpellings(root);
 	const candidates = [path.resolve(directory)];
@@ -387,9 +390,11 @@ export async function confinedStorageRefusal(
 		for (const spelling of spellings) {
 			const relative = path.relative(spelling, candidate);
 			if (relativePathEscapesRoot(relative)) continue;
-			const [first] = relative.split(path.sep);
-			if (first !== undefined && first.toLowerCase() === GJC_DIR) continue;
-			return `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could change or redirect what gjc reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`;
+			const [first] = foldedComponents(relative);
+			if (allowControlDirectory && first === GJC_DIR) continue;
+			return allowControlDirectory
+				? `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could change or redirect what gjc reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`
+				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could read it or change what gjc reads and writes there. Keep it outside ${root}.`;
 		}
 	}
 	return undefined;

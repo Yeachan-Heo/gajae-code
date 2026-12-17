@@ -9,6 +9,7 @@ import { parseArgs } from "../src/cli/args";
 import { resetSettingsForTest, Settings, type SettingsOptions } from "../src/config/settings";
 import { CONFINE_PROJECT_ENV_INCOMPLETE_ERROR, dropProjectSuppliedDotenvEnv, runRootCommand } from "../src/main";
 import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
 
 const STATE_FILE_KEY = "GJC_COORDINATOR_SESSION_STATE_FILE";
 const PY_KEY = "GJC_PY";
@@ -173,6 +174,57 @@ describe("confined launch drops project dotenv values", () => {
 		expect(authDiscoveries).toBe(0);
 		expect(settingsInitializations).toBe(0);
 	});
+});
+
+describe("confined resume root", () => {
+	it.skipIf(process.platform === "win32")(
+		"refuses, before opening it, a transcript named by path that is confined to another directory",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-resume-root-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const source = SessionManager.create(
+				elsewhere,
+				SessionManager.explicitDestination(store),
+				undefined,
+				undefined,
+				true,
+			);
+			await source.ensureOnDisk();
+			const file = source.getSessionFile()!;
+			await source.close();
+			const before = await fs.readFile(file, "utf8");
+			const launchCwd = process.cwd();
+			const previousExitCode = process.exitCode;
+			let stderr: string;
+			let exitCode: typeof process.exitCode;
+			const argv = ["--confine", "--resume", file];
+			process.chdir(root);
+			try {
+				stderr = await captureStderr(() =>
+					runRootCommand(parseArgs(argv), argv, {
+						discoverAuthStorage: async () => {
+							throw new Error("auth discovery must not run");
+						},
+						initializeSettings: async () => {
+							throw new Error("settings initialization must not run");
+						},
+					}),
+				);
+				exitCode = process.exitCode;
+			} finally {
+				process.chdir(launchCwd);
+				process.exitCode = previousExitCode ?? 0;
+			}
+			expect(stderr).toBe(
+				`--confine refused: the session is confined to ${elsewhere}, not to this directory (${root}). A confined session resumes only in its own root: run gjc --confine there.\n`,
+			);
+			expect(exitCode).toBe(1);
+			expect(await fs.readFile(file, "utf8")).toBe(before);
+		},
+	);
 });
 
 describe("settings without the project layer", () => {

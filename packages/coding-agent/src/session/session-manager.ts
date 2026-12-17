@@ -25821,7 +25821,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * Read the filesystem scope recorded in an existing transcript header without
+	 * Read the filesystem scope and cwd recorded in an existing transcript header without
 	 * opening it for writing or creating it. Only the first line is decoded.
 	 * Returns `undefined` when the transcript cannot be captured (missing,
 	 * oversized, or malformed).
@@ -25829,7 +25829,7 @@ export class SessionManager {
 	static inspectTranscriptScope(
 		filePath: string,
 		storage: SessionStorage = new FileSessionStorage(),
-	): { confined: boolean } | undefined {
+	): { confined: boolean; cwd: string | undefined } | undefined {
 		const captured = SessionManager.captureTranscriptStrict(filePath, storage);
 		if (captured.kind !== "captured") return undefined;
 		try {
@@ -25840,10 +25840,12 @@ export class SessionManager {
 	}
 
 	/**
-	 * Read the filesystem scope recorded in a captured transcript's header, decoding
+	 * Read the filesystem scope and cwd recorded in a captured transcript's header, decoding
 	 * only its first line. Returns `undefined` when the header is malformed.
 	 */
-	static inspectCapturedTranscriptScope(snapshot: TranscriptSnapshotHandle): { confined: boolean } | undefined {
+	static inspectCapturedTranscriptScope(
+		snapshot: TranscriptSnapshotHandle,
+	): { confined: boolean; cwd: string | undefined } | undefined {
 		try {
 			let header: unknown;
 			snapshot.forEachLine(line => {
@@ -25851,7 +25853,7 @@ export class SessionManager {
 				return false;
 			});
 			if (!isRecord(header) || header.type !== "session") return undefined;
-			return { confined: isConfinedScope(header) };
+			return { confined: isConfinedScope(header), cwd: typeof header.cwd === "string" ? header.cwd : undefined };
 		} catch {
 			return undefined;
 		}

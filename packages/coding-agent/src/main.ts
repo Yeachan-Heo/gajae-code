@@ -13,12 +13,20 @@ import { createInterface } from "node:readline/promises";
 import type { ImageContent } from "@gajae-code/ai/core";
 import {
 	$pickenv,
+	getAgentDbPath,
 	getAgentDir,
+	getConfigRootDir,
+	getEffectiveLogsDir,
+	getNativesDir,
+	getPluginsDir,
 	getProjectDir,
+	getReportsDir,
+	getToolIssuesDbPath,
 	isEnoent,
 	logger,
 	normalizePathForComparison,
 	postmortem,
+	resolveEquivalentPath,
 	setProjectDir,
 	VERSION,
 } from "@gajae-code/utils";
@@ -1037,16 +1045,67 @@ export async function confineStorageLaunchRefusal(
 	agentDir: string = getAgentDir(),
 	sessionDir?: string,
 	mcpConfig?: string,
+	userStorage: readonly string[] = gjcUserStorageDirs(),
 ): Promise<string | undefined> {
 	const root = sessionManager.getCwd();
 	const sessionFile = sessionManager.getSessionFile();
-	return (
+	// The model may read the root's `.gjc`, so the agent directory (credentials, every
+	// project's transcripts, the SDK broker's token) and gjc's user-wide storage
+	// (plugins and natives it loads, its databases and logs) may not lie there either.
+	const unreadable = { allowControlDirectory: false };
+	let refusal =
 		(sessionDir ? await confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
 		(sessionFile ? await confinedStorageRefusal(root, path.dirname(sessionFile), "session directory") : undefined) ??
-		(await confinedStorageRefusal(root, agentDir, "agent directory")) ??
-		(mcpConfig ? await confinedStorageRefusal(root, mcpConfig, "MCP config file") : undefined)
-	);
+		(await confinedStorageRefusal(root, agentDir, "agent directory", unreadable)) ??
+		(mcpConfig ? await confinedStorageRefusal(root, mcpConfig, "MCP config file") : undefined);
+	for (const directory of userStorage) {
+		refusal ??= await confinedStorageRefusal(root, directory, "gjc data directory", unreadable);
+	}
+	return refusal;
 }
+
+/**
+ * Where gjc keeps user-wide state outside the agent directory: the config root, the
+ * data, state, and cache roots (which XDG variables may move), its plugins, and its logs.
+ */
+function gjcUserStorageDirs(): string[] {
+	return [
+		...new Set([
+			getConfigRootDir(),
+			path.dirname(getToolIssuesDbPath()),
+			path.dirname(getReportsDir()),
+			path.dirname(getNativesDir()),
+			path.dirname(getAgentDbPath()),
+			getPluginsDir(),
+			getEffectiveLogsDir(),
+		]),
+	];
+}
+/** True when a `--resume` argument names a transcript file rather than a session id. */
+function isSessionPathArgument(sessionArg: string): boolean {
+	return sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl");
+}
+
+/**
+ * Why a confined session rooted at `sessionRoot` may not run in a launch from `launchRoot`,
+ * or `undefined` when they are the same directory. A confined session never moves: it
+ * resumes in the root it was created in, and only from there.
+ */
+export function confinedRootMismatch(sessionRoot: string, launchRoot: string): string | undefined {
+	if (resolveEquivalentPath(sessionRoot) === resolveEquivalentPath(launchRoot)) return undefined;
+	return `--confine refused: the session is confined to ${sessionRoot}, not to this directory (${launchRoot}). A confined session resumes only in its own root: run gjc --confine there.`;
+}
+
+/**
+ * {@link confinedRootMismatch} for a transcript named by path, read from its header
+ * before anything opens it. A missing or unreadable header is left to the open, which
+ * refuses it.
+ */
+function confinedResumeRootRefusal(sessionFile: string, launchRoot: string): string | undefined {
+	const header = SessionManager.inspectTranscriptScope(sessionFile);
+	return header?.confined && header.cwd !== undefined ? confinedRootMismatch(header.cwd, launchRoot) : undefined;
+}
+
 export const CONFINE_WORKTREE_ERROR =
 	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
 
@@ -1755,7 +1814,7 @@ export async function createSessionManager(
 				if (held?.kind === "continued") held.admission?.release();
 			}
 		};
-		if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
+		if (isSessionPathArgument(sessionArg)) {
 			const forking = forkIfHeld(sessionArg, true);
 			const held = forking && (await forking);
 			if (held?.kind === "forked") return held.manager;
@@ -1902,7 +1961,8 @@ export async function createSessionManager(
 }
 
 async function maybeAutoChdir(parsed: Args): Promise<void> {
-	if (parsed.allowHome || parsed.cwd) {
+	// A confined session is rooted where it is launched; it is never moved elsewhere.
+	if (parsed.allowHome || parsed.cwd || parsed.confine) {
 		return;
 	}
 
@@ -2532,20 +2592,24 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
-	// The launch directory is the root unless `--resume` names a session elsewhere; that
-	// root is checked again once the session is open. Checked here as well because opening
-	// a session already writes beneath its directory.
+	// The launch directory is the root: a confined session resumes only in its own root,
+	// checked again once the session is open. Checked here as well because opening a
+	// session already writes beneath its directory, and a transcript named by path says
+	// which root it belongs to in a header the model may have written.
 	const launchSessionDir = parsedArgs.sessionDir ? path.resolve(process.cwd(), parsedArgs.sessionDir) : undefined;
 	const launchMcpConfig = parsedArgs.mcpConfig ? path.resolve(process.cwd(), parsedArgs.mcpConfig) : undefined;
-	const earlyStorageRefusal =
-		parsedArgs.confine && parsedArgs.resume === undefined
-			? await confineStorageLaunchRefusal(
-					{ getCwd: () => process.cwd(), getSessionFile: () => undefined },
-					getAgentDir(),
-					launchSessionDir,
-					launchMcpConfig,
-				)
+	const launchResumePath =
+		typeof parsedArgs.resume === "string" && isSessionPathArgument(parsedArgs.resume)
+			? path.resolve(process.cwd(), parsedArgs.resume)
 			: undefined;
+	const earlyStorageRefusal = parsedArgs.confine
+		? ((await confineStorageLaunchRefusal(
+				{ getCwd: () => process.cwd(), getSessionFile: () => launchResumePath },
+				getAgentDir(),
+				launchSessionDir,
+				launchMcpConfig,
+			)) ?? (launchResumePath ? confinedResumeRootRefusal(launchResumePath, process.cwd()) : undefined))
+		: undefined;
 	if (earlyStorageRefusal) {
 		process.stderr.write(`${earlyStorageRefusal}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
@@ -3034,7 +3098,8 @@ export async function runRootCommand(
 		return;
 	}
 	const confineLaunchRefusal = sessionManager?.isFilesystemConfined()
-		? ((await confineBunConfigRefusal(sessionManager.getCwd())) ??
+		? (confinedRootMismatch(sessionManager.getCwd(), cwd) ??
+			(await confineBunConfigRefusal(sessionManager.getCwd())) ??
 			(await confineStorageLaunchRefusal(sessionManager, getAgentDir(), launchSessionDir, launchMcpConfig)))
 		: undefined;
 	if (sessionManager && confineLaunchRefusal) {

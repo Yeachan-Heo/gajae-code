@@ -196,7 +196,7 @@ describe("--confine CLI launch", () => {
 	);
 
 	it.skipIf(process.platform === "win32")(
-		"keeps gjc's own storage outside the root or under its top-level .gjc, by name and by target",
+		"keeps gjc's own storage outside the root or, for session storage, under its top-level .gjc, by name and by target",
 		async () => {
 			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-storage-")));
 			const root = path.join(parent, "root");
@@ -228,6 +228,15 @@ describe("--confine CLI launch", () => {
 				expect(await confineStorageLaunchRefusal(manager(undefined), path.join(root, "agent"))).toContain(
 					"agent directory",
 				);
+				// The model may read the root's .gjc: credentials and gjc's user-wide storage stay out of it.
+				expect(await confineStorageLaunchRefusal(manager(undefined), path.join(root, ".gjc", "agent"))).toContain(
+					"agent directory",
+				);
+				const storage = (directory: string) =>
+					confineStorageLaunchRefusal(manager(undefined), outside, undefined, undefined, [directory]);
+				expect(await storage(path.join(parent, "data"))).toBeUndefined();
+				expect(await storage(path.join(root, ".gjc", "data"))).toContain("gjc data directory");
+				expect(await storage(path.join(root, "link", "data"))).toContain("gjc data directory");
 			} finally {
 				await fs.rm(parent, { recursive: true, force: true });
 			}
@@ -378,8 +387,8 @@ describe("--confine session selection", () => {
 		try {
 			expect(SessionManager.inspectTranscriptScope(missing)).toBeUndefined();
 			await expect(fs.stat(missing)).rejects.toMatchObject({ code: "ENOENT" });
-			expect(SessionManager.inspectTranscriptScope(confined)).toEqual({ confined: true });
-			expect(SessionManager.inspectTranscriptScope(ordinary)).toEqual({ confined: false });
+			expect(SessionManager.inspectTranscriptScope(confined)).toEqual({ confined: true, cwd: dir });
+			expect(SessionManager.inspectTranscriptScope(ordinary)).toEqual({ confined: false, cwd: dir });
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
