@@ -213,6 +213,36 @@ export interface ProjectEnvSnapshot {
 
 export type ProjectDotenvMode = "development" | "production" | "test";
 
+/** A project dotenv declaration set captured once, when the startup environment was recorded. */
+export interface ProjectEnvDeclarations {
+	values: Record<string, string>;
+	dynamic: string[];
+	incomplete?: boolean;
+}
+
+/** Captured dotenv file contents for the process startup directories. */
+export interface CapturedProjectEnvFile {
+	content?: string;
+	incomplete: boolean;
+}
+export type CapturedProjectEnvFiles = ReadonlyMap<string, CapturedProjectEnvFile>;
+
+export function projectEnvDeclarationsFromSnapshot(snapshot: ProjectEnvSnapshot): ProjectEnvDeclarations {
+	return {
+		values: { ...snapshot.values },
+		dynamic: [...snapshot.dynamic],
+		...(snapshot.incomplete ? { incomplete: true } : {}),
+	};
+}
+
+export function projectEnvSnapshotFromDeclarations(declarations: ProjectEnvDeclarations): ProjectEnvSnapshot {
+	return {
+		values: { ...declarations.values },
+		dynamic: new Set(declarations.dynamic),
+		...(declarations.incomplete ? { incomplete: true } : {}),
+	};
+}
+
 export interface ProjectEnvSnapshotOptions {
 	/** Maximum bytes read from each dotenv layer; unsafe files mark the snapshot incomplete. */
 	maxFileBytes?: number;
@@ -226,6 +256,11 @@ export interface ProjectEnvSnapshotOptions {
 	dirs?: readonly string[];
 	/** Override the process's `--no-env-file` autoload substitute; `null` disables it. */
 	skippedAutoloadMode?: ProjectDotenvMode | null;
+	/**
+	 * Dotenv file contents captured with the startup snapshot. When supplied, layers
+	 * are derived only from these captured readings, never from the mutable filesystem.
+	 */
+	capturedFiles?: CapturedProjectEnvFiles;
 }
 
 /**
@@ -579,6 +614,33 @@ export function projectEnvDirs(cwd: string): string[] {
 	return launchProject && cwd === launchProject.worktree ? [cwd, launchProject.launchDir] : [cwd];
 }
 
+function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFiles {
+	const files = new Map<string, CapturedProjectEnvFile>();
+	for (const dir of dirs) {
+		let entries: string[];
+		try {
+			entries = fs.readdirSync(dir);
+		} catch {
+			continue;
+		}
+		for (const file of entries) {
+			if (file !== ".env" && !file.startsWith(".env.")) continue;
+			const filePath = path.join(dir, file);
+			files.set(filePath, readEnvFile(filePath));
+		}
+	}
+	return files;
+}
+
+/**
+ * Project dotenv files as they were when this module loaded, used to filter or verify a
+ * saved startup environment without consulting files that may have changed since.
+ */
+const capturedStartupProjectEnvFiles = captureProjectEnvFiles(projectEnvDirs(process.cwd()));
+export function startupProjectEnvCapturedFiles(): CapturedProjectEnvFiles {
+	return capturedStartupProjectEnvFiles;
+}
+
 /** The sources of every directory that applies to `cwd`. What `env.ts` installs comes first, as it decides a tie. */
 function projectDotenvSources(cwd: string, options: ProjectEnvSnapshotOptions = {}): DotenvLayers[] {
 	const dirs = [...(options.dirs ?? projectEnvDirs(cwd))].reverse();
@@ -591,7 +653,14 @@ function projectDotenvSources(cwd: string, options: ProjectEnvSnapshotOptions = 
 	// One directory's `NODE_ENV` also selected the files of the other, in this process or in the
 	// supervisor that started it, so a directory's own declarations do not tell which modes applied.
 	const sources = dirs.map(dir =>
-		directoryDotenvSources(dir, options.maxFileBytes, dirs.length > 1, options.startupEnv, skipped),
+		directoryDotenvSources(
+			dir,
+			options.maxFileBytes,
+			dirs.length > 1,
+			options.startupEnv,
+			skipped,
+			options.capturedFiles,
+		),
 	);
 	return [...sources.flatMap(([installed]) => installed ?? []), ...sources.flatMap(([, ...others]) => others)];
 }
@@ -613,12 +682,16 @@ function directoryDotenvSources(
 	modeMayDiffer = false,
 	startupEnv?: Record<string, string | undefined>,
 	skippedMode: ProjectDotenvMode | undefined = skippedAutoloadMode,
+	capturedFiles?: CapturedProjectEnvFiles,
 ): DotenvLayers[] {
 	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
 	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
 		let parsed = files.get(file);
 		if (!parsed) {
-			const { content = "", incomplete } = readEnvFile(path.join(cwd, file), maxFileBytes);
+			const filePath = path.join(cwd, file);
+			const captured = capturedFiles === undefined ? undefined : capturedFiles.get(filePath);
+			const { content = "", incomplete } =
+				capturedFiles === undefined ? readEnvFile(filePath, maxFileBytes) : (captured ?? { incomplete: false });
 			parsed = {
 				bun: { declared: bunDeclarations(content), incomplete },
 				line: { declared: lineDeclarations(content), incomplete },

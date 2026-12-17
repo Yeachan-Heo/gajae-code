@@ -59,6 +59,42 @@ test("an embedding application's startup snapshot includes mode layers when NODE
 	}
 });
 
+test("an embedding application's startup snapshot filters project values after their dotenv source changes or disappears", async () => {
+	if (process.platform === "win32") return;
+	for (const mutation of ["change", "remove"]) {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), `broker-embedding-${mutation}-`));
+		try {
+			const hook = path.join(cwd, "project-hook.sh");
+			await Bun.write(hook, "exit 0\n");
+			const envFile = path.join(cwd, ".env.production");
+			await Bun.write(envFile, `BASH_ENV=${hook}\nPROBE_LAUNCH_ENV=project\n`);
+			const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+			const script = `
+				import * as fs from "node:fs";
+				const snapshot = { ...process.env };
+				delete process.env.NODE_ENV;
+				const { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+				${
+					mutation === "remove"
+						? `fs.rmSync(${JSON.stringify(envFile)});`
+						: `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");`
+				}
+				setBrokerLaunchEnvironment(snapshot);
+				const broker = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+				process.stdout.write(JSON.stringify([snapshot.BASH_ENV, snapshot.PROBE_LAUNCH_ENV, broker.BASH_ENV ?? null, broker.PROBE_LAUNCH_ENV ?? null]));
+			`;
+			const result = Bun.spawnSync([process.execPath, "-e", script], {
+				cwd,
+				env: { HOME: cwd, PATH: process.env.PATH, NODE_ENV: "production" },
+			});
+			expect(result.exitCode, result.stderr.toString()).toBe(0);
+			expect(JSON.parse(result.stdout.toString()), mutation).toEqual([hook, "project", null, null]);
+		} finally {
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
+	}
+});
+
 test("an embedding application's startup snapshot preserves a shell export when an unused mode layer interpolates it", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-unused-layer-"));
 	try {

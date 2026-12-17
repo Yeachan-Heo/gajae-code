@@ -10,6 +10,10 @@ import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import packageJson from "../../package.json" with { type: "json" };
+import {
+	type ProjectEnvLaunchProvenance,
+	parseBrokerLaunchEnvProvenanceArg,
+} from "../sdk/broker/launch-environment-provenance";
 import { isSdkInternalRuntimeImagePresent, resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
 import {
 	openSessionIdReader,
@@ -408,30 +412,67 @@ function supervisorArgv(): string[] {
  * arbitrary commands with a broker-shaped argv tail do not parse.
  */
 export type SdkBrokerLaunchShape =
-	| { kind: "compiled"; executable: string; agentDir: string }
-	| { kind: "source"; executable: string; config: string; cli: string; agentDir: string };
+	| {
+			kind: "compiled";
+			executable: string;
+			agentDir: string;
+			launchEnvProvenance?: ProjectEnvLaunchProvenance;
+	  }
+	| {
+			kind: "source";
+			executable: string;
+			config: string;
+			cli: string;
+			agentDir: string;
+			launchEnvProvenance?: ProjectEnvLaunchProvenance;
+	  };
+
+function parseOwnBrokerProvenanceArg(
+	arg: string | undefined,
+): { ok: true; value?: ProjectEnvLaunchProvenance } | { ok: false } {
+	if (arg === undefined) return { ok: true };
+	const value = parseBrokerLaunchEnvProvenanceArg(arg);
+	return value === undefined ? { ok: false } : { ok: true, value };
+}
 
 export function parseSdkBrokerLaunchArgs(args: readonly string[]): SdkBrokerLaunchShape | undefined {
-	if (args.length === 5) {
-		const [executable, sdk, action, flag, agentDir] = args;
-		if (executable && sdk === "sdk" && action === "broker-internal" && flag === "--agent-dir" && agentDir)
-			return { kind: "compiled", executable, agentDir };
-		return undefined;
+	if (args.length === 5 || args.length === 6) {
+		const [executable, sdk, action, flag, agentDir, provenanceArg] = args;
+		if (!executable || sdk !== "sdk" || action !== "broker-internal" || flag !== "--agent-dir" || !agentDir)
+			return undefined;
+		const provenance = parseOwnBrokerProvenanceArg(provenanceArg);
+		if (!provenance.ok) return undefined;
+		return {
+			kind: "compiled",
+			executable,
+			agentDir,
+			...(provenance.value === undefined ? {} : { launchEnvProvenance: provenance.value }),
+		};
 	}
-	if (args.length === 8) {
-		const [executable, noEnvFile, configArg, cli, sdk, action, flag, agentDir] = args;
+	if (args.length === 8 || args.length === 9) {
+		const [executable, noEnvFile, configArg, cli, sdk, action, flag, agentDir, provenanceArg] = args;
 		if (
-			executable &&
-			noEnvFile === "--no-env-file" &&
-			configArg?.startsWith("--config=") &&
-			configArg.length > "--config=".length &&
-			cli &&
-			sdk === "sdk" &&
-			action === "broker-internal" &&
-			flag === "--agent-dir" &&
-			agentDir
+			!executable ||
+			noEnvFile !== "--no-env-file" ||
+			!configArg?.startsWith("--config=") ||
+			configArg.length <= "--config=".length ||
+			!cli ||
+			sdk !== "sdk" ||
+			action !== "broker-internal" ||
+			flag !== "--agent-dir" ||
+			!agentDir
 		)
-			return { kind: "source", executable, config: configArg.slice("--config=".length), cli, agentDir };
+			return undefined;
+		const provenance = parseOwnBrokerProvenanceArg(provenanceArg);
+		if (!provenance.ok) return undefined;
+		return {
+			kind: "source",
+			executable,
+			config: configArg.slice("--config=".length),
+			cli,
+			agentDir,
+			...(provenance.value === undefined ? {} : { launchEnvProvenance: provenance.value }),
+		};
 	}
 	return undefined;
 }
@@ -796,7 +837,14 @@ export async function findSparedSdkBrokerPids(
 		const { agentDir } = shape;
 		const expected = deps.expectedBrokerArgv(agentDir);
 		if (!expected?.length) continue;
-		const exactOwn = expected.length === args.length && expected.every((arg, index) => arg === args[index]);
+		const expectedPrefixMatches =
+			expected.length <= args.length && expected.every((arg, index) => arg === args[index]);
+		// The launcher may append exactly the validated provenance argument; arbitrary
+		// trailing arguments were already rejected by parseSdkBrokerLaunchArgs.
+		const exactOwn =
+			expectedPrefixMatches &&
+			(args.length === expected.length ||
+				(args.length === expected.length + 1 && shape.launchEnvProvenance !== undefined));
 		const readDiscovery = () =>
 			Promise.resolve()
 				.then(() => deps.readDiscovery(agentDir))

@@ -1,7 +1,11 @@
 import * as path from "node:path";
-import type { ProjectDotenvMode, ProjectEnvLaunchProvenance } from "@gajae-code/utils/shell-config";
+import type {
+	ProjectDotenvMode,
+	ProjectEnvDeclarations,
+	ProjectEnvLaunchProvenance,
+} from "@gajae-code/utils/shell-config";
 
-export type { ProjectEnvLaunchProvenance } from "@gajae-code/utils/shell-config";
+export type { ProjectEnvDeclarations, ProjectEnvLaunchProvenance } from "@gajae-code/utils/shell-config";
 
 export const BROKER_LAUNCH_ENV_PROVENANCE_ARG = "--launch-env-provenance";
 export const UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL =
@@ -12,6 +16,9 @@ const PROVENANCE_ARG = /^--launch-env-provenance=[A-Za-z0-9_-]+$/;
 const MAX_PATH_LENGTH = 4096;
 const MAX_MODE_LENGTH = 4096;
 const MAX_DIRS = 16;
+const MAX_DECLARATION_ENTRIES = 8192;
+const MAX_DECLARATION_NAME_LENGTH = 4096;
+const MAX_DECLARATION_VALUE_LENGTH = 1024 * 1024;
 const DOTENV_MODES = new Set<ProjectDotenvMode>(["development", "production", "test"]);
 
 function isSafePath(value: unknown): value is string {
@@ -26,6 +33,50 @@ function isSafePath(value: unknown): value is string {
 
 function isSafeModeValue(value: unknown): value is string {
 	return typeof value === "string" && value.length <= MAX_MODE_LENGTH && !/[\x00\r\n]/u.test(value);
+}
+
+function isSafeDeclarationName(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= MAX_DECLARATION_NAME_LENGTH &&
+		!value.includes("\u0000")
+	);
+}
+
+function parseProjectEnvDeclarations(value: unknown): ProjectEnvDeclarations | undefined {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	for (const key of Object.keys(record)) {
+		if (!["values", "dynamic", "incomplete"].includes(key)) return undefined;
+	}
+	const rawValues = record.values;
+	if (rawValues === null || typeof rawValues !== "object" || Array.isArray(rawValues)) return undefined;
+	const entries = Object.entries(rawValues as Record<string, unknown>);
+	if (entries.length > MAX_DECLARATION_ENTRIES) return undefined;
+	const values: Array<[string, string]> = [];
+	for (const [name, declaration] of entries) {
+		if (
+			!isSafeDeclarationName(name) ||
+			typeof declaration !== "string" ||
+			declaration.length > MAX_DECLARATION_VALUE_LENGTH
+		)
+			return undefined;
+		values.push([name, declaration]);
+	}
+	const rawDynamic = record.dynamic;
+	if (!Array.isArray(rawDynamic) || rawDynamic.length > MAX_DECLARATION_ENTRIES) return undefined;
+	const dynamic: string[] = [];
+	for (const name of rawDynamic) {
+		if (!isSafeDeclarationName(name)) return undefined;
+		dynamic.push(name);
+	}
+	if (record.incomplete !== undefined && typeof record.incomplete !== "boolean") return undefined;
+	return {
+		values: Object.fromEntries(values),
+		dynamic,
+		...(record.incomplete === true ? { incomplete: true } : {}),
+	};
 }
 
 export function encodeBrokerLaunchEnvProvenance(provenance: ProjectEnvLaunchProvenance): string {
@@ -51,7 +102,7 @@ export function parseBrokerLaunchEnvProvenanceArg(arg: string): ProjectEnvLaunch
 	}
 	if (record.kind !== "filtered") return undefined;
 	for (const key of Object.keys(record)) {
-		if (!["kind", "dirs", "modes", "skippedAutoloadMode"].includes(key)) return undefined;
+		if (!["kind", "dirs", "modes", "skippedAutoloadMode", "declarations"].includes(key)) return undefined;
 	}
 	const dirs = record.dirs;
 	if (!Array.isArray(dirs) || dirs.length === 0 || dirs.length > MAX_DIRS || !dirs.every(isSafePath)) return undefined;
@@ -67,11 +118,15 @@ export function parseBrokerLaunchEnvProvenanceArg(arg: string): ProjectEnvLaunch
 		if (!DOTENV_MODES.has(record.skippedAutoloadMode as ProjectDotenvMode)) return undefined;
 		skippedAutoloadMode = record.skippedAutoloadMode as ProjectDotenvMode;
 	}
+	const declarations =
+		record.declarations === undefined ? undefined : parseProjectEnvDeclarations(record.declarations);
+	if (record.declarations !== undefined && declarations === undefined) return undefined;
 	return {
 		kind: "filtered",
 		dirs: [...dirs],
 		modes,
 		...(skippedAutoloadMode === undefined ? {} : { skippedAutoloadMode }),
+		...(declarations === undefined ? {} : { declarations }),
 	};
 }
 

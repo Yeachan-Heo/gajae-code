@@ -155,6 +155,46 @@ test("a head source broker rejects a provenance marker that does not match its a
 	await expectHostLaunchRefused(discovery, other);
 }, 60_000);
 
+test("a head source launcher verifies the saved snapshot against captured declarations after its source disappears", async () => {
+	if (process.platform === "win32") return;
+	const root = await tempRoot("gjc-broker-stale-source-");
+	const project = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	const home = path.join(root, "home");
+	await Promise.all([project, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+	const hook = path.join(project, "hook.sh");
+	await Bun.write(hook, "exit 0\n");
+	const envFile = path.join(project, ".env.production");
+	await Bun.write(envFile, `BASH_ENV=${hook}\nPROBE_LAUNCH_ENV=project\n`);
+	const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+	const script = `
+		import * as fs from "node:fs";
+		const snapshot = { ...process.env };
+		delete process.env.NODE_ENV;
+		const { ensureBroker, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+		fs.rmSync(${JSON.stringify(envFile)});
+		setBrokerLaunchEnvironment(snapshot);
+		const discovery = await ensureBroker({ agentDir: ${JSON.stringify(agentDir)} });
+		try {
+			process.stdout.write(JSON.stringify({
+				snapshotBashEnv: snapshot.BASH_ENV,
+				snapshotProject: snapshot.PROBE_LAUNCH_ENV,
+				filtersEmbeddedLaunchEnv: discovery.filtersEmbeddedLaunchEnv,
+			}));
+		} finally {
+			process.kill(discovery.pid, "SIGKILL");
+		}
+	`;
+	const env = cleanCommandEnv(home, { NODE_ENV: "production" });
+	const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: project, env });
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	expect(JSON.parse(result.stdout.toString())).toEqual({
+		snapshotBashEnv: hook,
+		snapshotProject: "project",
+		filtersEmbeddedLaunchEnv: 1,
+	});
+}, 60_000);
+
 test("a head source launcher filters the saved snapshot and its broker verifies the origin provenance", async () => {
 	if (process.platform === "win32") return;
 	const root = await tempRoot("gjc-broker-head-provenance-");

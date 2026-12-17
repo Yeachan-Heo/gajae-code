@@ -15,14 +15,19 @@ import {
 import {
 	currentSkippedAutoloadMode,
 	type ProjectDotenvMode,
+	type ProjectEnvDeclarations,
+	projectEnvDeclarationsFromSnapshot,
 	projectEnvDirs,
 	projectEnvSnapshot,
+	projectEnvSnapshotFromDeclarations,
 	savedEnvValue,
+	startupProjectEnvCapturedFiles,
 	startupProjectEnvModes,
 } from "./env-file";
 import { $which } from "./which";
 
 export type { ProjectDotenvMode } from "./env-file";
+export type { ProjectEnvDeclarations };
 
 export interface ShellConfig {
 	shell: string;
@@ -134,6 +139,8 @@ export interface ProjectEnvFilterOptions {
 	dirs?: readonly string[];
 	/** Autoload substitute used when filtering a saved snapshot; `null` disables the process default. */
 	skippedAutoloadMode?: ProjectDotenvMode | null;
+	/** Declaration provenance captured with the snapshot, instead of rereading dotenv files. */
+	declarations?: ProjectEnvDeclarations;
 }
 
 /**
@@ -146,6 +153,8 @@ export type ProjectEnvLaunchProvenance =
 			dirs: string[];
 			modes: { BUN_ENV?: string; NODE_ENV?: string };
 			skippedAutoloadMode?: ProjectDotenvMode;
+			/** Project dotenv declarations captured with the saved startup environment. */
+			declarations?: ProjectEnvDeclarations;
 	  }
 	| { kind: "trusted" };
 
@@ -169,11 +178,22 @@ export function projectEnvLaunchProvenance(
 ): ProjectEnvLaunchProvenance {
 	const modes = source === "startup" ? savedProjectEnvModes(env) : startupProjectEnvModes();
 	const skippedAutoloadMode = currentSkippedAutoloadMode();
+	const dirs = projectEnvDirs(process.cwd());
+	const snapshot =
+		source === "startup"
+			? projectEnvSnapshot(process.cwd(), {
+					startupEnv: env,
+					dirs,
+					skippedAutoloadMode: skippedAutoloadMode ?? null,
+					capturedFiles: startupProjectEnvCapturedFiles(),
+				})
+			: startupProjectEnvSnapshot();
 	return {
 		kind: "filtered",
-		dirs: projectEnvDirs(process.cwd()),
+		dirs,
 		modes,
 		...(skippedAutoloadMode === undefined ? {} : { skippedAutoloadMode }),
+		declarations: projectEnvDeclarationsFromSnapshot(snapshot),
 	};
 }
 
@@ -186,15 +206,18 @@ function projectDeclaredNames(
 	options?: ProjectEnvFilterOptions,
 ): string[] {
 	const snapshot =
-		source === "startup" && startupEnv !== undefined
-			? projectEnvSnapshot(process.cwd(), {
-					startupEnv,
-					...(options?.dirs === undefined ? {} : { dirs: options.dirs }),
-					...(options?.skippedAutoloadMode === undefined
-						? {}
-						: { skippedAutoloadMode: options.skippedAutoloadMode }),
-				})
-			: startupProjectEnvSnapshot();
+		options?.declarations !== undefined
+			? projectEnvSnapshotFromDeclarations(options.declarations)
+			: source === "startup" && startupEnv !== undefined
+				? projectEnvSnapshot(process.cwd(), {
+						startupEnv,
+						...(options?.dirs === undefined ? {} : { dirs: options.dirs }),
+						...(options?.skippedAutoloadMode === undefined
+							? {}
+							: { skippedAutoloadMode: options.skippedAutoloadMode }),
+						capturedFiles: startupProjectEnvCapturedFiles(),
+					})
+				: startupProjectEnvSnapshot();
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
 		const key = canonicalEnvKey(name);
@@ -307,10 +330,12 @@ export function projectEnvLaunchProvenanceMatches(
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
 	if (provenance.kind === "trusted") return true;
+	if (provenance.declarations === undefined) return false;
 	const startupEnv: Record<string, string | undefined> = { ...env, ...provenance.modes };
 	const expected = withoutProjectEnv(env, platform, "startup", startupEnv, {
 		dirs: provenance.dirs,
 		skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+		declarations: provenance.declarations,
 	});
 	const expectedNames = Object.keys(expected);
 	if (expectedNames.length !== Object.keys(env).length) return false;

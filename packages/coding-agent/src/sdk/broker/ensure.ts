@@ -1406,7 +1406,11 @@ export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | unde
 			"startup",
 			environment,
 			provenance.kind === "filtered"
-				? { dirs: provenance.dirs, skippedAutoloadMode: provenance.skippedAutoloadMode ?? null }
+				? {
+						dirs: provenance.dirs,
+						skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+						declarations: provenance.declarations,
+					}
 				: undefined,
 		),
 		provenance,
