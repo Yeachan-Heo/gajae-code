@@ -3533,32 +3533,41 @@ export class ModelRegistry {
 			)
 		)
 			return;
-		const staticIds = this.#providerActivity.get(provider)?.staticModelIds;
-		const ids = new Set(
-			this.#models.filter(model => model.provider === provider && !staticIds?.has(model.id)).map(model => model.id),
-		);
-		if (!ids.size) return;
-		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
-		const baseUrl = configured
-			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
-			: this.#getProviderBaseUrlForDiscovery(provider);
-		// A failed credential refresh invalidates this provider's evidence, not the entire
-		// chain. Normal resolution handles unavailable pins and the order of fallbacks.
-		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
-		const evidence = configured
-			? this.#configuredDiscoveryEvidence.get(provider)
-			: this.#descriptorDiscoveryEvidence.get(provider);
-		// Keep the live catalog for the same account even if another owner replaced the
-		// disk cache. Treat a missing key or missing provenance as unverified.
-		if (
-			key &&
-			evidence &&
-			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
-			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "")
-		) {
-			for (const id of evidence.modelIds) ids.delete(id);
-		}
-		if (ids.size && this.#removeDescriptorDiscoveredModels(provider, ids)) this.#invalidateCanonicalIndex();
+		// Wait for earlier refreshes to publish before validating the catalog they left.
+		await this.#enqueueCatalogMutation(async () => {
+			if (this.#disposed) return;
+			const staticIds = this.#providerActivity.get(provider)?.staticModelIds;
+			const ids = new Set<string>();
+			for (const model of this.#models) {
+				if (model.provider === provider && !staticIds?.has(model.id)) ids.add(model.id);
+			}
+			// Bind even a cold AUTO session before descriptor discovery can peek the global pool.
+			const coldAuto =
+				this.authStorage.hasSessionCredentialAuto(provider, credentialSessionId) &&
+				this.authStorage.getSessionCredentialRowId(provider, credentialSessionId) === undefined;
+			if (!ids.size && !coldAuto) return;
+			const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+			const baseUrl = configured
+				? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+				: this.#getProviderBaseUrlForDiscovery(provider);
+			// A failed secondary credential invalidates evidence, not the entire chain.
+			const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+			if (this.#disposed || !ids.size) return;
+			const evidence = configured
+				? this.#configuredDiscoveryEvidence.get(provider)
+				: this.#descriptorDiscoveryEvidence.get(provider);
+			// Keep the live catalog for the same account even if another owner replaced the
+			// disk cache. Treat a missing key or missing provenance as unverified.
+			if (
+				key &&
+				evidence &&
+				evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
+				evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "")
+			) {
+				for (const id of evidence.modelIds) ids.delete(id);
+			}
+			if (ids.size && this.#removeDescriptorDiscoveredModels(provider, ids)) this.#invalidateCanonicalIndex();
+		});
 	}
 
 	admitCachedProviderForStoredLiteralCredential(providerId: string, selector: AuthCredentialSelector): boolean {
@@ -5395,9 +5404,10 @@ export class ModelRegistry {
 				}
 			} catch (error) {
 				preflightFailed = true;
+				// Credential errors can name an unavailable account or email pin; log only the category.
 				logger.warn("model discovery credential preflight failed", {
 					provider,
-					error: error instanceof Error ? error.message : String(error),
+					errorName: error instanceof Error ? error.name : typeof error,
 				});
 			}
 			preflightApiKey = apiKey;
@@ -5842,9 +5852,10 @@ export class ModelRegistry {
 						credentialRowId: effectiveRowId,
 					}));
 			} catch (error) {
+				// Credential errors can name an unavailable account or email pin; log only the category.
 				logger.warn("model discovery credential preflight failed", {
 					provider: descriptor.providerId,
-					error: error instanceof Error ? error.message : String(error),
+					errorName: error instanceof Error ? error.name : typeof error,
 				});
 				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}

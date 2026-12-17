@@ -8,7 +8,7 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { getAgentDbPath, getAgentDir, hookFetch, Snowflake, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
 
 setDefaultTimeout(20_000);
 
@@ -694,6 +694,97 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			} finally {
 				await session.dispose();
 			}
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("saved-model cleanup waits for an in-flight refresh and discards the rows it publishes", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		const scope = "in-flight-cleanup";
+		const foreignScope = "in-flight-foreign";
+		const foreignRequest = Promise.withResolvers<void>();
+		const releaseForeign = Promise.withResolvers<void>();
+		const authorizations: Array<string | null> = [];
+		const order: string[] = [];
+		try {
+			registry.authStorage.setSessionCredentialSelector(scope, provider, {
+				kind: "id",
+				value: String(fixture.selectedRowId),
+			});
+			registry.authStorage.setSessionCredentialSelector(foreignScope, provider, {
+				kind: "id",
+				value: String(fixture.wrongRowId),
+			});
+			using _fetch = hookFetch(async (_input, init) => {
+				authorizations.push(new Headers(init?.headers).get("Authorization"));
+				foreignRequest.resolve();
+				await releaseForeign.promise;
+				return Response.json({ data: [{ id: modelId }] });
+			});
+			// Another context's refresh is already in flight when the resumed scope cleans up.
+			const foreignRefresh = registry.refreshProvider(provider, "online", foreignScope).then(() => {
+				order.push("foreign refresh");
+			});
+			await foreignRequest.promise;
+			const cleanup = registry.invalidateUnscopedSavedModels(provider, scope).then(() => {
+				order.push("cleanup");
+			});
+			releaseForeign.resolve();
+			await Promise.all([foreignRefresh, cleanup]);
+			expect(authorizations).toEqual(["Bearer fixture-literal-wrong"]);
+			expect(order).toEqual(["foreign refresh", "cleanup"]);
+			expect(registry.find(provider, modelId)).toBeUndefined();
+		} finally {
+			releaseForeign.resolve();
+			await fixture.cleanup();
+		}
+	});
+
+	test("cold AUTO cleanup binds the session account before discovery even without dynamic rows", async () => {
+		const provider = "openrouter";
+		const modelId = "fictional/cold-model";
+		const scope = "cold-auto";
+		await authStorage.set(provider, [
+			{ type: "api_key", key: "fixture-first" },
+			{ type: "api_key", key: "fixture-second" },
+		]);
+		authStorage.setSessionCredentialAuto(provider, scope);
+		expect(authStorage.getSessionCredentialRowId(provider, scope)).toBeUndefined();
+		const requests: string[] = [];
+		using _fetch = hookFetch((input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url !== "https://openrouter.ai/api/v1/models") return Promise.reject(new Error("unexpected request"));
+			requests.push(new Headers(init?.headers).get("Authorization") ?? "");
+			return Response.json({ data: [{ id: modelId, supported_parameters: ["tools"] }] });
+		});
+		await modelRegistry.invalidateUnscopedSavedModels(provider, scope);
+		expect(authStorage.getSessionCredentialRowId(provider, scope)).toBeDefined();
+		await modelRegistry.refreshProvider(provider, "online-if-uncached", scope);
+		expect(requests).toEqual([`Bearer ${await modelRegistry.getApiKeyForProvider(provider, scope)}`]);
+		expect(modelRegistry.find(provider, modelId, scope)).toBeDefined();
+	});
+
+	test("credential preflight warnings omit selector-bearing error messages", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const selector = "account:fixture-person@example.invalid";
+		try {
+			using warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			using _peek = vi
+				.spyOn(registry.authStorage, "peekApiKey")
+				.mockRejectedValueOnce(new Error(`Credential ${selector} is unavailable`));
+			using _fetch = hookFetch(() => Promise.reject(new Error("offline")));
+			await registry.refreshProvider(fixture.provider, "online");
+			const preflight = warn.mock.calls.filter(
+				([message]) => message === "model discovery credential preflight failed",
+			);
+			expect(preflight).toEqual([
+				["model discovery credential preflight failed", { provider: fixture.provider, errorName: "Error" }],
+			]);
+			expect(JSON.stringify(warn.mock.calls)).not.toContain(selector);
 		} finally {
 			await fixture.cleanup();
 		}
