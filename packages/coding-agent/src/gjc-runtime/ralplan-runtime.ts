@@ -1841,7 +1841,7 @@ async function resolveArtifactArgs(
 	args: readonly string[],
 	cwd: string,
 	artifactBaseCwd: string = cwd,
-	options: { confineArtifactRoot?: string } = {},
+	options: { confineArtifactRoot?: string; beforeStateLock?: (sessionId: string) => Promise<void> } = {},
 ): Promise<ResolvedArtifactArgs> {
 	const stage = flagValue(args, "--stage");
 	if (!stage) throw new RalplanCommandError(2, "--stage is required for ralplan --write");
@@ -1867,6 +1867,7 @@ async function resolveArtifactArgs(
 
 	const sessionId = await resolveArtifactSessionId(args, cwd, explicitRunId);
 	assertSafePathComponent(sessionId, "session-id");
+	if (options.beforeStateLock) await options.beforeStateLock(sessionId);
 	const { selection, runId } = await withWorkflowStateLock(
 		ralplanStatePath(cwd, sessionId),
 		async () => {
@@ -2634,7 +2635,19 @@ async function handleArtifactWrite(
 	if (target.explicit) await assertExplicitTargetGjcNotSymlinked(persistCwd);
 	const resolved = await resolveArtifactArgs(args, persistCwd, cwd, {
 		confineArtifactRoot: target.explicit ? cwd : undefined,
+		beforeStateLock: async sessionId => {
+			if (target.explicit) {
+				await enforceRalplanRepositoryBinding(persistCwd, sessionId, { exactWorktreeRoot: true });
+			}
+		},
 	});
+	// The state lock creates its parent `.gjc` tree, so explicit-target ownership
+	// must fail closed before the lock is acquired; otherwise a linked worktree
+	// receives an empty fragmented `.gjc` even though the write is rejected.
+	// The in-lock enforcement below still re-checks binding authority.
+	if (target.explicit) {
+		await enforceRalplanRepositoryBinding(persistCwd, resolved.sessionId, { exactWorktreeRoot: true });
+	}
 	return withWorkflowStateLock(
 		ralplanStatePath(persistCwd, resolved.sessionId),
 		() => writeResolvedArtifact(args, cwd, target, resolved, agentDir),
