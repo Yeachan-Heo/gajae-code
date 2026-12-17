@@ -33,6 +33,22 @@ function inventory(root: string) {
 	return { exitCode: result.exitCode, report: JSON.parse(result.stdout.toString()) };
 }
 
+test("only the external ACP process token is expected in the macOS reaper and its fixture", async () => {
+	const root = fixture();
+	try {
+		const reaper = "scripts/acp_idle_reaper_macos";
+		for (const suffix of [".py", "_test.py"]) await Bun.write(path.join(root, reaper + suffix), legacyToken);
+		expect(inventory(root).exitCode).toBe(0);
+		await Bun.write(path.join(root, `${reaper}_other.py`), legacyToken);
+		await Bun.write(path.join(root, `${reaper}.py`), "oh-my" + "-pi");
+		const { exitCode, report } = inventory(root);
+		expect(exitCode).toBe(1);
+		expect(report.violations.unexpectedLegacyHitCount).toBe(2);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("PDF binary payloads are not scanned as source text", () => {
 	const root = fixture();
 	try {

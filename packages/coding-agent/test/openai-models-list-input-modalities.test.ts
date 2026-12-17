@@ -13,6 +13,12 @@ const CATALOG = {
 	data: [
 		{ id: "gateway/vision-top-level", input_modalities: ["text", "image"] },
 		{ id: "gateway/vision-capabilities", capabilities: { input_modalities: ["text", "image"] } },
+		{
+			id: "gateway/vision-architecture",
+			architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+			top_provider: { context_length: 1_000_000, max_completion_tokens: 128_000 },
+		},
+		{ id: "gateway/catalog-output-limit", catalog: { max_output_tokens: 64_000 } },
 		{ id: "gateway/text-capabilities", capabilities: { input_modalities: ["text"] } },
 		{ id: "gateway/unadvertised" },
 		{ id: "gateway/empty-list", capabilities: { input_modalities: [] } },
@@ -52,7 +58,7 @@ describe("openai-models-list discovery input modalities", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function discoverInputs(): Promise<Record<string, string[]>> {
+	async function discoverModels() {
 		fs.writeFileSync(
 			modelsJsonPath,
 			JSON.stringify({
@@ -82,8 +88,13 @@ describe("openai-models-list discovery input modalities", () => {
 			registry
 				.getAll()
 				.filter(model => model.provider === "plain-proxy")
-				.map(model => [model.id, [...model.input]]),
+				.map(model => [model.id, model]),
 		);
+	}
+
+	async function discoverInputs(): Promise<Record<string, string[]>> {
+		const models = await discoverModels();
+		return Object.fromEntries(Object.entries(models).map(([id, model]) => [id, [...model.input]]));
 	}
 
 	test("rows that advertise image input are discovered as image-capable", async () => {
@@ -91,6 +102,16 @@ describe("openai-models-list discovery input modalities", () => {
 
 		expect(inputs["gateway/vision-top-level"]).toEqual(["text", "image"]);
 		expect(inputs["gateway/vision-capabilities"]).toEqual(["text", "image"]);
+		expect(inputs["gateway/vision-architecture"]).toEqual(["text", "image"]);
+	});
+
+	test("nested architecture and output-limit fields populate discovered models", async () => {
+		const models = await discoverModels();
+		const nested = models["gateway/vision-architecture"];
+		expect(nested?.maxTokens).toBe(128_000);
+		expect(nested?.maxTokensSource).toBe("discovered");
+		expect(nested?.contextWindow).toBe(1_000_000);
+		expect(models["gateway/catalog-output-limit"]?.maxTokens).toBe(64_000);
 	});
 
 	test("rows that advertise text only, nothing, or an unusable list stay text-only", async () => {

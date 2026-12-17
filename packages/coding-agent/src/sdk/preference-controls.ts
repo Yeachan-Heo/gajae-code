@@ -8,10 +8,23 @@ import {
 	AtomicYamlReplaceError,
 	applyAtomicYamlPatchesWithCurrent,
 } from "../config/atomic-yaml-patch";
-import { validateModelProfileName } from "../config/model-profile-contract";
+import {
+	collectModelProfileAuthentication,
+	createPassiveModelProfileCredentials,
+	isModelProfileSelectable,
+	type ModelProfileAvailabilityContext,
+} from "../config/model-profile-availability";
+import {
+	type ModelProfileCatalogItem,
+	projectModelProfileCatalog,
+	validateModelProfileName,
+} from "../config/model-profile-contract";
 import { ModelProfileApplyCommittedError, readDurableModelProfileOwnership } from "../config/model-profile-ownership";
 import {
 	createRegistrySelectorIndex,
+	GJC_MODEL_ASSIGNMENT_TARGET_IDS,
+	GJC_MODEL_ASSIGNMENT_TARGETS,
+	getKnownRoleIds,
 	type ModelRegistry,
 	registrySelectorResolvesToModel,
 } from "../config/model-registry";
@@ -24,12 +37,17 @@ import {
 	type SettingValue,
 	validateSettingPatch,
 } from "../config/settings-schema";
-import type { AgentSession, SessionAgentModelRole } from "../session/agent-session";
+import type {
+	AgentSession,
+	AgentSessionProfileInstalledOverrideState,
+	SessionAgentModelRole,
+} from "../session/agent-session";
 import {
 	type DefaultModelSelectionRecovery,
 	DefaultModelSelectionRecoveryError,
 } from "../session/default-model-selection";
 import type { SessionManager } from "../session/session-manager";
+import { getSelectableThinkingLevels, parseThinkingLevel } from "../thinking";
 import { isSecretConfigKey } from "./protocol/adapter-validation";
 import type { SdkPreferenceOperation } from "./protocol/client-control-contracts";
 import { getSettingsCatalog, type SettingCatalogItem } from "./settings-catalog";
@@ -57,8 +75,38 @@ export interface SdkRoleModelPreference {
 	configurationResolution: SettingsPathResolution;
 	canClear: boolean;
 }
+export interface SdkProfileCatalogEntry extends ModelProfileCatalogItem {
+	available: boolean;
+	roles: Array<{ role: "default" | "image" | SessionAgentModelRole; model: string | null }>;
+}
+export type SdkModelRoleTarget = "modelRoles" | "task.agentModelOverrides";
+export interface SdkModelRoleDefault {
+	role: string;
+	target: SdkModelRoleTarget;
+	global: string[];
+	configured: ModelSelectorValue | null;
+	effective: { provider: string; modelId: string; name: string; thinkingLevel: string | null } | null;
+	source: "session" | "profile" | "runtime" | "global" | "default";
+}
+export interface SdkModelDefaultsSnapshot {
+	roles: SdkModelRoleDefault[];
+	cycleOrder: string[];
+	/** `compaction.thresholdTokens`: -1 uses the percentage default, 0 is unlimited. */
+	compactionThreshold: number;
+}
 export interface SdkRoleModelPreferences {
 	roles: SdkRoleModelPreference[];
+	defaults: SdkModelDefaultsSnapshot;
+}
+export interface SdkModelRoleDefaultWrite {
+	target: SdkModelRoleTarget;
+	role: string;
+	chain: string[] | null;
+}
+export interface SdkWriteModelDefaultsInput {
+	roles?: SdkModelRoleDefaultWrite[];
+	cycleOrder?: string[];
+	compactionThreshold?: number;
 }
 export interface SdkSetRoleModelInput {
 	role: SessionAgentModelRole;
@@ -105,12 +153,17 @@ export interface SdkWriteConfigResult extends SdkPreferenceOutcome {
 	/** Empty if the requesting identity retired after durable commitment. No raw values are returned. */
 	settings: SettingCatalogItem[];
 }
+export interface SdkWriteModelDefaultsResult extends SdkPreferenceOutcome {
+	paths: SettingPath[];
+	defaults?: SdkModelDefaultsSnapshot;
+}
 export type SdkPreferenceResult =
 	| SdkRoleModelPreferences
 	| SdkSetRoleModelResult
 	| SdkSelectModelResult
 	| SdkSelectProfileResult
-	| SdkWriteConfigResult;
+	| SdkWriteConfigResult
+	| SdkWriteModelDefaultsResult;
 
 export class SdkPreferenceError extends Error {
 	constructor(
@@ -194,6 +247,22 @@ function selectionScope(scope: unknown): SdkPreferenceSelectionScope {
 
 function identity(value: unknown): string {
 	return typeof value === "string" && value.length > 0 && value.length <= 4096 ? value : invalid();
+}
+
+function roleName(value: unknown): string {
+	const role = identity(value);
+	if (role.length > 64 || !/^[a-z][a-z0-9_.-]*$/.test(role) || role in Object.prototype) invalid();
+	return role;
+}
+
+function splitModelSelector(value: string, models: readonly Model[]): { model: Model; base: string } {
+	const colon = value.lastIndexOf(":");
+	const direct = models.some(candidate => `${candidate.provider}/${candidate.id}` === value);
+	const thinking = colon > 0 && !direct ? parseThinkingLevel(value.slice(colon + 1)) : undefined;
+	const base = thinking ? value.slice(0, colon) : value;
+	const model = models.find(candidate => `${candidate.provider}/${candidate.id}` === base);
+	if (!model || (thinking !== undefined && !getSelectableThinkingLevels(model).includes(thinking))) invalid();
+	return { model, base };
 }
 
 interface SessionConfigOverride {
@@ -312,6 +381,47 @@ export class SdkPreferenceControls {
 			throw new SdkPreferenceError("preference_busy", "A newer model selection superseded the request.");
 	}
 
+	/**
+	 * Canonical read-only profile presentation. Availability is the managed
+	 * `models.profiles.list` decision (providers authenticated directly, through an alternative or a
+	 * configured proxy, and mapped models resolvable) with two differences. A credential counts when
+	 * a usable one exists for the provider's address: the read resolves no key, refreshes no OAuth
+	 * token and records no session credential choice, so it never changes which credential a later
+	 * request uses. And a credential state that could not be read lists as unavailable, where the
+	 * managed list leaves the field out. The read never refreshes the registry's catalogs either.
+	 * Like every catalog read, it does re-read the keys that settings take from environment
+	 * variables (`apiKeyEnv`).
+	 */
+	async readProfiles(): Promise<SdkProfileCatalogEntry[]> {
+		this.#assertIdentity();
+		const definitions = this.#registry.getModelProfiles();
+		const catalog = projectModelProfileCatalog(definitions, this.#registry.getError());
+		const context: ModelProfileAvailabilityContext = {
+			registry: this.#registry,
+			settings: this.#settings,
+			resolutionSettings: this.#settings,
+			credentialSessionId: this.#session.credentialSessionId,
+			credentials: createPassiveModelProfileCredentials(this.#registry),
+		};
+		const authentication = await collectModelProfileAuthentication(context, definitions);
+		const result = await Promise.all(
+			catalog.map(async profile => {
+				const definition = definitions.get(profile.id)!;
+				return {
+					...profile,
+					// A credential state that could not be read lists as unavailable here.
+					available: (await isModelProfileSelectable(context, definition, authentication)) ?? false,
+					roles: (["default", "image", ...ROLES] as const).map(role => {
+						const model = definition.modelMapping[role];
+						return { role, model: Array.isArray(model) ? (model[0] ?? null) : (model ?? null) };
+					}),
+				};
+			}),
+		);
+		this.#assertIdentity();
+		return result;
+	}
+
 	#requirePersistence(): void {
 		if (!this.#settings.canPersistDurableConfig() || !this.#settings.canWriteDurableConfig())
 			throw new SdkPreferenceError("persistence_unavailable", "Durable preference storage is unavailable.");
@@ -368,6 +478,68 @@ export class SdkPreferenceControls {
 					canClear: owned,
 				};
 			}),
+			defaults: this.#readDefaults(overrides, installed),
+		};
+	}
+
+	#readDefaults(
+		overrides: Readonly<Record<string, ModelSelectorValue>>,
+		installed: AgentSessionProfileInstalledOverrideState,
+	): SdkModelDefaultsSnapshot {
+		const globalModelRoles = this.#settings.getGlobal("modelRoles") ?? {};
+		const cycleOrder = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
+		const roles: SdkModelRoleDefault[] = [];
+		const seen = new Set<string>();
+		const add = (role: string, target: SdkModelRoleTarget): void => {
+			const key = `${target}\u0000${role}`;
+			if (seen.has(key)) return;
+			seen.add(key);
+			const global = this.#settings.getGlobal(target)?.[role];
+			const owned = target === "task.agentModelOverrides" && this.#session.hasSessionAgentModelOverride(role);
+			const runtime = this.#settings.getOverride(target)?.[role] !== undefined;
+			const profile =
+				target === "task.agentModelOverrides"
+					? installed.agentModelOverrides.has(role) && !installed.manualAgentModelOverrides.has(role)
+					: installed.modelRoles.has(role) && !installed.manualModelRoles.has(role);
+			const configured = target === "task.agentModelOverrides" ? overrides[role] : this.#settings.getModelRole(role);
+			const resolved = this.#session.resolveRoleModelWithThinking(role);
+			roles.push({
+				role,
+				target,
+				global: normalizeModelSelectorValue(global),
+				configured: configured === undefined ? null : structuredClone(configured),
+				effective: resolved.model
+					? {
+							provider: resolved.model.provider,
+							modelId: resolved.model.id,
+							name: resolved.model.name,
+							thinkingLevel: resolved.thinkingLevel ?? null,
+						}
+					: null,
+				source: owned
+					? "session"
+					: runtime
+						? profile
+							? "profile"
+							: "runtime"
+						: global !== undefined
+							? "global"
+							: "default",
+			});
+		};
+		for (const id of GJC_MODEL_ASSIGNMENT_TARGET_IDS) add(id, GJC_MODEL_ASSIGNMENT_TARGETS[id].settingsPath);
+		for (const name of new Set([
+			...getKnownRoleIds(this.#settings),
+			...cycleOrder,
+			...Object.keys(globalModelRoles),
+		])) {
+			if (name in Object.prototype) continue;
+			add(name, "modelRoles");
+		}
+		return {
+			roles,
+			cycleOrder,
+			compactionThreshold: this.#settings.getGlobal("compaction.thresholdTokens") ?? -1,
 		};
 	}
 
@@ -641,6 +813,160 @@ export class SdkPreferenceControls {
 		});
 	}
 
+	async writeModelDefaults(input: SdkWriteModelDefaultsInput): Promise<SdkWriteModelDefaultsResult> {
+		const value = record(input);
+		for (const key of Object.keys(value)) {
+			if (key !== "roles" && key !== "cycleOrder" && key !== "compactionThreshold") invalid();
+		}
+		const roleWrites: SdkModelRoleDefaultWrite[] = [];
+		const rawRoleWrites = value.roles;
+		if (rawRoleWrites !== undefined) {
+			if (!Array.isArray(rawRoleWrites) || rawRoleWrites.length === 0) invalid();
+			const seen = new Set<string>();
+			for (const entry of rawRoleWrites) {
+				const write = record(entry);
+				exactKeys(write, ["target", "role", "chain"]);
+				const target: SdkModelRoleTarget =
+					write.target === "modelRoles" || write.target === "task.agentModelOverrides" ? write.target : invalid();
+				const role = roleName(write.role);
+				if (target === "task.agentModelOverrides" && !ROLES.some(candidate => candidate === role)) invalid();
+				const key = `${target}\u0000${role}`;
+				if (seen.has(key)) invalid();
+				seen.add(key);
+				let chain: string[] | null;
+				const rawChain = write.chain;
+				if (rawChain === null) chain = null;
+				else {
+					if (!Array.isArray(rawChain) || rawChain.length === 0) invalid();
+					chain = rawChain.map(selector => identity(selector));
+				}
+				roleWrites.push({ target, role, chain });
+			}
+		}
+		let cycleOrder: string[] | undefined;
+		const rawCycleOrder = value.cycleOrder;
+		if (rawCycleOrder !== undefined) {
+			if (!Array.isArray(rawCycleOrder)) invalid();
+			cycleOrder = rawCycleOrder.map(role => roleName(role));
+			const seen = new Set<string>();
+			for (const role of cycleOrder) {
+				if (role === "image" || seen.has(role)) invalid();
+				seen.add(role);
+			}
+		}
+		let compactionThreshold: number | undefined;
+		if (value.compactionThreshold !== undefined) {
+			if (
+				typeof value.compactionThreshold !== "number" ||
+				!Number.isInteger(value.compactionThreshold) ||
+				value.compactionThreshold < -1
+			)
+				invalid();
+			compactionThreshold = value.compactionThreshold;
+		}
+		if (roleWrites.length === 0 && cycleOrder === undefined && compactionThreshold === undefined) invalid();
+		return this.#mutate(async () => {
+			this.#requirePersistence();
+			const revision = this.#session.getUserModelSelectionRevision();
+			const available = await this.#session.getAvailableModels();
+			this.#assertRevision(revision);
+			const knownRoles = cycleOrder === undefined ? undefined : new Set(getKnownRoleIds(this.#settings));
+			for (const write of roleWrites) {
+				if (write.chain === null) continue;
+				const models = available.filter(model =>
+					write.role === "image"
+						? model.output?.includes("image")
+						: !model.output || model.output.includes("text"),
+				);
+				const seen = new Set<string>();
+				for (const selector of write.chain) {
+					const { base } = splitModelSelector(selector, models);
+					if (seen.has(base)) invalid();
+					seen.add(base);
+				}
+				if (cycleOrder !== undefined && write.target === "modelRoles") knownRoles!.add(write.role);
+			}
+			if (cycleOrder !== undefined) {
+				for (const role of cycleOrder) if (!knownRoles!.has(role)) invalid();
+			}
+			const paths: SettingPath[] = [];
+			for (const write of roleWrites) {
+				if (!paths.includes(write.target)) paths.push(write.target);
+			}
+			if (cycleOrder !== undefined) paths.push("cycleOrder");
+			if (compactionThreshold !== undefined) paths.push("compaction.thresholdTokens");
+			return this.#session.withSdkControlMutation(async () => {
+				this.#assertIdentity();
+				try {
+					const receipt = await this.#settings.commitAtomicBatchWithCurrent(current => {
+						this.#assertIdentity();
+						const patches: SettingsAtomicPatch[] = [];
+						for (const target of ["modelRoles", "task.agentModelOverrides"] as const) {
+							const writes = roleWrites.filter(write => write.target === target);
+							if (writes.length === 0) continue;
+							const raw =
+								target === "modelRoles"
+									? current.modelRoles
+									: (current.task as Record<string, unknown> | undefined)?.agentModelOverrides;
+							if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) invalid();
+							const next: Record<string, ModelSelectorValue> = {
+								...(raw as Record<string, ModelSelectorValue> | undefined),
+							};
+							for (const write of writes) {
+								if (write.chain === null) delete next[write.role];
+								else next[write.role] = write.chain.length === 1 ? write.chain[0]! : [...write.chain];
+							}
+							patches.push({ path: target, op: "set", value: next });
+						}
+						if (cycleOrder !== undefined) patches.push({ path: "cycleOrder", op: "set", value: [...cycleOrder] });
+						if (compactionThreshold !== undefined)
+							patches.push({
+								path: "compaction.thresholdTokens",
+								op: "set",
+								value: compactionThreshold,
+							});
+						return patches;
+					});
+					receipt.discard();
+				} catch (error) {
+					if (error instanceof SdkPreferenceError) throw error;
+					return this.#modelDefaultsWriteFailure(paths);
+				}
+				const applied =
+					this.#sameIdentity() &&
+					roleWrites.every(write => {
+						const current = this.#settings.getGlobal(write.target)?.[write.role];
+						if (write.chain === null) return current === undefined;
+						const expected: ModelSelectorValue = write.chain.length === 1 ? write.chain[0]! : write.chain;
+						return util.isDeepStrictEqual(current, expected);
+					}) &&
+					(cycleOrder === undefined ||
+						util.isDeepStrictEqual(this.#settings.getGlobal("cycleOrder"), cycleOrder)) &&
+					(compactionThreshold === undefined ||
+						this.#settings.getGlobal("compaction.thresholdTokens") === compactionThreshold);
+				return {
+					scope: "global",
+					durability: "persisted",
+					applied,
+					application: applied ? "settings" : "committed-unapplied",
+					paths,
+					...(this.#sameIdentity() ? { defaults: this.readRoles().defaults } : {}),
+				};
+			});
+		});
+	}
+
+	#modelDefaultsWriteFailure(paths: SettingPath[]): SdkWriteModelDefaultsResult {
+		return {
+			scope: "global",
+			durability: "unknown",
+			applied: false,
+			application: "recovery-required",
+			paths,
+			failure: { code: "preference_failed", message: "The preference write outcome could not be confirmed." },
+		};
+	}
+
 	#writeFailure(scope: SdkPreferenceConfigScope, paths: SettingPath[]): SdkWriteConfigResult {
 		return {
 			scope,
@@ -697,6 +1023,8 @@ export class SdkPreferenceControls {
 				return this.readRoles();
 			case "model.role.set":
 				return this.setRole(input as unknown as SdkSetRoleModelInput);
+			case "model.defaults.write":
+				return this.writeModelDefaults(input as unknown as SdkWriteModelDefaultsInput);
 			case "model.select":
 				return this.selectModel(input as unknown as SdkSelectModelInput);
 			case "model.profile.select":

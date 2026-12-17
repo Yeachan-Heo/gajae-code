@@ -57,8 +57,10 @@ import { reviseSession } from "../../sdk/revision-controls";
 import { getSdkClientControlOperations, getSessionClientControls } from "../../sdk/session-client-controls";
 import { isSideConversationOperation } from "../../sdk/side-conversation";
 
+import { AutoCompactionBusyError } from "../../session/auto-compaction-busy-error";
 import { bashBackgroundControlError } from "../../session/fold-coordinator";
 import { operatorErrorMessage } from "../../session/operator-error-message";
+import { readSdkRunCapability } from "../../session/sdk-run-capability";
 import { createReadonlySessionManager } from "../../session/session-manager";
 import { parseThinkingLevel } from "../../thinking";
 import type { TodoPhase } from "../../tools/todo-write";
@@ -443,9 +445,14 @@ export class ExtensionUiController {
 			}
 			case "queue.message.update": {
 				const id = String(input.id);
-				const old = session.removeQueuedMessageForEditing(id);
 				const patch = input.patch as { text?: unknown };
-				if (old === undefined || typeof patch?.text !== "string")
+				// Pre-admission rows can own images that a text-only replacement would discard.
+				const entry = session.getQueuedMessageEntries().find(row => row.id === id);
+				if (entry?.moveDisabledReason)
+					throw Object.assign(new Error("Cannot edit a submission before queue admission."), {
+						code: "invalid_message",
+					});
+				if (typeof patch?.text !== "string" || session.removeQueuedMessageForEditing(id) === undefined)
 					throw Object.assign(new Error("Queued message update is invalid."), { code: "invalid_message" });
 				await session.sendUserMessage(patch.text, { deliverAs: id.startsWith("steer:") ? "steer" : "followUp" });
 				return { updated: true };
@@ -1539,7 +1546,9 @@ export class ExtensionUiController {
 	 */
 	addExtensionTerminalInputListener(handler: TerminalInputHandler): () => void {
 		if (this.#isStopped()) return () => {};
-		const unsubscribe = this.ctx.ui.addInputListener(handler);
+		// The TUI keys listeners by function identity. A resumed extension may
+		// register the same callback before its predecessor is unsubscribed.
+		const unsubscribe = this.ctx.ui.addInputListener(data => handler(data));
 		this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
 		return () => {
 			unsubscribe();
@@ -1618,14 +1627,30 @@ export class ExtensionUiController {
 		if (invalidContentError) return Promise.reject(invalidContentError);
 		// Compute queued BEFORE send: prompt() may flip session.isStreaming synchronously.
 		const queued = Boolean(options?.deliverAs) || this.ctx.session.isStreaming;
-		// Call send first so the busy/queued path finds the session queue populated
-		// (queueSteer/queueFollowUp push synchronously) before refreshing pending display.
-		const send = this.ctx.session.sendUserMessage(content, options);
-		applyInjectedUserSubmission(this.ctx, { content, queued });
-		void send.catch((err: unknown) => {
-			if (this.#isStopped()) return;
-			this.ctx.showError(`Extension sendUserMessage failed: ${operatorErrorMessage(err, String(err))}`);
-		});
+		const remote =
+			options && "sdkRunCapability" in options && readSdkRunCapability(options.sdkRunCapability) !== undefined;
+		// Maintenance can overtake SDK preflight. Render a fresh prompt before message_start,
+		// not at turn completion. Queued sends resolve at admission instead. Replacement
+		// runs of the same prompt must not add another history entry.
+		let displayed = false;
+		const display = (asQueued: boolean) => {
+			if (displayed || this.#isStopped()) return;
+			displayed = true;
+			applyInjectedUserSubmission(this.ctx, { content, queued: asQueued });
+		};
+		const send = this.ctx.session.sendUserMessage(
+			content,
+			remote ? { ...options, onPromptRunAccepted: () => display(false) } : options,
+		);
+		if (!remote && !this.ctx.session.isAutoCompactionBlockingInput) display(queued);
+		void send
+			.then(remote ? () => display(true) : undefined, (err: unknown) => {
+				if (this.#isStopped()) return;
+				// The SDK reports busy to the sender. Ordinary extensions may be fire-and-forget.
+				if (remote && err instanceof AutoCompactionBusyError) return;
+				this.ctx.showError(`Extension sendUserMessage failed: ${operatorErrorMessage(err, String(err))}`);
+			})
+			.catch(error => logger.warn("Failed to display extension submission feedback", { error: String(error) }));
 		return send;
 	};
 

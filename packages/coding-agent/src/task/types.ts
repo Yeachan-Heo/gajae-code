@@ -99,7 +99,11 @@ const repositoryBindingSchema = z
 const createTaskItemSchema = (_contextEnabled: boolean) =>
 	z.object({
 		id: z.string().max(48).refine(isValidTaskId, TASK_ID_DESCRIPTION).describe("filesystem-safe task identifier"),
-		description: z.string().describe("ui label, not seen by subagent"),
+		await: z
+			.boolean()
+			.optional()
+			.describe("Wait without model polling for this child and all other awaited jobs; end the launching turn."),
+		description: z.string().describe("ui label in the user's reply language, not seen by subagent"),
 		assignment: z.string().describe(assignmentDescription),
 		tier: z
 			.enum(["fast", "balanced", "strong"])
@@ -804,6 +808,8 @@ export interface SingleResult {
 	routing?: TaskRoutingEvidence;
 
 	modelOverride?: string | string[];
+	/** Actual provider/model observed by the task executor. */
+	effectiveModel?: string;
 	modelSubstitutionWarning?: ModelSubstitutionWarning;
 	/** Whether the resolved subagent model ran under the effective fast service tier. */
 	fastMode?: boolean;

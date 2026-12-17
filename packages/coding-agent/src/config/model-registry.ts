@@ -17,6 +17,7 @@ import {
 	codexContextOverrideKey,
 	createModelManager,
 	createTrustedStrippedModelClone,
+	credentialMatchesOrigin,
 	Effort,
 	enrichModelThinking,
 	getBundledModels,
@@ -26,6 +27,7 @@ import {
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
+	localInferenceDefaultBaseUrl,
 	type Model,
 	type ModelManagerOptions,
 	type ModelMaxTokensSource,
@@ -44,6 +46,8 @@ import {
 	unregisterCustomApis,
 } from "@gajae-code/ai/core";
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
+import { resolveOpenAIProviderBaseUrl } from "@gajae-code/ai/providers/openai-base-url";
+import { CODEX_BASE_URL } from "@gajae-code/ai/providers/openai-codex/constants";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
 
 import {
@@ -83,6 +87,7 @@ import {
 } from "../sdk/providers";
 import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
 import { writeExplicitOwnerOnlyTextSync } from "../session/session-storage";
+import providerPresets from "../setup/provider-presets.json";
 import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/types";
 import { type BillingPath, deriveBillingPath } from "./billing-path";
 import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
@@ -535,29 +540,83 @@ function admitsAdvertisedModalities(allowed: readonly string[] | undefined, adve
 	);
 }
 
+function advertisedDiscoveryModalities(
+	item: Record<string, unknown>,
+	key: "input_modalities" | "output_modalities",
+): unknown {
+	if (Array.isArray(item[key])) return item[key];
+	if (isRecord(item.capabilities) && Array.isArray(item.capabilities[key])) return item.capabilities[key];
+	// OpenRouter-style catalogs (including Straitly) nest modality lists under
+	// `architecture` instead of publishing them at the row root.
+	if (isRecord(item.architecture) && Array.isArray(item.architecture[key])) return item.architecture[key];
+	return undefined;
+}
+
 function admitsDiscoveredCatalogModalities(discovery: ProviderDiscovery, item: Record<string, unknown>): boolean {
 	return (
-		admitsAdvertisedModalities(discovery.outputModalities, item.output_modalities) &&
-		admitsAdvertisedModalities(discovery.inputModalities, item.input_modalities)
+		admitsAdvertisedModalities(
+			discovery.outputModalities,
+			advertisedDiscoveryModalities(item, "output_modalities"),
+		) &&
+		admitsAdvertisedModalities(discovery.inputModalities, advertisedDiscoveryModalities(item, "input_modalities"))
 	);
 }
 
 /**
  * Input modalities a models-list row advertises, either at the top level
- * (`input_modalities`) or under `capabilities.input_modalities`. Returns
- * undefined when the row advertises nothing usable, so the caller can fall back
- * to reference metadata.
+ * (`input_modalities`), under `capabilities.input_modalities`, or under
+ * `architecture.input_modalities`. Returns undefined when the row advertises
+ * nothing usable, so the caller can fall back to reference metadata.
  */
 function advertisedDiscoveryInput(item: Record<string, unknown>): Model<Api>["input"] | undefined {
-	const advertised = Array.isArray(item.input_modalities)
-		? item.input_modalities
-		: isRecord(item.capabilities) && Array.isArray(item.capabilities.input_modalities)
-			? item.capabilities.input_modalities
-			: undefined;
-	if (!advertised || advertised.length === 0 || !advertised.every(modality => typeof modality === "string")) {
+	const advertised = advertisedDiscoveryModalities(item, "input_modalities");
+	if (
+		!Array.isArray(advertised) ||
+		advertised.length === 0 ||
+		!advertised.every(modality => typeof modality === "string")
+	) {
 		return undefined;
 	}
 	return advertised.includes("image") ? ["text", "image"] : ["text"];
+}
+
+function impactRelayCapabilities(item: Record<string, unknown>): string[] {
+	if (!Array.isArray(item.capabilities)) return [];
+	return item.capabilities
+		.filter((capability): capability is string => typeof capability === "string")
+		.map(capability => capability.trim().toLowerCase())
+		.filter(Boolean);
+}
+
+function impactRelayAdvertisesReasoning(item: Record<string, unknown>): boolean {
+	return impactRelayCapabilities(item).includes("reasoning");
+}
+
+function impactRelayInput(item: Record<string, unknown>): Model<Api>["input"] | undefined {
+	const architecture = isRecord(item.architecture) ? advertisedDiscoveryInput(item.architecture) : undefined;
+	return architecture ?? (impactRelayCapabilities(item).includes("vision") ? ["text", "image"] : undefined);
+}
+
+function impactRelayCost(item: Record<string, unknown>): Model<Api>["cost"] | undefined {
+	function rates(values: unknown[], scale: number): Model<Api>["cost"] | undefined {
+		const prices = values.map(value => {
+			if (typeof value === "string" && /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value)) value = Number(value);
+			return typeof value === "number" ? value * scale : Number.NaN;
+		});
+		if (!prices.every(price => Number.isFinite(price) && price >= 0)) return undefined;
+		const [input, output, cacheRead, cacheWrite] = prices;
+		return { input, output, cacheRead, cacheWrite };
+	}
+	const million = item.pricing;
+	if (isRecord(million) && million.unit === "usd_per_1m_tokens") {
+		const cost = rates([million.input, million.output, million.cached_input, million.cache_write], 1);
+		if (cost) return cost;
+	}
+	const token = item.pricing_per_token;
+	if (isRecord(token) && token.currency === "USD") {
+		return rates([token.prompt, token.completion, token.input_cache_read, token.input_cache_write], 1_000_000);
+	}
+	return undefined;
 }
 
 function resolveModelApiOverrideFromDiscovery(
@@ -1054,10 +1113,13 @@ export function validateModelsConfig(config: ModelsConfig): void {
 	}
 }
 
-export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", ModelsConfigSchema).withValidation(
+// Importing the registry must not migrate the default agent directory during preflight.
+export const ModelsConfigFile = new ConfigFile<ModelsConfig>(
 	"models",
-	validateModelsConfig,
-);
+	ModelsConfigSchema,
+	undefined,
+	"on-load",
+).withValidation("models", validateModelsConfig);
 
 function parseModelsConfigSnapshot(snapshot: { path: string; text: string | null }): LoadResult<ModelsConfig> {
 	if (snapshot.text === null) return { status: "not-found" };
@@ -1237,9 +1299,10 @@ function filterMaterializedRegistryProfiles(
 }
 type SpecialProviderDescriptor = {
 	providerId: string;
+	discoveryBaseUrl: string;
 	resolveKey: (value: string | undefined) => string | undefined;
 	resolveProjectId?: (key: string, rawValue: string | undefined) => string | undefined;
-	createOptions: (key: string, projectId?: string) => ModelManagerOptions<Api>;
+	createOptions: (key: string | undefined, projectId?: string) => ModelManagerOptions<Api>;
 };
 
 const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
@@ -1248,6 +1311,11 @@ const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
 	"google-vertex": ["GOOGLE_VERTEX_BASE_URL", "GOOGLE_BASE_URL", "GEMINI_BASE_URL"],
 	openai: ["OPENAI_BASE_URL"],
 };
+
+function modelCredentialBaseUrl(model: Model<Api>): string {
+	if (model.provider === "openai" && model.baseUrl === "") return resolveOpenAIProviderBaseUrl("", "api_key");
+	return model.baseUrl;
+}
 
 function getProviderBaseUrlEnvKeys(provider: string): string[] {
 	const normalized = provider
@@ -1398,6 +1466,31 @@ function rapidMlxAdmissionPolicy(providerConfig: DiscoveryProviderConfig): "iden
 	return providerConfig.implicitProbe === true ? "identity-required" : "operator-selected";
 }
 
+function isImpactRelayEndpoint(baseUrl: string | undefined): boolean {
+	if (!baseUrl) return false;
+	try {
+		const url = new URL(baseUrl);
+		const pathname = url.pathname.replace(/\/+$/g, "");
+		return (
+			url.origin === "https://api.impact-relay.com" &&
+			url.username === "" &&
+			url.password === "" &&
+			(pathname === "" || pathname === "/v1") &&
+			url.search === "" &&
+			url.hash === ""
+		);
+	} catch {
+		return false;
+	}
+}
+
+function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolean {
+	// Explicit catalogFormat survives provider renames. A manually configured
+	// canonical endpoint is accepted too, but the provider ID alone is not
+	// evidence of the Impact Relay catalog format.
+	return providerConfig.discovery.catalogFormat === "impact-relay" || isImpactRelayEndpoint(providerConfig.baseUrl);
+}
+
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
  * identity: non-secret credential evidence, normalized endpoint, effective
@@ -1433,6 +1526,8 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		api: providerConfig.api,
 		apiByModelPrefix: sortEntries(providerConfig.discovery.apiByModelPrefix),
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
+		// Older relay catalogs used reference or zero prices and skipped relay image detection.
+		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -2201,6 +2296,8 @@ interface ModelManagerDiscoveryOptions {
 	endpointContainsUserinfo: boolean;
 	projectId?: string;
 	isCurrentContext?: () => boolean;
+	credentialRowId?: number;
+	credentialSessionId?: string;
 }
 
 interface GoogleSessionDiscoveryCatalog {
@@ -2227,6 +2324,8 @@ interface StagedConfigApiKey {
 	// also track whether the key came from config, runtime registration, or both.
 	readonly configSourced?: boolean;
 	readonly runtimeSourced?: boolean;
+	/** A literal models.yml apiKey remains applicable even when a runtime env overlay goes away. */
+	readonly staticLiteral?: boolean;
 }
 
 interface StagedAuthStorageState {
@@ -2399,6 +2498,12 @@ export interface ModelsConfigReloadCandidate {
 	finalize(): void;
 }
 
+export interface ModelRegistryDependencies extends ModelPresetRegistryDependencies {
+	readonlyModelsConfig?: boolean;
+	/** Static catalog reads only; this does not make refresh/auth/provider operations read-only. */
+	readModelCache?: typeof readModelCache;
+}
+
 interface ModelRegistryInternalOptions {
 	readonly configFile: ConfigFile<ModelsConfig>;
 	readonly configSource: LoadResult<ModelsConfig>;
@@ -2444,6 +2549,13 @@ export class ModelRegistry {
 	#providerActivity: ReadonlyMap<string, ProviderActivityEvidence> = new Map();
 	#configuredProviderIds: ReadonlySet<string> = new Set();
 	#configuredDiscoveryProviderIds: ReadonlySet<string> = new Set();
+	/**
+	 * A descriptor provider's last refresh that fetched its catalog: the address it requested
+	 * (normalized, "" for the provider's default) and the model ids that response listed. Unlike
+	 * {@link #descriptorDiscoveryEvidence}, never merged with bundled or cached models; a refresh that
+	 * did not fetch removes it.
+	 */
+	#descriptorFetchResults = new Map<string, { endpoint: string; modelIds: readonly string[] }>();
 	#descriptorDiscoveryEvidence = new Map<
 		string,
 		{
@@ -2484,6 +2596,7 @@ export class ModelRegistry {
 	#loadedModelPresetRegistryManifestSha256: string | undefined;
 	#modelPresetRegistryAgentDir: string;
 	#modelPresetRegistryDependencies: Omit<ModelPresetRegistryDependencies, "agentDir">;
+	#readModelCache: typeof readModelCache;
 	#cancelModelPresetRegistryRefresh: (() => Promise<void>) | undefined;
 	#disposePromise: Promise<void> | undefined;
 	#unsubscribeAuthGeneration: (() => void) | undefined;
@@ -2531,7 +2644,7 @@ export class ModelRegistry {
 		readonly authStorage: AuthStorage,
 		modelsPath?: string,
 		registrySettings?: Pick<Settings, "get" | "getGlobal"> & Partial<Pick<Settings, "commitAtomicBatchWithCurrent">>,
-		modelPresetRegistryDependencies: ModelPresetRegistryDependencies = {},
+		modelPresetRegistryDependencies: ModelRegistryDependencies = {},
 		internalOptions?: ModelRegistryInternalOptions,
 	) {
 		this.#authStorageConfigOwner = internalOptions ? internalOptions.runtimeSource.#authStorageConfigOwner : {};
@@ -2547,7 +2660,12 @@ export class ModelRegistry {
 		// A relative models path is resolved once, here: a later cwd change must not move the file a
 		// reload, a profile write or the model cache reaches.
 		const resolvedModelsPath = modelsPath ? absoluteConfigPath(modelsPath) : undefined;
-		this.#modelsConfigFile = internalOptions?.configFile ?? ModelsConfigFile.relocate(resolvedModelsPath);
+		this.#modelsConfigFile =
+			internalOptions?.configFile ??
+			ModelsConfigFile.relocate(
+				resolvedModelsPath,
+				modelPresetRegistryDependencies.readonlyModelsConfig ? "readonly" : "eager",
+			);
 		this.#modelsConfigSource = internalOptions?.configSource;
 		this.#acceptedPresets = internalOptions?.acceptedPresets;
 		this.#stagedReloadCandidate = internalOptions !== undefined;
@@ -2556,7 +2674,14 @@ export class ModelRegistry {
 			: modelsPath && path.isAbsolute(modelsPath)
 				? path.dirname(modelsPath)
 				: configuredAgentDir;
-		const { agentDir: _agentDir, ...registryDependencies } = modelPresetRegistryDependencies;
+		const {
+			agentDir: _agentDir,
+			readModelCache: cacheReader,
+			readonlyModelsConfig: _readonlyModelsConfig,
+			...registryDependencies
+		} = modelPresetRegistryDependencies;
+		this.#readModelCache =
+			cacheReader ?? (internalOptions ? internalOptions.runtimeSource.#readModelCache : readModelCache);
 		this.#modelPresetRegistryDependencies = registryDependencies;
 		this.#cacheDbPath = resolvedModelsPath ? path.join(path.dirname(resolvedModelsPath), "models.db") : undefined;
 		if (internalOptions) {
@@ -2617,6 +2742,7 @@ export class ModelRegistry {
 		this.#runtimeProviderSourceByName = new Map(source.#runtimeProviderSourceByName);
 		this.#registeredProviderSources = new Set(source.#registeredProviderSources);
 		this.#descriptorDiscoveryEvidence = new Map(source.#descriptorDiscoveryEvidence);
+		this.#descriptorFetchResults = new Map(source.#descriptorFetchResults);
 		this.#descriptorDiscoveryGenerations = new Map(source.#descriptorDiscoveryGenerations);
 		this.#configuredDiscoveryEvidence = new Map(source.#configuredDiscoveryEvidence);
 		this.#providerEvidenceApiKeys = new Map(source.#providerEvidenceApiKeys);
@@ -2641,6 +2767,7 @@ export class ModelRegistry {
 			envSourced,
 			configSourced: source === "config" || previous?.configSourced === true,
 			runtimeSourced: source === "runtime" || previous?.runtimeSourced === true,
+			staticLiteral: source === "config" ? !envSourced : previous?.staticLiteral === true,
 		});
 		this.authStorage.setConfigApiKey(provider, apiKey, {
 			envSourced,
@@ -3744,6 +3871,12 @@ export class ModelRegistry {
 		}
 		this.#providerActivity = activity;
 	}
+	/** A snapshot is not an exhaustive catalog for providers that can discover models at startup. */
+	mayDiscoverModels(provider?: string): boolean {
+		const discovery = this.#discoveryManager.providerIds();
+		if (!provider) return discovery.size > 0 || PROVIDER_DESCRIPTORS.length > 0;
+		return discovery.has(provider) || PROVIDER_DESCRIPTORS.some(descriptor => descriptor.providerId === provider);
+	}
 	/** Load built-in models, applying provider-level overrides only.
 	 *  Per-model overrides are applied later by #applyModelOverrides. */
 	#loadBuiltInModels(overrides: Map<string, ProviderOverride>): Model<Api>[] {
@@ -3946,7 +4079,12 @@ export class ModelRegistry {
 			if (configuredDiscoveryProviders.has(descriptor.providerId)) {
 				continue;
 			}
-			const cache = readModelCache<Api>(descriptor.providerId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+			const cache = this.#readModelCache<Api>(
+				descriptor.providerId,
+				24 * 60 * 60 * 1000,
+				Date.now,
+				this.#cacheDbPath,
+			);
 			const expectedProvenance = fingerprintDescriptorDiscoveryProvenance(
 				descriptor.providerId,
 				authEvidence ?? this.#getProviderEvidenceGeneration(descriptor.providerId),
@@ -4003,12 +4141,22 @@ export class ModelRegistry {
 				expectedProvenance = undefined;
 			}
 			const models = publishDiscoveryState
-				? this.#discoveryManager.loadCached(providerConfig, this.#cacheDbPath, expectedProvenance)
+				? this.#discoveryManager.loadCached(
+						providerConfig,
+						this.#cacheDbPath,
+						expectedProvenance,
+						this.#readModelCache,
+					)
 				: this.#readCachedDiscoverableModels(providerConfig, expectedProvenance);
 			if (publishDiscoveryState) {
 				const cache =
 					effectiveConfig !== undefined
-						? readModelCache<Api>(effectiveConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+						? this.#readModelCache<Api>(
+								effectiveConfig.provider,
+								24 * 60 * 60 * 1000,
+								Date.now,
+								this.#cacheDbPath,
+							)
 						: null;
 				if (
 					effectiveConfig !== undefined &&
@@ -4055,7 +4203,12 @@ export class ModelRegistry {
 		providerConfig: DiscoveryProviderConfig,
 		expectedProvenance: string | undefined,
 	): Model<Api>[] {
-		const cache = readModelCache<Api>(providerConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+		const cache = this.#readModelCache<Api>(
+			providerConfig.provider,
+			24 * 60 * 60 * 1000,
+			Date.now,
+			this.#cacheDbPath,
+		);
 		if (
 			cache === null ||
 			cache.dynamicModelIds === undefined ||
@@ -4942,6 +5095,7 @@ export class ModelRegistry {
 				.filter(result => result.current && result.clearPublishedModelIds !== undefined)
 				.map(result => [result.provider, new Set(result.clearPublishedModelIds ?? [])]),
 		);
+		const authoritativeConfiguredDiscoveryProviders = new Set<string>();
 		for (const provider of selectedDiscoverableProviders) {
 			const evidence = configuredDiscoveryEvidence.get(provider.provider);
 			const discovery = configuredDiscoveries.get(provider.provider);
@@ -4961,6 +5115,7 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
+			if (authoritativeState) authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
 				authoritativeState &&
@@ -4980,6 +5135,33 @@ export class ModelRegistry {
 			}
 		}
 		this.#rebuildProviderActivity();
+		// A successful authoritative Impact Relay refresh replaces the provider's
+		// discovered catalog, including a fresh authoritative cache hit consumed by
+		// online-if-uncached. Previously published discovered rows that disappeared
+		// or lost recognized pricing must stop being selectable (and must not keep
+		// their old cost), while static/configured overrides remain intact.
+		for (const result of currentConfiguredDiscoveryResults) {
+			if (!result.current || !authoritativeConfiguredDiscoveryProviders.has(result.provider)) continue;
+			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
+			if (providerConfig === undefined) continue;
+			let impactRelay = false;
+			try {
+				impactRelay = usesImpactRelayCatalog(this.#effectiveDiscoveryProviderConfig(providerConfig));
+			} catch {
+				impactRelay = false;
+			}
+			if (!impactRelay) continue;
+			const admittedIds = new Set(result.models.map(model => model.id));
+			const staticModelIds = this.#providerActivity.get(result.provider)?.staticModelIds;
+			const clearIds = new Set(clearPublishedModelIds.get(result.provider) ?? []);
+			for (const model of this.#models) {
+				if (model.provider !== result.provider || admittedIds.has(model.id) || staticModelIds?.has(model.id)) {
+					continue;
+				}
+				clearIds.add(model.id);
+			}
+			if (clearIds.size > 0) clearPublishedModelIds.set(result.provider, clearIds);
+		}
 		if (clearPublishedModelIds.size > 0) {
 			this.#models = this.#models.filter(model => {
 				const ids = clearPublishedModelIds.get(model.provider);
@@ -5258,12 +5440,16 @@ export class ModelRegistry {
 			rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
 		// The implicit Rapid-MLX probe admits rows by evidence that exists only in
 		// the wire response, and a cached Model cannot be re-admitted; the offline
-		// cache path also serves a provenance-mismatched row on purpose. An offline
-		// refresh may therefore serve the cached catalog only while the row itself
-		// carries the current identity-required provenance, i.e. a live probe
-		// admitted it. A row from any other policy is refused instead of published.
+		// cache path also serves a provenance-mismatched row on purpose. Impact
+		// Relay cache rows likewise encode the pricing policy in their provenance,
+		// so a pre-policy row must not be served offline after upgrade. An offline
+		// refresh may therefore serve these cached catalogs only while the row
+		// itself carries the current provenance. Rows from any other policy are
+		// refused instead of published, while generic providers retain stale-cache
+		// behavior for their offline refresh.
+		const requiresCurrentOfflineProvenance = requiresWireAdmission || usesImpactRelayCatalog(effectiveProviderConfig);
 		const offlineCacheAdmitted =
-			requiresWireAdmission &&
+			requiresCurrentOfflineProvenance &&
 			cacheDynamicModelProvenance !== undefined &&
 			(() => {
 				const cached = readModelCache<Api>(
@@ -5279,7 +5465,7 @@ export class ModelRegistry {
 				);
 			})();
 		if (
-			(cacheDynamicModelProvenance === undefined || (requiresWireAdmission && !offlineCacheAdmitted)) &&
+			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
 			const previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
@@ -5411,6 +5597,7 @@ export class ModelRegistry {
 		apiKey: string | undefined,
 	): Promise<Model<Api>[]> {
 		let models: Model<Api>[];
+		let authoritativeImpactRelayEmpty = false;
 		switch (providerConfig.discovery.type) {
 			case "ollama":
 				models = await this.#discoverOllamaModels(providerConfig, apiKey);
@@ -5423,14 +5610,21 @@ export class ModelRegistry {
 			case "rapid-mlx":
 			case "vllm":
 			case "sglang":
-			case "openai-models-list":
-				models = await this.#discoverOpenAIModelsList(providerConfig, apiKey);
+			case "openai-models-list": {
+				const result = await this.#discoverOpenAIModelsList(providerConfig, apiKey);
+				models = result.models;
+				authoritativeImpactRelayEmpty = result.authoritativeEmpty;
 				break;
+			}
 			case "models-dev":
 				models = await this.#discoverModelsDevProvider(providerConfig);
 				break;
 		}
-		if (providerConfig.discovery.type === "openai-models-list" && models.length === 0) {
+		if (
+			providerConfig.discovery.type === "openai-models-list" &&
+			models.length === 0 &&
+			!authoritativeImpactRelayEmpty
+		) {
 			throw new Error(
 				`Model discovery for ${redactDiscoveryUrl(providerConfig.baseUrl ?? "")} returned no models; add --model <id> or fix the endpoint catalog.`,
 			);
@@ -5465,22 +5659,28 @@ export class ModelRegistry {
 		const discoveries = await Promise.all(
 			managerOptions.map(entry => this.#discoverWithModelManager(entry, strategy, providerRefresh)),
 		);
-		return discoveries.flat();
+		return discoveries.flatMap((models, index) =>
+			(managerOptions[index].isCurrentContext?.() ?? true) ? models : [],
+		);
 	}
 
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
 		return [
 			{
 				providerId: "openai-codex",
+				// fetchCodexModels uses its own backend, not a model's inference override.
+				discoveryBaseUrl: CODEX_BASE_URL,
 				resolveKey: value => value,
 				createOptions: accessToken => {
-					const accountId = resolveOAuthAccountIdForAccessToken(
-						this.authStorage,
-						"openai-codex",
-						accessToken,
-						credentialSessionId,
-						this.#authStorageConfigOwner,
-					);
+					const accountId = accessToken
+						? resolveOAuthAccountIdForAccessToken(
+								this.authStorage,
+								"openai-codex",
+								accessToken,
+								credentialSessionId,
+								this.#authStorageConfigOwner,
+							)
+						: undefined;
 					return openaiCodexModelManagerOptions({
 						accessToken,
 						accountId,
@@ -5530,26 +5730,106 @@ export class ModelRegistry {
 				(providerFilter === undefined || providerFilter.has(descriptor.providerId)),
 		);
 		this.#registerCredentiallessDescriptorProviders(excludedProviderIds, providerFilter);
-		// Use peekApiKey to avoid OAuth token refresh during discovery.
-		// The token is only needed if the dynamic fetch fires (cache miss),
-		// and failures there are handled gracefully.
-		const peekKey = async (descriptor: { providerId: string }) => {
+		// Use peekApiKey to avoid OAuth token refresh during discovery when the token
+		// is fresh. For expired or expiring OAuth credentials and non-uncached strategies,
+		// trigger a refresh so discovery can proceed with valid credentials. For
+		// online-if-uncached strategy, defer refresh until a cache miss actually requires
+		// dynamic discovery: with a still-valid but near-expiry token and fresh cache,
+		// preemptive refresh can break discovery when the refresh endpoint is unavailable.
+		// Pin the credential row identity used for key resolution so expiry check and refresh
+		// use the same row, and detect selector changes during async refresh.
+		const peekKey = async (descriptor: { providerId: string; discoveryBaseUrl?: string }) => {
+			const baseUrl = descriptor.discoveryBaseUrl ?? this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
+			// Pin existing soft session affinity as well as hard selectors. Initial resolution
+			// may establish affinity; explicit switches are fenced by switchGeneration below.
+			const hasSessionRow =
+				this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId) !== undefined;
+			const selectedRowId = () =>
+				this.authStorage.getSelectedOAuthCredentialRowId(descriptor.providerId, credentialSessionId, {
+					owner: this.#authStorageConfigOwner,
+				}) ??
+				(hasSessionRow
+					? this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId)
+					: undefined);
+			const switchGeneration = this.authStorage.getSessionCredentialSwitchGeneration(
+				descriptor.providerId,
+				credentialSessionId,
+			);
+			const isCurrentSelection = () =>
+				this.authStorage.getSessionCredentialSwitchGeneration(descriptor.providerId, credentialSessionId) ===
+					switchGeneration && selectedRowId() === effectiveRowId;
+			const oauthRefreshGeneration = this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId);
 			const configurationGeneration = this.authStorage.getProviderConfigurationGeneration(
 				descriptor.providerId,
 				this.#authStorageConfigOwner,
 			);
-			const apiKey =
-				(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
-				(await this.#peekApiKeyForProvider(descriptor.providerId, { credentialSessionId }));
+			// Capture the credential row identity before any async operations so we can detect
+			// selector changes during refresh.
+			const effectiveRowId = selectedRowId();
+			// For online-if-uncached strategy, never trigger preemptive OAuth refresh.
+			// For other strategies, refresh near-expiry tokens so network discovery proceeds with valid credentials.
+			let refreshOAuth = false;
 			if (
-				configurationGeneration !==
-				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner)
+				strategy !== "offline" &&
+				strategy !== "online-if-uncached" &&
+				this.authStorage.hasOAuth(descriptor.providerId)
 			) {
-				return { apiKey: undefined, authGeneration: undefined };
+				// Use the same row resolution logic as #peekApiKeyForProvider for expiry check.
+				// This ensures the same row is checked for expiry as will be used for key retrieval.
+				const oauthCred =
+					effectiveRowId === undefined
+						? this.authStorage.getOAuthCredential(descriptor.providerId, credentialSessionId, {
+								baseUrl,
+								owner: this.#authStorageConfigOwner,
+							})
+						: this.authStorage.exportSnapshot().credentials.find(row => row.id === effectiveRowId)?.credential;
+				// Refresh if token is already expired or within AuthStorage's 60-second skew window.
+				if (
+					oauthCred?.type === "oauth" &&
+					credentialMatchesOrigin(oauthCred, baseUrl) &&
+					Date.now() + 60_000 >= oauthCred.expires
+				) {
+					refreshOAuth = true;
+				}
+			}
+			let apiKey: string | undefined;
+			try {
+				apiKey =
+					(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
+					(await this.#peekApiKeyForProvider(descriptor.providerId, {
+						baseUrl,
+						credentialSessionId,
+						refreshOAuth,
+						credentialRowId: effectiveRowId,
+					}));
+			} catch (error) {
+				logger.warn("model discovery credential preflight failed", {
+					provider: descriptor.providerId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
+			}
+			// After the async peekApiKeyForProvider completes, check if the credential selector changed.
+			// If it did, the discovery result is stale and must be discarded.
+			const currentRowId = selectedRowId();
+			const configurationDelta =
+				this.authStorage.getProviderConfigurationGeneration(descriptor.providerId, this.#authStorageConfigOwner) -
+				configurationGeneration;
+			const refreshDelta =
+				this.authStorage.getProviderOAuthRefreshGeneration(descriptor.providerId) - oauthRefreshGeneration;
+			if (configurationDelta !== 0 && (!refreshOAuth || configurationDelta !== refreshDelta)) {
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
+			}
+			// Discard if the effective credential row changed during the refresh await.
+			if (effectiveRowId !== currentRowId || !isCurrentSelection()) {
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}
 			return {
 				apiKey,
+				baseUrl,
 				authGeneration: this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey),
+				credentialRowId: currentRowId,
+				isCurrentSelection,
 			};
 		};
 		const [standardProviderCredentials, specialProviderCredentials] = await Promise.all([
@@ -5559,9 +5839,10 @@ export class ModelRegistry {
 		const options: ModelManagerDiscoveryOptions[] = [];
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			const descriptor = standardProviderDescriptors[i];
-			const { apiKey, authGeneration } = standardProviderCredentials[i];
+			const { apiKey, authGeneration, credentialRowId, isCurrentSelection } = standardProviderCredentials[i];
 			const requestApiKey = isVllmNoAuthToken(descriptor.providerId, apiKey) ? undefined : apiKey;
 			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
+			if (standardProviderCredentials[i].baseUrl !== baseUrl) continue;
 			const allowsKeylessDiscovery =
 				descriptor.allowUnauthenticated &&
 				((descriptor.providerId !== "vllm" && descriptor.providerId !== "sglang") ||
@@ -5570,7 +5851,9 @@ export class ModelRegistry {
 			if (
 				authGeneration !== undefined &&
 				authGeneration === this.#getProviderEvidenceGeneration(descriptor.providerId, apiKey) &&
-				(isAuthenticated(requestApiKey) || allowsKeylessDiscovery)
+				(isAuthenticated(requestApiKey) ||
+					allowsKeylessDiscovery ||
+					(strategy === "online-if-uncached" && this.authStorage.hasOAuth(descriptor.providerId)))
 			) {
 				options.push({
 					options: descriptor.createModelManagerOptions({
@@ -5581,25 +5864,35 @@ export class ModelRegistry {
 					apiKey,
 					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? ""),
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl ?? ""),
+					credentialRowId,
+					credentialSessionId,
+					isCurrentContext: isCurrentSelection,
 				});
 			}
 		}
 
 		for (let i = 0; i < enabledSpecialProviderDescriptors.length; i++) {
 			const descriptor = enabledSpecialProviderDescriptors[i];
-			const { apiKey: apiKeyValue, authGeneration } = specialProviderCredentials[i];
+			const {
+				apiKey: apiKeyValue,
+				authGeneration,
+				credentialRowId,
+				isCurrentSelection,
+			} = specialProviderCredentials[i];
 			const key = descriptor.resolveKey(apiKeyValue);
 			if (
 				authGeneration !== undefined &&
 				authGeneration === this.#getProviderEvidenceGeneration(descriptor.providerId, apiKeyValue) &&
-				isAuthenticated(key)
+				(isAuthenticated(key) ||
+					(strategy === "online-if-uncached" && this.authStorage.hasOAuth(descriptor.providerId)))
 			) {
-				const projectId = descriptor.resolveProjectId?.(key, apiKeyValue);
-				const isCurrentContext = descriptor.resolveProjectId
-					? () => descriptor.resolveProjectId?.(key, apiKeyValue) === projectId
-					: undefined;
+				const projectId = key ? descriptor.resolveProjectId?.(key, apiKeyValue) : undefined;
+				const isCurrentContext = () =>
+					(isCurrentSelection?.() ?? true) &&
+					(!descriptor.resolveProjectId ||
+						(key ? descriptor.resolveProjectId(key, apiKeyValue) : undefined) === projectId);
 				const managerOptions = descriptor.createOptions(key, projectId);
-				const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId) ?? "";
+				const baseUrl = descriptor.discoveryBaseUrl;
 				options.push({
 					options: managerOptions,
 					authGeneration,
@@ -5607,7 +5900,9 @@ export class ModelRegistry {
 					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(baseUrl),
 					endpointContainsUserinfo: this.#urlContainsUserinfo(baseUrl),
 					projectId,
-					...(isCurrentContext ? { isCurrentContext } : {}),
+					credentialRowId,
+					credentialSessionId,
+					isCurrentContext,
 				});
 			}
 		}
@@ -5623,6 +5918,8 @@ export class ModelRegistry {
 			endpointContainsUserinfo,
 			projectId,
 			isCurrentContext,
+			credentialRowId,
+			credentialSessionId,
 		}: ModelManagerDiscoveryOptions,
 		strategy: ModelRefreshStrategy,
 		providerRefresh?: ProviderRefreshFence,
@@ -5720,12 +6017,39 @@ export class ModelRegistry {
 			const manager = createModelManager({
 				...options,
 				cacheDbPath: this.#cacheDbPath,
-				cacheDynamicModelProvenance,
+				get cacheDynamicModelProvenance() {
+					return reusableCacheProvenance === undefined
+						? cacheDynamicModelProvenance
+						: fingerprintDescriptorDiscoveryProvenance(options.providerId, authGeneration, endpoint, projectId);
+				},
 				canPublishCache,
-				...(options.fetchDynamicModels
+				...(options.fetchDynamicModels ||
+				(strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId))
 					? {
 							fetchDynamicModels: async () => {
-								const models = await options.fetchDynamicModels?.();
+								if (!isCurrentDiscovery()) return null;
+								let fetchDynamicModels = options.fetchDynamicModels;
+								if (strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId)) {
+									if (!isCurrentDiscovery()) return null;
+									// The manager calls this only after cache admission requires network discovery.
+									const [refreshed] = await this.#collectBuiltInModelManagerOptions(
+										new Set(),
+										new Set([options.providerId]),
+										credentialSessionId,
+										"online",
+									);
+									if (
+										!refreshed ||
+										refreshed.credentialRowId !== credentialRowId ||
+										refreshed.endpoint !== endpoint
+									)
+										return null;
+									apiKey = refreshed.apiKey;
+									authGeneration = refreshed.authGeneration;
+									if (!isCurrentDiscovery()) return null;
+									fetchDynamicModels = refreshed.options.fetchDynamicModels;
+								}
+								const models = await fetchDynamicModels?.();
 								if (models === null || models === undefined) return null;
 								const sanitizedModels = this.#stripModelBaseUrlQueries(models ?? []);
 								if (canUseCredentialDerivedXiaomiEndpoint) {
@@ -5748,7 +6072,8 @@ export class ModelRegistry {
 			const evidence = this.#descriptorDiscoveryEvidence.get(options.providerId);
 			const refreshStrategy =
 				strategy === "online-if-uncached" &&
-				(evidence?.authGeneration !== authGeneration ||
+				evidence !== undefined &&
+				(evidence.authGeneration !== authGeneration ||
 					evidence.endpoint !== endpoint ||
 					evidence.projectId !== projectId)
 					? "online"
@@ -5762,8 +6087,15 @@ export class ModelRegistry {
 					...(baseUrl !== model.baseUrl ? { baseUrl } : {}),
 				};
 			});
+			if (isCurrentDiscovery()) {
+				if (result.fetched && result.dynamicModelIds !== undefined)
+					this.#descriptorFetchResults.set(options.providerId, { endpoint, modelIds: result.dynamicModelIds });
+				else this.#descriptorFetchResults.delete(options.providerId);
+			}
 			const preservesExistingDescriptorEvidence =
 				(result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
+				// A provenance-matched cache hit can return dynamic IDs without a new probe.
+				(!result.fetched && !result.stale && !discoveryContextChanged && evidence?.fresh === true) ||
 				(result.stale && result.cacheFresh && result.cacheAuthoritative && evidence?.fresh === true) ||
 				(strategy === "offline" && result.dynamicModelIds === undefined && !discoveryContextChanged);
 			if (
@@ -5780,7 +6112,11 @@ export class ModelRegistry {
 					fresh: result.fetched,
 					modelIds: new Set(models.map(model => model.id)),
 					authGeneration,
-					endpoint: this.#normalizeDiscoveryEvidenceEndpoint(models[0]?.baseUrl ?? endpoint),
+					// Command Code lists models at /v1 even when Claude's inference route omits it.
+					endpoint:
+						options.providerId === "commandcode-goat"
+							? endpoint
+							: this.#normalizeDiscoveryEvidenceEndpoint(models[0]?.baseUrl ?? endpoint),
 					projectId,
 				});
 			}
@@ -5801,6 +6137,7 @@ export class ModelRegistry {
 			return models;
 		} catch (error) {
 			if (isCurrentDiscovery()) {
+				this.#descriptorFetchResults.delete(options.providerId);
 				this.#providerEvidenceApiKeys.set(options.providerId, apiKey);
 				this.#descriptorDiscoveryEvidence.set(options.providerId, {
 					fresh: false,
@@ -5881,6 +6218,7 @@ export class ModelRegistry {
 			(this.#isCredentiallessProvider(providerConfig.provider)
 				? kNoAuth
 				: await this.authStorage.getApiKey(providerConfig.provider, undefined, {
+						baseUrl: endpoint,
 						owner: this.#authStorageConfigOwner,
 					}));
 		if (
@@ -5968,6 +6306,7 @@ export class ModelRegistry {
 			(this.#isCredentiallessProvider(providerConfig.provider)
 				? kNoAuth
 				: await this.authStorage.getApiKey(providerConfig.provider, undefined, {
+						baseUrl,
 						owner: this.#authStorageConfigOwner,
 					}));
 		if (
@@ -6072,11 +6411,17 @@ export class ModelRegistry {
 
 	/**
 	 * Extract thinking configuration from endpoint-advertised reasoning effort.
-	 * Parses the `reasoning_efforts` field when `supportsReasoningEffort` is enabled.
+	 * Parses the `reasoning_efforts` field when `supportsReasoningEffort` is enabled,
+	 * or for Impact Relay catalogs whose documented list contains string levels.
 	 * Maps endpoint effort values to internal Effort enum values while preserving aliases.
 	 */
-	#extractEndpointReasoningEffort(item: unknown, supportsReasoningEffort: boolean | undefined) {
-		if (!supportsReasoningEffort || !isRecord(item)) return undefined;
+	#extractEndpointReasoningEffort(
+		item: unknown,
+		supportsReasoningEffort: boolean | undefined,
+		options: { impactRelay?: boolean } = {},
+	) {
+		const impactRelay = options.impactRelay === true;
+		if ((!supportsReasoningEffort && !impactRelay) || !isRecord(item)) return undefined;
 
 		const reasoningEfforts = (item as { reasoning_efforts?: unknown }).reasoning_efforts;
 		if (!Array.isArray(reasoningEfforts) || reasoningEfforts.length === 0) return undefined;
@@ -6085,6 +6430,12 @@ export class ModelRegistry {
 		let defaultEffort: string | undefined;
 
 		for (const effort of reasoningEfforts) {
+			if (impactRelay && typeof effort === "string") {
+				const value = effort.trim().toLowerCase();
+				if (!value) continue;
+				efforts.push({ value, default: false });
+				continue;
+			}
 			if (!isRecord(effort)) continue;
 			const value = typeof effort.value === "string" ? effort.value.toLowerCase() : undefined;
 			if (!value) continue;
@@ -6201,7 +6552,7 @@ export class ModelRegistry {
 	async #discoverOpenAIModelsList(
 		providerConfig: DiscoveryProviderConfig,
 		discoveryApiKey?: string,
-	): Promise<Model<Api>[]> {
+	): Promise<{ models: Model<Api>[]; authoritativeEmpty: boolean }> {
 		const baseUrl = this.#normalizeOpenAIModelsListBaseUrl(providerConfig.baseUrl);
 		const modelsUrl = new URL(baseUrl);
 		const requestBaseUrl = baseUrl;
@@ -6270,6 +6621,9 @@ export class ModelRegistry {
 		}
 		const models = payload.data;
 		const discovered: Model<Api>[] = [];
+		const impactRelay = usesImpactRelayCatalog(providerConfig);
+		let validCatalogRows = 0;
+		let pricingRejectedRows = 0;
 		for (const item of models) {
 			// Shared catalog admission: the setup probe applies the same
 			// check, so IDs that appear only between requests cannot enter
@@ -6288,6 +6642,7 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
+			validCatalogRows++;
 			const id = item.id.trim();
 			const referenceModel = resolveCustomModelReference(id);
 			// Names render directly in the model selector: apply the same
@@ -6295,18 +6650,34 @@ export class ModelRegistry {
 			// the safe ID.
 			const rawName = typeof item.name === "string" ? item.name.trim() : "";
 			const name = rawName && isSafeCatalogModelId(rawName) ? rawName : (referenceModel?.name ?? id);
+			const topProvider = isRecord(item.top_provider) ? item.top_provider : undefined;
+			const catalog = isRecord(item.catalog) ? item.catalog : undefined;
 			const discoveredMaxTokens = firstPositiveDiscoveryNumber(
 				item.max_completion_tokens,
 				item.max_tokens,
 				item.max_output_tokens,
+				topProvider?.max_completion_tokens,
+				topProvider?.max_output_tokens,
+				topProvider?.max_tokens,
+				catalog?.max_output_tokens,
+				catalog?.max_completion_tokens,
 			);
 			const api = this.#resolveDiscoveredModelApi(providerConfig, id, item);
 			// Try to extract reasoning effort from endpoint-advertised metadata
 			const endpointReasoningConfig = this.#extractEndpointReasoningEffort(
 				item,
 				(providerConfig.compat as { supportsReasoningEffort?: boolean } | undefined)?.supportsReasoningEffort,
+				{ impactRelay },
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
+			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
+			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
+			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
+			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
+			if (impactRelay && !cost) {
+				pricingRejectedRows++;
+				continue;
+			}
 			const modelBase: Parameters<typeof enrichModelThinking>[0] = {
 				id,
 				name,
@@ -6316,21 +6687,25 @@ export class ModelRegistry {
 				reasoning:
 					providerConfig.provider === "omlx"
 						? true
-						: hasEndpointReasoning
+						: advertisesReasoning
 							? true
 							: (referenceModel?.reasoning ?? false),
 				thinking: hasEndpointReasoning
 					? (endpointReasoningConfig!.thinking as ThinkingConfig)
 					: referenceModel?.thinking,
-				input: advertisedDiscoveryInput(item) ?? referenceModel?.input ?? ["text"],
+				input: advertisedDiscoveryInput(item) ??
+					(impactRelay ? impactRelayInput(item) : undefined) ??
+					referenceModel?.input ?? ["text"],
 				output: referenceModel?.output,
-				cost: referenceModel?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				cost: cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow:
 					firstPositiveDiscoveryNumber(
 						item.max_model_len,
 						item.context_length,
 						item.context_window,
 						item.max_context_length,
+						topProvider?.context_length,
+						catalog?.context_length,
 						referenceModel?.contextWindow,
 						UNK_CONTEXT_WINDOW,
 					) ?? UNK_CONTEXT_WINDOW,
@@ -6342,7 +6717,13 @@ export class ModelRegistry {
 						{
 							supportsStore: false,
 							supportsDeveloperRole: false,
-							supportsReasoningEffort: providerConfig.provider === "omlx",
+							// An endpoint-advertised effort map is itself the capability signal; do not
+							// synthesize a false opt-out that would suppress it during finalization.
+							...(providerConfig.provider === "omlx"
+								? { supportsReasoningEffort: true }
+								: hasEndpointReasoning
+									? {}
+									: { supportsReasoningEffort: false }),
 							...(providerConfig.provider === "omlx"
 								? {
 										thinkingFormat: "qwen-chat-template" as const,
@@ -6352,8 +6733,9 @@ export class ModelRegistry {
 						},
 						mergeProviderCompat(providerConfig.compat, referenceModel?.compat),
 					),
-					// Include endpoint-advertised reasoning effort map
-					hasEndpointReasoning ? endpointReasoningConfig.compat : undefined,
+					// Include the endpoint-advertised reasoning effort map. Reasoning capability
+					// alone does not enable effort controls without an advertised contract.
+					hasEndpointReasoning ? endpointReasoningConfig!.compat : undefined,
 				),
 				...(providerConfig.provider === "omlx"
 					? {
@@ -6373,7 +6755,17 @@ export class ModelRegistry {
 			const finalModel = hasEndpointReasoning ? modelBase : enrichModelThinking(modelBase);
 			discovered.push(finalModel);
 		}
-		return this.#applyProviderModelOverrides(providerConfig.provider, discovered);
+		return {
+			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
+			// A valid nonempty Impact Relay catalog whose rows were all rejected for
+			// pricing is an authoritative empty admitted catalog, not a failed fetch.
+			authoritativeEmpty:
+				impactRelay &&
+				models.length > 0 &&
+				discovered.length === 0 &&
+				validCatalogRows > 0 &&
+				pricingRejectedRows === validCatalogRows,
+		};
 	}
 
 	#normalizeLlamaCppBaseUrl(baseUrl?: string): string {
@@ -6505,7 +6897,18 @@ export class ModelRegistry {
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
 			this.#providerOverrides.get(provider)?.baseUrl ??
 			resolveProviderBaseUrlFromEnv(provider) ??
-			this.getProviderBaseUrl(provider)
+			(provider === "commandcode-goat"
+				? providerPresets.find(preset => preset.id === provider)?.baseUrl
+				: undefined) ??
+			(provider === "lm-studio" ||
+			provider === "ollama" ||
+			provider === "llama.cpp" ||
+			provider === "omlx" ||
+			provider === "rapid-mlx"
+				? this.#discoveryManager.providers.find(config => config.provider === provider)?.baseUrl
+				: undefined) ??
+			this.getProviderBaseUrl(provider) ??
+			localInferenceDefaultBaseUrl(provider)
 		);
 	}
 
@@ -6657,9 +7060,14 @@ export class ModelRegistry {
 				"reasoningEffortMap" in restored.compat &&
 				restored.compat.reasoningEffortMap &&
 				Object.keys(restored.compat.reasoningEffortMap as Record<string, unknown>).length > 0;
-			if (!hasEndpointReasoningMap) {
+			const explicitReasoningEffortOptOut =
+				isRecord(restored.compat) && restored.compat.supportsReasoningEffort === false;
+			if (!hasEndpointReasoningMap || explicitReasoningEffortOptOut) {
 				return enrichModelThinking(restored);
 			}
+			// An endpoint-advertised effort map proves the transport accepts
+			// reasoning effort control only when the model has not explicitly opted out.
+			const endpointCompat = mergeCompat(restored.compat, { supportsReasoningEffort: true });
 			// For models with endpoint reasoning efforts, if thinking is not set,
 			// reconstruct it from the endpoint-provided reasoning effort map.
 			if (restored.thinking === undefined && restored.reasoning) {
@@ -6680,6 +7088,7 @@ export class ModelRegistry {
 							: (supportedEfforts[Math.floor(supportedEfforts.length / 2)] as Effort);
 						return {
 							...restored,
+							compat: endpointCompat,
 							thinking: {
 								mode: "effort" as const,
 								minLevel,
@@ -6691,7 +7100,7 @@ export class ModelRegistry {
 					}
 				}
 			}
-			return restored;
+			return { ...restored, compat: endpointCompat };
 		});
 		const result = applyFinalCodexGpt56ContextCap(finalized, undefined, this.#codexContextWindowOverrides);
 		for (let index = 0; index < result.length; index++) {
@@ -7043,13 +7452,18 @@ export class ModelRegistry {
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
 		credentialSessionId?: string,
+		passiveEnvironment = false,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
-		return (
-			!disabled.has(model.provider) &&
-			(this.#keylessProviders.has(model.provider) ||
-				this.authStorage.hasAuth(model.provider, credentialSessionId, { owner: this.#authStorageConfigOwner }))
-		);
+		if (disabled.has(model.provider)) return false;
+		if (this.#keylessProviders.has(model.provider)) return true;
+		const configOverridePresent = passiveEnvironment
+			? this.#passiveConfigOverridePresence(model.provider)
+			: undefined;
+		return this.authStorage.hasAuth(model.provider, credentialSessionId, {
+			owner: this.#authStorageConfigOwner,
+			...(configOverridePresent !== undefined ? { configOverridePresent } : {}),
+		});
 	}
 	/** Per-query precomputed variant filter inputs; plan fields are authoritative when provided. */
 	#buildCanonicalVariantFilterPlan(options: CanonicalModelQueryOptions | undefined): {
@@ -7487,18 +7901,24 @@ export class ModelRegistry {
 	 * serve a model reports its own error when the model is used.
 	 * Without a credential session, project-scoped Google OAuth discoveries are omitted.
 	 */
-	getAvailable(credentialSessionId?: string): Model<Api>[] {
-		this.#synchronizeEnvironmentCredentials();
+	getAvailable(credentialSessionId?: string, options?: { passive?: boolean }): Model<Api>[] {
+		const passive = options?.passive === true;
+		if (!passive) this.#synchronizeEnvironmentCredentials();
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const disabledProviderKey = [...disabledProviders].sort().join("\u0000");
-		const envFingerprint = envAvailabilityFingerprint(this.#configuredApiKeyEnvNames);
+		const availabilityEnvNames = new Set(this.#configuredApiKeyEnvNames);
+		for (const name of this.#runtimeProviderApiKeyEnvNames.values()) availabilityEnvNames.add(name);
+		for (const name of this.#customProviderApiKeyEnvNames.values()) availabilityEnvNames.add(name);
+		const envFingerprint = envAvailabilityFingerprint(availabilityEnvNames);
 		const cacheKey = credentialSessionId ?? "";
 		const cached = this.#availableModelsCache.get(cacheKey);
 		if (cached?.disabledProviders === disabledProviderKey && cached.envFingerprint === envFingerprint) {
 			return cached.models;
 		}
 		const catalog = this.#getCredentialScopedCatalog(credentialSessionId);
-		const models = catalog.filter(model => this.#isModelAvailable(model, disabledProviders, credentialSessionId));
+		const models = catalog.filter(model =>
+			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive),
+		);
 		this.#availableModelsCache.set(cacheKey, {
 			models,
 			disabledProviders: disabledProviderKey,
@@ -7543,6 +7963,21 @@ export class ModelRegistry {
 			if (this.#runtimeProviderCredentialInstalled.has(provider)) continue;
 			this.#refreshRotatingConfigApiKey(provider, true);
 		}
+	}
+
+	/**
+	 * Live override presence for a passive read. An env-backed override follows the
+	 * current environment without installing or removing anything, while a static
+	 * literal models.yml key stays applicable when a runtime env overlay disappears.
+	 */
+	#passiveConfigOverridePresence(provider: string): boolean | undefined {
+		if (this.authStorage.hasAnyCredentialPin(provider)) return undefined;
+		const envName = this.#runtimeProviderApiKeys.has(provider)
+			? this.#runtimeProviderApiKeyEnvNames.get(provider)
+			: this.#customProviderApiKeyEnvNames.get(provider);
+		if (!envName) return undefined;
+		if ($rotatingCredentialEnv(envName) !== undefined) return true;
+		return this.#ownedConfigApiKeys.get(resolveOAuthStorageProvider(provider))?.staticLiteral === true;
 	}
 
 	#hasFreshOrStaticModelEvidence(model: Model<Api>): boolean {
@@ -7714,6 +8149,27 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * For a provider discovered through its bundled descriptor (no discovery state): whether its last
+	 * refresh fetched the catalog from the address it is configured with now, and how many models
+	 * that response listed. Bundled entries and a cached or stale catalog are not a fetch, and are
+	 * not counted. `undefined` for a provider without a descriptor.
+	 */
+	getDescriptorDiscoveryResult(provider: string): { fetched: boolean; modelCount: number } | undefined {
+		if (!PROVIDER_DESCRIPTORS.some(descriptor => descriptor.providerId === provider)) return undefined;
+		const fetch = this.#descriptorFetchResults.get(provider);
+		if (!fetch) return { fetched: false, modelCount: 0 };
+		let sameEndpoint: boolean;
+		try {
+			sameEndpoint =
+				fetch.endpoint ===
+				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(provider) ?? "");
+		} catch {
+			sameEndpoint = false;
+		}
+		return sameEndpoint ? { fetched: true, modelCount: fetch.modelIds.length } : { fetched: false, modelCount: 0 };
+	}
+
+	/**
 	 * Find a model by provider and ID.
 	 */
 	find(provider: string, modelId: string, credentialSessionId?: string): Model<Api> | undefined {
@@ -7725,6 +8181,38 @@ export class ModelRegistry {
 	hasContextWindowOverride(model: Pick<Model<Api>, "provider" | "id">): boolean {
 		const override = this.#modelOverrides.get(model.provider.toLowerCase())?.get(model.id.toLowerCase());
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
+	}
+
+	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
+	getCredentialBaseUrl(provider: string): string | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		// Search transports use fixed destinations independent of model configuration.
+		if (storageProvider === "kagi") return "https://kagi.com";
+		if (storageProvider === "parallel") return "https://api.parallel.ai";
+		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
+		if (storageProvider === "tavily") return "https://api.tavily.com";
+		let baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
+		if (baseUrl === undefined && storageProvider === "openai") {
+			const model = this.#models.find(model => model.provider === storageProvider);
+			if (model) baseUrl = modelCredentialBaseUrl(model);
+		}
+		if (!baseUrl) return undefined;
+		try {
+			const { origin, protocol } = new URL(baseUrl);
+			if (protocol !== "https:" && protocol !== "http:") return undefined;
+			for (const model of this.#models) {
+				if (model.provider !== storageProvider) continue;
+				const destination =
+					model.api === "openai-codex-responses" && model.baseUrl === ""
+						? CODEX_BASE_URL
+						: modelCredentialBaseUrl(model);
+				const url = new URL(destination);
+				if (url.protocol !== protocol || url.origin !== origin) return undefined;
+			}
+			return baseUrl;
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
@@ -7803,7 +8291,7 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(model.provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, () =>
 			this.authStorage.getApiKey(model.provider, sessionId, {
-				baseUrl: model.baseUrl,
+				baseUrl: modelCredentialBaseUrl(model),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -7829,7 +8317,7 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(model.provider, sessionId, {
-				baseUrl: model.baseUrl,
+				baseUrl: modelCredentialBaseUrl(model),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -7903,7 +8391,7 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, () =>
 			this.authStorage.getApiKey(provider, sessionId, {
-				baseUrl,
+				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,
@@ -7929,7 +8417,7 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(provider, sessionId, {
-				baseUrl,
+				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,
@@ -7955,11 +8443,23 @@ export class ModelRegistry {
 		}
 	}
 
-	/** Check credential availability without resolving keys or refreshing OAuth tokens. */
-	hasUsableAuthForProvider(provider: string, sessionId?: string): boolean {
+	/**
+	 * Check credential availability without resolving keys or refreshing OAuth tokens. With
+	 * `destination`, a stored credential counts only when it applies to that address.
+	 */
+	hasUsableAuthForProvider(
+		provider: string,
+		sessionId?: string,
+		destination?: { baseUrl: string | undefined },
+	): boolean {
+		// Profile reads must observe rotation without installing or removing an override.
+		if (!destination) this.#refreshRotatingConfigApiKey(provider);
+		const configOverridePresent = destination ? this.#passiveConfigOverridePresence(provider) : undefined;
 		return this.authStorage.hasUsableAuth(provider, {
 			owner: this.#authStorageConfigOwner,
 			sessionId,
+			...(configOverridePresent !== undefined ? { configOverridePresent } : {}),
+			...(destination ? { baseUrl: destination.baseUrl } : {}),
 		});
 	}
 
@@ -8133,6 +8633,7 @@ export class ModelRegistry {
 			refreshOAuth?: boolean;
 			baseUrl?: string;
 			credentialSessionId?: string;
+			credentialRowId?: number;
 		} = {},
 	): Promise<string | undefined> {
 		this.#refreshRotatingConfigApiKey(provider);
@@ -8148,11 +8649,19 @@ export class ModelRegistry {
 			return this.authStorage.getApiKey(provider, options.credentialSessionId, {
 				baseUrl: options.baseUrl,
 				owner: this.#authStorageConfigOwner,
+				...(options.credentialRowId !== undefined
+					? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+					: {}),
 			});
 		}
-		const peekOptions = options.credentialSessionId
-			? { owner: this.#authStorageConfigOwner, sessionId: options.credentialSessionId }
-			: { owner: this.#authStorageConfigOwner };
+		const peekOptions = {
+			baseUrl: options.baseUrl,
+			owner: this.#authStorageConfigOwner,
+			sessionId: options.credentialSessionId,
+			...(options.credentialRowId !== undefined
+				? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+				: {}),
+		};
 		return options.ignoreCredentiallessFallback
 			? this.authStorage.peekApiKey(provider, peekOptions)
 			: this.#getApiKeyOrNoAuth(provider, () => this.authStorage.peekApiKey(provider, peekOptions));
@@ -8181,6 +8690,7 @@ export class ModelRegistry {
 			(this.#descriptorDiscoveryGenerations.get(providerName) ?? 0) + 1,
 		);
 		this.#descriptorDiscoveryEvidence.delete(providerName);
+		this.#descriptorFetchResults.delete(providerName);
 		this.#configuredDiscoveryEvidence.delete(providerName);
 		this.#discoveryManager.invalidate(providerName);
 	}
@@ -8213,17 +8723,54 @@ export class ModelRegistry {
 			return;
 		}
 		this.#runtimeProvidersBySource.delete(sourceId);
+		const clearedProviders = new Set<string>();
 		for (const providerName of sourceProviders) {
 			if (this.#runtimeProviderSourceByName.get(providerName) !== sourceId) {
 				continue;
 			}
 			this.#runtimeProviderSourceByName.delete(providerName);
 			this.#clearRuntimeProviderState(providerName);
+			clearedProviders.add(providerName);
 		}
-		this.#lastStaticLoadMtime = null;
-		this.#staticModelsLoaded = false;
-		this.#reloadStaticModels();
+		if ([...clearedProviders].some(providerName => this.#hasStaticProviderSource(providerName))) {
+			// The registration may have replaced or rebound catalog models; reload restores them.
+			this.#lastStaticLoadMtime = null;
+			this.#staticModelsLoaded = false;
+			this.#reloadStaticModels();
+		} else {
+			// A purely runtime provider owns every model it contributed. Dropping just those
+			// models keeps other providers' discovered models and discovery evidence, which a
+			// full static reload would reset. `createAgentSession` clears every active source,
+			// so a reload here dropped on-demand discoveries such as `agy` from the registry a
+			// subagent shares with its parent.
+			for (const providerName of clearedProviders) {
+				this.#customProviderApiKeys.delete(providerName);
+				this.#customProviderApiKeyEnvNames.delete(providerName);
+				this.#customProviderAuthHeaders.delete(providerName);
+				this.#providerWebSearchModes.delete(providerName);
+				this.#keylessProviders.delete(providerName);
+				this.#optionalAuthProviders.delete(providerName);
+				this.#credentiallessAuthFallbackProviders.delete(providerName);
+			}
+			this.#models = this.#models.filter(model => !clearedProviders.has(model.provider));
+			this.#rebuildProviderActivity();
+		}
 		this.#invalidateCanonicalIndex();
+	}
+
+	/**
+	 * Whether a provider (or the storage provider its credentials alias to) has catalog
+	 * models or config outside runtime registrations: bundled, models.yml, or discovery.
+	 */
+	#hasStaticProviderSource(provider: string): boolean {
+		const bundledProviders = new Set<string>(getBundledProviders());
+		return [provider, resolveOAuthStorageProvider(provider)].some(
+			candidate =>
+				isKnownProvider(candidate) ||
+				bundledProviders.has(candidate) ||
+				this.#configuredProviderIds.has(candidate) ||
+				this.#discoveryManager.providerIds().has(candidate),
+		);
 	}
 
 	/**
@@ -8458,6 +9005,7 @@ export class ModelRegistry {
 
 			if (config.oauth?.modifyModels) {
 				const credential = this.authStorage.getOAuthCredential(providerName, undefined, {
+					baseUrl: config.baseUrl,
 					owner: this.#authStorageConfigOwner,
 				});
 				if (credential) {

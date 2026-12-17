@@ -23,11 +23,13 @@ import type {
 	SnapshotStreamEvent,
 	UsageResponse,
 } from "./types";
+import { AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER, AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION } from "./types";
 import {
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
 	credentialRefreshResponseSchema,
+	credentialReplaceResponseSchema,
 	credentialUploadResponseSchema,
 	healthzResponseSchema,
 	snapshotResponseSchema,
@@ -287,10 +289,16 @@ export class AuthBrokerClient {
 		id: number,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<CredentialRefreshResponse> {
-		const body = expectedRevision === undefined ? undefined : { expectedRevision };
+		if (rejectedAccessToken !== undefined) await this.#requireRejectedTokenRefresh(signal);
+		const body =
+			expectedRevision === undefined && rejectedAccessToken === undefined
+				? undefined
+				: { expectedRevision, rejectedAccessToken };
 		return this.#request("POST", `/v1/credential/${id}/refresh`, {
 			...(body === undefined ? {} : { body }),
+			maxRetries: rejectedAccessToken === undefined ? this.#maxRetries : 0,
 			schema: credentialRefreshResponseSchema,
 			signal,
 		}) as Promise<CredentialRefreshResponse>;
@@ -301,11 +309,31 @@ export class AuthBrokerClient {
 		body: CredentialRefreshRequest,
 		signal?: AbortSignal,
 	): Promise<CredentialRefreshResponse> {
+		if (body.rejectedAccessToken !== undefined) await this.#requireRejectedTokenRefresh(signal);
 		return this.#request("POST", `/v1/credential/${id}/refresh`, {
 			body,
+			maxRetries: body.rejectedAccessToken === undefined ? this.#maxRetries : 0,
 			schema: credentialRefreshResponseSchema,
 			signal,
 		}) as Promise<CredentialRefreshResponse>;
+	}
+
+	async #requireRejectedTokenRefresh(signal?: AbortSignal): Promise<void> {
+		// Probe on every attempt: the broker can be downgraded or restarted between calls.
+		// Never discover support by issuing a mutation or retrying without the rejected token.
+		const response = await this.#fetchRaw("GET", "/v1/healthz", {
+			auth: false,
+			headers: { "Cache-Control": "no-cache" },
+			signal,
+		});
+		await response.body?.cancel();
+		if (
+			response.headers.get(AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER) !== AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION
+		) {
+			throw new AuthBrokerError(
+				"Auth broker lacks rejected-token refresh capability v1. Upgrade and restart the remote gjc auth-broker to a release supporting rejected-token refresh before retrying. No refresh was attempted.",
+			);
+		}
 	}
 
 	async disableCredential(
@@ -362,11 +390,22 @@ export class AuthBrokerClient {
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
 
+	async replaceCredentials(provider: string, credentials: AuthCredential[], signal?: AbortSignal): Promise<void> {
+		await this.#request("POST", "/v1/credential/replace", {
+			body: { provider, credentials },
+			schema: credentialReplaceResponseSchema,
+			// A lost acknowledgement must not replay a replacement over a newer login.
+			maxRetries: 0,
+			signal,
+		});
+	}
+
 	async #request<TSchema extends ZodType>(
 		method: "GET" | "POST",
 		path: string,
 		opts: {
 			schema: TSchema;
+			maxRetries?: number;
 			auth?: boolean;
 			body?: unknown;
 			signal?: AbortSignal;
@@ -407,6 +446,7 @@ export class AuthBrokerClient {
 			signal?: AbortSignal;
 			headers?: Record<string, string>;
 			timeoutMs?: number;
+			maxRetries?: number;
 		},
 	): Promise<Response> {
 		const auth = opts.auth ?? true;
@@ -426,7 +466,8 @@ export class AuthBrokerClient {
 		}
 
 		let lastError: unknown;
-		for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+		const maxRetries = opts.maxRetries ?? this.#maxRetries;
+		for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
 			const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? this.#timeoutMs);
 			const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
 			try {
@@ -455,10 +496,10 @@ export class AuthBrokerClient {
 					// HTTP errors (4xx/5xx) don't retry — caller knows what to do.
 					throw error;
 				}
-				if (attempt >= this.#maxRetries) break;
+				if (attempt >= maxRetries) break;
 			}
 		}
-		throw new AuthBrokerError(`Auth broker request failed after ${this.#maxRetries + 1} attempt(s)`, {
+		throw new AuthBrokerError(`Auth broker request failed after ${maxRetries + 1} attempt(s)`, {
 			cause: lastError,
 		});
 	}

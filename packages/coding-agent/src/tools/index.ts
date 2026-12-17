@@ -24,6 +24,7 @@ import type { SessionArtifactPublication } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import type { SkillActiveEntry } from "../skill-state/active-state";
 import type { AgentOutputManager } from "../task/output-manager";
+import type { SessionTaskPool } from "../task/task-pool";
 import type { DiscoverableTool, DiscoverableToolSearchIndex } from "../tool-discovery/tool-index";
 import type { EventBus } from "../utils/event-bus";
 import type { WorkspaceTree } from "../workspace-tree";
@@ -302,6 +303,8 @@ export interface ToolSession {
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Agent identity used for IRC routing. Returns the registry id (e.g. "0-Main", "0-AuthLoader"). */
 	getAgentId?: () => string | null;
+	/** Get the session-global task concurrency pool for enforcing task.maxConcurrency limits. */
+	getTaskPool?: () => SessionTaskPool | undefined;
 	/** Look up a registered tool by name (used by the eval js backend's tool bridge). */
 	getToolByName?: (name: string) => AgentTool | undefined;
 	/**
@@ -318,6 +321,19 @@ export interface ToolSession {
 	bashAllowedPrefixes?: string[];
 	/** Restriction policy for sessions that deliberately expose a narrow bash surface. */
 	bashRestrictionProfile?: BashRestrictionProfile;
+	/**
+	 * `find` leaves symlinks out of its results instead of classifying each one
+	 * by its target's metadata.
+	 */
+	findSkipsSymlinks?: boolean;
+	/**
+	 * Tools read no ignore file (`.gitignore`, `.ignore`, git excludes, the global
+	 * excludes file): recursive `find` and `search` walk as `gitignore: false`,
+	 * whatever the call asks, and `read` has no suffix-match fallback for a missing
+	 * path (that fallback walks the workspace applying them). A workspace ignore
+	 * file may be a symlink to anything, and the walker opens it before any path check.
+	 */
+	skipIgnoreFiles?: boolean;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */

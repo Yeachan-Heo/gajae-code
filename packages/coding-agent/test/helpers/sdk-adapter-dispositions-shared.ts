@@ -132,6 +132,7 @@ export const expectedDomainErrors: Readonly<Record<string, string>> = {
 	"diff.summary": "invalid_input",
 	"diff.file": "invalid_input",
 	"model.role.set": "invalid_input",
+	"model.defaults.write": "invalid_input",
 	"model.select": "invalid_input",
 	"model.profile.select": "invalid_input",
 	"config.write": "invalid_input",

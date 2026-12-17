@@ -2,9 +2,10 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import packageJson from "../package.json" with { type: "json" };
-import { AcpAgent, acpSkillInvocation } from "../src/modes/acp/acp-agent";
+import { AcpAgent, acpPromptPayload, acpSkillInvocation } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, acpMcpLaunchFailure } from "../src/sdk/acp";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
@@ -95,6 +96,7 @@ async function createSessionListBroker(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -304,6 +306,7 @@ async function createEphemeralRouterFixture(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
@@ -324,7 +327,7 @@ async function createEphemeralRouterFixture(
 			},
 			signal: controller.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{
 			agentDir,
 			promptWatchdogClock: {
@@ -747,6 +750,18 @@ test("ACP advertised skill commands require one complete canonical text block", 
 		name: "not-advertised",
 		args: "",
 	});
+	const inlineText = "Review the proposal /skill:deep-interview clarify alternatives";
+	const inlineBlocks = [{ type: "text" as const, text: inlineText }];
+	expect(acpSkillInvocation(inlineBlocks)).toBeUndefined();
+	const advertisedSkills = new Map([["skill:deep-interview", { name: "deep-interview" }]]);
+	expect(acpSkillInvocation(inlineBlocks, advertisedSkills)).toEqual({
+		name: "deep-interview",
+		args: "Review the proposal clarify alternatives",
+	});
+	const unknownInline = [{ type: "text" as const, text: "Keep /skill:missing exactly as typed" }];
+	expect(acpSkillInvocation(unknownInline, advertisedSkills)).toBeUndefined();
+	expect(acpPromptPayload(unknownInline).text).toBe("Keep /skill:missing exactly as typed");
+	expect(acpPromptPayload(inlineBlocks).text).toBe(inlineText);
 });
 test("production ACP routes zero-session SDK globals through the broker adapter", async () => {
 	const directory = await mkdtemp(path.join(tmpdir(), "gjc-sdk-acp-production-"));
@@ -779,6 +794,7 @@ test("production ACP routes zero-session SDK globals through the broker adapter"
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -790,7 +806,7 @@ test("production ACP routes zero-session SDK globals through the broker adapter"
 	});
 
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, { agentDir });
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, { agentDir });
 	const result = await agent.extMethod("_gjc/sdk/global", { operation: "session.list" });
 
 	expect(result).toMatchObject({ ok: true, result: { sessions: [] } });
@@ -827,7 +843,7 @@ test("production ACP drains session.list continuation pages before returning ses
 			: { ok: true, result: { sessions: [pageTwo] } },
 	);
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -855,7 +871,7 @@ test("production ACP rejects an ok:false session.list continuation instead of re
 			: { ok: false, error: { code: "continuation_failed", message: "page two failed" } },
 	);
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -879,7 +895,7 @@ test("production ACP rejects repeated session.list cursors without returning par
 		result: { sessions: [{ sessionId: "page" }], continuationCursor: "repeat" },
 	}));
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -904,7 +920,7 @@ test("production ACP rejects malformed session.list continuation pages without p
 			: { ok: true, result: { sessions: "not-an-array" } },
 	);
 	const abort = new AbortController();
-	const agent = new AcpAgent({ signal: abort.signal } as unknown as AgentSideConnection, {
+	const agent = new AcpAgent({ signal: abort.signal } as unknown as AcpClientPeer, {
 		agentDir: fixture.agentDir,
 	});
 	try {
@@ -1142,6 +1158,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 										model: `gajae-code/${activeModelPreset}`,
 										modelPreset: activeModelPreset,
 										thinking: "medium",
+										enableSkillCommands: "true",
 									},
 								]
 							: frame.query === "models.profiles.list"
@@ -1300,7 +1317,11 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 								frame.operation === "turn.prompt"
 									? { ...currentPromptCorrelation(), accepted: true }
 									: frame.operation === "skill.invoke"
-										? { commandId: "skill-command", turnId: "skill-turn", accepted: true }
+										? {
+												commandId: `skill-command-${skillInputs.length}`,
+												turnId: `skill-turn-${skillInputs.length}`,
+												accepted: true,
+											}
 										: frame.operation === "turn.abort"
 											? abortAcknowledged
 												? (() => {
@@ -1362,6 +1383,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
@@ -1381,7 +1403,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			},
 			signal: controller.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir, startupOptions: { modelPreset: "codex-medium" } },
 	);
 	const initialized = await bounded(agent.initialize({ protocolVersion: 1, clientCapabilities: {} }), "initialize");
@@ -1535,6 +1557,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		{
 			name: "deep-interview",
 			args: "clarify ACP choices",
+			holdAwaitedJobs: true,
 			clientRef: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
 		},
 	]);
@@ -1543,12 +1566,34 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		JSON.stringify({
 			type: "agent_end",
 			sessionId: created.sessionId,
-			commandId: "skill-command",
-			turnId: "skill-turn",
+			commandId: "skill-command-1",
+			turnId: "skill-turn-1",
 			outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
 		}),
 	);
 	await expect(bounded(skillPrompt, "ACP skill prompt completion")).resolves.toMatchObject({ stopReason: "end_turn" });
+	const inlineSkillPrompt = agent.prompt({
+		sessionId: created.sessionId,
+		prompt: [{ type: "text", text: "Review the proposal /skill:deep-interview clarify alternatives" }],
+	});
+	await waitFor(() => skillInputs.length === 2 && promptSocket !== undefined, "ACP inline skill invocation");
+	expect(skillInputs[1]).toMatchObject({
+		name: "deep-interview",
+		args: "Review the proposal clarify alternatives",
+	});
+	promptSocket!.send(
+		JSON.stringify({
+			type: "agent_end",
+			sessionId: created.sessionId,
+			commandId: "skill-command-2",
+			turnId: "skill-turn-2",
+			outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
+		}),
+	);
+	await expect(bounded(inlineSkillPrompt, "ACP inline skill completion")).resolves.toMatchObject({
+		stopReason: "end_turn",
+	});
+	expect(promptInputs).toHaveLength(0);
 	holdSkillPreflight = true;
 	const preflightCancelledSkill = agent.prompt({
 		sessionId: created.sessionId,
@@ -1612,6 +1657,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 	await waitFor(() => promptInputs.length === 1 && promptSocket !== undefined, "first prompt delivery");
 	expect(promptInputs[0]).toEqual({
 		text: "[Resource: README]\nURI: file:///workspace/README.md",
+		holdAwaitedJobs: true,
 		images: [{ data: "image-bytes", mimeType: "image/png" }],
 		clientRef: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
 	});
@@ -1956,7 +2002,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 	).rejects.toMatchObject({ code: "unsupported" });
 
 	const observerAbort = new AbortController();
-	const observer = new AcpAgent({ signal: observerAbort.signal } as unknown as AgentSideConnection, { agentDir });
+	const observer = new AcpAgent({ signal: observerAbort.signal } as unknown as AcpClientPeer, { agentDir });
 	await bounded(observer.listSessions({}), "observer list");
 	const brokerRequestCount = brokerRequests.length;
 	// Enumerating a session through `session/list` must not confer destructive
@@ -1993,7 +2039,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: discardAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	await expect(
@@ -2008,7 +2054,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: legacyCapabilityAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	const registrationsBeforeLegacyCapability = providerRegistrations.length;
@@ -2028,7 +2074,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: invalidCapabilityAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	await expect(
@@ -2049,7 +2095,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: baseProviderAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	const attached = await bounded(
@@ -2139,7 +2185,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			sessionUpdate: async (update: SessionNotification) => updates.push(update),
 			signal: sdkReloadAbort.signal,
 			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection,
+		} as unknown as AcpClientPeer,
 		{ agentDir },
 	);
 	const sdkRegistrationsBeforeReload = providerRegistrations.length;
@@ -2211,5 +2257,27 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 			}),
 		]),
 	);
+	const unknownInlineText = "Keep /skill:missing exactly as typed";
+	const promptCountBeforeUnknownSkill = promptInputs.length;
+	const unknownInlinePrompt = agent.prompt({
+		sessionId: created.sessionId,
+		prompt: [{ type: "text", text: unknownInlineText }],
+	});
+	await waitFor(
+		() => promptInputs.length === promptCountBeforeUnknownSkill + 1 && promptSocket !== undefined,
+		"unknown ACP inline skill remains a text prompt",
+	);
+	expect(promptInputs.at(-1)).toMatchObject({ text: unknownInlineText });
+	promptSocket!.send(
+		JSON.stringify({
+			type: "agent_end",
+			sessionId: created.sessionId,
+			...currentPromptCorrelation(),
+			outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
+		}),
+	);
+	await expect(bounded(unknownInlinePrompt, "unknown inline skill prompt completion")).resolves.toMatchObject({
+		stopReason: "end_turn",
+	});
 	controller.abort();
 }, 30_000);

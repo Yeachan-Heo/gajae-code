@@ -1,11 +1,19 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, type AgentEvent, type AgentToolContext } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { LoadedSubskillActivation } from "@gajae-code/coding-agent/extensibility/gjc-plugins/types";
+import {
+	appendOrMergeDeepInterviewRound,
+	enrichDeepInterviewRoundScoring,
+	readDeepInterviewStateCompact,
+} from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
+import { runNativeDeepInterviewCommand } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-runtime";
 import { createDeepInterviewIntentManifest } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
 import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
@@ -60,6 +68,7 @@ describe("AgentSession deep-interview continuation", () => {
 		if (!model) throw new Error("Expected built-in anthropic model to exist");
 		sessionManager = SessionManager.inMemory(tempDir.path());
 		session = new AgentSession({
+			ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
 			agent: new Agent({
 				getApiKey: provider => `${provider}-test-key`,
 				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
@@ -144,6 +153,45 @@ describe("AgentSession deep-interview continuation", () => {
 			.map(message => JSON.stringify(message.content))
 			.filter(content => content.includes("goal is still active and uncleared"));
 	}
+
+	it("awaited work does not spend workflow Stop nudges or reinterpret a checkpoint as abandoned", async () => {
+		await activateWorkflow("deep-interview");
+		await emitSkillPromptStart("deep-interview");
+		setActiveGoal();
+		session.setCheckpointState({
+			checkpointMessageCount: 0,
+			checkpointEntryId: null,
+			startedAt: new Date().toISOString(),
+		});
+		const manager = session.getAsyncJobManager()!;
+		session.yieldQueue.register<{ generation: string }>("async-result", {
+			build: entries => {
+				for (const entry of entries) manager.releaseDeliveryClaim(entry.generation);
+				return null;
+			},
+		});
+		const done = Promise.withResolvers<string>();
+		const id = manager.register(
+			"bash",
+			"dependency",
+			({ signal }) => {
+				signal.addEventListener("abort", () => done.resolve("cancelled"), { once: true });
+				return done.promise;
+			},
+			{ await: true },
+		);
+		const stop = vi.spyOn(skillState, "buildSkillStopOutput");
+		const continuation = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		await emitAssistantStop(100);
+		await emitAssistantStop(101);
+		expect(stop).not.toHaveBeenCalled();
+		expect(continuation).not.toHaveBeenCalled();
+		expect(developerReminders()).toEqual([]);
+		expect(goalReminders()).toEqual([]);
+		expect(session.getCheckpointState()).toBeDefined();
+		manager.cancel(id);
+		await manager.getJob(id)!.promise;
+	});
 
 	it("schedules one wake for an empty non-admitted steer fallback", async () => {
 		const wake = Promise.withResolvers<void>();
@@ -257,6 +305,145 @@ describe("AgentSession deep-interview continuation", () => {
 		expect(reminder).toContain("score and persist the answered round");
 		expect(reminder).toContain("use the ask tool for the next question");
 	});
+	it("rejects a foreign interview at continuation, recording, scoring and native write boundaries", async () => {
+		const cwd = tempDir.path();
+		const sessionId = sessionManager.getSessionId();
+		const file = modeStatePath(cwd, sessionId, "deep-interview");
+		const seed = (id: string) => runNativeDeepInterviewCommand(["sample", "--session-id", id], cwd);
+		expect((await seed(sessionId)).status).toBe(0);
+		await emitSkillPromptStart("deep-interview");
+		const own = await Bun.file(file).json();
+		expect(session.getDeepInterviewAskStage()).toBe("topology");
+		expect((await seed("other-session")).status).toBe(0);
+		const foreign = await Bun.file(modeStatePath(cwd, "other-session", "deep-interview")).text();
+		const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		await Bun.write(file, foreign);
+		await emitAssistantStop(100);
+		expect(resume).not.toHaveBeenCalled();
+		expect(developerReminders()).toHaveLength(0);
+		const append = () =>
+			appendOrMergeDeepInterviewRound(
+				cwd,
+				file,
+				{ round: 1, questionId: "goal", questionText: "Goal?", selectedOptions: ["Report"] },
+				{ sessionId },
+			);
+		for (const bytes of [
+			foreign,
+			JSON.stringify({ ...own, skill: "ralplan" }),
+			JSON.stringify({ ...own, mode: "ultragoal" }),
+			JSON.stringify({ ...own, session_id: null }),
+			JSON.stringify({ ...own, receipt: { ...own.receipt, skill: "ralplan" } }),
+		]) {
+			await Bun.write(file, bytes);
+			expect(session.getDeepInterviewAskStage()).toBeUndefined();
+			await expect(append()).rejects.toThrow("identity");
+			await expect(readDeepInterviewStateCompact(file)).rejects.toThrow("identity");
+			await expect(
+				enrichDeepInterviewRoundScoring(
+					cwd,
+					file,
+					{ round: 1, questionId: "goal", scores: { goal: 0.5 }, ambiguity: 0.5 },
+					{ sessionId },
+				),
+			).rejects.toThrow("identity");
+			const write = await runNativeDeepInterviewCommand(
+				["write", "--session-id", sessionId, "--input", '{"state":{"architect_failures":1}}'],
+				cwd,
+			);
+			expect(write.status).toBe(2);
+			const generic = await runNativeStateCommand(
+				["write", "--mode", "deep-interview", "--session-id", sessionId, "--input", '{"active":true}'],
+				cwd,
+			);
+			expect(generic.status).toBe(2);
+			expect(generic.stderr).toContain("identity");
+			expect(await Bun.file(file).text()).toBe(bytes);
+		}
+		// Legacy recorder envelopes did not stamp a session id. Bind on the next write.
+		await Bun.write(file, JSON.stringify({ active: true, current_phase: "interviewing", skill: "deep-interview" }));
+		expect(session.getDeepInterviewAskStage()).toBe("topology");
+		expect((await append()).action).toBe("created");
+		expect((await Bun.file(file).json()).session_id).toBe(sessionId);
+		await expect(
+			appendOrMergeDeepInterviewRound(cwd, file, { round: 2, questionText: "Who?" }, { sessionId: "other-session" }),
+		).rejects.toThrow("path identity");
+		await emitAssistantStop(200);
+		expect(resume).toHaveBeenCalledTimes(1);
+	});
+	it("recognizes an empty activation through a project alias but rejects relocation and tampering", async () => {
+		const root = await fs.realpath(tempDir.path());
+		const physical = path.join(root, "project");
+		const alias = path.join(root, "alias");
+		const other = path.join(root, "different");
+		await fs.mkdir(physical);
+		await fs.mkdir(other);
+		await fs.symlink(physical, alias, "junction");
+		const sessionId = sessionManager.getSessionId();
+		const seed = (cwd: string) => runNativeDeepInterviewCommand(["sample", "--session-id", sessionId], cwd);
+		await ensureWorkflowSkillActivationState({ cwd: alias, sessionId, skill: "deep-interview" });
+		const file = modeStatePath(physical, sessionId, "deep-interview");
+		const original = await Bun.file(file).text();
+		const relocated = modeStatePath(other, sessionId, "deep-interview");
+		await Bun.write(relocated, original);
+		expect((await seed(other)).status).toBe(2);
+		expect(await Bun.file(relocated).text()).toBe(original);
+		const tampered = JSON.stringify({ ...JSON.parse(original), threshold: 0.73 });
+		await Bun.write(file, tampered);
+		expect((await seed(alias)).status).toBe(2);
+		expect(await Bun.file(file).text()).toBe(tampered);
+		await Bun.write(file, original);
+		const result = await seed(alias);
+		expect(result.status, result.stderr).toBe(0);
+		expect((await seed(physical)).status).toBe(0);
+	});
+	it("keeps the first canonical retirement scoped and retries EIO before continuation", async () => {
+		await emitSkillPromptStart("deep-interview");
+		const ask = new AskTool({ getDeepInterviewAskStage: () => session.getDeepInterviewAskStage() } as ToolSession);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const read = vi
+			.spyOn(activeStateModule, "readVisibleSkillActiveStateWithStatus")
+			.mockImplementationOnce(async () => {
+				entered.resolve();
+				await release.promise;
+				throw Object.assign(new Error("read failed"), { code: "EIO" });
+			});
+		const schemas: boolean[] = [];
+		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+			schemas.push(JSON.stringify(ask.parameters).includes('"deepInterview"'));
+		});
+		const stopped = emitAssistantStop(100);
+		await entered.promise;
+		const pending = session.getDeepInterviewAskStage();
+		release.resolve();
+		await stopped;
+		expect(pending).toBe("topology");
+		expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
+		expect(schemas).toEqual([true]);
+	});
+	it("does not continue through persistent hydration failure or resurrect a cleared interview", async () => {
+		await emitSkillPromptStart("deep-interview");
+		const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const read = vi
+			.spyOn(activeStateModule, "readVisibleSkillActiveStateWithStatus")
+			.mockRejectedValue(Object.assign(new Error("read failed"), { code: "EIO" }));
+		await emitAssistantStop(100);
+		expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
+		expect(resume).not.toHaveBeenCalled();
+		expect(developerReminders()).toHaveLength(0);
+		read.mockRestore();
+		const clear = await runNativeDeepInterviewCommand(
+			["clear", "--force", "--session-id", sessionManager.getSessionId()],
+			tempDir.path(),
+		);
+		expect(clear.status, clear.stderr).toBe(0);
+		expect(session.getDeepInterviewAskStage()).toBeUndefined();
+		await emitSkillPromptStart("assistant-helpers");
+		await emitAssistantStop(200);
+		expect(session.getEffectiveActiveWorkflowSkillState()).toBeUndefined();
+		expect(resume).not.toHaveBeenCalled();
+	});
 	it("preserves effective interview identity after the skill prompt ends", async () => {
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 		await emitSkillPromptStart("deep-interview");
@@ -330,6 +517,11 @@ describe("AgentSession deep-interview continuation", () => {
 			await Bun.file(modeStatePath(tempDir.path(), sessionManager.getSessionId(), "deep-interview")).text(),
 		) as { active?: unknown; current_phase?: unknown };
 		expect(persisted).toMatchObject({ active: false, current_phase: "interviewing" });
+		const reseed = await runNativeDeepInterviewCommand(
+			["sample", "--session-id", sessionManager.getSessionId()],
+			tempDir.path(),
+		);
+		expect(reseed.stderr).toContain("inactive");
 		// The session cache is stale until its next refresh, but inactive persisted state
 		// must not continue selecting stage-specific Ask metadata.
 		expect(session.getEffectiveActiveWorkflowSkillState()?.skill).toBe("deep-interview");
@@ -387,7 +579,16 @@ describe("AgentSession deep-interview continuation", () => {
 		expect(session.getEffectiveActiveWorkflowSkillState()?.skill).toBe("deep-interview");
 		expect(session.getDeepInterviewAskStage()).toBe("topology");
 
+		// A continuation can serialize Ask while prompt cleanup awaits the durable read.
+		const stages: Array<string | undefined> = [];
+		const read = activeStateModule.readVisibleSkillActiveStateWithStatus;
+		vi.spyOn(activeStateModule, "readVisibleSkillActiveStateWithStatus").mockImplementation(async (...args) => {
+			stages.push(session.getDeepInterviewAskStage());
+			return read(...args);
+		});
 		await emitAssistantStop(100);
+		expect(stages[0]).toBe("topology");
+		expect(stages).not.toContain(undefined);
 		expect(session.getActiveSkillState()).toBeUndefined();
 		expect(session.getEffectiveActiveWorkflowSkillState()?.skill).toBe("deep-interview");
 		expect(session.getDeepInterviewAskStage()).toBe("topology");
@@ -855,6 +1056,79 @@ describe("AgentSession deep-interview continuation", () => {
 		expect(continueSpy).not.toHaveBeenCalled();
 		expect(developerReminders()).toHaveLength(0);
 	});
+	it("preserves public write audit progress even without a manually answered round", async () => {
+		const sessionId = sessionManager.getSessionId();
+		const run = (...args: string[]) =>
+			runNativeDeepInterviewCommand([...args, "--session-id", sessionId], tempDir.path());
+		const statePath = modeStatePath(tempDir.path(), sessionId, "deep-interview");
+		expect((await run("original")).status).toBe(0);
+		const empty = await Bun.file(statePath).json();
+		const audit = {
+			auto_answered_rounds: [1],
+			ontology_snapshots: [{ round: 1, entities: ["report"] }],
+			architect_failures: 2,
+		};
+		const written = await run("write", "--input", JSON.stringify({ state: audit }));
+		expect(written.status, written.stderr).toBe(0);
+		const saved = await Bun.file(statePath).text();
+		expect(JSON.parse(saved).state).toMatchObject(audit);
+		expect((await run("original")).status).toBe(2);
+		expect(await Bun.file(statePath).text()).toBe(saved);
+		for (const partial of [
+			{ architect_failures: 1 },
+			{ auto_answered_rounds: null },
+			{ unknown_audit: true },
+			{ current_ambiguity: 0.2 },
+		]) {
+			for (const envelope of [
+				{ ...empty, ...partial },
+				{ ...empty, state: { ...empty.state, ...partial } },
+			]) {
+				const bytes = JSON.stringify(envelope);
+				await Bun.write(statePath, bytes);
+				expect((await run("original")).status).toBe(2);
+				expect(await Bun.file(statePath).text()).toBe(bytes);
+			}
+		}
+	});
+	it("seeds an empty activation but preserves legacy answers and unreadable state", async () => {
+		await activateWorkflow("deep-interview");
+		const sessionId = sessionManager.getSessionId();
+		const statePath = modeStatePath(tempDir.path(), sessionId, "deep-interview");
+		const seed = () => runNativeDeepInterviewCommand(["sample", "--session-id", sessionId], tempDir.path());
+		expect((await seed()).status).toBe(0);
+		expect((await seed()).status).toBe(0);
+		const run = (...args: string[]) =>
+			runNativeDeepInterviewCommand([...args, "--session-id", sessionId], tempDir.path());
+		const write = await run("write", "--input", JSON.stringify({ state: { topology: { confirmed: true } } }));
+		expect(write.status, write.stderr).toBe(0);
+		const recorded = await Bun.file(statePath).text();
+		expect(JSON.parse(recorded).state.topology).toEqual({ confirmed: true });
+		expect((await seed()).status).toBe(2);
+		expect(await Bun.file(statePath).text()).toBe(recorded);
+		for (const original of [
+			JSON.stringify({ state: [] }),
+			JSON.stringify({ phase: "handoff" }),
+			JSON.stringify({ session_id: "other" }),
+			JSON.stringify({ state: { execution_approval: "approved" } }),
+			JSON.stringify({ active: true, rounds: [{ round: 1, user_response: "Timeline" }] }),
+			JSON.stringify({ active: true, current_phase: "handoff" }),
+			'{"state":',
+		]) {
+			await Bun.write(statePath, original);
+			expect((await seed()).status).toBe(2);
+			expect(await Bun.file(statePath).text()).toBe(original);
+		}
+		expect((await run("read", "--json")).status).not.toBe(0);
+		const clear = await run("clear", "--force");
+		expect(clear.status, clear.stderr).toBe(0);
+		const inactive = await Bun.file(statePath).text();
+		expect(JSON.parse(inactive).active).toBe(false);
+		expect((await seed()).status).toBe(2);
+		expect(await Bun.file(statePath).text()).toBe(inactive);
+		const fresh = await runNativeDeepInterviewCommand(["sample", "--session-id", "fresh-session"], tempDir.path());
+		expect(fresh.status, fresh.stderr).toBe(0);
+	});
 	it("persists a real Ask answer before the later ordinary terminal stop and canonically appends its reminder", async () => {
 		await activateWorkflow("deep-interview");
 		const ask = new AskTool({
@@ -896,6 +1170,14 @@ describe("AgentSession deep-interview continuation", () => {
 		expect(state.state.rounds).toEqual([
 			expect.objectContaining({ round: 1, question_id: "constraints", selected_options: ["Timeline"] }),
 		]);
+		const reseed = await runNativeDeepInterviewCommand(
+			["sample", "--session-id", sessionManager.getSessionId()],
+			tempDir.path(),
+		);
+		expect(reseed.status).toBe(2);
+		expect(
+			await Bun.file(modeStatePath(tempDir.path(), sessionManager.getSessionId(), "deep-interview")).json(),
+		).toEqual(state);
 		const continued = Promise.withResolvers<void>();
 		vi.spyOn(session.agent, "continue").mockImplementation(async () => continued.resolve());
 		const assistant = { ...createAssistantMessage("The round is answered."), timestamp: 1 };

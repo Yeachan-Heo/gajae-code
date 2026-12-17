@@ -1191,20 +1191,31 @@ describe("active managed picker root", () => {
 			else process.env.TMUX_PANE = originalPane;
 		}
 	});
-	it("uses manager-bound picker inventory for explicit-only and managed legacy candidates", async () => {
+	it("keeps all-scope picker inventory managed-root-bound and explicit destinations confined", async () => {
 		const root = makeTempDir();
 		const agentDir = path.join(root, "custom-agent");
 		const cwd = path.join(root, "workspace");
 		const sessionsRoot = path.join(agentDir, "sessions");
 		fs.mkdirSync(cwd, { recursive: true });
 		const destination = SessionManager.managedDestination(cwd, agentDir);
-		const manager = SessionManager.create(cwd, destination);
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(cwd, destination, storage);
 		manager.appendMessage({ role: "user", content: "current", timestamp: 1 });
 		await manager.ensureOnDisk();
 		await manager.flush();
 		const currentPath = manager.getSessionFile();
 		if (!currentPath) throw new Error("Expected managed current transcript");
 		await manager.close();
+
+		const otherCwd = path.join(root, "other-workspace");
+		fs.mkdirSync(otherCwd);
+		const other = SessionManager.create(otherCwd, SessionManager.managedDestination(otherCwd, agentDir));
+		other.appendMessage({ role: "user", content: "other workspace", timestamp: 1 });
+		await other.ensureOnDisk();
+		await other.flush();
+		const otherPath = other.getSessionFile();
+		if (!otherPath) throw new Error("Expected other workspace transcript");
+		await other.close();
 
 		const legacyDirectory = path.join(
 			sessionsRoot,
@@ -1220,9 +1231,60 @@ describe("active managed picker root", () => {
 		const explicitManager = SessionManager.create(cwd, SessionManager.explicitDestination(destination.directory));
 		const explicit = await explicitManager.listForResumePickerReadOnly();
 		expect(explicit.map(session => session.path)).toEqual([currentPath]);
+		const listAll = vi.spyOn(SessionManager, "listAll");
+		const explicitAll = await explicitManager.listForResumePickerReadOnly("all");
+		expect(explicitAll.map(session => session.path)).toEqual([currentPath]);
+		expect(listAll).not.toHaveBeenCalled();
 
 		const managed = await manager.listForResumePickerReadOnly();
 		expect(managed.map(session => session.path)).toEqual(expect.arrayContaining([currentPath, legacyPath]));
+		expect(managed.map(session => session.path)).not.toContain(otherPath);
+		const managedAll = await manager.listForResumePickerReadOnly("all");
+		expect(managedAll.map(session => session.path).sort()).toEqual([currentPath, legacyPath, otherPath].sort());
+		expect(listAll).toHaveBeenCalledTimes(1);
+		expect(listAll).toHaveBeenCalledWith(storage, agentDir);
+		await explicitManager.close();
+	});
+	it("resumes a picked legacy candidate whose metadata changed while the picker was open", async () => {
+		if (process.platform === "win32") return;
+		const root = makeTempDir();
+		const agentDir = path.join(root, "agent");
+		const cwd = path.join(root, "workspace");
+		const legacyDirectory = path.join(
+			agentDir,
+			"sessions",
+			`--${path
+				.resolve(cwd)
+				.replace(/^[/\\]/, "")
+				.replace(/[/\\:]/g, "-")}--`,
+		);
+		const legacyPath = path.join(legacyDirectory, "legacy.jsonl");
+		fs.mkdirSync(cwd, { recursive: true });
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+		fs.mkdirSync(legacyDirectory, { recursive: true });
+		fs.writeFileSync(legacyPath, sessionText("legacy").replace('"cwd":"/cwd"', `"cwd":${JSON.stringify(cwd)}`));
+		const bytes = fs.readFileSync(legacyPath);
+
+		// The picker lists, then a metadata-only change lands before the user picks.
+		const listed = await manager.listForResumePickerReadOnly();
+		expect(listed.map(session => session.path)).toContain(legacyPath);
+		const ctimeBefore = fs.statSync(legacyPath, { bigint: true }).ctimeNs;
+		await new Promise(resolve => setTimeout(resolve, 20));
+		fs.chmodSync(legacyPath, fs.statSync(legacyPath).mode);
+		expect(fs.statSync(legacyPath, { bigint: true }).ctimeNs).not.toBe(ctimeBefore);
+
+		// The pick runs the same sequence as the interactive selector.
+		const inspection = await SessionManager.inspectSessionTailReadOnly(legacyPath);
+		if (inspection.kind === "error") throw new Error("Expected legacy inspection");
+		const preparedPath = await manager.prepareManagedCandidateForStrictAdoption(
+			legacyPath,
+			"copy-retain",
+			inspection.identity,
+		);
+		expect(fs.readFileSync(preparedPath)).toEqual(bytes);
+		await manager.setSessionFile(preparedPath);
+		expect(manager.getSessionFile()).toBe(preparedPath);
+		await manager.close();
 	});
 	it("rejects a replacement after managed preparation before strict adoption", async () => {
 		const root = makeTempDir();

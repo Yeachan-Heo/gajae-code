@@ -499,6 +499,11 @@ const activeReplacementAttempts = new Set<string>();
 // done with it. Keyed by attempt id; an empty map after a restart leaves any residue to the old
 // receipt handling.
 const refusedReplacementCopies = new Map<string, { staging: string; successor: ManagedFileSnapshot["identity"] }>();
+
+/** The attempts whose refused copies this isolate still records, for tests. */
+export function refusedReplacementCopyAttemptsForTests(): string[] {
+	return [...refusedReplacementCopies.keys()];
+}
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Exact quarantine names used when native exact-unlink leaves a scrubbed lock inode. */
@@ -2160,13 +2165,17 @@ export class ManagedSessionDescendantStore {
 		if (!stagingName.startsWith(stagingPrefix) || !stagingName.endsWith(".replacement")) return;
 		const attempt = stagingName.slice(stagingPrefix.length, -".replacement".length);
 		const refused = refusedReplacementCopies.get(attempt);
+		if (!refused) return;
 		if (
-			!refused ||
 			refused.staging !== staging ||
 			path.dirname(staging) !== this.#baseDir ||
 			!sameReplacementIdentity(refused.successor, successor)
-		)
+		) {
+			// The caller retires this receipt and no later pass can match the entry: drop it, or it stays
+			// for the life of the process.
+			refusedReplacementCopies.delete(attempt);
 			return;
+		}
 		const pending = new Error("managed_replace_receipt_cleanup_pending:io_error");
 		// The exact unlink only ever moves the copy between the staging name and this quarantine name:
 		// when it can neither finish the unlink nor restore the name, the copy stays at the other one,
