@@ -71,6 +71,7 @@ import {
 import { recordRestartSeedProvenance } from "../../src/fresh-audit/seed-provenance";
 import { PNG_SIGNATURE, pngChunk } from "../helpers/png";
 import { readJson } from "../helpers/read-json";
+import { writeRestartCleanupSeed } from "../helpers/restart-cleanup-seed";
 
 const TEST_SESSION_ID = "test-session";
 
@@ -6661,15 +6662,13 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			seedId: crypto.randomUUID(),
 			runs,
 		});
-		await recordRestartSeedProvenance(
-			agentDir,
-			intent,
-			intent.successorSessionId,
-			{ id: "seed", parentId: null, timestamp: new Date().toISOString() },
-			"restart seed",
-			undefined,
-			restartCleanupDigest(root, intent),
-		);
+		const entry = { id: "seed", parentId: null, timestamp: new Date().toISOString() };
+		const content = "restart seed";
+		const sessionFile = await writeRestartCleanupSeed(root, intent, entry, content);
+		await recordRestartSeedProvenance(agentDir, intent, intent.successorSessionId, entry, content, undefined, {
+			intentDigest: restartCleanupDigest(root, intent),
+			sessionFile,
+		});
 		const interruptPath = beforeModeClear
 			? modeStatePath(root)
 			: restartCleanupIntentPath(root, TEST_SESSION_ID, intent.seedId);
@@ -6862,15 +6861,13 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			runs: runs ?? [],
 		});
 		if (scenario === "interrupted clear") {
-			await recordRestartSeedProvenance(
-				agentDir,
-				intent,
-				intent.successorSessionId,
-				{ id: "seed", parentId: null, timestamp: new Date().toISOString() },
-				"restart seed",
-				undefined,
-				restartCleanupDigest(root, intent),
-			);
+			const entry = { id: "seed", parentId: null, timestamp: new Date().toISOString() };
+			const content = "restart seed";
+			const sessionFile = await writeRestartCleanupSeed(root, intent, entry, content);
+			await recordRestartSeedProvenance(agentDir, intent, intent.successorSessionId, entry, content, undefined, {
+				intentDigest: restartCleanupDigest(root, intent),
+				sessionFile,
+			});
 			const rename = fs.rename;
 			const fault = spyOn(fs, "rename").mockImplementation(async (from, to) => {
 				await rename(from, to);
@@ -7396,15 +7393,13 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			seedId: crypto.randomUUID(),
 			runs,
 		});
-		await recordRestartSeedProvenance(
-			agentDir,
-			intent,
-			intent.successorSessionId,
-			{ id: "seed", parentId: null, timestamp: new Date().toISOString() },
-			"restart seed",
-			undefined,
-			restartCleanupDigest(cwd, intent),
-		);
+		const entry = { id: "seed", parentId: null, timestamp: new Date().toISOString() };
+		const content = "restart seed";
+		const sessionFile = await writeRestartCleanupSeed(cwd, intent, entry, content);
+		await recordRestartSeedProvenance(agentDir, intent, intent.successorSessionId, entry, content, undefined, {
+			intentDigest: restartCleanupDigest(cwd, intent),
+			sessionFile,
+		});
 		const status = () => runNativeUltragoalCommand(["status", "--json"], cwd);
 		const failed = spyOn(activeStateModule, "syncSkillActiveState").mockRejectedValueOnce(
 			new Error("interrupted status publication"),
@@ -7777,15 +7772,13 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 		const publishedProjection = stateRuntime.ultragoalProjectionDigest(
 			JSON.parse(await fs.readFile(entryPath, "utf8")),
 		);
-		await recordRestartSeedProvenance(
-			agentDir,
-			second,
-			second.successorSessionId,
-			{ id: "seed", parentId: null, timestamp: new Date().toISOString() },
-			"restart seed",
-			undefined,
-			restartCleanupDigest(root, second),
-		);
+		const entry = { id: "seed", parentId: null, timestamp: new Date().toISOString() };
+		const content = "restart seed";
+		const sessionFile = await writeRestartCleanupSeed(root, second, entry, content);
+		await recordRestartSeedProvenance(agentDir, second, second.successorSessionId, entry, content, undefined, {
+			intentDigest: restartCleanupDigest(root, second),
+			sessionFile,
+		});
 		const intentPath = restartCleanupIntentPath(root, TEST_SESSION_ID, second.seedId);
 		const rename = fs.rename;
 		let interrupted = false;
@@ -7898,15 +7891,13 @@ describe("ultragoal mode-state + HUD reconciliation (#342)", () => {
 			seedId: crypto.randomUUID(),
 			runs,
 		});
-		await recordRestartSeedProvenance(
-			agentDir,
-			intent,
-			intent.successorSessionId,
-			{ id: "seed", parentId: null, timestamp: new Date().toISOString() },
-			"restart seed",
-			undefined,
-			restartCleanupDigest(root, intent),
-		);
+		const entry = { id: "seed", parentId: null, timestamp: new Date().toISOString() };
+		const content = "restart seed";
+		const sessionFile = await writeRestartCleanupSeed(root, intent, entry, content);
+		await recordRestartSeedProvenance(agentDir, intent, intent.successorSessionId, entry, content, undefined, {
+			intentDigest: restartCleanupDigest(root, intent),
+			sessionFile,
+		});
 		if (!projected) expect((await runNativeUltragoalCommand(["status", "--json"], root)).status).toBe(0);
 		const projection = Bun.file(activeEntryPath(root, TEST_SESSION_ID, "ultragoal"));
 		const plan = Bun.file(path.join(sessionUltragoalDir(root, TEST_SESSION_ID), "goals.json"));

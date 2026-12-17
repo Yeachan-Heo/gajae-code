@@ -6306,15 +6306,17 @@ describe("fresh-audit publication and sharing", () => {
 				return rebuild(root, scope, options);
 			});
 			const ambiguous = shape === "unstamped";
+			// A failed snapshot rebuild now makes state clear report partial retirement.
+			const partial = { superseded: [], failed: [{ skill: "ralplan", kind: "close" }] };
 			const expected = ambiguous
 				? { superseded: [], failed: [{ skill: "ralplan", kind: "unconfirmed" }] }
-				: { superseded: [{ skill: "ralplan" }], failed: [] };
+				: { superseded: [], failed: [] };
 			let entries: FileEntry[];
 			try {
 				if (route === "SDK restart") {
 					const result = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
 					expect(result?.previousSessionId).toBe(sourceId);
-					expect(result).toMatchObject(expected);
+					expect(result).toMatchObject(partial);
 					entries = sessionManager.getActivePathEntriesCanonical();
 				} else entries = await reopen();
 			} finally {
@@ -6327,6 +6329,11 @@ describe("fresh-audit publication and sharing", () => {
 			const mode = Bun.file(modeStatePath(cwd, sourceId, "ralplan"));
 			const retiredMode = await mode.json();
 			expect(retiredMode.active).toBe(false);
+			const [pending] = await retirement.readRestartCleanupIntents(cwd, sourceId);
+			expect(pending).toMatchObject({ status: "pending", lastAttempt: { outcome: partial } });
+			await retirement.recoverRestartCleanup(cwd, pending.successorSessionId, { agentDir });
+			expect(await fsPromises.readFile(mode.name!, "utf8").then(JSON.parse)).toEqual(retiredMode);
+			expect(fs.existsSync(entryPath)).toBe(false);
 			const [intent] = await retirement.readRestartCleanupIntents(cwd, sourceId);
 			expect(intent).toMatchObject({ status: "complete", outcome: expected });
 			expect(
@@ -6336,7 +6343,7 @@ describe("fresh-audit publication and sharing", () => {
 						row.display &&
 						row.customType === retirement.FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
 				),
-			).toHaveLength(ambiguous ? 1 : 0);
+			).toHaveLength(1);
 
 			const visible = await readVisibleSkillActiveState(cwd, sourceId, { bypassCache: true });
 			expect(listActiveSkills(visible).some(row => row.skill === "ralplan")).toBe(ambiguous);
@@ -7697,6 +7704,103 @@ describe("fresh-audit publication and sharing", () => {
 				files.mockRestore();
 				receipt.mockRestore();
 				publication.mockRestore();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32").each(["barrier", "lost", "changed", "duplicate"] as const)(
+		"requires a durable explicit successor before retirement: %s",
+		async scenario => {
+			const cwd = ctx.sessionManager.getCwd();
+			const dir = path.join(cwd, "explicit");
+			const destination = SessionManager.explicitDestination(dir);
+			const manager = SessionManager.create(cwd, destination);
+			const { session } = await createLifecycleSession(cwd, ctx.session.settings, manager);
+			const sourceId = manager.getSessionId();
+			const active = activeEntryPath(cwd, sourceId, "ralplan");
+			try {
+				await session.prompt(request);
+				const source = session.sessionFile!;
+				const audit = await runFreshAudit(session);
+				const started = await runNativeRalplanCommand(["--session-id", sourceId, "Plan exports"], cwd);
+				expect(started.status, started.stderr).toBe(0);
+				const cut = vi
+					.spyOn(retirement, "completeRestartCleanup")
+					.mockRejectedValueOnce(new Error("cut after receipt"));
+				const open = fsPromises.open;
+				let synced = false;
+				const barrier = vi.spyOn(fsPromises, "open").mockImplementation(async (file, flags, mode) => {
+					const handle = await open(file, flags, mode);
+					const successor = session.sessionFile;
+					if (
+						successor &&
+						successor !== source &&
+						String(file) === path.dirname(successor) &&
+						fs.existsSync(successor) &&
+						fs.readFileSync(successor, "utf8").includes(FRESH_AUDIT_RESTART_MESSAGE_TYPE)
+					) {
+						const sync = handle.sync.bind(handle);
+						vi.spyOn(handle, "sync").mockImplementation(async () => {
+							synced = true;
+							if (scenario === "barrier") throw new Error("directory sync failed");
+							await sync();
+						});
+					}
+					return handle;
+				});
+				try {
+					const restart = sdkModule.restartFromAuditArtifact(session, audit.artifact);
+					if (scenario === "barrier") await expect(restart).rejects.toThrow(/unconfirmed/);
+					else await restart;
+					expect(cut).toHaveBeenCalledTimes(scenario === "barrier" ? 0 : 1);
+				} finally {
+					barrier.mockRestore();
+					cut.mockRestore();
+				}
+				const successor = session.sessionFile!;
+				const [intent] = await retirement.readRestartCleanupIntents(cwd, sourceId);
+				const receipt = path.join(
+					session.getSessionAgentDir(),
+					"fresh-audit-restart-seeds",
+					`${intent.seedId}.json`,
+				);
+				expect(fs.existsSync(receipt)).toBe(scenario !== "barrier");
+				expect(fs.existsSync(active)).toBe(true);
+				if (scenario === "barrier") {
+					expect(synced).toBe(true);
+					return;
+				}
+				const original = await fsPromises.readFile(successor, "utf8");
+				const rows = original.trimEnd().split("\n");
+				const seed = rows.find(row => JSON.parse(row).customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE);
+				if (!seed) throw new Error("missing persisted restart seed");
+				if (scenario === "lost") await fsPromises.rename(successor, `${successor}.held`);
+				else if (scenario === "duplicate") await fsPromises.appendFile(successor, `${seed}\n`);
+				else
+					await fsPromises.writeFile(
+						successor,
+						original.replace(seed, JSON.stringify({ ...JSON.parse(seed), content: "altered" })),
+					);
+				const reopened = await createLifecycleSession(
+					cwd,
+					session.settings,
+					await SessionManager.open(source, destination),
+				);
+				try {
+					await reopened.session.workflowGateToolRestoration;
+					expect(fs.existsSync(active)).toBe(true);
+					expect((await retirement.readRestartCleanupIntents(cwd, sourceId))[0]?.status).toBe("pending");
+					if (scenario === "lost") await fsPromises.rename(`${successor}.held`, successor);
+					else await fsPromises.writeFile(successor, original);
+					await reopened.session.prompt("Check recovery");
+					expect(fs.existsSync(active)).toBe(false);
+					expect(await fsPromises.readFile(successor, "utf8")).toBe(original);
+					expect(synced).toBe(true);
+				} finally {
+					await reopened.session.dispose();
+				}
+			} finally {
+				await session.dispose();
 			}
 		},
 	);

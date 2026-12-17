@@ -1,14 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import { flushDirectoryEntryPath } from "@gajae-code/natives";
 import { getBlobsDir } from "@gajae-code/utils";
 import { canonicalJson } from "../sdk/broker/canonical-json";
+import { buildStoredSessionEntries } from "../sdk/session-readonly/format";
+import { captureManagedFileNoFollowBounded, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import { BlobStore, parseBlobRef } from "../session/blob-store";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../session/internal/managed-session-storage";
-import type { CustomMessageEntry, SessionEntry } from "../session/session-manager";
+import type { CustomMessageEntry, FileEntry, SessionEntry, SessionPatchRecord } from "../session/session-manager";
 import { checkedRedactor, extractEveryUserRequest, FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "./evidence";
 
 const SEED_DIR = "fresh-audit-restart-seeds";
@@ -30,6 +34,7 @@ interface RestartSeedProvenance extends RestartSeedIdentity {
 	entry: RestartSeedEntryIdentity;
 	detailsSha256: string;
 	contentSha256: string;
+	successorFile?: string;
 	cleanupSha256?: string;
 }
 
@@ -138,16 +143,31 @@ function matchesReceipt(
 	);
 }
 
-/** A recovery without the transcript must still detect a changed receipt, including valid-looking hashes. */
+/** Bind the trusted transcript locator as well as the seed and captured workflows. */
 function cleanupProof(record: RestartSeedProvenance, intentDigest: string): string {
 	const { cleanupSha256: _, ...seed } = record;
 	return createHash("sha256").update(canonicalJson({ seed, intentDigest })).digest("hex");
 }
 
+/** An explicit file rewrite syncs the staged bytes, but its rename also needs a barrier. */
+async function syncSuccessorDirectory(sessionFile: string): Promise<void> {
+	const parent = path.dirname(sessionFile);
+	if (process.platform === "win32") {
+		if (!flushDirectoryEntryPath(parent).ok) throw new Error("Could not sync restart transcript directory.");
+		return;
+	}
+	const handle = await fsPromises.open(parent, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
 /**
  * Bind the runtime-written seed after its append and before the first model turn.
- * The user profile, not either session's workspace or transcript path, owns this
- * immutable receipt, so moving the successor does not change its authority.
+ * Seed provenance belongs to the trusted profile. Pending retirement additionally
+ * requires the seed at the recorded location; never take a path from the workspace intent.
  */
 export async function recordRestartSeedProvenance(
 	agentDir: string,
@@ -156,7 +176,7 @@ export async function recordRestartSeedProvenance(
 	entry: RestartSeedEntryIdentity,
 	content: string | (TextContent | ImageContent)[],
 	assertCanPublish?: () => void,
-	intentDigest?: string,
+	cleanup?: { intentDigest: string; sessionFile: string },
 ): Promise<void> {
 	if (!isSeedIdentity(details) || !successorSessionId || successorSessionId === details.sourceSessionId) {
 		throw new Error("Invalid restart seed identity.");
@@ -174,7 +194,11 @@ export async function recordRestartSeedProvenance(
 		detailsSha256: digestDetails(details),
 		contentSha256,
 	};
-	if (intentDigest) record.cleanupSha256 = cleanupProof(record, intentDigest);
+	if (cleanup) {
+		record.successorFile = path.resolve(cleanup.sessionFile);
+		record.cleanupSha256 = cleanupProof(record, cleanup.intentDigest);
+		await syncSuccessorDirectory(record.successorFile);
+	}
 	const bytes = Buffer.from(JSON.stringify(record));
 	if (bytes.byteLength > MAX_RECORD_BYTES) throw new Error("Restart seed provenance record is too large.");
 	const store = await openWritableReceiptStore(agentDir);
@@ -187,7 +211,7 @@ export async function recordRestartSeedProvenance(
 }
 
 async function openWritableReceiptStore(agentDir: string): Promise<ManagedSessionDescendantStore> {
-	await fs.promises.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	await fsPromises.mkdir(agentDir, { recursive: true, mode: 0o700 });
 	const root = managedDirectoryRoot(agentDir);
 	return new ManagedSessionDescendantStore(root, path.join(root.canonicalPath, SEED_DIR));
 }
@@ -232,6 +256,42 @@ export async function recordRestartCleanupSettlement(agentDir: string, seedId: s
 	}
 }
 
+function matchesSeedRow(record: RestartSeedProvenance, entry: SessionEntry, readBlob?: ReadSeedBlob): boolean {
+	return (
+		entry.type === "custom_message" &&
+		entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE &&
+		entry.attribution === "user" &&
+		entry.display === true &&
+		isSeedIdentity(entry.details) &&
+		record.entry.id === entry.id &&
+		record.entry.parentId === entry.parentId &&
+		record.entry.timestamp === entry.timestamp &&
+		record.detailsSha256 === digestDetails(entry.details) &&
+		record.contentSha256 === digestContent(entry.content, readBlob)
+	);
+}
+
+/** Only the verified profile receipt selects the file. Missing or ambiguous seeds leave cleanup pending. */
+function persistedSuccessorSeed(record: RestartSeedProvenance): boolean {
+	if (!record.successorFile || !path.isAbsolute(record.successorFile)) return false;
+	const { bytes } = captureManagedFileNoFollowBounded(record.successorFile, MANAGED_ARTIFACT_MAX_FILE_BYTES);
+	const records = Bun.JSONL.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Array<
+		FileEntry | SessionPatchRecord
+	>;
+	const entries = buildStoredSessionEntries<FileEntry>(records);
+	const header = entries[0];
+	if (header?.type !== "session" || header.id !== record.successorSessionId) return false;
+	let found = false;
+	for (let i = 1; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry.type === "session") return false;
+		if (entry.id !== record.entry.id) continue;
+		if (found || !matchesSeedRow(record, entry)) return false;
+		found = true;
+	}
+	return found;
+}
+
 /** A transcript row cannot authorize retirement, and a workspace status cannot authorize pruning. */
 export function committedRestartCleanup(
 	agentDir: string,
@@ -250,7 +310,9 @@ export function committedRestartCleanup(
 		return (
 			matchesReceipt(record, intent, intent.successorSessionId) &&
 			record.cleanupSha256 === cleanupProof(record, digest) &&
-			(settlementDigest === undefined || hasSettlementReceipt(store, seedId, settlementDigest))
+			(settlementDigest === undefined
+				? persistedSuccessorSeed(record)
+				: hasSettlementReceipt(store, seedId, settlementDigest))
 		);
 	} catch {
 		// Match seed admission: an unreadable or malformed receipt is not evidence.
@@ -353,15 +415,7 @@ export function verifyRestartSeeds(
 				const snapshot = store.readExpectedBounded(`${details.seedId}.json`, MAX_RECORD_BYTES);
 				if (!snapshot) continue;
 				const record = JSON.parse(snapshot.bytes.toString("utf8")) as Partial<RestartSeedProvenance> | null;
-				if (
-					matchesReceipt(record, details, sessionId) &&
-					record.entry?.id === entry.id &&
-					record.entry.parentId === entry.parentId &&
-					record.entry.timestamp === entry.timestamp &&
-					record.detailsSha256 === digestDetails(details) &&
-					typeof record.contentSha256 === "string" &&
-					record.contentSha256 === digestContent(entry.content, readBlob)
-				) {
+				if (matchesReceipt(record, details, sessionId) && matchesSeedRow(record, entry, readBlob)) {
 					trusted.add(entry.id);
 				}
 			} catch {

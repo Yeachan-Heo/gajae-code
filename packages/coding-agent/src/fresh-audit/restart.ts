@@ -734,7 +734,7 @@ async function restartFromAuditExclusive(
 							// The receipt store can await setup after branch verification. Recheck immediately before publishing.
 							branch.assertUnchanged();
 						},
-						cleanupDigest,
+						cleanupDigest ? { intentDigest: cleanupDigest, sessionFile: successor.sessionFile } : undefined,
 					);
 					assertStillSuccessor();
 					seeded = {

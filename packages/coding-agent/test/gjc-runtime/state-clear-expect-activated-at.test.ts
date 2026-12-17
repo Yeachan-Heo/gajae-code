@@ -56,6 +56,7 @@ import {
 	readVisibleSkillActiveState,
 	type SkillActiveEntry,
 } from "../../src/skill-state/active-state";
+import { writeRestartCleanupSeed } from "../helpers/restart-cleanup-seed";
 
 const SESSION_ID = "expect-activated-at-session";
 
@@ -116,15 +117,13 @@ async function prepareCommittedRetirement(cwd: string) {
 	const activatedAt = await startRalplan(cwd);
 	const { intent } = await prepareRetirement(cwd, "artifact://1");
 	const agentDir = path.join(cwd, "profile");
-	await recordRestartSeedProvenance(
-		agentDir,
-		intent,
-		intent.successorSessionId,
-		{ id: "restart-seed", parentId: null, timestamp: intent.createdAt },
-		"Resume the chart export",
-		undefined,
-		restartCleanupDigest(cwd, intent),
-	);
+	const entry = { id: "restart-seed", parentId: null, timestamp: intent.createdAt };
+	const content = "Resume the chart export";
+	const sessionFile = await writeRestartCleanupSeed(cwd, intent, entry, content);
+	await recordRestartSeedProvenance(agentDir, intent, intent.successorSessionId, entry, content, undefined, {
+		intentDigest: restartCleanupDigest(cwd, intent),
+		sessionFile,
+	});
 	return {
 		intent,
 		agentDir,
@@ -581,7 +580,9 @@ describe("gjc state clear --expect-activated-at", () => {
 			if (!Array.isArray(target) || !target[0]?.stateSha256) throw new Error("expected a coherent Ralplan target");
 			const sync = spyOn(activeStateModule, "syncSkillActiveState").mockResolvedValue(undefined);
 			try {
-				expect((await clear(cwd, activatedAt, target[0].stateSha256)).status).toBe(0);
+				const partial = await clear(cwd, activatedAt, target[0].stateSha256);
+				expect(partial.status).toBe(1);
+				expect(partial.stderr).toContain("active workflow entry for ralplan remains after clear");
 			} finally {
 				sync.mockRestore();
 			}
@@ -800,7 +801,8 @@ describe("visible authority after retirement", () => {
 			);
 			try {
 				const cleared = await clear(cwd, activatedAt, stateSha256);
-				expect(cleared.status, cleared.stderr).toBe(0);
+				expect(cleared.status).toBe(1);
+				expect(cleared.stderr).toContain("interrupted after active entry removal");
 				expect(rebuild).toHaveBeenCalledTimes(1);
 			} finally {
 				rebuild.mockRestore();
