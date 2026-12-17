@@ -65,7 +65,7 @@ function harness(objective: string) {
 	} as unknown as AgentSession;
 	const controller = new GoalModeController({
 		session,
-		sessionManager: {} as SessionManager,
+		sessionManager: { getSessionId: () => "session-current" } as unknown as SessionManager,
 		modeGate: new ModeGate(),
 		get planModeActive() {
 			return false;
