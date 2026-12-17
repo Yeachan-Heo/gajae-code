@@ -298,6 +298,49 @@ describe("hosted tool registration and control", () => {
 		}
 	});
 
+	test("Router spawn rejects pre-dispatch abort and cleans up the admitted exact child", async () => {
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const aborts: { sessionId: string; commandId: string; turnId: string }[] = [];
+		const closes: string[] = [];
+		const admitted = Promise.withResolvers<unknown>();
+		let spawns = 0;
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {},
+			spawn() {
+				spawns++;
+				return admitted.promise;
+			},
+			childAuthority: forbidden,
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			async abortSeed(input: { sessionId: string; commandId: string; turnId: string }) {
+				aborts.push(input);
+				return { ok: true, result: { status: "cancelled" } };
+			},
+			async closeChild(sessionId: string) {
+				closes.push(sessionId);
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const authority = new RouterSubsessionParentAuthority(parent, router, "/workspace");
+		const pre = new AbortController();
+		pre.abort();
+		await expect(authority.spawn(seed, pre.signal)).rejects.toMatchObject({ code: "aborted" });
+		expect(spawns).toBe(0);
+		const controller = new AbortController();
+		const pending = authority.spawn(seed, controller.signal);
+		expect(spawns).toBe(1);
+		controller.abort();
+		admitted.resolve({ ok: true, result: { sessionId: "admitted", seed: initialTurn } });
+		await expect(pending).rejects.toMatchObject({ code: "aborted" });
+		expect(aborts).toEqual([{ sessionId: "admitted", commandId: initialTurn.commandId, turnId: initialTurn.turnId }]);
+		expect(closes).toEqual(["admitted"]);
+	});
+
 	test.each(["uncertain", "throw"] as const)("coalesces close and retries after %s", async outcome => {
 		const fixture = childFixture("retry-close");
 		const first = Promise.withResolvers<"closed" | "uncertain">();
@@ -479,6 +522,47 @@ describe("hosted tool registration and control", () => {
 			expect(result.content).toEqual([{ type: "text", text: JSON.stringify(result.details) }]);
 			await service.dispose();
 		}
+	});
+
+	test("aborted spawn rejects before dispatch and cleans up an admitted child before returning aborted", async () => {
+		const pre = new AbortController();
+		pre.abort();
+		let dispatches = 0;
+		const fixture = childFixture("aborted");
+		const service = new SubsessionService({
+			spawn: async () => {
+				dispatches++;
+				return fixture.child;
+			},
+		});
+		const tool = new SubsessionTool(() => service);
+		const rejected = await tool.execute("pre-aborted", { action: "spawn", prompt: "start" }, pre.signal);
+		expect(rejected.isError).toBe(true);
+		expect(rejected.details?.error).toMatchObject({ code: "aborted" });
+		expect(dispatches).toBe(0);
+		expect(fixture.closes).toBe(0);
+
+		const controller = new AbortController();
+		const admitted = Promise.withResolvers<SubsessionChild>();
+		const slower = new SubsessionService({
+			spawn: async () => await admitted.promise,
+		});
+		const pending = new SubsessionTool(() => slower).execute(
+			"aborted-admission",
+			{ action: "spawn", prompt: "start" },
+			controller.signal,
+		);
+		await Bun.sleep(0);
+		controller.abort();
+		admitted.resolve(fixture.child);
+		const aborted = await pending;
+		expect(aborted.isError).toBe(true);
+		expect(aborted.details?.error).toMatchObject({ code: "aborted" });
+		expect(fixture.cancellations).toEqual([fixture.child.initialTurn]);
+		expect(fixture.closes).toBe(1);
+		expect(slower.list().children).toEqual([]);
+		await service.dispose();
+		await slower.dispose();
 	});
 
 	test("exact receipts, retries, timeout and scoped cancellation use only the current parent", async () => {

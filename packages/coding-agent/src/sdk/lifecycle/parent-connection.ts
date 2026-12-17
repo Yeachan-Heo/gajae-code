@@ -95,10 +95,28 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 	}
 
 	/** Uses the enrolled socket; never opens an ambient, short-lived lifecycle connection. */
-	async spawn(input: { task: string; cwd: string }, idempotencyKey: string, timeoutMs: number): Promise<unknown> {
+	async spawn(
+		input: { task: string; cwd: string },
+		idempotencyKey: string,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<unknown> {
+		if (signal?.aborted) throw new Error("Parent spawn was aborted before dispatch.");
 		await this.connect();
 		this.assertCurrent();
-		return await this.#client!.global("subsession.spawn", input, { idempotencyKey, timeoutMs, connectedOnly: true });
+		if (signal?.aborted) throw new Error("Parent spawn was aborted before dispatch.");
+		return await this.#client!.global("subsession.spawn", input, {
+			idempotencyKey,
+			timeoutMs,
+			connectedOnly: true,
+			...(signal
+				? {
+						beforeDispatch: () => {
+							if (signal.aborted) throw new Error("Parent spawn was aborted before dispatch.");
+						},
+					}
+				: {}),
+		});
 	}
 
 	async abortSeed(input: { sessionId: string; commandId: string; turnId: string }): Promise<unknown> {

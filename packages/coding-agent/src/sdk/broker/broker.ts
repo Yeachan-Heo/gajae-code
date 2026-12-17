@@ -3338,12 +3338,18 @@ export class Broker {
 							"launch",
 							async () =>
 								(
-									await store.persistTransition(lifecycleIdentity, {
-										claimId: current.claimId,
-										from: "prepared",
-										to: "substrate_starting",
-										childId: prep.childId,
-									})
+									await store.persistTransition(
+										lifecycleIdentity,
+										{
+											claimId: current.claimId,
+											from: "prepared",
+											to: "substrate_starting",
+											childId: prep.childId,
+										},
+										admission.parent
+											? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
+											: undefined,
+									)
 								).claim,
 						);
 					} catch (caught) {
@@ -3354,12 +3360,18 @@ export class Broker {
 					}
 				} else {
 					current = (
-						await store.persistTransition(lifecycleIdentity, {
-							claimId: current.claimId,
-							from: "prepared",
-							to: "substrate_starting",
-							childId: prep.childId,
-						})
+						await store.persistTransition(
+							lifecycleIdentity,
+							{
+								claimId: current.claimId,
+								from: "prepared",
+								to: "substrate_starting",
+								childId: prep.childId,
+							},
+							admission.parent
+								? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
+								: undefined,
+						)
 					).claim;
 				}
 				inFlight.phase = current.state;

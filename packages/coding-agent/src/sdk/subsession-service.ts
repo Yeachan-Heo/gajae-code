@@ -73,13 +73,22 @@ export interface SubsessionParentAuthority {
 	 * The Broker must durably deduplicate requestKey, commit lineage before seed
 	 * delivery, enforce the root host budget, and install inherited policy/auth
 	 * before running the seed. Transport uncertainty must never relaunch a child.
+	 * An aborted call must not dispatch; if cancellation arrives after admission,
+	 * the exact seed is cancelled and the exact child is closed before rejecting.
 	 */
-	spawn(input: SubsessionSpawnInput): Promise<SubsessionChild>;
+	spawn(input: SubsessionSpawnInput, signal?: AbortSignal): Promise<SubsessionChild>;
 }
 
 export class SubsessionError extends Error {
 	constructor(
-		readonly code: "invalid_input" | "not_owned" | "idempotency_conflict" | "capacity" | "closed" | "unavailable",
+		readonly code:
+			| "invalid_input"
+			| "not_owned"
+			| "idempotency_conflict"
+			| "capacity"
+			| "closed"
+			| "unavailable"
+			| "aborted",
 		message: string,
 	) {
 		super(message);
@@ -162,12 +171,17 @@ export class SubsessionService {
 			options.sessionManager?.getSessionFile() !== undefined || options.allowPersistedChildren === true;
 	}
 
-	spawn(input: SubsessionSpawnInput): Promise<SubsessionReceipt> {
+	spawn(input: SubsessionSpawnInput, signal?: AbortSignal): Promise<SubsessionReceipt> {
 		this.#assertOpen();
 		if (!this.#mayPersistChildren) {
 			throw new SubsessionError(
 				"unavailable",
 				"This parent does not save its session. Hosted children save transcripts and remain discoverable. Restart with --allow-persisted-children to explicitly consent, or use a saved parent session.",
+			);
+		}
+		if (signal?.aborted) {
+			return Promise.reject(
+				new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched."),
 			);
 		}
 		const request: SubsessionSpawnInput = {
@@ -193,9 +207,31 @@ export class SubsessionService {
 		const result = Promise.resolve().then(async () => {
 			const admission = this.#jobs?.manager.reserveCapacity();
 			try {
+				if (signal?.aborted)
+					throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
 				await this.#connection.connect();
 				this.#connection.assertCurrent();
-				const child = await this.#authority.spawn(request);
+				if (signal?.aborted)
+					throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
+				const child = await this.#authority.spawn(request, signal);
+				if (signal?.aborted) {
+					// Admission may have committed lineage and the seed before cancellation
+					// was observed. Cancel only that exact seed, then close the exact child.
+					try {
+						await child.cancelTurn(copyTurn(child.initialTurn));
+					} catch {
+						// Best-effort exact seed cancellation; the exact child is still closed.
+					}
+					try {
+						await child.close();
+					} catch {
+						// The aborted result stays terminal even if close cannot be confirmed.
+					}
+					throw new SubsessionError(
+						"aborted",
+						"The spawn was aborted after admission; the exact seed was cancelled and the child was closed.",
+					);
+				}
 				let record: ChildRecord;
 				try {
 					const initialTurn = copyTurn(child.initialTurn);
