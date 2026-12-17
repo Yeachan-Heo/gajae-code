@@ -18,6 +18,7 @@ import {
 	cleanupRetainedAgentTransaction,
 	removeAgentTransactionMarker,
 	restoreRetainedAgentPredecessor,
+	withAgentTransactionLock,
 	writeAgentTransactionMarker,
 } from "./agent-transaction";
 import { copyExtendedAttributes } from "./fs-metadata";
@@ -403,32 +404,36 @@ export async function executeActions(
 		}
 		try {
 			if (reconcileDirectory) {
-				if (action.type !== "agent" || !action.destination) {
+				const destination = action.destination;
+				const agent = action.agent;
+				if (action.type !== "agent" || !destination || !agent) {
 					out.push(action);
 					continue;
 				}
-				await ensureAgentDestinationDirectoryNoFollow(action.destination, options?.project ?? false);
-				if (action.agent?.recoverRetained) {
-					await restoreRetainedAgentPredecessor(
-						action.destination,
-						action.agent.expectedContent ?? action.agent.content,
-						action.agent.recoverRetained,
-					);
-				}
-				if (action.agent?.cleanupRetained) {
-					await cleanupRetainedAgentTransaction(action.destination);
-				}
-				if (action.agent?.syncDirectory && process.platform !== "win32") {
-					const directory = await fs.open(
-						path.dirname(action.destination),
-						fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
-					);
-					try {
-						await directory.sync();
-					} finally {
-						await directory.close();
+				await ensureAgentDestinationDirectoryNoFollow(destination, options?.project ?? false);
+				await withAgentTransactionLock(destination, async () => {
+					if (agent.recoverRetained) {
+						await restoreRetainedAgentPredecessor(
+							destination,
+							agent.expectedContent ?? agent.content,
+							agent.recoverRetained,
+						);
 					}
-				}
+					if (agent.cleanupRetained) {
+						await cleanupRetainedAgentTransaction(destination);
+					}
+					if (agent.syncDirectory && process.platform !== "win32") {
+						const directory = await fs.open(
+							path.dirname(destination),
+							fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
+						);
+						try {
+							await directory.sync();
+						} finally {
+							await directory.close();
+						}
+					}
+				});
 				out.push(action);
 				continue;
 			}
@@ -462,24 +467,28 @@ export async function executeActions(
 				await writeHookModuleNoFollow(action.destination, action.hook.content, action.operation === "create");
 				out.push(action);
 			} else if (action.type === "agent" && action.agent && action.destination) {
-				await ensureAgentDestinationDirectoryNoFollow(action.destination, options?.project ?? false);
-				if (action.agent.recoverRetained) {
-					await restoreRetainedAgentPredecessor(
-						action.destination,
-						action.agent.expectedContent ?? action.agent.content,
-						action.agent.recoverRetained,
+				const destination = action.destination;
+				const agent = action.agent;
+				await ensureAgentDestinationDirectoryNoFollow(destination, options?.project ?? false);
+				await withAgentTransactionLock(destination, async () => {
+					if (agent.recoverRetained) {
+						await restoreRetainedAgentPredecessor(
+							destination,
+							agent.expectedContent ?? agent.content,
+							agent.recoverRetained,
+						);
+					}
+					if (agent.cleanupRetained) {
+						await cleanupRetainedAgentTransaction(destination);
+					}
+					await writeAgentFileNoFollow(
+						destination,
+						agent.content,
+						options?.project ?? false,
+						action.operation === "create",
+						agent.expectedContent,
 					);
-				}
-				if (action.agent.cleanupRetained) {
-					await cleanupRetainedAgentTransaction(action.destination);
-				}
-				await writeAgentFileNoFollow(
-					action.destination,
-					action.agent.content,
-					options?.project ?? false,
-					action.operation === "create",
-					action.agent.expectedContent,
-				);
+				});
 				out.push(action);
 			} else if (action.type === "command" && action.command && action.destination && action.name) {
 				await writeCommandFileNoFollow(

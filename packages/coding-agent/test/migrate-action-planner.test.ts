@@ -5,6 +5,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { withFileLock } from "../src/config/file-lock";
 import { planMigration } from "../src/migrate/action-planner";
 import { agentTransactionMarkerPath, writeAgentTransactionMarker } from "../src/migrate/agent-transaction";
 import { executeActions } from "../src/migrate/executor";
@@ -146,6 +147,8 @@ async function moveDestinationToRetainedPredecessor(destination: string): Promis
 	return { predecessorPath, oldStat, oldContent };
 }
 
+const TEST_STAGED_UUID = "00000000-0000-4000-8000-000000000001";
+
 async function writeRetainedTransactionMarker(
 	destination: string,
 	oldStat: { dev: bigint; ino: bigint },
@@ -161,7 +164,7 @@ async function writeRetainedTransactionMarker(
 		sourceDev: "111",
 		sourceIno: "222",
 		sourceSha256: testSha256(newContent),
-		stagedName: `${path.basename(destination)}.tmp-simulated`,
+		stagedName: `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`,
 	});
 }
 
@@ -1497,6 +1500,177 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"forged marker in a shared sticky directory cannot unlink a sibling agent",
+		async () => {
+			const targetContent = "---\nname: executor\n---\nTarget prompt";
+			const victimContent = "---\nname: victim\n---\nVictim prompt";
+			await writeDestAgentContent("claude-code-executor", targetContent);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const victimName = `claude-code-executor.md.tmp-${TEST_STAGED_UUID}`;
+			const victimPath = path.join(dest.agentsDir, victimName);
+			await fs.writeFile(victimPath, victimContent, "utf-8");
+			const [destinationStat, victimStat] = await Promise.all([
+				fs.lstat(destination, { bigint: true }),
+				fs.lstat(victimPath, { bigint: true }),
+			]);
+			await writeAgentTransactionMarker(destination, {
+				version: 1,
+				destination: path.basename(destination),
+				destinationDev: destinationStat.dev.toString(),
+				destinationIno: destinationStat.ino.toString(),
+				destinationSha256: testSha256(targetContent),
+				sourceDev: victimStat.dev.toString(),
+				sourceIno: victimStat.ino.toString(),
+				sourceSha256: testSha256(victimContent),
+				stagedName: victimName,
+			});
+			await fs.chmod(dest.agentsDir, 0o1777);
+			try {
+				const [executed] = await executeActions(
+					[
+						{
+							source: "claude-code",
+							type: "agent",
+							operation: "skip",
+							status: "skipped_exists",
+							destination,
+							agent: { content: targetContent, cleanupRetained: true },
+						},
+					],
+					{ project: true },
+				);
+				expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(await fs.readFile(victimPath, "utf-8")).toBe(victimContent);
+				expect(await fs.readFile(destination, "utf-8")).toBe(targetContent);
+				expect(
+					await fs.access(agentTransactionMarkerPath(destination)).then(
+						() => true,
+						() => false,
+					),
+				).toBe(true);
+			} finally {
+				await fs.chmod(dest.agentsDir, 0o700);
+			}
+		},
+	);
+
+	test("marker stagedName outside the destination temporary namespace cannot target a sibling agent", async () => {
+		const targetContent = "---\nname: executor\n---\nTarget prompt";
+		const victimContent = "---\nname: victim\n---\nVictim prompt";
+		await writeDestAgentContent("claude-code-executor", targetContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const victimPath = path.join(dest.agentsDir, "victim.md");
+		await fs.writeFile(victimPath, victimContent, "utf-8");
+		const [destinationStat, victimStat] = await Promise.all([
+			fs.lstat(destination, { bigint: true }),
+			fs.lstat(victimPath, { bigint: true }),
+		]);
+		await writeAgentTransactionMarker(destination, {
+			version: 1,
+			destination: path.basename(destination),
+			destinationDev: destinationStat.dev.toString(),
+			destinationIno: destinationStat.ino.toString(),
+			destinationSha256: testSha256(targetContent),
+			sourceDev: victimStat.dev.toString(),
+			sourceIno: victimStat.ino.toString(),
+			sourceSha256: testSha256(victimContent),
+			stagedName: "victim.md",
+		});
+		const [executed] = await executeActions(
+			[
+				{
+					source: "claude-code",
+					type: "agent",
+					operation: "skip",
+					status: "skipped_exists",
+					destination,
+					agent: { content: targetContent, cleanupRetained: true },
+				},
+			],
+			{ project: true },
+		);
+		expect(executed.status).toBe("skipped_exists");
+		expect(await fs.readFile(victimPath, "utf-8")).toBe(victimContent);
+		expect((await fs.readdir(dest.agentsDir)).sort()).toEqual(["claude-code-executor.md", "victim.md"]);
+	});
+
+	test("retry reconciles the POSIX PID-bearing retained predecessor before deleting the marker", async () => {
+		const oldContent = "---\nname: executor\n---\nOld prompt";
+		const newContent = "---\nname: claude-code-executor\n---\nOld prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const oldStat = await fs.lstat(destination, { bigint: true });
+		const stagedName = `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`;
+		const stagedPath = path.join(dest.agentsDir, stagedName);
+		await fs.writeFile(stagedPath, newContent, "utf-8");
+		const sourceStat = await fs.lstat(stagedPath, { bigint: true });
+		await fs.rm(stagedPath);
+		const pidAlias = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-source-${hexU64(sourceStat.dev)}-${hexU64(sourceStat.ino)}-${process.pid}`,
+		);
+		await fs.rename(destination, pidAlias);
+		await fs.writeFile(destination, newContent, "utf-8");
+		await writeAgentTransactionMarker(destination, {
+			version: 1,
+			destination: path.basename(destination),
+			destinationDev: oldStat.dev.toString(),
+			destinationIno: oldStat.ino.toString(),
+			destinationSha256: testSha256(oldContent),
+			sourceDev: sourceStat.dev.toString(),
+			sourceIno: sourceStat.ino.toString(),
+			sourceSha256: testSha256(newContent),
+			stagedName,
+		});
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+	});
+
+	test("completed marker cleanup waits for a live destination transaction lock", async () => {
+		const oldContent = "---\nname: executor\n---\nOld prompt";
+		const newContent = "---\nname: claude-code-executor\n---\nOld prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, newContent);
+		await fs.writeFile(destination, newContent, "utf-8");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		const acquired = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const holder = withFileLock(destination, async () => {
+			acquired.resolve();
+			await release.promise;
+		});
+		await acquired.promise;
+		const execution = executeActions(planned.actions, { project: true });
+		let settled = false;
+		const completed = execution.then(result => {
+			settled = true;
+			return result;
+		});
+		await Bun.sleep(150);
+		expect(settled).toBe(false);
+		expect(await fs.readdir(dest.agentsDir)).toContain(path.basename(moved.predecessorPath));
+		release.resolve();
+		await holder;
+		expect((await completed)[0].status).toBe("skipped_exists");
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+	});
+
 	test("interrupted marker write leaves no invalid marker and retry succeeds", async () => {
 		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
 		await writeDestAgentContent("claude-code-executor", oldContent);
@@ -1741,7 +1915,7 @@ describe("executeActions — project agent recovery safety", () => {
 				sourceDev: "111",
 				sourceIno: "222",
 				sourceSha256: testSha256(newContent),
-				stagedName: `${path.basename(destination)}.tmp-simulated`,
+				stagedName: `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`,
 			});
 			const markerPath = agentTransactionMarkerPath(destination);
 

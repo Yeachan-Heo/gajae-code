@@ -13,6 +13,7 @@ import type { BigIntStats, Dirent } from "node:fs";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { withFileLock } from "../config/file-lock";
 
 export interface AgentTransactionMarker {
 	version: 1;
@@ -48,6 +49,8 @@ export class MalformedAgentTransactionMarkerError extends Error {
 const MARKER_PREFIX = ".gjc-migrate-agent-transaction-";
 const LEGACY_PREDECESSOR_PATTERN = /^\.gjc-exact-replace-destination-([0-9a-f]+)-([0-9a-f]+)$/;
 const UINT64_MASK = (1n << 64n) - 1n;
+const STAGED_NAME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const AGENT_TRANSACTION_LOCK_OPTIONS = { staleMs: 60_000, retries: 600, retryDelayMs: 50 } as const;
 
 function isEnoent(error: unknown): boolean {
 	return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -59,6 +62,31 @@ function sha256(content: string): string {
 
 function toHexU64(value: bigint): string {
 	return (value & UINT64_MASK).toString(16);
+}
+
+export async function withAgentTransactionLock<T>(destination: string, fn: () => Promise<T>): Promise<T> {
+	return withFileLock(path.resolve(destination), fn, AGENT_TRANSACTION_LOCK_OPTIONS);
+}
+
+async function assertSafeAgentTransactionDirectory(destination: string): Promise<void> {
+	const directory = path.dirname(destination);
+	const stat = await fs.lstat(directory, { bigint: true });
+	if (!stat.isDirectory() || stat.isSymbolicLink()) {
+		throw new Error("agent transaction directory is not a real directory");
+	}
+	if (process.platform !== "win32" && typeof process.getuid === "function") {
+		if (stat.uid !== BigInt(process.getuid())) {
+			throw new Error("agent transaction directory is not owned by the current user");
+		}
+		if ((stat.mode & 0o1002n) !== 0n) {
+			throw new Error("agent transaction directory is shared writable; refusing marker-driven cleanup");
+		}
+	}
+}
+
+function stagedNameMatchesDestination(destination: string, stagedName: string): boolean {
+	const prefix = `${destination}.tmp-`;
+	return stagedName.startsWith(prefix) && STAGED_NAME_UUID.test(stagedName.slice(prefix.length));
 }
 
 function destinationKey(destination: string): string {
@@ -128,6 +156,13 @@ export async function readAgentTransactionMarker(markerPath: string): Promise<Ag
 	if (!markerStat.isFile() || markerStat.isSymbolicLink()) {
 		throw new Error("retained agent transaction marker is not a regular file");
 	}
+	if (
+		process.platform !== "win32" &&
+		typeof process.getuid === "function" &&
+		markerStat.uid !== BigInt(process.getuid())
+	) {
+		throw new Error("retained agent transaction marker is not owned by the current user");
+	}
 	let content: string;
 	try {
 		content = await fs.readFile(markerPath, "utf-8");
@@ -148,16 +183,23 @@ export async function readAgentTransactionMarker(markerPath: string): Promise<Ag
 	if (record.version !== 1) {
 		throw new MalformedAgentTransactionMarkerError("retained agent transaction marker has an unsupported version");
 	}
+	const destination = requireComponentField(record, "destination");
+	const stagedName = requireComponentField(record, "stagedName");
+	if (!stagedNameMatchesDestination(destination, stagedName)) {
+		throw new MalformedAgentTransactionMarkerError(
+			"retained agent transaction marker has a stagedName outside the destination temporary namespace",
+		);
+	}
 	return {
 		version: 1,
-		destination: requireComponentField(record, "destination"),
+		destination,
 		destinationDev: requireDecimalField(record, "destinationDev"),
 		destinationIno: requireDecimalField(record, "destinationIno"),
 		destinationSha256: requireSha256Field(record, "destinationSha256"),
 		sourceDev: requireDecimalField(record, "sourceDev"),
 		sourceIno: requireDecimalField(record, "sourceIno"),
 		sourceSha256: requireSha256Field(record, "sourceSha256"),
-		stagedName: requireComponentField(record, "stagedName"),
+		stagedName,
 	};
 }
 
@@ -229,6 +271,28 @@ async function removeVerifiedRetainedFile(
 	await fs.rm(file, { force: true });
 }
 
+async function removeVerifiedRetainedFileMatching(
+	file: string,
+	expected: readonly { dev: bigint; ino: bigint; sha256: string }[],
+): Promise<void> {
+	let stat: BigIntStats;
+	try {
+		stat = await fs.lstat(file, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	if (!stat.isFile() || stat.isSymbolicLink()) {
+		throw new Error("retained agent transaction residue is not a regular file");
+	}
+	const content = await fs.readFile(file, "utf-8");
+	const actualSha = sha256(content);
+	if (!expected.some(match => stat.dev === match.dev && stat.ino === match.ino && actualSha === match.sha256)) {
+		throw new Error("refusing to remove a retained transaction file with an unexpected identity");
+	}
+	await fs.rm(file, { force: true });
+}
+
 function markerDestinationNameMatches(marker: AgentTransactionMarker, destination: string): boolean {
 	const actual = path.basename(destination);
 	return process.platform === "win32"
@@ -236,7 +300,53 @@ function markerDestinationNameMatches(marker: AgentTransactionMarker, destinatio
 		: actual === marker.destination;
 }
 
+/**
+ * Reconcile native retained residue that includes a process id in its name.
+ * POSIX exact replacement keeps the exchanged predecessor at
+ * `.gjc-exact-replace-source-<sourceDev>-<sourceIno>-<pid>` and its
+ * exact-unlink cleanup uses process-scoped quarantine names. Each match is
+ * identity- and content-verified against the marker before removal.
+ */
+async function cleanupNativePidRetainedResidue(dir: string, marker: AgentTransactionMarker): Promise<void> {
+	const entries = await fs.readdir(dir, { withFileTypes: true });
+	const sourceDev = BigInt(marker.sourceDev);
+	const sourceIno = BigInt(marker.sourceIno);
+	const destinationDev = BigInt(marker.destinationDev);
+	const destinationIno = BigInt(marker.destinationIno);
+	const sourceIdentity = { dev: sourceDev, ino: sourceIno, sha256: marker.sourceSha256 };
+	const destinationIdentity = {
+		dev: destinationDev,
+		ino: destinationIno,
+		sha256: marker.destinationSha256,
+	};
+	const sourcePrefix = `.gjc-exact-replace-source-${toHexU64(sourceDev)}-${toHexU64(sourceIno)}-`;
+	const sourceCleanupPrefix = `.gjc-exact-replace-source-cleanup-${toHexU64(sourceIno)}-`;
+	const destinationQuarantinePrefix = `.gjc-exact-replace-destination-${toHexU64(destinationIno)}-`;
+	for (const entry of entries) {
+		const name = entry.name;
+		let prefix: string | undefined;
+		let identities: readonly { dev: bigint; ino: bigint; sha256: string }[] | undefined;
+		if (name.startsWith(sourcePrefix)) {
+			prefix = sourcePrefix;
+			// Before exchange this alias holds the source; after exchange it holds the
+			// superseded destination that was swapped into the private name.
+			identities = [sourceIdentity, destinationIdentity];
+		} else if (name.startsWith(sourceCleanupPrefix)) {
+			prefix = sourceCleanupPrefix;
+			identities = [sourceIdentity];
+		} else if (name.startsWith(destinationQuarantinePrefix)) {
+			prefix = destinationQuarantinePrefix;
+			identities = [destinationIdentity];
+		}
+		if (!prefix || !identities) continue;
+		const suffix = name.slice(prefix.length);
+		if (!/^[1-9][0-9]*$/.test(suffix)) continue;
+		await removeVerifiedRetainedFileMatching(path.join(dir, name), identities);
+	}
+}
+
 async function cleanupMarkerResidue(destination: string, marker: AgentTransactionMarker): Promise<void> {
+	await assertSafeAgentTransactionDirectory(destination);
 	const dir = path.dirname(destination);
 	await removeVerifiedRetainedFile(
 		nativeRetainedPredecessorPath(destination, marker.destinationDev, marker.destinationIno),
@@ -256,6 +366,7 @@ async function cleanupMarkerResidue(destination: string, marker: AgentTransactio
 		BigInt(marker.sourceIno),
 		marker.sourceSha256,
 	);
+	await cleanupNativePidRetainedResidue(dir, marker);
 }
 
 /**
@@ -352,6 +463,7 @@ export async function restoreRetainedAgentPredecessor(
 	expectedContent: string,
 	recovery: RetainedAgentRecovery,
 ): Promise<void> {
+	await assertSafeAgentTransactionDirectory(destination);
 	const expectedSha = sha256(expectedContent);
 	let marker: AgentTransactionMarker | undefined;
 	if (recovery.markerPath) {
@@ -435,12 +547,14 @@ export async function cleanupRetainedAgentTransaction(destination: string): Prom
 		marker = await readAgentTransactionMarker(markerPath);
 	} catch (error) {
 		if (error instanceof MalformedAgentTransactionMarkerError) {
+			await assertSafeAgentTransactionDirectory(destination);
 			await removeMalformedAgentTransactionMarker(markerPath);
 			return true;
 		}
 		throw error;
 	}
 	if (!marker) return false;
+	await assertSafeAgentTransactionDirectory(destination);
 	if (!markerDestinationNameMatches(marker, destination)) {
 		throw new Error("retained agent transaction marker belongs to a different destination");
 	}
