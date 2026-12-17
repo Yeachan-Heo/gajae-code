@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@gajae-code/tui";
-import { formatDuration, formatNumber, sanitizeText } from "@gajae-code/utils";
+import { formatDuration, formatNumber, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
 import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
@@ -44,6 +44,9 @@ type HubRow = {
 };
 function hostedKey(child: HostedRow) {
 	return `GJC:${"handle" in child ? child.handle : child.sessionId}`;
+}
+function singleLine(text: string): string {
+	return sanitizeDisplayLine(text).replace(/\t/g, " ");
 }
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -178,6 +181,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#selectedKey?.startsWith("GJC:")) {
 			const child = this.#child();
 			if (!child || !("handle" in child) || child.hostState !== "open" || !this.#detail) return undefined;
+			if (!this.#detail.loaded || this.#detail.turnState === "Unavailable") return undefined;
 			return this.#detail.running ? "steer" : "prompt";
 		}
 		return this.#task()?.status === "active" && this.#intervene ? "steer" : undefined;
@@ -185,7 +189,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	get composerLabel(): string {
 		if (this.#recipient) {
 			const { target } = this.#recipient;
-			const name = target.label || target.sessionId;
+			const name = singleLine(target.label || target.sessionId);
 			return this.#recipient.running ? `Steer ${name} · GJC` : `Prompt ${name} · GJC · idle`;
 		}
 		const task = this.#task();
@@ -417,13 +421,20 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return this.#hosted?.().find(row => hostedKey(row) === this.#selectedKey);
 	}
 	#assertRecipient(detail: HostedFocus) {
-		if (this.#disposed || this.#detail !== detail || this.#child()?.hostState !== "open" || !detail.running)
+		if (
+			this.#disposed ||
+			this.#detail !== detail ||
+			this.#child()?.hostState !== "open" ||
+			!detail.loaded ||
+			!detail.running
+		)
 			throw new Error("Child or run unavailable; draft retained.");
 		detail.service.assertFocus(detail.target);
 	}
 	#assertPromptable(detail: HostedFocus) {
 		if (this.#disposed || this.#detail !== detail || this.#child()?.hostState !== "open")
 			throw new Error("Host closed or attachment unavailable; draft retained.");
+		if (!detail.idle) throw new Error("Target is not confirmed idle; draft retained.");
 		detail.service.assertFocus(detail.target);
 	}
 	#unavailableReason(): string {
@@ -438,6 +449,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (!this.#detail) return "Transcript attachment is not ready; draft retained.";
 			if (this.#detail.status === "Child attachment or run unavailable")
 				return "Lost child attachment; draft retained.";
+			if (!this.#detail.loaded) return "Waiting for target state; draft retained.";
+			if (this.#detail.turnState === "Unavailable") return "Target state unavailable; draft retained.";
 			return "";
 		}
 		const task = this.#task();
@@ -501,8 +514,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 	}
 	override render(width: number): string[] {
-		const line = (text: string) =>
-			truncateToWidth(sanitizeText(Bun.stripANSI(text)).replace(/[\r\n\t]/g, " "), width);
+		const line = (text: string) => truncateToWidth(singleLine(Bun.stripANSI(text)), width);
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
@@ -566,7 +578,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				? ""
 				: ` [${row.kind}] [${row.state ?? "Unavailable"}]${row.kind === "GJC" && row.hostState === "open" && row.state === "Finished" ? " · open" : ""}`;
 		const available = Math.max(1, width - 2 - visibleWidth(suffix));
-		const label = truncateToWidth(sanitizeText(row.label).replace(/[\r\n\t]/g, " "), available);
+		const label = truncateToWidth(singleLine(row.label), available);
 		const styled = selected ? theme.fg("accent", label) : row.kind === "Main" ? theme.bold(label) : label;
 		return `${cursor} ${styled}${theme.fg("dim", suffix)}`;
 	}
@@ -601,17 +613,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (!row) return [theme.fg("dim", "Session unavailable.")];
 		if (row.kind === "Main")
 			return [
-				theme.bold(sanitizeText(row.label)),
+				theme.bold(singleLine(row.label)),
 				theme.fg("dim", "Main remains running underneath; Esc restores the editor."),
 			];
 		const header = this.#hubStyledHeader(
-			`${theme.bold(sanitizeText(row.label))} ${theme.fg("muted", `[${row.kind}]`)} ${theme.fg(row.state === "Error" ? "error" : "accent", `[${row.state}]`)}`,
+			`${theme.bold(singleLine(row.label))} ${theme.fg("muted", `[${row.kind}]`)} ${theme.fg(row.state === "Error" ? "error" : "accent", `[${row.state}]`)}`,
 			"",
 			width,
 		);
 		return [
 			header,
-			...(row.cwd ? [truncateToWidth(theme.fg("dim", `cwd: ${sanitizeText(row.cwd)}`), width)] : []),
+			...(row.cwd ? [truncateToWidth(theme.fg("dim", `cwd: ${singleLine(row.cwd)}`), width)] : []),
 			theme.fg("dim", "Enter:focus to open transcript"),
 		];
 	}
@@ -637,12 +649,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const state = row?.state ?? hostedHubState(child.hostState);
 			return [
 				this.#hubStyledHeader(
-					`${theme.bold(sanitizeText(child.label))} ${theme.fg("muted", "[GJC]")} [${state}]`,
+					`${theme.bold(singleLine(child.label))} ${theme.fg("muted", "[GJC]")} [${state}]`,
 					"",
 					width,
 				),
 				truncateToWidth(
-					theme.fg("dim", `cwd: ${sanitizeText(child.cwd)}   parent: ${sanitizeText(parentLabel)}`),
+					theme.fg("dim", `cwd: ${singleLine(child.cwd)}   parent: ${singleLine(parentLabel)}`),
 					width,
 				),
 				theme.fg("dim", "Last recorded host state only. Transcript and controls unavailable."),
@@ -651,7 +663,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		const isGjc = key.startsWith("GJC:");
 		const state: HubSessionState | undefined = row?.state;
-		const left = `${theme.bold(sanitizeText(row?.label ?? key))} ${theme.fg("muted", `[${row?.kind ?? (isGjc ? "GJC" : "Task")}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" ? theme.fg("dim", " · prompt available") : ""}`;
+		const left = `${theme.bold(singleLine(row?.label ?? key))} ${theme.fg("muted", `[${row?.kind ?? (isGjc ? "GJC" : "Task")}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" ? theme.fg("dim", " · prompt available") : ""}`;
 		const follow = this.followingTail
 			? theme.fg("accent", "FOLLOW")
 			: this.#newOutput
@@ -663,7 +675,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const cwd = this.#detail?.target.cwd ?? child?.cwd ?? row?.cwd ?? "";
 			header.push(
 				truncateToWidth(
-					`${theme.fg("muted", `cwd: ${sanitizeText(cwd)}`)}   ${theme.fg("dim", `parent: ${sanitizeText(parentLabel)}`)}`,
+					`${theme.fg("muted", `cwd: ${singleLine(cwd)}`)}   ${theme.fg("dim", `parent: ${singleLine(parentLabel)}`)}`,
 					width,
 				),
 			);
@@ -672,12 +684,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		} else {
 			const task = this.#task();
 			const info = [task?.agent, row?.activity].filter(Boolean).join(" · ");
-			if (info) header.push(truncateToWidth(theme.fg("dim", sanitizeText(info)), width));
+			if (info) header.push(truncateToWidth(theme.fg("dim", singleLine(info)), width));
 		}
 		const noticeLines = this.#notice
 			? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3)
 			: [];
-		const footerLines = this.#footerLines().map(text => truncateToWidth(sanitizeText(text), width));
+		const footerLines = this.#footerLines().map(text => truncateToWidth(singleLine(text), width));
 		const composerLines: string[] = [];
 		if (this.#composing) {
 			composerLines.push(truncateToWidth(theme.fg("accent", this.composerLabel), width));

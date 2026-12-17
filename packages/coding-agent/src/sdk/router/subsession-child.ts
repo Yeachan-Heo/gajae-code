@@ -250,25 +250,65 @@ class RouterSubsessionChild implements SubsessionChild {
 			throw new SubsessionError("not_owned", "This parent did not submit that child turn.");
 		return owned.wireRef;
 	}
+	async #reconcilePrompt(
+		clientRef: string,
+		reserved: { wireRef: string; turn?: SubsessionTurn; text?: string },
+	): Promise<SubsessionTurn | undefined> {
+		const response = result(
+			await this.#request({
+				type: "query_request",
+				query: "turn.result",
+				input: { kind: "prompt", clientRef: reserved.wireRef },
+			}),
+		);
+		const status = String(response.status);
+		if (status === "unknown") return undefined;
+		if (status === "failed" && response.receiptState === "missing") return undefined;
+		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
+			throw new SubsessionError("unavailable", "Invalid child result status.");
+		if (response.clientRef !== undefined && response.clientRef !== reserved.wireRef)
+			throw new SubsessionError("unavailable", "Child result correlation mismatch.");
+		const turn = {
+			clientRef,
+			commandId: string(response.commandId),
+			turnId: string(response.turnId),
+		};
+		reserved.turn = turn;
+		return turn;
+	}
 	async prompt(text: string, clientRef: string): Promise<SubsessionTurn> {
 		await this.#authorize();
-		let reserved = this.#turns.get(clientRef);
-		if (reserved && reserved.text !== text)
+		const existing = this.#turns.get(clientRef);
+		if (existing && existing.text !== text)
 			throw new SubsessionError("idempotency_conflict", "Prompt reference already used.");
-		if (reserved?.turn) return reserved.turn;
+		if (existing?.turn) return existing.turn;
+		if (existing) {
+			const reconciled = await this.#reconcilePrompt(clientRef, existing);
+			if (reconciled) return reconciled;
+		}
+		let reserved = existing;
 		if (!reserved) {
 			const prepared = result(await this.parent.prepareTurn(this.sessionId, clientRef));
 			this.#assertPin(prepared.pin);
 			reserved = { wireRef: string(prepared.clientRef), text };
 			this.#turns.set(clientRef, reserved);
 		}
-		const response = result(
-			await this.#request({
-				type: "control_request",
-				operation: "turn.prompt",
-				input: { text, clientRef: reserved.wireRef },
-			}),
-		);
+		let response: Record<string, unknown>;
+		try {
+			response = result(
+				await this.#request({
+					type: "control_request",
+					operation: "turn.prompt",
+					input: { text, clientRef: reserved.wireRef },
+				}),
+			);
+		} catch (error) {
+			if (error instanceof SdkClientError && error.code === "client_ref_conflict") {
+				const reconciled = await this.#reconcilePrompt(clientRef, reserved);
+				if (reconciled) return reconciled;
+			}
+			throw error;
+		}
 		const turn = { clientRef, commandId: string(response.commandId), turnId: string(response.turnId) };
 		reserved.turn = turn;
 		return turn;
