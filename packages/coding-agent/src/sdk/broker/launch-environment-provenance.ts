@@ -13,8 +13,14 @@ export const UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL =
 /** Non-secret argv marker telling broker-internal to read the provenance frame from stdin. */
 export const BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG = "--launch-env-provenance-stdin";
 
-/** Upper bound for the encoded provenance carried over the broker's private stdin channel. */
-export const MAX_BROKER_LAUNCH_ENV_PROVENANCE_BYTES = 256 * 1024;
+/**
+ * Upper bound for the encoded provenance carried over the broker's private stdin channel.
+ * The startup capture accepts at most 256 KiB of dotenv text. Even if every declaration
+ * character needs a six-byte JSON escape and appears in both `values` and `dynamic`, then
+ * base64url-encodes, the frame stays well below this bound (with room for bounded dirs,
+ * modes, and JSON structure). Keep this aligned with PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES.
+ */
+export const MAX_BROKER_LAUNCH_ENV_PROVENANCE_BYTES = 8 * 1024 * 1024;
 const FRAME_PREFIX = "GJC_LAUNCH_ENV_PROVENANCE ";
 const NONE_PAYLOAD = "-";
 const ENCODED_PROVENANCE = /^[A-Za-z0-9_-]+$/;

@@ -13,6 +13,7 @@ import { launchBrokerViaPosixTrampoline } from "../src/sdk/broker/ensure";
 import {
 	BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
 	brokerLaunchEnvProvenanceFrame,
+	MAX_BROKER_LAUNCH_ENV_PROVENANCE_BYTES,
 	type ProjectEnvLaunchProvenance,
 	UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL,
 } from "../src/sdk/broker/launch-environment-provenance";
@@ -283,8 +284,19 @@ test("broker launch provenance travels over stdin and never appears in broker ar
 	});
 }, 60_000);
 
+test("broker launch provenance encodes a large accepted startup dotenv declaration", () => {
+	const value = "s".repeat(200 * 1024);
+	const provenance: ProjectEnvLaunchProvenance = {
+		kind: "filtered",
+		dirs: ["/tmp/project"],
+		modes: { NODE_ENV: "production" },
+		declarations: { values: { PROBE_BIG: value }, dynamic: [] },
+	};
+	expect(() => brokerLaunchEnvProvenanceFrame(provenance)).not.toThrow();
+});
+
 test("broker launch provenance rejects payloads above its bounded transport limit before spawn", async () => {
-	const value = "s".repeat(300 * 1024);
+	const value = "s".repeat(MAX_BROKER_LAUNCH_ENV_PROVENANCE_BYTES);
 	const provenance: ProjectEnvLaunchProvenance = {
 		kind: "filtered",
 		dirs: ["/tmp/project"],

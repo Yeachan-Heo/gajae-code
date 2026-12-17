@@ -225,11 +225,22 @@ export interface CapturedProjectEnvFile {
 	content?: string;
 	incomplete: boolean;
 }
-export type CapturedProjectEnvFiles = ReadonlyMap<string, CapturedProjectEnvFile>;
 
-/** Per-file and aggregate read bounds for the startup dotenv capture. */
+export interface CapturedProjectEnvFiles {
+	/** Captured files keyed by the path returned by the directory listing. */
+	readonly files: ReadonlyMap<string, CapturedProjectEnvFile>;
+	/** Directories whose listing was incomplete; every layer in them is incomplete. */
+	readonly unlistedDirs: ReadonlySet<string>;
+	/** Directories whose filesystem resolves names case-insensitively. */
+	readonly caseInsensitiveDirs: ReadonlySet<string>;
+}
+
+/** Per-file, aggregate, and candidate-count bounds for the startup dotenv capture. */
 export const PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES = 256 * 1024;
-export const PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES = 1024 * 1024;
+/** Kept in sync with the broker provenance transport bound: encoded declarations remain below it. */
+export const PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES = 256 * 1024;
+export const PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES = 64;
+export const PROJECT_STARTUP_CAPTURE_MAX_DIRECTORY_ENTRIES = 4096;
 
 export function projectEnvDeclarationsFromSnapshot(snapshot: ProjectEnvSnapshot): ProjectEnvDeclarations {
 	return {
@@ -624,29 +635,101 @@ export function projectEnvDirs(cwd: string): string[] {
 	return launchProject && cwd === launchProject.worktree ? [cwd, launchProject.launchDir] : [cwd];
 }
 
+const CAPTURE_DOTENV_NAME = /^\.env(?:\.|$)/i;
+
+function isMissingDirectoryError(error: unknown): boolean {
+	return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+/** Whether `dir` resolves `sampleName` and its case-swapped spelling to the same entry. */
+function isCaseInsensitiveDirectory(dir: string, sampleName: string): boolean {
+	let alternate = "";
+	for (const char of sampleName) {
+		const lower = char.toLowerCase();
+		const upper = char.toUpperCase();
+		alternate += char === lower && lower !== upper ? upper : lower;
+	}
+	if (alternate === sampleName) return false;
+	try {
+		const original = fs.statSync(path.join(dir, sampleName));
+		const swapped = fs.statSync(path.join(dir, alternate));
+		return original.dev === swapped.dev && original.ino === swapped.ino;
+	} catch {
+		return false;
+	}
+}
+
 function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFiles {
 	const files = new Map<string, CapturedProjectEnvFile>();
+	const unlistedDirs = new Set<string>();
+	const caseInsensitiveDirs = new Set<string>();
 	let remainingBytes = PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES;
+	let candidates = 0;
+	let scannedEntries = 0;
 	for (const dir of dirs) {
-		let entries: string[];
+		let directory: fs.Dir;
 		try {
-			entries = fs.readdirSync(dir);
-		} catch {
+			directory = fs.opendirSync(dir);
+		} catch (error) {
+			if (!isMissingDirectoryError(error)) unlistedDirs.add(dir);
 			continue;
 		}
-		for (const file of entries) {
-			if (file !== ".env" && !file.startsWith(".env.")) continue;
-			const filePath = path.join(dir, file);
-			const limit = Math.min(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES, Math.max(0, remainingBytes));
-			const read = readEnvFile(filePath, limit);
-			remainingBytes -= read.bytesRead ?? 0;
-			files.set(filePath, {
-				...(read.content === undefined ? {} : { content: read.content }),
-				incomplete: read.incomplete,
-			});
+		let caseChecked = false;
+		try {
+			for (;;) {
+				const entry = directory.readSync();
+				if (entry === null) break;
+				scannedEntries++;
+				if (scannedEntries > PROJECT_STARTUP_CAPTURE_MAX_DIRECTORY_ENTRIES) {
+					unlistedDirs.add(dir);
+					break;
+				}
+				const file = entry.name;
+				if (!CAPTURE_DOTENV_NAME.test(file)) continue;
+				candidates++;
+				if (candidates > PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES) {
+					unlistedDirs.add(dir);
+					break;
+				}
+				if (!caseChecked) {
+					caseChecked = true;
+					if (isCaseInsensitiveDirectory(dir, file)) caseInsensitiveDirs.add(dir);
+				}
+				const filePath = path.join(dir, file);
+				const limit = Math.min(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES, Math.max(0, remainingBytes));
+				const read = readEnvFile(filePath, limit);
+				remainingBytes -= read.bytesRead ?? 0;
+				files.set(filePath, {
+					...(read.content === undefined ? {} : { content: read.content }),
+					incomplete: read.incomplete,
+				});
+			}
+		} catch {
+			unlistedDirs.add(dir);
+		} finally {
+			try {
+				directory.closeSync();
+			} catch {
+				// Closing a directory handle whose read already failed is best-effort.
+			}
 		}
 	}
-	return files;
+	return { files, unlistedDirs, caseInsensitiveDirs };
+}
+
+function capturedDotenvFile(
+	captured: CapturedProjectEnvFiles,
+	dir: string,
+	fileName: string,
+): CapturedProjectEnvFile | undefined {
+	const exact = captured.files.get(path.join(dir, fileName));
+	if (exact !== undefined) return exact;
+	if (!captured.caseInsensitiveDirs.has(dir)) return undefined;
+	const lowerName = fileName.toLowerCase();
+	for (const [filePath, entry] of captured.files) {
+		if (path.dirname(filePath) === dir && path.basename(filePath).toLowerCase() === lowerName) return entry;
+	}
+	return undefined;
 }
 
 /**
@@ -702,13 +785,18 @@ function directoryDotenvSources(
 	capturedFiles?: CapturedProjectEnvFiles,
 ): DotenvLayers[] {
 	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
+	const directoryUnlisted = capturedFiles?.unlistedDirs.has(cwd) ?? false;
 	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
 		let parsed = files.get(file);
 		if (!parsed) {
 			const filePath = path.join(cwd, file);
-			const captured = capturedFiles === undefined ? undefined : capturedFiles.get(filePath);
+			const captured = capturedFiles === undefined ? undefined : capturedDotenvFile(capturedFiles, cwd, file);
 			const { content = "", incomplete } =
-				capturedFiles === undefined ? readEnvFile(filePath, maxFileBytes) : (captured ?? { incomplete: false });
+				capturedFiles === undefined
+					? readEnvFile(filePath, maxFileBytes)
+					: directoryUnlisted
+						? { ...(captured?.content === undefined ? {} : { content: captured.content }), incomplete: true }
+						: (captured ?? { incomplete: false });
 			parsed = {
 				bun: { declared: bunDeclarations(content), incomplete },
 				line: { declared: lineDeclarations(content), incomplete },
