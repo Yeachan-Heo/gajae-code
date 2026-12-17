@@ -13971,12 +13971,6 @@ export class SessionManager {
 		// Note: caller must await _closePersistWriter() before calling this if switching files
 		this.#ownershipClaims.checkWrite("persist writer open");
 		const sessionFile = this.#sessionFile;
-		let preOpenStat: SessionStorageStat | undefined;
-		try {
-			preOpenStat = this.#statSync(sessionFile);
-		} catch {
-			preOpenStat = undefined;
-		}
 		const known =
 			this.#plainKnownTranscriptStat &&
 			path.resolve(this.#plainKnownTranscriptStat.sessionFile) === path.resolve(sessionFile)
@@ -13992,11 +13986,18 @@ export class SessionManager {
 		});
 		this.#persistWriterPath = sessionFile;
 		// Opening the writer applies owner-only security, which may advance ctime without
-		// changing any bytes. Adopt that fresh ctime only while the pre-open file still
-		// matches this manager's last known complete view; a foreign append before open keeps
-		// the older identity so disk-full repair still fails closed.
-		if (known && preOpenStat && sameSessionStorageContentStat(preOpenStat, known))
-			this.#rememberPlainTranscriptStat(sessionFile);
+		// changing any bytes. Adopt that fresh ctime from the opened descriptor only while its
+		// content still matches this manager's last known complete view; a foreign append
+		// before open keeps the older identity so disk-full repair still fails closed.
+		if (known) {
+			try {
+				const openedStat = this.#persistWriter.statSync();
+				if (sameSessionStorageContentStat(openedStat, known))
+					this.#rememberPlainTranscriptStat(sessionFile, openedStat);
+			} catch {
+				// Descriptor capture is unavailable; keep the previously known identity.
+			}
+		}
 		return this.#persistWriter;
 	}
 
