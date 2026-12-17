@@ -1,0 +1,58 @@
+.showcase { max-width: 960px; height: 100%; overflow: auto; overscroll-behavior: contain; margin: 0 auto; padding: 32px 24px; }
+.showcase-heading { padding: 12px 0 24px; }
+.showcase-brand { width: 40px; height: 40px; border-radius: var(--radius-md); margin-bottom: 10px; }
+.showcase-heading h1 { font-size: 1.25rem; margin-top: 8px; }
+.showcase-heading p { max-width: 640px; color: var(--muted); }
+.showcase-eyebrow { font-size: 0.75rem; color: var(--muted); }
+.showcase-index { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.showcase > section { margin: 24px 0; padding: 24px; border: 1px solid var(--border-soft); border-radius: var(--radius-lg); scroll-margin-top: 16px; }
+.showcase > section > h2 { padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--border-soft); }
+.showcase .composer { margin: 12px 0 24px; }
+.showcase .session-row { max-width: 360px; }
+.showcase .fixture-note { flex: 1 1 100%; }
+#showcase-models > .model-controls, #showcase-models > .reasoning-control { margin: 12px 0 24px; }
+.showcase-result { padding: 12px 16px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface-2); color: var(--muted); }
+
+@media (max-width: 759px) {
+	.showcase { padding: 16px 8px; }
+	.showcase > section { padding: 16px; }
+}
+
+.showcase-todo-states { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1.5rem; align-items: start; }
+.showcase-todo-state { min-width: 0; }
+.showcase-todo-state + .showcase-todo-state { margin-top: 1.5rem; }
+.showcase-todo-states > .showcase-todo-state { margin-top: 0; }
+.showcase-todo-state > h3 { margin: 0 0 0.5rem; color: var(--muted); font-size: 0.75rem; font-weight: 500; }
+.showcase-todo-state .todo-panel { margin: 0; max-width: none; }
+.showcase-todo-card { margin: 0; }
+.showcase-todo-toolbar { border: 1px solid var(--border-soft); border-radius: var(--radius-md); margin-bottom: 0.5rem; }
+.showcase-todo-label { display: block; font-size: 0.8125rem; }
+/* Showcase only: the selected Session work fixture state reads as pressed, in the body ink. */
+#showcase-session-work .actions > .button[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--surface)); color: var(--text); }
+
+/* Showcase only: a dialog-sized frame so each state shows the pinned search, list and footer. */
+.tool-catalog-showcase { margin: 1.5rem 0 0; scroll-margin-top: 1rem; }
+.tool-catalog-frame { display: flex; flex-direction: column; max-height: 30rem; margin-top: 0.5rem; padding: 1rem; border: 1px solid var(--border-soft); border-radius: var(--radius-xl); background: var(--card); box-shadow: var(--shadow-soft); }
+.tool-catalog-frame-narrow { max-width: 20rem; }
+
+/* Showcase only: group labels line up with their buttons, and the selected fixture state reads as
+   pressed, in the body ink. */
+#showcase-providers > .actions { align-items: center; }
+#showcase-providers > .actions > .button[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--surface)); color: var(--text); }
+.providers-showcase-frame { max-width: 640px; min-width: 0; padding: 1rem; border: 1px solid var(--border-soft); border-radius: var(--radius-xl); background: var(--card); }
+.providers-showcase-frame + .providers-showcase-frame { margin-top: 0.75rem; }
+/* The Providers dialog in a 390px window: its width there (the UA's dialog max-width, 100% - 6px - 2em,
+   under the dialog's own 100vw - 32px), its 16px narrow padding and the content's 4px. */
+.providers-showcase-frame[data-narrow] { max-width: min(358px, calc(384px - 2em)); padding: 20px; }
+.providers-showcase-column { display: flex; flex-direction: column; min-height: 22rem; border: 1px dashed var(--border-soft); border-radius: var(--radius-lg); }
+
+/* Showcase only: the notice as a 390px window shows it, in a column that is the window less the 64px
+   sidebar rail and 12px of padding each side; the narrow rule above keys off the window, so it is
+   repeated for this frame. */
+.providers-showcase-narrow-notice { max-width: 302px; }
+.providers-showcase-narrow-notice .provider-notice-action { flex: 1 1 100%; width: 100%; }
+
+/* Showcase only: the narrow state's column and a sidebar-width strip of rows. */
+.showcase-session-narrow { max-width: 20rem; }
+.showcase-recovery-column { overflow: visible; padding: 8px 0; border: 1px dashed var(--border-soft); border-radius: var(--radius-lg); }
+.showcase-session-rows { max-width: 264px; padding: 8px; border-radius: var(--radius-md); background: var(--sidebar); }

@@ -2,7 +2,7 @@ import type { DesktopMessage, DesktopSession, DesktopTodoPhase } from "@gajae-co
 import { ListChecks } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { Button, Message } from "./components";
-import { type MessageKey, t } from "./i18n";
+import { type MessageKey, t } from "./i18n/showcase";
 import { SessionWorkProgress, sessionWorkLabel } from "./SessionWorkProgress";
 import { SessionWorkTodos, TODO_TASK_LIMIT, TodoPanel } from "./TodoPanel";
 import { TodoToolBody } from "./TodoToolBody";

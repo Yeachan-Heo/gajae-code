@@ -74,33 +74,4 @@ export const tools = {
 	"tools.groupToolSearch": "{count} tool searches",
 	"tools.groupOtherOne": "1 other call",
 	"tools.groupOther": "{count} other calls",
-	"tools.showcaseNavCalls": "Tool calls",
-	"tools.showcaseNavGroups": "Tool call groups",
-	"tools.showcaseGroupsHeading": "Tool call groups · collapsed by default",
-	"tools.showcaseGroupsNote":
-		"Design example · consecutive calls fold into one group that never opens or closes by itself. The first group is collapsed; the second starts expanded here only so its members are visible. A typed shell command is never grouped.",
-	"tools.showcaseReasoning": "The first read shows the helper; next, check where it is called.",
-	"tools.showcaseNavDetails": "Tool call details",
-	"tools.showcaseDetailsHeading": "Tool call details · expanded on first open",
-	"tools.showcaseDetailsNote":
-		"Design example · these cards start expanded and load from local fixtures. In the app a card asks the Host for its details the first time it is opened, and again if the call's status changes while it is open.",
-	"tools.showcaseDetailGone": "This tool call is no longer available.",
-	"tools.showcaseEditError": "No match for the old text in this file.",
-	"tools.showcaseCallsHeading": "Tool calls · every family and state",
-	"tools.showcaseCallsNote":
-		"Design example · fixture rows with no session. Running, waiting and preparing rows appear in the app only while a conversation is working; expand a row to see its bounded output.",
-	"tools.showcaseLegacyNote":
-		"A row without call metadata (older history, another owner's session) keeps the plain tool-name row.",
-	"tools.showcaseIntentRead": "Check how the card renders a summary line",
-	"tools.showcaseIntentEdit": "Rename the status helper",
-	"tools.showcaseIntentShell": "Run the card tests",
-	"tools.showcaseIntentLong":
-		"Open a deeply nested file whose path is far wider than the row, so the subject must end in an ellipsis",
-	"tools.showcaseOutputRead": "export function ToolCallCard({ message }) {",
-	"tools.showcaseOutputFailed": "1 fail\nerror: expect(received).toContain(expected)\n\nCommand exited with code 1",
-	"tools.showcaseOutputCancelled": "Tool execution was aborted.",
-	"tools.showcaseOutputLive": "$ sleep 4; echo done\nwaiting for the fixture timer…",
-	"tools.showcaseOutputSearch": "src/ToolCallCard.tsx:12: useEffect(() => {",
-	"tools.showcaseOutputTodo": "Updated 1 task.",
-	"tools.showcaseOutputToolSearch": '{"query":"todo list","activated_tools":["todo_write"],"match_count":3}',
 } as const;

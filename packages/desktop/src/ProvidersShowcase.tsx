@@ -8,7 +8,7 @@ import type {
 } from "@gajae-code/desktop-host/protocol";
 import { useState } from "react";
 import { Button, Composer, Modal } from "./components";
-import { type MessageKey, t } from "./i18n";
+import { type MessageKey, t } from "./i18n/showcase";
 import { providerErrorText } from "./ProviderMethods";
 import { ProviderOnboardingNotice } from "./ProviderOnboardingNotice";
 import { type ProviderKeyState, ProvidersPanel, ProvidersSummary } from "./ProvidersPanel";

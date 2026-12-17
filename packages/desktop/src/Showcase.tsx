@@ -28,8 +28,8 @@ import {
 	TodoPanel,
 } from "./components";
 import { ForkPanel, type ForkPanelProps } from "./ForkPanel";
-import { interpolate, type MessageKey, type MessageParams, t as translate, useLocale } from "./i18n";
-import { showcase } from "./i18n/en/showcase";
+import { useLocale } from "./i18n";
+import { t } from "./i18n/showcase";
 import { McpPanel, type McpPanelProps } from "./McpPanel";
 import { ModelPicker, type PickerModelRole, type PickerSelectionScope } from "./ModelPicker";
 import { ProvidersSummary } from "./ProvidersPanel";
@@ -45,14 +45,7 @@ import { ShowcaseToolCatalog, ShowcaseToolCatalogNav } from "./ShowcaseToolCatal
 import { DESKTOP_THEMES } from "./themes";
 import { UpdatesPanel } from "./UpdatesPanel";
 import "./styles.css";
-
-function isShowcaseKey(key: string): key is keyof typeof showcase {
-	return Object.hasOwn(showcase, key);
-}
-
-function t(key: keyof typeof showcase | MessageKey, params?: MessageParams): string {
-	return isShowcaseKey(key) ? interpolate(showcase[key], params) : translate(key, params);
-}
+import "./showcase.css";
 
 // Deterministic 768×192 PNG: real intrinsic size exercises responsive preview bounds.
 const transcriptPreviewImage =

@@ -1,7 +1,7 @@
 import type { DesktopMessage } from "@gajae-code/desktop-host/protocol";
 import type { DesktopToolCall, DesktopToolDetail } from "@gajae-code/desktop-host/tool-protocol";
 import { Message } from "./components";
-import { t } from "./i18n";
+import { t } from "./i18n/showcase";
 import { ToolCallCard, ToolDetailContext, type ToolDetailSource } from "./ToolCallCard";
 import { groupTranscript, ToolRun } from "./transcript-groups";
 

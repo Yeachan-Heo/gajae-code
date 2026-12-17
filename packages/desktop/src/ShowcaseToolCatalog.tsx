@@ -2,7 +2,7 @@ import type { DesktopMessage } from "@gajae-code/desktop-host/protocol";
 import type { DesktopToolInfo, DesktopToolSearchDetail } from "@gajae-code/desktop-host/tool-protocol";
 import { useState } from "react";
 import { Button, Modal } from "./components";
-import { t } from "./i18n";
+import { t } from "./i18n/showcase";
 import { ToolCallCard, ToolDetailContext, type ToolDetailSource } from "./ToolCallCard";
 import { type ToolCatalog, ToolCatalogPanel, type ToolCatalogPanelProps } from "./ToolCatalogDialog";
 

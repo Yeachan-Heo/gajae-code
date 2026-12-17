@@ -2,7 +2,7 @@ import type { DesktopSession, DesktopSessionConnection } from "@gajae-code/deskt
 import { type ReactNode, useState } from "react";
 import { Button, Modal, SessionRow } from "./components";
 import { type DeliveryRecovery, recoveryNotice } from "./delivery-recovery";
-import { type MessageKey, t } from "./i18n";
+import { type MessageKey, t } from "./i18n/showcase";
 import { DeleteConversationConfirmation, RecoveryCard, recoveryDiscardLabel } from "./RecoveryConversation";
 import {
 	HeldConversationNotice,
