@@ -77,20 +77,29 @@ function ActivityText({ text, limit = 1024 }: { text: string; limit?: number }) 
 
 function ActivityEntryCard({
 	entry,
+	ordinal,
 	pending,
 	onOperate,
 	onInspect,
 }: {
 	entry: ActivityEntry;
+	/** 1-based position in its group; tasks carry no human-readable title, so the heading never shows the machine ID. */
+	ordinal: number;
 	pending?: boolean;
 	onOperate: ActivityPanelProps["onOperate"];
 	onInspect: ActivityPanelProps["onInspect"];
 }) {
-	const title = entry.type === "job" ? entry.label : entry.type === "task" ? entry.id : entry.schedule;
+	const headingId = useId();
+	const title =
+		entry.type === "job"
+			? entry.label
+			: entry.type === "task"
+				? t("panels.taskOrdinalTitle", { ordinal })
+				: entry.schedule;
 	return (
-		<article className="activity-entry" data-kind={entry.type}>
+		<article className="activity-entry" data-kind={entry.type} aria-labelledby={headingId}>
 			<div className="activity-entry-main">
-				<h4>
+				<h4 id={headingId}>
 					<ActivityText text={title} limit={240} />
 				</h4>
 				<p className="activity-meta">
@@ -235,10 +244,11 @@ function ActivityGroup({
 				? !compact && (
 						<p className="activity-empty">{stale ? t("panels.activityStaleEmpty") : t("panels.activityEmpty")}</p>
 					)
-				: entries.map(entry => (
+				: entries.map((entry, index) => (
 						<ActivityEntryCard
 							key={entry.ref.key}
 							entry={entry}
+							ordinal={index + 1}
 							pending={pending}
 							onOperate={onOperate}
 							onInspect={onInspect}

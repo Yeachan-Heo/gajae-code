@@ -49,6 +49,7 @@ export const panels = {
 	"panels.jobForeground": "foreground",
 	"panels.outputAvailable": "Output available",
 	"panels.identity": "Identity",
+	"panels.taskOrdinalTitle": "Agent task {ordinal}",
 	"panels.kindLabel": "Kind",
 	"panels.statusLabel": "Status",
 	"panels.requestedModel": "Requested model",

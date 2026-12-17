@@ -85,6 +85,37 @@ describe("desktop activity panel", () => {
 		expect(html).not.toContain("Cancellation completed");
 	});
 
+	test("titles tasks by localized ordinal, keeps raw IDs out of headings and in diagnostics, and names each card's controls", () => {
+		const value = snapshot();
+		value.tasks = [
+			{ type: "task", ref: ref("task-ref-first"), id: "task-id-first", status: "running", controls: ["pause"] },
+			{ type: "task", ref: ref("task-ref-second"), id: "task-id-second", status: "paused", controls: ["resume"] },
+		];
+		const html = render(value);
+		const cards = [...html.matchAll(/<article class="activity-entry" data-kind="task" aria-labelledby="([^"]+)">([\s\S]*?)<\/article>/gu)];
+		expect(cards).toHaveLength(2);
+		const [first, second] = cards.map(([, labelledBy, body]) => {
+			const heading = body!.match(/<h4 id="([^"]+)"><span>([^<]*)<\/span><\/h4>/u);
+			expect(heading?.[1]).toBe(labelledBy);
+			return { id: labelledBy!, title: heading?.[2], body: body! };
+		});
+		expect([first!.title, second!.title]).toEqual(["Agent task 1", "Agent task 2"]);
+		expect(first!.id).not.toBe(second!.id);
+		const headingTexts = [...html.matchAll(/<h4[^>]*>([\s\S]*?)<\/h4>/gu)].map(match => match[1]);
+		expect(headingTexts).toHaveLength(2);
+		for (const text of headingTexts) expect(text).not.toContain("task-id-");
+		// Raw IDs remain available as distinct diagnostics inside each card's identity disclosure.
+		expect(first!.body).toContain("<dt>ID</dt><dd><span>task-id-first</span></dd>");
+		expect(second!.body).toContain("<dt>ID</dt><dd><span>task-id-second</span></dd>");
+		// Each card keeps its own focusable controls, named in context by its labelled article.
+		expect(first!.body).toContain("View details</button>");
+		expect(first!.body).toContain("Pause</button>");
+		expect(first!.body).not.toContain("Resume</button>");
+		expect(second!.body).toContain("View details</button>");
+		expect(second!.body).toContain("Resume</button>");
+		expect(second!.body).not.toContain("Pause</button>");
+	});
+
 	test("uses distinct stop and pause labels and disables every operation while pending", () => {
 		const value = snapshot();
 		value.jobs = [{ type: "job", ref: ref("stop-job"), id: "job", kind: "shell", label: "Stop control", status: "running", controls: ["stop"], backgrounded: false, deliveryState: "failed-visible", outputAvailable: false }];
