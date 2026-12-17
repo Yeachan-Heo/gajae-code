@@ -11,6 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils";
 import { upsertMCPServer } from "../runtime-mcp/config-writer";
+import { copyExtendedAttributes } from "./fs-metadata";
 import type { MigrateAction } from "./types";
 
 function trustedSkillDestinationBase(destination: string): string {
@@ -40,6 +41,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 		try {
 			await handle.writeFile(content, "utf-8");
 			await handle.chmod(original.mode & 0o777);
+			copyExtendedAttributes(destination, tempFile);
 			await handle.sync();
 		} finally {
 			await handle.close();
@@ -57,6 +59,36 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 			throw new Error("agent destination changed during repair");
 		}
 		await fs.rename(tempFile, destination);
+		await directory?.sync();
+	} finally {
+		try {
+			await fs.rm(tempFile, { force: true });
+		} finally {
+			await directory?.close();
+		}
+	}
+}
+
+/** Publish a new agent file atomically without overwriting a destination that appeared first. */
+async function atomicCreateFileNoFollow(destination: string, content: string): Promise<void> {
+	// Acquire the durability handle before publication, so access failures leave no destination behind.
+	const directory =
+		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
+	const tempFile = `${destination}.tmp-${crypto.randomUUID()}`;
+	try {
+		const handle = await fs.open(
+			tempFile,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			0o666,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.link(tempFile, destination);
+		await fs.rm(tempFile, { force: true });
 		await directory?.sync();
 	} finally {
 		try {
@@ -191,17 +223,7 @@ async function writeAgentFileNoFollow(
 		await ensureInstructionDirectory(destinationDirectory, false, "agent destination");
 	}
 	if (createOnly) {
-		// createOnly: file must not exist, use O_EXCL
-		const handle = await fs.open(
-			destination,
-			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
-			0o666,
-		);
-		try {
-			await handle.writeFile(content, "utf-8");
-		} finally {
-			await handle.close();
-		}
+		await atomicCreateFileNoFollow(destination, content);
 	} else {
 		// Update existing: use atomic rename for crash-safety
 		await atomicWriteFileNoFollow(destination, content, expectedContent);

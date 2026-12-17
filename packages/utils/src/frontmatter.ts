@@ -125,6 +125,11 @@ export class FrontmatterError extends Error {
 	}
 }
 
+/** Parse frontmatter metadata with the same tab normalization and loose-YAML fallback as parseFrontmatter. */
+export function parseFrontmatterMetadata(metadata: string): Record<string, unknown> | null {
+	return parseYamlMetadata(stripHtmlComments(metadata));
+}
+
 export interface FrontmatterOptions {
 	/** Source of the content (alias: source) */
 	location?: unknown;

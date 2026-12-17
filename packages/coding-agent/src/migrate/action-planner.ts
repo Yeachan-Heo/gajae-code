@@ -10,7 +10,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileType, glob } from "@gajae-code/natives";
-import { isEnoent, parseFrontmatter } from "@gajae-code/utils";
+import { isEnoent, parseFrontmatter, parseFrontmatterMetadata } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { readMCPConfigFile, validateServerName } from "../runtime-mcp/config-writer";
 import { PROTECTED_AGENT_NAMES } from "./adapters";
@@ -955,7 +955,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 			}
 
 			if (exists && !input.force) {
-				const { frontmatter: existingFrontmatter } = parseFrontmatter(existingContent ?? "", {
+				const { frontmatter: existingFrontmatter, body: existingBody } = parseFrontmatter(existingContent ?? "", {
 					level: "off",
 				});
 				const existingName = typeof existingFrontmatter.name === "string" ? existingFrontmatter.name : "";
@@ -973,8 +973,8 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					try {
 						if (!document) throw new Error("missing frontmatter delimiters");
 						if (!document[4].trim()) throw new Error("empty prompt in partial destination");
-						const metadata = YAML.parse(document[2]);
-						if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+						const metadata = parseFrontmatterMetadata(document[2]);
+						if (!metadata) {
 							throw new Error("frontmatter must be a mapping");
 						}
 						preservedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
@@ -1003,6 +1003,13 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						status: "failed_invalid_destination",
 						reason:
 							"agent destination has missing or invalid identity; restore the existing document or use --force",
+					});
+				} else if (protectedNameBefore && existingName === name && !existingBody.trim()) {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason: "agent destination has an empty prompt; restore the existing document or use --force",
 					});
 				} else {
 					actions.push({
