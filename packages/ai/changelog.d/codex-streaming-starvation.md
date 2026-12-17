@@ -1,3 +1,3 @@
 ### Fixed
 
-- Codex provider event flushing is now cooperative, yielding periodically to allow timers, abort, and other concurrent work to make progress during long streaming responses (#8127)
+- Codex provider event flushing and direct delta publication are now cooperative, yielding periodically and observing aborts so timers and other concurrent work make progress during long streaming responses (#8127)

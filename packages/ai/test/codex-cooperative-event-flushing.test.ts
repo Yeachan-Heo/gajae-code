@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
+import { type OpenAICodexResponsesOptions, streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
 import type { AssistantMessage, AssistantMessageEvent, Model } from "../src/types";
 
 afterEach(() => vi.restoreAllMocks());
@@ -26,7 +26,7 @@ function sse(events: Record<string, unknown>[]): string {
 	return events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
 }
 
-function startProvider(signal?: AbortSignal) {
+function startProvider(signal?: AbortSignal, onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"]) {
 	const payload = Buffer.from(
 		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test" } }),
 	).toBase64();
@@ -37,6 +37,7 @@ function startProvider(signal?: AbortSignal) {
 			apiKey: `aaa.${payload}.bbb`,
 			preferWebsockets: false,
 			signal,
+			onSseEvent,
 		},
 	);
 }
@@ -125,6 +126,81 @@ describe("Codex provider publication commit", () => {
 		expect(events.some(event => event.type === "toolcall_end")).toBe(false);
 		expect(events.at(-1)?.type).toBe("error");
 		expect((await stream.result()).stopReason).toBe("aborted");
+	});
+
+	it("yields cooperatively and observes timer-triggered abort inside one SSE chunk of deltas", async () => {
+		const controller = new AbortController();
+		const deltaCount = 500;
+		const payload = sse([toolStart, ...Array.from({ length: deltaCount }, () => toolDelta), toolDone, completed]);
+		const encoder = new TextEncoder();
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(streamController) {
+						streamController.enqueue(encoder.encode(payload));
+						streamController.close();
+					},
+				}),
+			),
+		);
+		const sleep = Bun.sleep;
+		const yields: number[] = [];
+		vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
+			await sleep(ms);
+			if (ms === 0) yields.push(ms);
+		});
+		let abortTimer: Timer | undefined;
+		let abortScheduled = false;
+		const stream = startProvider(controller.signal, event => {
+			if (!abortScheduled && event.data.includes("function_call_arguments.delta")) {
+				abortScheduled = true;
+				abortTimer = setTimeout(() => controller.abort(), 0);
+			}
+		});
+		const events: AssistantMessageEvent[] = [];
+		try {
+			for await (const event of stream) events.push(event);
+		} finally {
+			if (abortTimer) clearTimeout(abortTimer);
+		}
+		const result = await stream.result();
+		expect(controller.signal.aborted).toBe(true);
+		expect(yields.length).toBeGreaterThan(0);
+		const deliveredDeltas = events.filter(event => event.type === "toolcall_delta").length;
+		expect(deliveredDeltas).toBeGreaterThan(0);
+		expect(deliveredDeltas).toBeLessThan(deltaCount);
+		expect(events.some(event => event.type === "toolcall_end")).toBe(false);
+		expect(events.at(-1)?.type).toBe("error");
+		expect(result.stopReason).toBe("aborted");
+	});
+
+	it("streams many deltas from one SSE chunk with bounded cooperative yields", async () => {
+		const deltaCount = 250;
+		const payload = sse([toolStart, ...Array.from({ length: deltaCount }, () => toolDelta), toolDone, completed]);
+		const encoder = new TextEncoder();
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(streamController) {
+						streamController.enqueue(encoder.encode(payload));
+						streamController.close();
+					},
+				}),
+			),
+		);
+		const sleep = Bun.sleep;
+		const yields: number[] = [];
+		vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
+			await sleep(ms);
+			if (ms === 0) yields.push(ms);
+		});
+		const events: AssistantMessageEvent[] = [];
+		const stream = startProvider();
+		for await (const event of stream) events.push(event);
+		expect(yields.length).toBeGreaterThanOrEqual(2);
+		expect(events.filter(event => event.type === "toolcall_delta")).toHaveLength(deltaCount);
+		expect(events.some(event => event.type === "toolcall_end")).toBe(true);
+		expect((await stream.result()).stopReason).toBe("toolUse");
 	});
 
 	it("does not emit salvaged toolcall_end when abort occurs at the final salvage flush boundary", async () => {

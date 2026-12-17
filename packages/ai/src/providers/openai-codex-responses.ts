@@ -137,6 +137,8 @@ const CODEX_WEBSOCKET_TRANSPORT_ERROR_PREFIX = "Codex websocket transport error"
 const CODEX_SALVAGED_STREAM_CLOSE_ERROR_CODE = "codex_stream_closed_after_finalized_tool_calls";
 const CODEX_SALVAGED_COMPLETE_TOOL_ARGUMENTS_ERROR_CODE = "codex_stream_closed_after_complete_tool_arguments";
 const CODEX_RECENT_EVENT_LIMIT = 16;
+/** Directly published Codex events between cooperative yields. */
+const CODEX_COOPERATIVE_FLUSH_BATCH_SIZE = 100;
 const CODEX_PREVIOUS_RESPONSE_STALE_CODES = new Set(["previous_response_not_found", "codex_previous_response_stale"]);
 // Some Codex deployments reject a stale continuation anchor with a generic
 // `invalid_request_error` code and name the anchor only in the message
@@ -673,6 +675,8 @@ interface CodexStreamRuntime {
 	degradedIncrementDiagnostics: Set<string>;
 	/** Event queued for publication after a cooperative flush due to replay-eligibility change. */
 	queuedEventAfterFlush: AssistantMessageEvent | null;
+	/** Directly published events since the last cooperative event-loop yield. */
+	directPublishedEventsSinceYield: number;
 	/** An argument event identified a different active item; never salvage this response. */
 	toolArgumentCorrelationFailed: boolean;
 	/** Bounded event descriptors retained for transient stream-close diagnostics. */
@@ -1453,6 +1457,7 @@ function createCodexStreamRuntime(initial: {
 		recentEvents: [],
 		recentEventIndex: 0,
 		queuedEventAfterFlush: null,
+		directPublishedEventsSinceYield: 0,
 	};
 }
 
@@ -1468,6 +1473,9 @@ async function processCodexResponseStream(
 		const eventSink = { push: (event: AssistantMessageEvent) => emitCodexEvent(context, runtime, event) };
 		try {
 			for await (const rawEvent of runtime.eventStream) {
+				if (context.options?.signal?.aborted) {
+					throw new Error("Request was aborted");
+				}
 				firstTokenTime = handleCodexStreamEvent({
 					...context,
 					stream: eventSink,
@@ -1481,9 +1489,19 @@ async function processCodexResponseStream(
 					// Check abort after flush and before publishing queued event to avoid publishing
 					// a stale intermediate completion event after cancellation.
 					if (!context.options?.signal?.aborted) {
-						context.stream.push(runtime.queuedEventAfterFlush);
+						publishCodexEvent(context, runtime, runtime.queuedEventAfterFlush);
 					}
 					runtime.queuedEventAfterFlush = null;
+				}
+				// Directly published delta events bypass the buffered cooperative flush. Yield on a
+				// bounded schedule so timers (including abort) and concurrent work still progress when
+				// one SSE chunk contains many records.
+				if (runtime.directPublishedEventsSinceYield >= CODEX_COOPERATIVE_FLUSH_BATCH_SIZE) {
+					runtime.directPublishedEventsSinceYield = 0;
+					await Bun.sleep(0);
+					if (context.options?.signal?.aborted) {
+						throw new Error("Request was aborted");
+					}
 				}
 				if (runtime.sawTerminalEvent) break;
 			}
@@ -1520,8 +1538,17 @@ function isCodexPartialOutputReplayEligible(output: AssistantMessage, runtime: C
 	);
 }
 
+function publishCodexEvent(
+	context: CodexStreamProcessingContext,
+	runtime: CodexStreamRuntime,
+	event: AssistantMessageEvent,
+): void {
+	context.stream.push(event);
+	runtime.directPublishedEventsSinceYield += 1;
+}
+
 function flushCodexEvents(context: CodexStreamProcessingContext, runtime: CodexStreamRuntime): void {
-	for (const event of runtime.bufferedEvents) context.stream.push(event);
+	for (const event of runtime.bufferedEvents) publishCodexEvent(context, runtime, event);
 	runtime.bufferedEvents.length = 0;
 	runtime.eventsReleased = true;
 }
@@ -1538,7 +1565,6 @@ async function flushCodexEventsCooperatively(
 	// Flush buffered events cooperatively, yielding periodically to allow timers, abort,
 	// and other work to make progress. Process events in batches to avoid starvation.
 	// Check abort signal before starting and after each batch.
-	const batchSize = 100;
 	for (let i = 0; i < runtime.bufferedEvents.length; i++) {
 		// Check abort signal before pushing each event
 		if (context.options?.signal?.aborted) {
@@ -1551,7 +1577,7 @@ async function flushCodexEventsCooperatively(
 		}
 		context.stream.push(runtime.bufferedEvents[i]!);
 		// Yield after each batch to allow other microtasks and abort checks to run
-		if ((i + 1) % batchSize === 0) {
+		if ((i + 1) % CODEX_COOPERATIVE_FLUSH_BATCH_SIZE === 0) {
 			await Bun.sleep(0);
 		}
 	}
@@ -1602,7 +1628,7 @@ function emitCodexEvent(
 			return;
 		}
 		flushCodexEvents(context, runtime);
-		context.stream.push(event);
+		publishCodexEvent(context, runtime, event);
 		return;
 	}
 	// Public consumers cannot retract starts or other structural events. Hold replayable attempts
@@ -1619,7 +1645,7 @@ function emitCodexEvent(
 	}
 	// If there are no buffered events, publish immediately (all events have already been released).
 	flushCodexEvents(context, runtime);
-	context.stream.push(event);
+	publishCodexEvent(context, runtime, event);
 }
 
 async function trySalvageCodexFinalizedToolCalls(
