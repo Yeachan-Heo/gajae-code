@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { postmortem } from "@gajae-code/utils";
+import { confinedSandboxKill } from "@gajae-code/natives";
+import { logger, postmortem } from "@gajae-code/utils";
 import { WorkspaceConfinement } from "./workspace-confine";
 
 const UNSAFE_PROFILE_PATH = /[\u0000-\u001f"()#]/;
@@ -25,10 +26,41 @@ const containers = new Map<string, ConfinedShellContainer>();
 let containerParent: string | undefined;
 
 postmortem.register("confine-sandbox:containers", () => {
-	if (containerParent) fs.rmSync(containerParent, { recursive: true, force: true });
+	if (containerParent) removeContainerParent(containerParent);
 	containerParent = undefined;
 	containers.clear();
 });
+
+/**
+ * End every process still running under a profile built for the container directory
+ * `dir` (the parent of its `home` and `tmp`). A command can detach a process from the
+ * shell, out of its process tree and session, but not out of its sandbox, so the
+ * process is found by what its profile allows: reading `dir/home` but not `dir`, which
+ * holds only this container (see `confinedSandboxKill` in crates/pi-natives).
+ */
+export function endConfinedContainerProcesses(dir: string): void {
+	const home = path.join(dir, "home");
+	if (!fs.existsSync(home)) return;
+	try {
+		confinedSandboxKill(home, dir);
+	} catch (error) {
+		logger.warn("Could not end the processes of a confined shell container", { dir, error: String(error) });
+	}
+}
+
+/** End the processes of every container under `parent`, then remove it. */
+function removeContainerParent(parent: string): void {
+	let names: string[] = [];
+	try {
+		names = fs.readdirSync(parent);
+	} catch {
+		// Already gone.
+	}
+	for (const name of names) {
+		if (name.startsWith("c-")) endConfinedContainerProcesses(path.join(parent, name));
+	}
+	fs.rmSync(parent, { recursive: true, force: true });
+}
 
 /** `gjc-confine-<pid>-<random>`: the container parent of the gjc process `<pid>`. */
 const CONTAINER_PARENT_PATTERN = /^gjc-confine-(\d+)-[^/]+$/;
@@ -44,7 +76,8 @@ function pidAlive(pid: number): boolean {
 
 /**
  * Remove container parents left by gjc processes that died without running their
- * postmortem (a hard kill). A parent whose pid is alive, including a reused pid, stays.
+ * postmortem (a hard kill), ending the processes their shells detached first. A parent
+ * whose pid is alive, including a reused pid, stays.
  */
 export function removeStaleConfinedShellContainers(tmpdir: string): void {
 	let names: string[];
@@ -60,7 +93,7 @@ export function removeStaleConfinedShellContainers(tmpdir: string): void {
 		try {
 			const stat = fs.lstatSync(stale);
 			if (!stat.isDirectory() || stat.uid !== process.getuid?.()) continue;
-			fs.rmSync(stale, { recursive: true, force: true });
+			removeContainerParent(stale);
 		} catch {
 			// Another process removed it first, or it is not ours to remove.
 		}
@@ -69,9 +102,10 @@ export function removeStaleConfinedShellContainers(tmpdir: string): void {
 
 /**
  * The container directories for `root`, created on first use and removed when the
- * process exits. Every command of a session shares them, the way commands in one
- * container share its filesystem. Parents a killed process left behind are removed
- * when the next process creates its own.
+ * process exits, after the processes still running in them are ended. Every command of
+ * a session shares them, the way commands in one container share its filesystem.
+ * Parents a killed process left behind are removed, and their processes ended, when the
+ * next process creates its own.
  */
 export function confinedShellContainer(root: string): ConfinedShellContainer {
 	const key = path.resolve(root);

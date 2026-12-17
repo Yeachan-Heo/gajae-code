@@ -48,6 +48,7 @@ export const canonicalExistingDirectoryIdentity = nativeBindings.canonicalExisti
 export const computerScreenshot = nativeBindings.computerScreenshot;
 export const confinedMkdirAll = nativeBindings.confinedMkdirAll;
 export const confinedOpenRead = nativeBindings.confinedOpenRead;
+export const confinedSandboxKill = nativeBindings.confinedSandboxKill;
 export const confinedUnlink = nativeBindings.confinedUnlink;
 export const confinedWriteFileAtomic = nativeBindings.confinedWriteFileAtomic;
 export const copyToClipboard = nativeBindings.copyToClipboard;

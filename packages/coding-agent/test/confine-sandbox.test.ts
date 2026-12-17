@@ -12,6 +12,7 @@ import {
 	confinedShellEnv,
 	confinedShellHardLinkRefusal,
 	confineSandboxProfile,
+	endConfinedContainerProcesses,
 	removeStaleConfinedShellContainers,
 	sandboxedShellCommand,
 } from "../src/tools/confine-sandbox";
@@ -82,6 +83,72 @@ describe("--confine shell sandbox", () => {
 			await fs.rm(tmpdir, { recursive: true, force: true });
 		}
 	});
+	it.skipIf(process.platform !== "darwin")(
+		"ends a process a confined command detached, and spares unsandboxed and other containers' processes",
+		async () => {
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-detached-")));
+			const other = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-detached-other-")));
+			const unsandboxed = Bun.spawn(["/bin/sleep", "60"]);
+			const detachedPids: number[] = [];
+			try {
+				const ours = await startDetachedSleep(root);
+				const theirs = await startDetachedSleep(other);
+				detachedPids.push(ours, theirs);
+				expect(processAlive(ours)).toBe(true);
+
+				endConfinedContainerProcesses(path.dirname(confinedShellContainer(root).home));
+
+				expect(await waitForExit(ours)).toBe(true);
+				expect(processAlive(theirs)).toBe(true);
+				expect(unsandboxed.exitCode).toBeNull();
+			} finally {
+				unsandboxed.kill();
+				for (const pid of detachedPids) killQuietly(pid);
+				await fs.rm(root, { recursive: true, force: true });
+				await fs.rm(other, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform !== "darwin")(
+		"ends the detached processes of a dead process's container before removing it",
+		async () => {
+			const tmpdir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-stale-procs-")));
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-stale-root-")));
+			let detached: number | undefined;
+			try {
+				const exited = Bun.spawn(["true"]);
+				await exited.exited;
+				const parent = path.join(tmpdir, `gjc-confine-${exited.pid}-dead`);
+				const dir = path.join(parent, "c-1");
+				const container = { home: path.join(dir, "home"), tmp: path.join(dir, "tmp") };
+				for (const sub of [container.home, container.tmp]) await fs.mkdir(sub, { recursive: true });
+				const pidFile = path.join(root, "detached.pid");
+				const shell = Bun.spawn(
+					[
+						"/usr/bin/sandbox-exec",
+						"-p",
+						confineSandboxProfile(root, container),
+						"/bin/sh",
+						"-c",
+						detachScript(pidFile),
+					],
+					{ cwd: root, stdout: "ignore", stderr: "ignore" },
+				);
+				await shell.exited;
+				detached = await readPid(pidFile);
+				expect(processAlive(detached)).toBe(true);
+
+				removeStaleConfinedShellContainers(tmpdir);
+
+				expect(await waitForExit(detached)).toBe(true);
+				expect(await fs.readdir(tmpdir)).toEqual([]);
+			} finally {
+				if (detached !== undefined) killQuietly(detached);
+				await fs.rm(tmpdir, { recursive: true, force: true });
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 	it("quotes a root containing spaces in the sandbox profile", () => {
 		const root = path.join(os.tmpdir(), "My Project");
 		expect(confineSandboxProfile(root, confinedShellContainer(root))).toContain("My Project");
@@ -793,3 +860,55 @@ describe("--confine shell sandbox", () => {
 		);
 	});
 });
+
+/** A command that detaches `sleep 60` into a new session (double fork) and writes its pid to `pidFile`. */
+function detachScript(pidFile: string): string {
+	return `/usr/bin/perl -e 'use POSIX; fork and exit; POSIX::setsid(); fork and exit; open(my $f, ">", $ARGV[0]) or die; print $f $$; close $f; exec "/bin/sleep", "60"' ${JSON.stringify(pidFile)}`;
+}
+
+async function readPid(pidFile: string): Promise<number> {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		const text = await fs.readFile(pidFile, "utf8").catch(() => "");
+		const pid = Number.parseInt(text, 10);
+		if (pid > 0) return pid;
+		await Bun.sleep(25);
+	}
+	throw new Error(`no pid in ${pidFile}`);
+}
+
+/** Run `detachScript` through the confined shell of `root` and return the detached pid. */
+async function startDetachedSleep(root: string): Promise<number> {
+	const pidFile = path.join(root, "detached.pid");
+	const shell = Bun.spawn(["/bin/sh", "-c", sandboxedShellCommand(detachScript(pidFile), root)], {
+		cwd: root,
+		stdout: "ignore",
+		stderr: "ignore",
+	});
+	await shell.exited;
+	return readPid(pidFile);
+}
+
+function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function waitForExit(pid: number): Promise<boolean> {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (!processAlive(pid)) return true;
+		await Bun.sleep(25);
+	}
+	return false;
+}
+
+function killQuietly(pid: number): void {
+	try {
+		process.kill(pid, "SIGKILL");
+	} catch {
+		// Already gone.
+	}
+}
