@@ -827,6 +827,220 @@ function windowsRuntimeRootForDirectory(directory: string): string | undefined {
 	return windowsInstallRoot(`${trimmed}\\runtime.exe`);
 }
 
+export interface BrushWindowsPathOptions {
+	/** Git executable directories appended by Brush's Windows shell setup. */
+	gitPaths?: readonly string[];
+	/** Git/MSYS install roots used to translate MSYS-style PATH entries. */
+	installRoots?: readonly string[];
+	/** Directory existence probe; defaults to the filesystem. */
+	isDirectory?: (directory: string) => boolean;
+}
+
+function filesystemIsDirectory(directory: string): boolean {
+	try {
+		return fs.statSync(directory).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function filesystemIsFile(file: string): boolean {
+	try {
+		return fs.statSync(file).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function isWindowsStylePath(value: string): boolean {
+	return /^[A-Za-z]:/u.test(value) || value.startsWith("\\\\");
+}
+
+function isDriveLetter(value: string): boolean {
+	return /^[A-Za-z]$/u.test(value);
+}
+
+function normalizeBrushWindowsPath(value: string): string {
+	const trimmed = value.trim();
+	const unquoted = trimmed.replace(/^"+|"+$/gu, "");
+	if (!unquoted) return "";
+	try {
+		return fs.realpathSync(unquoted);
+	} catch {
+		const normalized = path.win32.normalize(unquoted);
+		return normalized.length > 3 && normalized.endsWith("\\") ? normalized.slice(0, -1) : normalized;
+	}
+}
+
+/** Mirror Brush's MSYS/Cygwin segment translation for a Windows shell PATH. */
+function translateBrushMsysSegment(
+	segment: string,
+	installRoots: readonly string[],
+	isDirectory: (directory: string) => boolean,
+): string | undefined {
+	const trimmed = segment.trim().replace(/^"+|"+$/gu, "");
+	if (!trimmed || isWindowsStylePath(trimmed)) return undefined;
+	const forward = trimmed.replace(/\\/gu, "/");
+	if (!forward.startsWith("/")) return undefined;
+	const rest = forward.slice(1);
+	const slash = rest.indexOf("/");
+	if (slash !== -1) {
+		const head = rest.slice(0, slash);
+		if (isDriveLetter(head)) {
+			return `${head.toUpperCase()}:\\${rest.slice(slash + 1).replace(/\//gu, "\\")}`;
+		}
+	} else if (isDriveLetter(rest)) {
+		return `${rest.toUpperCase()}:\\`;
+	}
+	const relative = rest.replace(/\//gu, "\\");
+	if (relative.startsWith("\\")) return undefined;
+	for (const root of installRoots) {
+		const candidate = path.win32.join(root, relative);
+		if (isDirectory(candidate)) return candidate;
+	}
+	return undefined;
+}
+
+function gitInstallRootFromExecutable(gitPath: string): string | undefined {
+	const parent = path.win32.dirname(gitPath);
+	if (!parent || parent === gitPath) return undefined;
+	const parentName = path.win32.basename(parent).toLowerCase();
+	if (parentName === "cmd") {
+		const grandparent = path.win32.dirname(parent);
+		return grandparent === parent ? undefined : grandparent;
+	}
+	if (parentName === "bin") {
+		const grandparent = path.win32.dirname(parent);
+		if (grandparent === parent) return undefined;
+		const grandparentName = path.win32.basename(grandparent).toLowerCase();
+		if (grandparentName === "usr" || grandparentName === "mingw64" || grandparentName === "mingw32") {
+			const root = path.win32.dirname(grandparent);
+			return root === grandparent ? undefined : root;
+		}
+		return grandparent;
+	}
+	const grandparent = path.win32.dirname(parent);
+	return grandparent === parent ? undefined : grandparent;
+}
+
+function hasWindowsGitCommand(directory: string): boolean {
+	if (!filesystemIsDirectory(directory)) return false;
+	return ["git.exe", "git.cmd", "git.bat"].some(name => filesystemIsFile(path.win32.join(directory, name)));
+}
+
+function gitPathsForWindowsInstallRoot(root: string): string[] {
+	const paths: string[] = [];
+	const cmd = path.win32.join(root, "cmd");
+	if (hasWindowsGitCommand(cmd)) paths.push(cmd);
+	const bin = path.win32.join(root, "bin");
+	if (hasWindowsGitCommand(bin)) paths.push(bin);
+	const usrBin = path.win32.join(root, "usr", "bin");
+	if (hasWindowsGitCommand(usrBin) || filesystemIsFile(path.win32.join(usrBin, "ls.exe"))) paths.push(usrBin);
+	return paths;
+}
+
+function queryWindowsGitInstallPathFromRegistry(): string | undefined {
+	try {
+		for (const key of ["HKLM\\SOFTWARE\\GitForWindows", "HKLM\\SOFTWARE\\WOW6432Node\\GitForWindows"]) {
+			const result = Bun.spawnSync(["reg.exe", "query", key, "/v", "InstallPath"], {
+				stdout: "pipe",
+				stderr: "ignore",
+				windowsHide: true,
+			});
+			if (result.exitCode !== 0) continue;
+			const output = new TextDecoder().decode(result.stdout);
+			const match = /^[ \t]*InstallPath[ \t]+REG_[A-Z0-9_]+[ \t]+(.+?)[ \t]*$/imu.exec(output);
+			const value = match?.[1]?.trim();
+			if (value) return value;
+		}
+	} catch {
+		// Discovery falls back to `where git` and then to the inherited PATH.
+	}
+	return undefined;
+}
+
+function queryWindowsGitInstallPathFromWhere(): string | undefined {
+	try {
+		const result = Bun.spawnSync(["where", "git"], {
+			stdout: "pipe",
+			stderr: "ignore",
+			windowsHide: true,
+		});
+		if (result.exitCode !== 0) return undefined;
+		const line = new TextDecoder().decode(result.stdout).split(/\r?\n/u)[0]?.trim();
+		return line ? gitInstallRootFromExecutable(line) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+let cachedBrushWindowsSetup: { installRoots: string[]; gitPaths: string[] } | undefined;
+
+function discoverBrushWindowsSetup(): { installRoots: string[]; gitPaths: string[] } {
+	if (process.platform !== "win32") return { installRoots: [], gitPaths: [] };
+	if (cachedBrushWindowsSetup) return cachedBrushWindowsSetup;
+	const installPaths = [queryWindowsGitInstallPathFromRegistry(), queryWindowsGitInstallPathFromWhere()].filter(
+		(value): value is string => Boolean(value),
+	);
+	const installRoots: string[] = [];
+	const seenRoots = new Set<string>();
+	const gitPaths: string[] = [];
+	const seenPaths = new Set<string>();
+	for (const installPath of installPaths) {
+		const normalizedRoot = normalizeBrushWindowsPath(installPath);
+		if (normalizedRoot && !seenRoots.has(normalizedRoot)) {
+			seenRoots.add(normalizedRoot);
+			installRoots.push(installPath);
+		}
+		for (const gitPath of gitPathsForWindowsInstallRoot(installPath)) {
+			const normalizedPath = normalizeBrushWindowsPath(gitPath);
+			if (!normalizedPath || seenPaths.has(normalizedPath)) continue;
+			seenPaths.add(normalizedPath);
+			gitPaths.push(gitPath);
+		}
+	}
+	cachedBrushWindowsSetup = { installRoots, gitPaths };
+	return cachedBrushWindowsSetup;
+}
+
+/**
+ * Model the Windows PATH that Brush's shell setup produces before a command
+ * runs: translate MSYS-style entries and append Git executable directories
+ * (`cmd`, `bin`, `usr/bin`) discovered from the registry or `where git`.
+ */
+export function applyBrushWindowsPath(existingPath: string, options: BrushWindowsPathOptions = {}): string {
+	const discovered =
+		options.installRoots === undefined && options.gitPaths === undefined
+			? discoverBrushWindowsSetup()
+			: { installRoots: options.installRoots ?? [], gitPaths: options.gitPaths ?? [] };
+	const { installRoots, gitPaths } = discovered;
+	if (installRoots.length === 0 && gitPaths.length === 0) return existingPath;
+	const isDirectory = options.isDirectory ?? filesystemIsDirectory;
+	const segments: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of existingPath.split(";")) {
+		const rawString = raw;
+		if (!rawString.trim()) continue;
+		const translated = translateBrushMsysSegment(rawString, installRoots, isDirectory) ?? rawString;
+		const normalized = normalizeBrushWindowsPath(translated);
+		if (!normalized) {
+			segments.push(translated);
+			continue;
+		}
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+		segments.push(translated);
+	}
+	for (const gitPath of gitPaths) {
+		if (!isDirectory(gitPath)) continue;
+		const normalized = normalizeBrushWindowsPath(gitPath);
+		if (!normalized || seen.has(normalized)) continue;
+		seen.add(normalized);
+		segments.push(gitPath);
+	}
+	return segments.join(";");
+}
+
 function normalizePosixMount(point: string): string | undefined {
 	const trimmed = point.trim();
 	if (!trimmed.startsWith("/")) return undefined;
@@ -2923,8 +3137,15 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			return refusal("a nested xargs command cannot be checked");
 		}
 		const runtimeState = overlayStateDelta(unwrapped.child, innerCommand.child, state);
+		if (innerBase !== "rm" && innerBase !== "find") {
+			// Only rm and find have their effects modeled below. A recognized link/path
+			// mutator or any other unmodeled xargs utility can reroute later deletion,
+			// so fail closed before a subsequent recursive deletion trusts stale paths.
+			// `xargs` with no command defaults to echo and has no filesystem effect.
+			if (innerBase !== undefined) ctx.linksMayChange = true;
+			return undefined;
+		}
 		if (parsed.replacement?.kind === "J") {
-			if (innerBase !== "rm" && innerBase !== "find") return undefined;
 			if (innerCommand.chdirs.length || parsed.inputModeUnchecked) {
 				return refusal("the xargs input mode or working directory cannot be checked");
 			}
@@ -3102,9 +3323,39 @@ function resolvePhysicalDirectory(base: string, target: string, ctx: Context): s
 	return current;
 }
 
+/**
+ * Update OLDPWD after a modeled `cd`/`pushd`/`popd`. On a successful directory
+ * change the shell sets OLDPWD to the previous PWD; when the change may have
+ * failed the previous OLDPWD remains possible, so keep both possibilities.
+ */
+function updateOldPwdAfterDirectoryChange(state: State, priorCwds: readonly string[], uncertain: boolean) {
+	if (uncertain || state.cwdUnknown) {
+		state.vars.set("OLDPWD", [unknown()]);
+		return;
+	}
+	const values: Expansion[] = [];
+	const seen = new Set<string>();
+	const push = (option: Expansion) => {
+		const key = option.text === undefined ? UNKNOWN : option.text;
+		if (seen.has(key)) return;
+		seen.add(key);
+		values.push(option);
+	};
+	if (isSet("OLDPWD", state)) {
+		for (const option of lookupVariable("OLDPWD", state)) push(option);
+	} else {
+		push(literal(""));
+	}
+	for (const cwd of priorCwds) push(literal(cwd));
+	state.vars.set("OLDPWD", values.length > MAX_EXPANSIONS ? [unknown()] : values);
+}
+
 function changeDirectory(simple: Simple, program: string, args: Word[], state: State, child: State, ctx: Context) {
 	let index = 0;
 	let physical = false;
+	const priorCwds = [...state.cwds];
+	const priorCwdUnknown = state.cwdUnknown;
+	const invalidateOldPwd = () => state.vars.set("OLDPWD", [unknown()]);
 	if (program === "cd") {
 		while (index < args.length) {
 			const option = textOf(args[index], state, ctx);
@@ -3128,6 +3379,7 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 		: (child.vars.get("HOME") ?? [literal(homeText(child, ctx))]);
 	if (program === "popd" || args.length > index + 1 || (!operand && program === "pushd")) {
 		state.cwdUnknown = true;
+		invalidateOldPwd();
 		return;
 	}
 	// CDPATH search depends on which directories exist at execution time.
@@ -3136,31 +3388,37 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 	for (const target of targets) {
 		if (!target.text || target.text === "-" || target.globbed) {
 			state.cwdUnknown = true;
+			invalidateOldPwd();
 			return;
 		}
 		const resolvedTarget = resolveWindowsPosixTarget(target.text, ctx);
 		if ("problem" in resolvedTarget) {
 			state.cwdUnknown = true;
+			invalidateOldPwd();
 			return;
 		}
 		const dir = resolvedTarget.host;
 		if (ctx.windows && /^\/(?!\/)/u.test(dir)) {
 			state.cwdUnknown = true;
+			invalidateOldPwd();
 			return;
 		}
 		if (search && !ctx.pathApi.isAbsolute(dir) && !/^\.\.?(?:\/|$)/u.test(target.text)) {
 			state.cwdUnknown = true;
+			invalidateOldPwd();
 			return;
 		}
 		for (const cwd of state.cwds) {
 			const resolved = physical ? resolvePhysicalDirectory(cwd, dir, ctx) : ctx.pathApi.resolve(cwd, dir);
 			if (resolved === undefined) {
 				state.cwdUnknown = true;
+				invalidateOldPwd();
 				return;
 			}
 			next.add(resolved);
 		}
 	}
+	updateOldPwdAfterDirectoryChange(state, priorCwds, priorCwdUnknown);
 	// Inside `cd dir && ...` the shell is in `dir`; after that chain `cd` may have failed.
 	if (simple.command.next === "&&") {
 		state.pendingCwds.push(...state.cwds);

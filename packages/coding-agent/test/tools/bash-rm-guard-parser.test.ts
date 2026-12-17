@@ -2,7 +2,11 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { checkRecursiveDeletion, parseWindowsPosixMounts } from "@gajae-code/coding-agent/tools/bash-rm-guard";
+import {
+	applyBrushWindowsPath,
+	checkRecursiveDeletion,
+	parseWindowsPosixMounts,
+} from "@gajae-code/coding-agent/tools/bash-rm-guard";
 
 const home = "/home/agent";
 const sessionRoot = `${home}/work/repo`;
@@ -814,6 +818,69 @@ describe("recursive deletion preflight (parser only)", () => {
 			checkRecursiveDeletion(`env Path=${cygwinPath} rm -rf /tmp/build-output`, {
 				...windows,
 				env: { HOME: "C:/Users/Alice", PATH: gitPath },
+			}).block,
+		).toBe(true);
+	});
+
+	it("refuses deletion redirected by a link-mutating xargs command", () => {
+		const mutate = "printf '%s\\n' /tmp/gjc-home-link | xargs ln -s /home";
+		expect(checkRecursiveDeletion(`${mutate}; rm -rf /tmp/gjc-home-link/agent`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`${mutate} && rm -rf /tmp/gjc-home-link/agent`, options).block).toBe(true);
+		// Another xargs-dispatched utility is not modeled for link effects either.
+		expect(
+			checkRecursiveDeletion(
+				"printf '%s\\n' /tmp/gjc-home-link | xargs touch; rm -rf /tmp/gjc-home-link/agent",
+				options,
+			).block,
+		).toBe(true);
+		expect(checkRecursiveDeletion("printf '%s\\n' /tmp/kept | xargs rm -rf", options).block).toBe(false);
+		expect(checkRecursiveDeletion(mutate, options).block).toBe(false);
+	});
+
+	it("updates OLDPWD when cd changes directories", () => {
+		const local = { ...options, cwd: sessionRoot, env: { HOME: home, OLDPWD: "/tmp" } };
+		expect(checkRecursiveDeletion('cd /tmp && rm -rf "$OLDPWD"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('cd /tmp; rm -rf "$OLDPWD"', local).block).toBe(true);
+		expect(checkRecursiveDeletion('cd /tmp; rm -rf "$OLDPWD"', { ...local, cwd: "/tmp" }).block).toBe(false);
+		// An uncertain cd cannot establish OLDPWD and fails closed.
+		expect(checkRecursiveDeletion('cd "$UNKNOWN"; rm -rf "$OLDPWD"', local).block).toBe(true);
+	});
+
+	it("uses the Windows PATH augmented by Brush shell setup", () => {
+		const gitRoot = "C:\\Program Files\\Git";
+		const windows = {
+			platform: "win32" as const,
+			shell: `${gitRoot}\\bin\\bash.exe`,
+			posixMounts: parseWindowsPosixMounts(["C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0"]),
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			sessionRoot: "C:/work/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\Windows\\System32" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(true);
+		const setupPath = applyBrushWindowsPath(windows.env.PATH, {
+			installRoots: [gitRoot],
+			gitPaths: [`${gitRoot}\\cmd`, `${gitRoot}\\bin`, `${gitRoot}\\usr\\bin`],
+			isDirectory: () => true,
+		});
+		expect(setupPath.split(";")).toContain(`${gitRoot}\\usr\\bin`);
+		const translated = applyBrushWindowsPath("/usr/bin;C:\\Windows\\System32", {
+			installRoots: [gitRoot],
+			gitPaths: [],
+			isDirectory: directory => directory.toLowerCase() === `${gitRoot}\\usr\\bin`.toLowerCase(),
+		});
+		expect(translated).toBe(`${gitRoot}\\usr\\bin;C:\\Windows\\System32`);
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/build-output", {
+				...windows,
+				env: { ...windows.env, PATH: setupPath },
+			}).block,
+		).toBe(false);
+		// A command-level PATH override still replaces the setup PATH.
+		expect(
+			checkRecursiveDeletion("env PATH=C:\\cygwin64\\bin rm -rf /tmp/build-output", {
+				...windows,
+				env: { ...windows.env, PATH: setupPath },
 			}).block,
 		).toBe(true);
 	});

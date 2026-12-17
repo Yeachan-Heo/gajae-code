@@ -77,7 +77,7 @@ import { applyBashFixups } from "./bash-command-fixup";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import { checkBashInterception } from "./bash-interceptor";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
-import { checkRecursiveDeletion } from "./bash-rm-guard";
+import { applyBrushWindowsPath, checkRecursiveDeletion } from "./bash-rm-guard";
 import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-skill-urls";
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
@@ -1599,6 +1599,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// native command overlay applies explicit values after inherited unsets.
 		delete guardEnv.GJC_LIFECYCLE_REQUEST_ID;
 		for (const name of unsetEnv) delete guardEnv[name];
+		// On Windows, Brush's non-PTY shell setup translates MSYS entries and appends
+		// Git exec directories before the per-command environment is applied.
+		if (process.platform === "win32" && !interactive) {
+			let basePath: string | undefined;
+			for (const [key, value] of Object.entries(guardEnv)) {
+				if (key.toUpperCase() === "PATH" && value !== undefined) basePath = value;
+			}
+			const setupPath = applyBrushWindowsPath(basePath ?? "");
+			if (setupPath !== (basePath ?? "")) {
+				for (const key of Object.keys(guardEnv)) {
+					if (key.toUpperCase() === "PATH") delete guardEnv[key];
+				}
+				if (setupPath !== "" || basePath !== undefined) guardEnv.PATH = setupPath;
+			}
+		}
 		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
 		const recursiveDeletion = checkRecursiveDeletion(command, {
 			shell: shellConfig.shell,
