@@ -2,6 +2,50 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Added
+
+- Cooperative pause checkpoints can identify runtime dependency suspension with `pauseReason: "awaited_jobs"`, without aborting tools or conflating the hold with a manually paused task.
+
+- Compaction, turn-prefix and handoff summarization failures now throw `SummarizationProviderError`, which keeps the existing `<stage> failed: <reason>` message and also carries the provider-reported `errorStatus` and the revalidated `providerDiagnostic` (#8216).
+
+### Changed
+
+- Avoid loading the default model catalog for injected models and skip unnecessary conversion keys for the built-in role filter.
+- Avoid cloning already-published callback updates when no listener is attached, while preserving managed staging and live listener changes.
+
+- Avoid copying previously verified inherited message digests when a child supplies its full conversation history.
+
+- Reuse immutable inherited messages when synchronizing child-only histories, including after child compaction.
+- Drain steering and follow-up queues without copying the pending backlog on each dequeue.
+
+- Avoid loading unrelated provider and model management modules from the core Agent execution path.
+
+- Reduce per-turn serialization for single text blocks and tool results. Avoid allocating a normalized message array when the provider requires no changes.
+
+- Reuse the previous prompt's digest prefix when messages are appended without changing reported prompt hashes.
+
+- Reduce allocations when checking plain text against an inherited snapshot while retaining full serialization for accessors and metadata.
+
+- Avoid serializing plain user text for conversion cache checks and share immutable message vectors between seeded histories.
+
+- Reuse prompt digest storage across turns and shrink it when the history is compacted.
+
+### Fixed
+
+- Compaction preparation re-expands a trailing OpenAI remote compaction the active model cannot replay instead of retaining it and losing history when switching models (#7923)
+
+- Optimizes OpenAI compaction history builder call-id tracking to avoid O(N^2) rescans of input (port omp 53917fc382)
+- Preserves informative tool results in branch summaries for abandoned-branch observations during tree navigation (port omp 644a20638b)
+
+- Record the user's language in compaction, split-turn and handoff summaries, so the resumed agent keeps answering in it after the user's own messages have been summarized away.
+- Keep the previous summary as the history of a split turn with no new history, instead of replacing it with "No prior history.", so its goals and recorded user language survive.
+
+### Performance
+
+- Deduplicate redundant managed assistant shell clones, event snapshots, and duplicate JSON/clone-surface byte walks across streaming delta frames in `packages/agent/src/agent-loop.ts` using per-transaction string byte caching and WeakMap-tracked detached shells, while preserving event-time isolation, transient Unicode escape evidence stripping, and untrusted-DAG getter accounting.
+
 ## [0.22.5] - 2026-12-07
 
 ### Fixed

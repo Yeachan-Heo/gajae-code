@@ -537,6 +537,12 @@ export interface CreateAgentSessionOptions {
 	authStorage?: AuthStorage;
 	/** Model registry. Default: discoverModels(authStorage, agentDir) */
 	modelRegistry?: ModelRegistry;
+	/**
+	 * Allow a caller-owned registry to discover missing provider-qualified saved models on resume.
+	 * Uses the session's credential scope after pin replay. Does not transfer registry ownership
+	 * or enable general background refresh. Omit for shared registries that must not be mutated.
+	 */
+	refreshSavedModelProviders?: boolean;
 	/** @internal Allows the first-party CLI root to mutate its own registry and observe an admission attempt. */
 	modelRegistryStartupMutation?: { owner: "cli-root"; onAttempt(): void };
 
@@ -2055,6 +2061,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		inheritedMcpToolsUnsubscribe = undefined;
 		unsubscribe?.();
 	};
+	// Released on every exit; a leaked reservation would stall other contexts' discovery.
+	let releaseSavedModelRestore: (() => void) | undefined;
 
 	try {
 		const applyCredentialSelector = (scopeId: string, provider: string, selector: AuthCredentialSelector): void => {
@@ -2496,6 +2504,53 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		const hasExplicitModel = options.model !== undefined || options.modelPattern !== undefined;
+		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
+		const persistedDefaultChain = existingSession.configuredModelChains.default;
+		const defaultModelEntries =
+			resumeModelBehavior === "useCurrentDefault"
+				? []
+				: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
+					? persistedDefaultChain.entries
+					: existingSession.models.default
+						? [existingSession.models.default]
+						: [];
+		// An opt-in resume holds a registry reservation from saved-model cleanup through
+		// selection, so another context's refresh cannot republish its rows in between.
+		// Extension loading runs unreserved; late recovery reserves and cleans again.
+		let revalidateOnLateRestore = false;
+		const beginSavedModelRestore = async (): Promise<void> => {
+			releaseSavedModelRestore = await modelRegistry.reserveSavedModelRestore(credentialSessionId);
+			const providers = new Set(defaultModelEntries.map(entry => parseModelString(entry)?.provider));
+			for (const provider of providers) {
+				if (!provider) continue;
+				const removed = await modelRegistry.invalidateUnscopedSavedModels(provider, credentialSessionId);
+				// Extension loading may have replaced even the usable same-provider fallback.
+				if (revalidateOnLateRestore && removed) {
+					await refreshMissingQualifiedModelProviders(
+						defaultModelEntries.filter(entry => parseModelString(entry)?.provider === provider),
+						modelRegistry,
+						credentialSessionId,
+					);
+				}
+			}
+			revalidateOnLateRestore = true;
+		};
+		const endSavedModelRestore = (): void => {
+			releaseSavedModelRestore?.();
+			releaseSavedModelRestore = undefined;
+		};
+		if (
+			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
+			(!options.credentialSelector || options.credentialSelector.provider) &&
+			!hasExplicitModel &&
+			hasExistingSession &&
+			defaultModelEntries.length > 0
+		) {
+			// Discover after credential replay but before taking the default-role snapshot: the
+			// configured default may itself be the model this lookup makes available.
+			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore();
+			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
+		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
 		};
@@ -2531,26 +2586,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let modelFallbackMessage: string | undefined;
 		if (!hasExplicitModel && configuredDefaultPatterns.length > 0 && !defaultRoleSpec.model) {
 			modelFallbackMessage = `Model ${configuredDefaultPatterns.join(" -> ")} not found`;
-		}
-		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
-		const persistedDefaultChain = existingSession.configuredModelChains.default;
-		const defaultModelEntries =
-			resumeModelBehavior === "useCurrentDefault"
-				? []
-				: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
-					? persistedDefaultChain.entries
-					: existingSession.models.default
-						? [existingSession.models.default]
-						: [];
-		if (
-			startupRegistryMutationAuthorized &&
-			!hasExplicitModel &&
-			hasExistingSession &&
-			defaultModelEntries.length > 0
-		) {
-			// Resume skips startup discovery, so refresh a missing saved provider
-			// before resolution when this session owns authority to mutate the registry.
-			await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
 		}
 		const persistedProfileName =
 			persistedDefaultChain?.origin === "profile-activation" ? persistedDefaultChain.identity : undefined;
@@ -2692,6 +2727,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			});
 		}
+		endSavedModelRestore();
 
 		// If still no model, try settings default.
 		// Skip settings fallback when an explicit model was requested.
@@ -4965,6 +5001,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// recovery lookup. Reconsider the saved chain against that completed
 		// catalog before retaining a durable runtime fallback.
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
+			// Rows another context published while extensions loaded are unverified here.
+			if (revalidateOnLateRestore) await beginSavedModelRestore();
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 				modelRegistry,
@@ -5077,6 +5115,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						"Saved session credential is unavailable. Re-pin a credential or select AUTO explicitly.";
 				}
 			}
+			endSavedModelRestore();
 		}
 
 		let startupCredentialModelRejected = false;
@@ -7262,6 +7301,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		return creationResult;
 	} catch (error) {
 		parentCapabilityGrant?.revoke();
+		releaseSavedModelRestore?.();
 		// Capture pending owner work before asynchronous startup teardown can yield.
 		const startupPythonCleanup = disposeKernelSessionsByOwner(evalKernelOwnerId);
 		void startupPythonCleanup.catch(() => {});
