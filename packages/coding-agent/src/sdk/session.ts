@@ -1972,6 +1972,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let sessionManager!: SessionManager;
 	let hasSession = false;
 	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
+	let releaseExtensionResources: (() => Promise<void>) | undefined;
 	let processCwdClaimed = false;
 	let hasRegistered = false;
 	let asyncJobManager: AsyncJobManager | undefined;
@@ -4983,6 +4984,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		};
 		const extensionsResult: LoadExtensionsResult = options.preloadedExtensions ?? (await loadStartupExtensions());
+		releaseExtensionResources = extensionsResult.release;
 		if (options.preloadedExtensions === undefined) {
 			for (const { path: extPath, error } of extensionsResult.errors) {
 				logger.warn("Failed to load extension", { path: extPath, error });
@@ -6470,6 +6472,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			promptTemplates,
 			slashCommands,
 			extensionRunner,
+			releaseExtensionResources,
 			customCommands: customCommandsResult.commands,
 			skills,
 			skillWarnings,
@@ -7456,6 +7459,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			await attemptCleanup(() => disposeVmContextsByOwner(evalKernelOwnerId));
 			await attemptCleanup(closeOwnedSettings);
 		}
+		await attemptCleanup(async () => {
+			await releaseExtensionResources?.();
+		});
 		if (processCwdClaimed)
 			await attemptCleanup(() => {
 				SessionManager.releaseProcessCwdOwnership(sessionManager);
