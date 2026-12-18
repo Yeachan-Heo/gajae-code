@@ -1322,6 +1322,68 @@ describe("SkillTool", () => {
 		}
 	});
 
+	it("refuses a boundary-less ralplan handoff for a legacy conclusive mission", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			const paths = getAutoresearchPaths(cwd, sessionId);
+			await fs.mkdir(paths.dir, { recursive: true });
+			await Bun.write(
+				paths.missionPath,
+				JSON.stringify({
+					objective: "Legacy mission",
+					mode: "web",
+					deliverables: [],
+					constraints: [],
+					assumptions: [],
+					slug: "legacy-mission",
+					intake: "cold",
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-01-01T00:03:00.000Z",
+				}),
+			);
+			await Bun.write(
+				paths.ledgerPath,
+				`${JSON.stringify({
+					eventId: "legacy-verdict",
+					event: "verdict_issued",
+					timestamp: "2026-01-01T00:01:00.000Z",
+					slug: "legacy-mission",
+					verdictReceipt: {
+						receiptId: "legacy-receipt",
+						status: { disposition: "conclusive" },
+						evidence: ["legacy verdict"],
+						caveats: [],
+						evaluator: "mission-agent",
+						issuedAt: "2026-01-01T00:01:00.000Z",
+					},
+				})}\n`,
+			);
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(tool.execute("legacy-handoff-boundary", { name: "ralplan" })).rejects.toThrow(
+				"requires a bound execution boundary",
+			);
+			expect(captured).toHaveLength(0);
+			expect(await Bun.file(paths.missionPath).exists()).toBe(true);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	it("refuses a conclusive ralplan handoff when no execution boundary was selected or supplied", async () => {
 		const cwd = await makeTempCwd();
 		const sessionId = "s1";

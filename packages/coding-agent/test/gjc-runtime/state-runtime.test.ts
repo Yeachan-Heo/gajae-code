@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { getAutoresearchPaths } from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import { deepInterviewCharacterCount } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
 import {
 	activeSnapshotPath,
@@ -746,6 +747,55 @@ describe("native gjc state runtime", () => {
 		expect(result.status).toBe(0);
 		const onDisk = JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "ralplan"), "utf-8"));
 		expect(onDisk.active).toBe(false);
+	});
+
+	it("refuses a boundary-less ralplan handoff for a legacy conclusive autoresearch mission", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+		);
+		await fs.writeFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "legacy-mission",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}\n`,
+		);
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+
+		const result = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--json"],
+			root,
+		);
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("requires a selected Ralplan execution boundary");
 	});
 
 	it("still errors when no mode is supplied and no active workflow exists", async () => {

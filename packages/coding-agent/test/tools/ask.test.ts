@@ -8,6 +8,7 @@ import {
 	autoresearchIssueVerdict,
 	autoresearchRead,
 	autoresearchWrite,
+	getAutoresearchPaths,
 } from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import type { AppendOrMergeResult } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import * as deepInterviewRecorder from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
@@ -6340,6 +6341,69 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 			executionBoundary: "plan-only",
 			selectedOption: "ralplan",
 		});
+	});
+
+	it("fails closed on the canonical handoff path for a legacy mission without a generation", async () => {
+		const sessionId = "ask-autoresearch-legacy";
+		const cwd = askFixture.path(".");
+		const paths = getAutoresearchPaths(cwd, sessionId);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+			"utf-8",
+		);
+		const legacyVerdict = {
+			eventId: "legacy-verdict",
+			event: "verdict_issued",
+			timestamp: "2026-01-01T00:01:00.000Z",
+			slug: "legacy-mission",
+			verdictReceipt: {
+				receiptId: "legacy-receipt",
+				status: { disposition: "conclusive" },
+				evidence: ["legacy verdict"],
+				caveats: [],
+				evaluator: "mission-agent",
+				issuedAt: "2026-01-01T00:01:00.000Z",
+			},
+		};
+		await fs.writeFile(paths.ledgerPath, `${JSON.stringify(legacyVerdict)}\n`, "utf-8");
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+
+		await expect(
+			tool.execute(
+				"ask-autoresearch-legacy",
+				{
+					questions: [
+						{
+							id: "verdict-handoff",
+							question: "Choose the next step",
+							requireExplicitAnswer: true,
+							options: [
+								{ label: "ralplan" },
+								{ label: "deep-interview" },
+								{ label: "Implementation plan (approval required)" },
+								{ label: "stop" },
+							],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				createContext({ select: async () => "ralplan" }),
+			),
+		).rejects.toThrow("requires a bound mission generation");
+		expect((await autoresearchRead(cwd, sessionId)).mission?.handoffChoice).toBeUndefined();
 	});
 
 	it("rejects a delayed handoff answer after the mission generation changes", async () => {

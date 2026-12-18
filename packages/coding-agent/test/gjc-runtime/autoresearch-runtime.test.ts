@@ -76,6 +76,42 @@ async function writeSpec(root: string, content: string): Promise<string> {
 	return specPath;
 }
 
+async function writeLegacyConclusiveMission(root: string, slug = "tokenizer-mission") {
+	const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+	await fs.mkdir(paths.dir, { recursive: true });
+	const createdAt = "2026-01-01T00:00:00.000Z";
+	await Bun.write(
+		paths.missionPath,
+		JSON.stringify({
+			objective: "Legacy mission",
+			mode: "web",
+			deliverables: [],
+			constraints: [],
+			assumptions: [],
+			slug,
+			intake: "cold",
+			createdAt,
+			updatedAt: "2026-01-01T00:03:00.000Z",
+		}),
+	);
+	const legacyVerdict = {
+		eventId: "legacy-verdict",
+		event: "verdict_issued",
+		timestamp: "2026-01-01T00:01:00.000Z",
+		slug,
+		verdictReceipt: {
+			receiptId: "legacy-receipt",
+			status: { disposition: "conclusive" },
+			evidence: ["legacy verdict"],
+			caveats: [],
+			evaluator: "mission-agent",
+			issuedAt: "2026-01-01T00:01:00.000Z",
+		},
+	};
+	await Bun.write(paths.ledgerPath, `${JSON.stringify(legacyVerdict)}\n`);
+	return paths;
+}
+
 async function interruptRetirementMidMove(root: string): Promise<void> {
 	const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
 	const rename = fs.rename;
@@ -890,6 +926,15 @@ describe("autoresearch ledger", () => {
 		expect(state.mission?.handoffChoice).toBeUndefined();
 	});
 
+	it("treats a base-era conclusive verdict without mission identity as conclusive", async () => {
+		const root = await tempDir();
+		await writeLegacyConclusiveMission(root);
+		const state = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(state.missionExists).toBe(true);
+		expect(state.missionId).toBeUndefined();
+		expect(state.conclusive).toBe(true);
+	});
+
 	it("derives handoff conclusiveness only from the current mission generation", async () => {
 		const root = await tempDir();
 		const first = await autoresearchWrite(baseMission(root));
@@ -1031,7 +1076,11 @@ describe("autoresearch ledger", () => {
 
 		await interruptRetirementMidMove(root);
 		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
-		expect(await Bun.file(path.join(paths.dir, "ledger.jsonl")).exists()).toBe(true);
+		const liveLedger = (await Bun.file(path.join(paths.dir, "ledger.jsonl")).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { event: string });
+		expect(liveLedger.filter(event => event.event === "mission_cleared")).toHaveLength(1);
 		expect(await Bun.file(path.join(paths.dir, "runs.jsonl")).exists()).toBe(true);
 
 		await autoresearchWrite(baseMission(root, { slug: "successor-mission" }));
@@ -1152,6 +1201,54 @@ describe("autoresearch ledger", () => {
 		expect(recovered.cleared).toBe(true);
 		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
 		expect(await Bun.file(paths.missionPath).exists()).toBe(false);
+		const retiredLedger = (await Bun.file(path.join(recovered.retiredTo!, "ledger.jsonl")).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { event: string });
+		expect(retiredLedger.filter(event => event.event === "mission_cleared")).toHaveLength(1);
+		expect(retiredLedger[retiredLedger.length - 1]?.event).toBe("mission_cleared");
+	});
+
+	it("retains the retirement marker when recovery cannot record mission_cleared", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const originalOpen = fs.open.bind(fs);
+		const failAppend = vi.spyOn(fs, "open").mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+			if (String(args[0]) === paths.ledgerPath) throw new Error("simulated ledger append failure");
+			return originalOpen(...args);
+		}) as typeof fs.open);
+		try {
+			await expect(autoresearchClear(root)).rejects.toThrow("simulated ledger append failure");
+			await expect(autoresearchClear(root)).rejects.toThrow("simulated ledger append failure");
+		} finally {
+			failAppend.mockRestore();
+		}
+		const marker = await Bun.file(path.join(paths.dir, ".retirement.json")).json();
+		expect(marker.slug).toBe("tokenizer-mission");
+		expect(await Bun.file(paths.missionPath).exists()).toBe(true);
+
+		const recovered = await autoresearchClear(root);
+		expect(recovered.cleared).toBe(true);
+		const retiredLedger = (await Bun.file(path.join(recovered.retiredTo!, "ledger.jsonl")).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { event: string });
+		expect(retiredLedger.filter(event => event.event === "mission_cleared")).toHaveLength(1);
+	});
+
+	it("recovers without duplicating mission_cleared when the append already landed", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		await interruptRetirementMidMove(root);
+		const recovered = await autoresearchClear(root);
+		expect(recovered.cleared).toBe(true);
+		expect(recovered.retiredTo).toBeDefined();
+		const retiredLedger = (await Bun.file(path.join(recovered.retiredTo!, "ledger.jsonl")).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { event: string });
+		expect(retiredLedger.filter(event => event.event === "mission_cleared")).toHaveLength(1);
 	});
 
 	it("recovers an interrupted retirement for a slug beginning with two dots", async () => {

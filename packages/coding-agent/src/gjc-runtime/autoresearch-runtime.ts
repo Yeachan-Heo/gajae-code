@@ -523,10 +523,12 @@ export async function readAutoresearchHandoffState(
 			event =>
 				event.event === "verdict_issued" && event.verdictReceipt && belongsToAutoresearchMission(event, mission),
 		);
+	const latestLegacyVerdict =
+		latestVerdict ?? (mission.missionId ? undefined : latestLegacyConclusiveVerdictForMission(ledger, mission));
 	return {
 		missionExists: true,
 		...(mission.missionId ? { missionId: mission.missionId } : {}),
-		conclusive: verdictEventDisposition(latestVerdict) === "conclusive",
+		conclusive: verdictEventDisposition(latestLegacyVerdict) === "conclusive",
 		...(mission.handoffChoice ? { selection: mission.handoffChoice } : {}),
 	};
 }
@@ -725,6 +727,7 @@ async function clearAutoresearchMissionUnderLock(input: {
 					input.resolvedSessionId,
 				);
 			},
+			...(existing.missionId ? { missionId: existing.missionId } : {}),
 		});
 		deleted = true;
 	} else if (await hasAutoresearchMissionArtifacts(input.paths)) {
@@ -857,6 +860,17 @@ function verdictEventDisposition(event: AutoresearchLedgerEvent | undefined): un
 	return status && typeof status === "object" && !Array.isArray(status)
 		? (status as Record<string, unknown>).disposition
 		: undefined;
+}
+
+function latestLegacyConclusiveVerdictForMission(
+	ledger: AutoresearchLedgerEvent[],
+	mission: AutoresearchMission,
+): AutoresearchLedgerEvent | undefined {
+	const latest = findLatestAutoresearchVerdictEventInLedger(ledger);
+	if (!latest || verdictEventDisposition(latest) !== "conclusive") return undefined;
+	if (!isUnidentifiedLegacyConclusiveVerdict(latest)) return undefined;
+	if (latest.slug !== undefined && latest.slug !== mission.slug) return undefined;
+	return latest;
 }
 
 /**

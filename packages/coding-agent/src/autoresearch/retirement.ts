@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { removeFileAudited, writeTextAtomic } from "../gjc-runtime/state-writer";
+import { appendJsonlIdempotent, removeFileAudited, writeTextAtomic } from "../gjc-runtime/state-writer";
 
 export const AUTORESEARCH_MISSION_ARTIFACTS = [
 	"mission.json",
@@ -22,6 +22,7 @@ export interface AutoresearchRetirementMarker {
 	version: 1;
 	slug: string;
 	retiredTo: string;
+	missionId?: string;
 }
 
 export interface AutoresearchRetirementRecovery {
@@ -64,12 +65,14 @@ async function readRetirementMarker(
 		throw new Error("autoresearch retirement marker must contain a JSON object");
 	}
 	const record = value as Record<string, unknown>;
+	const missionId = typeof record.missionId === "string" ? record.missionId.trim() : undefined;
 	if (
 		record.version !== 1 ||
 		typeof record.slug !== "string" ||
 		record.slug.trim() === "" ||
 		typeof record.retiredTo !== "string" ||
-		record.retiredTo.trim() === ""
+		record.retiredTo.trim() === "" ||
+		(record.missionId !== undefined && !missionId)
 	) {
 		throw new Error("autoresearch retirement marker is malformed");
 	}
@@ -77,6 +80,7 @@ async function readRetirementMarker(
 		version: 1,
 		slug: record.slug,
 		retiredTo: assertRetiredLocation(paths, record.retiredTo),
+		...(missionId ? { missionId } : {}),
 	};
 }
 
@@ -132,10 +136,14 @@ async function moveMissionArtifacts(paths: AutoresearchArtifactPaths, retiredTo:
 export async function retireAutoresearchMissionArtifacts(
 	paths: AutoresearchArtifactPaths,
 	slug: string,
-	options: { cwd: string; beforeMove?: () => Promise<void> },
+	options: { cwd: string; missionId?: string; beforeMove?: () => Promise<void> },
 ): Promise<string> {
 	const retiredTo = await reserveRetiredDir(paths, slug);
-	await writeRetirementMarker(paths, { version: 1, slug, retiredTo }, options.cwd);
+	await writeRetirementMarker(
+		paths,
+		{ version: 1, slug, retiredTo, ...(options.missionId ? { missionId: options.missionId } : {}) },
+		options.cwd,
+	);
 	await options.beforeMove?.();
 	await moveMissionArtifacts(paths, retiredTo);
 	await clearRetirementMarker(paths, options.cwd);
@@ -205,6 +213,85 @@ async function hasDurableLedgerClearIntent(
 	return true;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function missionClearedEventMatches(value: unknown, slug: string, missionId: string | undefined): boolean {
+	if (!isRecord(value) || value.event !== "mission_cleared" || value.slug !== slug) return false;
+	const existingMissionId =
+		typeof value.missionId === "string" && value.missionId.trim() !== "" ? value.missionId.trim() : undefined;
+	return missionId === undefined ? existingMissionId === undefined : existingMissionId === missionId;
+}
+
+async function readMissionIdForSlug(targetPath: string, slug: string): Promise<string | undefined> {
+	let value: unknown;
+	try {
+		value = await Bun.file(targetPath).json();
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	if (!isRecord(value) || value.slug !== slug) return undefined;
+	return typeof value.missionId === "string" && value.missionId.trim() !== "" ? value.missionId.trim() : undefined;
+}
+
+async function ledgerHasMissionClearedEvent(
+	ledgerPath: string,
+	slug: string,
+	missionId: string | undefined,
+): Promise<boolean> {
+	let raw: string;
+	try {
+		raw = await Bun.file(ledgerPath).text();
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+	for (const line of raw.split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		try {
+			if (missionClearedEventMatches(JSON.parse(line), slug, missionId)) return true;
+		} catch {
+			// A corrupt append cannot establish the clear event.
+		}
+	}
+	return false;
+}
+
+async function ensureMissionClearedRecorded(
+	paths: AutoresearchArtifactPaths,
+	marker: AutoresearchRetirementMarker,
+	cwd: string,
+): Promise<void> {
+	const missionId = marker.missionId
+		? marker.missionId
+		: ((await readMissionIdForSlug(paths.missionPath, marker.slug)) ??
+			(await readMissionIdForSlug(path.join(marker.retiredTo, "mission.json"), marker.slug)));
+	const retiredLedgerPath = path.join(marker.retiredTo, "ledger.jsonl");
+	const ledgerPath = (await pathExists(paths.ledgerPath))
+		? paths.ledgerPath
+		: (await pathExists(retiredLedgerPath))
+			? retiredLedgerPath
+			: paths.ledgerPath;
+	const entry = {
+		eventId: crypto.randomUUID(),
+		event: "mission_cleared",
+		timestamp: new Date().toISOString(),
+		slug: marker.slug,
+		...(missionId ? { missionId } : {}),
+	};
+	await appendJsonlIdempotent(ledgerPath, entry, {
+		cwd,
+		equals: (_candidate, existing) => missionClearedEventMatches(existing, marker.slug, missionId),
+	});
+	if (!(await ledgerHasMissionClearedEvent(ledgerPath, marker.slug, missionId))) {
+		throw new Error(
+			`autoresearch retirement could not ensure mission_cleared for ${marker.slug} in the outgoing ledger`,
+		);
+	}
+}
+
 /** Finish an interrupted retirement transaction, if one is recorded or a base-era clear ledger intent remains. */
 export async function recoverInterruptedAutoresearchRetirement(
 	paths: AutoresearchArtifactPaths,
@@ -214,9 +301,13 @@ export async function recoverInterruptedAutoresearchRetirement(
 	if (!marker) {
 		const mission = await readPendingMissionRecovery(paths);
 		if (!mission || !(await hasDurableLedgerClearIntent(paths, mission))) return { recovered: false };
-		const retiredTo = await retireAutoresearchMissionArtifacts(paths, mission.slug, options);
+		const retiredTo = await retireAutoresearchMissionArtifacts(paths, mission.slug, {
+			...options,
+			...(mission.missionId ? { missionId: mission.missionId } : {}),
+		});
 		return { recovered: true, retiredTo };
 	}
+	await ensureMissionClearedRecorded(paths, marker, options.cwd);
 	await fs.mkdir(marker.retiredTo, { recursive: true });
 	await moveMissionArtifacts(paths, marker.retiredTo);
 	await clearRetirementMarker(paths, options.cwd);
