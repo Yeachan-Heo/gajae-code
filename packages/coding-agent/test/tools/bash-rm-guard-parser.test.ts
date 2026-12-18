@@ -502,6 +502,11 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion(". /tmp/rm-helper; rm -rf build", options).block).toBe(true);
 	});
 
+	it("treats the standalone [ command as a test and still checks the following command", () => {
+		expect(checkRecursiveDeletion('[ -n "$HOME" ] && printf ok', options).block).toBe(false);
+		expect(checkRecursiveDeletion('[ -n "$HOME" ] && rm -rf /home/agent', options).block).toBe(true);
+	});
+
 	it("fails closed for glob-expanded command words", () => {
 		for (const command of [
 			"/usr/bin/r[m] -rf /home/agent",
