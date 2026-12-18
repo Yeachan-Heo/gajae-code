@@ -2267,10 +2267,11 @@ pub fn exact_replace_path(
 	}
 }
 
-/// Take an exclusive POSIX `flock` on an already-open descriptor, waiting at
-/// most `timeout_ms` for another holder. This is the inode-level fence shared
-/// by plain transcript appends and [`exact_replace_path`]'s destination lock,
-/// independent of any per-home lock namespace. Returns `""` on success,
+/// Take an exclusive POSIX `flock` on an already-open descriptor.
+///
+/// Waits at most `timeout_ms` for another holder. This is the inode-level fence
+/// shared by plain transcript appends and [`exact_replace_path`]'s destination
+/// lock, independent of any per-home lock namespace. Returns `""` on success,
 /// `"busy"` when the wait ran out, `"io_error"` for any other failure, or
 /// `"unsupported"` on platforms with no advisory flock.
 #[napi]
