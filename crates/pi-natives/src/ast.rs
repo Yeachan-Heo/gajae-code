@@ -100,6 +100,7 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	}
 	let mut file = std::fs::OpenOptions::new()
 		.create(true)
+		.truncate(false)
 		.write(true)
 		.open(path)?;
 	if is_multiply_linked(&file.metadata()?) {

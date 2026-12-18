@@ -92,6 +92,8 @@ describe("SDK exact session view", () => {
 			onToolNamesChanged,
 		});
 		sessions.push(created);
+		// SDK session creation awaits open-time restoration before exposing the transcript.
+		await created.workflowGateToolRestoration;
 		return created;
 	}
 
