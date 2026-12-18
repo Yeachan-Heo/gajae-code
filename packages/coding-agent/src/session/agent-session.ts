@@ -511,6 +511,7 @@ import type { WorkspaceTreeRuntime } from "../runtime/workspace-tree-service";
 import { type ExactMcpServerControlResult, MCPManager, type PreparedExactMcpCatalog } from "../runtime-mcp/manager";
 import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runtime-mcp/plugin-mcp-name-filter";
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
+import { resolveMCPToolImplementationIdentity } from "../runtime-mcp/tool-bridge";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
 import type { InheritedContextGate } from "../sdk/inherited-context";
@@ -1246,6 +1247,8 @@ export interface AgentSessionConfig {
 	discoverableToolAllowedNames?: readonly string[];
 	/** Optional accessor for live MCP server instructions, injected as untrusted user-role request data. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Resolve the live implementation identity of an MCP server from its owning manager. */
+	resolveMcpServerIdentity?: (serverName: string) => string | undefined;
 
 	/** Enable hidden-by-default MCP tool discovery for this session. */
 	mcpDiscoveryEnabled?: boolean;
@@ -5288,6 +5291,7 @@ export class AgentSession {
 		  ) => Promise<{ systemPrompt: string[] }>)
 		| undefined;
 	#getMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
+	#resolveMcpServerIdentity: ((serverName: string) => string | undefined) | undefined;
 	#reloadSshTool: (() => Promise<AgentTool | null>) | undefined;
 	#requestedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
@@ -8003,6 +8007,7 @@ export class AgentSession {
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
+		this.#resolveMcpServerIdentity = config.resolveMcpServerIdentity;
 		this.#reloadSshTool = config.reloadSshTool;
 		this.#baseSystemPrompt = this.agent.state.systemPrompt;
 		this.#trustedPromptOnly = config.trustedPromptOnly === true;
@@ -17072,12 +17077,21 @@ export class AgentSession {
 		].join("|");
 	}
 
-	#assertInheritedTool(name: string): void {
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
 		if (!this.#inheritedContext) return;
-		this.#inheritedContext.assertTool(name);
+		this.#inheritedContext.assertTool(name, mcpServerIdentity);
 		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
 		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
 		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
+		if (!isMCPBridgeTool(tool)) return undefined;
+		const identity = resolveMCPToolImplementationIdentity(
+			tool as AgentTool & { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+			serverName => this.#resolveMcpServerIdentity?.(serverName),
+		);
+		return identity ?? null;
 	}
 
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
@@ -17107,7 +17121,7 @@ export class AgentSession {
 					get: (target, prop) => {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
-							this.#assertInheritedTool(target.name);
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
 							return target.execute(...args);
 						};
 					},
