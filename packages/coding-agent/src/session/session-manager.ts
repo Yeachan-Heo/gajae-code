@@ -8386,8 +8386,9 @@ export class SessionManager {
 	#persistErrorReported = false;
 	/** One-shot observer for the first persistence error (the operator-facing session surface). */
 	#persistErrorObserver: ((error: Error) => void) | undefined;
-	/** One-shot latch so the operator hears about the first lost-transcript cause only. */
+	/** One-shot latch so the operator hears about the first lost-transcript cause per transcript. */
 	#persistenceLossNotified = false;
+	#persistenceLossNotifiedSessionFile: string | undefined;
 	/**
 	 * A prepared publication abandoned because the logical session changed under it. It is
 	 * deliberately not `#persistError`: the successor session stays writable, but close()
@@ -13546,14 +13547,15 @@ export class SessionManager {
 		};
 	}
 	/**
-	 * The transcript can no longer take writes. The first problem of the manager's
-	 * lifetime is reported exactly once, whether it arrived as a recorded
+	 * The transcript can no longer take writes. The first problem of each manager
+	 * transcript is reported exactly once, whether it arrived as a recorded
 	 * persistence error or as a pre-write ownership loss (which leaves the
 	 * transcript untouched and is therefore not stored as `#persistError`).
 	 */
 	#notifyPersistErrorObserver(error: Error): void {
-		if (this.#persistenceLossNotified) return;
+		if (this.#persistenceLossNotified && this.#persistenceLossNotifiedSessionFile === this.#sessionFile) return;
 		this.#persistenceLossNotified = true;
+		this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
 		try {
 			this.#persistErrorObserver?.(error);
 		} catch (observerError) {

@@ -177,6 +177,49 @@ it("warns the operator once when the managed append fence rejects", async () => 
 	}
 });
 
+it("warns once for a loss on each transcript after adopting a new session", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	const auth = await AuthStorage.create(path.join(root, "auth.db"));
+	const session = new AgentSession({
+		agent: new Agent(),
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, path.join(root, "models.yml")),
+	});
+	const notices: string[] = [];
+	session.subscribe(event => {
+		if (event.type === "notice" && event.source === "session-persistence") notices.push(event.message);
+	});
+	try {
+		manager.appendMessage({ role: "user", content: "first transcript", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const firstFile = manager.getSessionFile();
+		if (!firstFile) throw new Error("Missing transcript");
+		await replaceTranscript(firstFile);
+		expect(() => manager.appendMessage({ role: "user", content: "loser-first", timestamp: 2 })).toThrow(
+			ManagedAppendIdentityMismatchError,
+		);
+		await manager.newSession();
+		manager.appendMessage({ role: "user", content: "second transcript", timestamp: 3 });
+		await manager.ensureOnDisk();
+		const secondFile = manager.getSessionFile();
+		if (!secondFile || secondFile === firstFile) throw new Error("Expected a switched transcript");
+		await replaceTranscript(secondFile);
+		expect(() => manager.appendMessage({ role: "user", content: "loser-second", timestamp: 4 })).toThrow(
+			ManagedAppendIdentityMismatchError,
+		);
+		await Bun.sleep(10);
+		expect(notices).toEqual([
+			new ManagedAppendIdentityMismatchError("session.jsonl").operatorMessage,
+			new ManagedAppendIdentityMismatchError("session.jsonl").operatorMessage,
+		]);
+	} finally {
+		await session.dispose();
+		auth.close();
+	}
+});
+
 // A peer replaced the transcript: the expected-identity fence refuses the next append.
 async function replaceTranscript(file: string): Promise<void> {
 	await Bun.write(`${file}.successor`, await Bun.file(file).text());
