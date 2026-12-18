@@ -9815,9 +9815,10 @@ export class AgentSession {
 			// Structural check: this callback can run before the error class binding is
 			// usable in every entry path, and the typed code is the published contract.
 			const rejection = error as { code?: unknown; operatorMessage?: unknown };
-			if (rejection.code !== "managed_append_identity_mismatch") return;
-			if (typeof rejection.operatorMessage !== "string") return;
+			if (rejection.code !== "managed_append_identity_mismatch") return false;
+			if (typeof rejection.operatorMessage !== "string") return false;
 			this.emitNotice("error", rejection.operatorMessage, "session-persistence");
+			return true;
 		});
 		this.#persistErrorObserverDisposers.set(this.sessionManager, detach);
 	}

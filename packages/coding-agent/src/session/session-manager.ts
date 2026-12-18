@@ -8776,8 +8776,8 @@ export class SessionManager {
 	#persistError: Error | undefined;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
-	/** One-shot observer for the first persistence error (the operator-facing session surface). */
-	#persistErrorObserver: ((error: Error) => void) | undefined;
+	/** Observer for persistence errors; returning false declines the error so the notice latch stays open. */
+	#persistErrorObserver: ((error: Error) => boolean | undefined) | undefined;
 	/** One-shot latch so the operator hears about the first lost-transcript cause per transcript. */
 	#persistenceLossNotified = false;
 	#persistenceLossNotifiedSessionFile: string | undefined;
@@ -14085,28 +14085,33 @@ export class SessionManager {
 
 	/**
 	 * Observe the first persistence error of this manager so the owning session can
-	 * warn the operator instead of silently running without a transcript. Replacing
-	 * the observer detaches the previous one. The owner must call the returned
-	 * disposer after its in-flight persistence and close have settled.
+	 * warn the operator instead of silently running without a transcript. Return
+	 * false when the observer did not report the error, leaving the notice latch
+	 * open for a later report. Replacing the observer detaches the previous one.
+	 * The owner must call the returned disposer after its in-flight persistence and
+	 * close have settled.
 	 */
-	setPersistErrorObserver(observer: ((error: Error) => void) | undefined): () => void {
+	setPersistErrorObserver(observer: ((error: Error) => boolean | undefined) | undefined): () => void {
 		this.#persistErrorObserver = observer;
 		return () => {
 			if (this.#persistErrorObserver === observer) this.#persistErrorObserver = undefined;
 		};
 	}
 	/**
-	 * The transcript can no longer take writes. The first problem of each manager
-	 * transcript is reported exactly once, whether it arrived as a recorded
+	 * The transcript can no longer take writes. The first reported problem of each
+	 * manager transcript is reported exactly once, whether it arrived as a recorded
 	 * persistence error or as a pre-write ownership loss (which leaves the
-	 * transcript untouched and is therefore not stored as `#persistError`).
+	 * transcript untouched and is therefore not stored as `#persistError`). An
+	 * observer that declines the error by returning false leaves the latch open, so
+	 * an ignored generic failure cannot suppress later ownership-loss guidance.
 	 */
 	#notifyPersistErrorObserver(error: Error): void {
 		if (this.#persistenceLossNotified && this.#persistenceLossNotifiedSessionFile === this.#sessionFile) return;
-		this.#persistenceLossNotified = true;
-		this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
 		try {
-			this.#persistErrorObserver?.(error);
+			if (this.#persistErrorObserver?.(error) !== false) {
+				this.#persistenceLossNotified = true;
+				this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
+			}
 		} catch (observerError) {
 			logger.warn("Session persistence error observer failed", {
 				error: observerError instanceof Error ? observerError.message : String(observerError),

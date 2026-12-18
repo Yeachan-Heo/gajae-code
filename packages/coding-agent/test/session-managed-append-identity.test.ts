@@ -220,6 +220,48 @@ it("warns once for a loss on each transcript after adopting a new session", asyn
 	}
 });
 
+it("warns after same-path recovery of an ignored generic persistence failure", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	const auth = await AuthStorage.create(path.join(root, "auth.db"));
+	const session = new AgentSession({
+		agent: new Agent(),
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry: new ModelRegistry(auth, path.join(root, "models.yml")),
+	});
+	const notices: string[] = [];
+	session.subscribe(event => {
+		if (event.type === "notice" && event.source === "session-persistence") notices.push(event.message);
+	});
+	try {
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		const spy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync")
+			.mockImplementationOnce(() => {
+				throw new Error("uncertain managed append");
+			});
+		expect(() => manager.appendMessage({ role: "user", content: "failed", timestamp: 2 })).toThrow();
+		spy.mockRestore();
+
+		// The generic failure is ignored by the session notice observer; successful
+		// recovery adopts the still-valid transcript before a later peer replacement.
+		await manager.recoverPersistenceFailure();
+		await replaceTranscript(file);
+		expect(() => manager.appendMessage({ role: "user", content: "loser", timestamp: 3 })).toThrow(
+			ManagedAppendIdentityMismatchError,
+		);
+		await Bun.sleep(10);
+		expect(notices).toEqual([new ManagedAppendIdentityMismatchError("session.jsonl").operatorMessage]);
+	} finally {
+		await session.dispose();
+		auth.close();
+	}
+});
+
 // A peer replaced the transcript: the expected-identity fence refuses the next append.
 async function replaceTranscript(file: string): Promise<void> {
 	await Bun.write(`${file}.successor`, await Bun.file(file).text());
