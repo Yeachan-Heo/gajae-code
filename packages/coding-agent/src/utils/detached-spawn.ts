@@ -1,5 +1,10 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import type {
+	HiddenProcessExit,
+	killHiddenProcess as KillHiddenProcess,
+	spawnHiddenProcess as SpawnHiddenProcess,
+} from "@gajae-code/natives";
 
 export interface DetachedSpawnOptions {
 	cwd?: string;
@@ -7,7 +12,7 @@ export interface DetachedSpawnOptions {
 	stdio?: SpawnOptions["stdio"];
 	/**
 	 * win32-only. Spawn the child so it owns a *hidden* console instead of no
-	 * console at all, and drop `detached` to get it.
+	 * console at all, while still outliving this process.
 	 *
 	 * Win32 `CreateProcess` treats `DETACHED_PROCESS` and `CREATE_NO_WINDOW` as
 	 * mutually exclusive and `DETACHED_PROCESS` wins, so a detached child has no
@@ -17,15 +22,32 @@ export interface DetachedSpawnOptions {
 	 * nothing), but the shell children the session host runs afterwards through
 	 * `@gajae-code/natives`, which is compiled and cannot pass its own flags.
 	 *
-	 * Setting this omits `detached` so `windowsHide` can take effect as
-	 * `CREATE_NO_WINDOW`: the child gets a hidden console that its own console
-	 * children inherit, and nothing is ever displayed.
+	 * On Windows this route spawns through the native helper with
+	 * `CREATE_NO_WINDOW` and outside Bun's kill-on-close job. The child gets a
+	 * hidden console that its own console children inherit, nothing is ever
+	 * displayed, and a broker crash cannot take the host down with it. Standard
+	 * input/output/error must all be `"ignore"` (the Windows lifecycle host has
+	 * no stderr drainer).
 	 *
 	 * Only for children whose parent outlives them (the broker's session hosts).
 	 * Do NOT set it for the broker itself, which must survive the CLI/Electron
 	 * process that spawns it.
 	 */
 	hiddenConsole?: boolean;
+}
+
+type NativeHiddenProcessBindings = {
+	spawnHiddenProcess: typeof SpawnHiddenProcess;
+	killHiddenProcess: typeof KillHiddenProcess;
+};
+
+let nativeHiddenProcessBindings: NativeHiddenProcessBindings | undefined;
+
+function hiddenProcessBindings(): NativeHiddenProcessBindings {
+	if (!nativeHiddenProcessBindings) {
+		nativeHiddenProcessBindings = require("@gajae-code/natives") as NativeHiddenProcessBindings;
+	}
+	return nativeHiddenProcessBindings;
 }
 
 function bunStdio(stdio: SpawnOptions["stdio"]): [Bun.Spawn.Writable, Bun.Spawn.Readable, Bun.Spawn.Readable] {
@@ -41,6 +63,24 @@ function bunStdio(stdio: SpawnOptions["stdio"]): [Bun.Spawn.Writable, Bun.Spawn.
 		Bun.Spawn.Readable,
 		Bun.Spawn.Readable,
 	];
+}
+
+function isIgnoredStdio(stdio: SpawnOptions["stdio"]): boolean {
+	if (stdio === undefined || stdio === null) return true;
+	if (typeof stdio === "string") return stdio === "ignore";
+	return [0, 1, 2].every(index => {
+		const entry = stdio[index];
+		return entry === undefined || entry === null || entry === "ignore";
+	});
+}
+
+function nativeEnvEntries(env: NodeJS.ProcessEnv | undefined): Array<{ key: string; value: string }> | null {
+	if (!env) return null;
+	const entries: Array<{ key: string; value: string }> = [];
+	for (const [key, value] of Object.entries(env)) {
+		if (value !== undefined) entries.push({ key, value });
+	}
+	return entries;
 }
 
 function createFailedChild(error: Error): ChildProcess {
@@ -109,19 +149,87 @@ function createBunChild(proc: Bun.Subprocess): ChildProcess {
 	return facade;
 }
 
+function createNativeHiddenChild(file: string, args: string[], options: DetachedSpawnOptions): ChildProcess {
+	const emitter = new EventEmitter();
+	let spawned = false;
+	let pid: number | undefined;
+	let exitCode: number | null = null;
+	let signalCode: NodeJS.Signals | null = null;
+	let exitEmitted = false;
+	let pendingExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+	Object.defineProperties(emitter, {
+		// waitForChildSpawn() gates marker publication on this event when pid is
+		// not yet available; surface the pid only once the spawn has settled.
+		pid: { get: () => (spawned ? pid : undefined), enumerable: true },
+		exitCode: { get: () => exitCode, enumerable: true },
+		signalCode: { get: () => signalCode, enumerable: true },
+	});
+	const emitExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+		if (exitEmitted) return;
+		exitEmitted = true;
+		exitCode = code;
+		signalCode = signal;
+		emitter.emit("exit", code, signal);
+		emitter.emit("close", code, signal);
+	};
+	const facade = emitter as unknown as ChildProcess;
+	facade.kill = (): boolean => {
+		if (pid === undefined || exitEmitted) return false;
+		try {
+			return hiddenProcessBindings().killHiddenProcess(pid);
+		} catch {
+			return false;
+		}
+	};
+	facade.unref = () => undefined;
+	let bindings: NativeHiddenProcessBindings;
+	try {
+		bindings = hiddenProcessBindings();
+		pid = bindings.spawnHiddenProcess(
+			file,
+			args,
+			options.cwd ?? null,
+			nativeEnvEntries(options.env),
+			(error: Error | null, exit: HiddenProcessExit) => {
+				if (error) {
+					emitter.emit("error", error);
+					return;
+				}
+				const code = exit.code ?? null;
+				const signal = (exit.signal as NodeJS.Signals | null | undefined) ?? null;
+				if (spawned) emitExit(code, signal);
+				else pendingExit = { code, signal };
+			},
+		);
+	} catch (error) {
+		return createFailedChild(error instanceof Error ? error : new Error(String(error)));
+	}
+	queueMicrotask(() => {
+		spawned = true;
+		emitter.emit("spawn");
+		if (pendingExit) {
+			const { code, signal } = pendingExit;
+			pendingExit = undefined;
+			emitExit(code, signal);
+		}
+	});
+	return facade;
+}
+
 /**
- * Spawns a child that never displays a console window.
+ * Spawns a detached child that never displays a console window.
  *
- * On Windows under Bun, `node:child_process` ignores `windowsHide: true` for
- * `detached: true` children, so these spawns route through `Bun.spawn` behind a
+ * On Windows, `hiddenConsole` routes through the native helper behind a
  * minimal ChildProcess-shaped facade exposing exactly the surface the callers
  * use: `pid`, `exitCode`, `signalCode`, `kill`, `unref`, and the
- * `spawn`/`error`/`exit`/`close` events.
+ * `spawn`/`error`/`exit`/`close` events. The helper passes `CREATE_NO_WINDOW`
+ * without `DETACHED_PROCESS` and creates the child outside Bun's kill-on-close
+ * job, so the child both owns an inheritable hidden console and survives a
+ * parent crash. See {@link DetachedSpawnOptions.hiddenConsole}.
  *
- * `Bun.spawn` does not rescue `windowsHide` for a *detached* child either --
- * `DETACHED_PROCESS` still wins. Suppressing the windows that shell tool calls
- * open requires `hiddenConsole`, which trades `detached` away for an
- * inheritable hidden console. See {@link DetachedSpawnOptions.hiddenConsole}.
+ * Other Windows spawns stay on `Bun.spawn` with `detached: true` and
+ * `windowsHide: true`; they cannot inherit a hidden console because
+ * `DETACHED_PROCESS` wins, but they must outlive the process that started them.
  *
  * On other platforms this defers to `node:child_process.spawn` with
  * `detached: true` and `windowsHide: true`, preserving prior behavior: there is
@@ -130,6 +238,12 @@ function createBunChild(proc: Bun.Subprocess): ChildProcess {
  */
 export function spawnDetachedChild(file: string, args: string[], options: DetachedSpawnOptions = {}): ChildProcess {
 	const win32 = process.platform === "win32";
+	if (win32 && typeof Bun !== "undefined" && options.hiddenConsole) {
+		if (!isIgnoredStdio(options.stdio)) {
+			return createFailedChild(new Error("hiddenConsole on Windows requires ignored stdio"));
+		}
+		return createNativeHiddenChild(file, args, options);
+	}
 	if (!win32 || typeof Bun === "undefined") {
 		return spawn(file, args, {
 			...(options.cwd === undefined ? {} : { cwd: options.cwd }),

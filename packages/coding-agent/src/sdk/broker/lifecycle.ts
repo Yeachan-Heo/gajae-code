@@ -7844,11 +7844,11 @@ async function executeLifecycleResponse(
 			const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
 				const cmd = command(broker, launch.ephemeral === true);
 				validateLifecycleExecutable(cmd.file);
-				// hiddenConsole (not detached) is what suppresses the console windows on
-				// Windows: the host runs shell children that inherit its hidden console,
-				// whereas a detached host has none and each child allocates a visible one.
-				// The host's parent is this long-lived broker, so dropping detached does
-				// not shorten its life across a client quit.
+				// hiddenConsole suppresses the console windows on Windows: the host owns
+				// a hidden console its shell children inherit, whereas a detached host has
+				// none and each child allocates a visible one. The native Windows spawn
+				// uses CREATE_NO_WINDOW outside Bun's kill-on-close job, so the host still
+				// survives a broker crash or restart.
 				return spawnDetachedChild(cmd.file, cmd.args, {
 					cwd: launch.cwd,
 					hiddenConsole: true,
