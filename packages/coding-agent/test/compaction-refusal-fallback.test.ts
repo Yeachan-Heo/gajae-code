@@ -42,7 +42,10 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		tempDir.removeSync();
 	});
 
-	async function createSession(order: "codex-first" | "anthropic-first" = "codex-first") {
+	async function createSession(
+		order: "codex-first" | "anthropic-first" = "codex-first",
+		configureModels?: (modelsPath: string) => Promise<void>,
+	) {
 		const codexModel = getBundledModel("openai-codex", "gpt-5.4-mini");
 		const anthropicModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!codexModel || !anthropicModel) {
@@ -68,7 +71,9 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.setRuntimeApiKey(codexModel.provider, "codex-token");
 		authStorage.setRuntimeApiKey(anthropicModel.provider, "anthropic-token");
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const modelsPath = path.join(tempDir.path(), "models.yml");
+		await configureModels?.(modelsPath);
+		modelRegistry = new ModelRegistry(authStorage, modelsPath);
 
 		session = new AgentSession({
 			agent,
@@ -205,6 +210,47 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		expect(substitution?.message).toBeDefined();
 		expect(substitution?.message).not.toContain(echoedKey);
 		expect(substitution?.message).toContain("credential details withheld");
+	});
+
+	it("skips a maintenance-ineligible fallback candidate and reaches the next text model", async () => {
+		const { currentModel, fallbackModel, settings } = await createSession("codex-first", async modelsPath => {
+			await Bun.write(
+				modelsPath,
+				[
+					"providers:",
+					"  devin:",
+					"    baseUrl: acp://devin-cli",
+					"    apiKey: devin-token",
+					"    api: devin-acp",
+					"    models:",
+					"      - id: swe-2-max",
+					"        name: SWE-2 Max",
+					"        reasoning: false",
+					"        contextWindow: 200000",
+					"        maxTokens: 32768",
+					"        input: [text]",
+					"        output: [text]",
+				].join("\n"),
+			);
+		});
+		settings.setModelRole("default", ["devin/swe-2-max", `${fallbackModel.provider}/${fallbackModel.id}`]);
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.api === "devin-acp") {
+				throw new Error("agent-level provider rejects maintenance calls");
+			}
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model) as never;
+			}
+			return summaryResponse(model, "fallback summary") as never;
+		});
+
+		const result = await session.compact();
+
+		expect(result.summary).toContain("fallback summary");
+		const apis = completeSpy.mock.calls.map(call => (call[0] as Model).api);
+		expect(apis).not.toContain("devin-acp");
+		expect(apis.filter(api => api === currentModel.api)).toHaveLength(1);
+		expect(completeSpy.mock.calls.some(call => (call[0] as Model).provider === fallbackModel.provider)).toBe(true);
 	});
 
 	it("surfaces the refusal after every candidate refused", async () => {

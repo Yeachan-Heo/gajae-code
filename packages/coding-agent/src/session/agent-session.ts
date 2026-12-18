@@ -32127,7 +32127,9 @@ export class AgentSession {
 		signal: AbortSignal,
 		options?: SummaryOptions,
 	): Promise<CompactionResult> {
-		const candidates = this.#getCompactionModelCandidates();
+		// Agent-level providers refuse maintenance calls by contract; skip them in
+		// the manual chain instead of stopping on a guaranteed non-refusal failure.
+		const candidates = this.#getCompactionModelCandidates().filter(modelSupportsMaintenanceCalls);
 		const telemetry = resolveTelemetry(this.agent.telemetry, this.sessionId);
 		let previousCandidate: Model | undefined;
 		let previousFailure: unknown;

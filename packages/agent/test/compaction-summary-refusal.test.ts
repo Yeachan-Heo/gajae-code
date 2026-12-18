@@ -138,6 +138,26 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 		expect(error.message).toBe("Summarization failed: Refusal (unterminated transient transport error");
 	});
 
+	it("raises the typed refusal error for the OpenAI adapter content-filter label", async () => {
+		// Custom OpenAI-compatible identities do not mint provider_safety_stop, so
+		// the adapter's stable content-filter label must classify on its own.
+		mockResponse(refusalResponse("Provider finish_reason: content_filter"));
+
+		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
+
+		expect(error.name).toBe("SummarizationRefusedError");
+		expect(error.message).toContain("Provider finish_reason: content_filter");
+	});
+
+	it("keeps a provider error when the content-filter label has trailing characters", async () => {
+		mockResponse(refusalResponse("Provider finish_reason: content_filterXYZ"));
+
+		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
+
+		expect(error.name).toBe("SummarizationProviderError");
+		expect(error.message).toBe("Summarization failed: Provider finish_reason: content_filterXYZ");
+	});
+
 	it("keeps a provider error when the safety-flag label has trailing characters", async () => {
 		mockResponse(refusalResponse("Content flagged by safety filtersXYZ"));
 
