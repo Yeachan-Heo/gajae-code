@@ -19,7 +19,6 @@ This document describes operator-visible behavior for session export/share/fork/
 | `/dump`                                 | Interactive slash command | No                                    | No                                                                                 | Clipboard text                                                                   |
 | `/export [path]`                        | Interactive slash command | No                                    | No                                                                                 | HTML file                                                                        |
 | `--export <session.jsonl> [outputPath]` | CLI startup fast-path     | No runtime session mutation           | No active session; reads target file                                               | HTML file                                                                        |
-| `/share`                                | Interactive slash command | No                                    | No                                                                                 | Temp HTML + share URL/gist                                                       |
 | `/star`                                | Interactive/headless slash command | Yes (append-only header metadata)      | No; marks only the active session                                               | None                                                                             |
 | `/unstar`                              | Interactive/headless slash command | Yes (append-only header metadata)      | No; clears the active session's star                                            | None                                                                             |
 | `/fork`                                 | Interactive slash command | Original unchanged; active session switches | Opens the user-prompt selector; selection creates and switches to a persistent session containing history before that prompt | Selected prompt text is restored to the editor |
@@ -104,7 +103,9 @@ No session persistence changes are made by dumping.
 
 ## Share
 
-`/share` is interactive-only and always starts by exporting current session to a temp HTML file.
+> **Not reachable.** `/share` is not a registered slash command: it was dropped from `builtin-registry.ts` in the slash cleanup (#35), and nothing calls `handleShareCommand()` in `command-controller.ts`. Typing `/share` does not run the flow below. Use `/export [path]` for an HTML file. The rest of this section describes the handler code that is still in the tree.
+
+The handler always starts by exporting the current session to a temp HTML file.
 
 ### Phase 1: temp export
 
@@ -309,14 +310,14 @@ These callbacks are observational; they do not cancel switch/fork.
 - `/fork` is blocked while a response, compaction, foreground Bash/Python execution, or prompt submission is active.
 - `/resume` selector can be cancelled by user closing selector.
 - Cross-project `--resume <id>` can be cancelled by declining fork prompt.
-- `/share` has UI abort path (`Share cancelled`) for gist flow; it does not wire process-kill semantics for `gh gist create` in this code path.
+- The unreachable share handler has a UI abort path (`Share cancelled`) for the gist flow; it does not wire process-kill semantics for `gh gist create` in this code path.
 
 ## Non-persistent (in-memory) session behavior
 
 When session manager is created with `SessionManager.inMemory()` (`--no-session`):
 
 - Session file path is absent.
-- `/export` and `/share` fail with `Cannot export in-memory session to HTML` (propagated to command error UI).
+- `/export` fails with `Cannot export in-memory session to HTML` (propagated to command error UI).
 - `/fork` fails because `SessionManager.fork()` requires persistence.
 - `/dump` still works because it serializes in-memory agent state.
 - CLI resume/continue semantics are bypassed if `--no-session` is set, because manager creation returns in-memory immediately.
@@ -324,5 +325,5 @@ When session manager is created with `SessionManager.inMemory()` (`--no-session`
 ## Known implementation caveats (as of current code)
 
 - `SelectorController.handleResumeSession()` does not check the boolean result from `session.switchSession(...)`; a hook-cancelled switch can still proceed through UI "Resumed session" repaint/status path.
-- `/share` custom-share failures do not degrade to default gist fallback; they terminate the command with error.
+- In the unreachable share handler, custom-share failures do not degrade to default gist fallback; they terminate the command with error.
 - `/export` argument tokenization is simplistic and does not preserve quoted paths with spaces.

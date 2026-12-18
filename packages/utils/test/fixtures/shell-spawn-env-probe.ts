@@ -5,7 +5,12 @@
 import { getTrustedHomeDir } from "../../src/dirs";
 import { startupProjectEnvSnapshot } from "../../src/env";
 import { getShellConfig } from "../../src/procmgr";
-import { projectSafeHomeOverride, projectSafeSpawnEnv } from "../../src/shell-config";
+import {
+	projectSafeGoplsEnv,
+	projectSafeHomeOverride,
+	projectSafeSpawnEnv,
+	withoutProjectEnv,
+} from "../../src/shell-config";
 
 const env = projectSafeSpawnEnv();
 const shared = getShellConfig().env;
@@ -16,9 +21,28 @@ try {
 } catch {
 	// A missing independently verifiable account home leaves HOME unset.
 }
+const goDirectories = (platform: NodeJS.Platform) => {
+	const { APPDATA, LOCALAPPDATA, XDG_CACHE_HOME, GOCACHE, GOPROXY } = projectSafeGoplsEnv(platform);
+	return { APPDATA, LOCALAPPDATA, XDG_CACHE_HOME, GOCACHE, GOPROXY };
+};
+const brokerDirectories = (platform: NodeJS.Platform) => {
+	const { APPDATA, LOCALAPPDATA } = withoutProjectEnv(process.env, platform);
+	return { APPDATA, LOCALAPPDATA };
+};
 const keys = [
 	"BASH_ENV",
 	"BUN_OPTIONS",
+	"BUN_INSPECT_PRELOAD",
+	"PROMPT_COMMAND",
+	"PYTHONHOME",
+	"RUBYOPT",
+	"RUBYLIB",
+	"LESSOPEN",
+	"LESSCLOSE",
+	"CCC_OVERRIDE_OPTIONS",
+	"COMPILER_PATH",
+	"GCC_EXEC_PREFIX",
+	"LLVM_CACHE_PLUGIN_PATH",
 	"PERLLIB",
 	"_JAVA_OPTIONS",
 	"NPM_CONFIG_NODE_OPTIONS",
@@ -42,6 +66,7 @@ const keys = [
 	"LD_AUDIT",
 	"LD_LIBRARY_PATH",
 	"DYLD_LIBRARY_PATH",
+	"DEVELOPER_DIR",
 	"GIT_ASKPASS",
 	"SSH_ASKPASS",
 	"GIT_EXEC_PATH",
@@ -74,6 +99,8 @@ console.log(
 		LIVE_BASH_ENV: Bun.env.BASH_ENV ?? null,
 		PROJECT_DYNAMIC_BASH_ENV: projectEnv.dynamic.has("BASH_ENV"),
 		PROJECT_HAS_BASH_ENV_VALUE: Object.hasOwn(projectEnv.values, "BASH_ENV"),
+		GOPLS: { win32: goDirectories("win32"), linux: goDirectories("linux") },
+		BROKER: { win32: brokerDirectories("win32"), linux: brokerDirectories("linux") },
 		HOME_OVERRIDE: projectSafeHomeOverride().HOME ?? null,
 		TRUSTED_HOME: trustedHome,
 		SHARED_XDG_CONFIG_HOME: shared.XDG_CONFIG_HOME ?? null,

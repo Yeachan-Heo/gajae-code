@@ -1,11 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
+import { gjcChildInheritedEnv, withAbsoluteAgentDir } from "@gajae-code/utils/shell-config";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
 	acquireFileLock,
@@ -34,6 +36,7 @@ import {
 	isSdkInternalRuntimeImagePresent,
 	resolveSdkInternalSpawnCommand,
 	type SdkInternalSpawnCommand,
+	sdkInternalEnvironment,
 } from "./runtime";
 import {
 	BrokerStartupError,
@@ -683,6 +686,7 @@ function brokerStartupExitStatus(
 
 export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null): boolean {
 	if (!discovery) return false;
+	if (discovery.filtersSessionEnv !== 1) return false;
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
@@ -985,6 +989,10 @@ function brokerSpawnLogPath(agentDir: string): string {
 	return path.join(agentDir, "sdk", `broker-spawn.${randomUUID()}.log`);
 }
 
+function brokerStderrLogPath(agentDir: string, pid: number): string {
+	return path.join(agentDir, "sdk", `broker-${pid}.log`);
+}
+
 /** Opens an isolated, bounded-lifetime diagnostic sink for one broker spawn. */
 export async function openBrokerSpawnLog(agentDir: string): Promise<BrokerSpawnLog | undefined> {
 	try {
@@ -1033,6 +1041,14 @@ async function waitForBrokerExitBeforeReadingSpawnLog(
 async function removeBrokerSpawnLog(spawnLogPath: string): Promise<void> {
 	try {
 		await fs.unlink(spawnLogPath);
+	} catch {
+		// Diagnostics are best-effort and must not affect broker ownership.
+	}
+}
+
+async function retainBrokerSpawnLog(spawnLogPath: string, agentDir: string, pid: number): Promise<void> {
+	try {
+		await fs.rename(spawnLogPath, brokerStderrLogPath(agentDir, pid));
 	} catch {
 		// Diagnostics are best-effort and must not affect broker ownership.
 	}
@@ -1367,7 +1383,7 @@ let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
  * `process.env` is not the user's: an application that sanitizes its environment for itself. The
  * broker outlives that process and launches hosts for other sessions, which must see the user's
  * environment (provider keys, PATH) as a terminal-launched broker's hosts do. The usual broker
- * scrubbing (session identity, `BUN_OPTIONS`) still applies.
+ * scrubbing (session identity, `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`) still applies.
  */
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
 	defaultBrokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
@@ -1382,16 +1398,28 @@ export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise
 	return (await ensureBroker({ agentDir })).ownerSessionClose === 1;
 }
 
+/**
+ * Where a broker runs. A compiled runtime names no directory of its own, and in the
+ * launcher's the broker would load that project's `.env` again. It would also stay there
+ * for as long as it lives.
+ */
+export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDir: string): string {
+	if (command.kind === "bun-source") return command.cwd;
+	const directory = path.join(agentDir, "sdk");
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	return directory;
+}
+
+/**
+ * An environment the caller names is the user's already, so only the usual scrubbing applies
+ * to it. A relative agent directory in it starts from this process's directory.
+ */
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const environment = { ...(override ?? defaultBrokerLaunchEnvironment ?? command.env) };
-	// Bun's own flags, and the compiled-binary markers a source-mode broker must not see, are
-	// matched by name as the platform reads it: in any case on Windows, whose environment names are
-	// case-insensitive, so an embedding's `bun_options` is removed like `BUN_OPTIONS`.
-	const scrubbedRuntimeNames = new Set(
-		["BUN_OPTIONS", ...(command.kind === "bun-source" ? ["PI_COMPILED", "GJC_COMPILED"] : [])].map(canonicalEnvKey),
+	const named = override ?? defaultBrokerLaunchEnvironment;
+	const environment = sdkInternalEnvironment(
+		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
+		command.kind === "bun-source",
 	);
-	for (const name of Object.keys(environment))
-		if (scrubbedRuntimeNames.has(canonicalEnvKey(name))) delete environment[name];
 	// Master capability and owner-session markers are matched by the normalized
 	// identity-name set below, including differently-cased Windows environment keys.
 	// The broker outlives the TUI session that happened to start it. Never let
@@ -1547,7 +1575,12 @@ async function retireUnusableBroker(
 	await waitForBrokerIdentityGone(stale, deadline);
 }
 
-/** Reconcile an observed broker generation before entering a startup critical section. */
+async function assertNoActiveRestart(agentDir: string): Promise<void> {
+	const intent = await readBrokerRestartIntent(agentDir);
+	if (intent && intent.expiresAt > ensureBrokerTiming.now()) throw new Error("broker_restart_in_progress");
+}
+
+/** Caller holds the startup fence, shared with doctor through durable prepare. */
 export async function reconcileBrokerGenerationForStartup(
 	settings: EnsureBrokerSettings,
 	deadline = Number.POSITIVE_INFINITY,
@@ -1555,7 +1588,11 @@ export async function reconcileBrokerGenerationForStartup(
 	const current = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	if (!current) return undefined;
 	if (await isBrokerReusable(current)) return current;
+	await assertNoActiveRestart(settings.agentDir);
 	await retireUnusableBroker(current, settings, deadline);
+	// Legacy doctors can publish during shutdown without taking this fence.
+	// Leave a live lease intact; after expiry ordinary startup can reclaim it.
+	await assertNoActiveRestart(settings.agentDir);
 	await emitBrokerStartupTestSignal("retirement-finished");
 	const replacement = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	return replacement && (await isBrokerReusable(replacement)) ? replacement : undefined;
@@ -1646,6 +1683,7 @@ async function ensureBrokerOnce(
 	// waits for the exact lock generation to release, then rechecks discovery.
 	// Fixture leases always spawn their own.
 	let spawnLog: BrokerSpawnLog | undefined;
+	let retainedBrokerPid: number | undefined;
 	const releaseSpawnLock = initiator === "fixture-lease" ? async () => {} : await acquireSpawnLock(settings.agentDir);
 	let spawnLockReleased = false;
 	try {
@@ -1661,7 +1699,18 @@ async function ensureBrokerOnce(
 			throw new Error("broker_restart_in_progress");
 		// The lock winner may still find a discovery published by an earlier winner
 		// that finished between our first read and the lock acquisition.
-		const discoveredUnderLock = await reconcileBrokerGenerationForStartup(settings, deadline);
+		const observed = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
+		const discoveredUnderLock =
+			observed && !(await isBrokerReusable(observed))
+				? await withBrokerStartupLock(
+						settings.agentDir,
+						fenceDeadline => reconcileBrokerGenerationForStartup(settings, fenceDeadline),
+						{
+							deadlineAt: deadline,
+							onContended: () => void emitBrokerStartupTestSignal("retirement-fence-contended"),
+						},
+					)
+				: observed;
 		if (discoveredUnderLock) return { kind: "external-discovery", discovery: discoveredUnderLock };
 		const command = resolveSdkInternalSpawnCommand("broker-internal");
 		spawnLog = await openBrokerSpawnLog(settings.agentDir);
@@ -1674,6 +1723,7 @@ async function ensureBrokerOnce(
 		const spawnAttemptNonce = (await import("node:crypto")).randomUUID();
 		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir];
 		const env = brokerSpawnEnvironment(command, settings.env);
+		const cwd = brokerWorkingDirectory(command, settings.agentDir);
 		env[BROKER_SPAWN_ATTEMPT_NONCE_ENV] = spawnAttemptNonce;
 		let spawnResult: BrokerSpawnResult;
 		let spawnError: Error | undefined;
@@ -1682,12 +1732,12 @@ async function ensureBrokerOnce(
 			const launched = await launchBrokerViaHop(
 				{
 					command: { file: command.file, args: brokerArgs },
-					...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+					cwd,
 					...(spawnLog ? { stderrLogPath: spawnLog.path } : {}),
 				},
 				{
 					env,
-					cwd: command.kind === "bun-source" ? command.cwd : undefined,
+					cwd,
 					timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				},
 			);
@@ -1700,7 +1750,7 @@ async function ensureBrokerOnce(
 		} else if (launchMode === "posix-trampoline" || launchMode === "darwin-trampoline") {
 			const launched = await launchBrokerViaPosixTrampoline(settings.agentDir, {
 				env,
-				...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+				cwd,
 				...(spawnLog ? { stderrFd: spawnLog.handle.fd } : {}),
 				timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				retainChildUntilPublication: launchMode === "darwin-trampoline",
@@ -1716,7 +1766,7 @@ async function ensureBrokerOnce(
 			spawnResult = spawnBrokerDirect(command.file, brokerArgs, {
 				stdioFd: spawnLog?.handle.fd,
 				env,
-				cwd: command.kind === "bun-source" ? command.cwd : undefined,
+				cwd,
 				detached: process.platform !== "win32",
 			});
 			spawnResult.process.once("error", error => {
@@ -1771,6 +1821,7 @@ async function ensureBrokerOnce(
 					}
 				}
 				if (await owner.markReady(discovered)) {
+					retainedBrokerPid = discovered.pid;
 					return initiator === "fixture-lease"
 						? { kind: "local-started-fixture", discovery: discovered, owner, child }
 						: { kind: "local-started-discovery", discovery: discovered };
@@ -1976,7 +2027,11 @@ async function ensureBrokerOnce(
 		}
 		throw failure;
 	} finally {
-		if (spawnLog) await removeBrokerSpawnLog(spawnLog.path);
+		if (spawnLog) {
+			if (retainedBrokerPid !== undefined)
+				await retainBrokerSpawnLog(spawnLog.path, settings.agentDir, retainedBrokerPid);
+			else await removeBrokerSpawnLog(spawnLog.path);
+		}
 		if (!spawnLockReleased) await releaseSpawnLock();
 	}
 }
