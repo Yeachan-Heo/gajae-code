@@ -38,12 +38,6 @@ export interface FileLockOptions {
 	ownerHostId?: string;
 	/** Previous local host identities accepted only when deciding stale-owner reclamation. */
 	previousOwnerHostIds?: readonly string[];
-	/**
-	 * Reclaim an empty, ownerless lock directory whose mtime is at least this old.
-	 * Undefined keeps the default fail-closed behavior; non-empty lock directories
-	 * are never reclaimed regardless of age.
-	 */
-	reclaimEmptyOwnerlessAfterMs?: number;
 }
 
 export type FileLockAcquireReason = "acquire_timeout" | "orphan_transition";
@@ -155,13 +149,7 @@ export function isPersistentLockFailure(error: FileLockAcquireError): boolean {
 const DEFAULT_OPTIONS: Required<
 	Omit<
 		FileLockOptions,
-		| "orphanTransitionAgeMs"
-		| "ownerHostId"
-		| "previousOwnerHostIds"
-		| "reclaimEmptyOwnerlessAfterMs"
-		| "signal"
-		| "onAcquired"
-		| "onContended"
+		"orphanTransitionAgeMs" | "ownerHostId" | "previousOwnerHostIds" | "signal" | "onAcquired" | "onContended"
 	>
 > = {
 	staleMs: 10_000,
@@ -2395,57 +2383,6 @@ type LockStaleSnapshot =
 	| { stale: true; owner: FileLockOwnerToken; identity: GenericFileLockDirIdentity };
 
 /**
- * Remove only an empty, ownerless lock directory whose own mtime is old enough.
- * Re-checks the root identity and emptiness before the atomic rmdir, so any entry
- * appearing meanwhile (including a paused publisher's `info`) refuses removal.
- */
-async function reclaimAgedOwnerlessEmptyLock(lockPath: string, minAgeMs: number): Promise<boolean> {
-	let before: BigIntStats;
-	try {
-		before = await fs.lstat(lockPath, { bigint: true });
-	} catch (error) {
-		if (isEnoent(error) || isTransientReleaseError(error)) return false;
-		throw error;
-	}
-	if (!before.isDirectory() || before.isSymbolicLink()) return false;
-	const ageMs = Date.now() - Number(before.mtimeMs);
-	if (!Number.isFinite(ageMs) || ageMs < minAgeMs) return false;
-	let entries: string[];
-	try {
-		entries = await fs.readdir(lockPath);
-	} catch (error) {
-		if (isEnoent(error) || isTransientReleaseError(error)) return false;
-		throw error;
-	}
-	if (entries.length !== 0) return false;
-	let after: BigIntStats;
-	try {
-		after = await fs.lstat(lockPath, { bigint: true });
-	} catch (error) {
-		if (isEnoent(error) || isTransientReleaseError(error)) return false;
-		throw error;
-	}
-	if (
-		!after.isDirectory() ||
-		after.isSymbolicLink() ||
-		after.dev !== before.dev ||
-		after.ino !== before.ino ||
-		after.mtimeNs !== before.mtimeNs ||
-		after.ctimeNs !== before.ctimeNs
-	)
-		return false;
-	try {
-		await fs.rmdir(lockPath);
-	} catch (error) {
-		if (isEnoent(error)) return true;
-		if (isTransientReleaseError(error)) return false;
-		throw error;
-	}
-	logger.warn("Reclaimed ownerless empty lock directory", { lockPath, ageMs });
-	return true;
-}
-
-/**
  * Identity evidence carried by the generic stale verdict into a later removal.
  *
  * `ctimeNs` is a mutable metadata-change time on every supported filesystem, so
@@ -3862,12 +3799,6 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 	const orphanTransitionAgeMs = options.orphanTransitionAgeMs ?? options.staleMs ?? DEFAULT_OPTIONS.staleMs;
 	if (!Number.isFinite(orphanTransitionAgeMs) || orphanTransitionAgeMs < 0)
 		throw new RangeError("orphanTransitionAgeMs must be a finite, non-negative number");
-	const reclaimEmptyOwnerlessAfterMs = options.reclaimEmptyOwnerlessAfterMs;
-	if (
-		reclaimEmptyOwnerlessAfterMs !== undefined &&
-		(!Number.isFinite(reclaimEmptyOwnerlessAfterMs) || reclaimEmptyOwnerlessAfterMs < 0)
-	)
-		throw new RangeError("reclaimEmptyOwnerlessAfterMs must be a finite, non-negative number");
 
 	if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("File lock acquisition aborted");
 	const lockPath = getLockPath(filePath);
@@ -4004,16 +3935,6 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 				// lock; the owner generation remains fenced until release succeeds.
 				pollObservation = await observeLockInfoForPoll(lockPath);
 			}
-		}
-		if (
-			reclaimEmptyOwnerlessAfterMs !== undefined &&
-			pollObservation === null &&
-			(await reclaimAgedOwnerlessEmptyLock(lockPath, reclaimEmptyOwnerlessAfterMs))
-		) {
-			publicationFailureCode = undefined;
-			staleRemovalFailure = undefined;
-			extendAttemptBudgetAfterCleanup();
-			continue;
 		}
 		const stale = await staleLockSnapshot(
 			lockPath,
