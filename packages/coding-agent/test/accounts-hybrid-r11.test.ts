@@ -6,15 +6,17 @@ import * as path from "node:path";
 import {
 	type AuthBrokerServerHandle,
 	AuthStorage,
+	getBundledModel,
 	RemoteAuthCredentialStore,
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "@gajae-code/ai";
-import { getAgentDbPath, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, hookFetch, logger, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
 import { runAccountsCommand } from "../src/cli/accounts-cli";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { listAccounts, removeAccount } from "../src/sdk/authorization-accounts";
-import { discoverAuthStorage } from "../src/sdk/session";
+import { createAgentSession, discoverAuthStorage } from "../src/sdk/session";
+import { SessionManager } from "../src/session/session-manager";
 import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
 const oauth = (email = "fallback@example.com", organizationId = "org-a") => ({
@@ -205,6 +207,106 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 				).rejects.toThrow("Invalid account id");
 		} finally {
 			auth.close();
+			await settings.close();
+		}
+	});
+
+	test("R18 startup reconciles a numeric broker pin after proven fallback", async () => {
+		const startupBefore = await resolveStartupAuthConfig(dir);
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:42" } },
+				{
+					path: "auth.credentialPinStoreIdentity",
+					op: "set",
+					value: startupBefore.credentialStoreIdentity,
+				},
+			]);
+			local.writeFallbackPinReconciliation(authority, "anthropic", 42, {
+				kind: "email",
+				value: "fallback@example.com",
+			});
+			const startup = await resolveStartupAuthConfig(dir);
+			expect(startup.credentialPins).toEqual({ anthropic: "id:42" });
+			using _offline = hookFetch((input, init, next) =>
+				String(input).startsWith(server.url) ? next(input, init) : Response.json({ data: [] }),
+			);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				startupAuthConfig: startup,
+				settings,
+				sessionManager: SessionManager.inMemory(dir),
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				deferOptionalModelRefresh: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+			});
+			try {
+				const reconciled = await resolveStartupAuthConfig(dir);
+				expect(reconciled.credentialPins).toEqual({ anthropic: "email:fallback@example.com" });
+				expect(reconciled.credentialPinStoreIdentity).toBeUndefined();
+				const sessionStorage = session.modelRegistry.authStorage;
+				expect(sessionStorage.hasSessionCredentialUnavailable("anthropic", session.credentialSessionId)).toBe(
+					false,
+				);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("R18 unproved numeric fallback pin fails closed with repin guidance", async () => {
+		const startupBefore = await resolveStartupAuthConfig(dir);
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:999" } },
+				{
+					path: "auth.credentialPinStoreIdentity",
+					op: "set",
+					value: startupBefore.credentialStoreIdentity,
+				},
+			]);
+			const startup = await resolveStartupAuthConfig(dir);
+			const warn = vi.spyOn(logger, "warn");
+			using _offline = hookFetch((input, init, next) =>
+				String(input).startsWith(server.url) ? next(input, init) : Response.json({ data: [] }),
+			);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				startupAuthConfig: startup,
+				settings,
+				sessionManager: SessionManager.inMemory(dir),
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				deferOptionalModelRefresh: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+			});
+			try {
+				expect((await resolveStartupAuthConfig(dir)).credentialPins).toEqual({ anthropic: "id:999" });
+				const sessionStorage = session.modelRegistry.authStorage;
+				expect(sessionStorage.hasSessionCredentialUnavailable("anthropic", session.credentialSessionId)).toBe(true);
+				expect(
+					warn.mock.calls.some(args =>
+						args.some(
+							arg =>
+								typeof arg === "string" && arg.includes("gjc accounts pin <provider> <selector> --persistent"),
+						),
+					),
+				).toBe(true);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
 			await settings.close();
 		}
 	});

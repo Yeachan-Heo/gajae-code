@@ -590,6 +590,8 @@ export interface AuthCredentialStore {
 	close(): void;
 	refreshSnapshot?(signal?: AbortSignal): Promise<unknown>;
 	onSnapshotChanged?(listener: () => void): () => void;
+	/** Translate a broker row id to a portable local selector when fallback proved the same account. */
+	resolveFallbackCredentialPin?(provider: string, brokerCredentialId: number): AuthCredentialSelector | undefined;
 	/** Order provider admission with remote snapshot authority application. */
 	acquireCredentialDispatchTicket?(provider: Provider, signal?: AbortSignal): Promise<CredentialDispatchTicket>;
 	listAuthCredentials(provider?: string): StoredAuthCredential[];
@@ -2564,6 +2566,15 @@ export class AuthStorage {
 			);
 		}
 		return { credentialId: target.id, canonicalSelector: { kind: "id", value: String(target.id) } };
+	}
+
+	/**
+	 * Translate a broker credential id to a portable selector persisted when that provider fell back
+	 * to local storage and both rows were proved to be the same account.
+	 */
+	resolveFallbackCredentialPin(provider: string, brokerCredentialId: number): AuthCredentialSelector | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		return this.#store.resolveFallbackCredentialPin?.(storageProvider, brokerCredentialId);
 	}
 
 	/** Return all local inventory rows, including soft-disabled metadata, without payloads. */
@@ -9358,6 +9369,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				PRIMARY KEY (broker_authority, provider)
 			);
 			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority);
+			CREATE TABLE IF NOT EXISTS auth_broker_fallback_pin_reconciliations (
+				broker_authority TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				broker_credential_id INTEGER NOT NULL,
+				selector_kind TEXT NOT NULL CHECK (selector_kind IN ('email', 'account')),
+				selector_value TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (broker_authority, provider, broker_credential_id)
+			);
+			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_pin_reconciliations_authority ON auth_broker_fallback_pin_reconciliations(broker_authority);
 			CREATE TABLE IF NOT EXISTS oauth_rejected_refresh_attempts (
 				credential_id INTEGER PRIMARY KEY,
 				token_fingerprint TEXT NOT NULL
@@ -10512,6 +10533,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#db
 			.query("DELETE FROM auth_broker_local_providers WHERE broker_authority = ? AND provider = ?")
 			.run(brokerAuthority, provider);
+		this.#db
+			.query("DELETE FROM auth_broker_fallback_pin_reconciliations WHERE broker_authority = ? AND provider = ?")
+			.run(brokerAuthority, provider);
 	}
 
 	/** Drop `provider` marker only if it has no remaining credentials, atomically in one transaction. Returns false if marker was deleted, true if rows remain. */
@@ -10530,6 +10554,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#db
 				.query("DELETE FROM auth_broker_local_providers WHERE broker_authority = ? AND provider = ?")
 				.run(brokerAuthority, provider);
+			this.#db
+				.query("DELETE FROM auth_broker_fallback_pin_reconciliations WHERE broker_authority = ? AND provider = ?")
+				.run(brokerAuthority, provider);
 			return true;
 		});
 		const markerWasDeleted = performDelete.immediate();
@@ -10537,7 +10564,39 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * Record unresolved cleanup, not authority to disable this ID. The protocol supplies no
+	/** Record a proved broker-id to portable-selector translation for a local fallback row. */
+	writeFallbackPinReconciliation(
+		brokerAuthority: string,
+		provider: string,
+		brokerCredentialId: number,
+		selector: AuthCredentialSelector,
+	): void {
+		if (selector.kind !== "email" && selector.kind !== "account") return;
+		const now = Math.floor(Date.now() / 1000);
+		this.#db
+			.query(
+				"INSERT OR REPLACE INTO auth_broker_fallback_pin_reconciliations (broker_authority, provider, broker_credential_id, selector_kind, selector_value, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+			)
+			.run(brokerAuthority, provider, brokerCredentialId, selector.kind, selector.value, now);
+	}
+
+	resolveFallbackPinReconciliation(
+		brokerAuthority: string,
+		provider: string,
+		brokerCredentialId: number,
+	): AuthCredentialSelector | undefined {
+		const row = this.#db
+			.query<{ selector_kind: string; selector_value: string }, [string, string, number]>(
+				"SELECT selector_kind, selector_value FROM auth_broker_fallback_pin_reconciliations WHERE broker_authority = ? AND provider = ? AND broker_credential_id = ?",
+			)
+			.get(brokerAuthority, provider, brokerCredentialId);
+		if (row?.selector_kind === "email" || row?.selector_kind === "account") {
+			return { kind: row.selector_kind, value: row.selector_value };
+		}
+		return undefined;
+	}
+
+	/** Record unresolved cleanup, not authority to disable this ID. The protocol supplies no
 	 * store incarnation or original-row provenance; ID reuse makes automatic replay unsafe.
 	 */
 	writePendingRevocation(brokerAuthority: string, provider: string, brokerCredentialId: number): void {

@@ -446,6 +446,8 @@ export class AuthBrokerClient {
 			body,
 			schema: credentialIfAbsentUploadResponseSchema,
 			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
+			// A lost acknowledgement must not replay a skipped insert over a later row change.
+			maxRetries: 0,
 			signal,
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}

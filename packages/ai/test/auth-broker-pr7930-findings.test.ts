@@ -7,6 +7,7 @@ import {
 	AuthBrokerClient,
 	AuthBrokerError,
 	AuthBrokerReceiptAuthorityError,
+	AuthBrokerUnservedProviderError,
 	AuthStorage,
 	HybridAuthCredentialStore,
 	RemoteAuthCredentialStore,
@@ -863,6 +864,123 @@ describe("PR 7930 public routing regressions", () => {
 			]);
 		} finally {
 			lazy.close();
+		}
+	});
+
+	test("R18 provider-empty import does not retry after a lost accepted response", async () => {
+		const incoming = { type: "api_key" as const, key: "import-lost-response" };
+		let requests = 0;
+		let acceptedId: number | undefined;
+		const fetchImpl = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				if (init?.method === "POST" && String(input).endsWith("/v1/credential/if-provider-empty")) {
+					requests++;
+					const response = await fetch(input, init);
+					await response.text();
+					acceptedId = brokerStorage.listCredentialInventory("openai")[0]?.id;
+					if (acceptedId !== undefined) brokerStorage.disableCredentialById(acceptedId, "disabled before retry");
+					throw new Error("lost accepted response");
+				}
+				return fetch(input, init);
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const client = new AuthBrokerClient({ url: server.url, token: "token", fetchImpl, maxRetries: 1 });
+		const retryRemote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		try {
+			await retryRemote.refreshSnapshot();
+			const store = new HybridAuthCredentialStore({ broker: retryRemote, local, brokerAuthority: AUTHORITY });
+			await expect(store.insertAuthCredentialRemoteIfProviderEmpty("openai", incoming)).rejects.toThrow(
+				"Auth broker request failed after 1 attempt",
+			);
+			expect(requests).toBe(1);
+			if (acceptedId === undefined) throw new Error("missing accepted credential id");
+			expect(brokerStorage.listCredentialInventory("openai")[0]?.disabled).toBe(true);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			await expect(store.waitForReady?.()).rejects.toThrow("re-sync");
+		} finally {
+			retryRemote.close();
+		}
+	});
+
+	test("R18 empty local replacement honors pending revocations and clears routing", async () => {
+		local.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+		local.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
+		local.writePendingRevocation(AUTHORITY, PROVIDER, 777);
+		const storage = new AuthStorage(hybrid());
+		await expect(storage.set(PROVIDER, [])).rejects.toThrow("pending credential revocation");
+		expect(local.listAuthCredentials(`${AUTHORITY}:${PROVIDER}`).map(row => row.credential)).toEqual([credential]);
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([PROVIDER]);
+		local.deletePendingRevocation(AUTHORITY, PROVIDER, 777);
+		await storage.set(PROVIDER, []);
+		expect(local.listAuthCredentials(`${AUTHORITY}:${PROVIDER}`)).toEqual([]);
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+	});
+
+	test("R18 synchronous empty local replacement clears routing when no active rows remain", () => {
+		local.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+		local.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
+		const store = hybrid();
+		expect(store.replaceAuthCredentialsForProvider(PROVIDER, [])).toEqual([]);
+		expect(local.listAuthCredentials(`${AUTHORITY}:${PROVIDER}`)).toEqual([]);
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+	});
+
+	test("R18 fallback translates a broker pin only when the receipt proves the same account", async () => {
+		const oauth = {
+			type: "oauth" as const,
+			access: "fallback-access",
+			refresh: "fallback-refresh",
+			expires: Date.now() + 3_600_000,
+			email: "fallback@example.com",
+			accountId: "fallback-account",
+		};
+		const snapshot = await remote.refreshSnapshot();
+		const refresh = spyOn(remote, "refreshSnapshot").mockResolvedValue(snapshot);
+		try {
+			const store = hybrid();
+			await store.replaceAuthCredentialsRemote("openai", [oauth]);
+			const brokerId = brokerStorage.listCredentialInventory("openai")[0]?.id;
+			if (brokerId === undefined) throw new Error("missing broker row id");
+			expect(store.resolveFallbackCredentialPin("openai", brokerId)).toEqual({
+				kind: "email",
+				value: "fallback@example.com",
+			});
+		} finally {
+			refresh.mockRestore();
+		}
+
+		const mismatch = spyOn(remote, "upsertAuthCredentialRemote").mockImplementation(async provider => {
+			throw new AuthBrokerUnservedProviderError(provider, [
+				{
+					id: 999,
+					provider,
+					identityKey: null,
+					credential: {
+						type: "oauth",
+						access: "other-access",
+						refresh: "__remote__" as const,
+						expires: Date.now() + 3_600_000,
+						email: "other@example.com",
+						accountId: "other-account",
+					},
+				},
+			]);
+		});
+		try {
+			const store = hybrid();
+			await store.upsertAuthCredentialRemote("anthropic", {
+				type: "oauth",
+				access: "mismatch-access",
+				refresh: "mismatch-refresh",
+				expires: Date.now() + 3_600_000,
+				email: "fallback@example.com",
+				accountId: "fallback-account",
+			});
+			expect(store.resolveFallbackCredentialPin("anthropic", 999)).toBeUndefined();
+		} finally {
+			mismatch.mockRestore();
 		}
 	});
 });

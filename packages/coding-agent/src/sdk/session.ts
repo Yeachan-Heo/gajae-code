@@ -192,6 +192,7 @@ import { markAutoroutingInactive } from "../sdk/host/internal-autorouting-state"
 import { createSdkSessionRuntimeExtension, registerSdkOnlyNotificationCommand } from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
+import { reconcileFallbackCredentialPins } from "../session/account-inventory";
 import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
@@ -2273,9 +2274,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
 		authStorage.acquireCredentialScope(credentialSessionId);
 		credentialScopeLeased = true;
-		const configuredPins = startupAuthConfig?.credentialPins ?? {};
 		const persistedPinStoreMatches =
 			startupAuthConfig?.credentialPinStoreIdentity === startupAuthConfig?.credentialStoreIdentity;
+		let configuredPins = startupAuthConfig?.credentialPins ?? {};
+		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
+			try {
+				configuredPins = await reconcileFallbackCredentialPins(
+					settings,
+					configuredPins,
+					(provider, brokerCredentialId) => authStorage.resolveFallbackCredentialPin(provider, brokerCredentialId),
+				);
+			} catch (error) {
+				logger.warn(
+					"Fallback credential pins could not be reconciled; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+					{ error: error instanceof Error ? error.message : String(error) },
+				);
+			}
+		}
 		// Keep stale durable pins from being replaced by startup configuration;
 		// AuthStorage retains their unavailable markers for request-time resolution.
 		const staleDurableCredentialPins = new Set<string>();
@@ -2440,9 +2455,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 		if (staleDurableCredentialPins.size > 0) {
-			logger.warn("Stale durable credential pin discarded; re-pin or select AUTO explicitly", {
-				providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
-			});
+			logger.warn(
+				"Stale durable credential pin discarded; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+				{
+					providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
+				},
+			);
 		}
 		if (!scopeAlreadyLeased) {
 			for (const [provider, rawSelector] of Object.entries(configuredPins)) {
@@ -2470,9 +2488,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
 					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
 					// The selector may carry an email or account id; log the provider only.
-					logger.warn("Configured credential pin is unavailable; re-pin a credential or select AUTO explicitly", {
-						provider: sanitizeProviderForLog(provider),
-					});
+					logger.warn(
+						"Configured credential pin is unavailable; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+						{
+							provider: sanitizeProviderForLog(provider),
+						},
+					);
 				}
 			}
 		}

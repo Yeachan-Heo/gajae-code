@@ -23,10 +23,14 @@ import { logger } from "@gajae-code/utils";
 import type {
 	AuthCredential,
 	AuthCredentialIfAbsentResult,
+	AuthCredentialSelector,
+	AuthCredentialSnapshotEntry,
 	AuthCredentialStore,
 	CachedCredentialHealth,
 	CachedUsagePresentation,
+	CredentialInventoryRecord,
 	SafeUsageReport,
+	SnapshotCredential,
 	StoredAuthCredential,
 } from "../auth-storage";
 import { SqliteAuthCredentialStore } from "../auth-storage";
@@ -441,11 +445,23 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		if (credentials.length === 0) this.#assertNoPendingRevocations(provider);
 		return (
 			this.#writeLocal(provider, qualified =>
-				this.#requireLocal()
-					.replaceAuthCredentialsForProvider(qualified, credentials)
-					.map(row => toHybridRow(row, provider)),
+				this.#replaceLocalCredentialsForProvider(provider, credentials, qualified),
 			) ?? this.#broker.replaceAuthCredentialsForProvider(provider, credentials)
 		);
+	}
+
+	/** Replace rows under the local write lock; an empty replacement clears routing only when no active rows remain. */
+	#replaceLocalCredentialsForProvider(
+		provider: string,
+		credentials: AuthCredential[],
+		qualified: string,
+	): StoredAuthCredential[] {
+		if (credentials.length === 0) this.#assertNoPendingRevocations(provider);
+		const rows = this.#requireLocal()
+			.replaceAuthCredentialsForProvider(qualified, credentials)
+			.map(row => toHybridRow(row, provider));
+		if (credentials.length === 0) this.#returnToBrokerIfEmpty(provider);
+		return rows;
 	}
 
 	upsertAuthCredentialForProvider(provider: string, credential: AuthCredential): StoredAuthCredential[] {
@@ -460,7 +476,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return this.#broker.upsertAuthCredentialForProvider(provider, credential);
 		} catch (error) {
 			if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
-			return this.#commitLocalFallback(provider, unservedCredentialIds(error), qualified =>
+			return this.#commitLocalFallback(provider, error, [credential], qualified =>
 				this.#requireLocal()
 					.upsertAuthCredentialForProvider(qualified, credential)
 					.map(row => toHybridRow(row, provider)),
@@ -474,9 +490,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	): Promise<StoredAuthCredential[]> {
 		await this.#ensureLocalWritable();
 		const route = this.#writeLocalOrReserveUpload(provider, "replace", qualified =>
-			this.#requireLocal()
-				.replaceAuthCredentialsForProvider(qualified, credentials)
-				.map(row => toHybridRow(row, provider)),
+			this.#replaceLocalCredentialsForProvider(provider, credentials, qualified),
 		);
 		if (route.kind === "local") return route.value;
 
@@ -491,8 +505,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return result;
 		} catch (error) {
 			if (error instanceof AuthBrokerUnservedProviderError) {
-				const unservedIds = unservedCredentialIds(error);
-				this.#commitLocalFallback(provider, unservedIds, qualified =>
+				this.#commitLocalFallback(provider, error, credentials, qualified =>
 					this.#requireLocal().replaceAuthCredentialsForProvider(qualified, credentials),
 				);
 				return this.listAuthCredentials(provider);
@@ -523,8 +536,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return result;
 		} catch (error) {
 			if (error instanceof AuthBrokerUnservedProviderError) {
-				const unservedIds = unservedCredentialIds(error);
-				this.#commitLocalFallback(provider, unservedIds, qualified =>
+				this.#commitLocalFallback(provider, error, [credential], qualified =>
 					this.#requireLocal().upsertAuthCredentialForProvider(qualified, credential),
 				);
 				return this.listAuthCredentials(provider);
@@ -565,7 +577,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 				return this.#broker.upsertAuthCredentialForProviderIfAbsent(provider, credential);
 			} catch (error) {
 				if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
-				result = this.#commitLocalFallback(provider, unservedCredentialIds(error), qualified =>
+				result = this.#commitLocalFallback(provider, error, [credential], qualified =>
 					this.#requireLocal().upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 				);
 			}
@@ -601,8 +613,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return result;
 		} catch (error) {
 			if (error instanceof AuthBrokerUnservedProviderError) {
-				const unservedIds = unservedCredentialIds(error);
-				const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
+				const result = this.#commitLocalFallback(provider, error, [credential], qualified =>
 					this.#requireLocal().upsertAuthCredentialForProviderIfAbsent(qualified, credential),
 				);
 				return {
@@ -656,8 +667,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			return result;
 		} catch (error) {
 			if (!(error instanceof AuthBrokerUnservedProviderError)) throw error;
-			const unservedIds = unservedCredentialIds(error);
-			const result = this.#commitLocalFallback(provider, unservedIds, qualified =>
+			const result = this.#commitLocalFallback(provider, error, [credential], qualified =>
 				this.#requireLocal().insertAuthCredentialIfProviderEmpty(qualified, credential),
 			);
 			return { ...result, provider, entries: result.entries.map(row => toHybridRow(row, provider)) };
@@ -1004,6 +1014,27 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		return false;
 	}
 
+	/** Resolve a proved broker-id translation whose portable selector still selects one active local row. */
+	resolveFallbackCredentialPin(provider: string, brokerCredentialId: number): AuthCredentialSelector | undefined {
+		if (!this.#brokerAuthority) return undefined;
+		this.#refreshLocalProviders();
+		if (!this.#localProviders.has(provider)) return undefined;
+		const local = this.#local;
+		if (!local) return undefined;
+		const selector = local.resolveFallbackPinReconciliation(this.#brokerAuthority, provider, brokerCredentialId);
+		if (!selector) return undefined;
+		const rows = local.listCredentialInventory(this.#qualifyLocalProvider(provider));
+		const matches = rows.filter(
+			row =>
+				!row.disabled &&
+				row.credentialKind === "oauth" &&
+				(selector.kind === "email"
+					? normalizeEmail(row.email) === selector.value.trim().toLowerCase()
+					: row.accountId?.trim() === selector.value),
+		);
+		return matches.length === 1 ? selector : undefined;
+	}
+
 	/**
 	 * Route `provider` to `agent.db` after the broker declined it, in ONE local transaction: the
 	 * local-provider marker, the credentials, a pending revocation for every broker id that was
@@ -1012,9 +1043,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	 */
 	#commitLocalFallback<T>(
 		provider: string,
-		unservedIds: readonly number[],
+		error: AuthBrokerUnservedProviderError,
+		credentials: readonly AuthCredential[],
 		persist: (qualifiedProvider: string) => T,
 	): T {
+		const unservedEntries = error.unservedEntries ?? [];
+		const unservedIds = unservedCredentialIds(error);
 		logger.warn("Auth broker does not serve this provider's logins; keeping them in the local agent.db", {
 			provider,
 		});
@@ -1023,6 +1057,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		const result = this.#requireLocal().withWriteLock(() => {
 			this.#requireLocal().markBrokerLocalProvider(authority, provider);
 			const persisted = persist(this.#qualifyLocalProvider(provider));
+			this.#recordFallbackPinReconciliations(authority, provider, unservedEntries, credentials);
 			for (const id of unservedIds) this.#requireLocal().writePendingRevocation(authority, provider, id);
 			this.#completeIntent(provider);
 			return persisted;
@@ -1030,6 +1065,27 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		this.#refreshLocalProviders();
 		if (unservedIds.length > 0) this.#reportUnresolvedRevocations(unservedIds.length);
 		return result;
+	}
+
+	/** Translate a broker id only when receipt and fallback credential name the same account. */
+	#recordFallbackPinReconciliations(
+		authority: string,
+		provider: string,
+		unservedEntries: readonly AuthCredentialSnapshotEntry[],
+		credentials: readonly AuthCredential[],
+	): void {
+		if (unservedEntries.length === 0) return;
+		const local = this.#requireLocal();
+		const inventory = local.listCredentialInventory(this.#qualifyLocalProvider(provider));
+		for (const entry of unservedEntries) {
+			const matching = credentials.filter(credential =>
+				credentialMatchesSnapshotAccount(credential, entry.credential),
+			);
+			if (matching.length !== 1) continue;
+			const selector = portableFallbackPinSelector(matching[0]!, inventory);
+			if (!selector) continue;
+			local.writeFallbackPinReconciliation(authority, provider, entry.id, selector);
+		}
 	}
 
 	/** Disable and routing cleanup share a lock with concurrent fallback writes. */
@@ -1114,4 +1170,54 @@ function toHybridRow<T extends { id: number; provider: string }>(row: T, provide
 
 function unservedCredentialIds(error: AuthBrokerUnservedProviderError): number[] {
 	return (error.unservedEntries ?? []).map(entry => entry.id);
+}
+
+function normalizeEmail(value: string | undefined): string | undefined {
+	const normalized = value?.trim().toLowerCase();
+	return normalized ? normalized : undefined;
+}
+
+/** Require a shared OAuth account field with no conflicting identity on the other row. */
+function credentialMatchesSnapshotAccount(expected: AuthCredential, actual: SnapshotCredential): boolean {
+	if (expected.type !== "oauth" || actual.type !== "oauth") return false;
+	const expectedEmail = normalizeEmail(expected.email);
+	const actualEmail = normalizeEmail(actual.email);
+	const expectedAccount = expected.accountId?.trim();
+	const actualAccount = actual.accountId?.trim();
+	if (expectedEmail && actualEmail) {
+		if (expectedEmail !== actualEmail) return false;
+		if (expectedAccount && actualAccount && expectedAccount !== actualAccount) return false;
+		return true;
+	}
+	if (expectedAccount && actualAccount) {
+		if (expectedAccount !== actualAccount) return false;
+		if (expectedEmail && actualEmail && expectedEmail !== actualEmail) return false;
+		return true;
+	}
+	return false;
+}
+
+/** Persist only a unique portable identity that still names one active local OAuth row. */
+function portableFallbackPinSelector(
+	credential: AuthCredential,
+	inventory: readonly CredentialInventoryRecord[],
+): AuthCredentialSelector | undefined {
+	if (credential.type !== "oauth") return undefined;
+	const oauthRows = inventory.filter(row => row.credentialKind === "oauth");
+	const email = credential.email?.trim();
+	if (email && /^[^@\s]+@[^@\s]+$/.test(email)) {
+		const matches = oauthRows.filter(row => normalizeEmail(row.email) === email.toLowerCase());
+		if (matches.length === 1 && !matches[0]!.disabled) {
+			const account = credential.accountId?.trim();
+			if (!account || !matches[0]!.accountId || matches[0]!.accountId === account) {
+				return { kind: "email", value: email };
+			}
+		}
+	}
+	const account = credential.accountId?.trim();
+	if (account && /^\S+$/.test(account)) {
+		const matches = oauthRows.filter(row => (row.accountId?.trim() ?? "") === account);
+		if (matches.length === 1 && !matches[0]!.disabled) return { kind: "account", value: account };
+	}
+	return undefined;
 }
