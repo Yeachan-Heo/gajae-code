@@ -151,7 +151,11 @@ test("session/list lists a transcript older than index retention and session/loa
 type FakeBroker = { agentDir: string; requests: Array<Record<string, unknown>>; sessions: unknown[] };
 
 /** A broker that serves a fixed index; transcripts stay real files under `agentDir`. */
-async function fakeIndexBroker(agentDir: string, sessions: unknown[]): Promise<FakeBroker> {
+async function fakeIndexBroker(
+	agentDir: string,
+	sessions: unknown[],
+	options: { hostSessionStorageModule?: string } = {},
+): Promise<FakeBroker> {
 	const token = "acp-history-token";
 	const fixture: FakeBroker = { agentDir, requests: [], sessions };
 	let server!: { port: number | undefined; upgrade(request: Request): boolean; stop(closeActive?: boolean): void };
@@ -187,6 +191,7 @@ async function fakeIndexBroker(agentDir: string, sessions: unknown[]): Promise<F
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
 		filtersSessionEnv: 1,
+		...(options.hostSessionStorageModule ? { hostSessionStorageModule: options.hostSessionStorageModule } : {}),
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -242,7 +247,7 @@ test("session/list includes validated host-store transcripts for their workspace
 		`${JSON.stringify({ type: "session", id: oversizedId, cwd, padding: "x".repeat(70 * 1024) })}\n`,
 	);
 	process.env.GJC_TEST_VAULT_DENY_READ_SNAPSHOT = "1";
-	await fakeIndexBroker(agentDir, []);
+	await fakeIndexBroker(agentDir, [], { hostSessionStorageModule: vaultModule });
 	const acp = new AcpAgent(connection([]), { agentDir });
 	const canonicalCwd = await canonicalSessionCwd(cwd);
 	const listed = await acp.listSessions({ cwd });
@@ -284,7 +289,7 @@ test("session/list loads a host store configured only in the broker launch envir
 	await manager.flush();
 	const sessionId = manager.getSessionId();
 	await manager.close();
-	await fakeIndexBroker(agentDir, []);
+	await fakeIndexBroker(agentDir, [], { hostSessionStorageModule: vaultModule });
 	const acp = new AcpAgent(connection([]), { agentDir });
 	const listed = await acp.listSessions({ cwd });
 	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
