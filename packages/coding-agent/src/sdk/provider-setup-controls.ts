@@ -330,7 +330,7 @@ const ENDPOINTS: Readonly<Record<string, EndpointSpec>> = {
 				return undefined;
 			const match = CLOUDFLARE_PATH.exec(url.pathname);
 			return match ? { accountId: match[1]!, gatewayId: match[2]! } : undefined;
-		}, 
+		},
 	},
 	litellm: baseUrlSpec("LITELLM_BASE_URL", "http://localhost:4000/v1"),
 	"lm-studio": baseUrlSpec("LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1"),
