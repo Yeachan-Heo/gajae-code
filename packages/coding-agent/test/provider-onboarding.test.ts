@@ -779,6 +779,87 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
+	it("drops retired Kunavo IDs when an offline refresh is queued behind an online update", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		const started = Promise.withResolvers<void>();
+		const reply = Promise.withResolvers<Response>();
+		let calls = 0;
+		using _hook = hookFetch(() => {
+			if (++calls === 1) return Response.json({ data: [{ id: "old-chat", kunavo: { endpoint: "chat" } }] });
+			started.resolve();
+			return reply.promise;
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		const pending: Promise<void>[] = [];
+		try {
+			await registry.refreshProvider(provider, "online");
+			const old = registry.find(provider, "old-chat");
+			if (!old) throw new Error("Missing starting model");
+			expect(await registry.hasCurrentModelEvidence(old, undefined)).toBe(true);
+			pending.push(registry.refreshProvider(provider, "online"));
+			await started.promise;
+			pending.push(registry.refreshProvider(provider, "offline"));
+			reply.resolve(Response.json({ data: [] }));
+			await Promise.all(pending);
+			expect(calls).toBe(2);
+			expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "cached", models: [] });
+			expect(registry.find(provider, "old-chat")).toBeUndefined();
+			expect(await registry.hasCurrentModelEvidence(old, undefined)).toBe(false);
+			expect(registry.getAvailable().some(model => model.provider === provider)).toBe(false);
+		} finally {
+			reply.resolve(Response.json({ data: [] }));
+			await Promise.allSettled(pending);
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it.each([
+		"replacement",
+		"removal",
+		"env replacement",
+		"env removal",
+	])("evicts Kunavo models after offline key %s without fetching", async action => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		const previous = Bun.env.KUNAVO_API_KEY;
+		let registry: ModelRegistry | undefined;
+		try {
+			if (action.startsWith("env")) Bun.env.KUNAVO_API_KEY = "first-test-key";
+			else {
+				delete Bun.env.KUNAVO_API_KEY;
+				auth.setRuntimeApiKey(provider, "first-test-key");
+			}
+			let calls = 0;
+			using _hook = hookFetch(() => {
+				calls++;
+				return Response.json({ data: [{ id: "first-chat", kunavo: { endpoint: "chat" } }] });
+			});
+			registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "first-chat")).toBeDefined();
+			if (action === "env removal") delete Bun.env.KUNAVO_API_KEY;
+			else if (action === "env replacement") Bun.env.KUNAVO_API_KEY = "next-test-key";
+			else if (action === "removal") auth.removeRuntimeApiKey(provider);
+			else auth.setRuntimeApiKey(provider, "next-test-key");
+			await registry.refreshProvider(provider, "offline");
+			expect(calls).toBe(1);
+			expect(registry.find(provider, "first-chat")).toBeUndefined();
+			expect(registry.getProviderDiscoveryState(provider)?.models ?? []).toEqual([]);
+		} finally {
+			if (previous === undefined) delete Bun.env.KUNAVO_API_KEY;
+			else Bun.env.KUNAVO_API_KEY = previous;
+			await registry?.dispose();
+			auth.close();
+		}
+	});
+
 	it("saves Kunavo chat discovery with an environment reference and no pinned model IDs", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "kunavo", modelsPath });

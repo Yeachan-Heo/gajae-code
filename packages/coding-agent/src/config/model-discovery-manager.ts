@@ -257,11 +257,18 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 						: // No fetch happened and no fresh authoritative empty row
 							// attested to this result, so the provider is unvalidated.
 							"unavailable";
+		// A queued offline refresh can be the only consumer of a just-published
+		// snapshot. Keep its cached status but preserve verified freshness.
+		const currentOfflineSnapshot =
+			strategy === "offline" &&
+			callbacks.strictOfflineProvenance &&
+			eligibleCache?.fresh &&
+			eligibleCache.authoritative;
 		const state: ProviderDiscoveryState = {
 			provider: provider.provider,
 			status,
 			optional: provider.optional ?? false,
-			stale: result.stale || status === "cached",
+			stale: !currentOfflineSnapshot && (result.stale || status === "cached"),
 			// Cache-served refreshes did not fetch now: report the row's actual
 			// fetch time instead of laundering it through Date.now().
 			fetchedAt: error || !result.fetched ? eligibleCache?.updatedAt : Date.now(),

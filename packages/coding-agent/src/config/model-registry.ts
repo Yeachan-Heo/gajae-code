@@ -5594,7 +5594,15 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
-			if (authoritativeState) authoritativeConfiguredDiscoveryProviders.add(provider.provider);
+			// A verified offline Kunavo snapshot can retract dynamic IDs without
+			// establishing new online credential evidence.
+			const replacesOfflineCatalog =
+				provider.discovery.catalogFormat === "kunavo" &&
+				state?.status === "cached" &&
+				!state.stale &&
+				state.error === undefined;
+			if (authoritativeState || replacesOfflineCatalog)
+				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
 				authoritativeState &&
@@ -5611,6 +5619,14 @@ export class ModelRegistry {
 				this.#configuredDiscoveryEvidence.get(provider.provider)?.endpoint !== currentEndpoint
 			) {
 				this.#configuredDiscoveryEvidence.delete(provider.provider);
+			} else if (replacesOfflineCatalog && evidence) {
+				const previous = this.#configuredDiscoveryEvidence.get(provider.provider);
+				if (previous) {
+					this.#configuredDiscoveryEvidence.set(provider.provider, {
+						...previous,
+						modelIds: new Set([...previous.modelIds].filter(id => evidence.modelIds.has(id))),
+					});
+				}
 			}
 		}
 		this.#rebuildProviderActivity();
@@ -5782,6 +5798,11 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 	): Promise<ConfiguredDiscoveryResult> {
 		const provider = providerConfig.provider;
+		// Resolve a changed environment reference before taking the generation
+		// snapshot so this offline refresh cannot invalidate its own eviction.
+		if (strategy === "offline" && providerConfig.discovery.catalogFormat === "kunavo") {
+			this.#refreshRotatingConfigApiKey(provider);
+		}
 		const preflightEpoch = this.#optionalAuthPreflightEpoch;
 		const preflightGeneration = (this.#optionalAuthPreflightGenerations.get(provider) ?? 0) + 1;
 		this.#optionalAuthPreflightGenerations.set(provider, preflightGeneration);
@@ -5893,6 +5914,16 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		// Match the offline eviction to the current credential. A removed key
+		// must not fall back to the previous key when computing cache provenance.
+		if (
+			strategy === "offline" &&
+			effectiveProviderConfig.discovery.catalogFormat === "kunavo" &&
+			preflightCompleted &&
+			!preflightFailed
+		) {
+			this.#providerEvidenceApiKeys.set(provider, preflightApiKey);
+		}
 		const authGenerationBeforeDiscovery = this.#getProviderEvidenceGeneration(provider, preflightApiKey);
 		const isCurrentEndpoint = () =>
 			endpoint ===
@@ -5951,7 +5982,15 @@ export class ModelRegistry {
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
-			const previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
+			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
+			if (effectiveProviderConfig.discovery.catalogFormat === "kunavo") {
+				this.#discoveryManager.invalidate(provider);
+				// A previous failed fetch may have cleared evidence but left rows visible.
+				// The final removal pass preserves static IDs.
+				previouslyPublishedModelIds = this.#models
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+			}
 			this.#configuredDiscoveryEvidence.delete(provider);
 			return {
 				provider: effectiveProviderConfig.provider,
