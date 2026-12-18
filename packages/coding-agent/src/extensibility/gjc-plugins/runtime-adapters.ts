@@ -1193,7 +1193,11 @@ export async function renderSkillAdvertisement(input: {
  * only servers present in `configs`, so connection errors can be attributed to
  * the authenticated bundle and stable surface that supplied each server.
  */
-export async function buildPluginMcpConfigs(input: { cwd: string }): Promise<{
+export async function buildPluginMcpConfigs(input: {
+	cwd: string;
+	/** Omit project-scope plugin bundles when the host has not approved project MCP config. */
+	excludeProjectScope?: boolean;
+}): Promise<{
 	configs: Record<string, any>;
 	quarantine: SessionQuarantine[];
 	serverProvenance: ReadonlyMap<string, GjcPluginMcpServerProvenance>;
@@ -1206,6 +1210,7 @@ export async function buildPluginMcpConfigs(input: { cwd: string }): Promise<{
 	const configs: Record<string, any> = Object.create(null) as Record<string, any>;
 	const serverProvenance = new Map<string, GjcPluginMcpServerProvenance>();
 	for (const entry of active) {
+		if (input.excludeProjectScope && entry.scope === "project") continue;
 		const disabled = new Set(entry.disabledSurfaceIds);
 		let compiledMcps: Map<string, (typeof entry.surfaces.mcps)[number]> | undefined;
 		let compileError: unknown;

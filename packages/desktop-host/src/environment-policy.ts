@@ -3,6 +3,7 @@ import * as path from "node:path";
 
 const runtimeVariables = new Set([
 	"PATH",
+	"SHELL",
 	"HOME",
 	"USERPROFILE",
 	"USER",

@@ -19,6 +19,14 @@ export interface DeliveryRecovery {
 }
 
 let lastSequence = 0;
+/** Seed from persisted records so a clock rollback after restart cannot invert recovery ordering. */
+export function seedDeliverySequence(entries: readonly Pick<DeliveryRecovery, "sequence">[]): void {
+	for (const entry of entries) {
+		if (typeof entry.sequence === "number" && Number.isFinite(entry.sequence)) {
+			lastSequence = Math.max(lastSequence, entry.sequence);
+		}
+	}
+}
 /** A strictly increasing submission order, so several restored drafts keep the order they were sent in. */
 export function nextDeliverySequence(): number {
 	lastSequence = Math.max(Date.now(), lastSequence + 1);
@@ -128,10 +136,11 @@ async function transact<T>(mode: IDBTransactionMode, action: (store: IDBObjectSt
 }
 
 /** Records come back in submission order; the store itself orders them by id. */
-export const loadDeliveries = async () =>
-	(await transact<DeliveryRecovery[]>("readonly", store => store.getAll())).sort(
-		(left, right) => (left.sequence ?? 0) - (right.sequence ?? 0),
-	);
+export const loadDeliveries = async () => {
+	const entries = await transact<DeliveryRecovery[]>("readonly", store => store.getAll());
+	seedDeliverySequence(entries);
+	return entries.sort((left, right) => (left.sequence ?? 0) - (right.sequence ?? 0));
+};
 export const saveDelivery = (entry: DeliveryRecovery) => transact<IDBValidKey>("readwrite", store => store.put(entry));
 export const deleteDelivery = (id: string) => transact<undefined>("readwrite", store => store.delete(id));
 

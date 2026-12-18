@@ -6,7 +6,13 @@ import {
 import type { Browser, Page } from "puppeteer-core";
 import { DesktopLocalRequestError, validateDesktopRequest } from "../src/bridge";
 import type * as Recovery from "../src/delivery-recovery";
-import { type DeliveryRecovery, recoveriesDroppedWithConversation, recoveryNotice } from "../src/delivery-recovery";
+import {
+	type DeliveryRecovery,
+	nextDeliverySequence,
+	recoveriesDroppedWithConversation,
+	recoveryNotice,
+	seedDeliverySequence,
+} from "../src/delivery-recovery";
 import { browserPath } from "./component-fixture";
 import { startViteBrowser, VITE_BROWSER_SETUP_TIMEOUT_MS, type ViteBrowser } from "./vite-browser";
 
@@ -127,6 +133,14 @@ test("deleting a conversation names every record whose text it loses, from the s
 	]);
 	// Every lost record is one that is dropped.
 	expect(lost.every(entry => dropped.includes(entry))).toBe(true);
+});
+
+test("seeded recovery sequence stays ahead of persisted records after a clock rollback", () => {
+	const persisted = Date.now() + 1_000_000;
+	seedDeliverySequence([{ sequence: persisted }, { sequence: persisted - 50 }, {}]);
+	const first = nextDeliverySequence();
+	expect(first).toBeGreaterThan(persisted);
+	expect(nextDeliverySequence()).toBeGreaterThan(first);
 });
 
 test("prompt envelope validation includes exact UTF-8 bytes at the frame boundary", () => {

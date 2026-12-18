@@ -47,6 +47,7 @@ describe("desktop protocol validation", () => {
 	test("keeps OS launch essentials without inherited provider credentials or routing", () => {
 		const environment: Record<string, string | undefined> = {
 			PATH: "/usr/bin",
+			SHELL: "/bin/zsh",
 			LANG: "ko_KR.UTF-8",
 			LC_ALL: "ko_KR.UTF-8",
 			GJC_DESKTOP_DATA_DIR: "/tmp/app",
@@ -65,6 +66,7 @@ describe("desktop protocol validation", () => {
 		isolateEnvironment(environment);
 		expect(environment).toEqual({
 			PATH: "/usr/bin",
+			SHELL: "/bin/zsh",
 			LANG: "ko_KR.UTF-8",
 			LC_ALL: "ko_KR.UTF-8",
 			GJC_DESKTOP_DATA_DIR: "/tmp/app",

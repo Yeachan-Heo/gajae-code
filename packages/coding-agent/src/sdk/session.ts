@@ -3195,7 +3195,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						settings,
 					});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
-					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
+					const { configs: pluginConfigs } = await buildPluginMcpConfigs({
+						cwd: to,
+						excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+					});
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
 					const mergedSources = {
@@ -4308,7 +4311,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// tools are surfaced as always-on tools rather than gated behind MCP
 			// selection.
 			try {
-				const { configs, quarantine, serverProvenance: pluginMcpProvenance } = await buildPluginMcpConfigs({ cwd });
+				const {
+					configs,
+					quarantine,
+					serverProvenance: pluginMcpProvenance,
+				} = await buildPluginMcpConfigs({
+					cwd,
+					excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+				});
 				for (const q of quarantine) {
 					gjcFindings.add({
 						identity: q.identity,
