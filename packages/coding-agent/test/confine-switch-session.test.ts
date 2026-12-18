@@ -6,7 +6,7 @@
  * refuse a missing target outright, while still allowing a same-root switch.
  */
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
@@ -17,7 +17,11 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { TempDir } from "@gajae-code/utils";
+import { Container, TUI } from "@gajae-code/tui";
+import { getAgentDir, TempDir } from "@gajae-code/utils";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { SelectorController } from "../src/modes/controllers/selector-controller";
+import type { InteractiveModeContext } from "../src/modes/types";
 
 describe("AgentSession switchSession in a confined session", () => {
 	const activeSessions: AgentSession[] = [];
@@ -104,6 +108,49 @@ describe("AgentSession switchSession in a confined session", () => {
 			`Cannot switch a session confined to ${root} to one confined to ${otherRoot}.`,
 		);
 		expect(session.sessionFile).toBe(predecessorFile);
+	});
+
+	it("refuses a wrong-root /resume target before its admission, so a held-session Fork cannot copy it", async () => {
+		const { session, root } = await createConfinedSession();
+		const other = confinedLayout("confine-switch-held-");
+		const otherFile = await persistConfinedSession(other.root, other.sessions);
+		const before = fs.readFileSync(otherFile, "utf8");
+		const expected = `Cannot switch a session confined to ${root} to one confined to ${other.root}.`;
+		expect(() => session.sessionManager.switchTargetAdmission(otherFile)).toThrow(expected);
+
+		const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+		const offered: string[][] = [];
+		const ui = new TUI(new VirtualTerminal(80, 12));
+		try {
+			const controller = new SelectorController({
+				ui,
+				statusContainer: new Container(),
+				pendingMessagesContainer: new Container(),
+				compactionQueuedMessages: [],
+				pendingTools: new Map(),
+				session,
+				sessionManager: session.sessionManager,
+				settings: { get: () => undefined, getAgentDir },
+				showHookSelector: async (_title: string, options: string[]) => {
+					offered.push(options);
+					return options[0];
+				},
+				showStatus: () => {},
+				resetIrcSidebarSession: () => {},
+				resetAssistantTextPresentation: () => {},
+				updateEditorBorderColor: () => {},
+				rebuildInitialMessages: () => {},
+				reloadTodos: async () => undefined,
+			} as unknown as InteractiveModeContext);
+			await expect(controller.handleResumeSession(otherFile)).rejects.toThrow(expected);
+		} finally {
+			ui.stop();
+			forkFrom.mockRestore();
+		}
+		expect(forkFrom).not.toHaveBeenCalled();
+		expect(offered).toEqual([]);
+		expect(fs.readFileSync(otherFile, "utf8")).toBe(before);
+		expect(fs.readdirSync(other.sessions).filter(name => name.endsWith(".jsonl"))).toHaveLength(1);
 	});
 
 	it("refuses a switch to a missing transcript", async () => {

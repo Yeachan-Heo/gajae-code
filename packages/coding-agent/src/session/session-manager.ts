@@ -11580,7 +11580,6 @@ export class SessionManager {
 		sessionFile: string,
 		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
-		this.#assertSwitchScopeMatches(sessionFile);
 		return this.withSwitchTargetAdmission(
 			sessionFile,
 			() => this.#setSessionFileAdmitted(sessionFile, options),
@@ -25893,12 +25892,15 @@ export class SessionManager {
 	 * admission: the rotation's own claim of the target releases it when it lands, so the switched-to
 	 * session never has it as a second holder; the caller still releases it on every path (a no-op
 	 * by then), which covers a switch that ends before it claims. `undefined`, with nothing awaited,
-	 * outside enforce, so other modes keep their ordering.
+	 * outside enforce, so other modes keep their ordering. In every mode a target of the other
+	 * scope, or confined to another root, is refused first (synchronously), before any claim or
+	 * a held-session Fork could copy it.
 	 */
 	switchTargetAdmission(
 		sessionFile: string,
 		expectedSessionId?: string,
 	): Promise<SessionOwnerClaim | undefined> | undefined {
+		this.#assertSwitchScopeMatches(sessionFile);
 		const owner = this.#ownershipClaims.ownership;
 		if (owner === "exempt" || owner.mode !== "enforce") return undefined;
 		return SessionManager.#admitExistingTranscript(owner, sessionFile, this.#storage, expectedSessionId);

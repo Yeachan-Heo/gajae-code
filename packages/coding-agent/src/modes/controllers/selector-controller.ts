@@ -2848,8 +2848,9 @@ export class SelectorController {
 			migrationPolicy,
 			this.ctx.settings?.get("sessionMemory.mode"),
 			undefined,
-			// The switch moves the breadcrumb once it lands; an abandoned copy is deleted.
-			{ writeBreadcrumb: false },
+			// The switch moves the breadcrumb once it lands; an abandoned copy is deleted. A confined
+			// session's copy is confined to its root, as the switch to it requires.
+			{ writeBreadcrumb: false, confined: this.ctx.sessionManager.isFilesystemConfined() },
 		);
 		const forkPath = forked.getSessionFile();
 		let admission: SessionOwnerClaim | undefined;
