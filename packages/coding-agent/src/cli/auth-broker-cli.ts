@@ -22,19 +22,31 @@ import {
 	AuthBrokerClient,
 	type AuthCredential,
 	AuthStorage,
+	brokerLocalInferenceCredentialError,
 	type CredentialDisabledEvent,
 	DEFAULT_AUTH_BROKER_BIND,
 	formatOAuthIdentityLabel,
 	getEnvApiKey,
 	getOAuthProviders,
 	listProvidersWithEnvKey,
+	localInferenceEndpointOrigin,
 	type OAuthCredential,
 	type OAuthProvider,
 	resolveOAuthStorageProvider,
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "@gajae-code/ai/core";
-import { $which, APP_NAME, getAgentDbPath, logger, VERSION } from "@gajae-code/utils";
+import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
+import {
+	$pickCredentialEnv,
+	$which,
+	APP_NAME,
+	getAgentDbPath,
+	getAgentDir,
+	isRecord,
+	logger,
+	VERSION,
+} from "@gajae-code/utils";
 import { $ } from "bun";
 import chalk from "chalk";
 import { resolveStartupAuthConfig } from "../session/startup-auth-config";
@@ -198,6 +210,9 @@ function promptForLogin(rl: readline.Interface, question: string): Promise<strin
 }
 
 async function runLocalLogin(provider: OAuthProvider): Promise<void> {
+	if (provider === "opencodex") {
+		return checkOpenCodexStatus(message => process.stdout.write(`${message}\n`));
+	}
 	// Drive AuthStorage.login() in-process against the local SQLite store the
 	// broker uses. Previously this spawned a child process resolved via
 	// `import.meta.resolve("@gajae-code/ai/cli")`, which requires an on-disk
@@ -211,9 +226,21 @@ async function runLocalLogin(provider: OAuthProvider): Promise<void> {
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 	const storage = new AuthStorage(store);
-	await storage.reload();
 	try {
-		await storage.login(provider, {
+		await storage.reload();
+		const { ModelRegistry } = await import("../config/model-registry");
+		const registry = new ModelRegistry(storage);
+		let baseUrl: string | undefined;
+		try {
+			await registry.refresh("offline");
+			const error = registry.getError();
+			if (error) throw error;
+			baseUrl = registry.getCredentialBaseUrl(provider);
+		} finally {
+			await registry.dispose();
+		}
+		if (!baseUrl) throw new Error("Login requires a single known provider origin");
+		const callbacks: Parameters<AuthStorage["login"]>[1] = {
 			onAuth(info) {
 				const { url, instructions } = info;
 				process.stdout.write(`\nOpen this URL in your browser:\n${url}\n`);
@@ -226,7 +253,8 @@ async function runLocalLogin(provider: OAuthProvider): Promise<void> {
 			onPrompt(p) {
 				return promptForLogin(rl, `${p.message}${p.placeholder ? ` (${p.placeholder})` : ""}: `);
 			},
-		});
+		};
+		await storage.login(provider, callbacks, { baseUrl });
 		process.stdout.write(`\nCredentials saved to ${getAgentDbPath()}\n`);
 	} finally {
 		store.close();
@@ -579,6 +607,29 @@ function brokerAlreadyHas(existing: Map<string, Set<string>>, provider: string, 
 	return false;
 }
 
+async function resolveLocalInferenceMigrationBaseUrl(provider: string): Promise<string | undefined> {
+	try {
+		const text = await fs.readFile(path.join(getAgentDir(), "models.yml"), "utf8");
+		const config: unknown = Bun.YAML.parse(text);
+		if (isRecord(config) && isRecord(config.providers)) {
+			const entry = config.providers[provider];
+			if (isRecord(entry) && typeof entry.baseUrl === "string" && entry.baseUrl) return entry.baseUrl;
+		}
+	} catch {
+		// Missing or malformed models.yml falls back to the environment endpoint.
+	}
+	return $pickCredentialEnv(`${provider.toUpperCase()}_BASE_URL`);
+}
+
+async function envMigrationCredential(provider: string, envValue: string): Promise<AuthCredential> {
+	if (provider === "vllm" || provider === "sglang") {
+		const baseUrl = await resolveLocalInferenceMigrationBaseUrl(provider);
+		const origin = localInferenceEndpointOrigin(baseUrl);
+		return { type: "api_key", key: envValue, ...(origin === undefined ? {} : { origin }) };
+	}
+	return { type: "api_key", key: envValue };
+}
+
 async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const brokerConfig = (await resolveStartupAuthConfig()).broker;
 	if (!brokerConfig) {
@@ -620,6 +671,16 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 				continue;
 			}
 			const identity = credentialIdentity(row.provider, row.credential);
+			const localInferenceRestriction = brokerLocalInferenceCredentialError(row.provider, row.credential);
+			if (localInferenceRestriction) {
+				skipped.push({
+					source: "local-sqlite",
+					provider: row.provider,
+					identity,
+					reason: localInferenceRestriction,
+				});
+				continue;
+			}
 			if (row.credential.type === "oauth" && flags.includeOauth !== true) {
 				skipped.push({
 					source: "local-sqlite",
@@ -660,7 +721,17 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 			const envValue = getEnvApiKey(provider);
 			if (!envValue) continue;
 			if (envValue === "<authenticated>") continue; // Bedrock/Vertex sentinels — not literal keys.
-			const credential: AuthCredential = { type: "api_key", key: envValue };
+			const credential = await envMigrationCredential(provider, envValue);
+			const localInferenceRestriction = brokerLocalInferenceCredentialError(provider, credential);
+			if (localInferenceRestriction) {
+				skipped.push({
+					source: "env",
+					provider,
+					identity: "(api key)",
+					reason: localInferenceRestriction,
+				});
+				continue;
+			}
 			if (brokerAlreadyHas(existing, provider, credential)) {
 				skipped.push({
 					source: "env",

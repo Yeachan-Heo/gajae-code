@@ -1,5 +1,15 @@
 # Modes TUI design system
 
+## Model role editor — existing design system
+
+Extend the preset landing with a keyboard-only Roles panel. Accent and `>`
+mark focus, indentation and retry numbers convey order without color. Keep
+effort aligned right and collapse the sidebar into a heading at narrow widths.
+Use cell truncation, a scrolling window and explicit Auto, empty, saving and
+error text. Enter moves focus into the searchable provider catalog; Escape
+returns one level without writing. Comparison stays inline, without motion.
+Exercise these states in the role editor and picker test harnesses.
+
 ## Live subagent session focus
 
 This feature extends the **existing design system**: the Session Observer frame,

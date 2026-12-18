@@ -281,7 +281,7 @@ mod runtime_tests {
 /// MUST stay in sync with `VERSION_SENTINEL_EXPORT` in
 /// `packages/natives/native/index.js` (which derives the name from
 /// `package.json#version`).
-#[napi(js_name = "__piNativesV0_22_5")]
+#[napi(js_name = "__piNativesV0_23_0")]
 pub const fn pi_natives_version_sentinel() {}
 
 /// Publish-result wire-contract sentinel.
@@ -291,6 +291,11 @@ pub const fn pi_natives_version_sentinel() {}
 /// cannot be selected over a compatible baseline.
 #[napi(js_name = "__piNativesPublishOutcomeV1")]
 pub const fn pi_natives_publish_outcome_sentinel() {}
+
+/// Distinguishes mark-before-remove pruning from the same-signature one-pass
+/// API.
+#[napi(js_name = "__piNativesTwoPassPruneV1")]
+pub const fn pi_natives_two_pass_prune_sentinel() {}
 
 /// Returns the operating system's canonical path for the running executable.
 /// Unlike argv, this is not supplied by the process caller.

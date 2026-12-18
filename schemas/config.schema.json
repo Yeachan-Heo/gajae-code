@@ -1016,7 +1016,7 @@
 		},
 		"clearOnShrink": {
 			"type": "boolean",
-			"description": "Clear empty rows when content shrinks (may cause flicker)",
+			"description": "Clear empty rows when content shrinks by replaying the frame; may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed (may cause flicker)",
 			"default": false
 		},
 		"defaultThinkingLevel": {
@@ -1854,6 +1854,11 @@
 				"remoteEndpoint": {
 					"type": "string"
 				},
+				"remoteEndpointMaxTokens": {
+					"type": "boolean",
+					"description": "Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+					"default": false
+				},
 				"maintenancePruningEnabled": {
 					"type": "boolean",
 					"default": false
@@ -2435,7 +2440,7 @@
 				},
 				"js": {
 					"type": "boolean",
-					"description": "Allow the eval tool to dispatch to the in-process JavaScript runtime",
+					"description": "Allow the eval tool to run JavaScript cells in the QuickJS sandbox",
 					"default": true
 				}
 			},
@@ -2671,7 +2676,7 @@
 					"properties": {
 						"enabled": {
 							"type": "boolean",
-							"description": "Cache rendered issue/PR view output in ~/.gjc/cache/github-cache.db so repeated reads are free",
+							"description": "Cache rendered issue/PR view output in ~/.gjc/cache/github-cache-v5.db so repeated reads are free (GJC_GITHUB_CACHE_DB gets -v5 before its extension, or appended without one)",
 							"default": true
 						},
 						"softTtlSec": {
@@ -2741,7 +2746,9 @@
 						"kagi",
 						"synthetic",
 						"searxng",
-						"keenable"
+						"keenable",
+						"specstream",
+						"sofya"
 					],
 					"default": "auto"
 				},
@@ -2767,7 +2774,9 @@
 							"kagi",
 							"synthetic",
 							"searxng",
-							"keenable"
+							"keenable",
+							"specstream",
+							"sofya"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3235,7 +3244,9 @@
 						"synthetic",
 						"parallel",
 						"searxng",
-						"keenable"
+						"keenable",
+						"specstream",
+						"sofya"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

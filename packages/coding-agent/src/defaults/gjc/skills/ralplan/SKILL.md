@@ -112,6 +112,8 @@ The consensus workflow:
    - **Approve execution via ultragoal (Recommended)** — goal-tracked autonomous execution
    - **Stop here** — keep the plan as `pending approval` and make no further changes
 
+   Set `"is_approval_option": true` on the approval option, and on no other option. The other labels may be written in the user's language. The runtime replaces the marked option's label with its own fixed approval text naming the plan it executes, so only that displayed choice records approval; every option label must be distinct.
+
    Always include a free-text option for the ordinary `off` approval flow. Do not stop with plain text and no `ask` in that flow; its terminal action is this `ask`.
 
    Example: a request to "plan this, then use `/skill:ultragoal`" still requires the tagged final approval `ask` after step 7 when the receipt resolves to `off`. Only an accepted **Approve execution via ultragoal** choice for that current final artifact admits step 9. Free text, refinement, cancellation, timeout, and **Stop here** do not authorize execution.
