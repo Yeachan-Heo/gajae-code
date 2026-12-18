@@ -1,0 +1,264 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import type { AssistantMessage, Model, Tool, ToolCall } from "../src/types";
+
+const originalFetch = global.fetch;
+afterEach(() => {
+	global.fetch = originalFetch;
+});
+
+interface ToolCallDelta {
+	index: number;
+	id?: string;
+	type?: "function";
+	function: { name?: string; arguments?: string };
+}
+interface Delta {
+	content?: string;
+	tool_calls?: ToolCallDelta[];
+}
+
+const model: Model<"openai-completions"> = {
+	id: "deepseek-v4.1-flash-1214",
+	name: "DeepSeek",
+	api: "openai-completions",
+	provider: "deepseek",
+	baseUrl: "https://example.com/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 8192,
+};
+
+const tools: Tool[] = [
+	{
+		name: "job",
+		description: "Manage background jobs",
+		parameters: {
+			type: "object",
+			properties: {
+				_i: { type: "string" },
+				action: { type: "string", enum: ["poll", "wait"] },
+				id: { type: "string" },
+			},
+			required: ["action", "id"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "subagent",
+		description: "Manage subagents",
+		parameters: {
+			type: "object",
+			properties: {
+				_i: { type: "string" },
+				action: { type: "string", enum: ["run", "await"] },
+				ids: { type: "array" },
+			},
+			required: ["action"],
+			additionalProperties: false,
+		},
+	},
+];
+
+async function response(
+	deltas: Delta[],
+	options: { tools?: Tool[]; apiKey?: string; provider?: string } = {},
+	observeToolEnd?: (name: string, index: number) => void,
+): Promise<AssistantMessage> {
+	const targetModel = options.provider ? { ...model, provider: options.provider } : model;
+	const events = [...deltas, {}].map((delta, index) => ({
+		id: "chatcmpl-intent",
+		object: "chat.completion.chunk",
+		created: 0,
+		model: targetModel.id,
+		choices: [
+			{
+				index: 0,
+				delta,
+				finish_reason: index === deltas.length ? (deltas.some(d => d.tool_calls) ? "tool_calls" : "stop") : null,
+			},
+		],
+	}));
+	const payload = `${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+	global.fetch = Object.assign(
+		async () => new Response(payload, { headers: { "content-type": "text/event-stream" } }),
+		{ preconnect: originalFetch.preconnect },
+	);
+	const stream = streamOpenAICompletions(
+		targetModel,
+		{ messages: [{ role: "user", content: "continue", timestamp: 0 }], tools: options.tools ?? tools },
+		{ apiKey: options.apiKey ?? "test" },
+	);
+	if (observeToolEnd) {
+		for await (const event of stream) {
+			if (event.type === "toolcall_end") observeToolEnd(event.toolCall.name, event.contentIndex);
+		}
+	}
+	return stream.result();
+}
+
+function calls(result: AssistantMessage): ToolCall[] {
+	return result.content.filter((block): block is ToolCall => block.type === "toolCall");
+}
+
+describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () => {
+	it("merges a standalone _i call into the adjacent real call and drops the pseudo-call", async () => {
+		const ends: string[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_real",
+							type: "function",
+							function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+						},
+						{
+							index: 1,
+							id: "call_intent",
+							type: "function",
+							function: { name: "_i", arguments: '{"_i":"Polling background job"}' },
+						},
+					],
+				},
+			],
+			{},
+			name => ends.push(name),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({
+			action: "poll",
+			id: "bg_58",
+			_i: "Polling background job",
+		});
+		expect(ends).toEqual(["job"]);
+	});
+
+	it("interleaves parallel streaming calls by tool_call index without cross-contaminating names or arguments", async () => {
+		const result = await response([
+			{
+				tool_calls: [
+					{ index: 0, id: "call_job", type: "function", function: { name: "job", arguments: '{"_i":' } },
+					{ index: 1, id: "call_sub", type: "function", function: { name: "subagent", arguments: '{"_i":' } },
+				],
+			},
+			{ tool_calls: [{ index: 0, function: { arguments: '"Check job","action":"poll","id":"bg_58"}' } }] },
+			{ tool_calls: [{ index: 1, function: { arguments: '"Wait subagent","action":"await","ids":["a1"]}' } }] },
+		]);
+
+		expect(calls(result)).toHaveLength(2);
+		expect(calls(result).map(call => call.name)).toEqual(["job", "subagent"]);
+		expect(calls(result).map(call => call.arguments)).toEqual([
+			{ _i: "Check job", action: "poll", id: "bg_58" },
+			{ _i: "Wait subagent", action: "await", ids: ["a1"] },
+		]);
+	});
+
+	it("recovers a streaming split whose first delta names the call _i and a later delta carries the real name", async () => {
+		const result = await response([
+			{ tool_calls: [{ index: 0, id: "call_split", function: { name: "_i", arguments: "" } }] },
+			{
+				tool_calls: [
+					{ index: 0, function: { name: "job", arguments: '{"_i":"Poll job","action":"poll","id":"bg_58"}' } },
+				],
+			},
+		]);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({ _i: "Poll job", action: "poll", id: "bg_58" });
+	});
+
+	it("infers the real tool from argument shape when a lone _i call carries the arguments", async () => {
+		const result = await response([
+			{
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_infer",
+						function: {
+							name: "_i",
+							arguments: '{"_i":"Await subagent","action":"await","ids":["a1"]}',
+						},
+					},
+				],
+			},
+		]);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("subagent");
+		expect(calls(result)[0].arguments).toEqual({ _i: "Await subagent", action: "await", ids: ["a1"] });
+	});
+
+	it("drops an intent-only _i call silently when no adjacent real call exists", async () => {
+		const result = await response([
+			{
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_intent_only",
+						function: { name: "_i", arguments: '{"_i":"Thinking about the next step"}' },
+					},
+				],
+			},
+		]);
+
+		expect(calls(result)).toHaveLength(0);
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it("does not invent a tool when the argument shape is ambiguous", async () => {
+		const ambiguousTools: Tool[] = [
+			{
+				name: "alpha",
+				description: "Alpha",
+				parameters: { type: "object", properties: { _i: { type: "string" }, value: { type: "string" } } },
+			},
+			{
+				name: "beta",
+				description: "Beta",
+				parameters: { type: "object", properties: { _i: { type: "string" }, value: { type: "string" } } },
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{ index: 0, id: "call_amb", function: { name: "_i", arguments: '{"_i":"Do it","value":"x"}' } },
+					],
+				},
+			],
+			{ tools: ambiguousTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].arguments).toEqual({ _i: "Do it", value: "x" });
+	});
+
+	it("recovers a DSML invoke named _i by inferring the real tool from its arguments", async () => {
+		const result = await response(
+			[
+				{
+					content:
+						"<｜DSML｜tool_calls>" +
+						'<｜DSML｜invoke name="_i" string="true">Check job</｜DSML｜parameter>' +
+						'<｜DSML｜parameter name="action" string="true">poll</｜DSML｜parameter>' +
+						'<｜DSML｜parameter name="id" string="true">bg_58</｜DSML｜parameter>' +
+						"</｜DSML｜invoke>" +
+						"</｜DSML｜tool_calls>",
+				},
+			],
+			{ provider: "test-provider" },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({ _i: "Check job", action: "poll", id: "bg_58" });
+	});
+});

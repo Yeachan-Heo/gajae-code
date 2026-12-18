@@ -38,6 +38,11 @@ import {
 } from "@gajae-code/ai/utils";
 import { copyProviderResolvedToolCall, isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import {
+	isMissingToolName,
+	repairAssistantMessageIntentPseudoToolCalls,
+	stripToolNamespace,
+} from "@gajae-code/ai/utils/intent-pseudo-call";
+import {
 	attachUnicodeEscapeEvidence,
 	type UnicodeEscapeEvidence,
 	unicodeEscapePathTag,
@@ -4826,6 +4831,10 @@ async function runLoopBody(
 					attemptTransaction,
 				);
 				const detection = detectHarmonyLeakInAssistantMessage(message);
+				// Repair `_i` pseudo-calls from any provider before dispatch. Provider
+				// adapters repair their own streamed calls, but custom/alternate
+				// providers can still hand the loop a standalone intent call.
+				repairAssistantMessageIntentPseudoToolCalls(message, currentContext.tools);
 				if (detection && shouldMitigateHarmonyLeak(config.model, detection)) {
 					const rec = recoverHarmonyToolCall(message, detection);
 					const removed = rec ? rec.removed : extractHarmonyRemoved(message, detection);
@@ -6525,6 +6534,19 @@ async function executeToolCalls(
 
 		await runInActiveSpan(toolSpan, async () => {
 			try {
+				if (isMissingToolName(toolCall.name, INTENT_FIELD)) {
+					record.argumentValidationFailed = true;
+					const normalizedName = stripToolNamespace(toolCall.name);
+					const nameDetail =
+						normalizedName === INTENT_FIELD || normalizedName.length === 0
+							? `Tool name missing; \`${INTENT_FIELD}\` is a parameter, not a tool.`
+							: `Tool name missing; \`${toolCall.name}\` is not a valid tool name.`;
+					throw markDesignedError(
+						new Error(
+							`${nameDetail} Re-issue the call with the real tool name and keep \`${INTENT_FIELD}\` inside its arguments.`,
+						),
+					);
+				}
 				const metadata = record.metadata;
 				const escapedUnicodeArgumentEvidence = metadata.evidence;
 				const escapedArgumentsGuarded = metadata.guarded;
