@@ -574,52 +574,128 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
-const MULTILINE_QUOTED_STACK_FRAME_PATTERN = /^[+-]?\s*at\s+/;
+const STACK_FRAME_LINE_PATTERN = /^[+-]?[ \t]*at[ \t]+(.*)$/;
+const STACK_FRAME_FUNCTION_PATTERN = /^(?:(?:async[ \t]+|new[ \t]+)*[^\s()"'`=:]+)(?:[ \t]+\[as[ \t]+[^\]]+\])?$/;
 
-/** Whether a continuation line is a recognized subsequent stack diagnostic boundary. */
+function isStackFrameFunctionName(name: string): boolean {
+	return STACK_FRAME_FUNCTION_PATTERN.test(name);
+}
+
+function isStackFrameLocation(location: string): boolean {
+	// Require a file-like path plus a numeric line (and optional column).
+	const lineMatch = /^(.*):\d+$/.exec(location);
+	if (!lineMatch) return false;
+	let file = lineMatch[1]!;
+	const columnMatch = /^(.*):\d+$/.exec(file);
+	if (columnMatch) file = columnMatch[1]!;
+	if (file.length === 0) return false;
+	if (/[\s()"'`=]/.test(file)) return false;
+	if (file.includes(":")) {
+		const schemeOrDrive = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|node:|bun:|[A-Za-z]:[\\/])/.test(file);
+		if (!schemeOrDrive) return false;
+	}
+	return file.includes("/") || file.includes("\\") || file.includes(".");
+}
+
+/** Conservative full-line frame recognition requiring an actual source location. */
 function isMultilineQuotedContinuationBoundary(line: string): boolean {
-	return MULTILINE_QUOTED_STACK_FRAME_PATTERN.test(line);
+	const content = line.endsWith("\r") ? line.slice(0, -1) : line;
+	const match = STACK_FRAME_LINE_PATTERN.exec(content);
+	if (!match) return false;
+	const rest = (match[1] ?? "").replace(/[ \t]+$/, "");
+	if (rest.endsWith(")")) {
+		const separator = rest.lastIndexOf(" (");
+		if (separator === -1) return false;
+		const functionName = rest.slice(0, separator);
+		const location = rest.slice(separator + 2, -1);
+		return isStackFrameFunctionName(functionName) && isStackFrameLocation(location);
+	}
+	return isStackFrameLocation(rest);
+}
+
+interface MultilineQuotedValueEnd {
+	readonly end: number;
+	readonly terminated: boolean;
+	readonly resume: number;
 }
 
 /**
  * Find where a quoted credential value ends. A closed quote followed by a value
  * boundary ends the value; otherwise every continuation line is treated as part
- * of the ambiguous value until a recognized stack diagnostic boundary, including
- * opaque assignment- or header-shaped lines after an unterminated quote.
+ * of the ambiguous value through the end of the text. Genuine stack frames are
+ * preserved while the remaining continuation lines stay masked.
+ *
+ * Scanning starts immediately after the opening quote and advances linearly;
+ * single-line fields never scan ahead to the end of their opening line.
  */
-function findMultilineQuotedValueEnd(text: string, start: number, quote: string): number {
-	const openingLineEnd = text.indexOf("\n", start);
-	let diagnosticStart: number | undefined;
-	for (let index = start; index < text.length; index++) {
-		if (text[index] === "\\") {
+function findMultilineQuotedValueEnd(
+	text: string,
+	start: number,
+	quote: string,
+	escapedDelimiter: boolean,
+): MultilineQuotedValueEnd {
+	let index = start;
+	let onOpeningLine = true;
+	while (index < text.length) {
+		const character = text[index];
+		if (character === "\\") {
+			if (!escapedDelimiter) {
+				if (text[index + 1] === "\n") onOpeningLine = false;
+				index += 2;
+				continue;
+			}
+			let runEnd = index;
+			while (text[runEnd + 1] === "\\") runEnd++;
+			const next = text[runEnd + 1];
+			if (next === quote) {
+				const quoteIndex = runEnd + 1;
+				// A delimiter closed on the opening line leaves any adjacent suffix to
+				// the line-bounded scalar redactor instead of consuming later lines.
+				if (onOpeningLine || CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.charAt(quoteIndex + 1))) {
+					return { end: index, terminated: true, resume: quoteIndex + 1 };
+				}
+				index = quoteIndex + 1;
+				continue;
+			}
+			index = runEnd + 1;
+			continue;
+		}
+		if (character === quote) {
+			if (!escapedDelimiter) {
+				// A quote closed on the opening line leaves any adjacent suffix to the
+				// line-bounded scalar redactor instead of consuming subsequent lines.
+				if (onOpeningLine) return { end: index, terminated: true, resume: index + 1 };
+				// A closed value can itself contain assignment-shaped lines. Only use
+				// the close when the quote belongs to the next field.
+				if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.charAt(index + 1))) {
+					return { end: index, terminated: true, resume: index + 1 };
+				}
+			}
 			index++;
 			continue;
 		}
-		if (text[index] === quote) {
-			// A quote closed on the opening line leaves any adjacent suffix to the
-			// line-bounded scalar redactor instead of consuming subsequent lines.
-			if (openingLineEnd === -1 || index < openingLineEnd) return index;
-			// A closed value can itself contain assignment-shaped lines. Only use
-			// the diagnostic boundary when the quote belongs to the next field.
-			if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1))) return index;
-			if (diagnosticStart !== undefined) return diagnosticStart;
-		}
-		if (text[index] !== "\n" || diagnosticStart !== undefined) continue;
-		const next = text.indexOf("\n", index + 1);
-		if (isMultilineQuotedContinuationBoundary(text.slice(index + 1, next < 0 ? text.length : next))) {
-			diagnosticStart = text[index - 1] === "\r" ? index - 1 : index;
-		}
+		if (character === "\n") onOpeningLine = false;
+		index++;
 	}
-	return diagnosticStart ?? text.length;
+	return { end: text.length, terminated: false, resume: text.length };
 }
 
 /** Mask each logical line of an ambiguous multiline value, preserving LF/CRLF endings. */
-function redactMultilineQuotedValueLines(value: string): string {
+function redactMultilineQuotedValueLines(value: string, preserveFrames: boolean): string {
 	const lines = value.split("\n");
 	let output = "";
 	for (let index = 0; index < lines.length; index++) {
 		if (index > 0) output += "\n";
-		output += lines[index]!.endsWith("\r") ? "«redacted»\r" : "«redacted»";
+		const line = lines[index]!;
+		const hasCarriageReturn = line.endsWith("\r");
+		const content = hasCarriageReturn ? line.slice(0, -1) : line;
+		if (index === lines.length - 1 && line === "") continue;
+		// Never preserve frame-shaped text on the opening credential line.
+		if (preserveFrames && index > 0 && isMultilineQuotedContinuationBoundary(content)) {
+			output += line;
+		} else {
+			output += hasCarriageReturn ? "«redacted»\r" : "«redacted»";
+		}
 	}
 	return output;
 }
@@ -627,19 +703,24 @@ function redactMultilineQuotedValueLines(value: string): string {
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
-		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
+		// String.raw keeps the delimiter backslash run as a regex quantifier.
+		const pattern = new RegExp(
+			`${prefix}${String.raw`(\\*)(["'\x60])`}`,
+			prefix === rules.assignmentPrefix ? "gi" : "g",
+		);
 		let output = "";
 		let copied = 0;
 		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 			const start = pattern.lastIndex;
-			const quote = match[2]!;
-			const end = findMultilineQuotedValueEnd(text, start, quote);
+			const escapedDelimiter = (match[2]?.length ?? 0) > 0;
+			const quote = match[3]!;
+			const { end, terminated, resume } = findMultilineQuotedValueEnd(text, start, quote, escapedDelimiter);
 			const value = text.slice(start, end);
 			if (value.includes("\n")) {
-				output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
+				output += text.slice(copied, start) + redactMultilineQuotedValueLines(value, !terminated);
 				copied = end;
 			}
-			pattern.lastIndex = Math.min(end + 1, text.length);
+			pattern.lastIndex = Math.min(resume, text.length);
 		}
 		if (copied > 0) text = output + text.slice(copied);
 	}

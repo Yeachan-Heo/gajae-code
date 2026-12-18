@@ -1149,6 +1149,53 @@ describe("recordFatalCrash", () => {
 		}
 	});
 
+	it("masks near-miss assignments and prose inside unterminated credentials without dropping stack frames", () => {
+		for (const credential of [
+			'password: "unterminated',
+			"password: 'unterminated",
+			"password: `unterminated",
+			String.raw`password: \"unterminated`,
+		]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const target = tempCrashLog();
+				const keptFrame = "    at keptFrame (app.ts:3:1)";
+				const realFrame = "    at realFrame (app.ts:4:1)";
+				const message = [
+					credential,
+					"at =opaque-assignment-secret",
+					"at = opaque-spaced-secret",
+					"at noon",
+					"debug=opaque-prose-secret",
+					"    at frameLike (not-a-location)",
+					`${keptFrame} trailing=opaque-tail-secret`,
+					keptFrame,
+					"after=opaque-after-frame-secret",
+					realFrame,
+				].join(newline);
+				const error = new Error(message);
+				error.stack = [`Error: ${error.message}`, realFrame].join(newline);
+
+				expect(recordFatalCrash("Uncaught Exception", error, { path: target })).toBe(target);
+				const contents = fs.readFileSync(target, "utf8");
+				for (const secret of [
+					"unterminated",
+					"opaque-assignment-secret",
+					"opaque-spaced-secret",
+					"noon",
+					"debug=",
+					"opaque-prose-secret",
+					"not-a-location",
+					"opaque-tail-secret",
+					"opaque-after-frame-secret",
+				]) {
+					expect(contents).not.toContain(secret);
+				}
+				expect(contents).toContain(keptFrame);
+				expect(contents.split(/\r?\n/).some(line => line.endsWith("at realFrame (app.ts:4:1)"))).toBe(true);
+			}
+		}
+	});
+
 	it("masks assignment-shaped continuations after unterminated credentials without dropping stack frames", () => {
 		for (const credential of ['password: "unterminated', "password: 'unterminated", "password: `unterminated"]) {
 			for (const newline of ["\n", "\r\n"]) {
@@ -1170,7 +1217,7 @@ describe("recordFatalCrash", () => {
 		}
 	});
 
-	it("preserves later diagnostics when quoted credentials are unterminated at a stack frame", () => {
+	it("preserves stack frames and masks later non-frame lines after unterminated quoted values", () => {
 		const frame = "    at stackFrame (file.ts:1:2)";
 		const rawDouble = `password="secret\n${frame}\nafter=keep`;
 		const escapedDouble = String.raw`password=\"secret
@@ -1184,7 +1231,7 @@ after=keep`;
 		for (const input of [rawDouble, escapedDouble, rawSingle, escapedSingle, rawBacktick, escapedBacktick]) {
 			const redacted = redactCrashSecrets(input);
 			expect(redacted.split("\n")[1]).toBe(frame);
-			expect(redacted.split("\n")[2]).toBe("after=keep");
+			expect(redacted.split("\n")[2]).toBe("«redacted»");
 			expect(redacted.split("\n")[0]).toContain("«redacted»");
 		}
 	});

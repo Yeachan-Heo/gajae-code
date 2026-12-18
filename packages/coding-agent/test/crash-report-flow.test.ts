@@ -644,6 +644,83 @@ describe("report body message class", () => {
 			expect(rendered).toContain("    at keptFrame (app.ts:4:1)");
 		}
 	});
+
+	it("requires full-line frames and masks later non-frame continuations in report bodies", async () => {
+		for (const newline of ["\n", "\r\n"]) {
+			const keptFrame = "    at keptFrame (app.ts:5:1)";
+			const laterFrame = "    at laterFrame (app.ts:7:1)";
+			const stackFrame = "    at stackFrame (app.ts:8:1)";
+			const messageLines = [
+				'password: "unterminated',
+				"at =opaque-assignment-secret",
+				"at = opaque-spaced-secret",
+				"at noon",
+				"debug=opaque-prose-secret",
+				"    at frameLike (not-a-location)",
+				"    at frameLike (app.ts:6:1) trailing=opaque-tail-secret",
+				keptFrame,
+				"after-frame=opaque-after-secret",
+				laterFrame,
+			];
+			const message = ["boom", ...messageLines].join(newline);
+			const stack = [keptFrame, laterFrame, stackFrame].join(newline);
+			const fingerprint = computeCrashFingerprint({ name: "Error", message, stack });
+			const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));
+			const paths: CrashStatePaths = {
+				index: path.join(dir, "gjc-crash-index.json"),
+				events: path.join(dir, "gjc-crash-events.jsonl"),
+				crashLog: path.join(dir, "gjc-crash.log"),
+			};
+			appendCrashEvent(
+				{
+					kind: "occurrence",
+					fingerprint: fingerprint.fingerprint,
+					fpv: fingerprint.version,
+					recordId: RECORD_ID,
+					at: NOW - 1000,
+					errorName: "Error",
+					messageClass: fingerprint.messageClass,
+				},
+				paths.events,
+			);
+			await fs.writeFile(
+				paths.crashLog,
+				`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: boom\n` +
+					`${messageLines.join(newline)}\n${stack}\n` +
+					`${formatCrashRecordMarker(fingerprint.fingerprint, fingerprint.version, RECORD_ID)}\n\n`,
+			);
+			const h: Harness = { paths, snapshotDir: dir, output: [], ghCalls: [] };
+			const outcome = await runCrashReportFlow({
+				io: scriptedIo(h, { selects: [0, 0], confirms: [false], inputs: ["", "", "", "", ""] }),
+				paths,
+				snapshotDir: dir,
+				runGh: gh(h, {}),
+				interactive: true,
+				environment: ENVIRONMENT,
+				now: () => new Date(NOW),
+			});
+			expect(outcome.status).toBe("cancelled");
+			const rendered = h.output.join("");
+			for (const secret of [
+				"unterminated",
+				"opaque-assignment-secret",
+				"opaque-spaced-secret",
+				"noon",
+				"debug=",
+				"opaque-prose-secret",
+				"not-a-location",
+				"frameLike",
+				"opaque-tail-secret",
+				"opaque-after-secret",
+			]) {
+				expect(rendered).not.toContain(secret);
+			}
+			expect(rendered).toContain('password: "«redacted»');
+			expect(rendered).toContain(keptFrame);
+			expect(rendered).toContain(laterFrame);
+			expect(rendered).toContain(stackFrame);
+		}
+	});
 });
 
 describe("stored fingerprint compatibility", () => {

@@ -21,7 +21,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 	});
 
-	it("keeps recognized stack diagnostic boundaries after unterminated quoted values", () => {
+	it("preserves recognized stack frames and masks later non-frame lines after unterminated quoted values", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {
 				const input = [
@@ -35,7 +35,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 						"database: postgresql+asyncpg://host/db",
 						'password="«redacted»',
 						"    at stackFrame (file.ts:1:2)",
-						"after=keep",
+						"«redacted»",
 					].join(newline),
 				);
 			}
@@ -90,6 +90,80 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 				'password: "«redacted»',
 				"«redacted»",
 			]);
+		}
+	});
+
+	it("requires a full-line stack frame with a source location and masks later non-frame continuations", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					'password: "unterminated',
+					"at =opaque-assignment-secret",
+					"at = opaque-spaced-secret",
+					"at noon",
+					"debug=opaque-prose-secret",
+					"    at frameLike (not-a-location)",
+					"    at stackFrame (file.ts:1:2) trailing=opaque-tail-secret",
+					"    at keptFrame (app.ts:3:1)",
+					"after=opaque-after-frame-secret",
+					"    at laterFrame (app.ts:4:1)",
+					"tail=opaque-tail-secret",
+				].join(newline);
+				const redacted = redact(input);
+				for (const secret of [
+					"unterminated",
+					"opaque-assignment-secret",
+					"opaque-spaced-secret",
+					"noon",
+					"debug=",
+					"opaque-prose-secret",
+					"not-a-location",
+					"opaque-tail-secret",
+					"opaque-after-frame-secret",
+				]) {
+					expect(redacted).not.toContain(secret);
+				}
+				expect(redacted.split(/\r?\n/)).toEqual([
+					'password: "«redacted»',
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"    at keptFrame (app.ts:3:1)",
+					"«redacted»",
+					"    at laterFrame (app.ts:4:1)",
+					"«redacted»",
+				]);
+			}
+		}
+	});
+
+	it("recognizes genuine synthetic stack frames but not frame-shaped opening lines", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const frames = [
+					"+    at async publish (file.ts:2:3)",
+					"    at fn (C:\\gjc\\file.ts:9:1)",
+					"    at /opt/app/file.ts:3:4",
+					"    at fn (node:internal/process/task_queues:105:5)",
+				];
+				const redacted = redact(['password: "operating-secret', ...frames].join(newline));
+				expect(redacted.split(/\r?\n/)).toEqual(['password: "«redacted»', ...frames]);
+			}
+			expect(redact('password="    at frame (file.ts:1:2)\nnext-secret')).toBe('password="«redacted»\n«redacted»');
+		}
+	});
+
+	it("scans many adjacent single-line credential fields linearly", () => {
+		const fieldCount = 4000;
+		const fields = Array.from({ length: fieldCount }, (_, index) => `token="value-${index}"`).join(" ");
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const redacted = redact(`${fields} trailing=keep`);
+			expect((redacted.match(/token="«redacted»"/g) ?? []).length).toBe(fieldCount);
+			expect(redacted.endsWith(" trailing=keep")).toBe(true);
+			expect(redacted).not.toContain("value-");
 		}
 	});
 
