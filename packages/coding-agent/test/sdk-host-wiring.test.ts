@@ -11969,6 +11969,64 @@ test("PresentationArbiter fences deferred direct-control completions across same
 		arbiter.finishDirectControl("same-gate", replacementPrepared, "accepted");
 		expect(arbiter.presentationFor(replacementActionId)).toBeUndefined();
 	}
+
+	// An SDK-only gate has no presentation identity to bind to; a source rebind
+	// must still fence its completion from a same-ID replacement.
+	for (const outcome of ["accepted", "unknown"] as const) {
+		const publications: Array<Record<string, unknown>> = [];
+		const arbiter = new PresentationArbiter(
+			{
+				registerArbitratedAsk(json: string) {
+					const action = JSON.parse(json) as Record<string, unknown>;
+					publications.push(action);
+					return { actionId: action.id as string, registrationEpoch: publications.length };
+				},
+				retireIfUnclaimed: () => ({ status: "retired" as const }),
+			} as never,
+			() => false,
+		);
+		const presentation = (question: string) => ({
+			gateId: "same-gate",
+			workflowGateId: "same-gate",
+			sessionId: "session",
+			question,
+			options: ["approve"],
+			controls: [],
+			multi: false,
+			allowEmpty: false,
+			selectedOptions: [],
+		});
+
+		const oldPrepared = arbiter.prepareDirectControl("same-gate");
+		expect(oldPrepared).toEqual({ status: "queued", ordinal: 0, terminalProof: "not_published" });
+		if (oldPrepared.status !== "queued") throw new Error("Expected an unpublished direct-control lease");
+
+		const oldResolution = Promise.withResolvers<typeof outcome>();
+		const oldFinished = Promise.withResolvers<void>();
+		void oldResolution.promise.then(result => {
+			arbiter.finishDirectControl("same-gate", oldPrepared, result);
+			oldFinished.resolve();
+		});
+		arbiter.setPublicationSuspended(true);
+		arbiter.dispose();
+		arbiter.retain(presentation("replacement source"), { publish: false, sourceEpoch: 2 });
+		oldResolution.resolve(outcome);
+		await oldFinished.promise;
+
+		// The stale completion cannot consume or remove the replacement.
+		expect(publications).toHaveLength(0);
+		arbiter.setPublicationSuspended(false);
+		arbiter.activateDeferred(2);
+		expect(publications).toHaveLength(1);
+		const replacementActionId = publications[0]!.id as string;
+		expect(arbiter.presentationFor(replacementActionId)?.question).toBe("replacement source");
+
+		const replacementPrepared = arbiter.prepareDirectControl("same-gate");
+		expect(replacementPrepared).toEqual({ status: "retired", ordinal: 0 });
+		if (replacementPrepared.status !== "retired") throw new Error("Expected replacement to remain answerable");
+		arbiter.finishDirectControl("same-gate", replacementPrepared, "accepted");
+		expect(arbiter.presentationFor(replacementActionId)).toBeUndefined();
+	}
 });
 
 test("PresentationArbiter preserves exact retired proof after route removal and suspension", () => {

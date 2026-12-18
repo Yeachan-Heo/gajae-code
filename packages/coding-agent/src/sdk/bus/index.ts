@@ -657,6 +657,9 @@ interface DirectControlPreparationLease {
 	presentation?: UnattendedGatePresentation;
 	presentationGeneration?: number;
 	sourceEpoch?: number;
+	/** Unpublished leases bind to the source lifetime and the gate's presentation generation. */
+	sourceLifetime?: number;
+	gateGeneration?: number;
 }
 
 function parseRetireStatus(status: string): RetireStatus {
@@ -684,7 +687,9 @@ export class PresentationArbiter {
 	/** Retained presentation identity generations fence same-gate replays. */
 	private readonly presentationGenerations = new WeakMap<UnattendedGatePresentation, number>();
 	private readonly presentationSourceEpochs = new WeakMap<UnattendedGatePresentation, number | undefined>();
+	private readonly gateRetentionGenerations = new Map<string, number>();
 	private presentationGeneration = 0;
+	private sourceLifetime = 0;
 	/** Explicit terminal proof for a direct control fenced before native publication. */
 	private readonly queuedDirectControls = new Set<string>();
 	/** Retained presentations that must wait for committed notification policy. */
@@ -841,7 +846,11 @@ export class PresentationArbiter {
 						presentationGeneration,
 						sourceEpoch: this.presentationSourceEpochs.get(presentation),
 					}
-				: { gateId },
+				: {
+						gateId,
+						sourceLifetime: this.sourceLifetime,
+						gateGeneration: this.gateRetentionGenerations.get(gateId) ?? 0,
+					},
 		);
 		return prepared;
 	}
@@ -849,7 +858,13 @@ export class PresentationArbiter {
 	#isCurrentDirectControl(gateId: string, prepared: PreparedDirectControl): boolean {
 		const lease = this.directControlPreparations.get(prepared);
 		if (!lease || lease.gateId !== gateId) return false;
-		if (!lease.presentation) return true;
+		if (!lease.presentation) {
+			return (
+				lease.sourceLifetime === this.sourceLifetime &&
+				lease.gateGeneration === (this.gateRetentionGenerations.get(gateId) ?? 0) &&
+				!this.presentations.has(gateId)
+			);
+		}
 		const presentation = this.presentations.get(gateId);
 		return (
 			presentation === lease.presentation &&
@@ -971,6 +986,12 @@ export class PresentationArbiter {
 			this.deferredPublications.delete(presentation.gateId);
 		}
 		const existing = this.presentations.get(presentation.gateId);
+		if (!existing && this.directControls.has(presentation.gateId)) {
+			// A new presentation supersedes an unpublished direct-control fence; the
+			// old lease is invalidated by the gate retention generation below.
+			this.directControls.delete(presentation.gateId);
+			this.queuedDirectControls.delete(presentation.gateId);
+		}
 		if (
 			existing &&
 			this.active?.gateId === presentation.gateId &&
@@ -997,6 +1018,10 @@ export class PresentationArbiter {
 			);
 		}
 		if (!alreadyPresent) this.queue.push(presentation.gateId);
+		this.gateRetentionGenerations.set(
+			presentation.gateId,
+			(this.gateRetentionGenerations.get(presentation.gateId) ?? 0) + 1,
+		);
 		this.presentationGenerations.set(presentation, ++this.presentationGeneration);
 		this.presentationSourceEpochs.set(presentation, options.sourceEpoch);
 		this.presentations.set(presentation.gateId, presentation);
@@ -1278,7 +1303,10 @@ export class PresentationArbiter {
 	dispose(): void {
 		const publicationSuspended = this.publicationSuspended;
 		this.publicationSuspended = true;
+		this.sourceLifetime += 1;
 		for (const gateId of [...this.presentations.keys()]) this.cancel(gateId, "session_shutdown");
+		this.directControls.clear();
+		this.queuedDirectControls.clear();
 		this.deferredPublications.clear();
 		this.publicationSuspended = publicationSuspended;
 	}

@@ -1415,6 +1415,27 @@ describe("recursive deletion preflight (parser only)", () => {
 		}
 	});
 
+	it("classifies bracket expressions assembled across expansions", () => {
+		for (const command of [
+			"x=a; rm -rf /home/[$x]gent",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell parameter expansion syntax under test
+			"x='['; rm -rf /home/${x}a]gent",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell parameter expansion syntax under test
+			"x=']'; rm -rf /home/[a${x}gent",
+			"x='[a]'; rm -rf /home/$xgent",
+			"x=a; y=gent; rm -rf /home/[$x]$y",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		for (const command of [
+			"rm -rf '/home/[a]gent'",
+			"rm -rf /home/\\[a\\]gent",
+			"x=a; printf '%s\\n' /home/[$x]gent",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		}
+	});
+
 	it("classifies glob-generated destructive options and actions", () => {
 		for (const command of [
 			"rm [-]rf /home/agent",
