@@ -374,4 +374,107 @@ describe("directed reverse RPC leases", () => {
 		expect(runtime.getInstalledDefinitions("permission")).toEqual([]);
 		runtime.dispose();
 	});
+
+	test("reserves a capability while async installation is pending", async () => {
+		const release = Promise.withResolvers<void>();
+		const installed: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				installed.push((definitions as { name: string }).name);
+				return release.promise;
+			},
+		});
+		const pending = runtime.registerProvider("one", "host_tools", { name: "first" });
+		expect(pending).toBeInstanceOf(Promise);
+		expect(() => runtime.registerProvider("two", "host_tools", { name: "second" })).toThrow(
+			"provider_lease_conflict",
+		);
+		expect(() => runtime.request("host_tools", "invoke", {})).toThrow("lease_unavailable");
+		expect(runtime.getLease("host_tools")).toBeUndefined();
+		release.resolve();
+		const lease = await pending;
+		expect(lease.connectionId).toBe("one");
+		expect(runtime.getLease("host_tools")).toMatchObject({ connectionId: "one" });
+		expect(runtime.getInstalledDefinitions("host_tools")).toEqual({ name: "first" });
+		expect(installed).toEqual(["first"]);
+		runtime.dispose();
+	});
+
+	test("disconnect invalidates pending installation and removes late definitions", async () => {
+		const release = Promise.withResolvers<void>();
+		const removed: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				const name = (definitions as { name: string }).name;
+				return name === "late" ? release.promise : undefined;
+			},
+			onDefinitionsRemoved: capability => removed.push(capability),
+		});
+		const pending = runtime.registerProvider("owner", "host_tools", { name: "late" });
+		expect(pending).toBeInstanceOf(Promise);
+		runtime.disconnect("owner");
+		await expect(pending).rejects.toMatchObject({ code: "not_lease_owner" });
+		expect(runtime.getLease("host_tools")).toBeUndefined();
+		const replacement = runtime.registerProvider("replacement", "host_tools", { name: "replacement" });
+		expect(replacement).toMatchObject({ connectionId: "replacement" });
+		release.resolve();
+		await Bun.sleep(0);
+		expect(runtime.getLease("host_tools")?.connectionId).toBe("replacement");
+		expect(runtime.getInstalledDefinitions("host_tools")).toEqual({ name: "replacement" });
+		// The late owner's installation must not remove the replacement owner's definitions.
+		expect(removed).not.toContain("host_tools");
+		runtime.dispose();
+	});
+
+	test("late install completion after disconnect removes definitions", async () => {
+		const release = Promise.withResolvers<void>();
+		const removed: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				const name = (definitions as { name: string }).name;
+				return name === "late" ? release.promise : undefined;
+			},
+			onDefinitionsRemoved: capability => removed.push(capability),
+		});
+		const pending = Promise.resolve(runtime.registerProvider("owner", "host_tools", { name: "late" }));
+		runtime.disconnect("owner");
+		await expect(pending).rejects.toMatchObject({ code: "not_lease_owner" });
+		release.resolve();
+		await Bun.sleep(0);
+		expect(removed).toEqual(["host_tools"]);
+		expect(runtime.getInstalledDefinitions("host_tools")).toBeUndefined();
+		const replacement = runtime.registerProvider("replacement", "host_tools", { name: "replacement" });
+		expect(replacement).toMatchObject({ connectionId: "replacement" });
+		runtime.dispose();
+	});
+
+	test("competing registration after disconnect wins and reconciles a late install", async () => {
+		const release = Promise.withResolvers<void>();
+		const installs: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				const name = (definitions as { name: string }).name;
+				installs.push(name);
+				if (name === "stale") return release.promise;
+				return undefined;
+			},
+		});
+		const stale = Promise.resolve(runtime.registerProvider("stale-owner", "host_tools", { name: "stale" }));
+		const staleError = stale.catch(error => error);
+		runtime.disconnect("stale-owner");
+		await expect(staleError).resolves.toMatchObject({ code: "not_lease_owner" });
+		const replacement = runtime.registerProvider("replacement", "host_tools", { name: "replacement" });
+		expect(replacement).toMatchObject({ connectionId: "replacement" });
+		expect(installs).toEqual(["stale", "replacement"]);
+		release.resolve();
+		await Bun.sleep(0);
+		expect(installs).toEqual(["stale", "replacement", "replacement"]);
+		expect(runtime.getLease("host_tools")?.connectionId).toBe("replacement");
+		expect(runtime.getInstalledDefinitions("host_tools")).toEqual({ name: "replacement" });
+		runtime.dispose();
+	});
 });

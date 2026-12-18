@@ -28,7 +28,7 @@ export class ReverseLeaseError extends Error {
 			| "too_many_outstanding"
 			| "unknown_request"
 			| "idempotency_conflict",
-		message = code,
+		message: string = code,
 	) {
 		super(message);
 	}
@@ -52,6 +52,28 @@ interface Outstanding {
 	reject: (reason: Error) => void;
 	signal?: AbortSignal;
 	onAbort?: () => void;
+}
+
+interface PendingRegistration {
+	token: symbol;
+	connectionId: string;
+	capability: string;
+	definitions: unknown;
+	leaseId: string;
+	fingerprint: string;
+	key?: string;
+	idempotencyKey?: string;
+	expiresAt: number;
+	promise?: Promise<ProviderLease>;
+	settled: boolean;
+	invalidated?: ReverseLeaseError;
+	resolve?: (lease: ProviderLease) => void;
+	reject?: (error: Error) => void;
+}
+
+interface DesiredInstall {
+	token: symbol;
+	definitions: unknown;
 }
 
 export interface ReverseLeaseOptions {
@@ -93,6 +115,10 @@ export class ReverseLeaseRuntime {
 	readonly #idempotency = new Map<string, { connectionId: string; fingerprint: string; lease: ProviderLease }>();
 	readonly #outstanding = new Map<string, Outstanding>();
 	readonly #installedCapabilities = new Set<string>();
+	readonly #pending = new Map<string, PendingRegistration>();
+	readonly #leaseTokens = new WeakMap<ProviderLease, symbol>();
+	readonly #appliedTokens = new Map<string, symbol>();
+	readonly #repairing = new Set<string>();
 	readonly #sweepTimer: ReturnType<typeof setInterval>;
 	#disposing = false;
 
@@ -130,6 +156,25 @@ export class ReverseLeaseRuntime {
 			const current = this.#leases.get(capability);
 			if (replay.lease === current && current?.active && current.expiresAt > this.#now()) return { ...replay.lease };
 		}
+		const pending = this.#pending.get(capability);
+		if (pending) {
+			if (pending.expiresAt <= this.#now()) {
+				this.#invalidatePending(
+					pending,
+					new ReverseLeaseError("lease_expired", `provider registration for ${capability} expired`),
+				);
+			} else {
+				if (
+					pending.connectionId === connectionId &&
+					idempotencyKey !== undefined &&
+					pending.idempotencyKey === idempotencyKey
+				) {
+					if (pending.fingerprint !== fingerprint) throw new ReverseLeaseError("idempotency_conflict");
+					if (pending.promise) return pending.promise;
+				}
+				throw new ReverseLeaseError("provider_lease_conflict");
+			}
+		}
 		const now = this.#now();
 		const existing = this.#leases.get(capability);
 		if (existing && existing.expiresAt <= now) this.#removeDefinitions(existing.capability);
@@ -137,19 +182,31 @@ export class ReverseLeaseRuntime {
 		if (pendingHandoff) {
 			if (existing!.connectionId !== connectionId || existing!.leaseId !== expectedLeaseId)
 				throw new ReverseLeaseError("provider_lease_conflict");
-			return this.#installDefinitionsAndCommit(capability, definitions, () => {
-				const lease: ProviderLease = {
-					leaseId: existing!.leaseId,
+			return this.#beginRegistration(
+				{
 					connectionId,
 					capability,
 					definitions,
-					expiresAt: now + this.#leaseTtlMs,
-					active: true,
-				};
-				this.#leases.set(capability, lease);
-				if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
-				return { ...lease };
-			});
+					leaseId: existing!.leaseId,
+					fingerprint,
+					key,
+					idempotencyKey,
+					now,
+				},
+				() => {
+					const lease: ProviderLease = {
+						leaseId: existing!.leaseId,
+						connectionId,
+						capability,
+						definitions,
+						expiresAt: now + this.#leaseTtlMs,
+						active: true,
+					};
+					this.#leases.set(capability, lease);
+					if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
+					return lease;
+				},
+			);
 		}
 		const reclaiming =
 			existing?.leaseId === expectedLeaseId && existing?.graceUntil !== undefined && now <= existing.graceUntil;
@@ -164,24 +221,41 @@ export class ReverseLeaseRuntime {
 			if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease: existing! });
 			return { ...existing! };
 		}
-		return this.#installDefinitionsAndCommit(capability, definitions, () => {
-			const lease: ProviderLease = {
-				leaseId: reclaiming || refreshing ? existing!.leaseId : randomUUID(),
+		const leaseId = reclaiming || refreshing ? existing!.leaseId : randomUUID();
+		return this.#beginRegistration(
+			{
 				connectionId,
 				capability,
 				definitions,
-				expiresAt: now + this.#leaseTtlMs,
-				active: true,
-			};
-			this.#leases.set(capability, lease);
-			if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
-			return { ...lease };
-		});
+				leaseId,
+				fingerprint,
+				key,
+				idempotencyKey,
+				now,
+			},
+			() => {
+				const lease: ProviderLease = {
+					leaseId,
+					connectionId,
+					capability,
+					definitions,
+					expiresAt: now + this.#leaseTtlMs,
+					active: true,
+				};
+				this.#leases.set(capability, lease);
+				if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
+				return lease;
+			},
+		);
 	}
 
 	heartbeat(connectionId: string, leaseId: string): ProviderLease {
 		const lease = this.#owner(connectionId, leaseId);
 		if (lease.expiresAt <= this.#now()) {
+			this.#invalidatePendingForCapability(
+				lease.capability,
+				new ReverseLeaseError("lease_expired", `provider registration for ${lease.capability} expired`),
+			);
 			this.#removeDefinitions(lease.capability);
 			throw new ReverseLeaseError("lease_expired");
 		}
@@ -192,6 +266,10 @@ export class ReverseLeaseRuntime {
 
 	release(connectionId: string, leaseId: string, handoffTo?: string): ProviderLease {
 		const lease = this.#owner(connectionId, leaseId);
+		this.#invalidatePendingForCapability(
+			lease.capability,
+			new ReverseLeaseError("not_lease_owner", `provider lease for ${lease.capability} was released`),
+		);
 		this.#cancelForConnection(connectionId, "lease_released");
 		this.#removeDefinitions(lease.capability);
 		if (handoffTo) {
@@ -210,6 +288,15 @@ export class ReverseLeaseRuntime {
 		for (const [key, entry] of this.#idempotency) {
 			if (entry.connectionId === connectionId) this.#idempotency.delete(key);
 		}
+		for (const pending of [...this.#pending.values()])
+			if (pending.connectionId === connectionId)
+				this.#invalidatePending(
+					pending,
+					new ReverseLeaseError(
+						"not_lease_owner",
+						`provider connection disconnected during ${pending.capability} registration`,
+					),
+				);
 		for (const lease of this.#leases.values())
 			if (lease.connectionId === connectionId) {
 				lease.expiresAt = now;
@@ -224,6 +311,7 @@ export class ReverseLeaseRuntime {
 		this.#assertPayload(payload);
 		const lease = this.#liveLease(capability);
 		if (!lease) {
+			if (this.#pending.has(capability)) throw new ReverseLeaseError("lease_unavailable");
 			const reservation = this.#leases.get(capability);
 			if (reservation?.active === false && reservation.expiresAt > this.#now())
 				throw new ReverseLeaseError("lease_unavailable");
@@ -324,10 +412,16 @@ export class ReverseLeaseRuntime {
 		clearInterval(this.#sweepTimer);
 		const outstanding = [...this.#outstanding.entries()];
 		const installedCapabilities = [...this.#installedCapabilities];
+		const pendingRegistrations = [...this.#pending.values()];
 		this.#outstanding.clear();
 		this.#installedCapabilities.clear();
 		this.#leases.clear();
 		this.#idempotency.clear();
+		this.#pending.clear();
+		this.#appliedTokens.clear();
+		this.#repairing.clear();
+		for (const pending of pendingRegistrations)
+			this.#invalidatePending(pending, new ReverseLeaseError("lease_unavailable", "reverse runtime is disposing"));
 		for (const request of outstanding.map(([, request]) => request))
 			if (request.signal && request.onAbort) request.signal.removeEventListener("abort", request.onAbort);
 		for (const [id, request] of outstanding) {
@@ -352,14 +446,33 @@ export class ReverseLeaseRuntime {
 	#liveLease(capability: string): ProviderLease | undefined {
 		const lease = this.#leases.get(capability);
 		if (!lease?.active || lease.expiresAt <= this.#now()) {
-			if (lease?.expiresAt !== undefined && lease.expiresAt <= this.#now()) this.#removeDefinitions(capability);
+			if (lease?.expiresAt !== undefined && lease.expiresAt <= this.#now()) {
+				this.#invalidatePendingForCapability(
+					capability,
+					new ReverseLeaseError("lease_expired", `provider registration for ${capability} expired`),
+				);
+				this.#removeDefinitions(capability);
+			}
 			return undefined;
 		}
 		return lease;
 	}
 	#expireStaleLeases(): void {
+		const now = this.#now();
 		for (const lease of this.#leases.values())
-			if (lease.expiresAt <= this.#now()) this.#removeDefinitions(lease.capability);
+			if (lease.expiresAt <= now) {
+				this.#invalidatePendingForCapability(
+					lease.capability,
+					new ReverseLeaseError("lease_expired", `provider registration for ${lease.capability} expired`),
+				);
+				this.#removeDefinitions(lease.capability);
+			}
+		for (const pending of [...this.#pending.values()])
+			if (pending.expiresAt <= now)
+				this.#invalidatePending(
+					pending,
+					new ReverseLeaseError("lease_expired", `provider registration for ${pending.capability} expired`),
+				);
 	}
 	#cancelForConnection(connectionId: string, reason: "provider_disconnected" | "lease_released"): void {
 		for (const [id, request] of this.#outstanding)
@@ -376,16 +489,170 @@ export class ReverseLeaseRuntime {
 		if (request.signal && request.onAbort) request.signal.removeEventListener("abort", request.onAbort);
 		return request;
 	}
-	#installDefinitionsAndCommit(
-		capability: string,
-		definitions: unknown,
+	#beginRegistration(
+		input: {
+			connectionId: string;
+			capability: string;
+			definitions: unknown;
+			leaseId: string;
+			fingerprint: string;
+			key?: string;
+			idempotencyKey?: string;
+			now: number;
+		},
 		commit: () => ProviderLease,
 	): ProviderLease | Promise<ProviderLease> {
-		const installed = this.#installDefinitionsFor(capability, definitions);
-		if (installed && typeof (installed as PromiseLike<void>).then === "function") {
-			return Promise.resolve(installed).then(commit);
+		const pending: PendingRegistration = {
+			token: Symbol(input.capability),
+			connectionId: input.connectionId,
+			capability: input.capability,
+			definitions: input.definitions,
+			leaseId: input.leaseId,
+			fingerprint: input.fingerprint,
+			...(input.key !== undefined ? { key: input.key } : {}),
+			...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
+			expiresAt: input.now + this.#leaseTtlMs,
+			settled: false,
+		};
+		this.#pending.set(input.capability, pending);
+		let installed: void | Promise<void>;
+		try {
+			installed = this.#installDefinitionsFor(input.capability, input.definitions);
+		} catch (error) {
+			if (this.#pending.get(input.capability) === pending) this.#pending.delete(input.capability);
+			this.#reconcileApplied(input.capability);
+			throw error;
 		}
-		return commit();
+		if (installed && typeof (installed as PromiseLike<void>).then === "function") {
+			const deferred = Promise.withResolvers<ProviderLease>();
+			pending.promise = deferred.promise;
+			pending.resolve = deferred.resolve;
+			pending.reject = deferred.reject;
+			Promise.resolve(installed).then(
+				() => {
+					this.#appliedTokens.set(input.capability, pending.token);
+					if (this.#pending.get(input.capability) !== pending) {
+						if (!pending.settled) {
+							pending.settled = true;
+							pending.reject?.(pending.invalidated ?? new ReverseLeaseError("not_lease_owner"));
+						}
+						this.#reconcileApplied(input.capability);
+						return;
+					}
+					this.#pending.delete(input.capability);
+					const lease = commit();
+					this.#leaseTokens.set(lease, pending.token);
+					pending.settled = true;
+					pending.resolve?.({ ...lease });
+				},
+				(error: unknown) => {
+					if (this.#pending.get(input.capability) === pending) {
+						this.#pending.delete(input.capability);
+						this.#reconcileApplied(input.capability);
+					}
+					if (!pending.settled) {
+						pending.settled = true;
+						pending.reject?.(error instanceof Error ? error : new Error(String(error)));
+					}
+				},
+			);
+			return deferred.promise;
+		}
+		this.#appliedTokens.set(input.capability, pending.token);
+		if (this.#pending.get(input.capability) !== pending) {
+			this.#reconcileApplied(input.capability);
+			throw pending.invalidated ?? new ReverseLeaseError("not_lease_owner");
+		}
+		this.#pending.delete(input.capability);
+		const lease = commit();
+		this.#leaseTokens.set(lease, pending.token);
+		return { ...lease };
+	}
+	#invalidatePending(pending: PendingRegistration, error: ReverseLeaseError): void {
+		if (!pending.invalidated) pending.invalidated = error;
+		if (this.#pending.get(pending.capability) === pending) this.#pending.delete(pending.capability);
+		if (!pending.settled) {
+			pending.settled = true;
+			pending.reject?.(error);
+		}
+	}
+	#invalidatePendingForCapability(capability: string, error: ReverseLeaseError): void {
+		const pending = this.#pending.get(capability);
+		if (pending) this.#invalidatePending(pending, error);
+	}
+	#desiredFor(capability: string): DesiredInstall | undefined {
+		const pending = this.#pending.get(capability);
+		if (pending) return { token: pending.token, definitions: pending.definitions };
+		const lease = this.#leases.get(capability);
+		if (lease?.active && lease.expiresAt > this.#now()) {
+			let token = this.#leaseTokens.get(lease);
+			if (!token) {
+				token = Symbol(capability);
+				this.#leaseTokens.set(lease, token);
+			}
+			return { token, definitions: lease.definitions };
+		}
+		return undefined;
+	}
+	#reconcileApplied(capability: string): void {
+		if (this.#repairing.has(capability)) return;
+		const desired = this.#desiredFor(capability);
+		if (!desired) {
+			this.#appliedTokens.delete(capability);
+			try {
+				this.#removeDefinitions(capability);
+			} catch {}
+			return;
+		}
+		if (this.#appliedTokens.get(capability) === desired.token) return;
+		this.#repairing.add(capability);
+		let installed: void | Promise<void>;
+		try {
+			installed = this.#installDefinitionsFor(capability, desired.definitions);
+		} catch {
+			this.#repairing.delete(capability);
+			this.#appliedTokens.delete(capability);
+			try {
+				this.#removeDefinitions(capability);
+			} catch {}
+			return;
+		}
+		if (installed && typeof (installed as PromiseLike<void>).then === "function") {
+			Promise.resolve(installed).then(
+				() => {
+					this.#repairing.delete(capability);
+					this.#appliedTokens.set(capability, desired.token);
+					const current = this.#desiredFor(capability);
+					if (!current) {
+						this.#appliedTokens.delete(capability);
+						try {
+							this.#removeDefinitions(capability);
+						} catch {}
+					} else if (current.token !== desired.token) {
+						this.#reconcileApplied(capability);
+					}
+				},
+				() => {
+					this.#repairing.delete(capability);
+					this.#appliedTokens.delete(capability);
+					try {
+						this.#removeDefinitions(capability);
+					} catch {}
+				},
+			);
+		} else {
+			this.#repairing.delete(capability);
+			this.#appliedTokens.set(capability, desired.token);
+			const current = this.#desiredFor(capability);
+			if (!current) {
+				this.#appliedTokens.delete(capability);
+				try {
+					this.#removeDefinitions(capability);
+				} catch {}
+			} else if (current.token !== desired.token) {
+				this.#reconcileApplied(capability);
+			}
+		}
 	}
 	#installDefinitionsFor(capability: string, definitions: unknown): void | Promise<void> {
 		const installed = this.#installDefinitions?.(capability, definitions);
@@ -397,6 +664,7 @@ export class ReverseLeaseRuntime {
 		this.#installedCapabilities.add(capability);
 	}
 	#removeDefinitions(capability: string): void {
+		this.#appliedTokens.delete(capability);
 		if (!this.#installedCapabilities.delete(capability)) return;
 		this.#onDefinitionsRemoved?.(capability);
 	}

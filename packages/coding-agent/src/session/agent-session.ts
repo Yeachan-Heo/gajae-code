@@ -149,6 +149,7 @@ import {
 } from "@gajae-code/ai/core";
 import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
 import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
+import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -16827,6 +16828,13 @@ export class AgentSession {
 	}
 
 	async #syncEditToolModeAfterModelChange(_previousEditMode: EditMode): Promise<void> {
+		const reservedByModel = this.#reservedToolNamesForModel();
+		const omittedHostTools = Array.from(this.#hostToolNames).filter(name => reservedByModel.has(name));
+		if (omittedHostTools.length > 0)
+			logger.warn("SDK host tools are reserved by the active model provider and will be omitted", {
+				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
+				tools: omittedHostTools,
+			});
 		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
 	}
 
@@ -17855,20 +17863,36 @@ export class AgentSession {
 		});
 	}
 
+	#reservedToolNamesForModel(): ReadonlySet<string> {
+		const model = this.model;
+		if (!model) return new Set();
+		if (model.api !== "openai-responses") return new Set();
+		return new Set(resolveReservedToolNames(model as Model<"openai-responses">));
+	}
+
 	/**
 	 * Replace SDK host-owned tools and refresh the active tool set before the next model call.
 	 */
 	async refreshHostTools(hostTools: readonly AgentTool[]): Promise<void> {
 		const nextToolNames = hostTools.map(tool => tool.name);
-		const uniqueToolNames = new Set(nextToolNames);
 		const invalid = (message: string): never => {
 			throw Object.assign(new Error(message), { code: "invalid_input" });
 		};
+		for (const name of nextToolNames) {
+			if (name !== name.toLowerCase() || name.trim() !== name)
+				invalid(`Host tool names must be lowercase without surrounding whitespace: ${name}`);
+		}
+		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) invalid("Host tool names must be unique");
 		if (uniqueToolNames.has("ask")) invalid('Host tool "ask" is reserved and cannot be supplied by the host');
+		const nonHostTools = Array.from(this.#toolRegistry.values()).filter(tool => !this.#hostToolNames.has(tool.name));
+		const reservedByModel = this.#reservedToolNamesForModel();
 		for (const name of uniqueToolNames) {
-			if (this.#toolRegistry.has(name) && !this.#hostToolNames.has(name))
-				invalid(`Host tool "${name}" conflicts with an existing tool`);
+			if (reservedByModel.has(name)) invalid(`Host tool "${name}" is reserved by the active model provider`);
+			for (const tool of nonHostTools) {
+				if (tool.name.toLowerCase() === name || tool.customWireName?.toLowerCase() === name)
+					invalid(`Host tool "${name}" conflicts with an existing tool`);
+			}
 		}
 
 		const previousHostToolNames = new Set(this.#hostToolNames);

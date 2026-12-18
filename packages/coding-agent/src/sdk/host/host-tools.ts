@@ -29,6 +29,8 @@ export function normalizeHostToolDefinitions(definitions: unknown): HostToolDefi
 		const entry = definition as Record<string, unknown>;
 		if (typeof entry.name !== "string" || entry.name.trim() === "")
 			invalidHostTools("host_tools definitions require a non-empty string name.");
+		if (entry.name !== entry.name.toLowerCase())
+			invalidHostTools(`host_tools definition names must be lowercase: ${entry.name}`);
 		if (typeof entry.description !== "string")
 			invalidHostTools("host_tools definitions require a string description.");
 		if (!entry.parameters || typeof entry.parameters !== "object" || Array.isArray(entry.parameters))
