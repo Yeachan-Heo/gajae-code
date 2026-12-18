@@ -15,6 +15,10 @@ import {
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "../src";
+import {
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER,
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+} from "../src/auth-broker/types";
 import * as oauthUtils from "../src/utils/oauth";
 
 const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
@@ -66,6 +70,298 @@ describe("auth-broker wire surface", () => {
 		for (const key of ANTHROPIC_ENV) {
 			if (savedEnv[key] === undefined) delete process.env[key];
 			else process.env[key] = savedEnv[key];
+		}
+	});
+
+	for (const [provider, origins] of [
+		["vllm", ["http://127.0.0.1:8000", "http://models.localhost:8000", "http://localhost.:8000"]],
+		["sglang", ["http://127.0.0.1:30000", "http://models.localhost.:30000"]],
+	] as const) {
+		test(`${provider} loopback keys stay local while shared endpoints remain brokered`, async () => {
+			const client = new AuthBrokerClient({ url: handle!.url, token });
+			for (const origin of origins) {
+				await storage!.set(provider, { type: "api_key", key: "local-fixture", origin });
+				const local = await client.fetchSnapshot();
+				if (local.status !== 200) throw new Error("expected snapshot");
+				expect(local.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+				expect(storage!.get(provider)).toMatchObject({ key: "local-fixture", origin });
+			}
+
+			const shared = { type: "api_key" as const, key: "shared-fixture", origin: "https://models.example.test" };
+			await storage!.set(provider, shared);
+			const remote = await client.fetchSnapshot();
+			if (remote.status !== 200) throw new Error("expected snapshot");
+			expect(remote.snapshot.credentials.find(entry => entry.provider === provider)?.credential).toEqual(shared);
+		});
+	}
+
+	test("broker rejects remote loopback-local-inference writes before committing", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		for (const [provider, origin] of [
+			["vllm", "http://127.0.0.1:8000"],
+			["sglang", "http://models.localhost.:30000"],
+		] as const) {
+			const credential = { type: "api_key" as const, key: "local-secret", origin };
+			for (const write of [
+				() => client.uploadCredential(provider, credential),
+				() => client.uploadCredentialIfAbsent(provider, credential),
+				() => client.uploadCredentialIfProviderEmpty(provider, credential),
+				() => client.replaceCredentials(provider, [credential]),
+			]) {
+				await expect(write()).rejects.toThrow(`Loopback ${provider} API keys stay in client-local storage`);
+			}
+			expect(store!.listAuthCredentials(provider)).toEqual([]);
+			const snapshot = await client.fetchSnapshot();
+			if (snapshot.status !== 200) throw new Error("expected snapshot");
+			expect(snapshot.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+		}
+	});
+
+	test("broker rejects unbound vllm/sglang writes and omits persisted unbound keys from snapshots", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		for (const provider of ["vllm", "sglang"] as const) {
+			const credential = { type: "api_key" as const, key: "unbound-secret" };
+			for (const write of [
+				() => client.uploadCredential(provider, credential),
+				() => client.uploadCredentialIfAbsent(provider, credential),
+				() => client.uploadCredentialIfProviderEmpty(provider, credential),
+				() => client.replaceCredentials(provider, [credential]),
+			]) {
+				await expect(write()).rejects.toThrow(
+					`Unbound ${provider} API keys stay in client-local storage until bound to a non-loopback endpoint`,
+				);
+			}
+			expect(store!.listAuthCredentials(provider)).toEqual([]);
+			await storage!.set(provider, credential);
+			const snapshot = await client.fetchSnapshot();
+			if (snapshot.status !== 200) throw new Error("expected snapshot");
+			expect(snapshot.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+		}
+		const response = await fetch(`${handle!.url}/v1/snapshot`, {
+			headers: { Authorization: `Bearer ${token}` },
+		});
+		expect(response.headers.get(AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER)).toBe(
+			AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+		);
+	});
+
+	test("credential import and upsert responses omit pre-existing legacy local-inference keys", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const legacyCases = [
+			{
+				provider: "vllm",
+				credential: { type: "api_key" as const, key: "legacy-loopback-secret", origin: "http://127.0.0.1:8000" },
+			},
+			{
+				provider: "sglang",
+				credential: { type: "api_key" as const, key: "legacy-unbound-secret" },
+			},
+		];
+		const routes = [
+			{
+				path: "/v1/credential",
+				call: (provider: string, credential: { type: "api_key"; key: string; origin: string }) =>
+					client.uploadCredential(provider, credential),
+			},
+			{
+				path: "/v1/credential/if-absent",
+				call: (provider: string, credential: { type: "api_key"; key: string; origin: string }) =>
+					client.uploadCredentialIfAbsent(provider, credential),
+			},
+			{
+				path: "/v1/credential/if-provider-empty",
+				call: (provider: string, credential: { type: "api_key"; key: string; origin: string }) =>
+					client.uploadCredentialIfProviderEmpty(provider, credential),
+			},
+		] as const;
+		for (const { provider, credential } of legacyCases) {
+			const fresh = {
+				type: "api_key" as const,
+				key: `remote-${provider}-secret`,
+				origin: "https://models.example.test",
+			};
+			for (const route of routes) {
+				await storage!.set(provider, credential);
+				const called = await route.call(provider, fresh);
+				expect(JSON.stringify(called)).not.toContain(credential.key);
+				expect(
+					called.entries.some(
+						entry => entry.credential.type === "api_key" && entry.credential.key === credential.key,
+					),
+				).toBe(false);
+
+				await storage!.set(provider, credential);
+				const response = await fetch(`${handle!.url}${route.path}`, {
+					method: "POST",
+					headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+					body: JSON.stringify({ provider, credential: fresh }),
+				});
+				expect(response.status).toBe(200);
+				const body = await response.text();
+				expect(body).not.toContain(credential.key);
+			}
+		}
+	});
+
+	test("head client rejects legacy broker snapshots that expose local-inference keys", async () => {
+		const legacySnapshot = {
+			generation: 3,
+			generatedAt: 1,
+			serverNowMs: 1,
+			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+			credentials: [
+				{
+					id: 1,
+					provider: "vllm",
+					credential: { type: "api_key", key: "local-secret", origin: "http://127.0.0.1:8000" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+			],
+		};
+		const legacy = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => Response.json(legacySnapshot),
+		});
+		try {
+			const client = new AuthBrokerClient({ url: `http://${legacy.hostname}:${legacy.port}`, token });
+			await expect(client.fetchSnapshot()).rejects.toThrow(/lacks local-inference credential isolation capability/);
+		} finally {
+			legacy.stop(true);
+		}
+	});
+
+	test("head client rejects legacy stream snapshots that expose local-inference keys", async () => {
+		const legacySnapshotEvent = {
+			kind: "snapshot",
+			generation: 3,
+			generatedAt: 1,
+			serverNowMs: 1,
+			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+			credentials: [
+				{
+					id: 1,
+					provider: "sglang",
+					credential: { type: "api_key", key: "local-secret", origin: "http://127.0.0.1:30000" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+			],
+		};
+		const legacy = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () =>
+				new Response(`event: snapshot\ndata: ${JSON.stringify(legacySnapshotEvent)}\n\n`, {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+		});
+		try {
+			const client = new AuthBrokerClient({ url: `http://${legacy.hostname}:${legacy.port}`, token });
+			const iter = client.openSnapshotStream();
+			await expect(iter.next()).rejects.toThrow(/lacks local-inference credential isolation capability/);
+			await iter.return(undefined).catch(() => {});
+		} finally {
+			legacy.stop(true);
+		}
+	});
+
+	test("remote store filters legacy local-inference credentials from initial snapshots", async () => {
+		const initialSnapshot = {
+			generation: 1,
+			generatedAt: 1,
+			serverNowMs: 1,
+			refresher: { enabled: false, intervalMs: 0, skewMs: 0, nextSweepInMs: Number.MAX_SAFE_INTEGER },
+			credentials: [
+				{
+					id: 1,
+					provider: "vllm",
+					credential: { type: "api_key" as const, key: "loopback", origin: "http://127.0.0.1:8000" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+				{
+					id: 2,
+					provider: "sglang",
+					credential: { type: "api_key" as const, key: "unbound" },
+					identityKey: null,
+					rotatesInMs: null,
+				},
+			],
+		};
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const remote = new RemoteAuthCredentialStore({
+			client,
+			initialSnapshot,
+			streamSnapshots: false,
+			presentationPath: path.join(tempDir, "legacy-presentations.json"),
+		});
+		try {
+			expect(remote.listAuthCredentials()).toEqual([]);
+		} finally {
+			remote.close();
+		}
+	});
+
+	test("remote login rejects a loopback local-inference write without contacting the broker", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const initial = await client.fetchSnapshot();
+		if (initial.status !== 200) throw new Error("expected snapshot");
+		const remote = new RemoteAuthCredentialStore({
+			client,
+			initialSnapshot: initial.snapshot,
+			streamSnapshots: false,
+			presentationPath: path.join(tempDir, "presentations.json"),
+		});
+		const remoteStorage = new AuthStorage(remote);
+		const replace = vi.spyOn(client, "replaceCredentials");
+		try {
+			await remoteStorage.reload();
+			await expect(
+				remoteStorage.set("vllm", { type: "api_key", key: "local-secret", origin: "http://models.localhost:8000" }),
+			).rejects.toThrow(/Loopback vllm API keys stay in client-local storage/);
+			expect(replace).not.toHaveBeenCalled();
+			expect(remoteStorage.get("vllm")).toBeUndefined();
+			expect(store!.listAuthCredentials("vllm")).toEqual([]);
+		} finally {
+			remoteStorage.close();
+			remote.close();
+		}
+	});
+
+	test("SSE stream snapshots also omit *.localhost local-inference keys", async () => {
+		await storage!.set("vllm", { type: "api_key", key: "vllm-local", origin: "http://models.localhost:8000" });
+		await storage!.set("sglang", { type: "api_key", key: "sglang-local", origin: "http://models.localhost.:30000" });
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const controller = new AbortController();
+		const iter = client.openSnapshotStream({ signal: controller.signal });
+		try {
+			const first = await iter.next();
+			if (first.done) throw new Error("expected snapshot frame");
+			expect(first.value.kind).toBe("snapshot");
+			if (first.value.kind === "snapshot") {
+				expect(first.value.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
+			}
+			const shared = { type: "api_key" as const, key: "shared-remote", origin: "https://models.example.test" };
+			await storage!.set("vllm", shared);
+			const next = await nextMatching(
+				iter,
+				event =>
+					event.kind === "snapshot" &&
+					event.credentials.some(
+						entry =>
+							entry.provider === "vllm" &&
+							entry.credential.type === "api_key" &&
+							entry.credential.key === shared.key,
+					),
+			);
+			if (next.kind !== "snapshot") throw new Error("expected snapshot frame");
+			expect(next.credentials.some(entry => entry.provider === "sglang")).toBe(false);
+		} finally {
+			controller.abort();
+			await iter.return(undefined).catch(() => {});
 		}
 	});
 

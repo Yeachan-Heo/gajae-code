@@ -1170,6 +1170,8 @@ export interface AgentSessionConfig {
 	slashCommands?: FileSlashCommand[];
 	/** Extension runner (created in main.ts with wrapped tools) */
 	extensionRunner?: ExtensionRunner;
+	/** Release resources retained by loaded extension modules when disposal can no longer run extension code. */
+	releaseExtensionResources?: () => Promise<void> | void;
 	/** Override first-party worker integration dispatch for embedded hosts and deterministic lifecycle tests. */
 	workerIntegrationRequest?: (signal: AbortSignal) => Promise<void>;
 	/** Bound terminal worker-integration settlement for embedded hosts and deterministic lifecycle tests. */
@@ -5158,6 +5160,7 @@ export class AgentSession {
 	#pendingExtensionNewSessionSetups = 0;
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
+	#releaseExtensionResources: (() => Promise<void> | void) | undefined = undefined;
 	/** SDK follow-up ownership by queued message and the attempt that dequeues it. */
 	#sdkRunTokensByQueuedMessage = new WeakMap<AgentMessage, string>();
 	/** Resource run a queued steer is bound to; such a steer never outlives that run. */
@@ -7592,6 +7595,7 @@ export class AgentSession {
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
+		this.#releaseExtensionResources = config.releaseExtensionResources;
 		this.#attemptAuthority = this.agent.getAttemptScopeAuthority();
 		this.#attemptRecordStore = new AttemptRecordStore(this.#attemptAuthority);
 		if (this.#extensionRunner && typeof this.#extensionRunner.setAttemptRecordStore === "function") {
@@ -13821,6 +13825,7 @@ export class AgentSession {
 
 	#localProtocolOptions(prepared?: PreparedNewSession): LocalProtocolOptions {
 		return {
+			getAgentDir: () => this.getSessionAgentDir(),
 			getArtifactsDir: () => prepared?.artifactsDir ?? this.sessionManager.getArtifactsDir(),
 			isManagedDestination: () => this.sessionManager.isManagedDestination(),
 			getManagedLegacyLocalMigrationSource: () =>
@@ -14915,6 +14920,14 @@ export class AgentSession {
 		}
 		await awaitDisposeStep("tool session transition cleanups", this.#runToolSessionTransitionCleanups(), true);
 		await awaitDisposeStep("tool session cleanups", this.#runToolSessionCleanups(), true);
+		const releaseExtensionResources = this.#releaseExtensionResources;
+		this.#releaseExtensionResources = undefined;
+		await awaitDisposeStep(
+			"extension module resources",
+			(async () => {
+				await releaseExtensionResources?.();
+			})(),
+		);
 		// Only disconnect the MCP manager THIS session owns (top-level sessions that
 		// connected plugin-bundle MCP servers). Subagents and callers that merely
 		// observe the process-global manager must never tear down a manager they do
@@ -25748,6 +25761,7 @@ export class AgentSession {
 				let adopted = false;
 				try {
 					await initializeLocalRoot({
+						getAgentDir: () => this.getSessionAgentDir(),
 						getArtifactsDir: () => forkedManager.getArtifactsDir(),
 						isManagedDestination: () => forkedManager.isManagedDestination(),
 						getManagedLegacyLocalMigrationSource: () => forkedManager.getManagedLegacyLocalMigrationSource(),

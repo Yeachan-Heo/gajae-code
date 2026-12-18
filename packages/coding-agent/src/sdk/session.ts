@@ -741,7 +741,7 @@ export interface CreateAgentSessionOptions {
 	 */
 	owner?: { readonly surface: SessionOwnerSurface };
 
-	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
+	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's agent directory, artifacts dir, and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
 
 	/**
@@ -1984,6 +1984,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let session!: AgentSession;
 	let sessionManager!: SessionManager;
 	let hasSession = false;
+	let releaseExtensionResources: (() => Promise<void>) | undefined;
 	let processCwdClaimed = false;
 	let hasRegistered = false;
 	let asyncJobManager: AsyncJobManager | undefined;
@@ -3417,6 +3418,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		};
 
+		const getArtifactsDir = () => sessionManager.getArtifactsDir();
+		const getLocalProtocolOptions = (): LocalProtocolOptions =>
+			options.localProtocolOptions ?? {
+				getAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
+				getArtifactsDir,
+				isManagedDestination: () => sessionManager.isManagedDestination(),
+				getManagedLegacyLocalMigrationSource: () => sessionManager.getManagedLegacyLocalMigrationSource(),
+				getSessionId: () => sessionManager.getSessionId(),
+				getCredentialSessionId: () => credentialSessionId,
+			};
+
 		// Create or inherit the session-global task concurrency pool
 		const taskPool = options.parentTaskPool ?? new SessionTaskPool(settings);
 
@@ -3870,6 +3882,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			mcpConfigPath: explicitMcpConfigPath,
 			settings,
+			getLocalProtocolOptions,
 			authStorage,
 			modelRegistry,
 			getTelemetry: () => agent?.telemetry,
@@ -3883,14 +3896,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// caller's own `sessionManager.getArtifactsDir()` plus, when this session
 		// adopted a shared `ArtifactManager` (subagent tree membership),
 		// `getAuthorizedArtifactsDirs` below. There is no registry-wide lookup.
-		const getArtifactsDir = () => sessionManager.getArtifactsDir();
-		const localProtocolOptions = options.localProtocolOptions ?? {
-			getArtifactsDir,
-			isManagedDestination: () => sessionManager.isManagedDestination(),
-			getManagedLegacyLocalMigrationSource: () => sessionManager.getManagedLegacyLocalMigrationSource(),
-			getSessionId: () => sessionManager.getSessionId(),
-			getCredentialSessionId: () => credentialSessionId,
-		};
+		const localProtocolOptions = getLocalProtocolOptions();
 		if (!options.parentTaskPrefix) {
 			setActiveSkills(skills);
 			setActiveRules(
@@ -4929,6 +4935,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		};
 		const extensionsResult: LoadExtensionsResult = options.preloadedExtensions ?? (await loadStartupExtensions());
+		releaseExtensionResources = extensionsResult.release;
 		if (options.preloadedExtensions === undefined) {
 			for (const { path: extPath, error } of extensionsResult.errors) {
 				logger.warn("Failed to load extension", { path: extPath, error });
@@ -6430,6 +6437,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			promptTemplates,
 			slashCommands,
 			extensionRunner,
+			releaseExtensionResources,
 			customCommands: customCommandsResult.commands,
 			skills,
 			skillWarnings,
@@ -7330,6 +7338,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			await attemptCleanup(() => disposeVmContextsByOwner(evalKernelOwnerId));
 			await attemptCleanup(closeOwnedSettings);
 		}
+		await attemptCleanup(async () => {
+			await releaseExtensionResources?.();
+		});
 		if (processCwdClaimed)
 			await attemptCleanup(() => {
 				SessionManager.releaseProcessCwdOwnership(sessionManager);
