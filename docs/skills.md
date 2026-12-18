@@ -25,6 +25,13 @@ A trusted Git repository may share its project skills through a root symlink:
 <project>/.gjc/skills -> ../.agents/skills
 ```
 
+If your repository ignores `.gjc/`, `git add -A` skips a new `.gjc/skills` link.
+To share it, first check that `.gjc/skills` is the symlink shown above, not a directory
+of local skills. Stage the intended files under `.agents/skills/` normally, then run
+`git add -f -- .gjc/skills` from the repository root. Verify that
+`git ls-files --stage -- .gjc/skills` shows mode `120000` (a symlink). Do not force-add
+the whole `.gjc/` directory. Already tracked links need no special handling.
+
 The `.gjc/skills` entry remains the explicit runtime authority: `.agents/skills` is
 not independently auto-loaded. The link must resolve to a directory inside the same
 repository. Discovery, management listing, and skill invocation share this policy.

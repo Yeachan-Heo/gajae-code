@@ -18,7 +18,7 @@ import {
 import * as ai from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { encodeTextSignatureV1 } from "@gajae-code/ai/providers/openai-responses-shared";
-import type { AssistantMessage, Model, ProviderPayload, ToolResultMessage, Usage } from "@gajae-code/ai/types";
+import type { AssistantMessage, Context, Model, ProviderPayload, ToolResultMessage, Usage } from "@gajae-code/ai/types";
 import { hookFetch } from "@gajae-code/utils";
 import {
 	buildSessionContext,
@@ -27,9 +27,11 @@ import {
 	migrateSessionEntries,
 	parseSessionEntries,
 	type SessionEntry,
+	SessionManager,
 	type SessionMessageEntry,
 	type ThinkingLevelChangeEntry,
 } from "../src/session/session-manager";
+import { MemorySessionStorage } from "../src/session/session-storage";
 import { e2eApiKey } from "./utilities";
 
 // ============================================================================
@@ -750,20 +752,68 @@ describe("remote compaction setting", () => {
 		});
 		if (!preparation) throw new Error("Expected compaction preparation");
 
+		const streamEvents = [
+			{ type: "response.created", response: { id: "resp_1" } },
+			{
+				type: "response.output_item.done",
+				item: { type: "compaction", encrypted_content: "new_encrypted" },
+			},
+			{ type: "response.completed", response: { id: "resp_1" } },
+		];
+		const sseBody = streamEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
 		const fetchSpy = vi.fn(
 			(_input, _init, _next) =>
-				new Response(JSON.stringify({ output: [{ type: "compaction", encrypted_content: "new_encrypted" }] }), {
+				new Response(sseBody, {
 					status: 200,
-					headers: { "Content-Type": "application/json" },
+					headers: { "Content-Type": "text/event-stream" },
 				}),
 		);
 		using _hook = hookFetch(fetchSpy);
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
 
-		await compact(preparation, model, "test-api-key");
+		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
+			remoteInstructions: "BASE INSTRUCTIONS",
+		});
 
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses/compact");
+		expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses");
+		const init = fetchSpy.mock.calls[0]?.[1];
+		expect(init?.method).toBe("POST");
+		const headers = new Headers(init?.headers);
+		expect(headers.get("accept")).toBe("text/event-stream");
+		expect(headers.get("content-type")).toBe("application/json");
+		expect(headers.get("authorization")).toBe("Bearer test-api-key");
+		expect(headers.get("openai-beta")).toBe("responses=experimental");
+		expect(headers.get("originator")).toBe("codex_cli_rs");
+		const requestBody = JSON.parse(String(init?.body)) as {
+			model: string;
+			instructions?: unknown;
+			stream: boolean;
+			store: boolean;
+			input: Array<Record<string, unknown>>;
+		};
+		expect(requestBody.model).toBe(model.id);
+		expect(requestBody.stream).toBe(true);
+		expect(requestBody.store).toBe(false);
+		expect(requestBody.instructions).toBeUndefined();
+		expect(requestBody.input[0]).toEqual({
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "BASE INSTRUCTIONS" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
+		expect(requestBody.input.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(requestBody.input.filter(item => item.type === "compaction_trigger")).toHaveLength(1);
+		expect(result.preserveData).toEqual({
+			openaiRemoteCompaction: {
+				provider: "openai-codex",
+				replacementHistory: [
+					{ type: "message", role: "user", content: [{ type: "input_text", text: "Turn 1" }] },
+					{ type: "compaction", encrypted_content: "new_encrypted" },
+				],
+				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
+			},
+		});
 	});
 
 	it("preserves codex assistant text signature metadata in remote compaction history", async () => {
@@ -1123,6 +1173,103 @@ describe("Large session fixture", () => {
 		expect(entries[result.firstKeptEntryIndex].type).toBe("message");
 		const role = (entries[result.firstKeptEntryIndex] as SessionMessageEntry).message.role;
 		expect(role === "user" || role === "assistant").toBe(true);
+	});
+});
+
+describe("small-window split-turn compaction", () => {
+	it("keeps the persisted summary and prefix on a 4K window through append and eviction", async () => {
+		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
+		const priorSummary =
+			"## Goal\nKeep the 4K session alive\n\n## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Earlier step";
+		session.appendMessage({ role: "user", content: "old-history-marker", timestamp: Date.now() });
+		session.appendMessage(createAssistantMessage("old reply"));
+		const keptId = session.appendMessage({
+			role: "user",
+			content: "kept-after-prior-summary",
+			timestamp: Date.now(),
+		});
+		session.appendCompaction(priorSummary, "short", keptId, 5_000);
+
+		// A long turn after the persisted compaction is split, so its prefix folds into the prior summary.
+		session.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: `prefix-start-marker ${"p".repeat(200_000)}` }],
+			timestamp: Date.now(),
+		});
+		for (let i = 0; i < 12; i++) {
+			session.appendMessage(createAssistantMessage(`prefix step ${i} alpha beta gamma`));
+		}
+
+		const settings = {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 40,
+			reserveTokens: 1_024,
+			remoteEnabled: false,
+		};
+		const preparation = prepareCompaction(session.getEntries(), settings);
+		expect(preparation).toBeDefined();
+		if (!preparation) throw new Error("Expected compaction preparation");
+		expect(preparation.isSplitTurn).toBe(true);
+		expect(preparation.messagesToSummarize).toHaveLength(0);
+		expect(preparation.turnPrefixMessages.length).toBeGreaterThan(0);
+		expect(preparation.previousSummary).toBe(priorSummary);
+
+		const requests: Array<{ context: Context; maxTokens?: number }> = [];
+		const reply =
+			"## Goal\nKeep the 4K session alive\n\n## Constraints & Preferences\n- User language: Korean\n\n## Progress\n- Folded the 4K prefix";
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			requests.push({ context: context as Context, maxTokens: (options as { maxTokens?: number })?.maxTokens });
+			return createAssistantMessage(reply);
+		});
+		const smallModel: Model = {
+			id: "mock-model",
+			name: "mock-model",
+			api: "mock",
+			provider: "mock",
+			baseUrl: "mock://",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 4_096,
+			maxTokens: 4_096,
+			maxTokensSource: "configured",
+		};
+
+		const result = await compact(preparation, smallModel, "test-key");
+
+		expect(requests).toHaveLength(1);
+		const { context, maxTokens } = requests[0];
+		const promptText = context.messages
+			.map(message => {
+				if (typeof message.content === "string") return message.content;
+				return message.content
+					.filter((block): block is { type: "text"; text: string } => block.type === "text")
+					.map(block => block.text)
+					.join("");
+			})
+			.join("");
+		expect(promptText).toContain("Keep the 4K session alive");
+		expect(promptText).toContain("- User language: Korean");
+		expect(promptText).toContain("prefix-start-marker");
+		expect(promptText).toContain("You MUST incorporate new messages");
+		expect(maxTokens).toBeGreaterThan(0);
+		expect(Math.ceil(promptText.length / 4) + (maxTokens ?? 0)).toBeLessThan(4_096);
+
+		const compactionId = session.appendCompaction(
+			result.summary,
+			result.shortSummary,
+			result.firstKeptEntryId,
+			result.tokensBefore,
+		);
+		const eviction = session.evictCompactedContent(result.firstKeptEntryId, compactionId);
+		expect(eviction.evictedEntries).toBeGreaterThan(0);
+
+		const loaded = session.buildSessionContext();
+		expect(loaded.messages[0]?.role).toBe("compactionSummary");
+		const active = JSON.stringify(loaded.messages);
+		expect(active).toContain("Folded the 4K prefix");
+		expect(active).not.toContain("prefix-start-marker");
+		expect(active).not.toContain("old-history-marker");
 	});
 });
 

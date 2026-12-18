@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Added
+
+- Skill autocomplete now works for `/skill:` tokens anywhere after whitespace in a prompt. Other slash commands remain start-only.
+
+### Changed
+
+- Bound cached line payloads by byte budgets and batch repeated width calculations during rendering.
+
+### Fixed
+
+- Preserve shell history when the terminal grows taller while the TUI is suspended or after it resumes.
+
+### Performance
+
+- Added an instance-local incremental block prefix cache to `Markdown` while streaming so completed top-level blocks separated by blank lines are frozen and reused across append-only updates, turning streaming markdown lexing, rendering, and wrapping from `O(message length)` per tick to `O(active tail block)` while remaining bit-for-bit identical to full renders (including viewport anchors, copy annotations, and retroactive reference link definitions).
+
+- Replaced the character-by-character scan in `stripTerminalEraseControls` with an `indexOf("\x1b")` / `indexOf("\x9b")` jump scan and memoized sanitized child rows per top-level `TUI` child by immutable string identity so unchanged transcript lines are not re-scanned on every streaming or keystroke frame.
+
+- Skip `String.prototype.normalize("NFC")` in `visibleWidthRaw()` when a string contains only ASCII code units (`<= 0x7f`, such as ANSI SGR/OSC/APC escape sequences and control characters), avoiding unnecessary Unicode normalization on ASCII terminal lines while preserving NFC width calculation for non-ASCII text.
+
+- Wired the Unix native `TtyWriter.pending()` byte counter into the TUI animation scheduler's backpressure probe so decorative 16ms/80ms animation ticks are suppressed while terminal output is congested instead of reading an always-zero `process.stdout.writableLength`.
+
 ## [0.22.5] - 2026-12-07
 
 ## [0.22.4] - 2026-12-04

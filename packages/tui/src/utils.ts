@@ -564,6 +564,18 @@ export function visibleWidths(lines: readonly string[]): number[] {
 	return recordTextHelper("text.visibleWidths", () => visibleWidthsNative(lines));
 }
 
+/** @internal Batch the scalar visibleWidth contract, including NFC and tab expansion. */
+export function emittedLineWidths(lines: readonly string[]): number[] {
+	if (lines.length < 2 || renderMetrics.enabled) return lines.map(visibleWidth);
+	if (lines.every(isPrintableAscii)) return lines.map(line => line.length);
+	const tabWidth = getCachedTabWidth();
+	const prepared = lines.map(line => {
+		const normalized = /[\x80-\uffff]/.test(line) ? normalizeForWidth(line) : line;
+		return normalized.includes("\t") ? normalized.replaceAll("\t", padding(tabWidth)) : normalized;
+	});
+	return nativeTuiUtils().visibleWidths(prepared, tabWidth);
+}
+
 const THAI_LAO_AM_REGEX = /[\u0e33\u0eb3]/;
 const THAI_LAO_AM_GLOBAL_REGEX = /[\u0e33\u0eb3]/g;
 const HANGUL_JAMO_REGEX = /[\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/;

@@ -294,6 +294,10 @@
 									]
 								}
 							},
+							"catalogFormat": {
+								"type": "string",
+								"const": "impact-relay"
+							},
 							"modelsDevProvider": {
 								"type": "string",
 								"minLength": 1
