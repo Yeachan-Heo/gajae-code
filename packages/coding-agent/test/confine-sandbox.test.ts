@@ -764,6 +764,10 @@ describe("--confine shell sandbox", () => {
 			expect(profile.indexOf('(allow network-outbound (remote ip "*:*"))')).toBeLessThan(
 				profile.indexOf('(deny network-outbound (remote ip "localhost:*"))'),
 			);
+			// An IPv4-mapped IPv6 address of this host is not `localhost` to Seatbelt.
+			expect(profile.indexOf('(allow network-outbound (remote ip "*:*"))')).toBeLessThan(
+				profile.indexOf('(deny network-outbound (remote tcp6 "*:*") (remote udp6 "*:*"))'),
+			);
 			expect(profile).toContain("AF_SYSTEM");
 			expect(profile).toContain("mDNSResponder");
 			expect(profile).not.toContain('(allow network-inbound (local ip "*:*"))');
@@ -800,7 +804,8 @@ describe("--confine shell sandbox", () => {
 				res.writeHead(200);
 				res.end("loopback-ok");
 			});
-			await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+			// Dual-stack, so an IPv4-mapped IPv6 connection to loopback reaches it too.
+			await new Promise<void>(resolve => server.listen(0, "::", resolve));
 			const address = server.address();
 			const port = typeof address === "object" && address ? address.port : 0;
 			return {
@@ -811,14 +816,16 @@ describe("--confine shell sandbox", () => {
 		};
 
 		it.skipIf(process.platform !== "darwin")(
-			"reaches a loopback server from the confined shell only in open mode",
+			"reaches a loopback server from the confined shell only in open mode, IPv4-mapped included",
 			async () => {
 				const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-network-probe-")));
 				const { port, close } = await startLoopbackServer();
 				try {
 					const probe = (mode: "none" | "internet" | "open" | undefined) => {
 						const command = sandboxedShellCommand(
-							`curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:${port}/`,
+							[`http://127.0.0.1:${port}/`, `http://[::ffff:127.0.0.1]:${port}/`]
+								.map(url => `curl -g -s -m 2 -o /dev/null -w '%{http_code}' '${url}'; echo`)
+								.join("; "),
 							root,
 							undefined,
 							mode,
@@ -828,9 +835,9 @@ describe("--confine shell sandbox", () => {
 							new Response(proc.stdout).text().then(resolve);
 						});
 					};
-					expect(await probe("none")).toBe("000");
-					expect(await probe("internet")).toBe("000");
-					expect(await probe("open")).toBe("200");
+					expect(await probe("none")).toBe("000\n000\n");
+					expect(await probe("internet")).toBe("000\n000\n");
+					expect(await probe("open")).toBe("200\n200\n");
 				} finally {
 					await close();
 					await fs.rm(root, { recursive: true, force: true });

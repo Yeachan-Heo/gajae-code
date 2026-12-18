@@ -183,17 +183,21 @@ const SYSTEM_READ_SUBPATHS = [
  * - `"none"`: no IP networking at all (no outbound, no inbound, no bind, no DNS
  *   socket). Unix sockets inside the session root and the private container stay
  *   allowed, as in every mode.
- * - `"internet"`: outbound IP to remote hosts and DNS resolution are allowed;
- *   loopback (including the host's own address, which Seatbelt's `localhost`
- *   keyword also matches) is denied, and nothing may listen (no inbound, no bind).
+ * - `"internet"`: outbound IPv4 to other hosts and DNS resolution are allowed;
+ *   this host is denied, through loopback or its own address (Seatbelt's
+ *   `localhost` matches both), and nothing may listen (no inbound, no bind).
+ *   IPv6 is denied: Seatbelt filters a remote address only as `localhost` or
+ *   `*`, and an IPv4-mapped IPv6 address of this host (`::ffff:127.0.0.1`) is not
+ *   `localhost` to it. Clients fall back to IPv4.
  * - `"open"`: unrestricted IP networking, matching a session with no network
  *   boundary at all (outbound, inbound, bind, and loopback all reachable).
  */
 export type ConfineNetworkMode = "none" | "internet" | "open";
 
 /**
- * Network rules per {@link ConfineNetworkMode}. `"internet"`'s loopback deny must
- * follow its outbound allow: later rules win. The AF_SYSTEM socket and the
+ * Network rules per {@link ConfineNetworkMode}. `"internet"`'s denies must follow
+ * its outbound allow: later rules win. It denies IPv6 by protocol (`tcp6`, `udp6`):
+ * `(remote ip6 ...)` would also match IPv4 here. The AF_SYSTEM socket and the
  * mDNSResponder unix socket are DNS-resolution plumbing, needed only where IP
  * networking itself is allowed.
  */
@@ -202,6 +206,7 @@ const NETWORK_MODE_RULES: Record<ConfineNetworkMode, readonly string[]> = {
 	internet: [
 		'(allow network-outbound (remote ip "*:*"))',
 		'(deny network-outbound (remote ip "localhost:*"))',
+		'(deny network-outbound (remote tcp6 "*:*") (remote udp6 "*:*"))',
 		"(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))",
 		'(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))',
 	],
