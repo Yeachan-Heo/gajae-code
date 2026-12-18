@@ -138,8 +138,11 @@ function resolveOpenAiCodexCompactEndpoint(baseUrl: string | undefined): string 
 	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : CODEX_BASE_URL;
 	const endpoint = new URL(rawBase);
 	const pathname = endpoint.pathname.replace(/\/+$/, "");
-	if (/\/codex\/responses$/.test(pathname)) return endpoint.toString();
-	endpoint.pathname = `${/\/codex(?:\/v\d+)?$/.test(pathname) ? pathname : `${pathname}/codex`}/responses`;
+	// Like the Codex transport, the route is built from the slash-stripped path, so a base that
+	// already names `/codex/responses/` still targets the canonical `/codex/responses`.
+	endpoint.pathname = /\/codex\/responses$/.test(pathname)
+		? pathname
+		: `${/\/codex(?:\/v\d+)?$/.test(pathname) ? pathname : `${pathname}/codex`}/responses`;
 	return endpoint.toString();
 }
 
