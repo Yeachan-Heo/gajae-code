@@ -20,6 +20,11 @@ import { SessionManager } from "../src/session/session-manager";
 import { HOST_STORE_KEY, type RecordingStorage } from "./fixtures/host-session-storage-module";
 
 const moduleFile = path.join(import.meta.dir, "fixtures", "host-session-storage-module.ts");
+const missingSnapshotModuleFile = path.join(
+	import.meta.dir,
+	"fixtures",
+	"host-session-storage-missing-snapshot-module.ts",
+);
 
 describe("lifecycle host with a host-supplied session store", () => {
 	let root: string;
@@ -288,5 +293,15 @@ describe("lifecycle host with a host-supplied session store", () => {
 		await expect(
 			openLifecycleSessionManager(request("session.create"), root, path.join(root, "agent")),
 		).rejects.toThrow();
+	});
+
+	it("rejects a host store without the required exact snapshot capability", async () => {
+		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = missingSnapshotModuleFile;
+		resetHostSessionStorageForTests();
+		await expect(
+			openLifecycleSessionManager(request("session.create"), root, path.join(root, "agent")),
+		).rejects.toThrow("Host session storage module");
+		const onDisk = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
+		expect(onDisk).toEqual([]);
 	});
 });

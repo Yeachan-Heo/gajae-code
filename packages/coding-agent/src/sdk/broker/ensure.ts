@@ -684,6 +684,23 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
+/** Host storage configuration a caller requires the reused broker to have been launched with. */
+export interface BrokerHostSessionStorageExpectation {
+	specifier?: string;
+	rejected: boolean;
+}
+
+function brokerMatchesHostStorageExpectation(
+	discovery: BrokerDiscovery,
+	expected: BrokerHostSessionStorageExpectation | undefined,
+): boolean {
+	if (!expected) return true;
+	if (expected.rejected)
+		return discovery.hostSessionStorageRejected === 1 || discovery.hostSessionStorageModule !== undefined;
+	if (expected.specifier === undefined) return true;
+	return discovery.hostSessionStorageModule === expected.specifier && discovery.hostSessionStorageRejected !== 1;
+}
+
 /**
  * A live incumbent stops being reusable once the runtime image it launches
  * internal processes with is provably gone. A broker outlives its own executable
@@ -694,9 +711,17 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
  * creation. Absent runtime evidence -- a record predating the field, or a
  * publisher that could not classify its own runtime at all -- and evidence this
  * caller merely cannot inspect both keep the incumbent reusable.
+ *
+ * A caller that configures host session storage must not reuse a broker published
+ * without that same configuration: the broker carries the setting process-locally
+ * and hands it to every session host it launches.
  */
-export async function isBrokerReusable(discovery: BrokerDiscovery | null): Promise<boolean> {
+export async function isBrokerReusable(
+	discovery: BrokerDiscovery | null,
+	expectedHostStorage?: BrokerHostSessionStorageExpectation,
+): Promise<boolean> {
 	if (!isBrokerGenerationCompatible(discovery)) return false;
+	if (!brokerMatchesHostStorageExpectation(discovery!, expectedHostStorage)) return false;
 	const runtime = discovery?.runtime;
 	return runtime === undefined || (await isSdkInternalRuntimeImagePresent(runtime));
 }
@@ -854,6 +879,19 @@ function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
 	if (trustedValues.size > 1)
 		throw new Error("Host session storage module configuration is ambiguous; refusing to start the SDK broker.");
 	return { specifier: [...trustedValues][0], rejected: false };
+}
+
+function brokerSpawnBaseEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const named = override ?? defaultBrokerLaunchEnvironment;
+	return sdkInternalEnvironment(
+		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
+		command.kind === "bun-source",
+	);
+}
+
+function hostSessionStorageExpectation(settings: EnsureBrokerSettings): BrokerHostSessionStorageExpectation {
+	const command = resolveSdkInternalSpawnCommand("broker-internal");
+	return hostSessionStorageModuleLaunchState(brokerSpawnBaseEnvironment(command, settings.env));
 }
 
 /** Drop a project-dotenv signal directory. Keep a trusted directory as the value that was accepted. */
@@ -1460,11 +1498,7 @@ export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDi
  * to it. A relative agent directory in it starts from this process's directory.
  */
 function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const named = override ?? defaultBrokerLaunchEnvironment;
-	const environment = sdkInternalEnvironment(
-		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
-		command.kind === "bun-source",
-	);
+	const environment = brokerSpawnBaseEnvironment(command, override);
 	// Master capability and owner-session markers are matched by the normalized
 	// identity-name set below, including differently-cased Windows environment keys.
 	// The broker outlives the TUI session that happened to start it. Never let
@@ -1644,9 +1678,10 @@ export async function reconcileBrokerGenerationForStartup(
 	settings: EnsureBrokerSettings,
 	deadline = Number.POSITIVE_INFINITY,
 ): Promise<BrokerDiscovery | undefined> {
+	const expectedHostStorage = hostSessionStorageExpectation(settings);
 	const current = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	if (!current) return undefined;
-	if (await isBrokerReusable(current)) return current;
+	if (await isBrokerReusable(current, expectedHostStorage)) return current;
 	await assertNoActiveRestart(settings.agentDir);
 	await retireUnusableBroker(current, settings, deadline);
 	// Legacy doctors can publish during shutdown without taking this fence.
@@ -1654,7 +1689,7 @@ export async function reconcileBrokerGenerationForStartup(
 	await assertNoActiveRestart(settings.agentDir);
 	await emitBrokerStartupTestSignal("retirement-finished");
 	const replacement = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
-	return replacement && (await isBrokerReusable(replacement)) ? replacement : undefined;
+	return replacement && (await isBrokerReusable(replacement, expectedHostStorage)) ? replacement : undefined;
 }
 function createFixtureLeaseFromChild(child: ChildProcess, terminate: () => Promise<void>): ExactFixtureBrokerLease {
 	let termination: Promise<void> | undefined;
@@ -1719,10 +1754,11 @@ async function ensureBrokerOnce(
 	)
 		throw new Error("broker_restart_in_progress");
 	if (initiator === "fixture-lease" && (priorOwner || existing)) throw fixtureLeaseUnavailable();
+	const expectedHostStorage = hostSessionStorageExpectation(settings);
 	if (priorOwner) {
 		// A retained cleanup failure fences every discovery record. Only a ready
 		// record bound to this exact child incarnation may be reused.
-		if (priorOwner.canReuse(existing) && (await isBrokerReusable(existing)))
+		if (priorOwner.canReuse(existing) && (await isBrokerReusable(existing, expectedHostStorage)))
 			return { kind: "prior-local-owner", discovery: existing!, owner: priorOwner };
 		await priorOwner.stop();
 		const discoveredAfterCleanup = await readBrokerDiscoveryBeforeDeadline(
@@ -1730,11 +1766,12 @@ async function ensureBrokerOnce(
 			settings.heartbeatTtlMs,
 			initialDiscoveryDeadline,
 		);
-		if (discoveredAfterCleanup && (await isBrokerReusable(discoveredAfterCleanup)))
+		if (discoveredAfterCleanup && (await isBrokerReusable(discoveredAfterCleanup, expectedHostStorage)))
 			return { kind: "external-discovery", discovery: discoveredAfterCleanup };
 		// Unusable-incumbent retirement is serialized under the spawn lock below.
 	} else if (existing) {
-		if (await isBrokerReusable(existing)) return { kind: "external-discovery", discovery: existing };
+		if (await isBrokerReusable(existing, expectedHostStorage))
+			return { kind: "external-discovery", discovery: existing };
 		// Unusable-incumbent retirement is serialized under the spawn lock below.
 	}
 
@@ -1760,7 +1797,7 @@ async function ensureBrokerOnce(
 		// that finished between our first read and the lock acquisition.
 		const observed = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 		const discoveredUnderLock =
-			observed && !(await isBrokerReusable(observed))
+			observed && !(await isBrokerReusable(observed, expectedHostStorage))
 				? await withBrokerStartupLock(
 						settings.agentDir,
 						fenceDeadline => reconcileBrokerGenerationForStartup(settings, fenceDeadline),
@@ -1859,7 +1896,7 @@ async function ensureBrokerOnce(
 					settings.heartbeatTtlMs,
 					deadline,
 				);
-				if (!discovered || !(await isBrokerReusable(discovered))) return undefined;
+				if (!discovered || !(await isBrokerReusable(discovered, expectedHostStorage))) return undefined;
 				if (
 					childIncarnation === undefined &&
 					realBrokerPid !== undefined &&
@@ -2011,7 +2048,7 @@ async function ensureBrokerOnce(
 						settings.heartbeatTtlMs,
 						recoveryDeadline,
 					);
-					if (incumbent && (await isBrokerReusable(incumbent))) {
+					if (incumbent && (await isBrokerReusable(incumbent, expectedHostStorage))) {
 						await owner.stop();
 						return { kind: "external-discovery", discovery: incumbent };
 					}
@@ -2125,8 +2162,9 @@ export function isBrokerAttachOnly(env: NodeJS.ProcessEnv = process.env): boolea
 }
 
 async function attachExistingBroker(settings: EnsureBrokerSettings): Promise<BrokerDiscovery> {
+	const expectedHostStorage = hostSessionStorageExpectation(settings);
 	const discovery = await readBrokerDiscovery(settings.agentDir, settings.heartbeatTtlMs);
-	if (discovery && (await isBrokerReusable(discovery))) return discovery;
+	if (discovery && (await isBrokerReusable(discovery, expectedHostStorage))) return discovery;
 	throw new SdkClientError(
 		"broker_unavailable",
 		`SDK broker is not running and ${SDK_BROKER_AUTOSTART_ENV}=0 forbids starting one.`,

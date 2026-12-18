@@ -15,6 +15,7 @@ import { FileLockAcquireError, withFileLock } from "../../config/file-lock";
 import type { ModelProfileErrorDetails } from "../../config/model-profile-contract";
 import { planLaunchWorktree } from "../../gjc-runtime/launch-worktree";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
+import { resolveConfiguredHostSessionStorageModule } from "../../session/host-session-storage";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionOwnerHolderSummary } from "../../session/session-ownership";
 import type {
@@ -4919,6 +4920,7 @@ export class Broker {
 			this.#transport = new BrokerTransport(this, token, this.settings.port);
 			const port = await this.#transport.start();
 			this.#throwIfStartupAborted();
+			const hostSessionStorage = resolveConfiguredHostSessionStorageModule();
 			this.discovery = {
 				version: 1,
 				protocolVersion: 3,
@@ -4935,6 +4937,11 @@ export class Broker {
 				// without it, standing in for one that predates it.
 				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				filtersSessionEnv: 1,
+				...(hostSessionStorage.kind === "trusted"
+					? { hostSessionStorageModule: hostSessionStorage.specifier }
+					: hostSessionStorage.kind === "unset"
+						? {}
+						: { hostSessionStorageRejected: 1 as const }),
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,

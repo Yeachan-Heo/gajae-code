@@ -9,11 +9,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
-import { setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
+import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { ensureBroker, isBrokerReusable, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
+import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
 import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
-import { HOST_SESSION_STORAGE_MODULE_ENV } from "../src/session/host-session-storage";
+import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { createSessionStorage } from "./fixtures/host-session-vault-module";
 
@@ -590,4 +592,72 @@ describe("broker session.resume with a host-supplied session store", () => {
 		);
 		expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
 	});
+});
+
+async function shutdownPublishedBroker(agentDir: string): Promise<void> {
+	const discovery = await readBrokerDiscovery(agentDir);
+	if (!discovery) return;
+	const client = await SdkClient.connect(discovery.url, discovery.token, { timeoutMs: 2_000 });
+	try {
+		await client.global("broker.shutdown", {});
+	} finally {
+		await client.close().catch(() => undefined);
+	}
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline) {
+		if (discovery.pid === process.pid) {
+			const current = await readBrokerDiscovery(agentDir);
+			if (!current || current.ownerId !== discovery.ownerId) return;
+		} else {
+			const observation = observeProcessIncarnation(discovery.pid);
+			if (
+				observation.status === "absent" ||
+				(observation.status === "present" && observation.incarnation !== discovery.incarnation)
+			)
+				return;
+		}
+		await Bun.sleep(20);
+	}
+	throw new Error(`Broker ${discovery.pid} did not exit after authenticated test cleanup.`);
+}
+
+describe("broker host session storage configuration reuse", () => {
+	it("replaces a compatible broker launched without the caller's configured module", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-reuse-"));
+		const agentDir = path.join(root, "agent");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const incumbent = new Broker({ agentDir });
+		try {
+			const old = await incumbent.start();
+			expect(old.hostSessionStorageModule).toBeUndefined();
+			expect(old.hostSessionStorageRejected).toBeUndefined();
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				[HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule,
+			};
+			delete env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const fresh = await ensureBroker({ agentDir, env });
+			expect(fresh.ownerId).not.toBe(old.ownerId);
+			expect(fresh.hostSessionStorageModule).toBe(vaultModule);
+			expect(fresh.hostSessionStorageRejected).toBeUndefined();
+			const reused = await ensureBroker({ agentDir, env });
+			expect(reused.ownerId).toBe(fresh.ownerId);
+			expect(reused.pid).toBe(fresh.pid);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
+			expect(await isBrokerReusable(fresh, { specifier: `${vaultModule}.other`, rejected: false })).toBe(false);
+			expect(await isBrokerReusable(old, { rejected: true })).toBe(false);
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
 });

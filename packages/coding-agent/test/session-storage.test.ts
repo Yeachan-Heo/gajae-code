@@ -5180,6 +5180,67 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		}
 	});
 
+	it("recovers when transcript quarantine replay is interrupted between rename and unlink", async () => {
+		for (const withSuccessor of [false, true]) {
+			const name = `exchange-replay-interrupt-${withSuccessor ? "successor" : "free"}`;
+			const transcriptPath = await createTranscript(name);
+			const plannedTranscriptPath = path.join(tempDir, `.gjc-delete-${name}-transcript`);
+			const plannedArtifactsPath = path.join(tempDir, `.gjc-delete-${name}-artifacts`);
+			const transcriptIdentity = verifiedIdentity(transcriptPath);
+			await fsp.rename(transcriptPath, plannedTranscriptPath);
+			if (withSuccessor) await fsp.writeFile(transcriptPath, "live successor", { mode: 0o600 });
+			else await fsp.writeFile(transcriptPath, "", { mode: 0o600 });
+			let interrupted = false;
+			const actualDirect = native.exactUnlinkDirect;
+			const direct = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((file, identity) => {
+				const quarantineName = (identity as { quarantineName?: string }).quarantineName;
+				if (!interrupted && file === plannedTranscriptPath && quarantineName) {
+					interrupted = true;
+					fs.renameSync(file, path.join(path.dirname(file), quarantineName));
+					return { ok: false, code: "io_error" } as ReturnType<typeof actualDirect>;
+				}
+				return actualDirect(file, identity);
+			});
+			const target: VerifiedSessionDeleteTarget = {
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity,
+				plannedArtifactsPath,
+				plannedTranscriptPath,
+				artifactsRemoved: true,
+			};
+			try {
+				const first = await storage.deleteSessionVerified(target);
+				expect(interrupted).toBe(true);
+				expect(first.kind).toBe("cleanup_pending");
+				if (first.kind === "cleanup_pending" && first.phase !== "transcript") throw new Error("unreachable");
+				const second = await storage.deleteSessionVerified({
+					...target,
+					...(first.kind === "cleanup_pending" && first.retainedSuccessorPath
+						? { retainedTranscriptSuccessorPath: first.retainedSuccessorPath }
+						: {}),
+				});
+				if (withSuccessor) {
+					expect(second.kind).toBe("cleanup_pending");
+					expect(await fsp.readFile(transcriptPath, "utf8")).toBe("live successor");
+					expect(await fsp.stat(plannedTranscriptPath).catch(() => null)).toBeNull();
+					expect(await fsp.stat(`${plannedTranscriptPath}.removing`).catch(() => null)).toBeNull();
+				} else {
+					expect(second).toEqual({ kind: "deleted" });
+				}
+				const entries = await fsp.readdir(tempDir);
+				for (const entry of entries.filter(candidate => candidate.includes(name))) {
+					const content = await fsp.readFile(path.join(tempDir, entry), "utf8").catch(() => "");
+					expect(content).not.toContain('"type":"session"');
+				}
+			} finally {
+				direct.mockRestore();
+			}
+		}
+	});
+
 	it("preserves a possible successor while completing exchange-crash detached payload cleanup", async () => {
 		const transcriptPath = await createTranscript("exchange-crash-successor");
 		const plannedTranscriptPath = path.join(tempDir, ".gjc-delete-exchange-crash-successor-transcript");

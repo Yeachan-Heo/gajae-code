@@ -1,3 +1,4 @@
+import type { HostSessionStorage } from "../../src/session/host-session-storage";
 import {
 	MemorySessionStorage,
 	type SessionStorageBufferedWriter,
@@ -49,7 +50,7 @@ export class RecordingStorage extends MemorySessionStorage {
 
 export const HOST_STORE_KEY = Symbol.for("gjc.test.hostSessionStorage");
 
-export function createSessionStorage(): RecordingStorage {
+export function createSessionStorage(): HostSessionStorage {
 	const holder = globalThis as unknown as Record<symbol, RecordingStorage | undefined>;
 	holder[HOST_STORE_KEY] ??= new RecordingStorage();
 	return holder[HOST_STORE_KEY];

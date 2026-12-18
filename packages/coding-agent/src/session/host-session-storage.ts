@@ -7,19 +7,33 @@
  * the session host imports that module and uses the {@link SessionStorage} it builds for every
  * transcript it creates or resumes, so the host can, for example, seal transcripts at rest.
  *
- * The module exports `createSessionStorage` (or a default export), a function returning a
- * `SessionStorage` or a promise of one. A configured module that cannot be loaded, or that
- * returns something that is not a `SessionStorage`, is an error: the host never falls back to
- * plaintext file storage when a store was asked for.
+ * The module exports `createSessionStorage` (or a default export), a {@link HostSessionStorageFactory}
+ * returning a {@link HostSessionStorage} or a promise of one. A configured module that cannot be
+ * loaded, or that returns something that is not a `HostSessionStorage`, is an error: the host never
+ * falls back to plaintext file storage when a store was asked for.
  */
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
+import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import type { SessionStorage } from "./session-storage";
 
 export const HOST_SESSION_STORAGE_MODULE_ENV = "GJC_SESSION_STORAGE_MODULE";
+
+/**
+ * Host-supplied session store contract. `SessionStorageReader.readSnapshotSync` is optional for
+ * general readers, but host stores are used for broker admission, resume inspection, offline
+ * session metadata and verified deletion, all of which bind to exact descriptor snapshots. The
+ * host-storage module factory must therefore return a store that implements it.
+ */
+export interface HostSessionStorage extends SessionStorage {
+	readSnapshotSync(path: string): SessionStorageSnapshot;
+}
+
+/** Factory exported by a host session storage module as `createSessionStorage` or its default. */
+export type HostSessionStorageFactory = () => HostSessionStorage | Promise<HostSessionStorage>;
 
 const REQUIRED_METHODS = [
 	"ensureDirSync",
@@ -29,9 +43,9 @@ const REQUIRED_METHODS = [
 	"existsSync",
 	"statSync",
 	"readSnapshotSync",
-] as const;
+] as const satisfies readonly (keyof HostSessionStorage)[];
 
-const cache = new Map<string, Promise<SessionStorage>>();
+const cache = new Map<string, Promise<HostSessionStorage>>();
 
 /** Test-only: drop built store instances so each test process can isolate its fixture. */
 export function resetHostSessionStorageForTests(): void {
@@ -114,14 +128,14 @@ export function isValidHostSessionStorageModuleSpecifier(specifier: unknown): sp
 	}
 }
 
-function assertSessionStorage(value: unknown, specifier: string): SessionStorage {
+function assertHostSessionStorage(value: unknown, specifier: string): HostSessionStorage {
 	if (typeof value !== "object" || value === null)
-		throw new Error(`Host session storage module ${specifier} did not return a SessionStorage.`);
+		throw new Error(`Host session storage module ${specifier} did not return a HostSessionStorage.`);
 	for (const method of REQUIRED_METHODS) {
 		if (typeof (value as Record<string, unknown>)[method] !== "function")
 			throw new Error(`Host session storage module ${specifier} returned a store without ${method}().`);
 	}
-	return value as SessionStorage;
+	return value as HostSessionStorage;
 }
 
 /**
@@ -146,7 +160,7 @@ export function resolveConfiguredHostSessionStorageModule(): HostStorageModuleRe
 	return resolveHostSessionStorageModule(brokerLaunchEnvironment ?? process.env);
 }
 
-function loadHostSessionStorageSpecifier(specifier: string): Promise<SessionStorage> {
+function loadHostSessionStorageSpecifier(specifier: string): Promise<HostSessionStorage> {
 	let pending = cache.get(specifier);
 	if (!pending) {
 		pending = (async () => {
@@ -157,7 +171,7 @@ function loadHostSessionStorageSpecifier(specifier: string): Promise<SessionStor
 			const factory = loaded.createSessionStorage ?? loaded.default;
 			if (typeof factory !== "function")
 				throw new Error(`Host session storage module ${specifier} must export createSessionStorage().`);
-			return assertSessionStorage(await factory(), specifier);
+			return assertHostSessionStorage(await (factory as HostSessionStorageFactory)(), specifier);
 		})();
 		cache.set(specifier, pending);
 		pending.catch(() => cache.delete(specifier));
@@ -179,7 +193,7 @@ export interface LoadHostSessionStorageOptions {
 export function loadHostSessionStorage(
 	env?: Record<string, string | undefined>,
 	options: LoadHostSessionStorageOptions = {},
-): Promise<SessionStorage> | undefined {
+): Promise<HostSessionStorage> | undefined {
 	if (options.brokerVerifiedModule !== undefined) {
 		if (!isValidHostSessionStorageModuleSpecifier(options.brokerVerifiedModule))
 			return Promise.reject(
