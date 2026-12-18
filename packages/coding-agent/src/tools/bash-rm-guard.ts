@@ -2411,7 +2411,8 @@ function unverifiedExecutableAlias(identity: ExecutableIdentity, args: Word[], s
 
 /** A command word with an unquoted glob is expanded by the shell before dispatch. */
 function commandWordGlobbed(word: Word | undefined, state: State, ctx: Context): boolean {
-	return word ? expandWord(word, state, ctx).some(expansion => expansion.globbed) : false;
+	// The shell test command `[` has no closing bracket and cannot form a glob class.
+	return word ? expandWord(word, state, ctx).some(expansion => expansion.globbed && expansion.text !== "[") : false;
 }
 
 function refusal(problem: string): string {

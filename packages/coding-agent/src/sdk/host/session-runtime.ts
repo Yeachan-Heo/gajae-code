@@ -40,6 +40,7 @@ import { normalizeGoal } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import { clearContextForCommand } from "../../session/context-clear";
+import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
 	boundTerminalRetentionState,
@@ -7210,6 +7211,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (invocations.length === 0 && streamConnections.length === 0) return;
 		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
 		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
+		if (
+			(event.type === "message_start" || event.type === "message_end") &&
+			event.message.role === "custom" &&
+			event.message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE
+		) {
+			return;
+		}
 		if (event.type === "notice") {
 			if (event.source !== "awaited-jobs-wait" && event.source !== "awaited-jobs-resume") return;
 			for (const invocation of invocations) {
