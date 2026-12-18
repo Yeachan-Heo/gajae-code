@@ -547,4 +547,51 @@ describe("report body message class", () => {
 		const rendered = /- Normalized message class:\n\n```\n([^`]*)\n```/.exec(h.output.join(""))?.[1];
 		expect(rendered).toBe(message);
 	});
+
+	it("redacts opaque credential continuations when constructing a report body", async () => {
+		const secret = "opaque-report-continuation";
+		const message = `boom\npassword: "unterminated\n${secret}`;
+		const stack = "    at keptFrame (app.ts:3:1)";
+		const fingerprint = computeCrashFingerprint({ name: "Error", message, stack });
+		const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));
+		const paths: CrashStatePaths = {
+			index: path.join(dir, "gjc-crash-index.json"),
+			events: path.join(dir, "gjc-crash-events.jsonl"),
+			crashLog: path.join(dir, "gjc-crash.log"),
+		};
+		appendCrashEvent(
+			{
+				kind: "occurrence",
+				fingerprint: fingerprint.fingerprint,
+				fpv: fingerprint.version,
+				recordId: RECORD_ID,
+				at: NOW - 1000,
+				errorName: "Error",
+				messageClass: fingerprint.messageClass,
+			},
+			paths.events,
+		);
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: boom\n` +
+				`password: "unterminated\n${secret}\n${stack}\n` +
+				`${formatCrashRecordMarker(fingerprint.fingerprint, fingerprint.version, RECORD_ID)}\n\n`,
+		);
+		const h: Harness = { paths, snapshotDir: dir, output: [], ghCalls: [] };
+		const outcome = await runCrashReportFlow({
+			io: scriptedIo(h, { selects: [0, 0], confirms: [false], inputs: ["", "", "", "", ""] }),
+			paths,
+			snapshotDir: dir,
+			runGh: gh(h, {}),
+			interactive: true,
+			environment: ENVIRONMENT,
+			now: () => new Date(NOW),
+		});
+		expect(outcome.status).toBe("cancelled");
+		const rendered = h.output.join("");
+		expect(rendered).not.toContain("unterminated");
+		expect(rendered).not.toContain(secret);
+		expect(rendered).toContain('password: "«redacted»');
+		expect(rendered).toContain("keptFrame");
+	});
 });

@@ -21,15 +21,46 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 	});
 
-	it("keeps unterminated quoted values line-bounded alongside colon fields", () => {
-		const input = 'database: postgresql+asyncpg://host/db\npassword="secret\nstack "frame"\nafter=keep';
+	it("keeps recognized diagnostic boundaries after unterminated quoted values", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
-			expect(redact(input)).toBe(
-				'database: postgresql+asyncpg://host/db\npassword="«redacted»\nstack "frame"\nafter=keep',
-			);
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					"database: postgresql+asyncpg://host/db",
+					'password="secret',
+					'stack "frame"',
+					"after=keep",
+				].join(newline);
+				expect(redact(input)).toBe(
+					["database: postgresql+asyncpg://host/db", 'password="«redacted»', 'stack "frame"', "after=keep"].join(
+						newline,
+					),
+				);
+			}
 			expect(redact('token: "prefix\n  continuation-secret\nend"')).toBe(
 				'token: "«redacted»\n«redacted»\n«redacted»"',
 			);
+		}
+	});
+
+	it("conservatively masks opaque unindented continuations after unterminated quotes", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					"Error: boom",
+					'password: "unterminated',
+					"opaque-secret-value",
+					"    at keptFrame (app.ts:3:1)",
+				].join(newline);
+				const redacted = redact(input);
+				expect(redacted).not.toContain("unterminated");
+				expect(redacted).not.toContain("opaque-secret-value");
+				expect(redacted.split(/\r?\n/)).toEqual([
+					"Error: boom",
+					'password: "«redacted»',
+					"«redacted»",
+					"    at keptFrame (app.ts:3:1)",
+				]);
+			}
 		}
 	});
 
@@ -56,6 +87,12 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 			);
 			expect(redact("token: `prefix\ncontinuation-secret\nend`\nsafe=keep")).toBe(
 				"token: `«redacted»\n«redacted»\n«redacted»`\nsafe=keep",
+			);
+			expect(redact('password="first\npart=inside\nlast"\nafter=keep')).toBe(
+				'password="«redacted»\n«redacted»\n«redacted»"\nafter=keep',
+			);
+			expect(redact('password="first\r\nsecond"\r\nafter=keep')).toBe(
+				'password="«redacted»\r\n«redacted»"\r\nafter=keep',
 			);
 		}
 	});
@@ -144,6 +181,9 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(redactCrashSecretsV1("pwd=secret123")).toBe("pwd=«redacted»");
 		expect(redactCrashSecretsV1("userPw=secret123")).toBe("userPw=secret123");
 		expect(redactCrashSecretsV1("userPwd=secret123")).toBe("userPwd=«redacted»");
+		expect(redactCrashSecretsV1('password: "unterminated\nopaque-secret-value')).toBe(
+			'password: "«redacted»\nopaque-secret-value',
+		);
 		expect(redactCrashSecrets("pw=secret123")).toBe("pw=«redacted»");
 		expect(redactCrashSecrets("userPw=secret123")).toBe("userPw=«redacted»");
 	});

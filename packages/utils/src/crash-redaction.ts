@@ -574,30 +574,57 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
+const MULTILINE_QUOTED_ASSIGNMENT_BOUNDARY_PATTERN =
+	/^[+-]?(?:[A-Za-z_][A-Za-z0-9_.-]*|"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')\s*[=:]\s*\S/;
+const MULTILINE_QUOTED_STACK_FRAME_PATTERN = /^[+-]?\s*at\s+/;
+const MULTILINE_QUOTED_STACK_QUOTED_FRAME_PATTERN = /^[+-]?[A-Za-z][A-Za-z0-9_.-]*\s+["'`][^"'`\r\n]*["'`]\s*$/;
+
+/** Whether a continuation line is a recognized subsequent diagnostic boundary. */
+function isMultilineQuotedContinuationBoundary(line: string): boolean {
+	return (
+		MULTILINE_QUOTED_ASSIGNMENT_BOUNDARY_PATTERN.test(line) ||
+		MULTILINE_QUOTED_STACK_FRAME_PATTERN.test(line) ||
+		MULTILINE_QUOTED_STACK_QUOTED_FRAME_PATTERN.test(line)
+	);
+}
+
 /**
- * Whether a quoted value spanning lines is masked. A closed quote followed by a value
- * boundary masks the whole value; an unterminated quote stays line-bounded unless the
- * continuation is indented (or closes the quote at end of line after an indented line).
+ * Find where a quoted credential value ends. A closed quote followed by a value
+ * boundary ends the value; otherwise every continuation line is treated as part
+ * of the ambiguous value until a recognized diagnostic boundary, including
+ * opaque unindented lines after an unterminated quote.
  */
-function isFoldedMultilineQuotedValue(text: string, value: string, closingQuote: number): boolean {
-	const afterClosingQuote = text.slice(closingQuote + 1);
-	if (closingQuote < text.length && CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(afterClosingQuote)) {
-		return true;
-	}
-	const continuationLines = value.split(/\r?\n/).slice(1);
-	const closingQuoteEndsLine = /^(?:\r?\n|$)/.test(afterClosingQuote);
-	let hasIndentedContinuation = false;
-	for (let i = 0; i < continuationLines.length; i++) {
-		const line = continuationLines[i]!;
-		if (line.length === 0) continue;
-		if (line[0] === " " || line[0] === "\t") {
-			hasIndentedContinuation = true;
+function findMultilineQuotedValueEnd(text: string, start: number, quote: string): number {
+	let diagnosticStart: number | undefined;
+	for (let index = start; index < text.length; index++) {
+		if (text[index] === "\\") {
+			index++;
 			continue;
 		}
-		if (i === continuationLines.length - 1 && closingQuoteEndsLine) continue;
-		return false;
+		if (text[index] === quote) {
+			// A closed value can itself contain assignment-shaped lines. Only use
+			// the diagnostic boundary when the quote belongs to the next field.
+			if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1))) return index;
+			if (diagnosticStart !== undefined) return diagnosticStart;
+		}
+		if (text[index] !== "\n" || diagnosticStart !== undefined) continue;
+		const next = text.indexOf("\n", index + 1);
+		if (isMultilineQuotedContinuationBoundary(text.slice(index + 1, next < 0 ? text.length : next))) {
+			diagnosticStart = text[index - 1] === "\r" ? index - 1 : index;
+		}
 	}
-	return hasIndentedContinuation;
+	return diagnosticStart ?? text.length;
+}
+
+/** Mask each logical line of an ambiguous multiline value, preserving LF/CRLF endings. */
+function redactMultilineQuotedValueLines(value: string): string {
+	const lines = value.split("\n");
+	let output = "";
+	for (let index = 0; index < lines.length; index++) {
+		if (index > 0) output += "\n";
+		output += lines[index]!.endsWith("\r") ? "«redacted»\r" : "«redacted»";
+	}
+	return output;
 }
 
 /** Scan credential values independently in each projected side before line-bounded rules. */
@@ -608,23 +635,11 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 		let copied = 0;
 		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 			const start = pattern.lastIndex;
-			const quote = match[2];
-			let end = start;
-			for (; end < text.length; end++) {
-				if (text[end] === "\\") {
-					end++;
-					continue;
-				}
-				if (text[end] === quote) break;
-			}
+			const quote = match[2]!;
+			const end = findMultilineQuotedValueEnd(text, start, quote);
 			const value = text.slice(start, end);
-			if (value.includes("\n") && isFoldedMultilineQuotedValue(text, value, end)) {
-				output +=
-					text.slice(copied, start) +
-					value
-						.split("\n")
-						.map(() => "«redacted»")
-						.join("\n");
+			if (value.includes("\n")) {
+				output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
 				copied = end;
 			}
 			pattern.lastIndex = Math.min(end + 1, text.length);
