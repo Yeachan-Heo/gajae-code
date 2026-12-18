@@ -84,6 +84,7 @@ import {
 import {
 	isIntentPseudoToolName,
 	isMissingToolName,
+	offeredToolIdentityNames,
 	repairAssistantMessageIntentPseudoToolCalls,
 	repairIntentPseudoToolCallList,
 } from "../utils/intent-pseudo-call";
@@ -977,17 +978,29 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				return output.content.indexOf(block);
 			};
 			type BlockEvent = Extract<AssistantMessageEvent, { contentIndex: number }>;
-			let deferredBlockEvents: Array<{ event: BlockEvent; block: AssistantMessage["content"][number] }> | undefined;
+			// Only repairable/disposition-uncertain blocks defer their events until
+			// end-of-stream repair decides the final call list and content indices.
+			// Ordinary structured tool calls keep streaming live.
+			const deferredBlockEvents = new Map<
+				AssistantMessage["content"][number],
+				Array<{ event: BlockEvent; block: AssistantMessage["content"][number] }>
+			>();
+			const deferredBlocks = new Set<AssistantMessage["content"][number]>();
+			let sawPotentiallyRepairableToolCall = false;
+			let dsmlReconciliationActive = false;
+			const deferBlockEvents = (block: AssistantMessage["content"][number] | undefined): void => {
+				if (block) deferredBlocks.add(block);
+			};
 			const publishBlockEvent = (event: BlockEvent): void => {
 				const block = output.content[event.contentIndex];
-				// Tool-call events are buffered until end-of-stream repair decides each
-				// call's disposition, so dropped pseudo-calls never leak phantom events
-				// and retained calls carry their final content index.
-				if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
-					deferredBlockEvents ??= [];
-				}
-				if (deferredBlockEvents && block) deferredBlockEvents.push({ event, block });
-				else stream.push(event);
+				if (block && deferredBlocks.has(block)) {
+					let events = deferredBlockEvents.get(block);
+					if (!events) {
+						events = [];
+						deferredBlockEvents.set(block, events);
+					}
+					events.push({ event, block });
+				} else stream.push(event);
 			};
 			const finishCurrentBlock = (block: AssistantMessage["content"][number] | undefined): void => {
 				if (!block) return;
@@ -1013,6 +1026,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					finishCurrentBlock(currentBlock);
 					currentBlock = { type: "text", text: "" };
 					message.content.push(currentBlock);
+					if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) deferBlockEvents(currentBlock);
 					publishBlockEvent({ type: "text_start", contentIndex: blockIndex(currentBlock), partial: message });
 				}
 				currentBlock.text += text;
@@ -1031,6 +1045,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					finishCurrentBlock(currentBlock);
 					currentBlock = { type: "thinking", thinking: "", thinkingSignature: signature };
 					message.content.push(currentBlock);
+					if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) deferBlockEvents(currentBlock);
 					publishBlockEvent({
 						type: "thinking_start",
 						contentIndex: blockIndex(currentBlock),
@@ -1298,6 +1313,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				/deepseek/i.test(model.id) && !stripDeepseekChatTemplateTokens
 					? new DsmlToolCallHealer(`dsml_${randomUUID().replace(/-/g, "").slice(0, 24)}`, checkMalformedVenice)
 					: undefined;
+			// DSML reconciliation can insert recovered calls before structured calls,
+			// shifting their content indices; those events must wait for the final
+			// message layout.
+			dsmlReconciliationActive = dsmlHealer !== undefined;
 			// Structured calls can follow leaked markup, so reconcile recovered calls
 			// only after the entire response has arrived.
 			// Each recovered call remembers how many structured calls preceded it, so
@@ -1332,6 +1351,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				const beforeIndex = before ? output.content.indexOf(before) : -1;
 				if (beforeIndex >= 0) output.content.splice(beforeIndex, 0, block);
 				else output.content.push(block);
+				if (isMissingToolName(call.name)) {
+					sawPotentiallyRepairableToolCall = true;
+					deferBlockEvents(block);
+				} else if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) {
+					deferBlockEvents(block);
+				}
 				publishBlockEvent({ type: "toolcall_start", contentIndex: blockIndex(block), partial: output });
 				publishBlockEvent({
 					type: "toolcall_delta",
@@ -1353,7 +1378,6 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				for (const call of dsmlHealer?.drainCompleted() ?? []) {
 					// A later structured call may be the same call. Hold only the
 					// unresolved suffix so published content indices never change.
-					deferredBlockEvents ??= [];
 					recoveredCalls.push({ call, structuredBefore });
 				}
 			};
@@ -1527,6 +1551,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 										if (currentBlock?.type === "toolCall") block = currentBlock;
 										else if (lastToolBlock && "partialArgs" in lastToolBlock) block = lastToolBlock;
 									}
+									let created = false;
 									if (!block) {
 										// A text/thinking block is complete once a tool call frame begins.
 										if (currentBlock && currentBlock.type !== "toolCall") finishCurrentBlock(currentBlock);
@@ -1540,11 +1565,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 										output.content.push(block);
 										lastToolBlock = block;
 										currentBlock = block;
-										publishBlockEvent({
-											type: "toolcall_start",
-											contentIndex: blockIndex(block),
-											partial: output,
-										});
+										created = true;
 									} else if (currentBlock !== block) {
 										if (currentBlock && currentBlock.type !== "toolCall") finishCurrentBlock(currentBlock);
 										currentBlock = block;
@@ -1577,6 +1598,19 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 										delta = toolCall.function.arguments;
 										block.partialArgs += toolCall.function.arguments;
 										block.arguments = parseStreamingJson(block.partialArgs);
+									}
+									if (created) {
+										if (isMissingToolName(block.name)) {
+											sawPotentiallyRepairableToolCall = true;
+											deferBlockEvents(block);
+										} else if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) {
+											deferBlockEvents(block);
+										}
+										publishBlockEvent({
+											type: "toolcall_start",
+											contentIndex: blockIndex(block),
+											partial: output,
+										});
 									}
 									publishBlockEvent({
 										type: "toolcall_delta",
@@ -1699,15 +1733,26 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			}
 
 			// Finalize real structured calls before repair; pseudo calls stay open so a
-			// dropped `_i` block never receives a toolcall_end event.
+			// dropped `_i` block never receives a toolcall_end event, but capture their
+			// raw unsafe Unicode evidence before repair transfers parsed arguments.
 			for (const block of [...output.content]) {
-				if (block.type === "toolCall" && !isMissingToolName(block.name)) finishCurrentBlock(block);
+				if (block.type !== "toolCall") continue;
+				if (!isMissingToolName(block.name)) {
+					finishCurrentBlock(block);
+					continue;
+				}
+				const partial = (block as { partialArgs?: string }).partialArgs;
+				if (partial !== undefined) captureUnicodeEscapeEvidence(block, partial);
 			}
 
-			const repairTools = (context.tools ?? []).filter(
-				tool => submittedToolNames.size > 0 && submittedToolNames.has(tool.name),
-			);
-			const repairOfferedNames = new Set(repairTools.map(tool => tool.name));
+			const repairTools = (context.tools ?? []).filter(tool => {
+				if (submittedToolNames.size === 0) return false;
+				return (
+					submittedToolNames.has(tool.name) ||
+					(tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName))
+				);
+			});
+			const repairOfferedNames = offeredToolIdentityNames(repairTools);
 			// DeepSeek can emit `_i` as a standalone tool call (or split a real
 			// call's arguments onto it). Repair it before dispatch or content
 			// reconciliation can treat it as a real tool.
@@ -1742,6 +1787,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 							arguments: args,
 							incompleteArguments: entry.call.incomplete,
 							incompleteArgumentsReason: entry.call.incomplete ? ("malformed" as const) : undefined,
+							...(entry.call.escapedNonAsciiArguments ? { escapedNonAsciiArguments: true } : {}),
+							...(entry.call.escapedUnicodeArgumentEvidence
+								? { escapedUnicodeArgumentEvidence: entry.call.escapedUnicodeArgumentEvidence }
+								: {}),
 						},
 					};
 				});
@@ -1759,6 +1808,15 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 							name: call.name,
 							arguments: JSON.stringify(call.arguments),
 							...(call.incompleteArguments ? { incomplete: true } : {}),
+							...(call.escapedNonAsciiArguments || entry.call.escapedNonAsciiArguments
+								? { escapedNonAsciiArguments: true }
+								: {}),
+							...((call.escapedUnicodeArgumentEvidence ?? entry.call.escapedUnicodeArgumentEvidence)
+								? {
+										escapedUnicodeArgumentEvidence:
+											call.escapedUnicodeArgumentEvidence ?? entry.call.escapedUnicodeArgumentEvidence,
+									}
+								: {}),
 						} satisfies HealedToolCall,
 						structuredBefore: entry.structuredBefore,
 					}))
@@ -1822,9 +1880,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (block.type === "toolCall") finishCurrentBlock(block);
 			}
 			finishCurrentBlock(currentBlock);
-			if (deferredBlockEvents) {
+			if (deferredBlockEvents.size > 0) {
 				const finalIndices = new Map(output.content.map((block, index) => [block, index] as const));
-				const orderedEvents = deferredBlockEvents
+				const orderedEvents = [...deferredBlockEvents.values()]
+					.flat()
 					.flatMap(({ event, block }) => {
 						const contentIndex = finalIndices.get(block);
 						return contentIndex === undefined ? [] : [{ ...event, contentIndex }];

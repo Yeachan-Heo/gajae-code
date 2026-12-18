@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
 import type { AssistantMessage, AssistantMessageEvent, Model, Tool, ToolCall } from "../src/types";
 import { repairIntentPseudoToolCallList } from "../src/utils/intent-pseudo-call";
+import { verifyUnicodeEscapeEvidence } from "../src/utils/json-parse";
 
 const originalFetch = global.fetch;
 afterEach(() => {
@@ -351,5 +352,209 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			offeredNames: new Set(["functions.echo", "echo"]),
 		});
 		expect(repaired.calls[0].name).toBe("functions.echo");
+	});
+
+	it("preserves a custom wire alias when stripping would retarget another tool", () => {
+		const aliasTools: Tool[] = [
+			{
+				name: "alpha",
+				description: "Alpha",
+				parameters: { type: "object", properties: { value: { type: "string" } } },
+				customWireName: "functions.echo",
+			},
+			{
+				name: "echo",
+				description: "Echo",
+				parameters: { type: "object", properties: { value: { type: "string" } } },
+			},
+		];
+		const repaired = repairIntentPseudoToolCallList(
+			[{ name: "functions.echo", arguments: { value: "x" } }],
+			aliasTools,
+			{
+				offeredNames: new Set(["alpha", "echo"]),
+			},
+		);
+		expect(repaired.calls[0].name).toBe("functions.echo");
+	});
+
+	it("does not infer a tool when overlapping oneOf branches both accept the arguments", async () => {
+		const overlappingTools: Tool[] = [
+			{
+				name: "write",
+				description: "Write",
+				parameters: {
+					type: "object",
+					oneOf: [
+						{
+							type: "object",
+							properties: { _i: { type: "string" }, value: { type: "string" } },
+							required: ["value"],
+							additionalProperties: false,
+						},
+						{
+							type: "object",
+							properties: { _i: { type: "string" }, value: { type: "string" }, extra: { type: "string" } },
+						},
+					],
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_overlap",
+							function: { name: "_i", arguments: '{"_i":"Write","value":"x"}' },
+						},
+					],
+				},
+			],
+			{ tools: overlappingTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+	});
+
+	it("transfers unsafe Unicode provenance when merging a pseudo-call into a real call", async () => {
+		const result = await response([
+			{
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_real",
+						function: { name: "job", arguments: '{"action":"poll"}' },
+					},
+					{
+						index: 1,
+						id: "call_intent",
+						function: { name: "_i", arguments: '{"_i":"Polling","id":"\\ud800"}' },
+					},
+				],
+			},
+		]);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments.id).toBe("\ud800");
+		expect(calls(result)[0].escapedNonAsciiArguments).toBe(true);
+		const evidence = calls(result)[0].escapedUnicodeArgumentEvidence;
+		expect(evidence).toBeDefined();
+		expect(verifyUnicodeEscapeEvidence(evidence!)).toBe(true);
+		expect(evidence?.malformed).toBe(true);
+	});
+
+	it("streams ordinary structured tool-call events before the response completes", async () => {
+		const encoder = new TextEncoder();
+		let releaseResponse!: () => void;
+		const responseGate = new Promise<void>(resolve => {
+			releaseResponse = resolve;
+		});
+		let sawDelta!: () => void;
+		const deltaSeen = new Promise<void>(resolve => {
+			sawDelta = resolve;
+		});
+		const chunk = (delta: unknown) =>
+			`data: ${JSON.stringify({
+				id: "chatcmpl-live",
+				object: "chat.completion.chunk",
+				created: 0,
+				model: model.id,
+				choices: [{ index: 0, delta, finish_reason: null }],
+			})}\n\n`;
+		const first = chunk({
+			tool_calls: [
+				{
+					index: 0,
+					id: "call_live",
+					type: "function",
+					function: { name: "job", arguments: '{"action":"poll"' },
+				},
+			],
+		});
+		const second = chunk({
+			tool_calls: [{ index: 0, function: { arguments: ',"id":"bg_58"}' } }],
+		});
+		const finish = `data: ${JSON.stringify({
+			id: "chatcmpl-live",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: model.id,
+			choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+		})}\n\ndata: [DONE]\n\n`;
+		global.fetch = Object.assign(
+			async () => {
+				const body = new ReadableStream({
+					async start(controller) {
+						controller.enqueue(encoder.encode(first));
+						await responseGate;
+						controller.enqueue(encoder.encode(second));
+						controller.enqueue(encoder.encode(finish));
+						controller.close();
+					},
+				});
+				return new Response(body, { headers: { "content-type": "text/event-stream" } });
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const stream = streamOpenAICompletions(
+			model,
+			{ messages: [{ role: "user", content: "continue", timestamp: 0 }], tools },
+			{ apiKey: "test" },
+		);
+		const events: AssistantMessageEvent[] = [];
+		const consuming = (async () => {
+			for await (const event of stream) {
+				events.push(event);
+				if (event.type === "toolcall_delta") sawDelta();
+			}
+		})();
+		try {
+			const liveBeforeCompletion = await Promise.race([
+				deltaSeen.then(() => true),
+				Bun.sleep(100).then(() => false),
+			]);
+			expect(liveBeforeCompletion).toBe(true);
+		} finally {
+			releaseResponse();
+		}
+		await consuming;
+		const result = await stream.result();
+		expect(calls(result)).toHaveLength(1);
+		expect(events.some(event => event.type === "toolcall_delta")).toBe(true);
+	});
+
+	it("remaps retained tool-call events to final indices when an earlier pseudo-call is dropped", async () => {
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_intent",
+							function: { name: "_i", arguments: '{"_i":"Thinking about it"}' },
+						},
+						{
+							index: 1,
+							id: "call_real",
+							function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+						},
+					],
+				},
+			],
+			{},
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		const toolEvents = events.filter(event => event.type.startsWith("toolcall_"));
+		expect(toolEvents.map(event => event.type)).toEqual(["toolcall_start", "toolcall_delta", "toolcall_end"]);
+		expect(toolEvents.every(event => event.contentIndex === 0)).toBe(true);
 	});
 });

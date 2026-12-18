@@ -52,7 +52,11 @@ function makeInputTool(name: string, executions: string[]): InputTool {
 
 async function collectToolResults(
 	responses: Array<{ content: unknown[] }>,
-	options: { intentTracing?: boolean } = {},
+	options: {
+		intentTracing?: boolean;
+		toolChoice?: AgentLoopConfig["toolChoice"];
+		getToolChoice?: AgentLoopConfig["getToolChoice"];
+	} = {},
 ): Promise<{ results: Array<{ isError?: boolean; text: string }>; executions: string[] }> {
 	const executions: string[] = [];
 	const context: AgentContext = { systemPrompt: [""], messages: [], tools: [makeEchoTool(executions)] };
@@ -61,6 +65,8 @@ async function collectToolResults(
 		model: mock,
 		convertToLlm: identityConverter,
 		...(options.intentTracing === undefined ? {} : { intentTracing: options.intentTracing }),
+		...(options.toolChoice === undefined ? {} : { toolChoice: options.toolChoice }),
+		...(options.getToolChoice === undefined ? {} : { getToolChoice: options.getToolChoice }),
 	};
 	const results: Array<{ isError?: boolean; text: string }> = [];
 	const stream = agentLoop([createUserMessage("do the thing")], context, config, undefined, mock.stream);
@@ -146,6 +152,86 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 		await Array.fromAsync(stream);
 
 		expect(executions).toEqual(["functions.echo"]);
+	});
+
+	it("does not execute a repaired native _i call when logical toolChoice is none", async () => {
+		const { results, executions } = await collectToolResults(
+			[
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-intent",
+							name: "_i",
+							arguments: { _i: "Echoing the value", value: "hello" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+			{ toolChoice: "none" },
+		);
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('Tool calls are disabled because toolChoice is "none".');
+	});
+
+	it("does not execute a repaired _i call when the dynamic toolChoice is none", async () => {
+		const { results, executions } = await collectToolResults(
+			[
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-intent",
+							name: "_i",
+							arguments: { _i: "Echoing the value", value: "hello" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+			{ getToolChoice: () => "none" },
+		);
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+	});
+
+	it("preserves a custom wire alias instead of stripping it to another tool", async () => {
+		const executions: string[] = [];
+		const prefixedAliasTool: AgentTool<EchoSchema, { value: string }> = {
+			...makeLabelledEchoTool("alpha", executions),
+			customWireName: "functions.echo",
+		};
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [prefixedAliasTool, makeLabelledEchoTool("echo", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-alias",
+							name: "functions.echo",
+							arguments: { value: "hello" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter };
+		const stream = agentLoop([createUserMessage("do the thing")], context, config, undefined, mock.stream);
+		await Array.fromAsync(stream);
+
+		expect(executions).toEqual(["alpha"]);
 	});
 
 	it("recovers the detected Harmony call after pseudo-call repair shifts content indices", async () => {

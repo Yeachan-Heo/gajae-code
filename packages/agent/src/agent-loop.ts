@@ -39,6 +39,7 @@ import {
 import { copyProviderResolvedToolCall, isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import {
 	isMissingToolName,
+	offeredToolIdentityNames,
 	repairAssistantMessageIntentPseudoToolCalls,
 	stripToolNamespace,
 } from "@gajae-code/ai/utils/intent-pseudo-call";
@@ -4760,6 +4761,7 @@ async function runLoopBody(
 			// Stream assistant response
 			let recovered: HarmonyRecoveredToolCall | undefined;
 			let message: AssistantMessage;
+			let attemptLogicalToolChoice: ToolChoice | undefined;
 			const attemptTransaction = managedTransaction;
 			const recoveryAttempt = pendingRecovery;
 			const wasMalformedToolRecoveryAttempt = recoveryAttempt?.kind === "malformed-tool-call";
@@ -4779,6 +4781,13 @@ async function runLoopBody(
 						return "required";
 					}
 					return escapedNonAsciiToolChoice;
+				};
+				const resolveAttemptLogicalToolChoice = (): ToolChoice | undefined => {
+					if (recoveryAttempt) {
+						if (wasMalformedToolRecoveryAttempt) return "none";
+						if (!wasEscapedNonAsciiRecoveryAttempt) return "auto";
+					}
+					return getLogicalTurnToolChoice() ?? config.toolChoice;
 				};
 				const attemptConfig = attemptTransaction
 					? {
@@ -4830,14 +4839,13 @@ async function runLoopBody(
 						: { value: getLogicalTurnToolChoice() },
 					attemptTransaction,
 				);
+				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
 				// Repair `_i` pseudo-calls from any provider before dispatch. Provider
 				// adapters repair their own streamed calls, but custom/alternate
-				// providers can still hand the loop a standalone intent call. Pass the
-				// offered names so an exact `functions.<name>` tool identity is never
-				// rewritten to a different configured tool.
-				const offeredNames = currentContext.tools
-					? new Set(currentContext.tools.map(tool => tool.name))
-					: undefined;
+				// providers can still hand the loop a standalone intent call. Pass every
+				// dispatcher-accepted identity so an exact `functions.<name>` tool name
+				// or custom wire alias is never rewritten to a different configured tool.
+				const offeredNames = currentContext.tools ? offeredToolIdentityNames(currentContext.tools) : undefined;
 				repairAssistantMessageIntentPseudoToolCalls(
 					message,
 					currentContext.tools,
@@ -5317,6 +5325,26 @@ async function runLoopBody(
 							stream,
 							"error",
 							"Tool calls are disabled during repeated malformed tool-call recovery.",
+						);
+						currentContext.messages.push(result);
+						newMessages.push(result);
+						toolResults.push(result);
+						recordSkippedTool(telemetry, {
+							toolCallId: toolCall.id,
+							toolName: toolCall.name,
+							status: "skipped",
+						});
+					}
+				} else if (attemptLogicalToolChoice === "none") {
+					// Logical toolChoice `none` disables tools for the whole request. A
+					// provider can still return calls (including repaired native `_i`
+					// pseudo-calls); reject them before dispatch instead of executing.
+					for (const toolCall of toolCalls) {
+						const result = createAbortedToolResult(
+							toolCall,
+							stream,
+							"error",
+							'Tool calls are disabled because toolChoice is "none".',
 						);
 						currentContext.messages.push(result);
 						newMessages.push(result);
