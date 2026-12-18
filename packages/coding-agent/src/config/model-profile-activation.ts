@@ -311,6 +311,11 @@ export interface PreparedModelProfileActivation {
 	/** Registry used to resolve and restore the session sticky canonical variant. */
 	modelRegistry: PrepareModelProfileActivationOptions["modelRegistry"];
 }
+export interface MaterializationRoleBaseline {
+	readonly modelRoles: Readonly<Record<string, ModelSelectorValue>>;
+	readonly agentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+}
+
 export interface MaterializeModelProfileAssignmentOptions {
 	session: Pick<
 		ModelProfileActivationSession,
@@ -500,9 +505,25 @@ function profileOwnedRuntimeRoles(options: Pick<MaterializeModelProfileAssignmen
 	};
 }
 
+function mergeProfileOwnedMaterializedRoles(
+	durableRoles: Readonly<Record<string, ModelSelectorValue>>,
+	stagingBaseline: Readonly<Record<string, ModelSelectorValue>>,
+	ownedRoles: Readonly<Record<string, ModelSelectorValue>>,
+): Record<string, ModelSelectorValue> {
+	const merged = { ...durableRoles };
+	for (const [role, value] of Object.entries(ownedRoles)) {
+		// Preserve a role-only durable write committed by another writer since
+		// staging instead of letting this session's stale runtime overlay win.
+		if (!selectorValuesEqual(stagingBaseline[role], durableRoles[role])) continue;
+		merged[role] = value;
+	}
+	return merged;
+}
+
 function materializationRoleBases(
 	options: Pick<MaterializeModelProfileAssignmentOptions, "session" | "settings">,
 	current?: Readonly<Record<string, unknown>>,
+	durableBaseline?: MaterializationRoleBaseline,
 ): {
 	modelRoles: Record<string, ModelSelectorValue>;
 	agentModelOverrides: Record<string, ModelSelectorValue>;
@@ -513,9 +534,16 @@ function materializationRoleBases(
 	const globalAgentModelOverrides = current
 		? rawRoleRecord(current, "task.agentModelOverrides")
 		: asRoleRecord(options.settings.getGlobal("task.agentModelOverrides"));
+	const baselineModelRoles = durableBaseline?.modelRoles ?? asRoleRecord(options.settings.getGlobal("modelRoles"));
+	const baselineAgentModelOverrides =
+		durableBaseline?.agentModelOverrides ?? asRoleRecord(options.settings.getGlobal("task.agentModelOverrides"));
 	const owned = profileOwnedRuntimeRoles(options);
-	const modelRoles = { ...globalModelRoles, ...owned.modelRoles };
-	const agentModelOverrides = { ...globalAgentModelOverrides, ...owned.agentModelOverrides };
+	const modelRoles = mergeProfileOwnedMaterializedRoles(globalModelRoles, baselineModelRoles, owned.modelRoles);
+	const agentModelOverrides = mergeProfileOwnedMaterializedRoles(
+		globalAgentModelOverrides,
+		baselineAgentModelOverrides,
+		owned.agentModelOverrides,
+	);
 	const defaultChain = options.session.getConfiguredModelChainState?.("default");
 	if (defaultChain?.origin !== "startup-override" || !defaultChain.entries[0]) {
 		return { modelRoles, agentModelOverrides };
@@ -618,8 +646,10 @@ function failClosedMaterialization(
 
 async function commitMaterializedProfileAssignments(
 	options: MaterializeModelProfileAssignmentOptions | MaterializeModelProfileAssignmentsOptions,
-	modelRoles: Record<string, ModelSelectorValue>,
-	agentModelOverrides: Record<string, ModelSelectorValue>,
+	buildRoleMaps: (
+		current: Readonly<Record<string, unknown>>,
+		durableBaseline: MaterializationRoleBaseline,
+	) => { modelRoles: Record<string, ModelSelectorValue>; agentModelOverrides: Record<string, ModelSelectorValue> },
 	preserveStartupOverrideChain = false,
 	assignedRoles: {
 		readonly modelRoles: ReadonlySet<string>;
@@ -627,6 +657,10 @@ async function commitMaterializedProfileAssignments(
 	} = { modelRoles: new Set(), agentModelOverrides: new Set() },
 ): Promise<boolean> {
 	const observed = options.observedOwnership ?? readDurableModelProfileOwnership(options.settings);
+	const durableBaseline: MaterializationRoleBaseline = {
+		modelRoles: asRoleRecord(options.settings.getGlobal("modelRoles")),
+		agentModelOverrides: asRoleRecord(options.settings.getGlobal("task.agentModelOverrides")),
+	};
 	const profileName = resolveMaterializationProfile(options, true)!;
 	const previousChain = options.session.getConfiguredModelChainState?.("default");
 	const previousCanonicalVariant = options.session.modelRegistry?.getSessionCanonicalVariant?.(
@@ -667,19 +701,24 @@ async function commitMaterializedProfileAssignments(
 			throw new Error("Session changed while materializing profile assignments");
 	};
 	let committed: DurableModelProfileOwnership | undefined;
+	let nextModelRoles: Record<string, ModelSelectorValue> | undefined;
+	let nextAgentModelOverrides: Record<string, ModelSelectorValue> | undefined;
 	try {
 		if (!options.session.dispose) throw new Error("Session cannot fail closed after profile materialization");
 		assertCurrent();
-		const nextModelRoles = concretizeMaterializedAssignmentValues(options, modelRoles);
-		const nextAgentModelOverrides = concretizeMaterializedAssignmentValues(options, agentModelOverrides);
 		committed = (
 			await commitDurableModelProfileOwnershipWithResult(
 				options.settings,
 				{ kind: "cleared" },
-				[
-					{ path: "modelRoles", op: "set", value: nextModelRoles },
-					{ path: "task.agentModelOverrides", op: "set", value: nextAgentModelOverrides },
-				],
+				current => {
+					const roleMaps = buildRoleMaps(current, durableBaseline);
+					nextModelRoles = concretizeMaterializedAssignmentValues(options, roleMaps.modelRoles);
+					nextAgentModelOverrides = concretizeMaterializedAssignmentValues(options, roleMaps.agentModelOverrides);
+					return [
+						{ path: "modelRoles", op: "set", value: nextModelRoles },
+						{ path: "task.agentModelOverrides", op: "set", value: nextAgentModelOverrides },
+					];
+				},
 				assertCurrent,
 				observed,
 			)
@@ -688,6 +727,10 @@ async function commitMaterializedProfileAssignments(
 		const committedOwnership = committed;
 		if (!util.isDeepStrictEqual(readDurableModelProfileOwnership(options.settings), committedOwnership))
 			throw new Error("Profile materialization was superseded before publication");
+		const committedModelRoles = nextModelRoles;
+		const committedAgentModelOverrides = nextAgentModelOverrides;
+		if (!committedModelRoles || !committedAgentModelOverrides)
+			throw new Error("Profile materialization transaction did not produce role patches");
 		options.settings.clearOverride("modelProfile.default");
 		const installedKeys = (path: "modelRoles" | "task.agentModelOverrides"): ReadonlySet<string> => {
 			const keys = new Set<string>();
@@ -724,12 +767,12 @@ async function commitMaterializedProfileAssignments(
 			if (Object.keys(remaining).length > 0) options.settings.override(path, remaining);
 			else options.settings.clearOverride(path);
 		};
-		publishRuntimeRoles("modelRoles", nextModelRoles, assignedRoles.modelRoles);
-		publishRuntimeRoles("task.agentModelOverrides", nextAgentModelOverrides, assignedRoles.agentModelOverrides);
+		publishRuntimeRoles("modelRoles", committedModelRoles, assignedRoles.modelRoles);
+		publishRuntimeRoles("task.agentModelOverrides", committedAgentModelOverrides, assignedRoles.agentModelOverrides);
 		if (writesChain) {
 			options.session.setConfiguredModelChain(
 				"default",
-				normalizeModelSelectorValue(nextModelRoles.default),
+				normalizeModelSelectorValue(committedModelRoles.default),
 				"modelRoles",
 				undefined,
 				true,
@@ -820,9 +863,11 @@ export function getModelProfileAssignmentMaterializationPatches(
 		assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>;
 		/** Durable transaction snapshot; rebuilds maps without merged project/runtime layers. */
 		current?: Readonly<Record<string, unknown>>;
+		/** Durable role snapshot captured before staging; newer role-only writes win over stale runtime roles. */
+		durableBaseline?: MaterializationRoleBaseline;
 	},
 ): SettingsAtomicPatch[] {
-	const bases = materializationRoleBases(options, options.current);
+	const bases = materializationRoleBases(options, options.current, options.durableBaseline);
 	const nextModelRoles = bases.modelRoles;
 	const nextAgentModelOverrides = bases.agentModelOverrides;
 	if (options.selector !== undefined) {
@@ -861,24 +906,7 @@ export async function materializeActiveModelProfileAssignment(
 ): Promise<boolean> {
 	if (!resolveMaterializationProfile(options, options.role === "default")) return false;
 
-	const bases = materializationRoleBases(options);
-	const nextModelRoles = bases.modelRoles;
-	const nextAgentModelOverrides = bases.agentModelOverrides;
 	const target = GJC_MODEL_ASSIGNMENT_TARGETS[options.role];
-
-	if (options.role === "default") {
-		nextModelRoles.default = options.selector;
-	} else if (!nextModelRoles.default) {
-		const defaultChain = materializeConfiguredDefaultChain(options.session);
-		if (defaultChain) nextModelRoles.default = defaultChain;
-	}
-
-	if (target.settingsPath === "modelRoles") {
-		nextModelRoles[options.role] = options.selector;
-	} else {
-		nextAgentModelOverrides[options.role] = options.selector;
-	}
-
 	const assignedRoles = {
 		modelRoles: new Set<string>(),
 		agentModelOverrides: new Set<string>(),
@@ -887,8 +915,23 @@ export async function materializeActiveModelProfileAssignment(
 	else assignedRoles.agentModelOverrides.add(options.role);
 	const committed = await commitMaterializedProfileAssignments(
 		options,
-		nextModelRoles,
-		nextAgentModelOverrides,
+		(current, durableBaseline) => {
+			const bases = materializationRoleBases(options, current, durableBaseline);
+			const nextModelRoles = bases.modelRoles;
+			const nextAgentModelOverrides = bases.agentModelOverrides;
+			if (options.role === "default") {
+				nextModelRoles.default = options.selector;
+			} else if (!nextModelRoles.default) {
+				const defaultChain = materializeConfiguredDefaultChain(options.session);
+				if (defaultChain) nextModelRoles.default = defaultChain;
+			}
+			if (target.settingsPath === "modelRoles") {
+				nextModelRoles[options.role] = options.selector;
+			} else {
+				nextAgentModelOverrides[options.role] = options.selector;
+			}
+			return { modelRoles: nextModelRoles, agentModelOverrides: nextAgentModelOverrides };
+		},
 		options.role !== "default",
 		assignedRoles,
 	);
@@ -903,34 +946,33 @@ export async function materializeActiveModelProfileAssignments(
 	if (!resolveMaterializationProfile(options, includesDefault)) return false;
 	if (materializedAssignments.length === 0) return true;
 
-	const bases = materializationRoleBases(options);
-	const nextModelRoles = bases.modelRoles;
-	const nextAgentModelOverrides = bases.agentModelOverrides;
-
-	if (!includesDefault && !nextModelRoles.default) {
-		const defaultChain = materializeConfiguredDefaultChain(options.session);
-		if (defaultChain) nextModelRoles.default = defaultChain;
-	}
-
 	const assignedRoles = {
 		modelRoles: new Set<string>(),
 		agentModelOverrides: new Set<string>(),
 	};
-	for (const [role, selector] of materializedAssignments) {
+	for (const [role] of materializedAssignments) {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
-		if (target.settingsPath === "modelRoles") {
-			nextModelRoles[role] = selector;
-			assignedRoles.modelRoles.add(role);
-		} else {
-			nextAgentModelOverrides[role] = selector;
-			assignedRoles.agentModelOverrides.add(role);
-		}
+		if (target.settingsPath === "modelRoles") assignedRoles.modelRoles.add(role);
+		else assignedRoles.agentModelOverrides.add(role);
 	}
 
 	const committed = await commitMaterializedProfileAssignments(
 		options,
-		nextModelRoles,
-		nextAgentModelOverrides,
+		(current, durableBaseline) => {
+			const bases = materializationRoleBases(options, current, durableBaseline);
+			const nextModelRoles = bases.modelRoles;
+			const nextAgentModelOverrides = bases.agentModelOverrides;
+			if (!includesDefault && !nextModelRoles.default) {
+				const defaultChain = materializeConfiguredDefaultChain(options.session);
+				if (defaultChain) nextModelRoles.default = defaultChain;
+			}
+			for (const [role, selector] of materializedAssignments) {
+				const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+				if (target.settingsPath === "modelRoles") nextModelRoles[role] = selector;
+				else nextAgentModelOverrides[role] = selector;
+			}
+			return { modelRoles: nextModelRoles, agentModelOverrides: nextAgentModelOverrides };
+		},
 		!includesDefault,
 		assignedRoles,
 	);

@@ -277,6 +277,7 @@ import {
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	type MaterializationRoleBaseline,
 	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
@@ -27253,6 +27254,13 @@ export class AgentSession {
 		});
 	}
 
+	#captureDurableModelRoleBaseline(): MaterializationRoleBaseline {
+		return {
+			modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
+			agentModelOverrides: structuredClone(this.settings.getGlobal("task.agentModelOverrides") ?? {}),
+		};
+	}
+
 	#concreteDefaultModelSelectionPatches(
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
@@ -27260,6 +27268,7 @@ export class AgentSession {
 		assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>,
 		preserveRoleConfiguration = false,
 		current?: Readonly<Record<string, unknown>>,
+		durableBaseline?: MaterializationRoleBaseline,
 	) {
 		const selector = selectorOverride ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
 		const durableProfile = this.settings.getGlobal("modelProfile.default");
@@ -27276,6 +27285,7 @@ export class AgentSession {
 					: formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel),
 				assignments,
 				...(current !== undefined ? { current } : {}),
+				...(durableBaseline !== undefined ? { durableBaseline } : {}),
 			});
 		}
 		const requested = new Map(assignments);
@@ -27789,13 +27799,24 @@ export class AgentSession {
 				model,
 				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
 			);
-			const patches = this.#concreteDefaultModelSelectionPatches(model, level);
+			const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
+			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
+				this.#concreteDefaultModelSelectionPatches(
+					model,
+					level,
+					undefined,
+					undefined,
+					false,
+					current,
+					durableRoleBaseline,
+				);
+			const patches = buildSelectionPatches();
 			materialized = patches.some(patch => patch.path === "modelRoles");
 			committedOwnership = (
 				await commitDurableModelProfileOwnershipWithResult(
 					this.settings,
 					{ kind: "cleared" },
-					patches,
+					buildSelectionPatches,
 					assertCurrent,
 					observedAtRequest,
 				)
@@ -28300,6 +28321,7 @@ export class AgentSession {
 					if (this.sessionId !== expectedSessionId) {
 						throw new Error("Session changed while selecting model");
 					}
+					const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -28308,6 +28330,7 @@ export class AgentSession {
 							requestedAssignments,
 							options?.roleCycle !== undefined,
 							current,
+							durableRoleBaseline,
 						);
 					const patches = buildSelectionPatches();
 					const materializedRolesPatch = patches.find(patch => patch.path === "modelRoles");
