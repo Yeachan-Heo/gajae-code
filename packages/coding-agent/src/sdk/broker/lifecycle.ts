@@ -85,6 +85,7 @@ import {
 	retireTaskArtifactOwner,
 	verifyTaskArtifactOwnerPhysicalRetirement,
 } from "../../session/task-artifact-owner-retirement";
+import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
 import { SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
@@ -7843,9 +7844,14 @@ async function executeLifecycleResponse(
 			const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
 				const cmd = command(broker, launch.ephemeral === true);
 				validateLifecycleExecutable(cmd.file);
-				return spawn(cmd.file, cmd.args, {
+				// hiddenConsole (not detached) is what suppresses the console windows on
+				// Windows: the host runs shell children that inherit its hidden console,
+				// whereas a detached host has none and each child allocates a visible one.
+				// The host's parent is this long-lived broker, so dropping detached does
+				// not shorten its life across a client quit.
+				return spawnDetachedChild(cmd.file, cmd.args, {
 					cwd: launch.cwd,
-					detached: true,
+					hiddenConsole: true,
 					// The detached drainer owns the read side, so the host's stderr remains
 					// usable after this broker exits while the artifact stays bounded.
 					stdio: ["ignore", "ignore", childStderrSink?.drainer.stdin ?? "ignore"],
