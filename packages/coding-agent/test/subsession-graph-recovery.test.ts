@@ -577,6 +577,89 @@ describe("durable subsession graph and recovery", () => {
 		}
 	});
 
+	test("closed live child with a saved transcript resolves through the retained summary path", async () => {
+		using temp = TempDir.createSync("@gjc-closed-live-child-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const closedFile = path.join(temp.path(), "closed-live.jsonl");
+		await Bun.write(closedFile, sessionFile("closed-live", [messageRecord("m1", "closed live history")]));
+		const closedRelation = relation({ childSessionId: "closed-live", label: "Closed live child" });
+		let closeCalls = 0;
+		const child: SubsessionChild = {
+			...childFor("closed-live", closedRelation),
+			close: async () => {
+				closeCalls += 1;
+				return "closed";
+			},
+		};
+		const service = new SubsessionService(
+			{ spawn: async () => child },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({
+					ok: true,
+					result: { relations: [{ relation: closedRelation, closeState: "closed" }] },
+				}),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
+			{ id: "closed-live", path: closedFile } as never,
+		]);
+		try {
+			const receipt = await service.spawn({
+				requestKey: "closed-live-open",
+				prompt: "work",
+				label: "Closed live child",
+			});
+			expect(await service.cancel(receipt.handle, { scope: "session" })).toBe("closed");
+			expect(closeCalls).toBe(1);
+			await service.loadRetainedChildren();
+			expect(service.focusRoster().some(child => child.sessionId === "closed-live")).toBe(false);
+			expect(service.retainedRoster()).toContainEqual({
+				sessionId: "closed-live",
+				label: "Closed live child",
+				cwd: "/workspace/closed-live",
+				hostState: "closed",
+				relation: closedRelation,
+				sessionFile: closedFile,
+			});
+			expect(service.knownChildLinks()).toMatchObject([
+				{ sessionId: "closed-live", hostState: "closed", sessionFile: closedFile },
+			]);
+			const registry = new SessionObserverRegistry();
+			registry.setMainSession();
+			const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+				hosted: () => [
+					{
+						sessionId: "open-other",
+						label: "Open other",
+						cwd: "/workspace/open-other",
+						hostState: "open",
+						handle: "open-other-handle",
+						turn: { clientRef: "open-other-ref", commandId: "cmd", turnId: "turn" },
+					},
+					...service.focusRoster(),
+					...service.retainedRoster(),
+				],
+			});
+			expect(overlay.focusChild("closed-live")).toBe(true);
+			const view = Bun.stripANSI(overlay.render(100).join("\n"));
+			expect(view).toContain("closed live history");
+			expect(view).toContain("Read-only retained transcript");
+			overlay.dispose();
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
+		}
+	});
+
 	test("tree selector toggles to the child graph and opens a retained child by session id", () => {
 		const selected: string[] = [];
 		const onSelect = (sessionId: string) => selected.push(sessionId);
