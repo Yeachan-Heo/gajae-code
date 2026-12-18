@@ -1179,6 +1179,41 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("blocks bash writes to runtime-owned .gjc state during ultragoal execution", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+
+		for (const command of [
+			"echo '{}' > .gjc/_session-session-a/ultragoal/human-cancellation.json",
+			"mkdir -p .gjc/_session-session-a/ultragoal && touch .gjc/_session-session-a/ultragoal/inline-cancellation-abc.json",
+				`python3 -c "open('.gjc/_session-session-a/ultragoal/human-cancellation.json', 'w').write('{}')"`,
+			"tee .gjc/_session-session-a/ultragoal/human-cancellation.json < /dev/null",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect(decision.blocked, command).toBe(true);
+			expect(decision.message).toContain("runtime-owned");
+		}
+
+		for (const command of [
+			"cat .gjc/_session-session-a/ultragoal/human-cancellation.json",
+			"echo x > src/product.ts",
+			"gjc ultragoal status --json",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect(decision.blocked, command).toBe(false);
+		}
+	});
+
 	it("selects the most-recently-updated workflow skill when several are momentarily active", async () => {
 		const cwd = await makeTempRoot();
 		const sessionId = "session-a";

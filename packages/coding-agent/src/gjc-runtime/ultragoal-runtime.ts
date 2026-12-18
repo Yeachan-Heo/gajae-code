@@ -1478,11 +1478,15 @@ export async function cancelUltragoalRun(
 			!isUltragoalRunHeld(cwd, sessionId) &&
 			!(await hasUnfinishedUltragoalState(cwd, sessionId))
 		) {
-			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
+			// Publish the durable goal-scoped fence before the publication generation.
+			// A crash after either write still leaves the saved goal held; writing the
+			// generation first left a window where the persisted goal could restore and
+			// auto-continue before its cancellation marker existed.
 			if (confirmation.goalId) {
 				const file = inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId);
 				await writeJsonAtomic(file, { held: true }, { cwd });
 			}
+			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
 			onCommit();
 			return false;
 		}

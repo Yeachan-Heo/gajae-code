@@ -281,6 +281,46 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.aborts()).toBe(1);
 	});
 
+	test("a crash after publication generation before the inline marker still holds the restored user goal", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.manager.getCwd();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		const marker = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			const result = await write(...args);
+			if (path.basename(args[0]) === "publication-generation.json") {
+				throw new Error("simulated process exit");
+			}
+			return result;
+		});
+		try {
+			await expect(h.stop()).rejects.toThrow("simulated process exit");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(fsSync.existsSync(marker)).toBe(true);
+		const restarted = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await Bun.sleep(50);
+			expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
+			expect(restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+			await expect(restarted.goalRuntime.createGoal({ objective: "Start fresh" })).rejects.toThrow(
+				"already has a goal",
+			);
+		} finally {
+			await restarted.dispose();
+			h.session.setGoalModeState(undefined);
+		}
+	});
+
 	test("an inline marker alone cannot authorize model creation over an active goal", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const saved = h.session.getGoalModeState()!;

@@ -4064,9 +4064,15 @@ async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> 
 	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
 }
 
-async function hasBlockedGjcTarget(cwd: string, targets: ExtractedTargets): Promise<boolean> {
+async function hasBlockedGjcTarget(
+	cwd: string,
+	targets: ExtractedTargets,
+	options: { allowPlanningArtifacts?: boolean; sessionId?: string | null } = {},
+): Promise<boolean> {
 	for (const rawPath of targets.paths) {
-		if (await isBlockedGjcPath(cwd, rawPath)) return true;
+		if (!(await isBlockedGjcPath(cwd, rawPath))) continue;
+		if (options.allowPlanningArtifacts && isAllowlistedPath(cwd, rawPath, options.sessionId)) continue;
+		return true;
 	}
 	return false;
 }
@@ -4333,6 +4339,28 @@ export async function getWorkflowMutationDecision(
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const planning = await getActivePlanningSkill(input.cwd, input.sessionId, input.threadId, guardContext);
 	if (!planning) {
+		// Bash is a compound command list, but its recognized writes to runtime-owned
+		// `.gjc/**` paths still bypass the planning phase guard outside a planning
+		// posture (notably during Ultragoal execution). Keep current-session spec/plan
+		// artifacts writable while blocking state, including cancellation markers.
+		if (
+			input.tool.name === "bash" &&
+			input.enforceWorkflowState !== false &&
+			(await hasBlockedGjcTarget(input.cwd, targets, {
+				allowPlanningArtifacts: true,
+				sessionId: guardContext.sessionId,
+			}))
+		) {
+			const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
+			const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
+			return {
+				blocked: true,
+				message: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`,
+				targets: targets.paths,
+				reason: stateSkill ? "workflow-state-target" : "gjc-target",
+				command,
+			};
+		}
 		return { blocked: false, targets: [] };
 	}
 	if (input.forceOverride) return { blocked: false, targets: [] };
