@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "../src/config/file-lock";
-import { ensureLaunchWorktree } from "../src/gjc-runtime/launch-worktree";
+import { acquireTargetLock, ensureLaunchWorktree, preWorktreeGjcStashPath } from "../src/gjc-runtime/launch-worktree";
 import {
 	awaitSpawnHostRegistration,
 	Broker,
@@ -520,7 +520,7 @@ describe("SpawnAuthorityStore", () => {
 		const agentDir = await temp();
 		const store = new SpawnAuthorityStore(agentDir, identityKey);
 		await store.open();
-		const owner = await store.claimOrJoin("legacy-authority", bindingMac);
+		const owner = await store.claimOrJoin("legacy-authority", bindingMac, bindingMac, "legacy-parent");
 		if (owner.kind !== "owner") throw new Error("expected owner");
 		await store.persistTransition("legacy-authority", {
 			claimId: owner.claim.claimId,
@@ -540,6 +540,12 @@ describe("SpawnAuthorityStore", () => {
 				claimId: owner.claim.claimId,
 				childId: "legacy-child",
 				ownerSessionId: "legacy-parent",
+				ownerKind: "parent",
+				ownerEndpointGeneration: 1,
+				ownerPid: 123,
+				ownerIncarnation: "owner-inc",
+				ownerCwd: "/workspace/legacy-parent",
+				ownerStateRoot: "/workspace/legacy-parent/.gjc/state",
 				lifecycleIdentity: "legacy-authority",
 				substrateKind: "headless",
 				providerIdentity: "legacy-provider",
@@ -568,6 +574,50 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "/workspace/legacy-child", worktreeRoot: null },
 			},
 		});
+		expect(store.spawnRelationsByChild().get("legacy-child")).toEqual(relations[0]!.relation);
+	});
+
+	it("does not project ordinary base-version session.spawn authorities as hosted children", async () => {
+		const agentDir = await temp();
+		const store = new SpawnAuthorityStore(agentDir, identityKey);
+		await store.open();
+		const owner = await store.claimOrJoin("ordinary-authority", bindingMac);
+		if (owner.kind !== "owner") throw new Error("expected owner");
+		await store.persistTransition("ordinary-authority", {
+			claimId: owner.claim.claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "ordinary-child",
+		});
+		const at = Date.now();
+		await store.persistTransition("ordinary-authority", {
+			claimId: owner.claim.claimId,
+			from: "substrate_starting",
+			to: "authority_active",
+			childId: "ordinary-child",
+			authority: {
+				version: 1,
+				authorityId: "ordinary-authority-id",
+				claimId: owner.claim.claimId,
+				childId: "ordinary-child",
+				ownerSessionId: "master-session",
+				lifecycleIdentity: "ordinary-authority",
+				substrateKind: "headless",
+				providerIdentity: "ordinary-provider",
+				pid: 123,
+				processIncarnation: "ordinary-inc",
+				endpointGeneration: 2,
+				endpointPid: 123,
+				endpointIncarnation: "ordinary-inc",
+				endpointCwd: "/workspace/ordinary-child",
+				endpointStateRoot: "/workspace/ordinary-child/.gjc/state",
+				closeState: "active",
+				createdAt: at,
+				updatedAt: at,
+			},
+		});
+		expect(store.relationsForParent("master-session")).toEqual([]);
+		expect(store.spawnRelationsByChild().has("ordinary-child")).toBe(false);
 	});
 
 	it("replays a mixed-platform parent relation on the current host", async () => {
@@ -644,7 +694,7 @@ describe("SpawnAuthorityStore", () => {
 		const agentDir = await temp();
 		const store = new SpawnAuthorityStore(agentDir, identityKey);
 		await store.open();
-		const owner = await store.claimOrJoin("legacy-windows", bindingMac);
+		const owner = await store.claimOrJoin("legacy-windows", bindingMac, bindingMac, "legacy-windows-parent");
 		if (owner.kind !== "owner") throw new Error("expected owner");
 		await store.persistTransition("legacy-windows", {
 			claimId: owner.claim.claimId,
@@ -664,6 +714,12 @@ describe("SpawnAuthorityStore", () => {
 				claimId: owner.claim.claimId,
 				childId: "legacy-windows-child",
 				ownerSessionId: "legacy-windows-parent",
+				ownerKind: "parent",
+				ownerEndpointGeneration: 1,
+				ownerPid: 123,
+				ownerIncarnation: "owner-inc",
+				ownerCwd: "C:\\workspace\\legacy-parent",
+				ownerStateRoot: "C:\\workspace\\legacy-parent\\.gjc\\state",
 				lifecycleIdentity: "legacy-windows",
 				substrateKind: "headless",
 				providerIdentity: "legacy-provider",
@@ -690,6 +746,7 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "C:\\workspace\\legacy-child", worktreeRoot: null },
 			},
 		});
+		expect(store.spawnRelationsByChild().get("legacy-windows-child")).toEqual(relations[0]!.relation);
 	});
 
 	it("persists and replays a foreign-platform worktree intent on the current host", async () => {
@@ -3011,6 +3068,222 @@ describe("Broker spawn flow driver", () => {
 				cwd: repoRoot,
 			});
 			expect(branch.exitCode).toBe(0);
+		} finally {
+			await broker.stop();
+		}
+	});
+
+	async function preparedWorktreeCase(name: string, options: { preseeded?: boolean } = {}) {
+		const agentDir = await temp();
+		const repoRoot = await temp();
+		const git = (...args: string[]): string => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd: repoRoot,
+				env: {
+					...process.env,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.invalid",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.invalid",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+			return result.stdout.toString().trim();
+		};
+		git("init", "-q", "-b", "main");
+		await Bun.write(path.join(repoRoot, "README.md"), "fixture\n");
+		await Bun.write(path.join(repoRoot, ".gitignore"), "/.worktrees/\n");
+		git("add", ".gitignore", "README.md");
+		git("commit", "-q", "-m", "init");
+		const baseRef = git("rev-parse", "HEAD");
+		const worktreePath = path.join(repoRoot, ".worktrees", name);
+		if (options.preseeded) {
+			await fs.mkdir(path.join(worktreePath, ".gjc"), { recursive: true });
+			await Bun.write(path.join(worktreePath, ".gjc", "config.json"), '{"session":"demo"}\n');
+		}
+		const ownershipProof = `${name}-ownership-proof`;
+		const intent = {
+			version: 1 as const,
+			repoRoot: path.resolve(repoRoot),
+			worktreePath: path.resolve(worktreePath),
+			detached: false,
+			baseRef,
+			branchName: name,
+			existedBefore: false,
+			branchExistedBefore: false,
+			ownershipProof,
+		};
+		const brokerKey = await getBrokerIdentityKey(agentDir);
+		const store = new SpawnAuthorityStore(agentDir, brokerKey);
+		await store.open();
+		const owner = await store.claimOrJoin(name, bindingMac, bindingMac, "parent-session", intent);
+		if (owner.kind !== "owner") throw new Error("expected owner");
+		const plan = {
+			enabled: true as const,
+			repoRoot: path.resolve(repoRoot),
+			worktreePath: path.resolve(worktreePath),
+			detached: false,
+			baseRef,
+			branchName: name,
+			ownershipProof,
+		};
+		const makeBroker = () =>
+			new Broker({
+				agentDir,
+				masterCapabilityVerifier: verifier,
+				spawnSubstrateProvider: {
+					launch: async () => ({
+						ok: false as const,
+						code: "substrate_unavailable" as const,
+						message: "no relaunch",
+					}),
+					verify: async () => "gone" as const,
+					resolveLifecycleOwner: resolveFakeLifecycleOwner,
+					close: async () => ({ ok: true }),
+				},
+				spawnPromptLayer: {
+					awaitRegistration: async () => ({ ok: false as const }),
+					dispatch: async () => ({ kind: "accepted" as const, commandId: "c", turnId: "t", acceptedAt: 1 }),
+					reconcile: async () => ({ status: "unknown" as const }),
+				},
+			});
+		return { agentDir, repoRoot, git, branchName: name, worktreePath, brokerKey, plan, makeBroker };
+	}
+
+	it("retains pre-seeded .gjc data and keeps the prepared claim unresolved on recovery", async () => {
+		const f = await preparedWorktreeCase("task-preseeded", { preseeded: true });
+		ensureLaunchWorktree(f.plan);
+		const stash = preWorktreeGjcStashPath(f.worktreePath);
+		expect(await fs.stat(stash)).toBeTruthy();
+		expect(await Bun.file(path.join(f.worktreePath, ".gjc", "config.json")).text()).toBe('{"session":"demo"}\n');
+		const broker = f.makeBroker();
+		await broker.start();
+		try {
+			const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+			await recovered.open();
+			expect(recovered.claim("task-preseeded")?.state).toBe("prepared");
+			expect(await fs.stat(f.worktreePath)).toBeTruthy();
+			expect(await Bun.file(path.join(f.worktreePath, ".gjc", "config.json")).text()).toBe('{"session":"demo"}\n');
+			expect(await fs.stat(stash)).toBeTruthy();
+		} finally {
+			await broker.stop();
+		}
+	});
+
+	it("retains interrupted worktrees with user edits or commits and keeps claims unresolved", async () => {
+		const edited = await preparedWorktreeCase("task-edited");
+		ensureLaunchWorktree(edited.plan);
+		await Bun.write(path.join(edited.worktreePath, "README.md"), "edited while broker stopped\n");
+		const committed = await preparedWorktreeCase("task-committed");
+		ensureLaunchWorktree(committed.plan);
+		await Bun.write(path.join(committed.worktreePath, "README.md"), "committed while broker stopped\n");
+		committed.git("-C", committed.worktreePath, "add", "README.md");
+		committed.git("-C", committed.worktreePath, "commit", "-q", "-m", "user work");
+		for (const f of [edited, committed]) {
+			const broker = f.makeBroker();
+			await broker.start();
+			try {
+				const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+				await recovered.open();
+				expect(recovered.claim(f.branchName)?.state).toBe("prepared");
+				expect(await fs.stat(f.worktreePath)).toBeTruthy();
+			} finally {
+				await broker.stop();
+			}
+		}
+		expect(await Bun.file(path.join(edited.worktreePath, "README.md")).text()).toBe("edited while broker stopped\n");
+		expect(committed.git("-C", committed.worktreePath, "log", "-1", "--pretty=%s")).toBe("user work");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"suppresses repository hooks while recovering a prepared worktree",
+		async () => {
+			const f = await preparedWorktreeCase("task-hooks");
+			ensureLaunchWorktree(f.plan);
+			const marker = path.join(f.repoRoot, "reference-hook-ran");
+			const hook = path.join(f.repoRoot, ".git", "hooks", "reference-transaction");
+			await fs.mkdir(path.dirname(hook), { recursive: true });
+			await Bun.write(hook, `#!/bin/sh\necho ran >> "${marker}"\n`);
+			await fs.chmod(hook, 0o755);
+			const broker = f.makeBroker();
+			await broker.start();
+			try {
+				const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+				await recovered.open();
+				expect(recovered.claim("task-hooks")?.state).toBe("closed");
+				expect(await fs.stat(f.worktreePath).catch(() => null)).toBeNull();
+				expect(await fs.stat(marker).catch(() => null)).toBeNull();
+			} finally {
+				await broker.stop();
+			}
+		},
+	);
+
+	it("recovers a clean prepared worktree before the admin ownership marker is written", async () => {
+		const f = await preparedWorktreeCase("task-pre-marker");
+		ensureLaunchWorktree(f.plan);
+		const gitdirLine = (await Bun.file(path.join(f.worktreePath, ".git")).text())
+			.split(/\r?\n/)
+			.find(line => line.startsWith("gitdir:"));
+		if (!gitdirLine) throw new Error("missing worktree gitdir");
+		const adminDir = path.resolve(f.worktreePath, gitdirLine.slice("gitdir:".length).trim());
+		await fs.rm(path.join(adminDir, "gjc-claim-ownership"));
+		const sidecar = path.join(path.dirname(f.worktreePath), `.gjc-owner-${path.basename(f.worktreePath)}`);
+		expect(await fs.stat(sidecar)).toBeTruthy();
+		const broker = f.makeBroker();
+		await broker.start();
+		try {
+			const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+			await recovered.open();
+			expect(recovered.claim("task-pre-marker")?.state).toBe("closed");
+			expect(await fs.stat(f.worktreePath).catch(() => null)).toBeNull();
+			expect(await fs.stat(sidecar).catch(() => null)).toBeNull();
+		} finally {
+			await broker.stop();
+		}
+	});
+
+	it("keeps a prepared claim unresolved while locked and reclaims a dead-owner target lock", async () => {
+		const f = await preparedWorktreeCase("task-locked");
+		ensureLaunchWorktree(f.plan);
+		const release = acquireTargetLock(f.worktreePath);
+		try {
+			const broker = f.makeBroker();
+			await broker.start();
+			try {
+				const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+				await recovered.open();
+				expect(recovered.claim("task-locked")?.state).toBe("prepared");
+				expect(await fs.stat(f.worktreePath)).toBeTruthy();
+			} finally {
+				await broker.stop();
+			}
+		} finally {
+			release();
+		}
+		const lockPath = path.join(path.dirname(f.worktreePath), `.gjc-lock-${path.basename(f.worktreePath)}`);
+		await Bun.write(
+			lockPath,
+			JSON.stringify({
+				version: 1,
+				worktreePath: path.resolve(f.worktreePath),
+				pid: 2_147_483_647,
+				processIncarnation: null,
+				timestamp: Date.now(),
+				lockId: "dead-owner-lock",
+			}),
+		);
+		const broker = f.makeBroker();
+		await broker.start();
+		try {
+			const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+			await recovered.open();
+			expect(recovered.claim("task-locked")?.state).toBe("closed");
+			expect(await fs.stat(f.worktreePath).catch(() => null)).toBeNull();
+			expect(await fs.stat(lockPath).catch(() => null)).toBeNull();
 		} finally {
 			await broker.stop();
 		}
