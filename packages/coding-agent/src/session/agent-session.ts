@@ -26314,12 +26314,14 @@ export class AgentSession {
 	): Promise<PreparedModelProfileActivation | undefined> {
 		const activeProfile = this.getActiveModelProfile();
 		if (!activeProfile) return undefined;
+		const projectSourcedDefault = this.#isProjectSourcedModelProfileDefault(activeProfile, settingsCandidate);
 		try {
 			return await prepareModelProfileActivation({
 				session: this,
 				modelRegistry: this.#readOnlyModelsCandidate(modelsCandidate),
 				settings: this.#settingsCandidateView(settingsCandidate),
 				...(options?.settingsForApply ? { settingsForApply: options.settingsForApply } : {}),
+				...(projectSourcedDefault ? { projectSourcedDefault: true } : {}),
 				...(options?.prepareSessionModelSelection ? { prepareSessionModelSelection: true } : {}),
 				preserveManualOverrides: true,
 				preserveCanonicalVariant: true,
@@ -26991,6 +26993,17 @@ export class AgentSession {
 		if (left === undefined || right === undefined) return left === right;
 		const profiles = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
 		return resolveModelProfileName(left, profiles) === resolveModelProfileName(right, profiles);
+	}
+
+	/** Effective defaults supplied by a project/user-local layer stay session-scoped. */
+	#isProjectSourcedModelProfileDefault(
+		profileName: string | undefined,
+		settings: Pick<Settings, "get" | "getGlobal"> = this.settings,
+	): boolean {
+		if (profileName === undefined) return false;
+		const effectiveDefault = settings.get("modelProfile.default");
+		if (effectiveDefault === undefined || !this.#modelProfileNamesMatch(effectiveDefault, profileName)) return false;
+		return !this.#modelProfileNamesMatch(settings.getGlobal("modelProfile.default"), profileName);
 	}
 
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
@@ -37661,7 +37674,11 @@ export class AgentSession {
 							(sessionContext.models.default ? [sessionContext.models.default] : []));
 				const targetProfileWasActivated =
 					targetProfileRuntimeInstalled && this.getActivatedModelProfile() === targetActiveModelProfile;
-				this.setActiveModelProfile(targetActiveModelProfile, targetProfileWasActivated);
+				this.setActiveModelProfile(
+					targetActiveModelProfile,
+					targetProfileWasActivated,
+					targetProfileWasActivated && this.#isProjectSourcedModelProfileDefault(targetActiveModelProfile),
+				);
 				this.#defaultFallbackController = undefined;
 				if (defaultEntries.length > 0) {
 					const resolution = await resolveModelChainWithAuth(
@@ -37712,6 +37729,9 @@ export class AgentSession {
 											modelRegistry: this.#modelRegistry,
 											settings: this.settings,
 											profileName: recovery.profileName,
+											...(this.#isProjectSourcedModelProfileDefault(recovery.profileName)
+												? { projectSourcedDefault: true }
+												: {}),
 										});
 										assertStagedAuditSource();
 										targetActiveModelProfile = recovery.profileName;

@@ -566,6 +566,74 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 	});
 
+	it("preserves project-sourced default provenance across same-session reload before default selection", async () => {
+		const f = await fixture({
+			projectSettings: { modelProfile: { default: profileName } },
+		});
+		await applyStartupModelProfiles({
+			session: f.session,
+			settings: f.settings,
+			modelRegistry: f.registry,
+			parsedArgs: {},
+			preferCachedDefaultProfile: true,
+		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(await f.session.switchSession(f.file)).toBe(true);
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.ownership")).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+	});
+
+	it("preserves project-sourced default provenance across session switch before default selection", async () => {
+		const f = await fixture({
+			projectSettings: { modelProfile: { default: profileName } },
+		});
+		await applyStartupModelProfiles({
+			session: f.session,
+			settings: f.settings,
+			modelRegistry: f.registry,
+			parsedArgs: {},
+			preferCachedDefaultProfile: true,
+		});
+		const targetManager = SessionManager.create(f.cwd, SessionManager.managedDestination(f.cwd, f.agentDir));
+		targetManager.appendMessage(user("target session"));
+		await targetManager.ensureOnDisk();
+		await targetManager.flush();
+		const targetFile = targetManager.getSessionFile();
+		await targetManager.closeStrict();
+		if (!targetFile) throw new Error("Missing target session file");
+		f.settings.set("session.resumeModelBehavior", "useCurrentDefault");
+
+		expect(await f.session.switchSession(targetFile)).toBe(true);
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.ownership")).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+	});
+
 	it("keeps a concurrent role-only update committed while default selection is staging", async () => {
 		const f = await fixture();
 		await activatePreset(f);
@@ -642,6 +710,45 @@ describe("#7824 configuration reload that changes the active profile in a root T
 		expect(reopened.configuredModelChains.default).toMatchObject({ entries: reloadedChain });
 		expect(reopened.messages.at(-1)).toMatchObject({ content: "canonical shared user" });
 	});
+
+	for (const durableDefaultProfile of [undefined, staleProfileName]) {
+		it(`preserves project-sourced default provenance across configuration reload before default selection${durableDefaultProfile ? " over an older durable profile" : ""}`, async () => {
+			const f = await fixture({
+				durableDefaultProfile,
+				projectSettings: { modelProfile: { default: profileName } },
+			});
+			await applyStartupModelProfiles({
+				session: f.session,
+				settings: f.settings,
+				modelRegistry: f.registry,
+				parsedArgs: {},
+				preferCachedDefaultProfile: true,
+			});
+			expect(f.session.getActiveModelProfile()).toBe(profileName);
+			const candidate = await reloadCandidate(f, 1);
+			await expect(f.session.reloadConfiguration(candidate, new AbortController().signal)).resolves.toMatchObject({
+				applied: true,
+				modelsChanged: true,
+			});
+			expect(f.session.getActiveModelProfile()).toBe(profileName);
+			const initial = f.registry.find(provider, "initial");
+			if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+			await f.session.setModel(initial, "default", {
+				cause: "user-selection",
+				selector: initialSelector,
+				thinkingLevel: ThinkingLevel.Off,
+			});
+
+			expect(f.session.getActiveModelProfile()).toBeUndefined();
+			expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+			expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+			if (durableDefaultProfile === undefined) {
+				expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
+				expect(f.settings.getGlobal("modelProfile.ownership")).toBeUndefined();
+			}
+		});
+	}
 });
 
 describe("#7823/#7824 interactive TUI command path after a canonical message", () => {
