@@ -2972,9 +2972,10 @@ function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords 
 			index += 1;
 			continue;
 		}
-		const identity = text === undefined ? undefined : resolveExecutableIdentity(text, state, ctx, executableSearch);
+		const identity: ExecutableIdentity | undefined =
+			text === undefined ? undefined : resolveExecutableIdentity(text, state, ctx, executableSearch);
 		if (!identity) break;
-		const name = identity.base;
+		const name: string = identity.base;
 		if (!WRAPPERS.has(name)) break;
 		// Without a verified wrapper identity, do not trust its option parsing.
 		if (executableSearch === "default" && identity.unresolved && identity.uncertain) break;
