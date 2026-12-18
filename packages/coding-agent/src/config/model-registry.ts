@@ -1530,7 +1530,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
-		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v1" } : {}),
+		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -7148,7 +7148,7 @@ export class ModelRegistry {
 		const discovered: Model<Api>[] = [];
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
 		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
-		let hasNonChatRow = false;
+		let validNonChatRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7162,7 +7162,7 @@ export class ModelRegistry {
 					typeof metadata?.endpoint === "string" &&
 					["image", "image_edit", "video", "tts", "stt", "embedding", "audio_music"].includes(metadata.endpoint)
 				) {
-					hasNonChatRow = true;
+					validNonChatRows++;
 				}
 				continue;
 			}
@@ -7217,6 +7217,10 @@ export class ModelRegistry {
 					? ["text", "image"]
 					: ["text"]
 				: undefined;
+			// https://kunavo.com/docs/chat forwards reasoning_effort only for GPT.
+			// Claude can also advertise thinking, but has no effort control here.
+			const kunavoGptEffort =
+				kunavo && api === "openai-completions" && /^gpt-\d/.test(id) && capabilities?.includes("thinking");
 			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
 			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
 			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
@@ -7267,7 +7271,7 @@ export class ModelRegistry {
 							supportsDeveloperRole: false,
 							// An endpoint-advertised effort map is itself the capability signal; do not
 							// synthesize a false opt-out that would suppress it during finalization.
-							...(providerConfig.provider === "omlx"
+							...(providerConfig.provider === "omlx" || kunavoGptEffort
 								? { supportsReasoningEffort: true }
 								: hasEndpointReasoning
 									? {}
@@ -7305,13 +7309,13 @@ export class ModelRegistry {
 		}
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			// Kunavo can explicitly return no rows or only media. A nonempty
-			// list of malformed rows still fails discovery.
+			// An empty Kunavo list or a list of only recognized non-chat rows can
+			// retire old chats. A rejected row must not let media mask a bad list.
 			authoritativeEmpty:
 				discovered.length === 0 &&
-				((kunavo && models.length === 0) ||
-					hasNonChatRow ||
-					(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
+				(kunavo
+					? validNonChatRows === models.length
+					: impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows),
 		};
 	}
 

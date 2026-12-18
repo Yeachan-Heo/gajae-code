@@ -3,7 +3,8 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clampThinkingLevelForModel, closeModelCache, Effort, getSupportedEfforts } from "@gajae-code/ai";
+import { clampThinkingLevelForModel, closeModelCache, Effort, getSupportedEfforts, type Model } from "@gajae-code/ai";
+import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
@@ -877,6 +878,39 @@ describe("provider onboarding setup core", () => {
 		});
 	});
 
+	it("preserves Kunavo chat discovery across restart when a rejected chat row accompanies media", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		const chat = { id: "good-chat", kunavo: { endpoint: "chat" } };
+		const media = { id: "video", kunavo: { endpoint: "video" } };
+		let calls = 0;
+		using _hook = hookFetch(() => {
+			const data = ++calls === 1 ? [chat] : [media, { ...chat, id: "unsafe\nrow" }];
+			return Response.json({ data });
+		});
+		const open = () => new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		let registry = open();
+		try {
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, chat.id)).toBeDefined();
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, chat.id)).toBeDefined();
+			expect(registry.getProviderDiscoveryState(provider)?.error).toContain("kunavo.endpoint");
+			expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "cached", stale: true });
+			await registry.dispose();
+			registry = open();
+			await registry.refreshProvider(provider, "offline");
+			expect(registry.find(provider, chat.id)).toBeDefined();
+			expect(calls).toBe(2);
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("keeps a Kunavo media-only catalog authoritative when discovery modality filters exclude it", async () => {
 		const modelsPath = await tempModelsPath();
 		const provider = "media-gateway";
@@ -949,7 +983,7 @@ describe("provider onboarding setup core", () => {
 				api: "openai-completions",
 				input: ["text"],
 				reasoning: true,
-				compat: { supportsReasoningEffort: false },
+				compat: { supportsReasoningEffort: true },
 			});
 			data = [chat, media];
 			await registry.refreshProvider(providerId, "online");
@@ -979,6 +1013,53 @@ describe("provider onboarding setup core", () => {
 		} finally {
 			await registry.dispose();
 			authStorage.close();
+		}
+	});
+
+	it("sends Kunavo reasoning_effort for thinking GPT models and omits it for thinking Claude models", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		const ids = ["gpt-6-2-sol", "claude-sonnet-5"];
+		const requests: Record<string, unknown>[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.kunavo.com/v1/models") {
+				return Response.json({
+					data: ids.map(id => ({ id, kunavo: { endpoint: "chat", capabilities: ["thinking"] } })),
+				});
+			}
+			if (request.url !== "https://api.kunavo.com/v1/chat/completions") throw new Error("Unexpected URL");
+			requests.push((await request.json()) as Record<string, unknown>);
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider(provider, "online");
+			for (const id of ids) {
+				const model = registry.find(provider, id);
+				if (model?.api !== "openai-completions") throw new Error(`Missing chat model ${id}`);
+				expect(model.reasoning).toBe(true);
+				if (id === "gpt-6-2-sol") expect(getSupportedEfforts(model)).toContain(Effort.High);
+				else expect(getSupportedEfforts(model)).toEqual([]);
+				const response = await streamOpenAICompletions(
+					model as Model<"openai-completions">,
+					{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
+					{ apiKey: "test-key", reasoning: Effort.High },
+				).result();
+				expect(response.stopReason).toBe("stop");
+			}
+			expect(requests[0]).toMatchObject({ model: ids[0], reasoning_effort: "high" });
+			expect(requests[1]).toMatchObject({ model: ids[1] });
+			expect(requests[1]).not.toHaveProperty("reasoning_effort");
+		} finally {
+			await registry.dispose();
+			auth.close();
 		}
 	});
 
