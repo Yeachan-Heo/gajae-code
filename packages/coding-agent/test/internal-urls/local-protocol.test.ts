@@ -318,6 +318,74 @@ console.log(root);
 	}
 });
 
+it("ignores a legacy temporary parent owned by another account", async () => {
+	if (process.platform === "win32") return;
+	await withTempDir(async sandbox => {
+		const agentDir = path.join(sandbox, "agent");
+		const temporaryRoot = path.join(sandbox, "tmp");
+		const sessionId = `foreign-legacy-parent-${crypto.randomUUID()}`;
+		const legacyParent = path.join(temporaryRoot, "gjc-local");
+		const legacyRoot = path.join(legacyParent, sessionId);
+		await fs.mkdir(legacyRoot, { recursive: true, mode: 0o700 });
+		await fs.chmod(legacyParent, 0o755);
+		await fs.chmod(legacyRoot, 0o700);
+		await fs.writeFile(path.join(legacyRoot, "foreign.json"), '{"foreign":true}', { mode: 0o600 });
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+		const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+		try {
+			await withForeignOwnerStat(legacyParent, async () => {
+				const localRoot = resolveLocalRoot(options);
+				expect(resolveLocalUrlToPath("local://foreign.json", options)).toBe(path.join(localRoot, "foreign.json"));
+				await expect(initializeLocalRoot(options)).resolves.toBe(await fs.realpath(localRoot));
+				await expect(fs.lstat(path.join(localRoot, "foreign.json"))).rejects.toMatchObject({ code: "ENOENT" });
+			});
+			// The foreign legacy data was neither copied nor retired.
+			expect(await fs.readFile(path.join(legacyRoot, "foreign.json"), "utf8")).toBe('{"foreign":true}');
+		} finally {
+			temporaryDirectory.mockRestore();
+		}
+	});
+});
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"ignores an unreadable legacy temporary parent instead of failing local://",
+	async () => {
+		await withTempDir(async sandbox => {
+			const agentDir = path.join(sandbox, "agent");
+			const temporaryRoot = path.join(sandbox, "tmp");
+			const sessionId = `inaccessible-legacy-parent-${crypto.randomUUID()}`;
+			const legacyParent = path.join(temporaryRoot, "gjc-local");
+			const legacyRoot = path.join(legacyParent, sessionId);
+			await fs.mkdir(legacyRoot, { recursive: true, mode: 0o700 });
+			await fs.chmod(legacyParent, 0o700);
+			await fs.chmod(legacyRoot, 0o700);
+			await fs.writeFile(path.join(legacyRoot, "foreign.json"), '{"foreign":true}', { mode: 0o600 });
+			await fs.chmod(legacyParent, 0o000);
+			const options = {
+				getAgentDir: () => agentDir,
+				getSessionId: () => sessionId,
+				isManagedDestination: () => true,
+			};
+			const temporaryDirectory = vi.spyOn(os, "tmpdir").mockReturnValue(temporaryRoot);
+			try {
+				const localRoot = resolveLocalRoot(options);
+				expect(resolveLocalUrlToPath("local://foreign.json", options)).toBe(path.join(localRoot, "foreign.json"));
+				await expect(initializeLocalRoot(options)).resolves.toBe(await fs.realpath(localRoot));
+				expect(resolveLocalUrlToPath("local://foreign.json", options)).toBe(path.join(localRoot, "foreign.json"));
+				await expect(fs.lstat(path.join(localRoot, "foreign.json"))).rejects.toMatchObject({ code: "ENOENT" });
+			} finally {
+				temporaryDirectory.mockRestore();
+				await fs.chmod(legacyParent, 0o700);
+			}
+			expect(await fs.readFile(path.join(legacyRoot, "foreign.json"), "utf8")).toBe('{"foreign":true}');
+		});
+	},
+);
+
 it("merges disjoint files from overlapping temporary and artifacts legacy roots", async () => {
 	await withTempDir(async sandbox => {
 		const agentDir = path.join(sandbox, "agent");

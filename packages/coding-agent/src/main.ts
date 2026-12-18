@@ -25,6 +25,7 @@ import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
+import { resolveAutoChdirWorkspace } from "./cli/auto-chdir-workspace";
 import { processFileArguments } from "./cli/file-processor";
 import { fetchGithubChannelRelease } from "./cli/github-release";
 import { buildInitialMessage } from "./cli/initial-message";
@@ -1767,7 +1768,7 @@ export async function createSessionManager(
 	);
 }
 
-async function maybeAutoChdir(parsed: Args): Promise<void> {
+export async function maybeAutoChdir(parsed: Pick<Args, "allowHome" | "cwd">): Promise<void> {
 	if (parsed.allowHome || parsed.cwd) {
 		return;
 	}
@@ -1777,43 +1778,14 @@ async function maybeAutoChdir(parsed: Args): Promise<void> {
 		return;
 	}
 
-	const normalizePath = normalizePathForComparison;
-
-	const cwd = normalizePath(getProjectDir());
-	const normalizedHome = normalizePath(home);
-	if (cwd !== normalizedHome) {
+	const cwd = normalizePathForComparison(getProjectDir());
+	if (cwd !== normalizePathForComparison(home)) {
 		return;
 	}
 
-	const isDirectory = async (p: string) => {
-		try {
-			const s = await fs.stat(p);
-			return s.isDirectory();
-		} catch {
-			return false;
-		}
-	};
-
-	const candidates = [path.join(home, "tmp"), "/tmp", "/var/tmp"];
-	for (const candidate of candidates) {
-		try {
-			if (!(await isDirectory(candidate))) {
-				continue;
-			}
-			setProjectDir(candidate);
-			return;
-		} catch {
-			// Try next candidate.
-		}
-	}
-
-	try {
-		const fallback = os.tmpdir();
-		if (fallback && normalizePath(fallback) !== cwd && (await isDirectory(fallback))) {
-			setProjectDir(fallback);
-		}
-	} catch {
-		// Ignore fallback errors.
+	const workspace = await resolveAutoChdirWorkspace(home);
+	if (workspace && normalizePathForComparison(workspace) !== cwd) {
+		setProjectDir(workspace);
 	}
 }
 

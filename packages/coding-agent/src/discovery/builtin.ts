@@ -3,6 +3,7 @@
  *
  * Primary provider for GJC native configs. Supports all capabilities.
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, parseFrontmatter, tryParseJson } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -91,9 +92,23 @@ function getProjectConfigDirs(): string[] {
 	return [".gjc"];
 }
 
+async function projectDirBelongsToCurrentUser(dir: string): Promise<boolean> {
+	if (process.platform === "win32") return true;
+	const uid = process.getuid?.();
+	if (uid === undefined) return true;
+	try {
+		return (await fs.stat(dir)).uid === uid;
+	} catch {
+		return false;
+	}
+}
+
 async function ifNonEmptyDir(ctx: LoadContext, scope: ReadScope, ...seg: string[]): Promise<string | null> {
 	const dir = await canonicalBuiltinPath(ctx, path.join(...seg), scope);
 	if (!dir) return null;
+	// Another account's project `.gjc` (for example `/tmp/.gjc` on a shared
+	// host) is not this user's project configuration, even if it is readable.
+	if (scope === "project" && !(await projectDirBelongsToCurrentUser(dir))) return null;
 	const entries = await readDirEntries(dir, getReadOptions(ctx, scope));
 	if (entries.length > 0) {
 		return dir;
