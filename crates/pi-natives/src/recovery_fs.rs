@@ -1041,6 +1041,18 @@ impl RecoveryFsResult {
 	fn failure(code: &str) -> Self {
 		Self { ok: false, code: Some(code.to_owned()), identity: None, data: None }
 	}
+
+	/// A managed append the device or quota cut short, with the file as that
+	/// append left it, so the caller can rewrite it from its own identity.
+	#[cfg(target_os = "linux")]
+	fn no_space(identity: RecoveryFsIdentity) -> Self {
+		Self {
+			ok:       false,
+			code:     Some("no_space".to_owned()),
+			identity: Some(identity),
+			data:     None,
+		}
+	}
 }
 
 /// Bounded, path-free diagnostic evidence for one retained publication.
@@ -2755,15 +2767,33 @@ fn create(
 	if fd < 0 {
 		return Err(match std::io::Error::last_os_error().raw_os_error() {
 			Some(libc::EEXIST) => "already_exists",
+			Some(libc::ENOSPC | libc::EDQUOT) => "no_space",
 			_ => "io_error",
 		});
 	}
 	// SAFETY: `fd` is an owned open descriptor whose ownership is transferred
 	// exactly once to `File`.
 	let mut file = unsafe { File::from_raw_fd(fd) };
-	crate::path_identity::platform::secure_created_owner_only_file(&file)?;
-	file.write_all(data).map_err(|_| "io_error")?;
-	file.sync_all().map_err(|_| "fsync_failed")?;
+	let written =
+		crate::path_identity::platform::secure_created_owner_only_file(&file).and_then(|()| {
+			file
+				.write_all(data)
+				.map_err(|error| io_error_code(&error, "io_error"))?;
+			file
+				.sync_all()
+				.map_err(|error| io_error_code(&error, "fsync_failed"))
+		});
+	if let Err(code) = written {
+		// The file this call created holds a partial copy at best. Remove it, so a
+		// caller retrying a full device does not leave one per attempt; a removal
+		// that cannot be confirmed is reported instead of the retryable code.
+		drop(file);
+		// SAFETY: retained parent fd and the validated leaf name this call created.
+		if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+			return Err("cleanup_failed");
+		}
+		return Err(code);
+	}
 	crate::path_identity::platform::verify_created_owner_only_file(&file)?;
 	let identity = regular_identity(&file)?;
 	// SAFETY: `libc::stat` may be zero-initialized before `fstatat` fills its
@@ -4218,6 +4248,18 @@ fn remove_managed(
 	))
 }
 
+/// The result code for a failed managed write or sync. A full device or quota
+/// is `no_space`, so the session layer can tell it apart from an uncertain
+/// write and retry once space is freed; every other failure keeps its generic
+/// `fallback`.
+#[cfg(target_os = "linux")]
+fn io_error_code(error: &std::io::Error, fallback: &'static str) -> &'static str {
+	match error.raw_os_error() {
+		Some(libc::ENOSPC | libc::EDQUOT) => "no_space",
+		_ => fallback,
+	}
+}
+
 #[cfg(target_os = "linux")]
 fn append_managed(
 	root: &File,
@@ -4260,7 +4302,11 @@ fn append_managed(
 	crate::path_identity::platform::verify_created_owner_only_file(&file)?;
 	// Held until `file` drops: a replacement of this inode cannot check and swap
 	// while the append checks and writes (`lock_managed_transcript`).
-	lock_managed_transcript(&file)?;
+	// Only a lock held through the check, the write and the snapshot below proves
+	// that bytes a full device left are this append's own. NFS emulates `flock`
+	// with a byte-range lock that the identity hash drops (see
+	// `lock_managed_transcript`), so it never proves that.
+	let serialized = lock_managed_transcript(&file)? && !is_nfs(&file)?;
 	if !same_expected(
 		&file,
 		expected_dev,
@@ -4278,8 +4324,29 @@ fn append_managed(
 	if named.st_dev.to_string() != expected_dev || named.st_ino.to_string() != expected_ino {
 		return Err("identity_mismatch");
 	}
-	file.write_all(data).map_err(|_| "io_error")?;
-	file.sync_all().map_err(|_| "fsync_failed")?;
+	let written = file
+		.write_all(data)
+		.map_err(|error| io_error_code(&error, "io_error"))
+		.and_then(|()| {
+			file
+				.sync_all()
+				.map_err(|error| io_error_code(&error, "fsync_failed"))
+		});
+	if let Err(code) = written {
+		// A full device can leave part of `data` behind. Those bytes are this
+		// append's, written under the transcript lock, so report the file as it is
+		// now: the caller's repair rewrite expects this identity and still refuses
+		// any other writer's change.
+		// Without that proof the bytes may include another writer's record; report the
+		// full device without an identity, so the repair still expects the file this
+		// append was given and fails closed on any change.
+		if code == "no_space" && serialized {
+			let mut identity = regular_identity(&file)?;
+			identity.sha256 = Some(digest_hex(&file)?);
+			return Ok(RecoveryFsResult::no_space(identity));
+		}
+		return Err(code);
+	}
 	crate::path_identity::platform::verify_created_owner_only_file(&file)?;
 	// From here the bytes are written: a changed file is not a refusal before the
 	// write, so it gets its own code.
@@ -4295,8 +4362,33 @@ fn append_managed(
 		return Err("identity_changed_after_write");
 	}
 	identity.sha256 = Some(digest_hex(&file)?);
-	parent.sync_all().map_err(|_| "fsync_failed")?;
+	if let Err(error) = parent.sync_all() {
+		// The record is written; only the directory metadata a sibling create or
+		// rename left could not be synced. A full device is retryable from the file
+		// as it now is, like a cut-short write.
+		return match io_error_code(&error, "fsync_failed") {
+			"no_space" if serialized => Ok(RecoveryFsResult::no_space(identity)),
+			code => Err(code),
+		};
+	}
 	Ok(RecoveryFsResult::success(identity))
+}
+
+/// `NFS_SUPER_MAGIC` from `linux/magic.h`.
+#[cfg(target_os = "linux")]
+const NFS_SUPER_MAGIC: libc::c_long = 0x6969;
+
+/// Whether `file` is on NFS, whose emulated `flock` does not hold across the
+/// identity hash.
+#[cfg(target_os = "linux")]
+fn is_nfs(file: &File) -> Result<bool, &'static str> {
+	// SAFETY: libc::statfs is a plain C structure fstatfs fully initializes.
+	let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+	// SAFETY: `file` owns a live descriptor and `info` is writable storage.
+	if unsafe { libc::fstatfs(file.as_raw_fd(), &mut info) } != 0 {
+		return Err("io_error");
+	}
+	Ok(info.f_type as libc::c_long == NFS_SUPER_MAGIC)
 }
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
@@ -4342,13 +4434,16 @@ const MANAGED_TRANSCRIPT_LOCK_BUDGET: Duration = Duration::from_secs(2);
 /// NFS refuses with `EBADF`), and the append's emulated byte-range lock is
 /// dropped as soon as the identity hash dups and closes a descriptor on the
 /// file.
+///
+/// Returns whether an exclusive lock is now held. `false` means the filesystem
+/// offers none, so nothing serializes the caller against another writer.
 #[cfg(target_os = "linux")]
-fn lock_managed_transcript(file: &File) -> Result<(), &'static str> {
+fn lock_managed_transcript(file: &File) -> Result<bool, &'static str> {
 	let deadline = Instant::now() + MANAGED_TRANSCRIPT_LOCK_BUDGET;
 	loop {
 		// SAFETY: `file` owns a live descriptor; the lock goes with its last close.
 		if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-			return Ok(());
+			return Ok(true);
 		}
 		match std::io::Error::last_os_error().raw_os_error() {
 			// An interrupted call (a FUSE filesystem can keep answering EINTR)
@@ -4370,7 +4465,7 @@ fn lock_managed_transcript(file: &File) -> Result<(), &'static str> {
 				}
 				std::thread::sleep(Duration::from_millis(5));
 			},
-			Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS | libc::EBADF) => return Ok(()),
+			Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS | libc::EBADF) => return Ok(false),
 			_ => return Err("io_error"),
 		}
 	}
@@ -5228,6 +5323,122 @@ fn remove_managed_tree(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn managed_write_failures_keep_a_full_disk_distinct() {
+		for errno in [libc::ENOSPC, libc::EDQUOT] {
+			let error = std::io::Error::from_raw_os_error(errno);
+			assert_eq!(io_error_code(&error, "io_error"), "no_space");
+			assert_eq!(io_error_code(&error, "fsync_failed"), "no_space");
+		}
+		let uncertain = std::io::Error::from_raw_os_error(libc::EIO);
+		assert_eq!(io_error_code(&uncertain, "io_error"), "io_error");
+		assert_eq!(io_error_code(&uncertain, "fsync_failed"), "fsync_failed");
+	}
+
+	/// A real full device: an append cut short reports `no_space` with the file
+	/// it left, and that identity is what a rewrite must expect. A full staging
+	/// directory reports `no_space` too, as does creating a file with no inodes
+	/// left. Needs a small tmpfs (it is filled; mount it with a low
+	/// `nr_inodes`), named by `GJC_TEST_FULL_TMPFS`; without one the test has
+	/// nothing to fill.
+	#[test]
+	fn a_full_device_reports_no_space_with_the_file_it_left() {
+		let Some(mount) = std::env::var_os("GJC_TEST_FULL_TMPFS") else {
+			return;
+		};
+		let directory = PathBuf::from(mount).join(format!("full-{}", std::process::id()));
+		fs::create_dir(&directory).expect("create test directory");
+		let root = File::open(&directory).expect("open test root");
+		let original = b"{\"seed\":1}\n";
+		let identity = managed_file(&root, "transcript", original);
+		let filler = directory.join("filler");
+		let mut fill = File::create(&filler).expect("filler");
+		let block = vec![0_u8; 64 * 1024];
+		while fill.write_all(&block).is_ok() {}
+		while fill.write_all(&block[..1]).is_ok() {}
+		drop(fill);
+
+		let record = vec![b'x'; 256 * 1024];
+		let appended = append_managed(
+			&root,
+			"transcript",
+			&record,
+			&identity.dev,
+			&identity.ino,
+			&identity.size,
+			&identity.mtime_ns,
+			&identity.ctime_ns,
+			&file_digest(original),
+		)
+		.expect("a full device is a result, not an error");
+		assert!(!appended.ok);
+		assert_eq!(appended.code.as_deref(), Some("no_space"));
+		let left = appended.identity.expect("the file the append left");
+		let on_disk = fs::read(directory.join("transcript")).expect("transcript");
+		assert_eq!(left.size, on_disk.len().to_string());
+		assert_eq!(left.sha256.as_deref(), Some(file_digest(&on_disk).as_str()));
+
+		// Still full: building the replacement candidate fails as a full disk.
+		let still_full = replace_managed(
+			&root,
+			None,
+			"transcript",
+			original,
+			&left.dev,
+			&left.ino,
+			&left.size,
+			&left.mtime_ns,
+			&left.ctime_ns,
+			left.sha256.as_deref().expect("digest"),
+		);
+		assert_eq!(still_full.err(), Some("no_space"));
+		// A failed candidate does not stay behind to hold blocks the repair needs.
+		let staged = directory.join(".gjc-recovery");
+		if staged.exists() {
+			let left_over: Vec<_> = fs::read_dir(&staged)
+				.expect("list candidates")
+				.map(|entry| entry.expect("entry").file_name())
+				.collect();
+			assert!(left_over.is_empty(), "stranded candidates: {left_over:?}");
+		}
+
+		// Space returns: a rewrite expecting the left-behind file publishes.
+		fs::remove_file(&filler).expect("free space");
+		let repaired = replace_managed(
+			&root,
+			None,
+			"transcript",
+			original,
+			&left.dev,
+			&left.ino,
+			&left.size,
+			&left.mtime_ns,
+			&left.ctime_ns,
+			left.sha256.as_deref().expect("digest"),
+		)
+		.expect("repair rewrite");
+		assert!(repaired.ok, "repair rewrite: {:?}", repaired.code);
+		assert_eq!(fs::read(directory.join("transcript")).expect("transcript"), original);
+
+		// Out of inodes, the staging file cannot even be created: still a full disk.
+		let mut spent = Vec::new();
+		for index in 0..100_000 {
+			let path = directory.join(format!("inode-{index}"));
+			if File::create(&path).is_err() {
+				break;
+			}
+			spent.push(path);
+		}
+		assert_eq!(
+			create(&root, "staging", original, MAX_MANAGED_CONTENT_BYTES).err(),
+			Some("no_space")
+		);
+		for path in spent {
+			fs::remove_file(path).expect("free inode");
+		}
+		fs::remove_dir_all(&directory).expect("remove test directory");
+	}
 
 	fn failures(result: Result<(), RetainedPublishError>) -> Vec<RecoveryFsPublishSyncFailure> {
 		match result {

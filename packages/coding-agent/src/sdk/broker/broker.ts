@@ -77,6 +77,7 @@ import {
 	getBrokerIdentityKey,
 	MAX_SPAWN_IDEMPOTENCY_KEY_LENGTH,
 } from "./identity";
+import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import {
 	canonicalDeleteLocatorPath,
 	executeLifecycle,
@@ -182,6 +183,8 @@ import { BrokerTransport } from "./transport";
 export interface BrokerSettings {
 	agentDir: string;
 	packageGeneration?: string;
+	/** Whether the launcher verified the embedded launch environment's project provenance. */
+	embeddedLaunchEnvVerified?: boolean;
 	/** Published runtime image; tests inject one to model a vanished executable. */
 	runtime?: string;
 	port?: number;
@@ -246,6 +249,7 @@ export interface BrokerSettings {
 type ResolvedBrokerSettings = {
 	agentDir: string;
 	packageGeneration: string;
+	embeddedLaunchEnvVerified: boolean;
 	runtime?: string;
 	port: number;
 	heartbeatTtlMs: number;
@@ -2140,6 +2144,7 @@ export class Broker {
 		this.settings = {
 			agentDir: settings.agentDir,
 			packageGeneration: settings.packageGeneration ?? resolveBrokerPackageGeneration(),
+			embeddedLaunchEnvVerified: settings.embeddedLaunchEnvVerified !== false,
 			runtime: settings.runtime,
 			port: settings.port ?? 0,
 			heartbeatTtlMs: settings.heartbeatTtlMs ?? BROKER_HEARTBEAT_TTL_MS,
@@ -2203,6 +2208,7 @@ export class Broker {
 			: { allowed: false };
 	}
 	async #handleSpawn(input: Record<string, unknown>, idempotencyKey: string | undefined): Promise<BrokerResponse> {
+		if (!this.settings.embeddedLaunchEnvVerified) return error("unavailable", UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 		const admission = parseSpawnInput(input, idempotencyKey);
 		if (isBrokerResponse(admission)) return admission;
 		// session.spawn predates target-bound lifecycle identities and its durable
@@ -4932,6 +4938,7 @@ export class Broker {
 				// without it, standing in for one that predates it.
 				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				filtersSessionEnv: 1,
+				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,

@@ -1,5 +1,5 @@
 import type * as childProcess from "node:child_process";
-import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
+import { gjcChildInheritedEnv, projectEnvLaunchProvenance } from "@gajae-code/utils/shell-config";
 import { FileLockAcquireError } from "../../config/file-lock";
 import {
 	type BrokerDiscovery,
@@ -18,6 +18,7 @@ import {
 	resolveBrokerLaunchMode,
 	withBrokerStartupLock,
 } from "./ensure";
+import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "./launch-environment-provenance";
 import { observeProcessIncarnation } from "./process-incarnation";
 import { resolveSdkInternalSpawnCommand } from "./runtime";
 
@@ -191,6 +192,7 @@ export async function launchAuthorizedBrokerSuccessor(
 						return { kind: "refused" as const, reason: "deadline_elapsed" as const };
 					const command = resolveSdkInternalSpawnCommand("broker-internal");
 					try {
+						const provenance = projectEnvLaunchProvenance(command.env, "live");
 						const env = {
 							...gjcChildInheritedEnv(command.env),
 							GJC_BROKER_RESTART_REQUEST: options.requestId,
@@ -206,19 +208,26 @@ export async function launchAuthorizedBrokerSuccessor(
 										{
 											command: {
 												file: command.file,
-												args: [...command.args, "--agent-dir", options.agentDir],
+												args: [
+													...command.args,
+													"--agent-dir",
+													options.agentDir,
+													BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+												],
 											},
 											cwd,
 										},
 										{
 											env,
 											cwd,
+											provenance,
 											timeoutMs,
 										},
 									)
 								: await launchBrokerViaPosixTrampoline(options.agentDir, {
 										env,
 										cwd,
+										provenance,
 										timeoutMs,
 										retainChildUntilPublication: launchMode === "darwin-trampoline",
 									});
