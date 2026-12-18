@@ -69,6 +69,7 @@ import {
 	buildConversationTitleInputWithFallback,
 	generateSessionTitle,
 	titleInputObfuscator,
+	titlePersistedHistoryAllowed,
 } from "../utils/title-generator";
 import { handleAsideAcp } from "./helpers/aside";
 import { buildAutoroutingStatusReport } from "./helpers/autorouting-status";
@@ -176,6 +177,7 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 			runtime.session.messages,
 			runtime.sessionManager,
 			obfuscateText,
+			{ allowPersistedUserText: titlePersistedHistoryAllowed(runtime.settings) },
 		);
 		if (!input) {
 			return usage("Nothing to summarize yet — pass a title: /rename <title>", runtime);
@@ -190,12 +192,7 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 			provider => runtime.session.agent.metadataForProvider(provider),
 			activeCwd,
 		);
-		if (
-			!isSessionTitleGenerationCurrent(runtime.sessionManager, generation) ||
-			buildConversationTitleInputWithFallback(runtime.session.messages, runtime.sessionManager, obfuscateText) !==
-				input
-		)
-			return commandConsumed();
+		if (!isSessionTitleGenerationCurrent(runtime.sessionManager, generation)) return commandConsumed();
 		if (!generated) {
 			return usage("Could not generate a session title — pass one: /rename <title>", runtime);
 		}

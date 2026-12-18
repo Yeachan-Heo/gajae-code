@@ -38,6 +38,10 @@ function user(content: string): AgentMessage {
 	return { role: "user", content, timestamp: 0 } as AgentMessage;
 }
 
+function summaryMessage(text: string): AgentMessage {
+	return { role: "compactionSummary", summary: text, tokensBefore: 0, timestamp: 0 } as unknown as AgentMessage;
+}
+
 function createTitleSession(messages: AgentMessage[], secretsEnabled?: boolean): AgentSession {
 	const settings = {
 		getModelRole(role: string) {
@@ -88,15 +92,19 @@ function titleResponse(title: string): unknown {
 	};
 }
 
-function createManager(): SessionManager & {
+function createManager(persistedUserTexts: string[] = []): SessionManager & {
 	_sessionName: string | undefined;
 	_cwd: string;
+	_persistedUserTexts: string[];
+	_persistedUserTextReads: number;
 	moveTo: (cwd: string) => Promise<void>;
 	setSessionName: (name: string, source: string) => Promise<boolean>;
 } {
 	const manager = {
 		_sessionName: "Original",
 		_cwd: "/tmp/project",
+		_persistedUserTexts: persistedUserTexts,
+		_persistedUserTextReads: 0,
 		getCwd() {
 			return this._cwd;
 		},
@@ -110,10 +118,16 @@ function createManager(): SessionManager & {
 			this._sessionName = name;
 			return true;
 		},
+		getActiveBranchUserTexts() {
+			this._persistedUserTextReads++;
+			return [...this._persistedUserTexts];
+		},
 	};
 	return manager as unknown as SessionManager & {
 		_sessionName: string | undefined;
 		_cwd: string;
+		_persistedUserTexts: string[];
+		_persistedUserTextReads: number;
 		moveTo: (cwd: string) => Promise<void>;
 		setSessionName: (name: string, source: string) => Promise<boolean>;
 	};
@@ -149,12 +163,19 @@ function outboundTitle(call: { mock: { calls: unknown[][] } }): string {
 
 const SECRET_ENV_NAME = /(?:KEY|SECRET|TOKEN|PASSWORD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH)(?:_|$)/i;
 
+interface RenameOutboundOptions {
+	messages?: AgentMessage[];
+	persistedUserTexts?: string[];
+	onManager?: (manager: ReturnType<typeof createManager>) => void;
+}
+
 async function renameOutbound(
 	entry: "tui" | "acp",
 	secretsEnabled: boolean,
 	text: string,
 	token = STRADDLE_SECRET,
 	movedCwd?: string,
+	options?: RenameOutboundOptions,
 ): Promise<string> {
 	const saved: Record<string, string | undefined> = {};
 	for (const key of Object.keys(process.env)) {
@@ -167,8 +188,9 @@ async function renameOutbound(
 		const completeSimple = vi
 			.spyOn(ai, "completeSimple")
 			.mockResolvedValue(titleResponse("Generated Title") as never);
-		const session = createTitleSession([user(text)], secretsEnabled);
-		const manager = createManager();
+		const session = createTitleSession(options?.messages ?? [user(text)], secretsEnabled);
+		const manager = createManager(options?.persistedUserTexts);
+		options?.onManager?.(manager);
 		bindSessionManager(session, manager);
 		if (movedCwd) await manager.moveTo(movedCwd);
 		if (entry === "tui") {
@@ -314,6 +336,38 @@ describe("rename digest secret boundary", () => {
 			);
 			expect(sent).not.toContain(projectSecret);
 			expect(sent).not.toContain(projectSecret.slice(0, 7));
+		});
+
+		it(`does not send persisted source-project text after moving cwd for ${entry} /rename`, async () => {
+			const destinationCwd = await fs.mkdtemp(join(tmpdir(), "title-regen-source-secret-"));
+			tempDirs.push(destinationCwd);
+			const sourceSecret = "source-project-title-secret-7970";
+			const summaryText = "Compacted source work";
+			let manager: ReturnType<typeof createManager> | undefined;
+
+			const sent = await renameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, destinationCwd, {
+				messages: [summaryMessage(summaryText)],
+				persistedUserTexts: [`deploy with ${sourceSecret}`],
+				onManager: value => {
+					manager = value;
+				},
+			});
+			expect(sent).not.toContain(sourceSecret);
+			expect(sent).toBe(`<user-message>\n${summaryText}\n</user-message>`);
+			expect(manager?._persistedUserTextReads).toBe(0);
+		});
+
+		it(`reads persisted title text once for ${entry} /rename freshness validation`, async () => {
+			let manager: ReturnType<typeof createManager> | undefined;
+			const sent = await renameOutbound(entry, false, STRADDLE_SECRET, STRADDLE_SECRET, undefined, {
+				messages: [summaryMessage("Compacted summary")],
+				persistedUserTexts: ["Persisted prompt"],
+				onManager: value => {
+					manager = value;
+				},
+			});
+			expect(sent).toBe("<user-message>\nPersisted prompt\n</user-message>");
+			expect(manager?._persistedUserTextReads).toBe(1);
 		});
 	}
 

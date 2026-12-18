@@ -426,6 +426,8 @@ const ARTIFACT_REFERENCE_KEYS = new Set([
 	"agentRef",
 	"agentRefs",
 ]);
+const MAX_TITLE_ACTIVE_BRANCH_SCAN_ENTRIES = 256;
+const MAX_TITLE_ACTIVE_BRANCH_COLD_ENTRIES = 64;
 /**
  * Trailing-selector grammar mirrored from `splitPathAndSel` / `splitInternalUrlSel` in
  * `src/tools/path-utils.ts`. It is duplicated rather than imported because `path-utils` pulls in
@@ -9364,6 +9366,7 @@ export class SessionManager {
 
 	#bumpEntryRevision(): void {
 		this.#entryRevision++;
+		invalidateSessionTitleGeneration(this);
 		this.#resetMaterializedCaches();
 	}
 
@@ -9373,6 +9376,7 @@ export class SessionManager {
 		this.#headerExportRevision++;
 		this.#labelRevision++;
 		this.#replayMetadataRevision++;
+		invalidateSessionTitleGeneration(this);
 		this.#resetMaterializedCaches();
 	}
 
@@ -17259,12 +17263,13 @@ export class SessionManager {
 	}
 
 	/** Rehydrate one cold entry back into the hot map (bounded by the entry cache). */
-	#resolveEntry(id: string): SessionEntry | undefined {
+	#resolveEntry(id: string, hydrateOnFailure = true): SessionEntry | undefined {
 		const hot = this.#byId.get(id);
 		if (hot) return hot;
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled) return undefined;
 		const fail = (): SessionEntry | undefined => {
+			if (!hydrateOnFailure) return undefined;
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 			return this.#byId.get(id);
 		};
@@ -22914,6 +22919,7 @@ export class SessionManager {
 	 */
 	invalidateBranchGeneration(): void {
 		this.#branchGeneration++;
+		invalidateSessionTitleGeneration(this);
 	}
 
 	/**
@@ -22922,7 +22928,10 @@ export class SessionManager {
 	 * state restore, rollback). Landing on a different leaf moves the branch generation.
 	 */
 	#moveLeaf(leafId: string | null): void {
-		if (leafId !== this.#leafId) this.#branchGeneration++;
+		if (leafId !== this.#leafId) {
+			this.#branchGeneration++;
+			invalidateSessionTitleGeneration(this);
+		}
 		this.#leafId = leafId;
 	}
 
@@ -23623,44 +23632,64 @@ export class SessionManager {
 
 	/**
 	 * First and latest five non-blank user texts on the active branch, oldest first and untrimmed.
-	 * Cold-spilled entries are skipped; only text sentinels are resolved, never images.
-	 * The exact first message requires a full parent walk, but retained text and cycle state
-	 * are constant-size rather than proportional to branch length.
+	 * Cold-spilled entries are skipped; only text sentinels are resolved, never images. Missing
+	 * resident text blobs are unavailable title input rather than diagnostics. Traversal is bounded
+	 * to a constant entry budget and cold-resolution budget so a deep cold branch cannot block the
+	 * interactive event loop.
 	 */
 	getActiveBranchUserTexts(): string[] {
 		const texts: string[] = [];
 		let first: string | undefined;
-		const readText = (value: unknown): string => {
+		let coldResolutions = 0;
+		const readText = (value: unknown): string | undefined => {
 			if (typeof value === "string") return value;
-			if (!isResidentBlobSentinel(value) || value.kind !== "text") return "";
-			return materializeResidentValueSync(
-				value,
-				this.#residentBlobStores(),
-				undefined,
-				new Map(),
-				"placeholder",
-			) as string;
+			if (!isResidentBlobSentinel(value) || value.kind !== "text") return undefined;
+			try {
+				return resolveTextBlobSync(this.#residentTextBlobStore, value.ref, {
+					kind: "text",
+					sessionId: this.#sessionId || undefined,
+					sessionFile: this.#sessionFile,
+				});
+			} catch (error) {
+				if (error instanceof ResidentBlobMissingError) return undefined;
+				throw error;
+			}
 		};
-		let current = this.#leafId ? this.#resolveEntry(this.#leafId) : undefined;
+		const resolveTitleEntry = (id: string): SessionEntry | undefined => {
+			const hot = this.#byId.get(id);
+			if (hot) return hot;
+			if (coldResolutions >= MAX_TITLE_ACTIVE_BRANCH_COLD_ENTRIES) return undefined;
+			coldResolutions++;
+			return this.#resolveEntry(id, false);
+		};
+		let current = this.#leafId ? resolveTitleEntry(this.#leafId) : undefined;
 		// Brent's cycle detection needs one checkpoint, not a branch-sized visited set.
 		let checkpoint = current?.id;
 		let power = 1;
 		let distance = 0;
+		let scanned = 0;
 		while (current) {
+			if (++scanned > MAX_TITLE_ACTIVE_BRANCH_SCAN_ENTRIES) break;
 			if (current.type === "message" && !current.evictedContent && current.message.role === "user") {
 				const content = current.message.content;
-				const text = Array.isArray(content)
-					? content
-							.filter(block => block !== null && typeof block === "object" && block.type === "text")
-							.map(block => readText(block.text))
-							.join("\n")
-					: readText(content);
-				if (text.trim()) {
+				let text: string | undefined;
+				if (Array.isArray(content)) {
+					const parts: string[] = [];
+					for (const block of content) {
+						if (block === null || typeof block !== "object" || block.type !== "text") continue;
+						const part = readText(block.text);
+						if (part !== undefined) parts.push(part);
+					}
+					text = parts.join("\n");
+				} else {
+					text = readText(content);
+				}
+				if (text?.trim()) {
 					if (texts.length < 5) texts.push(text);
 					else first = text;
 				}
 			}
-			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
+			current = current.parentId ? resolveTitleEntry(current.parentId) : undefined;
 			distance++;
 			if (current && current.id === checkpoint) return [];
 			if (distance === power) {

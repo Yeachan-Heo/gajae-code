@@ -98,6 +98,16 @@ export function buildConversationTitleInput(
 }
 
 /**
+ * Whether persisted history can be used as title input under current settings. When secret
+ * obfuscation is enabled, the source project's secret policy for old persisted entries cannot
+ * be recovered after a session move, so only sanitized live summaries are eligible.
+ */
+export function titlePersistedHistoryAllowed(settings: Settings): boolean {
+	const reader = settings as Partial<Pick<Settings, "get">>;
+	return typeof reader.get !== "function" || reader.get("secrets.enabled") !== true;
+}
+
+/**
  * Title input for `/rename` without an argument. After compaction the live context may hold no
  * user message, so this falls back, in order, to the user text persisted on the active branch
  * (cold-spilled entries skipped, only text payloads resolved) and then to the newest compaction or branch
@@ -107,15 +117,17 @@ export function buildConversationTitleInputWithFallback(
 	messages: readonly AgentMessage[],
 	sessionManager: Pick<SessionManager, "getActiveBranchUserTexts"> | undefined,
 	obfuscateText?: (text: string) => string,
+	options: { allowPersistedUserText?: boolean } = {},
 ): string | undefined {
 	const live = buildConversationTitleInput(messages, obfuscateText);
 	if (live) return live;
 
 	// Read only the bounded eligible active-branch user text, filtering evicted entries
 	// before resolving any payloads, while preserving persisted-user-before-summary precedence.
-	const persisted = sessionManager
-		? formatUserMessagesForTitle(sessionManager.getActiveBranchUserTexts(), obfuscateText)
-		: undefined;
+	const persisted =
+		options.allowPersistedUserText !== false && sessionManager
+			? formatUserMessagesForTitle(sessionManager.getActiveBranchUserTexts(), obfuscateText)
+			: undefined;
 	if (persisted) return persisted;
 
 	// Select the latest eligible active-path summary so the generated title reflects

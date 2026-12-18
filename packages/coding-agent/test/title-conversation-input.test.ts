@@ -1,5 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "@gajae-code/agent-core";
+import { MemoryBlobStore } from "../src/session/blob-store";
 import { SessionManager } from "../src/session/session-manager";
 import { MemorySessionStorage } from "../src/session/session-storage";
 import { buildConversationTitleInput, buildConversationTitleInputWithFallback } from "../src/utils/title-generator";
@@ -12,6 +14,10 @@ function user(content: unknown): AgentMessage {
 function assistant(text = "assistant response"): AgentMessage {
 	return { role: "assistant", content: [{ type: "text", text }], timestamp: 0 } as AgentMessage;
 }
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("buildConversationTitleInput", () => {
 	it("returns undefined without non-empty user text", () => {
@@ -138,6 +144,41 @@ describe("buildConversationTitleInputWithFallback", () => {
 			"message 98",
 			"message 99",
 		]);
+	});
+
+	it("bounds deep active-branch traversal to a constant entry budget", () => {
+		const session = persisted(...Array.from({ length: 300 }, (_, index) => `message ${index}`));
+		expect(session.getActiveBranchUserTexts()).toEqual([
+			"message 44",
+			"message 295",
+			"message 296",
+			"message 297",
+			"message 298",
+			"message 299",
+		]);
+	});
+
+	it("skips missing resident text blobs and falls back to the summary", () => {
+		for (const shape of ["string", "blocks"] as const) {
+			const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
+			const lostText = `lost resident prompt ${shape} ${"x".repeat(2048)}`;
+			session.appendMessage({
+				role: "user",
+				content: shape === "string" ? lostText : [{ type: "text", text: lostText }],
+				timestamp: 0,
+			});
+			const lostHash = createHash("sha256").update(lostText, "utf8").digest("hex");
+			const originalGetSync = MemoryBlobStore.prototype.getSync;
+			vi.spyOn(MemoryBlobStore.prototype, "getSync").mockImplementation(function (
+				this: MemoryBlobStore,
+				hash: string,
+			) {
+				if (hash === lostHash) return null;
+				return originalGetSync.call(this, hash);
+			});
+			expect(buildConversationTitleInputWithFallback([summary("safe summary")], session)).toBe("safe summary");
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("uses the summary when resumed pre-compaction user blocks are malformed", async () => {
