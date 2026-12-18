@@ -2,8 +2,11 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { exactUnlink, type NativeExactFileIdentity } from "@gajae-code/natives";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { processStartTime } from "../config/file-lock";
+import { processIncarnation } from "../sdk/broker/process-incarnation";
 import { shortenPath } from "../tools/render-utils";
 
 export type GjcLaunchWorktreeMode =
@@ -154,14 +157,24 @@ async function spawnProcessGroup(
 const GIT_HOOK_SUPPRESSION_ARGS = ["-c", "core.hooksPath="] as const;
 
 function runGit(cwd: string, args: string[]): string {
-	const result = Bun.spawnSync(["git", ...args], { env: projectSafeSpawnEnv(), cwd, stdout: "pipe", stderr: "pipe" });
+	const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
+		env: projectSafeSpawnEnv(),
+		cwd,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	if (result.exitCode === 0) return result.stdout.toString().trim();
 	const stderr = sanitizeWorktreeDiagnostic(result.stderr.toString().trim());
 	throw new Error(stderr || `git ${args.join(" ")} failed`);
 }
 
 function tryRunGit(cwd: string, args: string[]): string | null {
-	const result = Bun.spawnSync(["git", ...args], { env: projectSafeSpawnEnv(), cwd, stdout: "pipe", stderr: "pipe" });
+	const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
+		env: projectSafeSpawnEnv(),
+		cwd,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	return result.exitCode === 0 ? result.stdout.toString().trim() : null;
 }
 
@@ -666,7 +679,11 @@ export function isReplaceableWorktreeTarget(worktreePath: string): boolean {
  * collision, tracked-only entries survive — and the stash is removed. When it does not exist
  * (the untracked case, or a rolled-back add that never checked out), the stash is renamed in.
  */
-export function restorePreWorktreeGjc(gjcStash: string, worktreePath: string): void {
+export function restorePreWorktreeGjc(
+	gjcStash: string,
+	worktreePath: string,
+	options: { preserveStash?: boolean } = {},
+): void {
 	fs.mkdirSync(worktreePath, { recursive: true });
 	const target = path.join(worktreePath, PRE_WORKTREE_GJC_DIR);
 	let targetStat: fs.Stats | null;
@@ -683,7 +700,11 @@ export function restorePreWorktreeGjc(gjcStash: string, worktreePath: string): v
 		if (targetStat.isSymbolicLink()) throw new Error(`worktree_path_conflict:${target}`);
 		assertRealpathContained(target, worktreePath);
 		fs.cpSync(gjcStash, target, { recursive: true, force: true });
-		fs.rmSync(gjcStash, { recursive: true, force: true });
+		if (!options.preserveStash) fs.rmSync(gjcStash, { recursive: true, force: true });
+		return;
+	}
+	if (options.preserveStash) {
+		fs.cpSync(gjcStash, target, { recursive: true });
 		return;
 	}
 	fs.renameSync(gjcStash, target);
@@ -696,8 +717,13 @@ export function restorePreWorktreeGjc(gjcStash: string, worktreePath: string): v
  * where the pre-seeded config can be recovered by hand.
  */
 export interface EvacuationHandle {
-	restore: () => void;
+	restore: (options?: { preserveStash?: boolean }) => void;
 	stashPath: string | null;
+}
+
+/** Deterministic sibling stash used to evacuate a pre-seeded `.gjc` before worktree creation. */
+export function preWorktreeGjcStashPath(worktreePath: string): string {
+	return path.join(path.dirname(worktreePath), `.gjc-pre-wt-${path.basename(worktreePath)}`);
 }
 
 /**
@@ -723,7 +749,7 @@ export function evacuatePreWorktreeTarget(worktreePath: string): EvacuationHandl
 	// bucket. Refuse it as a path conflict rather than following the link off-tree.
 	if (gjcStat.isSymbolicLink()) throw new Error(`worktree_path_conflict:${gjcSource}`);
 	assertRealpathContained(gjcSource, worktreePath);
-	const gjcStash = path.join(path.dirname(worktreePath), `.gjc-pre-wt-${path.basename(worktreePath)}`);
+	const gjcStash = preWorktreeGjcStashPath(worktreePath);
 	// A lingering stash means a prior evacuation was interrupted before its restore ran, or the
 	// path holds unrelated user data. Either way it is not ours to destroy: fail closed so the
 	// operator can inspect and remove it, rather than overwriting it before the worktree add.
@@ -732,7 +758,10 @@ export function evacuatePreWorktreeTarget(worktreePath: string): EvacuationHandl
 	}
 	fs.renameSync(gjcSource, gjcStash);
 	fs.rmdirSync(worktreePath);
-	return { restore: () => restorePreWorktreeGjc(gjcStash, worktreePath), stashPath: gjcStash };
+	return {
+		restore: options => restorePreWorktreeGjc(gjcStash, worktreePath, options),
+		stashPath: gjcStash,
+	};
 }
 
 /** Best-effort restore that never masks the failure that triggered it. */
@@ -779,15 +808,17 @@ function pruneWorktreeRegistration(repoRoot: string): void {
  * worktree. An in-repo path whose parent resolves outside the repository is
  * left untouched. A real directory is still removed with `--force`.
  */
-function removeCreatedWorktree(repoRoot: string, worktreePath: string): void {
+function removeCreatedWorktree(repoRoot: string, worktreePath: string): boolean {
 	let stat: fs.Stats | undefined;
 	try {
 		stat = fs.lstatSync(worktreePath);
 	} catch (error) {
-		if (fileSystemErrorCode(error) !== "ENOENT") {
+		if (fileSystemErrorCode(error) === "ENOENT") {
 			pruneWorktreeRegistration(repoRoot);
-			return;
+			return true;
 		}
+		pruneWorktreeRegistration(repoRoot);
+		return false;
 	}
 	// A retargeted in-repo bucket can place this path's parent outside the repository.
 	// Do not unlink that outside entry. An explicit external worktree is not this case.
@@ -796,16 +827,18 @@ function removeCreatedWorktree(repoRoot: string, worktreePath: string): void {
 		realpathEscapesRepository(repoRoot, path.dirname(worktreePath))
 	) {
 		pruneWorktreeRegistration(repoRoot);
-		return;
+		return false;
 	}
 	if (stat?.isSymbolicLink()) {
+		let removed = true;
 		try {
 			fs.unlinkSync(worktreePath);
-		} catch {
+		} catch (error) {
 			// The link may already be gone.
+			removed = fileSystemErrorCode(error) === "ENOENT";
 		}
 		pruneWorktreeRegistration(repoRoot);
-		return;
+		return removed;
 	}
 	if (
 		stat?.isDirectory() &&
@@ -813,12 +846,14 @@ function removeCreatedWorktree(repoRoot: string, worktreePath: string): void {
 		realpathEscapesRepository(repoRoot, worktreePath)
 	) {
 		pruneWorktreeRegistration(repoRoot);
-		return;
+		return false;
 	}
 	try {
 		runGit(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+		return true;
 	} catch {
 		pruneWorktreeRegistration(repoRoot);
+		return false;
 	}
 }
 
@@ -838,7 +873,7 @@ function rollbackCreatedWorktree(plan: GjcLaunchWorktreePlan): void {
  */
 export function commitPreWorktreeRestore(handle: EvacuationHandle, plan: GjcLaunchWorktreePlan): void {
 	try {
-		handle.restore();
+		handle.restore({ preserveStash: plan.ownershipProof !== undefined });
 	} catch (error) {
 		rollbackCreatedWorktree(plan);
 		const detail = error instanceof Error ? error.message : String(error);
@@ -856,33 +891,153 @@ export function commitPreWorktreeRestore(handle: EvacuationHandle, plan: GjcLaun
 	}
 }
 
+const TARGET_LOCK_VERSION = 1;
+
+type TargetLockRecord = {
+	version: typeof TARGET_LOCK_VERSION;
+	worktreePath: string;
+	pid: number;
+	startTime?: string;
+	processIncarnation: string | null;
+	timestamp: number;
+	lockId: string;
+};
+
+function isTargetLockRecord(value: unknown): value is TargetLockRecord {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const record = value as Partial<TargetLockRecord>;
+	return (
+		record.version === TARGET_LOCK_VERSION &&
+		typeof record.worktreePath === "string" &&
+		record.worktreePath.length > 0 &&
+		typeof record.pid === "number" &&
+		Number.isSafeInteger(record.pid) &&
+		record.pid > 0 &&
+		(record.startTime === undefined || (typeof record.startTime === "string" && record.startTime.length > 0)) &&
+		(record.processIncarnation === null ||
+			(typeof record.processIncarnation === "string" && record.processIncarnation.length > 0)) &&
+		typeof record.timestamp === "number" &&
+		Number.isFinite(record.timestamp) &&
+		typeof record.lockId === "string" &&
+		record.lockId.length > 0
+	);
+}
+
+type ObservedTargetLock = { record: TargetLockRecord; identity: NativeExactFileIdentity };
+
+function readTargetLock(lockPath: string): ObservedTargetLock | null {
+	try {
+		const stat = fs.lstatSync(lockPath, { bigint: true });
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096n) return null;
+		const parent = fs.lstatSync(path.dirname(lockPath), { bigint: true });
+		const bytes = fs.readFileSync(lockPath);
+		const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+		if (!isTargetLockRecord(parsed)) return null;
+		return {
+			record: parsed,
+			identity: {
+				dev: stat.dev,
+				ino: stat.ino,
+				nlink: stat.nlink,
+				parentDev: parent.dev,
+				parentIno: parent.ino,
+				size: stat.size,
+				mtimeNs: stat.mtimeNs,
+				sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+				quarantineName: `.gjc-delete-target-lock-${crypto.randomUUID()}`,
+			},
+		};
+	} catch {
+		return null;
+	}
+}
+
+function targetLockOwnerExited(record: TargetLockRecord): boolean {
+	try {
+		process.kill(record.pid, 0);
+	} catch (error) {
+		return fileSystemErrorCode(error) === "ESRCH";
+	}
+	if (record.processIncarnation !== null) {
+		const actual = processIncarnation(record.pid);
+		if (actual !== undefined) return actual !== record.processIncarnation;
+	}
+	if (record.startTime !== undefined) {
+		const actual = processStartTime(record.pid);
+		if (actual !== null) return actual !== record.startTime;
+	}
+	return false;
+}
+
+function targetLockedError(worktreePath: string, lockPath: string): Error {
+	return new Error(
+		`worktree_target_locked:${worktreePath} — another launch is preparing this worktree (lock: ${lockPath})`,
+	);
+}
+
 /**
  * Acquire a per-target filesystem lock so the replaceability check, evacuation, `git worktree
  * add`, and restore run as one critical section. Without it a second launcher racing on the same
  * target could add files between the scan and the evacuation, or move `.gjc` first and strand the
- * partially modified target. The lock is an atomic `O_EXCL` lockfile beside the target (inside the
- * git-ignored bucket); a concurrent holder fails fast with `worktree_target_locked`.
+ * partially modified target. The lockfile is published atomically with its owner process identity
+ * and only reclaimed when that owner is provably gone; a live or unverifiable holder fails fast
+ * with `worktree_target_locked`.
  */
 export function acquireTargetLock(worktreePath: string): () => void {
 	const lockPath = path.join(path.dirname(worktreePath), `.gjc-lock-${path.basename(worktreePath)}`);
+	const canonicalWorktreePath = path.resolve(worktreePath);
+	const ownStartTime = processStartTime(process.pid);
+	const record: TargetLockRecord = {
+		version: TARGET_LOCK_VERSION,
+		worktreePath: canonicalWorktreePath,
+		pid: process.pid,
+		...(ownStartTime ? { startTime: ownStartTime } : {}),
+		processIncarnation: processIncarnation(process.pid) ?? null,
+		timestamp: Date.now(),
+		lockId: crypto.randomUUID(),
+	};
+	const tempPath = `${lockPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+	let acquired = false;
 	try {
-		fs.closeSync(fs.openSync(lockPath, "wx"));
-	} catch (error) {
-		if (fileSystemErrorCode(error) === "EEXIST") {
-			throw new Error(
-				`worktree_target_locked:${worktreePath} — another launch is preparing this worktree (lock: ${lockPath})`,
-			);
+		fs.writeFileSync(tempPath, JSON.stringify(record), { encoding: "utf8", flag: "wx", mode: 0o600 });
+		for (let attempt = 0; attempt < 2 && !acquired; attempt += 1) {
+			try {
+				fs.linkSync(tempPath, lockPath);
+				acquired = true;
+			} catch (error) {
+				const code = fileSystemErrorCode(error);
+				if (code !== "EEXIST" && code !== "EPERM" && code !== "ENOTEMPTY") throw error;
+				if (attempt > 0) throw targetLockedError(worktreePath, lockPath);
+				const existing = readTargetLock(lockPath);
+				if (
+					!existing ||
+					path.resolve(existing.record.worktreePath) !== canonicalWorktreePath ||
+					!targetLockOwnerExited(existing.record)
+				) {
+					throw targetLockedError(worktreePath, lockPath);
+				}
+				const removed = exactUnlink(lockPath, existing.identity);
+				if (!removed.ok) throw targetLockedError(worktreePath, lockPath);
+			}
 		}
-		throw error;
+		if (!acquired) throw targetLockedError(worktreePath, lockPath);
+	} finally {
+		try {
+			fs.rmSync(tempPath, { force: true });
+		} catch {
+			// Best-effort cleanup of the publication temp file.
+		}
 	}
 	let released = false;
 	return () => {
 		if (released) return;
 		released = true;
 		try {
-			fs.rmSync(lockPath, { force: true });
+			const current = readTargetLock(lockPath);
+			if (!current || current.record.lockId !== record.lockId) return;
+			exactUnlink(lockPath, current.identity);
 		} catch {
-			// Best-effort release; a stranded lockfile is surfaced as worktree_target_locked next time.
+			// Best-effort release; a stranded dead-owner lockfile is reclaimed on the next launch.
 		}
 	};
 }
@@ -933,6 +1088,41 @@ function readWorktreeOwnershipMarker(plan: GjcLaunchWorktreePlan): string | null
 		return fs.readFileSync(markerPath, "utf8");
 	} catch {
 		return null;
+	}
+}
+
+function worktreeOwnershipSidecarPath(worktreePath: string): string {
+	return path.join(path.dirname(worktreePath), `.gjc-owner-${path.basename(worktreePath)}`);
+}
+
+function readWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): string | null {
+	try {
+		const sidecarPath = worktreeOwnershipSidecarPath(plan.worktreePath);
+		const stat = fs.lstatSync(sidecarPath);
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 256) return null;
+		return fs.readFileSync(sidecarPath, "utf8");
+	} catch {
+		return null;
+	}
+}
+
+function writeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): void {
+	if (!plan.ownershipProof) return;
+	const sidecarPath = worktreeOwnershipSidecarPath(plan.worktreePath);
+	const existing = readWorktreeOwnershipSidecar(plan);
+	if (existing !== null) {
+		if (existing === plan.ownershipProof) return;
+		throw new Error(`worktree_path_conflict:${sidecarPath}`);
+	}
+	fs.writeFileSync(sidecarPath, plan.ownershipProof, { encoding: "utf8", flag: "wx", mode: 0o600 });
+}
+
+function removeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): void {
+	if (!plan.ownershipProof || readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof) return;
+	try {
+		fs.rmSync(worktreeOwnershipSidecarPath(plan.worktreePath), { force: true });
+	} catch {
+		// Best-effort cleanup of the claim ownership sidecar.
 	}
 }
 
@@ -1027,6 +1217,7 @@ function ensureLaunchWorktreeSync(
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;
 		const args = buildWorktreeAddArgs(plan, branchAlreadyExisted);
 		const evacuation = evacuatePreWorktreeTarget(plan.worktreePath);
+		writeWorktreeOwnershipSidecar(plan);
 		try {
 			const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
 				env: projectSafeSpawnEnv(),
@@ -1039,6 +1230,7 @@ function ensureLaunchWorktreeSync(
 			}
 		} catch (error) {
 			tryRestore(evacuation.restore);
+			removeWorktreeOwnershipSidecar(plan);
 			throw error;
 		}
 		if (plan.ownershipProof) {
@@ -1047,6 +1239,7 @@ function ensureLaunchWorktreeSync(
 			} catch (error) {
 				rollbackCreatedWorktree(plan);
 				tryRestore(evacuation.restore);
+				removeWorktreeOwnershipSidecar(plan);
 				throw error;
 			}
 		}
@@ -1137,6 +1330,7 @@ export async function ensureLaunchWorktreeCancellable(
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;
 		const args = buildWorktreeAddArgs(plan, branchAlreadyExisted);
 		const evacuation = evacuatePreWorktreeTarget(plan.worktreePath);
+		writeWorktreeOwnershipSidecar(plan);
 		try {
 			const result = await spawnProcessGroup(
 				["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args],
@@ -1149,6 +1343,7 @@ export async function ensureLaunchWorktreeCancellable(
 			}
 		} catch (error) {
 			tryRestore(evacuation.restore);
+			removeWorktreeOwnershipSidecar(plan);
 			throw error;
 		}
 		if (plan.ownershipProof) {
@@ -1157,6 +1352,7 @@ export async function ensureLaunchWorktreeCancellable(
 			} catch (error) {
 				rollbackCreatedWorktree(plan);
 				tryRestore(evacuation.restore);
+				removeWorktreeOwnershipSidecar(plan);
 				throw error;
 			}
 		}
@@ -1427,16 +1623,36 @@ export function prepareLaunchWorktree(cwd: string, args: string[]): PreparedLaun
 export function removeOwnedLaunchWorktree(
 	plan: GjcLaunchWorktreePlan,
 	receipt: { created: boolean; reused: boolean; createdBranch: boolean },
-): void {
-	if (!receipt.created || receipt.reused) return;
-	removeCreatedWorktree(plan.repoRoot, plan.worktreePath);
-	if (receipt.createdBranch && plan.branchName) {
+): boolean {
+	if (!receipt.created || receipt.reused) return true;
+	const worktreeRemoved = removeCreatedWorktree(plan.repoRoot, plan.worktreePath);
+	let branchRemoved = true;
+	if (receipt.createdBranch && plan.branchName && branchExists(plan.repoRoot, plan.branchName)) {
 		try {
 			runGit(plan.repoRoot, ["branch", "-D", plan.branchName]);
 		} catch {
 			// Owned-branch delete is best-effort; collisions keep the pre-existing branch.
 		}
+		branchRemoved = !branchExists(plan.repoRoot, plan.branchName);
 	}
+	return worktreeRemoved && branchRemoved;
+}
+
+/** Remove the preserved pre-seeded `.gjc` backup and claim sidecar once its claim left prepared. */
+export function releasePreparedWorktreeBackup(plan: GjcLaunchWorktreePlan): void {
+	if (!plan.ownershipProof) return;
+	const owned =
+		readWorktreeOwnershipMarker(plan) === plan.ownershipProof ||
+		readWorktreeOwnershipSidecar(plan) === plan.ownershipProof;
+	if (owned) {
+		const stashPath = preWorktreeGjcStashPath(plan.worktreePath);
+		try {
+			fs.rmSync(stashPath, { recursive: true, force: true });
+		} catch {
+			// Best-effort: the worktree already holds the restored overlay.
+		}
+	}
+	removeWorktreeOwnershipSidecar(plan);
 }
 
 /** Durable pre-effect ownership facts captured before worktree preparation. */
@@ -1455,37 +1671,72 @@ export function inspectLaunchWorktreeOwnership(plan: GjcLaunchWorktreePlan): Lau
 	};
 }
 
+function worktreeHasUserChanges(plan: GjcLaunchWorktreePlan, ownership: LaunchWorktreeOwnership): boolean {
+	try {
+		if (!ownership.branchExistedBefore && runGit(plan.worktreePath, ["rev-parse", "HEAD"]) !== plan.baseRef)
+			return true;
+		const status = runGit(plan.worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored"]);
+		return status.length > 0;
+	} catch {
+		return true;
+	}
+}
+
+export type InterruptedLaunchWorktreeResult = "absent" | "removed" | "foreign" | "retained" | "locked";
+
 /**
- * Remove the exact worktree effect an interrupted preparation could leave behind.
- * Only a registered worktree matching the intended target is removed: an
- * unrelated directory, or a worktree that existed before preparation, is untouched.
+ * Reconcile the exact worktree effect an interrupted preparation could leave behind.
+ * Only a registered worktree whose ownership marker matches this claim may be removed,
+ * and only when it has no user changes and no preserved pre-seeded backup remains.
  */
-export function removeInterruptedLaunchWorktree(
+export function reconcileInterruptedLaunchWorktree(
 	plan: GjcLaunchWorktreePlan,
 	ownership: LaunchWorktreeOwnership,
-): boolean {
-	if (ownership.existedBefore || !plan.ownershipProof) return false;
+): InterruptedLaunchWorktreeResult {
+	if (ownership.existedBefore) return "absent";
+	const stashPath = preWorktreeGjcStashPath(plan.worktreePath);
+	const hasStash = fs.existsSync(stashPath);
+	const registeredBefore = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
+	if (!registeredBefore && !fs.existsSync(plan.worktreePath) && !hasStash) return "absent";
 	let releaseLock: (() => void) | undefined;
 	try {
 		releaseLock = acquireTargetLock(plan.worktreePath);
 	} catch {
-		return false;
+		return "locked";
 	}
 	try {
 		const listedAtPath = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
 		const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
-		if (!listedAtPath || !existingAtPath) return false;
+		if (!listedAtPath && !existingAtPath) {
+			return fs.existsSync(plan.worktreePath) || fs.existsSync(stashPath) ? "retained" : "absent";
+		}
+		if (!listedAtPath || !existingAtPath) return "retained";
 		const expectedBranchRef = plan.branchName ? `refs/heads/${plan.branchName}` : null;
-		if (plan.detached ? !existingAtPath.detached : existingAtPath.branchRef !== expectedBranchRef) return false;
-		// Only the exact claim that wrote the ownership token may clean up its creation.
-		if (readWorktreeOwnershipMarker(plan) !== plan.ownershipProof) return false;
-		removeOwnedLaunchWorktree(plan, {
+		if (plan.detached ? !existingAtPath.detached : existingAtPath.branchRef !== expectedBranchRef) return "foreign";
+		// Only the exact claim that wrote the ownership token or its pre-add sidecar may clean up.
+		if (!plan.ownershipProof) return "foreign";
+		if (
+			readWorktreeOwnershipMarker(plan) !== plan.ownershipProof &&
+			readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof
+		)
+			return "foreign";
+		if (fs.existsSync(stashPath)) return "retained";
+		if (worktreeHasUserChanges(plan, ownership)) return "retained";
+		const removed = removeOwnedLaunchWorktree(plan, {
 			created: true,
 			reused: false,
 			createdBranch: Boolean(plan.branchName && !ownership.branchExistedBefore),
 		});
-		return true;
+		return removed ? "removed" : "retained";
 	} finally {
 		releaseLock();
 	}
+}
+
+/** Remove the exact worktree effect an interrupted preparation could leave behind. */
+export function removeInterruptedLaunchWorktree(
+	plan: GjcLaunchWorktreePlan,
+	ownership: LaunchWorktreeOwnership,
+): boolean {
+	return reconcileInterruptedLaunchWorktree(plan, ownership) === "removed";
 }

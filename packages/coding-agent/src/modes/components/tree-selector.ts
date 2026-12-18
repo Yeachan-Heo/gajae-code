@@ -856,7 +856,7 @@ class SessionGraphList implements Component {
 					? `worktree ${worktree.name}${worktree.branch ? ` (${worktree.branch})` : ""}`
 					: `worktree ${worktree.branch ?? shortenPath(worktree.path)}`
 				: shortenPath(child.cwd);
-			const text = `[${child.hostState}] ${sanitizeGraphText(child.label)} (${child.sessionId}) · ${sanitizeGraphText(target)}`;
+			const text = `[${child.hostState}] ${sanitizeGraphText(child.label)} (${sanitizeGraphText(child.sessionId)}) · ${sanitizeGraphText(target)}`;
 			lines.push(truncateToWidth(`${cursor}${text}`, width));
 		}
 		const selected = children[this.#selectedIndex];
