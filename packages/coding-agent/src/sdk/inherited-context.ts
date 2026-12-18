@@ -22,6 +22,8 @@ export interface InheritedContext {
 	enableMcpAutoload: boolean;
 	modelId: string;
 	tools: string[];
+	/** Active MCP tool name -> parent-authorized server implementation identity. */
+	mcpTools: Record<string, string>;
 	readOnly: boolean;
 	plan: boolean;
 	runtimeAuth?: SealedRuntimeAuth;
@@ -136,6 +138,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 				"enableMcpAutoload",
 				"modelId",
 				"tools",
+				"mcpTools",
 				"readOnly",
 				"plan",
 				"runtimeAuth",
@@ -171,8 +174,25 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		typeof item.plan === "boolean" &&
 		Array.isArray(item.tools) &&
 		item.tools.length <= 1024 &&
-		item.tools.every(tool => typeof tool === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(tool))
+		item.tools.every(tool => typeof tool === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(tool)) &&
+		isInheritedMcpToolBindings(item.mcpTools)
 	);
+}
+
+function isInheritedMcpToolBindings(value: unknown): value is Record<string, string> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const entries = Object.entries(value);
+	return (
+		entries.length <= 1024 &&
+		entries.every(
+			([name, identity]) =>
+				/^[A-Za-z0-9_.:-]{1,256}$/.test(name) && typeof identity === "string" && /^[a-f0-9]{64}$/.test(identity),
+		)
+	);
+}
+
+function canonicalMcpToolBindings(bindings: Record<string, string>): Array<[string, string]> {
+	return Object.entries(bindings).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 }
 
 export function isInheritedContextBinding(value: unknown): value is InheritedContextBinding {
@@ -201,6 +221,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 				context.enableMcpAutoload,
 				context.modelId,
 				context.tools,
+				canonicalMcpToolBindings(context.mcpTools),
 				context.readOnly,
 				context.plan,
 				context.runtimeAuth?.iv ?? null,
@@ -361,7 +382,11 @@ export class InheritedContextGate {
 			runtimeAuth = openRuntimeAuth(this.#key, frame.context.runtimeAuth);
 			if (!runtimeAuth) return false;
 		}
-		this.#context = { ...frame.context, tools: [...frame.context.tools] };
+		this.#context = {
+			...frame.context,
+			tools: [...frame.context.tools],
+			mcpTools: { ...frame.context.mcpTools },
+		};
 		this.#runtimeAuth = runtimeAuth;
 		this.#installation.resolve(true);
 		for (const listener of this.#installListeners) listener(this.#context, this.#runtimeAuth);
@@ -385,12 +410,19 @@ export class InheritedContextGate {
 		if (!this.installed) throw new Error("Inherited context must be installed before accepting a turn.");
 	}
 
-	assertTool(name: string): void {
+	assertTool(name: string, mcpServerIdentity?: string | null): void {
 		this.assertTurn();
 		const context = this.#context!;
 		if (
 			!context.tools.includes(name) ||
 			((context.readOnly || context.plan) && !["read", "find", "search"].includes(name))
+		)
+			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
+		const expectedMcpIdentity = Object.hasOwn(context.mcpTools, name) ? context.mcpTools[name] : undefined;
+		if (
+			(mcpServerIdentity !== undefined &&
+				(typeof mcpServerIdentity !== "string" || expectedMcpIdentity !== mcpServerIdentity)) ||
+			(mcpServerIdentity === undefined && expectedMcpIdentity !== undefined)
 		)
 			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
 	}

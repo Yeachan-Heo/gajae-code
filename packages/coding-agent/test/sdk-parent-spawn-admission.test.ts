@@ -80,6 +80,7 @@ async function fixture(
 		enableMcpAutoload: true,
 		modelId: "fixture/child",
 		tools: ["read", "write", "bash"],
+		mcpTools: {},
 		readOnly: false,
 		plan: false,
 	};

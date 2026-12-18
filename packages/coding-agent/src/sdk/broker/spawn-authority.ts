@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	cloneSpawnRelation,
+	isPersistedAbsolutePath,
 	isSpawnRelationV1,
 	SPAWN_RELATION_VERSION,
 	type SpawnRelationV1,
@@ -640,7 +641,7 @@ function legacyRelationForAuthority(
 ): SpawnRelationV1 | undefined {
 	if (authority.relation) return authority.relation;
 	const cwd = authority.endpointCwd ?? authority.ownerCwd ?? fallbackCwd;
-	if (!cwd || !path.isAbsolute(cwd)) return undefined;
+	if (!cwd || !isPersistedAbsolutePath(cwd)) return undefined;
 	return {
 		version: SPAWN_RELATION_VERSION,
 		relationId: spawnRelationId(authority.lifecycleIdentity),
@@ -676,7 +677,7 @@ function cloneClaim(claim: SpawnClaimV2): SpawnClaimV2 {
 }
 
 function isAbsolutePathValue(value: unknown): value is string {
-	return typeof value === "string" && value.length > 0 && value.length <= 4096 && path.isAbsolute(value);
+	return typeof value === "string" && value.length > 0 && value.length <= 4096 && isPersistedAbsolutePath(value);
 }
 
 function isSpawnWorktreeIntentV1(value: unknown): value is SpawnWorktreeIntentV1 {
