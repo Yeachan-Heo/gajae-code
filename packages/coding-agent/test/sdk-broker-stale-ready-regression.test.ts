@@ -142,6 +142,32 @@ test("retire tolerates malformed primary during observation race", async () => {
 	}
 });
 
+test("retire treats a zero-byte primary marker as untouched and does not throw", async () => {
+	const pair = await makePair("retire-zero-primary");
+	try {
+		await fs.writeFile(pair.markerPath, "");
+		await fs.writeFile(pair.readyPath, JSON.stringify(deadMarker));
+		await expect(lifecycle.retireExitedLifecycleMarkerPair(pair.root, pair.id)).resolves.toBe(false);
+		expect(await fs.readFile(pair.markerPath, "utf8")).toBe("");
+		expect(await fs.readFile(pair.readyPath, "utf8")).toBe(JSON.stringify(deadMarker));
+	} finally {
+		await fs.rm(pair.root, { recursive: true, force: true });
+	}
+});
+
+test("retire keeps primary untouched when the ready sibling is a zero-byte marker", async () => {
+	const pair = await makePair("retire-zero-ready");
+	try {
+		await fs.writeFile(pair.markerPath, JSON.stringify(deadMarker));
+		await fs.writeFile(pair.readyPath, "");
+		await expect(lifecycle.retireExitedLifecycleMarkerPair(pair.root, pair.id)).resolves.toBe(false);
+		expect(await fs.readFile(pair.markerPath, "utf8")).toBe(JSON.stringify(deadMarker));
+		expect(await fs.readFile(pair.readyPath, "utf8")).toBe("");
+	} finally {
+		await fs.rm(pair.root, { recursive: true, force: true });
+	}
+});
+
 test("launch cleanup retires an exited id pair regardless of age or ready marker contents", async () => {
 	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-stale-ready-launch-"));
 	const sdk = path.join(root, "sdk");
