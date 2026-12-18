@@ -229,6 +229,49 @@ describe("--confine search/find walk worker", () => {
 	);
 
 	it.skipIf(process.platform !== "darwin")(
+		"search, ast_grep, and ast_edit do not read or write outside files through in-root hard links",
+		async () => {
+			const { parent, root, inside, outside } = await fixture();
+			cleanup.push(parent);
+			const secret = path.join(outside, "secret.ts");
+			const original = "legacyWrap(secretValue, token)\n";
+			await fs.writeFile(secret, original);
+			await fs.link(secret, path.join(inside, "alias.ts"));
+			const output = await pathUtils.runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+				const search = await new SearchTool(session(root))
+					.execute("confined-hard-link-search", { pattern: "secretValue", paths: ["dir/alias.ts"] })
+					.then(text, error => String(error));
+				const astGrep = await new AstGrepTool(session(root))
+					.execute("confined-hard-link-grep", { pat: "legacyWrap($A, $B)", paths: ["dir/alias.ts"] })
+					.then(text, error => String(error));
+				const astEdit = await new AstEditTool(session(root))
+					.execute("confined-hard-link-edit", {
+						ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
+						paths: ["dir/alias.ts"],
+					})
+					.then(text, error => String(error));
+				return { astEdit, astGrep, search };
+			});
+			expect(output.search).not.toContain("secretValue");
+			expect(output.astGrep).not.toContain("secretValue");
+			expect(output.astEdit).not.toContain("secretValue");
+			expect(await fs.readFile(secret, "utf8")).toBe(original);
+			const grep = await confinedGrep(root)({
+				pattern: "secretValue",
+				path: root,
+				hidden: true,
+				cache: false,
+			});
+			expect(JSON.stringify(grep)).not.toContain("secretValue");
+			const found = await confinedAstGrep(root, {
+				patterns: ["legacyWrap($A, $B)"],
+				path: root,
+			});
+			expect(JSON.stringify(found)).not.toContain("secretValue");
+		},
+	);
+
+	it.skipIf(process.platform !== "darwin")(
 		"ast_edit in the worker writes beneath the root only on apply",
 		async () => {
 			const { parent, root } = await fixture();

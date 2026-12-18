@@ -143,6 +143,8 @@ pub struct GrepOptions<'env> {
 	pub signal:             Option<Unknown<'env>>,
 	/// Timeout in milliseconds for the operation.
 	pub timeout_ms:         Option<u32>,
+	/// Skip files whose opened inode has more than one hard link.
+	pub reject_hard_links:  Option<bool>,
 }
 
 /// A context line (before or after a match).
@@ -541,6 +543,7 @@ struct SearchParams {
 	max_count_per_file: Option<u64>,
 	offset:             u64,
 	multiline:          bool,
+	reject_hard_links:  bool,
 }
 
 enum CompiledMatcher {
@@ -673,6 +676,10 @@ fn file_len_exceeds_limit(len: usize) -> bool {
 	u64::try_from(len).map_or(true, |len| len > MAX_FILE_BYTES)
 }
 
+fn is_multiply_linked(metadata: &pi_vfs::Metadata) -> bool {
+	metadata.nlink().is_some_and(|nlink| nlink > 1)
+}
+
 fn read_owned_prefix(
 	mut file: File,
 	limit: u64,
@@ -687,8 +694,13 @@ fn read_owned_prefix(
 }
 
 /// Read file bytes, distinguishing oversized files from other skips.
-fn read_file_bytes(fs: &BlockingFs, path: &Path, buffer: &mut Vec<u8>) -> io::Result<ReadFile> {
-	read_file_bytes_with_size(fs, path, None, buffer)
+fn read_file_bytes(
+	fs: &BlockingFs,
+	path: &Path,
+	reject_hard_links: bool,
+	buffer: &mut Vec<u8>,
+) -> io::Result<ReadFile> {
+	read_file_bytes_with_size(fs, path, None, reject_hard_links, buffer)
 }
 
 /// Read file bytes with an optional size hint from directory traversal.
@@ -696,6 +708,7 @@ fn read_file_bytes_with_size(
 	fs: &BlockingFs,
 	path: &Path,
 	size_hint: Option<u64>,
+	reject_hard_links: bool,
 	buffer: &mut Vec<u8>,
 ) -> io::Result<ReadFile> {
 	let file = match fs.open(path) {
@@ -707,10 +720,20 @@ fn read_file_bytes_with_size(
 		},
 		Err(err) => return Err(err),
 	};
+	let metadata = if size_hint.is_none() || reject_hard_links {
+		Some(file.metadata()?)
+	} else {
+		None
+	};
+	if reject_hard_links && metadata.as_ref().is_some_and(is_multiply_linked) {
+		return Ok(ReadFile::Skipped);
+	}
 	let size = if let Some(size) = size_hint {
 		size
 	} else {
-		let metadata = file.metadata()?;
+		let metadata = metadata
+			.as_ref()
+			.expect("metadata is fetched without a size hint");
 		if !metadata.is_file() {
 			return Ok(ReadFile::Skipped);
 		}
@@ -816,6 +839,7 @@ pub(crate) struct GrepConfig {
 	pub(crate) max_columns:        Option<u32>,
 	pub(crate) mode:               Option<GrepOutputMode>,
 	pub(crate) max_count_per_file: Option<u32>,
+	pub(crate) reject_hard_links:  bool,
 	/// Filesystem the search path is resolved, walked, and read through.
 	pub(crate) filesystem:         BlockingFs,
 }
@@ -1272,7 +1296,12 @@ impl PassState {
 /// only over their leading window; the remainder is dropped. The bounded owned
 /// read avoids mmap page faults when the backing file is rewritten
 /// concurrently.
-fn read_file_prefix(fs: &BlockingFs, path: &Path, buffer: &mut Vec<u8>) -> io::Result<ReadFile> {
+fn read_file_prefix(
+	fs: &BlockingFs,
+	path: &Path,
+	reject_hard_links: bool,
+	buffer: &mut Vec<u8>,
+) -> io::Result<ReadFile> {
 	let file = match fs.open(path) {
 		Ok(file) => file,
 		Err(err)
@@ -1283,7 +1312,7 @@ fn read_file_prefix(fs: &BlockingFs, path: &Path, buffer: &mut Vec<u8>) -> io::R
 		Err(err) => return Err(err),
 	};
 	let metadata = file.metadata()?;
-	if !metadata.is_file() {
+	if !metadata.is_file() || (reject_hard_links && is_multiply_linked(&metadata)) {
 		return Ok(ReadFile::Skipped);
 	}
 	let len = metadata.len();
@@ -1306,10 +1335,16 @@ fn search_one_file<M: Matcher + Sync>(
 	policy: ReadPolicy,
 ) -> FileOutcome {
 	let read = match policy {
-		ReadPolicy::Full => {
-			read_file_bytes_with_size(fs, &file.path, file_size_hint(file.size), &mut worker.buffer)
+		ReadPolicy::Full => read_file_bytes_with_size(
+			fs,
+			&file.path,
+			file_size_hint(file.size),
+			file_params.reject_hard_links,
+			&mut worker.buffer,
+		),
+		ReadPolicy::Prefix => {
+			read_file_prefix(fs, &file.path, file_params.reject_hard_links, &mut worker.buffer)
 		},
-		ReadPolicy::Prefix => read_file_prefix(fs, &file.path, &mut worker.buffer),
 	};
 	match read {
 		Ok(ReadFile::Read) => {},
@@ -1929,6 +1964,7 @@ fn search_sync(content: &[u8], options: SearchOptions) -> SearchResult {
 		max_count_per_file: None,
 		offset,
 		multiline,
+		reject_hard_links: false,
 	};
 	let result = match matcher {
 		CompiledMatcher::Rust(matcher) => run_search(&matcher, content, params),
@@ -1999,6 +2035,7 @@ fn grep_sync_with_matcher<M: Matcher + Sync>(
 		max_count_per_file: options.max_count_per_file.map(u64::from),
 		offset,
 		multiline,
+		reject_hard_links: options.reject_hard_links,
 	};
 
 	if !metadata.is_file() && !metadata.is_dir() {
@@ -2025,19 +2062,21 @@ fn grep_sync_with_matcher<M: Matcher + Sync>(
 		}
 
 		let mut buffer = Vec::new();
-		let bytes = match read_file_bytes(fs, &search_path, &mut buffer) {
+		let bytes = match read_file_bytes(fs, &search_path, options.reject_hard_links, &mut buffer) {
 			Ok(ReadFile::Read) => &buffer,
-			Ok(ReadFile::Oversized) => match read_file_prefix(fs, &search_path, &mut buffer) {
-				Ok(ReadFile::Read) => &buffer,
-				_ => {
-					return Ok(GrepResult {
-						matches:            Vec::new(),
-						total_matches:      0,
-						files_with_matches: 0,
-						files_searched:     0,
-						limit_reached:      None,
-					});
-				},
+			Ok(ReadFile::Oversized) => {
+				match read_file_prefix(fs, &search_path, options.reject_hard_links, &mut buffer) {
+					Ok(ReadFile::Read) => &buffer,
+					_ => {
+						return Ok(GrepResult {
+							matches:            Vec::new(),
+							total_matches:      0,
+							files_with_matches: 0,
+							files_searched:     0,
+							limit_reached:      None,
+						});
+					},
+				}
 			},
 			Ok(ReadFile::Skipped) | Err(_) => {
 				return Ok(GrepResult {
@@ -2315,6 +2354,7 @@ pub fn grep(
 		max_count_per_file,
 		timeout_ms,
 		signal,
+		reject_hard_links,
 	} = options;
 
 	let config = GrepConfig {
@@ -2336,6 +2376,7 @@ pub fn grep(
 		context,
 		max_columns,
 		mode,
+		reject_hard_links: reject_hard_links.unwrap_or(false),
 	};
 	let ct = task::CancelToken::new(timeout_ms, signal);
 	task::blocking("grep", ct, move |ct| grep_sync(config, on_match.as_ref(), ct))
@@ -2432,6 +2473,7 @@ mod tests {
 			max_columns:        None,
 			mode:               None,
 			max_count_per_file: None,
+			reject_hard_links:  false,
 			filesystem:         BlockingFs::native(),
 		}
 	}
@@ -2511,6 +2553,31 @@ mod tests {
 		let matcher = super::build_matcher("fo+", false, false).expect("valid regex");
 		assert!(matcher.is_match(b"foooo").unwrap());
 		assert!(!matcher.is_match(b"bar").unwrap());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn reject_hard_links_skips_a_multiply_linked_file() {
+		let root = TempDirGuard::new();
+		let inside = root.path().join("inside.txt");
+		let outside = root.path().join("outside.txt");
+		write_file(&inside, "needle\n");
+		fs::hard_link(&inside, &outside).expect("hard link should be created");
+
+		let mut config = base_grep_config(&inside);
+		config.reject_hard_links = true;
+		let result = grep_sync(config, None, task::CancelToken::default()).expect("grep should run");
+		assert_eq!(result.total_matches, 0, "multiply-linked file must be skipped");
+
+		let mut config = base_grep_config(root.path());
+		config.reject_hard_links = true;
+		let result = grep_sync(config, None, task::CancelToken::default()).expect("grep should run");
+		assert_eq!(result.total_matches, 0, "directory search must skip hard-link aliases");
+
+		let mut config = base_grep_config(&inside);
+		config.reject_hard_links = false;
+		let result = grep_sync(config, None, task::CancelToken::default()).expect("grep should run");
+		assert_eq!(result.total_matches, 1, "unconfined search keeps reading hard-linked files");
 	}
 
 	#[cfg(unix)]
@@ -2806,6 +2873,7 @@ mod tests {
 			max_count_per_file,
 			offset: 0,
 			multiline: false,
+			reject_hard_links: false,
 		}
 	}
 
@@ -2820,6 +2888,7 @@ mod tests {
 			max_count_per_file: None,
 			offset: 0,
 			multiline: false,
+			reject_hard_links: false,
 		}
 	}
 
@@ -3341,7 +3410,7 @@ mod tests {
 		fs::write(&path, vec![b'a'; oversized_len]).expect("write original oversized file");
 
 		let mut buffer = Vec::new();
-		let outcome = super::read_file_prefix(&BlockingFs::native(), &path, &mut buffer)
+		let outcome = super::read_file_prefix(&BlockingFs::native(), &path, false, &mut buffer)
 			.expect("read oversized prefix");
 		assert!(matches!(outcome, super::ReadFile::Read));
 		assert_eq!(buffer.len(), prefix_len);

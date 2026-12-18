@@ -799,6 +799,7 @@ async function publishWritethroughContent(
 	}
 	if (file !== undefined) await file.write(content);
 	else await writeFileAtomically(dst, content, { localProtocolOptions });
+}
 
 interface PendingWritethrough {
 	dst: string;

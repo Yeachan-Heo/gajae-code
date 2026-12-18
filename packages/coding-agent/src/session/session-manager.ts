@@ -17969,6 +17969,7 @@ export class SessionManager {
 	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
 		// Preparation can yield while strict disposal gives up publication and releases ownership.
 		if (this.#terminalRewriteError) throw this.#terminalRewriteError;
+		this.#assertPersistedHeaderScope(entries);
 		// A full rewrite must see the complete transcript; rehydrate retired cold
 		// entries into the hot view before materializing the persisted bytes.
 		this.#ensureFullHotView();
@@ -19228,7 +19229,31 @@ export class SessionManager {
 		assertConfinementSupported();
 		const refusal = this.#confinedStoragePlacementRefusal();
 		if (refusal) throw new Error(refusal);
-		this.filesystemScope = "cwd";
+		this.#setFilesystemScope("cwd");
+	}
+
+	/**
+	 * Apply the scope to the manager and its pending header, if a fresh header is
+	 * already staged. Persisted transcripts are loaded with their header's scope.
+	 */
+	#setFilesystemScope(scope: FilesystemScope): void {
+		this.filesystemScope = scope;
+		const update = (header: SessionHeader): void => {
+			header.version = sessionVersionForScope(scope);
+			header.filesystemScope = scope;
+		};
+		const header = this.#fileEntries.find(entry => entry.type === "session");
+		if (header) update(header as SessionHeader);
+		for (const stage of this.#preparedNewSessions) update(stage.header);
+	}
+
+	#assertPersistedHeaderScope(entries: readonly FileEntry[]): void {
+		const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		if (!header) return;
+		const expectedVersion = sessionVersionForScope(this.filesystemScope);
+		if (header.version !== expectedVersion || parseFilesystemScope(header.filesystemScope) !== this.filesystemScope) {
+			throw new Error("Session header filesystem scope does not match the manager scope.");
+		}
 	}
 
 	#confinedStoragePlacementRefusal(): string | undefined {
@@ -19262,7 +19287,7 @@ export class SessionManager {
 			throw new Error("Cannot confine a session after its transcript has been published.");
 		}
 		this.#assertConfinedStoragePlacement();
-		this.filesystemScope = "cwd";
+		this.#setFilesystemScope("cwd");
 	}
 
 	/** Get usage statistics across all assistant messages in the session. */

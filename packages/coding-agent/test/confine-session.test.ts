@@ -317,74 +317,123 @@ describe("--confine CLI launch", () => {
 });
 
 describe("--confine session format version", () => {
-	it("writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
-		try {
-			const sessions = path.join(dir, ".gjc", "sessions");
-			const confined = SessionManager.create(
-				dir,
-				SessionManager.explicitDestination(sessions),
-				undefined,
-				undefined,
-				true,
-			);
-			const ordinary = SessionManager.create(
-				dir,
-				SessionManager.explicitDestination(sessions),
-				undefined,
-				undefined,
-				false,
-			);
-			await confined.ensureOnDisk();
-			await ordinary.ensureOnDisk();
-			const confinedHeader = await readHeader(confined.getSessionFile()!);
-			const ordinaryHeader = await readHeader(ordinary.getSessionFile()!);
-			await confined.close();
-			await ordinary.close();
+	it.skipIf(process.platform === "win32")(
+		"writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5",
+		async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
+			try {
+				const sessions = path.join(dir, ".gjc", "sessions");
+				const confined = SessionManager.create(
+					dir,
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					undefined,
+					true,
+				);
+				const ordinary = SessionManager.create(
+					dir,
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					undefined,
+					false,
+				);
+				await confined.ensureOnDisk();
+				await ordinary.ensureOnDisk();
+				const confinedHeader = await readHeader(confined.getSessionFile()!);
+				const ordinaryHeader = await readHeader(ordinary.getSessionFile()!);
+				await confined.close();
+				await ordinary.close();
 
-			expect(confinedHeader).toMatchObject({ version: CONFINED_SESSION_VERSION, filesystemScope: "cwd" });
-			expect(ordinaryHeader.version).toBe(CURRENT_SESSION_VERSION);
-			expect(ordinaryHeader.filesystemScope).toBeUndefined();
-			// A v5 binary accepts integer versions up to 5 only.
-			expect(confinedHeader.version as number).toBeGreaterThan(5);
-			expect(isSupportedSessionVersion(confinedHeader.version)).toBe(true);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
+				expect(confinedHeader).toMatchObject({ version: CONFINED_SESSION_VERSION, filesystemScope: "cwd" });
+				expect(ordinaryHeader.version).toBe(CURRENT_SESSION_VERSION);
+				expect(ordinaryHeader.filesystemScope).toBeUndefined();
+				// A v5 binary accepts integer versions up to 5 only.
+				expect(confinedHeader.version as number).toBeGreaterThan(5);
+				expect(isSupportedSessionVersion(confinedHeader.version)).toBe(true);
+			} finally {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform === "win32")(
+		"persists the confined header when a created manager is confined before publication",
+		async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-late-header-"));
+			const sessions = path.join(dir, ".gjc", "sessions");
+			const manager = SessionManager.create(dir, SessionManager.explicitDestination(sessions));
+			try {
+				expect(manager.getHeader()?.filesystemScope).toBeUndefined();
+				manager.confineToCwd();
+				expect(manager.getHeader()).toMatchObject({ filesystemScope: "cwd", version: CONFINED_SESSION_VERSION });
+				await manager.ensureOnDisk();
+				const file = manager.getSessionFile()!;
+				expect(await readHeader(file)).toMatchObject({
+					cwd: dir,
+					filesystemScope: "cwd",
+					version: CONFINED_SESSION_VERSION,
+				});
+				await manager.close();
+
+				const reopened = await SessionManager.open(
+					file,
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					"copy-retain",
+					"off",
+					undefined,
+					"none",
+				);
+				try {
+					expect(reopened.isFilesystemConfined()).toBe(true);
+					expect(reopened.getHeader()).toMatchObject({
+						filesystemScope: "cwd",
+						version: CONFINED_SESSION_VERSION,
+					});
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				await manager.close();
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
 	it("rejects a v6 header that does not record the confined scope", () => {
 		const base = { type: "session", id: "s", timestamp: "2025-01-01T00:00:00Z", cwd: "/w" };
 		expect(() => buildStoredSessionEntries([{ ...base, version: 6 }])).toThrow(/Unsupported session version: 6/);
 		expect(buildStoredSessionEntries([{ ...base, version: 6, filesystemScope: "cwd" } as never])).toHaveLength(1);
 		expect(() => buildStoredSessionEntries([{ ...base, version: 7 }])).toThrow(/Unsupported session version: 7/);
 	});
-	it("upgrades an older confined header to v6 and keeps it confined", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-migrate-"));
-		const file = path.join(dir, "legacy.jsonl");
-		writeTranscript(file, "legacy-confined", dir, true);
-		try {
-			const opened = await SessionManager.open(
-				file,
-				SessionManager.explicitDestination(dir),
-				undefined,
-				"copy-retain",
-				"off",
-				undefined,
-				"resume",
-			);
-			expect(opened.isFilesystemConfined()).toBe(true);
-			opened.appendMessage({ role: "user", content: "after upgrade", timestamp: 2 });
-			await opened.flush();
-			await opened.close();
-			expect(await readHeader(file)).toMatchObject({
-				id: "legacy-confined",
-				version: CONFINED_SESSION_VERSION,
-				filesystemScope: "cwd",
-			});
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
+	it.skipIf(process.platform === "win32")(
+		"upgrades an older confined header to v6 and keeps it confined",
+		async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-migrate-"));
+			const file = path.join(dir, "legacy.jsonl");
+			writeTranscript(file, "legacy-confined", dir, true);
+			try {
+				const opened = await SessionManager.open(
+					file,
+					SessionManager.explicitDestination(dir),
+					undefined,
+					"copy-retain",
+					"off",
+					undefined,
+					"resume",
+				);
+				expect(opened.isFilesystemConfined()).toBe(true);
+				opened.appendMessage({ role: "user", content: "after upgrade", timestamp: 2 });
+				await opened.flush();
+				await opened.close();
+				expect(await readHeader(file)).toMatchObject({
+					id: "legacy-confined",
+					version: CONFINED_SESSION_VERSION,
+					filesystemScope: "cwd",
+				});
+			} finally {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
 });
 
 describe("--confine session selection", () => {
@@ -1249,8 +1298,8 @@ describe("--confine platform support", () => {
 		const sessions = path.join(dir, "sessions");
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
 		// Created while the real platform is in effect, as an SDK caller could on a Unix host.
-		const supplied = SessionManager.inMemory(dir);
-		supplied.confineToCwd();
+		const supplied = process.platform === "win32" ? undefined : SessionManager.inMemory(dir);
+		supplied?.confineToCwd();
 		try {
 			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
 			expect(() =>
@@ -1269,13 +1318,15 @@ describe("--confine platform support", () => {
 					dir,
 				),
 			).rejects.toThrow(CONFINEMENT_UNSUPPORTED_ERROR);
-			await expect(createAgentSession({ cwd: dir, sessionManager: supplied })).rejects.toThrow(
-				CONFINEMENT_UNSUPPORTED_ERROR,
-			);
+			if (supplied) {
+				await expect(createAgentSession({ cwd: dir, sessionManager: supplied })).rejects.toThrow(
+					CONFINEMENT_UNSUPPORTED_ERROR,
+				);
+			}
 			expect(fsSync.existsSync(sessions)).toBe(false);
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);
-			await supplied.close();
+			await supplied?.close();
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});

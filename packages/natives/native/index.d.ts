@@ -791,6 +791,8 @@ export interface AstFindOptions {
   timeoutMs?: number
   /** When true, `path` was already checked and is not trimmed. */
   literalPath?: boolean
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Aggregated search statistics and any parse or compile diagnostics. */
@@ -953,6 +955,8 @@ export interface AstReplaceOptions {
   timeoutMs?: number
   /** When true, `path` was already checked and is not trimmed. */
   literalPath?: boolean
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Summary of an ast-grep rewrite pass, including whether disk writes occurred. */
@@ -1566,7 +1570,9 @@ export declare enum FileType {
 
 /**
  * Flush a directory entry change (creation, rename, or unlink) to durable
- * storage. On Windows this calls `FlushFileBuffers` on a directory handle,
+ * storage.
+ *
+ * On Windows this calls `FlushFileBuffers` on a directory handle,
  * which Node's `FileHandle.sync` cannot provide for directories.
  */
 export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
@@ -1776,6 +1782,8 @@ export interface GrepOptions {
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
   timeoutMs?: number
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Output mode for [`search`] and [`grep`] (string values match JS callers). */

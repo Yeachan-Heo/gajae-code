@@ -320,7 +320,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const { zipSync } = await loadFflate();
 				const zipBuffer = zipSync(zipEntries);
-				await publishArchiveBytes(resolvedArchivePath.absolutePath, zipBuffer, this.session.getLocalProtocolOptions?.());
+				await publishArchiveBytes(
+					resolvedArchivePath.absolutePath,
+					zipBuffer,
+					this.session.getLocalProtocolOptions?.(),
+				);
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
@@ -351,7 +355,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const archive = new Bun.Archive(archiveEntries);
 				const archiveBytes = await archive.bytes();
-				await publishArchiveBytes(resolvedArchivePath.absolutePath, archiveBytes, this.session.getLocalProtocolOptions?.());
+				await publishArchiveBytes(
+					resolvedArchivePath.absolutePath,
+					archiveBytes,
+					this.session.getLocalProtocolOptions?.(),
+				);
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
