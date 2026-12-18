@@ -1635,9 +1635,16 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		const bundledCodex = modelRegistry.find("openai-codex", "gpt-5.5");
 		if (!bundledCodex) throw new Error("Expected bundled openai-codex model");
 		const codexModel = { ...bundledCodex, contextWindow: 200_000, maxTokens: 32_768 };
-		const requestUrls: string[] = [];
-		using _hook = hookFetch(input => {
-			requestUrls.push(String(input instanceof Request ? input.url : input));
+		const requests: Array<{ url: string; body: string }> = [];
+		using _hook = hookFetch((input, init) => {
+			const url = String(input instanceof Request ? input.url : input);
+			const body =
+				typeof init?.body === "string"
+					? init.body
+					: init?.body instanceof Uint8Array
+						? new TextDecoder().decode(init.body)
+						: "";
+			requests.push({ url, body });
 			return new Response("not found", { status: 404, statusText: "Not Found" });
 		});
 		const loop = await buildLoopSession({
@@ -1661,8 +1668,17 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		await loop.session.prompt("go");
 		await loop.session.waitForIdle();
 
-		expect(requestUrls.filter(url => url.endsWith("/responses/compact")).length).toBeGreaterThan(0);
-		expect(requestUrls.some(url => !url.endsWith("/responses/compact"))).toBe(true);
+		expect(
+			requests.some(
+				request => request.url.endsWith("/codex/responses") && request.body.includes('"type":"compaction_trigger"'),
+			),
+		).toBe(true);
+		expect(
+			requests.some(
+				request =>
+					request.url.endsWith("/codex/responses") && !request.body.includes('"type":"compaction_trigger"'),
+			),
+		).toBe(true);
 		expect(getLatestCompactionEntry(loop.session.sessionManager.getBranch())).toBeNull();
 		expect(loop.streamCallCount()).toBe(1);
 		const compactionFailure = loop.events.find(

@@ -249,7 +249,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(session.agent.hasQueuedMessages()).toBe(true);
 
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedMessagesSpy = vi
+			.spyOn(session.agent, "continueQueuedMessages")
+			.mockImplementation(async options => {
+				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			});
 
 		// Wait for auto_compaction_end before advancing queued continuation.
 		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
@@ -477,7 +481,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 			timestamp: Date.now(),
 		});
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedMessagesSpy = vi
+			.spyOn(session.agent, "continueQueuedMessages")
+			.mockImplementation(async options => {
+				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			});
 		const { promise: firstCompactionDone, resolve: onFirstCompactionDone } = Promise.withResolvers<void>();
 		const { promise: secondCompactionDone, resolve: onSecondCompactionDone } = Promise.withResolvers<void>();
 		let compactionEndCount = 0;
