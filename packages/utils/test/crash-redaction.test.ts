@@ -35,6 +35,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 
 	it("masks closed multiline quoted values with unindented continuations in both redactors", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact('password="first\nsecond"\nafter=keep')).toBe('password="«redacted»\n«redacted»"\nafter=keep');
 			expect(redact('url=https://example.invalid\npassword="first\nsecond"\nafter=keep')).toBe(
 				'url=https://example.invalid\npassword="«redacted»\n«redacted»"\nafter=keep',
 			);

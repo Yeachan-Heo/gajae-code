@@ -372,8 +372,9 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
-		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
+	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && redacted.includes("\n")) {
+		redacted = redactMultilineQuotedCredentials(redacted, rules);
+		if (hasColon) redacted = redactFoldedHeaders(redacted, rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
