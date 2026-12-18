@@ -18,6 +18,7 @@ import {
 	verifyForeignBrokerLaunch,
 } from "../src/exec/bash-shell-guardian";
 import { signalOwnedProcessAlone } from "../src/exec/bash-shell-release";
+import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "../src/sdk/broker/launch-environment-provenance";
 
 type ProcessDouble = { pid: number; incarnation: string; children: () => NativeProcess[] };
 
@@ -596,6 +597,16 @@ describe("bash-shell-guardian", () => {
 					"/b",
 				]),
 			).toBe("/b");
+			expect(
+				sdkBrokerAgentDirFromArgs([
+					"gjc",
+					"sdk",
+					"broker-internal",
+					"--agent-dir",
+					"/a",
+					BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+				]),
+			).toBe("/a");
 		});
 
 		it("rejects other sdk commands and malformed broker argv", () => {
@@ -608,6 +619,17 @@ describe("bash-shell-guardian", () => {
 			expect(sdkBrokerAgentDirFromArgs(["gjc", "sdk", "broker-internal", "--agent-dir", ""])).toBeUndefined();
 			expect(
 				sdkBrokerAgentDirFromArgs(["gjc", "sdk", "broker-internal", "--agent-dir", "/a", "--extra"]),
+			).toBeUndefined();
+			expect(
+				sdkBrokerAgentDirFromArgs([
+					"gjc",
+					"sdk",
+					"broker-internal",
+					"--agent-dir",
+					"/a",
+					BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+					"--extra",
+				]),
 			).toBeUndefined();
 		});
 	});
@@ -697,6 +719,18 @@ describe("bash-shell-guardian", () => {
 			});
 			expect([...spared].sort()).toEqual([10, 11]);
 			expect(calls).toEqual([[10, "b", process.execPath]]);
+		});
+
+		it("spares a broker launch that appends only the stdin-provenance marker", async () => {
+			const deps = {
+				...launchDeps,
+				readDiscovery: async () => ({ pid: 10, incarnation: "b" }),
+				lineage: () => new Set([10]),
+				incarnationOf: () => "b",
+			};
+			const withMarker = [...brokerArgv("/agent"), BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG];
+			expect([...(await findSparedSdkBrokerPids([owned(10, "b", withMarker)], deps))]).toEqual([10]);
+			expect([...(await findSparedSdkBrokerPids([owned(10, "b", [...withMarker, "--extra"])], deps))]).toEqual([]);
 		});
 
 		it("rejects altered source-mode launch options, command, or CLI path", async () => {

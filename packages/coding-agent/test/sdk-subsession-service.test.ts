@@ -1067,6 +1067,115 @@ describe("SubsessionService ownership and observation", () => {
 		expect(second.closes).toBe(1);
 	});
 
+	test("rejects steers and queued prompts once close begins", async () => {
+		const fixture = childFixture("closing");
+		const closure = Promise.withResolvers<"closed" | "uncertain">();
+		let prompts = 0;
+		let steers = 0;
+		fixture.child.close = () => closure.promise;
+		fixture.child.prompt = async () => {
+			prompts++;
+			return { clientRef: "late", commandId: "command", turnId: "turn" };
+		};
+		fixture.child.steer = async () => {
+			steers++;
+			return "queued";
+		};
+		const service = new SubsessionService({ spawn: async () => fixture.child });
+		const receipt = await service.spawn(seed);
+		const queued = service.prompt(receipt.handle, "late", "late-prompt");
+		const closing = service.cancel(receipt.handle, { scope: "session" });
+		expect(service.list().children[0]?.hostState).toBe("closing");
+		await expect(queued).rejects.toMatchObject({ code: "closed" });
+		await expect(service.steer(receipt.handle, receipt.initialTurn, "adjust", "late-steer")).rejects.toMatchObject({
+			code: "closed",
+		});
+		expect(prompts).toBe(0);
+		expect(steers).toBe(0);
+		closure.resolve("closed");
+		expect(await closing).toBe("closed");
+		await service.dispose();
+	});
+
+	test("fences an authorized but undispatched steer when close starts", async () => {
+		const pin = {
+			sessionId: "closing-fence",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const closeGate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const releaseRequest = Promise.withResolvers<void>();
+		let beforeDispatch: (() => void) | undefined;
+		let dispatches = 0;
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			reconcileSpawn: forbidden,
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				await closeGate.promise;
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(
+			async (_sessionId, _frame, _generation, _attachment, options) => {
+				beforeDispatch = () => options?.beforeDispatch?.({} as never);
+				entered.resolve();
+				await releaseRequest.promise;
+				const dispatch = async () => {
+					beforeDispatch?.();
+					dispatches++;
+					return { ok: true, result: { accepted: true, status: "queued" } };
+				};
+				return await (options?.dispatchFence ? options.dispatchFence(dispatch) : dispatch());
+			},
+		);
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			const steering = service.steer(receipt.handle, receipt.initialTurn, "adjust", "steer-key");
+			await entered.promise;
+			const closing = service.cancel(receipt.handle, { scope: "session" });
+			expect(() => beforeDispatch?.()).toThrow("closing");
+			releaseRequest.resolve();
+			await expect(steering).rejects.toThrow("closing");
+			expect(dispatches).toBe(0);
+			closeGate.resolve();
+			expect(await closing).toBe("closed");
+		} finally {
+			releaseRequest.resolve();
+			closeGate.resolve();
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
 	test("result correlation is exact and content is UTF-8 bounded without copying backend authority", async () => {
 		const fixture = childFixture("one");
 		const service = new SubsessionService({ spawn: async () => fixture.child });
