@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { asOriginalText, maskStructured } from "../src/crash-redaction";
+import { asOriginalText, findUnpairedPrivateKeySpans, maskStructured } from "../src/crash-redaction";
 
 describe("crash redaction performance regression", () => {
 	it("should find quoted container data spans in linear time", () => {
@@ -50,6 +50,20 @@ describe("crash redaction performance regression", () => {
 
 		// Should complete quickly even with deep nesting
 		expect(duration).toBeLessThan(500);
+	});
+
+	it("should check paired PEM spans in linear time", () => {
+		// Every opener must not rescan the full sorted paired span list. Sequential valid
+		// blocks would be quadratic if each opener searched from the first span.
+		const block = "-----BEGIN RSA PRIVATE KEY-----\nABCDEFGHIJKLMNOP\n-----END RSA PRIVATE KEY-----\n";
+		const text = block.repeat(30000);
+
+		const start = performance.now();
+		const spans = findUnpairedPrivateKeySpans(text);
+		const duration = performance.now() - start;
+
+		expect(spans).toEqual([]);
+		expect(duration).toBeLessThan(300);
 	});
 
 	it("should not rescan text for quoted value detection across containers", () => {

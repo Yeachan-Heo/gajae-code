@@ -249,6 +249,7 @@ export function findUnpairedPrivateKeySpans(text: string): PrivateKeySpan[] {
 	const paired = findPrivateKeySpansIn(text);
 	const spans: PrivateKeySpan[] = [];
 	let at = 0;
+	let pairedIndex = 0;
 	while (at < text.length) {
 		const begin = text.indexOf(PEM_BEGIN, at);
 		if (begin < 0) break;
@@ -257,7 +258,12 @@ export function findUnpairedPrivateKeySpans(text: string): PrivateKeySpan[] {
 			at = begin + PEM_BEGIN.length;
 			continue;
 		}
-		if (paired.some(span => begin >= span.start && begin < span.end)) {
+		// `paired` is sorted by start and openers are visited in ascending order, so the
+		// active interval only moves forward. Overlapping nested spans still cover every
+		// opener inside them because the outer span ends last.
+		while (pairedIndex < paired.length && (paired[pairedIndex] as PrivateKeySpan).end <= begin) pairedIndex++;
+		const enclosing = paired[pairedIndex];
+		if (enclosing !== undefined && begin >= enclosing.start && begin < enclosing.end) {
 			at = headerEnd;
 			continue;
 		}

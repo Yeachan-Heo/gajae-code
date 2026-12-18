@@ -95,6 +95,32 @@ describe("normalizeCrashFrames", () => {
 });
 
 describe("computeCrashFingerprint", () => {
+	it("keeps the frozen base v3 identity for a multiline Basic credential", () => {
+		// Frozen output of the base v3 redactor/normalizer at fe56a3fb81: both the scheme and
+		// the continuation token were replaced together.
+		const message = "Basic\nZml4dHVyZTpwYXNzd29yZA==";
+		const current = computeCrashFingerprint({ name: "Error", message, stack: "" }, OPTIONS);
+		expect(current.version).toBe(3);
+		expect(current.fingerprint).toBe("1ff9bf2ab48c25721e3b36af9bd89c0a");
+		expect(current.messageClass).toBe("«redacted-auth»");
+
+		// Persisted head text is masked as cue + continuation marker; it must normalize to the
+		// same identity so old and new records group together after upgrade.
+		const persisted = computeCrashFingerprint(
+			{ name: "Error", message: "Basic\n«redacted-auth»", stack: "" },
+			{ ...OPTIONS, alreadyMasked: true },
+		);
+		expect(persisted.fingerprint).toBe(current.fingerprint);
+		expect(persisted.messageClass).toBe(current.messageClass);
+
+		const header = computeCrashFingerprint(
+			{ name: "Error", message: "Authorization: Basic\nZml4dHVyZTpwYXNzd29yZA==", stack: "" },
+			OPTIONS,
+		);
+		expect(header.fingerprint).toBe("d94f9e1135962f9823f06d1ff6105e05");
+		expect(header.messageClass).toBe("Authorization: «redacted-auth»");
+	});
+
 	const stackFor = (root: string, line: number) =>
 		[
 			"Error: shared topic authority unavailable",
