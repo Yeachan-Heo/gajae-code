@@ -516,6 +516,8 @@ function controlErrors(id: string): string[] {
 		// refuses them with `live_session` and its holder, as a turn is refused; appended too.
 		// A model-backed C21 compaction is admitted like a prompt: refused with `model_unavailable`.
 		C21: ["invalid_request", "busy", "live_session", "model_unavailable"],
+		// A handoff generates with the active model, so an unavailable model refuses it the same way.
+		C34: ["invalid_request", "busy", "model_unavailable"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
 		C65: ["invalid_request", "busy", "credential_origin_required"],

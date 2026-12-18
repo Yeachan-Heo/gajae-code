@@ -533,6 +533,23 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect(b.hits.count).toBe(0);
 		});
 
+		it("refuses handoff with model_unavailable and its safe recovery message when the active model row was removed", async () => {
+			const a = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: a.url, models: ["other-model"] }]));
+			await registry.refresh("offline");
+
+			await expect(session.handoff()).rejects.toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: unavailableMessage,
+			});
+			expect(a.hits.count).toBe(2);
+		});
+
 		it("admits a manual compaction and handoff after a completed save on the saved endpoint", async () => {
 			const a = endpoint();
 			const b = endpoint();
