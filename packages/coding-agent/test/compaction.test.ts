@@ -752,20 +752,29 @@ describe("remote compaction setting", () => {
 		});
 		if (!preparation) throw new Error("Expected compaction preparation");
 
-		const fetchSpy = vi.fn(
-			(_input, _init, _next) =>
-				new Response(JSON.stringify({ output: [{ type: "compaction", encrypted_content: "new_encrypted" }] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				}),
-		);
+		const fetchSpy = vi.fn((_input: unknown, _init?: RequestInit, _next?: unknown) => {
+			const events = [
+				{ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "new_encrypted" } },
+				{ type: "response.completed", response: { status: "completed" } },
+			];
+			return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
 		using _hook = hookFetch(fetchSpy);
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
 
 		await compact(preparation, model, "test-api-key");
 
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses/compact");
+		expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses");
+		const requestBody = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body)) as {
+			input: Array<Record<string, unknown>>;
+			stream?: boolean;
+		};
+		expect(requestBody.stream).toBe(true);
+		expect(requestBody.input.at(-1)).toEqual({ type: "compaction_trigger" });
 	});
 
 	it("preserves codex assistant text signature metadata in remote compaction history", async () => {
