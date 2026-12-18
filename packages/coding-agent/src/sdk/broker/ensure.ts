@@ -804,29 +804,40 @@ function trustedBrokerTestSignalDirectory(
 
 /**
  * The host session storage module path from operator configuration only. A value a project
- * dotenv supplied is rejected, and an unreadable snapshot refuses; the path is imported by
- * the broker and its session hosts.
+ * dotenv supplied is rejected; an incomplete snapshot cannot prove provenance, so starting
+ * the broker with a configured module fails instead of silently dropping it and falling back
+ * to plaintext file storage. Provenance is checked under the original key spelling (POSIX
+ * environment names are case-sensitive) before the accepted value is normalized.
  */
 function trustedHostSessionStorageModule(environment: NodeJS.ProcessEnv): string | undefined {
-	let raw: string | undefined;
+	const candidates: Array<{ name: string; value: string }> = [];
 	for (const name of Object.keys(environment)) {
 		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
 		const value = environment[name];
-		if (value !== undefined) raw = value;
+		if (value) candidates.push({ name, value });
 	}
-	if (!raw) return undefined;
-	let accepted: string | undefined;
-	for (const snapshot of brokerSignalSnapshots()) {
-		if (snapshot.incomplete) return undefined;
-		const trusted = trustedCoordinatorEnv(
-			HOST_SESSION_STORAGE_MODULE_ENV,
-			{ [HOST_SESSION_STORAGE_MODULE_ENV]: raw },
-			snapshot,
-		);
-		if (trusted === undefined) return undefined;
-		accepted = trusted;
+	if (candidates.length === 0) return undefined;
+	const snapshots = brokerSignalSnapshots();
+	if (snapshots.some(snapshot => snapshot.incomplete))
+		throw new Error("Host session storage module provenance is incomplete; refusing to start the SDK broker.");
+	const trustedValues = new Set<string>();
+	for (const candidate of candidates) {
+		let trustedValue: string | undefined;
+		let rejected = false;
+		for (const snapshot of snapshots) {
+			const trusted = trustedCoordinatorEnv(candidate.name, environment, snapshot);
+			if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) {
+				rejected = true;
+				break;
+			}
+			trustedValue = trusted;
+		}
+		if (!rejected && trustedValue !== undefined) trustedValues.add(trustedValue);
 	}
-	return accepted;
+	if (trustedValues.size === 0) return undefined;
+	if (trustedValues.size > 1)
+		throw new Error("Host session storage module configuration is ambiguous; refusing to start the SDK broker.");
+	return [...trustedValues][0];
 }
 
 /** Drop a project-dotenv signal directory. Keep a trusted directory as the value that was accepted. */

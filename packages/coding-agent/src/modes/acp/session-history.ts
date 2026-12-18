@@ -12,6 +12,7 @@
  * snapshot plus bounded metadata reads for the rows it returns.
  */
 import { randomUUID } from "node:crypto";
+import * as path from "node:path";
 import type { SessionInfo } from "@agentclientprotocol/sdk/unstable";
 import { AcpSdkAdapterError } from "../../sdk/acp";
 import { resolveRecentSessionScopes } from "../../sdk/lifecycle/recent-sessions";
@@ -22,6 +23,8 @@ import {
 	resolveManagedSessionScope,
 } from "../../sdk/session-directory";
 import { readSessionMetadata } from "../../sdk/session-readonly/metadata";
+import { identityFor } from "../../sdk/session-readonly/scope";
+import { loadHostSessionStorage } from "../../session/host-session-storage";
 
 export const ACP_SESSION_PAGE_SIZE = 50;
 export const ACP_SESSION_LIST_CURSOR_TTL_MS = 15 * 60 * 1_000;
@@ -88,6 +91,109 @@ async function scanScope(scope: ManagedSessionScope, cwd: string): Promise<AcpSa
 	return resolvableTranscripts(listed, cwd);
 }
 
+const HOST_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function hostWorkspaceIdentity(cwd: string) {
+	try {
+		const identity = identityFor(cwd);
+		return identity.ok ? identity : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Saved transcripts the configured host store holds. Each row is admitted by the same
+ * header workspace/session-id checks as the broker's exact lookup, and ids that would
+ * be ambiguous within a workspace are omitted. No plaintext managed file is consulted.
+ */
+async function listHostStoredTranscripts(input: {
+	agentDir: string;
+	cwd?: string;
+	canonicalCwd?: string;
+}): Promise<AcpSavedTranscriptRow[]> {
+	const loading = loadHostSessionStorage();
+	if (!loading) return [];
+	const storage = await loading.catch(error => {
+		throw new AcpSdkAdapterError(
+			"unavailable",
+			`Saved ACP sessions could not be listed: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	});
+	const root = path.resolve(input.agentDir, "sessions");
+	const requestedIdentity = input.cwd === undefined ? undefined : hostWorkspaceIdentity(input.cwd);
+	if (input.cwd !== undefined && requestedIdentity === undefined) return [];
+	let files: string[];
+	try {
+		files = storage.listFilesSync(root, "*.jsonl");
+	} catch (error) {
+		throw new AcpSdkAdapterError(
+			"unavailable",
+			`Saved ACP sessions could not be listed: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	const candidates: Array<{
+		row: AcpSavedTranscriptRow;
+		workspaceKey: string;
+		sessionId: string;
+	}> = [];
+	for (const file of files) {
+		const resolvedFile = path.resolve(file);
+		const relative = path.relative(root, resolvedFile);
+		if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !resolvedFile.endsWith(".jsonl"))
+			continue;
+		let snapshot: ReturnType<NonNullable<typeof storage.readSnapshotSync>>;
+		try {
+			if (!storage.readSnapshotSync) continue;
+			snapshot = storage.readSnapshotSync(resolvedFile);
+		} catch {
+			continue;
+		}
+		if (!snapshot.stat.isFile) continue;
+		const newline = snapshot.bytes.indexOf(0x0a);
+		if (newline < 0) continue;
+		let header: { type?: unknown; id?: unknown; cwd?: unknown };
+		try {
+			header = JSON.parse(Buffer.from(snapshot.bytes.subarray(0, newline)).toString("utf8"));
+		} catch {
+			continue;
+		}
+		if (
+			header.type !== "session" ||
+			typeof header.id !== "string" ||
+			!HOST_SESSION_ID.test(header.id) ||
+			typeof header.cwd !== "string"
+		)
+			continue;
+		const workspace = hostWorkspaceIdentity(header.cwd);
+		if (!workspace) continue;
+		if (
+			requestedIdentity &&
+			(workspace.platform !== requestedIdentity.platform ||
+				workspace.canonicalPath !== requestedIdentity.canonicalPath)
+		)
+			continue;
+		candidates.push({
+			row: {
+				sessionId: header.id,
+				cwd: requestedIdentity ? (input.canonicalCwd ?? requestedIdentity.canonicalPath) : workspace.canonicalPath,
+				path: resolvedFile,
+				mtimeMs: snapshot.stat.mtimeMs,
+			},
+			workspaceKey: `${workspace.platform}\0${workspace.canonicalPath}`,
+			sessionId: header.id,
+		});
+	}
+	const counts = new Map<string, number>();
+	for (const candidate of candidates) {
+		const key = `${candidate.workspaceKey}\0${candidate.sessionId}`;
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
+	return candidates
+		.filter(candidate => counts.get(`${candidate.workspaceKey}\0${candidate.sessionId}`) === 1)
+		.map(candidate => candidate.row);
+}
+
 /**
  * List openable saved transcripts. With a cwd, only that workspace's managed scope is
  * read and rows carry `canonicalCwd`; a cwd with no resolvable scope has no openable
@@ -101,14 +207,19 @@ export async function listAcpSavedTranscripts(input: {
 }): Promise<AcpSavedTranscriptRow[]> {
 	if (input.cwd !== undefined) {
 		const resolved = await resolveManagedSessionScope({ cwd: input.cwd, agentDir: input.agentDir });
-		if (resolved.kind !== "resolved") return [];
-		return await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd);
+		const managed =
+			resolved.kind !== "resolved"
+				? []
+				: await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd);
+		const hosted = await listHostStoredTranscripts(input);
+		return [...managed, ...hosted];
 	}
 	const scopes = await resolveRecentSessionScopes({ agentDir: input.agentDir, allWorkspaces: true });
 	if (scopes.kind !== "complete")
 		throw new AcpSdkAdapterError("unavailable", `Saved ACP sessions could not be listed: ${scopes.message}`);
 	const rows: AcpSavedTranscriptRow[] = [];
 	for (const scope of scopes.scopes) rows.push(...(await scanScope(scope, scope.canonicalCwd)));
+	rows.push(...(await listHostStoredTranscripts(input)));
 	return rows;
 }
 

@@ -26,6 +26,7 @@ async function tempDir(): Promise<string> {
 
 async function probe(options: {
 	projectEnv?: string;
+	projectEnvDirectory?: boolean;
 	inherited?: string;
 	autoload: boolean;
 }): Promise<{ result: string; marker: boolean }> {
@@ -42,7 +43,8 @@ const result = pending ? await pending.then(() => "loaded", () => "error") : "un
 console.log(JSON.stringify({ result }));
 `,
 	);
-	if (options.projectEnv !== undefined) await fs.writeFile(path.join(root, ".env"), options.projectEnv);
+	if (options.projectEnvDirectory) await fs.mkdir(path.join(root, ".env"));
+	else if (options.projectEnv !== undefined) await fs.writeFile(path.join(root, ".env"), options.projectEnv);
 	const env: Record<string, string> = {};
 	for (const [name, value] of Object.entries(process.env)) {
 		if (value !== undefined) env[name] = value;
@@ -103,17 +105,28 @@ describe.each([
 			}),
 		).toEqual({ result: "loaded", marker: true });
 	});
+
+	it("fails closed when project dotenv provenance is incomplete", async () => {
+		expect(await probe({ projectEnvDirectory: true, inherited: MODULE, autoload })).toEqual({
+			result: "error",
+			marker: false,
+		});
+	});
 });
 
 const spawnCommand = { kind: "compiled" as const, file: "gjc", args: [], env: {} };
 
-async function brokerChildEnv(projectEnv: string | undefined, shellValue: string): Promise<NodeJS.ProcessEnv> {
+async function brokerChildEnv(
+	projectEnv: string | undefined,
+	shellValue: string,
+	shellKey = ENV,
+): Promise<NodeJS.ProcessEnv> {
 	const root = await tempDir();
 	if (projectEnv !== undefined) await fs.writeFile(path.join(root, ".env"), projectEnv);
 	const previous = process.cwd();
 	try {
 		process.chdir(root);
-		return brokerSpawnEnvironmentForTest(spawnCommand, { PATH: "/usr/bin:/bin", [ENV]: shellValue });
+		return brokerSpawnEnvironmentForTest(spawnCommand, { PATH: "/usr/bin:/bin", [shellKey]: shellValue });
 	} finally {
 		process.chdir(previous);
 	}
@@ -134,5 +147,18 @@ describe("broker auto-start environment host storage module provenance", () => {
 		expect(await brokerChildEnv(`${ENV}=/project/module.ts\n`, "/opt/operator-module.ts")).toMatchObject({
 			[ENV]: "/opt/operator-module.ts",
 		});
+	});
+
+	it("drops a lowercase project dotenv key passed through the named launch environment", async () => {
+		const lower = ENV.toLowerCase();
+		const environment = await brokerChildEnv(`${lower}=/project/module.ts\n`, "/project/module.ts", lower);
+		expect(environment).not.toHaveProperty(ENV);
+		expect(environment).not.toHaveProperty(lower);
+	});
+
+	it("fails broker startup when a configured operator module has incomplete provenance", async () => {
+		await expect(brokerChildEnv("A".repeat(70 * 1024), "/opt/operator-module.ts")).rejects.toThrow(
+			"provenance is incomplete",
+		);
 	});
 });

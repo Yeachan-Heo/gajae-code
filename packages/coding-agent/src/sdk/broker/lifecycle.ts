@@ -98,7 +98,7 @@ import {
 	resolveManagedSessionScope,
 } from "../session-directory";
 import { validateManagedArtifactTree } from "../session-readonly/inspection";
-import type { ManagedScope } from "../session-readonly/scope";
+import { identityFor, type ManagedScope } from "../session-readonly/scope";
 import type { SessionStorageSnapshot } from "../session-readonly/storage";
 import {
 	lifecycleKnownSecrets,
@@ -1651,6 +1651,7 @@ type ValidatedTranscript = {
 	path: string;
 	id: string;
 	identity: SessionLifecycleTranscriptIdentity;
+	storageIdentity?: { nlink: string; ctimeNs: string };
 };
 
 function serializeTranscriptIdentity(identity: {
@@ -1669,6 +1670,22 @@ function serializeTranscriptIdentity(identity: {
 		mtimeNs: identity.mtimeNs.toString(),
 		sha256: identity.sha256,
 	};
+}
+
+/** Compare existing directories by canonical identity so workspace symlink aliases agree. */
+function sameExistingWorkspace(left: string, right: string): boolean {
+	try {
+		const leftIdentity = identityFor(left);
+		const rightIdentity = identityFor(right);
+		return (
+			leftIdentity.ok &&
+			rightIdentity.ok &&
+			leftIdentity.platform === rightIdentity.platform &&
+			leftIdentity.canonicalPath === rightIdentity.canonicalPath
+		);
+	} catch {
+		return false;
+	}
 }
 async function managedCandidates(
 	broker: Broker,
@@ -1744,7 +1761,7 @@ async function validateHostStoredTranscript(
 		header.type !== "session" ||
 		header.id !== expectedSessionId ||
 		typeof header.cwd !== "string" ||
-		path.resolve(header.cwd) !== path.resolve(cwd)
+		!sameExistingWorkspace(header.cwd, cwd)
 	)
 		return fail("invalid_input", "Saved session does not match the requested workspace and session id.");
 	const sha256 = createHash("sha256").update(snapshot.bytes).digest("hex");
@@ -1755,13 +1772,17 @@ async function validateHostStoredTranscript(
 		path: canonicalPath,
 		id: expectedSessionId,
 		identity: serializeTranscriptIdentity({
-			dev: BigInt(snapshot.stat.dev),
-			ino: BigInt(snapshot.stat.ino),
+			dev: snapshot.stat.dev,
+			ino: snapshot.stat.ino,
 			size: snapshot.stat.size,
-			mtimeMs: Number(BigInt(snapshot.stat.mtimeNs) / 1_000_000n),
-			mtimeNs: BigInt(snapshot.stat.mtimeNs),
+			mtimeMs: snapshot.stat.mtimeMs,
+			mtimeNs: snapshot.stat.mtimeNs,
 			sha256,
 		}),
+		storageIdentity: {
+			nlink: (snapshot.stat.nlink ?? 1n).toString(),
+			ctimeNs: snapshot.stat.ctimeNs.toString(),
+		},
 	};
 }
 
@@ -1805,7 +1826,11 @@ export async function resolveHostStoredSavedSession(
 		savedSession: {
 			id: match.id,
 			path: match.path,
-			identity: { ...match.identity, nlink: "1", ctimeNs: match.identity.mtimeNs },
+			identity: {
+				...match.identity,
+				nlink: match.storageIdentity?.nlink ?? "1",
+				ctimeNs: match.storageIdentity?.ctimeNs ?? match.identity.mtimeNs,
+			},
 		},
 	};
 }
@@ -1892,6 +1917,35 @@ async function validateLiveResumeScope(
 		return fail("endpoint_stale", "Live session does not match the requested resume scope.");
 	const sessionPath = text(input.sessionPath);
 	if (!sessionPath) return fail("invalid_input", "sessionPath is required to resume a saved session.");
+	const hostStorage = loadHostSessionStorage();
+	if (hostStorage) {
+		const validated = await validateHostStoredTranscript(
+			broker,
+			cwd,
+			sessionPath,
+			requestedSessionId,
+			"Saved",
+			undefined,
+			hostStorage,
+		);
+		if ("ok" in validated) return validated;
+		const sessionIdentity = {
+			dev: BigInt(validated.identity.dev),
+			ino: BigInt(validated.identity.ino),
+			size: validated.identity.size,
+			mtimeMs: validated.identity.mtimeMs,
+			mtimeNs: BigInt(validated.identity.mtimeNs),
+			sha256: validated.identity.sha256,
+		};
+		if (input.sessionIdentity !== undefined && !sameSavedTranscriptIdentity(sessionIdentity, input.sessionIdentity))
+			return fail("invalid_input", "Saved session transcript identity does not match the requested snapshot.");
+		return {
+			cwd,
+			stateRoot: root,
+			sessionPath: validated.path,
+			sessionIdentity,
+		};
+	}
 	const inventory = await managedCandidates(broker, cwd, "Saved");
 	if ("ok" in inventory)
 		return fail("endpoint_stale", "Requested saved session could not be verified for the requested workspace.");

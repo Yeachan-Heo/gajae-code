@@ -41,25 +41,34 @@ export function resetHostSessionStorageForTests(): void {
 /**
  * The module path from the operator's environment only. A value the project dotenv supplied,
  * in the current directory or where this process started, is rejected; an unreadable snapshot
- * cannot prove provenance and also refuses. The path selects code to import, so a repository
- * `.env` must not choose it.
+ * cannot prove provenance and is reported separately so a configured store fails closed instead
+ * of silently falling back to plaintext file storage. The path selects code to import, so a
+ * repository `.env` must not choose it.
  */
-function trustedHostSessionStorageModule(env: Record<string, string | undefined>): string | undefined {
+type HostStorageModuleResolution =
+	| { kind: "unset" }
+	| { kind: "trusted"; specifier: string }
+	| { kind: "untrusted" }
+	| { kind: "unprovable" };
+
+function trustedHostSessionStorageModule(env: Record<string, string | undefined>): HostStorageModuleResolution {
 	const raw = env[HOST_SESSION_STORAGE_MODULE_ENV];
-	if (!raw) return undefined;
+	if (!raw) return { kind: "unset" };
 	let snapshots: ProjectEnvSnapshot[];
 	try {
 		snapshots = [projectEnvSnapshot(process.cwd()), startupProjectEnvSnapshot()];
 	} catch {
-		return undefined;
+		return { kind: "unprovable" };
 	}
+	if (snapshots.some(snapshot => snapshot.incomplete)) return { kind: "unprovable" };
 	let accepted: string | undefined;
 	for (const snapshot of snapshots) {
 		const trusted = trustedCoordinatorEnv(HOST_SESSION_STORAGE_MODULE_ENV, env, snapshot);
-		if (trusted === undefined) return undefined;
+		if (trusted === undefined) return { kind: "untrusted" };
+		if (accepted !== undefined && accepted !== trusted) return { kind: "untrusted" };
 		accepted = trusted;
 	}
-	return accepted;
+	return accepted === undefined ? { kind: "unset" } : { kind: "trusted", specifier: accepted };
 }
 
 function moduleUrl(specifier: string): string {
@@ -87,11 +96,19 @@ export function loadHostSessionStorage(
 	env: Record<string, string | undefined> = process.env,
 ): Promise<SessionStorage> | undefined {
 	if (!env[HOST_SESSION_STORAGE_MODULE_ENV]) return undefined;
-	const specifier = trustedHostSessionStorageModule(env);
-	if (specifier === undefined) {
+	const resolution = trustedHostSessionStorageModule(env);
+	if (resolution.kind === "unprovable") {
+		return Promise.reject(
+			new Error(
+				"Host session storage module provenance is incomplete; refusing to fall back to plaintext file storage.",
+			),
+		);
+	}
+	if (resolution.kind !== "trusted") {
 		if (env === process.env) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 		return undefined;
 	}
+	const specifier = resolution.specifier;
 	let pending = cache.get(specifier);
 	if (!pending) {
 		pending = (async () => {

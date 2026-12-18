@@ -10,6 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
 import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
+import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
 import { HOST_SESSION_STORAGE_MODULE_ENV } from "../src/session/host-session-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -135,6 +136,27 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect((await broker.handleRequest("session.close", { sessionId }, "vault-resume-close")).ok).toBe(true);
 	}, 90_000);
 
+	it("admits a host-store transcript through a symlink alias of the workspace", async () => {
+		if (process.platform === "win32") return;
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const alias = path.join(root, "workspace-alias");
+		await fs.symlink(root, alias, "dir");
+		const { sessionId, sessionPath } = await saveThroughStore(alias, agentDir, "alias hello");
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		expect(listed).toMatchObject({ ok: true, result: { savedSession: { id: sessionId, path: sessionPath } } });
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"alias-resume",
+		);
+		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+		expect((await broker.handleRequest("session.close", { sessionId }, "alias-close")).ok).toBe(true);
+	}, 90_000);
+
 	it("persists a broker-created host session through the store and resumes it by id", async () => {
 		const { root, agentDir, vault, broker } = await fixture(vaultModule);
 		const answer = "vault provider answer";
@@ -198,7 +220,9 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect(vault).toBe(path.join(root, "vault"));
 
 		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
-		const savedPath = (listed as { result?: { savedSession?: { path?: string } } }).result?.savedSession?.path;
+		const saved = (listed as { result?: { savedSession?: { path?: string; identity?: unknown } } }).result
+			?.savedSession;
+		const savedPath = saved?.path;
 		if (!savedPath) throw new Error(`session.list did not resolve the saved session: ${JSON.stringify(listed)}`);
 		const resumed = await broker.handleRequest(
 			"session.resume",
@@ -206,6 +230,18 @@ describe("broker session.resume with a host-supplied session store", () => {
 			"vault-resume-created",
 		);
 		if (!resumed.ok) throw new Error(resumed.error.message);
+		const reattached = await broker.handleRequest(
+			"session.resume",
+			{
+				cwd: root,
+				sessionId,
+				sessionPath: savedPath,
+				...(saved.identity === undefined ? {} : { sessionIdentity: saved.identity }),
+				readinessTimeoutMs: 60_000,
+			},
+			"vault-resume-reattach",
+		);
+		expect(reattached).toMatchObject({ ok: true, result: { sessionId, reused: true } });
 		const reopenedEndpoint = (resumed.result as { endpoint: { url: string; token: string } }).endpoint;
 		const second = await SdkClient.connect(reopenedEndpoint.url, reopenedEndpoint.token, {
 			timeoutMs: 30_000,
@@ -219,6 +255,11 @@ describe("broker session.resume with a host-supplied session store", () => {
 			await second.close();
 			expect((await broker.handleRequest("session.close", { sessionId }, "vault-reopened-close")).ok).toBe(true);
 		}
+		const tail = await runTail(root, agentDir, sessionId, {});
+		expect(tail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
+		const tailText = JSON.stringify(tail);
+		expect(tailText).toContain("vault write probe");
+		expect(tailText).toContain(answer);
 	}, 180_000);
 
 	it("refuses a path outside the store scope, a foreign session id and another workspace", async () => {

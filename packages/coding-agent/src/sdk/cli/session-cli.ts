@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -12,6 +12,7 @@ import {
 	type PublicFailureKind,
 } from "../../cli/public-command-errors";
 import type { EvidenceReference } from "../../cli/public-command-evidence";
+import { loadHostSessionStorage } from "../../session/host-session-storage";
 import { repo as resolveGitRepository } from "../../utils/git";
 import { ensureBroker } from "../broker/ensure";
 import { normalizeBrokerLockRefusalError } from "../broker/lock-refusal";
@@ -51,6 +52,7 @@ import { adapterDispositionError, findOperation, type OperationKind } from "../p
 import { normalizeSdkRevisionInput } from "../protocol/revision-contracts";
 import { type SessionAttachment, SessionRouter, SessionRouterError, type SessionRouterFrame } from "../router";
 import { SessionListTraversalError, sessionListPageFromResponse, traverseSessionList } from "../session-list";
+import type { SessionStorageStat } from "../session-readonly/storage";
 import { SESSION_REQUEST_TIMEOUT_MS } from "../session-reconnect";
 import {
 	type SdkCheckpointRecordV1,
@@ -1606,6 +1608,26 @@ function matchesRetainedTranscriptIdentity(
 	}
 }
 
+function matchesRetainedTranscriptStorageIdentity(
+	identity: SessionLifecycleSavedSessionIdentity,
+	stat: SessionStorageStat,
+): boolean {
+	try {
+		return (
+			stat.isFile &&
+			stat.dev === BigInt(identity.dev) &&
+			stat.ino === BigInt(identity.ino) &&
+			(stat.nlink ?? 1n) === BigInt(identity.nlink) &&
+			stat.size === identity.size &&
+			stat.mtimeMs === identity.mtimeMs &&
+			stat.mtimeNs === BigInt(identity.mtimeNs) &&
+			stat.ctimeNs === BigInt(identity.ctimeNs)
+		);
+	} catch {
+		return false;
+	}
+}
+
 function retainedTranscriptCorrupt(): RetainedTranscriptTailError {
 	return new RetainedTranscriptTailError(
 		"corrupt",
@@ -1726,6 +1748,36 @@ async function readRetainedTranscriptTail(
 	savedSession: SessionLifecycleSavedSession,
 	afterTranscriptId?: string,
 ): Promise<unknown[]> {
+	const hostStorage = loadHostSessionStorage();
+	if (hostStorage) {
+		try {
+			const storage = await hostStorage;
+			if (!storage.readSnapshotSync) throw retainedTranscriptUnavailable();
+			const snapshot = storage.readSnapshotSync(savedSession.path);
+			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, snapshot.stat))
+				throw retainedTranscriptIdentityMismatch();
+			if (snapshot.bytes.byteLength !== snapshot.stat.size) throw retainedTranscriptUnavailable();
+			const sha256 = createHash("sha256").update(snapshot.bytes).digest("hex");
+			if (sha256 !== savedSession.identity.sha256) throw retainedTranscriptIdentityMismatch();
+			const entries = await scanRetainedTranscriptTail(
+				{
+					size: snapshot.stat.size,
+					readRange: async (start, end) => snapshot.bytes.subarray(start, end),
+				},
+				{ boundaryId: afterTranscriptId },
+			);
+			const after = storage.statSync(savedSession.path);
+			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, after))
+				throw new RetainedTranscriptTailError(
+					"changed",
+					"Retained transcript history changed while reading; refusing to replay it.",
+				);
+			return entries;
+		} catch (error) {
+			if (error instanceof RetainedTranscriptTailError) throw error;
+			throw retainedTranscriptUnavailable();
+		}
+	}
 	let descriptor: fs.FileHandle | undefined;
 	try {
 		descriptor = await fs.open(savedSession.path, retainedTranscriptOpenFlags());
