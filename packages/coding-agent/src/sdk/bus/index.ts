@@ -120,7 +120,6 @@ import {
 	createSdkSurfaceFactory,
 	masterAttestationForEffectiveHost,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
-	PROVIDER_HUMAN_REPLY_CAPABILITY,
 	reattestMasterSessionIdentity,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	type SessionSdkHost,
@@ -184,6 +183,7 @@ import {
 	waitForToolCallBoundary,
 } from "../prompt-tool-boundary";
 import { OPERATIONS } from "../protocol/operation-registry";
+import { providerHumanReplyCredentials } from "../provider-human-reply";
 import {
 	lifecycleStartupCapabilityForApi,
 	normalizeSdkStartupFailure,
@@ -5349,6 +5349,12 @@ export function createNotificationsExtension(
 				notificationServer: NotificationServer.prototype,
 			});
 			server = new NotificationServer(id, token, endpointStateRoot, true, releaseIdle !== undefined);
+			if (typeof server.configureProviderHumanReplyCredentials !== "function") {
+				throw new Error(
+					"@gajae-code/natives is out of date: missing configureProviderHumanReplyCredentials. Rebuild the native addon (bun --cwd=packages/natives run build).",
+				);
+			}
+			server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg));
 		} catch (error) {
 			if (lifecycleRequired) return failLifecycleStartup("failed", error);
 			throw error;
@@ -9484,11 +9490,11 @@ export function createNotificationsExtension(
 				};
 				const pending = pendingInteractive.get(reply.id);
 				if (pending) {
-					if (pending.humanBlocked && !reply.capabilities?.includes(PROVIDER_HUMAN_REPLY_CAPABILITY)) {
-						// Generic SDK replies hold only the session token; only a provider
-						// connection that ran the adapter's actor check may settle a
-						// human-blocked ask. Terminalize the claim and reissue the action so
-						// the ask stays answerable by the verified provider.
+					if (pending.humanBlocked && reply.providerHumanReply !== true) {
+						// Generic SDK replies hold only the session token; only a connection
+						// that proved possession of a configured notification-provider
+						// credential may settle a human-blocked ask. Terminalize the claim and
+						// reissue the action so the ask stays answerable by the provider.
 						if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
 						try {
 							native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");

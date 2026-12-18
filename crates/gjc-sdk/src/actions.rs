@@ -81,11 +81,11 @@ struct Claim {
 /// An atomically claimed reply that may be forwarded to the host exactly once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedReply {
-	pub reply:                   Reply,
-	pub reply_receipt_id:        String,
-	/// Capabilities negotiated by the authenticated connection that claimed
-	/// this reply, captured at claim time for host provenance checks.
-	pub connection_capabilities: Vec<String>,
+	pub reply:                Reply,
+	pub reply_receipt_id:     String,
+	/// True only when the claiming connection supplied server-verified provider
+	/// provenance for human-blocked replies.
+	pub provider_human_reply: bool,
 }
 
 /// Authenticated connection provenance retained for a claimed reply receipt.
@@ -580,9 +580,9 @@ impl ActionRegistry {
 			generation:    generation.to_owned(),
 		});
 		ClaimOutcome::Forward(ClaimedReply {
-			reply:                   reply.clone(),
-			reply_receipt_id:        receipt_id,
-			connection_capabilities: Vec::new(),
+			reply:                reply.clone(),
+			reply_receipt_id:     receipt_id,
+			provider_human_reply: false,
 		})
 	}
 

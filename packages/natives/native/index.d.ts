@@ -231,6 +231,12 @@ export declare class NotificationServer {
    */
   onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void
   /**
+   * Configure provider credentials accepted as server-side proof of provider
+   * provenance for human-blocked ask replies. Must be called before
+   * [`Self::start`].
+   */
+  configureProviderHumanReplyCredentials(credentials: Array<string>): void
+  /**
    * Bind the loopback endpoint and start serving. Resolves with the bound
    * endpoint info once the socket is bound.
    *
@@ -1529,10 +1535,11 @@ export declare enum FileType {
 }
 
 /**
- * Take an exclusive POSIX `flock` on an already-open descriptor, waiting at
- * most `timeout_ms` for another holder. This is the inode-level fence shared
- * by plain transcript appends and [`exact_replace_path`]'s destination lock,
- * independent of any per-home lock namespace. Returns `""` on success,
+ * Take an exclusive POSIX `flock` on an already-open descriptor.
+ *
+ * Waits at most `timeout_ms` for another holder. This is the inode-level fence
+ * shared by plain transcript appends and [`exact_replace_path`]'s destination
+ * lock, independent of any per-home lock namespace. Returns `""` on success,
  * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
  * `"unsupported"` on platforms with no advisory flock.
  */
@@ -3111,10 +3118,10 @@ export interface ReplyEvent {
   /** One-shot receipt binding this callback to the atomically claimed reply. */
   replyReceiptId: string
   /**
-   * Capabilities negotiated by the authenticated connection that claimed
-   * this reply, captured at claim time.
+   * True only when the claiming connection supplied server-verified provider
+   * provenance for human-blocked replies.
    */
-  capabilities: Array<string>
+  providerHumanReply: boolean
 }
 
 /**

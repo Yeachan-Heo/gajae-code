@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import { SdkClientError, SdkPreparedDispatchError } from "../client/client";
-import { PROVIDER_HUMAN_REPLY_CAPABILITY, SESSION_PREPARED_EVENT } from "../host/host";
+import { SESSION_PREPARED_EVENT } from "../host/host";
 
 import type { SessionRouterDeps } from "../router";
 
@@ -321,9 +321,12 @@ export class ChatDaemonRuntime {
 			// A lean final answer carries no messageRef, so the raw native copy of a
 			// positioned frame has no identity to collapse onto and would post twice.
 			positionedNotificationEffects: true,
-			// Provider actor checks run in the chat daemons before a reply is sent;
+			// The adapter proves possession of its configured provider credential so
 			// the session only trusts human-blocked replies from this connection.
-			capabilities: [PROVIDER_HUMAN_REPLY_CAPABILITY],
+			providerHumanReplyCredential:
+				input.kind === "discord"
+					? input.config.notifications.discord?.botToken
+					: (input.config.notifications.slack?.botToken ?? input.config.notifications.slack?.appToken),
 			correlateFrame,
 			deps: {
 				...deps.routerDeps,

@@ -33,6 +33,8 @@ declare module "@gajae-code/natives" {
 		onSdkFrame(callback: (err: null | Error, frame: SdkFrameEvent) => void): void;
 		/** Register the connection-close callback. Must be called before start. */
 		onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void;
+		/** Configure provider credentials accepted as proof of provider provenance. Must be called before start. */
+		configureProviderHumanReplyCredentials(credentials: string[]): void;
 		/** Register negotiated v3 client capabilities. Must be called before start. */
 		onNegotiatedCapabilities(
 			callback: (err: null | Error, connectionId: string, capabilities: string[]) => void,

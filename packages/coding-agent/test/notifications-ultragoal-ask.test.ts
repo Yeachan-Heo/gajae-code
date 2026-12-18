@@ -10,7 +10,7 @@ import {
 	recordUltragoalCriticVerdict,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { createNotificationsExtension } from "../src/sdk/bus/index";
-import { PROVIDER_HUMAN_REPLY_CAPABILITY } from "../src/sdk/host/host";
+import { providerHumanReplyProof } from "../src/sdk/provider-human-reply";
 import { AskTool } from "../src/tools/ask";
 import { getAskAnswerSource } from "../src/tools/ask-answer-registry";
 import { listPendingAsks } from "../src/tools/pending-asks";
@@ -23,6 +23,7 @@ import {
 } from "./helpers/notification-settings";
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+const PROVIDER_TOKEN = "telegram-provider-test-token";
 async function waitFor(pred: () => boolean, ms = 4000, label = "condition"): Promise<void> {
 	const start = Date.now();
 	while (!pred()) {
@@ -38,7 +39,15 @@ afterEach(async () => {
 	await cleanupFixtureRoots(cleanupRoots);
 });
 
-async function connectSocket(url: string, token: string, capabilities?: readonly string[]) {
+async function connectSocket(
+	url: string,
+	token: string,
+	options: {
+		capabilities?: readonly string[];
+		providerCredential?: string;
+		invalidProviderProof?: (connectionId: string) => string;
+	} = {},
+) {
 	const frames: Record<string, unknown>[] = [];
 	const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
 	openSockets.push(ws);
@@ -47,11 +56,33 @@ async function connectSocket(url: string, token: string, capabilities?: readonly
 		ws.addEventListener("open", () => resolve());
 		ws.addEventListener("error", () => reject(new Error("ws error")));
 	});
-	if (capabilities !== undefined) {
-		ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities }));
+	await waitFor(
+		() => frames.some(frame => frame.type === "hello" && typeof frame.connectionId === "string"),
+		4000,
+		"server hello",
+	);
+	const connectionId = (frames.find(frame => frame.type === "hello") as { connectionId: string }).connectionId;
+	ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [...(options.capabilities ?? [])] }));
+	if (options.providerCredential) {
+		ws.send(
+			JSON.stringify({
+				type: "provider_human_reply_attestation",
+				connectionId,
+				proof: providerHumanReplyProof(options.providerCredential, token, connectionId),
+			}),
+		);
+	}
+	if (options.invalidProviderProof) {
+		ws.send(
+			JSON.stringify({
+				type: "provider_human_reply_attestation",
+				connectionId,
+				proof: options.invalidProviderProof(connectionId),
+			}),
+		);
 	}
 	await sleep(150);
-	return { frames, ws };
+	return { frames, ws, connectionId };
 }
 
 async function setup() {
@@ -65,7 +96,9 @@ async function setup() {
 	const agentDir = path.join(cwd, ".gjc", "agent");
 	const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
 	cleanupRoots.push(cleanup);
-	createNotificationsExtension(api, { settings: isolatedNotificationSettings(agentDir) });
+	createNotificationsExtension(api, {
+		settings: isolatedNotificationSettings(agentDir, { "notifications.telegram.botToken": PROVIDER_TOKEN }),
+	});
 	const sid = `ultragoal-ask-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 	const ctx = {
 		cwd,
@@ -98,8 +131,16 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 	process.env.GJC_NOTIFICATIONS = "1";
 	try {
 		const { cwd, sid, token, url } = await setup();
-		const generic = await connectSocket(url, token);
-		const provider = await connectSocket(url, token, [PROVIDER_HUMAN_REPLY_CAPABILITY]);
+		const generic = await connectSocket(url, token, {
+			// A generic token-authorized client may self-assert provider status by
+			// declaring the capability without proving provider provenance.
+			capabilities: ["provider_human_reply_v1"],
+		});
+		const forged = await connectSocket(url, token, {
+			// A proof for another connection must not be accepted on this one.
+			invalidProviderProof: connectionId => providerHumanReplyProof(PROVIDER_TOKEN, token, `${connectionId}:other`),
+		});
+		const provider = await connectSocket(url, token, { providerCredential: PROVIDER_TOKEN });
 		process.env.GJC_SESSION_ID = sid;
 		await createUltragoalPlan({ cwd, brief: "Implement the story" });
 		const classification = await recordUltragoalBlockerClassification({
@@ -157,7 +198,11 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 			},
 		);
 		const isAsk = (frame: Record<string, unknown>) => frame.type === "action_needed" && frame.kind === "ask";
-		await waitFor(() => generic.frames.some(isAsk) && provider.frames.some(isAsk), 4000, "human-blocked ask action");
+		await waitFor(
+			() => generic.frames.some(isAsk) && forged.frames.some(isAsk) && provider.frames.some(isAsk),
+			4000,
+			"human-blocked ask action",
+		);
 		const action = generic.frames.find(isAsk)!;
 		expect(action.question).toBe("Which credentials?");
 		expect(action.options).toContain("Vault");
@@ -182,19 +227,30 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
 
 		// A generic SDK connection holding only the session token cannot settle a
-		// human-blocked ask, even through the generic reply frame.
+		// human-blocked ask by declaring the provider capability.
 		generic.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
 		await waitFor(
 			() => provider.frames.some(frame => isAsk(frame) && frame.id !== action.id),
 			4000,
-			"reissued human-blocked ask",
+			"reissued human-blocked ask after capability-only reply",
 		);
 		expect(settled).toBe(false);
 		const replacement = provider.frames.findLast(isAsk)!;
 		expect(replacement.id).not.toBe(action.id);
 
-		// The verified provider connection may answer using its provider capability.
-		provider.ws.send(JSON.stringify({ type: "reply", id: replacement.id, answer: 0, token }));
+		// Even a valid provider proof is bound to the exact connection that sent it.
+		forged.ws.send(JSON.stringify({ type: "reply", id: replacement.id, answer: 0, token }));
+		await waitFor(
+			() => provider.frames.some(frame => isAsk(frame) && frame.id !== action.id && frame.id !== replacement.id),
+			4000,
+			"reissued human-blocked ask after cross-connection proof",
+		);
+		expect(settled).toBe(false);
+		const finalAsk = provider.frames.findLast(isAsk)!;
+		expect(finalAsk.id).not.toBe(replacement.id);
+
+		// The verified provider connection may answer using its provider credential.
+		provider.ws.send(JSON.stringify({ type: "reply", id: finalAsk.id, answer: 0, token }));
 		const result = await execution;
 		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
 	} finally {
