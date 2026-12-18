@@ -1419,6 +1419,18 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", options).block).toBe(false);
 	});
 
+	it("does not treat a lone bracket as a glob", () => {
+		for (const command of [
+			'i=0; while [ "$i" -lt 2000 ]; do printf x; i=$((i + 1)); done',
+			"if [ -f /tmp/build-output ]; then rm -rf /tmp/build-output; fi",
+			"rm -rf /tmp/build-output/[",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		}
+		expect(checkRecursiveDeletion("rm -rf /home/age[n]t", options).block).toBe(true);
+		expect(checkRecursiveDeletion("x=n; rm -rf /home/age[$x]t", options).block).toBe(true);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"continues PATH lookup past a non-executable decoy when classifying rm",
 		async () => {
