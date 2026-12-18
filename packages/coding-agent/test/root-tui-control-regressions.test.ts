@@ -782,6 +782,39 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
 		expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
 	});
+
+	it("preserves an equal-valued concurrent role selection during default selection", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+		const separateSettings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+		settingsStores.push(separateSettings);
+		const stageEntered = Promise.withResolvers<void>();
+		const releaseStage = Promise.withResolvers<void>();
+		const originalStage = f.manager.stageDefaultModelSelection.bind(f.manager);
+		vi.spyOn(f.manager, "stageDefaultModelSelection").mockImplementation(async (...args) => {
+			stageEntered.resolve();
+			await releaseStage.promise;
+			return originalStage(...args);
+		});
+
+		const selection = f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+		await stageEntered.promise;
+		// The explicit role selection writes the value already present in durable settings.
+		await commitModelAssignments(separateSettings, new Map([["executor", initialSelector]]));
+		releaseStage.resolve();
+		await selection;
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+		expect(f.settings.get("task.agentModelOverrides").executor).toBe(initialSelector);
+	});
 });
 
 describe("#7824 configuration reload that changes the active profile in a root TUI session", () => {

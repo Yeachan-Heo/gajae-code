@@ -26,12 +26,17 @@ import {
 export { resolveModelProfileName } from "./model-profile-contract";
 
 import {
+	buildDurableModelProfileRoleWritePatch,
 	commitDurableModelProfileOwnershipWithResult,
 	type DurableModelProfileOwnership,
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
+	type ModelProfileRoleWriteSettingsPath,
+	modelProfileRoleWriteKey,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
+	readDurableModelProfileRoleWrites,
+	readDurableModelProfileRoleWritesFromRaw,
 } from "./model-profile-ownership";
 import {
 	createRegistrySelectorIndex,
@@ -314,6 +319,7 @@ export interface PreparedModelProfileActivation {
 export interface MaterializationRoleBaseline {
 	readonly modelRoles: Readonly<Record<string, ModelSelectorValue>>;
 	readonly agentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+	readonly roleWrites?: Readonly<Record<string, number>>;
 }
 
 export interface MaterializeModelProfileAssignmentOptions {
@@ -506,8 +512,11 @@ function profileOwnedRuntimeRoles(options: Pick<MaterializeModelProfileAssignmen
 }
 
 function mergeProfileOwnedMaterializedRoles(
+	settingsPath: ModelProfileRoleWriteSettingsPath,
 	durableRoles: Readonly<Record<string, ModelSelectorValue>>,
 	stagingBaseline: Readonly<Record<string, ModelSelectorValue>>,
+	stagingRoleWrites: Readonly<Record<string, number>>,
+	currentRoleWrites: Readonly<Record<string, number>>,
 	ownedRoles: Readonly<Record<string, ModelSelectorValue>>,
 	concretizeRoles: Set<string>,
 ): Record<string, ModelSelectorValue> {
@@ -516,6 +525,9 @@ function mergeProfileOwnedMaterializedRoles(
 		// Preserve a role-only durable write committed by another writer since
 		// staging instead of letting this session's stale runtime overlay win.
 		if (!selectorValuesEqual(stagingBaseline[role], durableRoles[role])) continue;
+		const writeKey = modelProfileRoleWriteKey(settingsPath, role);
+		// Equal-valued explicit selections must also win over a stale profile overlay.
+		if ((stagingRoleWrites[writeKey] ?? 0) !== (currentRoleWrites[writeKey] ?? 0)) continue;
 		merged[role] = value;
 		concretizeRoles.add(role);
 	}
@@ -543,18 +555,28 @@ function materializationRoleBases(
 	const baselineModelRoles = durableBaseline?.modelRoles ?? asRoleRecord(options.settings.getGlobal("modelRoles"));
 	const baselineAgentModelOverrides =
 		durableBaseline?.agentModelOverrides ?? asRoleRecord(options.settings.getGlobal("task.agentModelOverrides"));
+	const currentRoleWrites = current
+		? readDurableModelProfileRoleWritesFromRaw(current)
+		: readDurableModelProfileRoleWrites(options.settings.getGlobal("modelProfile.roleWrites"));
+	const baselineRoleWrites = durableBaseline?.roleWrites ?? currentRoleWrites;
 	const owned = profileOwnedRuntimeRoles(options);
 	const concretizeModelRoles = new Set<string>();
 	const concretizeAgentModelOverrides = new Set<string>();
 	const modelRoles = mergeProfileOwnedMaterializedRoles(
+		"modelRoles",
 		globalModelRoles,
 		baselineModelRoles,
+		baselineRoleWrites,
+		currentRoleWrites,
 		owned.modelRoles,
 		concretizeModelRoles,
 	);
 	const agentModelOverrides = mergeProfileOwnedMaterializedRoles(
+		"task.agentModelOverrides",
 		globalAgentModelOverrides,
 		baselineAgentModelOverrides,
+		baselineRoleWrites,
+		currentRoleWrites,
 		owned.agentModelOverrides,
 		concretizeAgentModelOverrides,
 	);
@@ -654,6 +676,24 @@ function concretizeMaterializedAssignmentValues(
 	);
 }
 
+function materializationRoleWritePatch(
+	options: Pick<MaterializeModelProfileAssignmentOptions, "settings">,
+	current: Readonly<Record<string, unknown>> | undefined,
+	modelRoles: ReadonlySet<string>,
+	agentModelOverrides: ReadonlySet<string>,
+): SettingsAtomicPatch | undefined {
+	const roleWritesCurrent =
+		current ??
+		({ modelProfile: { roleWrites: options.settings.getGlobal("modelProfile.roleWrites") } } as Readonly<
+			Record<string, unknown>
+		>);
+	const roles: Array<readonly [ModelProfileRoleWriteSettingsPath, string]> = [
+		...[...modelRoles].map(role => ["modelRoles", role] as const),
+		...[...agentModelOverrides].map(role => ["task.agentModelOverrides", role] as const),
+	];
+	return buildDurableModelProfileRoleWritePatch(roleWritesCurrent, roles);
+}
+
 function failClosedMaterialization(
 	session: Pick<ModelProfileActivationSession, "dispose">,
 	profileName: string,
@@ -686,6 +726,7 @@ async function commitMaterializedProfileAssignments(
 	const durableBaseline: MaterializationRoleBaseline = {
 		modelRoles: asRoleRecord(options.settings.getGlobal("modelRoles")),
 		agentModelOverrides: asRoleRecord(options.settings.getGlobal("task.agentModelOverrides")),
+		roleWrites: readDurableModelProfileRoleWrites(options.settings.getGlobal("modelProfile.roleWrites")),
 	};
 	const profileName = resolveMaterializationProfile(options, true)!;
 	const previousChain = options.session.getConfiguredModelChainState?.("default");
@@ -748,10 +789,18 @@ async function commitMaterializedProfileAssignments(
 						roleMaps.agentModelOverrides,
 						roleMaps.concretizeAgentModelOverrides,
 					);
-					return [
+					const patches: SettingsAtomicPatch[] = [
 						{ path: "modelRoles", op: "set", value: nextModelRoles },
 						{ path: "task.agentModelOverrides", op: "set", value: nextAgentModelOverrides },
 					];
+					const roleWritePatch = materializationRoleWritePatch(
+						options,
+						current,
+						roleMaps.concretizeModelRoles,
+						roleMaps.concretizeAgentModelOverrides,
+					);
+					if (roleWritePatch) patches.push(roleWritePatch);
+					return patches;
 				},
 				assertCurrent,
 				observed,
@@ -869,7 +918,13 @@ export async function commitModelAssignments(
 		if (!util.isDeepStrictEqual(actual, observedOwnership))
 			throw new ModelProfileOwnershipConflictError(observedOwnership.version, actual.version, actual.marker);
 		validateCurrent?.();
-		return getModelAssignmentPatches(current, requested);
+		const patches = getModelAssignmentPatches(current, requested);
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+			current,
+			[...requested.keys()].map(role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const),
+		);
+		if (roleWritePatch) patches.push(roleWritePatch);
+		return patches;
 	});
 	const publishedOwner = readDurableModelProfileOwnership(settings);
 	if (!util.isDeepStrictEqual(publishedOwner, observedOwnership)) {
@@ -939,7 +994,7 @@ export function getModelProfileAssignmentMaterializationPatches(
 	const registry = options.session.modelRegistry;
 	const previousCanonicalVariant = registry?.getSessionCanonicalVariant?.(options.session.sessionId);
 	try {
-		return [
+		const patches: SettingsAtomicPatch[] = [
 			{
 				path: "modelRoles",
 				op: "set",
@@ -955,6 +1010,14 @@ export function getModelProfileAssignmentMaterializationPatches(
 				),
 			},
 		];
+		const roleWritePatch = materializationRoleWritePatch(
+			options,
+			options.current,
+			concretizeModelRoles,
+			concretizeAgentModelOverrides,
+		);
+		if (roleWritePatch) patches.push(roleWritePatch);
+		return patches;
 	} finally {
 		if (registry) restoreCanonicalVariant(registry, options.session.sessionId, previousCanonicalVariant);
 	}

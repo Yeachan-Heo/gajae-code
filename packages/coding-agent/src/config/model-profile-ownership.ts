@@ -33,6 +33,80 @@ export interface DurableModelProfileOwnershipStore extends ModelProfileOwnership
 }
 
 export const MODEL_PROFILE_OWNERSHIP_ENTRY = "model_profile_ownership";
+export const MODEL_PROFILE_ROLE_WRITES_SETTING_PATH = "modelProfile.roleWrites" as const;
+
+export type ModelProfileRoleWriteSettingsPath = "modelRoles" | "task.agentModelOverrides";
+
+export interface DurableModelProfileRoleWrites {
+	schemaVersion: 1;
+	generations: Record<string, number>;
+}
+
+export class InvalidModelProfileRoleWritesError extends Error {
+	readonly code = "model_profile_role_writes_invalid";
+
+	constructor() {
+		super("Persisted model-profile role-write state is invalid; refusing to infer role write intent.");
+		this.name = "InvalidModelProfileRoleWritesError";
+	}
+}
+
+export function modelProfileRoleWriteKey(settingsPath: ModelProfileRoleWriteSettingsPath, role: string): string {
+	return `${settingsPath}:${role}`;
+}
+
+export function validateDurableModelProfileRoleWrites(value: unknown): DurableModelProfileRoleWrites | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (
+		record.schemaVersion !== 1 ||
+		Object.keys(record).some(key => key !== "schemaVersion" && key !== "generations") ||
+		!record.generations ||
+		typeof record.generations !== "object" ||
+		Array.isArray(record.generations)
+	)
+		return undefined;
+	const generations: Record<string, number> = {};
+	for (const [key, generation] of Object.entries(record.generations as Record<string, unknown>)) {
+		if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return undefined;
+		generations[key] = generation;
+	}
+	return { schemaVersion: 1, generations };
+}
+
+export function readDurableModelProfileRoleWrites(value: unknown): Record<string, number> {
+	if (value === undefined) return {};
+	const validated = validateDurableModelProfileRoleWrites(value);
+	if (!validated) throw new InvalidModelProfileRoleWritesError();
+	return { ...validated.generations };
+}
+
+export function readDurableModelProfileRoleWritesFromRaw(
+	raw: Readonly<Record<string, unknown>>,
+): Record<string, number> {
+	return readDurableModelProfileRoleWrites(rawValueAtPath(raw, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
+}
+
+export function buildDurableModelProfileRoleWritePatch(
+	current: Readonly<Record<string, unknown>>,
+	roles: Iterable<readonly [ModelProfileRoleWriteSettingsPath, string]>,
+): SettingsAtomicPatch | undefined {
+	const generations = readDurableModelProfileRoleWritesFromRaw(current);
+	let changed = false;
+	for (const [settingsPath, role] of roles) {
+		const key = modelProfileRoleWriteKey(settingsPath, role);
+		const next = (generations[key] ?? 0) + 1;
+		if (!Number.isSafeInteger(next)) throw new RangeError("Model-profile role-write generation is exhausted.");
+		generations[key] = next;
+		changed = true;
+	}
+	if (!changed) return undefined;
+	return {
+		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+		op: "set",
+		value: { schemaVersion: 1, generations } satisfies DurableModelProfileRoleWrites,
+	};
+}
 
 export function validateModelProfileOwnershipMarker(value: unknown): ModelProfileOwnershipMarker | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;

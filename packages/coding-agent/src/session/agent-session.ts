@@ -294,12 +294,14 @@ import {
 	validateModelProfileName,
 } from "../config/model-profile-contract";
 import {
+	buildDurableModelProfileRoleWritePatch,
 	commitDurableModelProfileOwnershipWithResult,
 	type DurableModelProfileOwnership,
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
+	readDurableModelProfileRoleWrites,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import {
@@ -27258,6 +27260,7 @@ export class AgentSession {
 		return {
 			modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
 			agentModelOverrides: structuredClone(this.settings.getGlobal("task.agentModelOverrides") ?? {}),
+			roleWrites: readDurableModelProfileRoleWrites(this.settings.getGlobal("modelProfile.roleWrites")),
 		};
 	}
 
@@ -27290,13 +27293,19 @@ export class AgentSession {
 		}
 		const requested = new Map(assignments);
 		if (!preserveRoleConfiguration) requested.set("default", selector);
-		return getModelAssignmentPatches(
+		const patches = getModelAssignmentPatches(
 			{
 				modelRoles: this.settings.getGlobal("modelRoles"),
 				"task.agentModelOverrides": this.settings.getGlobal("task.agentModelOverrides"),
 			},
 			requested,
 		);
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+			current ?? { modelProfile: { roleWrites: this.settings.getGlobal("modelProfile.roleWrites") } },
+			[...requested.keys()].map(role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const),
+		);
+		if (roleWritePatch) patches.push(roleWritePatch);
+		return patches;
 	}
 
 	#publishConcreteDefaultProfileState(materialized: boolean): void {
@@ -28408,17 +28417,24 @@ export class AgentSession {
 											formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel),
 									);
 								}
-								const requested = getModelAssignmentPatches(current, assignments);
+								const selected = getModelAssignmentPatches(current, assignments);
+								const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+									current,
+									[...assignments.keys()].map(
+										role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const,
+									),
+								);
+								if (roleWritePatch) selected.push(roleWritePatch);
 								roleRollback = {
-									previous: requested.map(patch => {
+									previous: selected.map(patch => {
 										const before = this.#rawModelSelectionPatchValue(current, patch.path);
 										return before === undefined
 											? { path: patch.path, op: "unset" }
 											: { path: patch.path, op: "set", value: structuredClone(before) };
 									}),
-									selected: requested,
+									selected,
 								};
-								return requested;
+								return selected;
 							});
 						}
 					} catch (error) {

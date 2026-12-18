@@ -147,6 +147,16 @@ describe("model-profile ownership contract", () => {
 		expect(
 			validateSettingPatch({ "modelProfile.ownership": { schemaVersion: 1, version: 1, marker: profileA } }),
 		).toHaveLength(1);
+		expect(
+			validateSettingPatch({
+				"modelProfile.roleWrites": { schemaVersion: 1, generations: { "modelRoles:default": 1 } },
+			}),
+		).toEqual([
+			{
+				path: "modelProfile.roleWrites",
+				detail: "The model-profile role-write record is internal and cannot be patched generically.",
+			},
+		]);
 	});
 
 	it("rejects extra patches that could overwrite the owner record or its projection", async () => {
