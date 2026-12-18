@@ -621,6 +621,8 @@ pub struct NativeExactFileIdentity {
 	/// every identity check. This is used by cleanup paths that remove only a
 	/// surplus alias while preserving the live transcript link.
 	pub require_hard_link: Option<bool>,
+	/// Best-effort Unix cleanup of receipt-free append locks after scrubbing.
+	pub reclaim_lock:      Option<bool>,
 }
 
 #[derive(Clone)]
@@ -2173,9 +2175,15 @@ pub fn exact_unlink(path: String, identity: NativeExactFileIdentity) -> NativeEx
 	if path.contains('\0') {
 		return NativeExactUnlinkResult::failure("io_error");
 	}
+	#[cfg(unix)]
+	let reclaim_lock = identity.reclaim_lock.unwrap_or(false);
 	let Some(identity) = exact_file_identity(&identity) else {
 		return NativeExactUnlinkResult::failure("identity_mismatch");
 	};
+	#[cfg(unix)]
+	if reclaim_lock {
+		return platform::unlink_append_lock(Path::new(&path), &identity);
+	}
 	platform::exact_unlink(Path::new(&path), &identity)
 }
 
@@ -2256,6 +2264,68 @@ pub fn exact_replace_path(
 	{
 		let _ = (source_path, destination_path, expected_source, expected_destination);
 		NativeExactUnlinkResult::failure("unsupported_platform")
+	}
+}
+
+/// Take an exclusive POSIX `flock` on an already-open descriptor.
+///
+/// Waits at most `timeout_ms` for another holder. This is the inode-level fence
+/// shared by plain transcript appends and [`exact_replace_path`]'s destination
+/// lock, independent of any per-home lock namespace. Returns `""` on success,
+/// `"busy"` when the wait ran out, `"io_error"` for any other failure, or
+/// `"unsupported"` on platforms with no advisory flock.
+#[napi]
+pub fn flock_exclusive_fd(fd: i32, timeout_ms: u32) -> String {
+	#[cfg(unix)]
+	{
+		let deadline =
+			std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+		loop {
+			// SAFETY: the caller owns `fd` and keeps it open until it unlocks or closes it.
+			if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+				return String::new();
+			}
+			let errno = std::io::Error::last_os_error().raw_os_error();
+			match errno {
+				Some(libc::EINTR) => {
+					if std::time::Instant::now() >= deadline {
+						return "busy".to_owned();
+					}
+				},
+				Some(libc::EWOULDBLOCK) => {
+					if std::time::Instant::now() >= deadline {
+						return "busy".to_owned();
+					}
+					std::thread::sleep(std::time::Duration::from_millis(5));
+				},
+				_ => return "io_error".to_owned(),
+			}
+		}
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = (fd, timeout_ms);
+		"unsupported".to_owned()
+	}
+}
+
+/// Release the exclusive `flock` taken by [`flock_exclusive_fd`]. Returns `""`
+/// on success or `"io_error"` if the kernel rejected the unlock.
+#[napi]
+pub fn flock_unlock_fd(fd: i32) -> String {
+	#[cfg(unix)]
+	{
+		// SAFETY: the caller owns `fd` and keeps it live for the unlock.
+		if unsafe { libc::flock(fd, libc::LOCK_UN) } == 0 {
+			String::new()
+		} else {
+			"io_error".to_owned()
+		}
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = fd;
+		String::new()
 	}
 }
 
@@ -6087,6 +6157,7 @@ pub(crate) mod platform {
 	enum ScrubDisposition {
 		Retain,
 		RemovePredecessor,
+		ReclaimLock,
 	}
 
 	fn scrub_regular_file_openat(
@@ -6155,8 +6226,8 @@ pub(crate) mod platform {
 			if !file_synced || !parent_synced {
 				return Err("durability_failed");
 			}
-			if matches!(disposition, ScrubDisposition::RemovePredecessor) {
-				// Replacement has no later receipt reconciliation. Keep the scrubbed
+			if !matches!(disposition, ScrubDisposition::Retain) {
+				// Neither case needs a recovery receipt. Keep the scrubbed
 				// inode pinned while rechecking its private name, never the live target.
 				// SAFETY: zero initializes the stat output; parent_fd and name are live.
 				let mut named: libc::stat = unsafe { std::mem::zeroed() };
@@ -6168,10 +6239,16 @@ pub(crate) mod platform {
 					|| named.st_nlink != 1
 					|| named.st_size != 0
 				{
+					// Optional debris removal must never strand the live exchange placeholder.
+					if matches!(disposition, ScrubDisposition::ReclaimLock) {
+						return Ok(());
+					}
 					return Err("identity_mismatch");
 				}
 				// SAFETY: the private entry was just revalidated under the pinned parent.
-				if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0 {
+				if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0
+					&& matches!(disposition, ScrubDisposition::RemovePredecessor)
+				{
 					return Err(security_code(&std::io::Error::last_os_error()));
 				}
 				// The replacement's final parent fsync covers both cleanup unlinks.
@@ -6187,6 +6264,28 @@ pub(crate) mod platform {
 	pub(super) fn exact_unlink(
 		path: &Path,
 		identity: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		unlink_with_scrub(path, identity, ScrubDisposition::Retain)
+	}
+
+	pub(super) fn unlink_append_lock(
+		path: &Path,
+		identity: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		if identity.directory
+			|| identity.detach_only
+			|| identity.allow_hard_link
+			|| identity.nlink != Some(1)
+		{
+			return NativeExactUnlinkResult::failure("invalid_request");
+		}
+		unlink_with_scrub(path, identity, ScrubDisposition::ReclaimLock)
+	}
+
+	fn unlink_with_scrub(
+		path: &Path,
+		identity: &ExactFileIdentity,
+		disposition: ScrubDisposition,
 	) -> NativeExactUnlinkResult {
 		let walk_path = descriptor_walk_path(path);
 		let base = if walk_path.is_absolute() {
@@ -6279,7 +6378,7 @@ pub(crate) mod platform {
 			unsafe { libc::close(parent_fd) };
 			return NativeExactUnlinkResult::failure("io_error");
 		};
-		let result = exact_unlink_at(parent_fd, name, path, identity);
+		let result = exact_unlink_at_with_scrub(parent_fd, name, path, identity, disposition);
 		// SAFETY: this function owns the walked parent descriptor exactly once.
 		unsafe { libc::close(parent_fd) };
 		result
@@ -7346,35 +7445,57 @@ pub(crate) mod platform {
 	pub(super) const EXACT_REPLACE_LOCK_BUDGET: std::time::Duration =
 		std::time::Duration::from_secs(2);
 
+	enum ReplaceLockFailure {
+		Busy,
+		Failed,
+		WriteDescriptorRequired,
+	}
+
 	/// Exclusive `flock` on the destination of an exact replacement, waiting at
 	/// most [`EXACT_REPLACE_LOCK_BUDGET`]. A holder that never lets go (a peer
 	/// stopped inside its own locked write) fails the replacement with the
-	/// retryable `destination_busy` before anything is renamed; any other
+	/// retryable `destination_busy` before anything is renamed; a descriptor
+	/// that must be reopened for writing (Linux NFS remote `flock` emulation)
+	/// reports [`ReplaceLockFailure::WriteDescriptorRequired`], and any other
 	/// `flock` error is `lock_failed`.
-	fn lock_replace_destination(fd: libc::c_int) -> Result<(), &'static str> {
+	fn lock_replace_destination(fd: libc::c_int) -> Result<(), ReplaceLockFailure> {
 		let deadline = std::time::Instant::now() + EXACT_REPLACE_LOCK_BUDGET;
 		loop {
 			#[cfg(test)]
 			let interrupted = REPLACE_LOCK_ALWAYS_INTERRUPTED.get();
 			#[cfg(not(test))]
 			let interrupted = false;
-			// SAFETY: `fd` is the caller's live destination descriptor; the lock
-			// goes with its close.
-			if !interrupted && unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+			#[cfg(test)]
+			let nfs_read_only = EMULATE_NFS_REMOTE_FLOCK.get() && !descriptor_is_writable(fd);
+			#[cfg(not(test))]
+			let nfs_read_only = false;
+			let locked = if interrupted || nfs_read_only {
+				false
+			} else {
+				// SAFETY: `fd` is the caller's live destination descriptor; the lock
+				// goes with its close.
+				(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }) == 0
+			};
+			if locked {
 				return Ok(());
 			}
 			let errno = if interrupted {
 				Some(libc::EINTR)
+			} else if nfs_read_only {
+				Some(libc::EBADF)
 			} else {
 				std::io::Error::last_os_error().raw_os_error()
 			};
+			if errno == Some(libc::EBADF) {
+				return Err(ReplaceLockFailure::WriteDescriptorRequired);
+			}
 			if errno != Some(libc::EINTR) && errno != Some(libc::EWOULDBLOCK) {
-				return Err("lock_failed");
+				return Err(ReplaceLockFailure::Failed);
 			}
 			// Both an interrupted call (a FUSE filesystem can keep answering
 			// EINTR) and a held lock count against the one deadline.
 			if std::time::Instant::now() >= deadline {
-				return Err("destination_busy");
+				return Err(ReplaceLockFailure::Busy);
 			}
 			if errno == Some(libc::EWOULDBLOCK) {
 				std::thread::sleep(std::time::Duration::from_millis(5));
@@ -7383,10 +7504,90 @@ pub(crate) mod platform {
 	}
 
 	#[cfg(test)]
+	fn descriptor_is_writable(fd: libc::c_int) -> bool {
+		// SAFETY: `fd` is a live descriptor owned by the caller; F_GETFL only reads
+		// flags.
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+		flags >= 0 && (flags & libc::O_ACCMODE) != libc::O_RDONLY
+	}
+
+	#[cfg(test)]
 	thread_local! {
 		/// Every destination `flock` in this thread reads as interrupted.
 		pub(super) static REPLACE_LOCK_ALWAYS_INTERRUPTED: std::cell::Cell<bool> =
 			const { std::cell::Cell::new(false) };
+		/// Emulates Linux NFS remote `flock` emulation, where the converted
+		/// POSIX write lock rejects a read-only destination descriptor with EBADF.
+		pub(super) static EMULATE_NFS_REMOTE_FLOCK: std::cell::Cell<bool> =
+			const { std::cell::Cell::new(false) };
+	}
+
+	/// Open and exclusively lock the destination inode of an exact replacement.
+	/// Linux NFS emulates `flock` with an `fcntl` write lock, which requires a
+	/// writable descriptor; retry the same no-follow open with `O_RDWR` only for
+	/// that refusal. Exact identity checks after the lock still decide what may
+	/// be replaced, and a destination that cannot be locked fails closed.
+	fn open_replace_destination_lock(
+		destination_parent: libc::c_int,
+		destination_name: &CString,
+	) -> Result<libc::c_int, &'static str> {
+		let open = |flags: libc::c_int| {
+			// SAFETY: the retained parent descriptor and NUL-terminated name are live;
+			// O_NOFOLLOW rejects a substituted symlink and O_NONBLOCK avoids blocking on
+			// a substituted special file before exact identity verification.
+			unsafe {
+				libc::openat(
+					destination_parent,
+					destination_name.as_ptr(),
+					flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+				)
+			}
+		};
+		let open_error = |errno: Option<i32>| {
+			if errno == Some(libc::ELOOP) {
+				"identity_mismatch"
+			} else {
+				"lock_failed"
+			}
+		};
+		let descriptor = open(libc::O_RDONLY);
+		if descriptor < 0 {
+			return Err(open_error(std::io::Error::last_os_error().raw_os_error()));
+		}
+		match lock_replace_destination(descriptor) {
+			Ok(()) => return Ok(descriptor),
+			Err(ReplaceLockFailure::Busy) => {
+				// SAFETY: `descriptor` is owned here and not used after the close.
+				unsafe { libc::close(descriptor) };
+				return Err("destination_busy");
+			},
+			Err(ReplaceLockFailure::Failed) => {
+				// SAFETY: `descriptor` is owned here and not used after the close.
+				unsafe { libc::close(descriptor) };
+				return Err("lock_failed");
+			},
+			Err(ReplaceLockFailure::WriteDescriptorRequired) => {
+				// SAFETY: `descriptor` is owned here and not used after the close.
+				unsafe { libc::close(descriptor) };
+			},
+		}
+		let descriptor = open(libc::O_RDWR);
+		if descriptor < 0 {
+			return Err(open_error(std::io::Error::last_os_error().raw_os_error()));
+		}
+		match lock_replace_destination(descriptor) {
+			Ok(()) => Ok(descriptor),
+			Err(ReplaceLockFailure::Busy) => {
+				// SAFETY: `descriptor` is owned here and not used after the close.
+				unsafe { libc::close(descriptor) };
+				Err("destination_busy")
+			},
+			Err(ReplaceLockFailure::Failed | ReplaceLockFailure::WriteDescriptorRequired) => {
+				// SAFETY: `descriptor` is owned here and not used after the close.
+				unsafe { libc::close(descriptor) };
+				Err("lock_failed")
+			},
+		}
 	}
 
 	#[expect(
@@ -7430,32 +7631,17 @@ pub(crate) mod platform {
 			}
 			return NativeExactUnlinkResult::failure("invalid_request");
 		}
-		let destination_lock = unsafe {
-			libc::openat(
-				destination_parent,
-				destination_name.as_ptr(),
-				libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-			)
-		};
-		let locked = if destination_lock < 0 {
-			Err(if std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
-				"identity_mismatch"
-			} else {
-				"lock_failed"
-			})
-		} else {
-			lock_replace_destination(destination_lock)
-		};
-		if let Err(code) = locked {
-			if destination_lock >= 0 {
-				unsafe { libc::close(destination_lock) };
-			}
-			unsafe {
-				libc::close(source_parent);
-				libc::close(destination_parent);
-			}
-			return NativeExactUnlinkResult::failure(code);
-		}
+		let destination_lock =
+			match open_replace_destination_lock(destination_parent, &destination_name) {
+				Ok(descriptor) => descriptor,
+				Err(code) => {
+					unsafe {
+						libc::close(source_parent);
+						libc::close(destination_parent);
+					}
+					return NativeExactUnlinkResult::failure(code);
+				},
+			};
 		let result = (|| {
 			for (parent, identity) in
 				[(source_parent, expected_source), (destination_parent, expected_destination)]
@@ -7731,32 +7917,17 @@ pub(crate) mod platform {
 			}
 			return NativeExactUnlinkResult::failure("invalid_request");
 		}
-		let destination_lock = unsafe {
-			libc::openat(
-				destination_parent,
-				destination_name.as_ptr(),
-				libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-			)
-		};
-		let locked = if destination_lock < 0 {
-			Err(if std::io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP) {
-				"identity_mismatch"
-			} else {
-				"lock_failed"
-			})
-		} else {
-			lock_replace_destination(destination_lock)
-		};
-		if let Err(code) = locked {
-			if destination_lock >= 0 {
-				unsafe { libc::close(destination_lock) };
-			}
-			unsafe {
-				libc::close(source_parent);
-				libc::close(destination_parent);
-			}
-			return NativeExactUnlinkResult::failure(code);
-		}
+		let destination_lock =
+			match open_replace_destination_lock(destination_parent, &destination_name) {
+				Ok(descriptor) => descriptor,
+				Err(code) => {
+					unsafe {
+						libc::close(source_parent);
+						libc::close(destination_parent);
+					}
+					return NativeExactUnlinkResult::failure(code);
+				},
+			};
 		let result = (|| {
 			for (parent, identity) in
 				[(source_parent, expected_source), (destination_parent, expected_destination)]
@@ -17992,6 +18163,59 @@ mod exact_replace_path_tests {
 		assert!(waited >= platform::EXACT_REPLACE_LOCK_BUDGET, "returned after {waited:?}");
 		assert_eq!(fs::read(&destination).expect("read untouched destination"), b"predecessor");
 		assert_eq!(fs::read(&source).expect("read untouched successor"), b"successor");
+	}
+
+	struct ResetNfsRemoteFlockEmulation;
+	impl ResetNfsRemoteFlockEmulation {
+		fn enable() -> Self {
+			platform::EMULATE_NFS_REMOTE_FLOCK.set(true);
+			Self
+		}
+	}
+	impl Drop for ResetNfsRemoteFlockEmulation {
+		fn drop(&mut self) {
+			platform::EMULATE_NFS_REMOTE_FLOCK.set(false);
+		}
+	}
+
+	/// Linux NFS remote `flock` emulation rejects a read-only descriptor for the
+	/// converted write lock. The destination fence retries the same no-follow
+	/// open for writing and keeps exact identity verification before
+	/// replacement.
+	#[test]
+	fn exact_replace_path_reopens_destination_for_write_under_nfs_remote_lock_emulation() {
+		let _guard = EXACT_REPLACE_HOOK_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let _emulation = ResetNfsRemoteFlockEmulation::enable();
+		let temporary = TempDir::new();
+		let source = temporary.0.join("staging");
+		let destination = temporary.0.join("session.json");
+		fs::write(&source, b"successor").expect("seed staged successor");
+		fs::write(&destination, b"predecessor").expect("seed destination predecessor");
+		let expected_source = identity(&source, &temporary.0, b"successor");
+		let expected_destination = identity(&destination, &temporary.0, b"predecessor");
+
+		let result = platform::exact_replace_path(
+			&source,
+			&destination,
+			&expected_source,
+			&expected_destination,
+		);
+		assert!(result.ok, "exact replacement failed: {:?}", result.code);
+		assert_eq!(fs::read(&destination).expect("read committed successor"), b"successor");
+		assert_no_replace_debris(&temporary.0);
+
+		fs::write(&source, b"other-successor").expect("stage another successor");
+		let mismatched = platform::exact_replace_path(
+			&source,
+			&destination,
+			&identity(&source, &temporary.0, b"other-successor"),
+			&identity(&destination, &temporary.0, b"predecessor"),
+		);
+		assert!(!mismatched.ok);
+		assert_eq!(mismatched.code.as_deref(), Some("identity_mismatch"));
+		assert_eq!(fs::read(&destination).expect("read untouched successor"), b"successor");
 	}
 
 	#[test]

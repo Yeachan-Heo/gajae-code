@@ -1529,8 +1529,26 @@ export declare enum FileType {
 }
 
 /**
+ * Take an exclusive POSIX `flock` on an already-open descriptor, waiting at
+ * most `timeout_ms` for another holder. This is the inode-level fence shared
+ * by plain transcript appends and [`exact_replace_path`]'s destination lock,
+ * independent of any per-home lock namespace. Returns `""` on success,
+ * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
+ * `"unsupported"` on platforms with no advisory flock.
+ */
+export declare function flockExclusiveFd(fd: number, timeoutMs: number): string
+
+/**
+ * Release the exclusive `flock` taken by [`flock_exclusive_fd`]. Returns `""`
+ * on success or `"io_error"` if the kernel rejected the unlock.
+ */
+export declare function flockUnlockFd(fd: number): string
+
+/**
  * Flush a directory entry change (creation, rename, or unlink) to durable
- * storage. On Windows this calls `FlushFileBuffers` on a directory handle,
+ * storage.
+ *
+ * On Windows this calls `FlushFileBuffers` on a directory handle,
  * which Node's `FileHandle.sync` cannot provide for directories.
  */
 export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
@@ -2402,6 +2420,8 @@ export interface NativeExactFileIdentity {
    * surplus alias while preserving the live transcript link.
    */
   requireHardLink?: boolean
+  /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
+  reclaimLock?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
