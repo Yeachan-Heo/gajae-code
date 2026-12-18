@@ -4,12 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { sessionStateDir } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import {
+	StateWriterTestHooks,
 	updateJsonAtomic,
 	withWorkflowStateLock,
 	writeGuardedJsonAtomic,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "@gajae-code/coding-agent/gjc-runtime/state-writer";
 import { WORKFLOW_STATE_VERSION } from "@gajae-code/coding-agent/skill-state/workflow-state-contract";
+import { flushDirectoryEntryPath } from "@gajae-code/natives";
 import { readJson } from "../helpers/read-json";
 
 const tempRoots: string[] = [];
@@ -243,6 +245,248 @@ describe("state-writer concurrency (issue #646)", () => {
 		// flight, so the observed peak concurrency stays at 1.
 		expect(maxActive).toBe(1);
 	});
+	it("publishes durable source through a symlinked workspace cwd", async () => {
+		if (process.platform === "win32") return;
+		const root = await tempDir();
+		const real = path.join(root, "real-workspace");
+		const alias = path.join(root, "workspace-alias");
+		await fs.mkdir(real, { recursive: true });
+		await fs.symlink(real, alias, "dir");
+		const target = path.join(".gjc", "state", "sessions", "symlink-cwd", "index.json");
+		const first = await writeGuardedJsonAtomic(
+			target,
+			{ marker: "symlinked-cwd" },
+			{
+				cwd: alias,
+				policy: "source",
+				expectedRevision: 0,
+				lockHeld: true,
+				durableSource: true,
+			},
+		);
+		const second = await writeGuardedJsonAtomic(
+			target,
+			{ marker: "symlinked-cwd-updated" },
+			{
+				cwd: alias,
+				policy: "source",
+				expectedRevision: 1,
+				lockHeld: true,
+				durableSource: true,
+			},
+		);
+		expect(first.written).toBe(true);
+		expect(second.written).toBe(true);
+		expect(await readJson(path.join(real, target))).toMatchObject({
+			marker: "symlinked-cwd-updated",
+			state_revision: 2,
+		});
+	});
+
+	it("rejects a symlinked publication ancestor before writing or renaming", async () => {
+		if (process.platform === "win32") return;
+		const root = await tempDir();
+		const outside = await tempDir();
+		const gjcLink = path.join(root, ".gjc");
+		await fs.symlink(outside, gjcLink, "dir");
+		const renameSpy = spyOn(fs, "rename").mockImplementation(async () => {
+			throw new Error("durable publication must not rename through a symlink");
+		});
+		try {
+			await expect(
+				writeGuardedJsonAtomic(
+					path.join(".gjc", "state", "index.json"),
+					{ marker: "escaped" },
+					{
+						cwd: root,
+						policy: "source",
+						expectedRevision: 0,
+						lockHeld: true,
+						durableSource: true,
+					},
+				),
+			).rejects.toThrow(/ELOOP|symbolic|real directory/);
+			expect(renameSpy).not.toHaveBeenCalled();
+		} finally {
+			renameSpy.mockRestore();
+		}
+		expect(await fs.readdir(outside)).toEqual([]);
+	});
+
+	it("rejects a deeper symlinked publication ancestor without touching its target", async () => {
+		if (process.platform === "win32") return;
+		const root = await tempDir();
+		const outside = await tempDir();
+		await fs.mkdir(path.join(root, ".gjc"), { recursive: true });
+		await fs.symlink(outside, path.join(root, ".gjc", "state"), "dir");
+		const renameSpy = spyOn(fs, "rename").mockImplementation(async () => {
+			throw new Error("durable publication must not rename through a symlink");
+		});
+		try {
+			await expect(
+				writeGuardedJsonAtomic(
+					path.join(".gjc", "state", "index.json"),
+					{ marker: "escaped-deeper" },
+					{
+						cwd: root,
+						policy: "source",
+						expectedRevision: 0,
+						lockHeld: true,
+						durableSource: true,
+					},
+				),
+			).rejects.toThrow(/ELOOP|symbolic|real directory/);
+			expect(renameSpy).not.toHaveBeenCalled();
+		} finally {
+			renameSpy.mockRestore();
+		}
+		expect(await fs.readdir(outside)).toEqual([]);
+	});
+
+	it.skipIf(process.platform !== "win32")(
+		"flushes the final durable publication barrier at a drive root",
+		async () => {
+			const root = path.win32.parse(await fs.realpath(os.tmpdir())).root;
+			expect(root).toMatch(/^[A-Za-z]:\\$/);
+			expect(flushDirectoryEntryPath(root)).toMatchObject({ ok: true });
+			expect(flushDirectoryEntryPath(root.slice(0, 2)).ok).toBe(false);
+		},
+	);
+
+	it("barriers every renamed Win32 durable source directory through the workspace root", async () => {
+		const root = await tempDir();
+		const target = path.join(".gjc", "state", "sessions", "win32", "index.json");
+		const events: string[] = [];
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalHook = StateWriterTestHooks.flushWindowsPublicationDirectory;
+		const realOpen = fs.open.bind(fs);
+		const realRename = fs.rename.bind(fs);
+		const openSpy = spyOn(fs, "open").mockImplementation(async (...args) => {
+			const handle = await realOpen(...args);
+			if (String(args[0]).includes(".json.tmp.") && args[1] === "wx") {
+				events.push("temp:open");
+				const sync = handle.sync.bind(handle);
+				spyOn(handle, "sync").mockImplementation(async () => {
+					events.push("temp:sync");
+					await sync();
+				});
+			}
+			return handle;
+		});
+		const renameSpy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			events.push("rename");
+			return realRename(from, to);
+		});
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			StateWriterTestHooks.flushWindowsPublicationDirectory = directory => {
+				events.push(`barrier:${path.relative(root, directory) || "."}`);
+			};
+			const result = await writeGuardedJsonAtomic(
+				target,
+				{ marker: "win32-barrier" },
+				{
+					cwd: root,
+					policy: "source",
+					expectedRevision: 0,
+					lockHeld: true,
+					durableSource: true,
+				},
+			);
+			expect(result.written).toBe(true);
+			expect(events).toEqual([
+				"temp:open",
+				"temp:sync",
+				"rename",
+				"barrier:.gjc/state/sessions/win32",
+				"barrier:.gjc/state/sessions",
+				"barrier:.gjc/state",
+				"barrier:.gjc",
+				"barrier:.",
+			]);
+			expect(renameSpy).toHaveBeenCalled();
+			expect(await readJson(path.join(root, target))).toMatchObject({
+				marker: "win32-barrier",
+				state_revision: 1,
+			});
+		} finally {
+			StateWriterTestHooks.flushWindowsPublicationDirectory = originalHook;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+			openSpy.mockRestore();
+			renameSpy.mockRestore();
+		}
+	});
+
+	it("fails closed when a win32 durable source sync fails", async () => {
+		const root = await tempDir();
+		const target = path.join(".gjc", "state", "sessions", "win32-fail", "index.json");
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalHook = StateWriterTestHooks.flushWindowsPublicationDirectory;
+		const realOpen = fs.open.bind(fs);
+		const openSpy = spyOn(fs, "open").mockImplementation(async (...args) => {
+			const handle = await realOpen(...args);
+			if (String(args[0]).includes(".json.tmp.") && args[1] === "wx") {
+				spyOn(handle, "sync").mockRejectedValueOnce(new Error("injected win32 sync failure"));
+			}
+			return handle;
+		});
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			StateWriterTestHooks.flushWindowsPublicationDirectory = () => {
+				throw new Error("barrier must not run after a failed temp sync");
+			};
+			await expect(
+				writeGuardedJsonAtomic(
+					target,
+					{ marker: "win32-failure" },
+					{
+						cwd: root,
+						policy: "source",
+						expectedRevision: 0,
+						lockHeld: true,
+						durableSource: true,
+					},
+				),
+			).rejects.toThrow("injected win32 sync failure");
+			await expect(fs.lstat(path.join(root, target))).rejects.toThrow();
+		} finally {
+			StateWriterTestHooks.flushWindowsPublicationDirectory = originalHook;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+			openSpy.mockRestore();
+		}
+	});
+
+	it("fails closed when the win32 directory durability barrier rejects the publication", async () => {
+		const root = await tempDir();
+		const target = path.join(".gjc", "state", "sessions", "win32-barrier-fail", "index.json");
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalHook = StateWriterTestHooks.flushWindowsPublicationDirectory;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			StateWriterTestHooks.flushWindowsPublicationDirectory = directory => {
+				if (path.basename(directory) === "win32-barrier-fail") {
+					throw new Error("injected win32 barrier failure");
+				}
+			};
+			await expect(
+				writeGuardedJsonAtomic(
+					target,
+					{ marker: "win32-barrier-failure" },
+					{
+						cwd: root,
+						policy: "source",
+						expectedRevision: 0,
+						lockHeld: true,
+						durableSource: true,
+					},
+				),
+			).rejects.toThrow("injected win32 barrier failure");
+		} finally {
+			StateWriterTestHooks.flushWindowsPublicationDirectory = originalHook;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
 	it("returns the lock-owned stamped workflow envelope without rereading the file", async () => {
 		const root = await tempDir();
 		const target = path.relative(root, path.join(sessionStateDir(root, "test-session"), "stamped-probe.json"));

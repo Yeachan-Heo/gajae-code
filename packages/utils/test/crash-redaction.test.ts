@@ -5,6 +5,22 @@ const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
 
 describe("redactCrashSecrets precheck boundaries and parity", () => {
+	it("retains source statements but removes opaque Authorization literals", () => {
+		const secret = "GHIJKLMNOPQRSTUVWXYZGHIJKLMNOPGH";
+		expect(redactCrashSecrets(`Authorization:\n  return "${secret}";`)).toBe(
+			'Authorization:\n  return "«redacted»";',
+		);
+		// Short source-like literal values must be redacted before crash persistence too.
+		expect(redactCrashSecrets('Authorization:\n  return "m4Qp9xL2vB7nK5rT8wC1";')).toBe(
+			'Authorization:\n  return "«redacted»";',
+		);
+		expect(redactCrashSecrets("Authorization:\n  return value;")).toBe("Authorization:\n  return value;");
+		// Unindented source-like continuations must redact literal values too.
+		expect(redactCrashSecrets('Authorization:\nreturn "opaque-private-value";')).toBe(
+			'Authorization:\nreturn "«redacted»";',
+		);
+	});
+
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
 		// Global minimum 4-char labeled assignments and containers
 		expect(redactCrashSecrets("")).toBe("");
