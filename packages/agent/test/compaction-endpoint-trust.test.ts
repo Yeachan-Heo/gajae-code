@@ -83,6 +83,13 @@ using hook = hookFetch(async (input, init) => {
  if (request.url.includes("/responses/compact")) {
   return failNative ? new Response("unavailable", { status: 503 }) : Response.json({ output: [{ type: "compaction_summary", summary: "remote preserve summary" }] });
  }
+ if (request.url.includes("/codex/responses")) {
+  const events = [
+   { type: "response.output_item.done", item: { type: "compaction", id: "cmp_1", encrypted_content: "opaque" } },
+   { type: "response.completed", response: {} },
+  ];
+  return new Response(events.map(event => "data: " + JSON.stringify(event) + "\\n\\n").join(""), { headers: { "content-type": "text/event-stream" } });
+ }
  if (request.url.endsWith("/generic")) return Response.json({ summary: "generic summary" });
  const chunk = { id: "fixture", object: "chat.completion.chunk", created: 1, model: model.id,
   choices: [{ index: 0, delta: { role: "assistant", content: "maintenance summary" }, finish_reason: null }] };
@@ -214,10 +221,12 @@ delete Bun.env.OPENAI_BASE_URL;
 await native(endpointConfiguration);
 await native(endpointConfiguration, "key", { baseUrl: "https://explicit.example/v1/?route=two" });
 await native(endpointConfiguration, "key", { provider: "openai-codex", baseUrl: "https://codex.example/backend-api/codex?route=three" });
+await native(endpointConfiguration, "key", { provider: "openai-codex", baseUrl: "https://codex.example/backend-api/codex/responses/?route=four" });
 assert.deepEqual(requests.map(request => request.url), [
  "https://retained.example/v1/responses/compact?route=tenant%2Fone",
  "https://explicit.example/v1/responses/compact?route=two",
- "https://codex.example/backend-api/codex/responses/compact?route=three",
+ "https://codex.example/backend-api/codex/responses?route=three",
+ "https://codex.example/backend-api/codex/responses?route=four",
 ]);
 `);
 	});

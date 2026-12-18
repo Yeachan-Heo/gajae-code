@@ -372,7 +372,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			}
 			submittedPrompt = true;
 			lastPromptLeafId = session.sessionManager.getLeafId();
-			await session.prompt(text, images ? { images } : undefined);
+			await session.prompt(text, { ...(images ? { images } : {}), holdAwaitedJobs: true });
 		};
 
 		// Send the initial input and remaining inputs, dispatching only commands

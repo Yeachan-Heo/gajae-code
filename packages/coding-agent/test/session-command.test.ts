@@ -3,7 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import SessionCommand from "../src/commands/session";
+import { tmuxTrustedExecutable } from "../src/gjc-runtime/tmux-common";
 import * as tmuxSessions from "../src/gjc-runtime/tmux-sessions";
+
+// Session creation resolves the trusted executable from the launching PATH; keep
+// expectations independent of whether the host has tmux installed.
+const TRUSTED_TMUX = tmuxTrustedExecutable("tmux", process.env);
 
 type SpawnSyncMock = {
 	mockImplementation: (implementation: (cmd: string[]) => unknown) => void;
@@ -41,7 +46,7 @@ const READ_ONLY_TMUX_SUBCOMMANDS = new Set([
 ]);
 
 function tmuxSubcommand(argv: readonly string[]): string | undefined {
-	if (argv[0] !== "tmux") return undefined;
+	if (argv[0] !== TRUSTED_TMUX) return undefined;
 	if (argv[1] === "-V") return "-V";
 
 	let index = 1;
@@ -54,7 +59,7 @@ function tmuxSubcommand(argv: readonly string[]): string | undefined {
 
 function expectNoTmuxMutation(calls: readonly string[][]): void {
 	for (const call of calls) {
-		expect(call[0]).toBe("tmux");
+		expect(call[0]).toBe(TRUSTED_TMUX);
 		expect(READ_ONLY_TMUX_SUBCOMMANDS.has(tmuxSubcommand(call) ?? "")).toBe(true);
 	}
 }
@@ -72,7 +77,7 @@ function injectSafeAbsentToSafeOwnerProof(plannedExecutions: string[][]): string
 			readCallerCgroup: () => "0::/gjc-owner-test.scope\n",
 			probeServer: socketKey => {
 				probedSockets.push(socketKey);
-				expect(socketKey).toBe("tmux");
+				expect(socketKey).toBe(TRUSTED_TMUX);
 				probeCount += 1;
 				return probeCount === 1
 					? { state: "absent" }
@@ -182,7 +187,7 @@ describe("gjc session command", () => {
 		mockSpawnSync((cmd: string[]) => {
 			calls.push(cmd);
 			const [tmuxCommand] = cmd;
-			expect(tmuxCommand).toBe("tmux");
+			expect(tmuxCommand).toBe(TRUSTED_TMUX);
 			if (cmd.includes("if-shell")) {
 				for (const arg of cmd)
 					for (const [, option, value] of arg.matchAll(/"(@gjc-[^"]+)" "([^"]*)"/g))
@@ -257,7 +262,7 @@ describe("gjc session command", () => {
 
 				const payload = JSON.parse(await runSessionCommand(["create", "--json"]));
 				expect(payload.ok).toBe(false);
-				expect(probedServerKeys).toEqual(["tmux"]);
+				expect(probedServerKeys).toEqual([TRUSTED_TMUX]);
 				expectNoTmuxMutation(calls);
 				(Bun.spawnSync as unknown as SpawnSyncMock).mockRestore?.();
 			}

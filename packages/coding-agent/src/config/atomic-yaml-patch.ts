@@ -186,18 +186,121 @@ function hasNewerDurableMutation(configPath: string, settingPath: string, revisi
 const WINDOWS_RENAME_BACKOFF_MS = [10, 25, 50, 100, 200] as const;
 const WINDOWS_SHARING_VIOLATION_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
+/** Asks that outlast the moment a save keeps a second name on the file it publishes. */
+const REALPATH_CONFIRMATION_BUDGET = 128;
+
 function canonicalConfigPath(configPath: string): string {
 	const resolved = path.normalize(path.resolve(configPath));
+	// Follow a symlinked config (e.g. `.gjc/config.yml` -> `../shared/config.yml`)
+	// so read, identity capture, and the native exact exchange all operate on the
+	// real target consistently: the native replacement opens the destination with
+	// no-follow semantics and would reject the symlink entry itself. An absent or
+	// dangling path falls back to the normalized path (first-time creation still
+	// publishes through the no-replace path).
+	//
+	// realpath answers through the opened file. While another save replaces the file
+	// it can answer one of that save's temporary names, or fail as if the file were
+	// absent, and this operation would then read, lock and compare a path that is
+	// about to be deleted and fail as retargeted. An answer is therefore taken only
+	// once it names the file the path leads to; until then the question is repeated.
+	// Never admit an unconfirmed temporary name as the queue or lock key.
+	for (let attempt = 0; attempt < REALPATH_CONFIRMATION_BUDGET; attempt++) {
+		let answer: string;
+		try {
+			answer = fsSync.realpathSync(resolved);
+		} catch (error) {
+			const absentNow = (error as NodeJS.ErrnoException).code === "ENOENT";
+			if (absentNow && fsSync.existsSync(resolved)) continue;
+			return resolveDanglingSymlink(resolved);
+		}
+		if (realpathAnswerIsConfirmed(resolved, answer)) return answer;
+	}
+	throw Object.assign(new Error(`Cannot confirm atomic YAML target for ${resolved}; retry the operation.`), {
+		code: "EAGAIN",
+	});
+}
+
+function canonicalPathForFinalComponent(filePath: string): string {
 	try {
-		// Follow a symlinked config (e.g. `.gjc/config.yml` -> `../shared/config.yml`)
-		// so read, identity capture, and the native exact exchange all operate on the
-		// real target consistently: the native replacement opens the destination with
-		// no-follow semantics and would reject the symlink entry itself. An absent or
-		// dangling path falls back to the normalized path (first-time creation still
-		// publishes through the no-replace path).
-		return fsSync.realpathSync(resolved);
+		return path.join(fsSync.realpathSync(path.dirname(filePath)), path.basename(filePath));
 	} catch {
-		return resolveDanglingSymlink(resolved);
+		return filePath;
+	}
+}
+
+/**
+ * The canonical name spelled by the symlink chain at `resolved`, without
+ * resolving the final non-symlink component through an alias. A stable hard
+ * link keeps the target's link count above one while still naming a valid
+ * referent; a temporary staging name returned during replacement does not
+ * match this name.
+ */
+function symlinkReferentPath(resolved: string): string | undefined {
+	let current = resolved;
+	for (let depth = 0; depth < 40; depth++) {
+		let stat: fsSync.Stats;
+		try {
+			stat = fsSync.lstatSync(current);
+		} catch {
+			return undefined;
+		}
+		if (!stat.isSymbolicLink()) return canonicalPathForFinalComponent(current);
+		let target: string;
+		try {
+			target = fsSync.readlinkSync(current);
+		} catch {
+			return undefined;
+		}
+		let parent = path.dirname(current);
+		try {
+			parent = fsSync.realpathSync(parent);
+		} catch {
+			// Resolve relative links from the lexical parent when it cannot be opened.
+		}
+		current = path.isAbsolute(target) ? path.normalize(target) : path.resolve(parent, target);
+	}
+	return undefined;
+}
+
+function sameCanonicalPath(left: string, right: string): boolean {
+	if (left === right) return true;
+	return (process.platform === "darwin" || process.platform === "win32") && left.toLowerCase() === right.toLowerCase();
+}
+
+/**
+ * Whether a realpath answer names the file `resolved` leads to and no other name
+ * does. The name asked, in its real directory, is that by definition. Any other
+ * answer must be the one link of the file the path reaches: a replaced file sits
+ * under a temporary name with another inode, and the replacing file keeps its
+ * staging name as a second link until the save has cleaned up. A symlink's
+ * declared referent remains stable even when that target has multiple links.
+ */
+function realpathAnswerIsConfirmed(resolved: string, answer: string): boolean {
+	if (answer === resolved) return true;
+	try {
+		if (sameCanonicalPath(answer, canonicalPathForFinalComponent(resolved))) return true;
+	} catch {
+		// A directory that cannot be opened still lets the file be compared below.
+	}
+	try {
+		// Read in turn, the answer first and last: a link that is being removed can
+		// still open for an instant after the file's link count has dropped to one.
+		const named = fsSync.lstatSync(answer, { bigint: true });
+		const reached = fsSync.statSync(resolved, { bigint: true });
+		const still = fsSync.lstatSync(answer, { bigint: true });
+		if (
+			named.dev !== reached.dev ||
+			named.ino !== reached.ino ||
+			still.dev !== reached.dev ||
+			still.ino !== reached.ino
+		) {
+			return false;
+		}
+		if (named.nlink === 1n && still.nlink === 1n) return true;
+		const referent = symlinkReferentPath(resolved);
+		return referent !== undefined && sameCanonicalPath(answer, referent);
+	} catch {
+		return false;
 	}
 }
 
@@ -1386,8 +1489,9 @@ export function enqueueAtomicYamlOperation<T>(
 	configPath: string,
 	operation: (canonicalConfigPath: string, lexicalConfigPath: string) => Promise<T>,
 ): Promise<T> {
-	const canonicalPath = canonicalConfigPath(configPath);
+	let canonicalPath: string;
 	try {
+		canonicalPath = canonicalConfigPath(configPath);
 		assertNoActiveCanonicalYamlOperation(canonicalPath);
 	} catch (error) {
 		return Promise.reject(error);
