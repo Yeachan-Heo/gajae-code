@@ -33,33 +33,42 @@ postmortem.register("confine-sandbox:containers", () => {
 
 /**
  * End every process still running under a profile built for the container directory
- * `dir` (the parent of its `home` and `tmp`). A command can detach a process from the
- * shell, out of its process tree and session, but not out of its sandbox, so the
- * process is found by what its profile allows: reading `dir/home` but not `dir`, which
- * holds only this container (see `confinedSandboxKill` in crates/pi-natives).
+ * `dir` (the parent of its `home` and `tmp`), and report whether the sweep completed. A
+ * command can detach a process from the shell, out of its process tree and session, but
+ * not out of its sandbox, so the process is found by what its profile allows: reading
+ * `dir/home` but not `dir`, which holds only this container (see `confinedSandboxKill`
+ * in crates/pi-natives). The sweep fails when the process table cannot be read, or when
+ * processes keep appearing after repeated kills.
  */
-export function endConfinedContainerProcesses(dir: string): void {
+export function endConfinedContainerProcesses(dir: string): boolean {
 	const home = path.join(dir, "home");
-	if (!fs.existsSync(home)) return;
+	if (!fs.existsSync(home)) return true;
 	try {
 		confinedSandboxKill(home, dir);
+		return true;
 	} catch (error) {
 		logger.warn("Could not end the processes of a confined shell container", { dir, error: String(error) });
+		return false;
 	}
 }
 
-/** End the processes of every container under `parent`, then remove it. */
+/**
+ * End the processes of every container under `parent`, then remove it. A parent whose
+ * sweep did not complete stays: its container directories are what identifies the
+ * surviving processes, so the next gjc process's stale-container sweep can retry.
+ */
 function removeContainerParent(parent: string): void {
-	let names: string[] = [];
+	let names: string[];
 	try {
 		names = fs.readdirSync(parent);
 	} catch {
-		// Already gone.
+		return;
 	}
+	let ended = true;
 	for (const name of names) {
-		if (name.startsWith("c-")) endConfinedContainerProcesses(path.join(parent, name));
+		if (name.startsWith("c-") && !endConfinedContainerProcesses(path.join(parent, name))) ended = false;
 	}
-	fs.rmSync(parent, { recursive: true, force: true });
+	if (ended) fs.rmSync(parent, { recursive: true, force: true });
 }
 
 /** `gjc-confine-<pid>-<random>`: the container parent of the gjc process `<pid>`. */

@@ -1,8 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as nativesModule from "@gajae-code/natives";
 import { AsyncJobManager } from "../src/async";
 import { bashShellSupervisorArgv } from "../src/exec/bash-shell-guardian";
 import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
@@ -80,6 +81,28 @@ describe("--confine shell sandbox", () => {
 				[own, live, unrelated].map(dir => path.basename(dir)).sort(),
 			);
 		} finally {
+			await fs.rm(tmpdir, { recursive: true, force: true });
+		}
+	});
+	it("keeps a dead process's container when its process sweep fails, so a later sweep can retry", async () => {
+		const tmpdir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-sweep-retry-"));
+		const kill = vi.spyOn(nativesModule, "confinedSandboxKill").mockImplementation(() => {
+			throw new Error("confined processes kept appearing after repeated kills");
+		});
+		try {
+			const exited = Bun.spawn(["true"]);
+			await exited.exited;
+			const parent = path.join(tmpdir, `gjc-confine-${exited.pid}-dead`);
+			await fs.mkdir(path.join(parent, "c-1", "home"), { recursive: true });
+			removeStaleConfinedShellContainers(tmpdir);
+			expect(kill).toHaveBeenCalledTimes(1);
+			expect(await fs.readdir(tmpdir)).toEqual([path.basename(parent)]);
+
+			kill.mockImplementation(() => 0);
+			removeStaleConfinedShellContainers(tmpdir);
+			expect(await fs.readdir(tmpdir)).toEqual([]);
+		} finally {
+			kill.mockRestore();
 			await fs.rm(tmpdir, { recursive: true, force: true });
 		}
 	});
