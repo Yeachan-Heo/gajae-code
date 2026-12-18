@@ -911,7 +911,7 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
-	it("keeps a Kunavo media-only catalog authoritative when discovery modality filters exclude it", async () => {
+	it("retires Kunavo chats excluded by explicit modality filters with or without media", async () => {
 		const modelsPath = await tempModelsPath();
 		const provider = "media-gateway";
 		await addApiCompatibleProvider({ preset: "kunavo", providerId: provider, modelsPath });
@@ -922,16 +922,24 @@ describe("provider onboarding setup core", () => {
 		await Bun.write(modelsPath, JSON.stringify(parsed));
 		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
 		authStorage.setRuntimeApiKey(provider, "test-key");
-		using _hook = hookFetch(() =>
-			Response.json({
-				data: [{ id: "video", output_modalities: ["video"], kunavo: { endpoint: "video" } }],
-			}),
-		);
+		const old = { id: "old-chat", output_modalities: ["text"], kunavo: { endpoint: "chat" } };
+		const filtered = { id: "filtered", output_modalities: ["audio"], kunavo: { endpoint: "chat" } };
+		const media = { id: "video", output_modalities: ["video"], kunavo: { endpoint: "video" } };
+		let data = [old];
+		using _hook = hookFetch(() => Response.json({ data }));
 		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
 		try {
-			await registry.refreshProvider(provider, "online");
-			expect(registry.getAll().filter(model => model.provider === provider)).toEqual([]);
-			expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
+			for (const rows of [[filtered], [filtered, media], [media]]) {
+				data = [old];
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, old.id)).toBeDefined();
+				data = rows;
+				await registry.refreshProvider(provider, "online");
+				expect(registry.getAll().filter(model => model.provider === provider)).toEqual([]);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
+				await registry.refreshProvider(provider, "offline");
+				expect(registry.find(provider, old.id)).toBeUndefined();
+			}
 		} finally {
 			await registry.dispose();
 			authStorage.close();

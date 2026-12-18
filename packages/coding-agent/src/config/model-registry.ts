@@ -7148,7 +7148,7 @@ export class ModelRegistry {
 		const discovered: Model<Api>[] = [];
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
 		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
-		let validNonChatRows = 0;
+		let recognizedKunavoRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7157,14 +7157,16 @@ export class ModelRegistry {
 			// the live catalog or cache unsanitized.
 			if (!isRecord(item) || !isSafeCatalogModelId(item.id)) continue;
 			const metadata = kunavo && isRecord(item.kunavo) ? item.kunavo : undefined;
-			if (kunavo && metadata?.endpoint !== "chat") {
+			if (kunavo) {
+				const endpoint = metadata?.endpoint;
 				if (
-					typeof metadata?.endpoint === "string" &&
-					["image", "image_edit", "video", "tts", "stt", "embedding", "audio_music"].includes(metadata.endpoint)
+					typeof endpoint !== "string" ||
+					!["chat", "image", "image_edit", "video", "tts", "stt", "embedding", "audio_music"].includes(endpoint)
 				) {
-					validNonChatRows++;
+					continue;
 				}
-				continue;
+				recognizedKunavoRows++;
+				if (endpoint !== "chat") continue;
 			}
 			if (!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)) continue;
 			// vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same
@@ -7309,12 +7311,12 @@ export class ModelRegistry {
 		}
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			// An empty Kunavo list or a list of only recognized non-chat rows can
-			// retire old chats. A rejected row must not let media mask a bad list.
+			// Count safe, recognized Kunavo rows before modality filters. A fully
+			// filtered list retires old chats, but media cannot mask a malformed row.
 			authoritativeEmpty:
 				discovered.length === 0 &&
 				(kunavo
-					? validNonChatRows === models.length
+					? recognizedKunavoRows === models.length
 					: impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows),
 		};
 	}
