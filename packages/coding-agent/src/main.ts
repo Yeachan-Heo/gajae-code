@@ -1156,6 +1156,16 @@ export class SessionNotFoundError extends Error {
 	}
 }
 
+/** `--confine --resume <id>` matched a confined session recorded for another root; nothing was opened. */
+export class ConfinedResumeRootError extends Error {
+	readonly code = "confined_root_mismatch" as const;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "ConfinedResumeRootError";
+	}
+}
+
 /** Cancel chosen in the held-session warning at launch: gjc exits 0 without opening anything (design §3.1). */
 export class SessionResumeCancelledError extends Error {
 	constructor() {
@@ -1208,6 +1218,7 @@ export function operatorFacingSessionOpenMessage(
 	if (value instanceof SessionHeldError)
 		return sessionHeldCliMessage(value, options.print === true, options.fork ?? {});
 	if (value instanceof SessionOwnershipError) return value.operatorMessage;
+	if (value instanceof ConfinedResumeRootError) return value.message;
 	const code =
 		value instanceof SessionForkDeclinedError
 			? value.code
@@ -1855,6 +1866,10 @@ export async function createSessionManager(
 		if (!match) {
 			throw new SessionNotFoundError(sessionArg);
 		}
+		// A confined session resumes only in its own root, and is never forked into another: refused
+		// from its header before the open below hydrates, sanitizes, or forks the transcript.
+		const rootRefusal = parsed.confine === true ? confinedResumeRootRefusal(match.session.path, cwd) : undefined;
+		if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
 		// A session from another folder is only ever forked here, so the held warning offers Fork
 		// (which answers this question too), not Continue here.
 		const otherFolder =
