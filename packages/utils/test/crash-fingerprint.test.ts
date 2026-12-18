@@ -4,6 +4,10 @@ import {
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
 	computeCrashFingerprintV2,
+	computeCrashFingerprintV3,
+	computeHandledErrorFingerprint,
+	computeHandledErrorFingerprintV2,
+	computeHandledErrorFingerprintV3,
 	formatCrashRecordMarker,
 	NO_APP_FRAME,
 	normalizeCrashFrames,
@@ -25,8 +29,67 @@ describe("normalizeCrashMessage", () => {
 		expect(historical.version).toBe(2);
 		expect(historical.messageClass).not.toContain("base-second-canary");
 		const current = computeCrashFingerprint(input);
-		expect(current.version).toBe(3);
+		expect(current.version).toBe(4);
 		expect(current.fingerprint).not.toBe(historical.fingerprint);
+	});
+
+	it("versions multiline credential normalization while retaining the frozen v3 fatal identity", () => {
+		const input = {
+			name: "Error",
+			message: 'password="first\nsecond"x\ntrace: safe',
+			stack: "Error: boom\n    at fn (/opt/gjc/packages/utils/src/x.ts:1:1)",
+		};
+		const historical = computeCrashFingerprintV3(input, OPTIONS);
+		expect(historical.fingerprint).toBe("954bdbd7ef84c55bd12c116c09093c34");
+		expect(historical.version).toBe(3);
+		// Displayed fields use current redaction even when verifying a v3 identity.
+		expect(historical.messageClass).toBe('password="«redacted» «redacted» «redacted»');
+		expect(historical.messageClass).not.toContain("trace: safe");
+		const current = computeCrashFingerprint(input, OPTIONS);
+		expect(current.fingerprint).toBe("2a66b84c7665f9b41c1fc282f0d81013");
+		expect(current.version).toBe(4);
+		expect(current.fingerprint).not.toBe(historical.fingerprint);
+	});
+
+	it("records v3 and current handled-error versions without splitting message-indifferent identity", () => {
+		const input = {
+			name: "Error",
+			message: 'password="first\nsecond"x\ntrace: safe',
+			stack: "Error: boom\n    at fn (/opt/gjc/packages/utils/src/x.ts:1:1)",
+		};
+		const historical = computeHandledErrorFingerprintV3(input, OPTIONS);
+		expect(historical.fingerprint).toBe("ba292f7d34cda131dc28f566f4262e53");
+		expect(historical.version).toBe(3);
+		expect(historical.messageClass).not.toContain("trace: safe");
+		const current = computeHandledErrorFingerprint(input, OPTIONS);
+		expect(current.fingerprint).toBe(historical.fingerprint);
+		expect(current.version).toBe(4);
+	});
+
+	it("keeps unaffected fatal and handled identities across v2, v3 and v4", () => {
+		const input = { name: "Error", message: "connection refused", stack: "" };
+		const fatal = [
+			computeCrashFingerprintV2(input, OPTIONS),
+			computeCrashFingerprintV3(input, OPTIONS),
+			computeCrashFingerprint(input, OPTIONS),
+		];
+		expect(fatal.map(result => result.fingerprint)).toEqual([
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
+		]);
+		expect(fatal.map(result => result.version)).toEqual([2, 3, 4]);
+		const handled = [
+			computeHandledErrorFingerprintV2(input, OPTIONS),
+			computeHandledErrorFingerprintV3(input, OPTIONS),
+			computeHandledErrorFingerprint(input, OPTIONS),
+		];
+		expect(handled.map(result => result.fingerprint)).toEqual([
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+		]);
+		expect(handled.map(result => result.version)).toEqual([2, 3, 4]);
 	});
 
 	it("collapses absolute paths, home prefixes and high-entropy ids", () => {
@@ -178,6 +241,17 @@ describe("crash record marker", () => {
 			version: 1,
 			recordId: "0123456789abcdef",
 		});
+	});
+
+	it("round-trips frozen v3 and current version markers", () => {
+		expect(CRASH_FINGERPRINT_VERSION).toBe(4);
+		for (const version of [3, CRASH_FINGERPRINT_VERSION]) {
+			expect(parseCrashRecordMarker(formatCrashRecordMarker("b".repeat(32), version, "0123456789abcdef"))).toEqual({
+				fingerprint: "b".repeat(32),
+				version,
+				recordId: "0123456789abcdef",
+			});
+		}
 	});
 
 	it("refuses legacy records and malformed markers instead of guessing", () => {

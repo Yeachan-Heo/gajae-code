@@ -1105,21 +1105,23 @@ describe("recordFatalCrash", () => {
 		expect(contents).toContain("note=keep-this");
 	});
 
-	it("redacts unterminated quoted credentials without consuming the next line", async () => {
+	it("redacts unterminated quoted credentials without consuming a diagnostic stack frame", async () => {
 		for (const credential of [
 			'password="hunter2secret',
 			String.raw`password=\"hunter2secret`,
 			"password=`hunter2secret",
 		]) {
-			const target = tempCrashLog();
-			const message = `${credential}\nsafe-after-newline=keep-this`;
+			for (const newline of ["\n", "\r\n"]) {
+				const target = tempCrashLog();
+				const message = `${credential}${newline}    at keptFrame (app.ts:3:1)`;
 
-			recordFatalCrash("Uncaught Exception", new Error(message), { path: target });
+				recordFatalCrash("Uncaught Exception", new Error(message), { path: target });
 
-			const contents = await Bun.file(target).text();
-			expect(contents).not.toContain("hunter2secret");
-			expect(contents).toContain("«redacted»");
-			expect(contents).toContain("safe-after-newline=keep-this");
+				const contents = await Bun.file(target).text();
+				expect(contents).not.toContain("hunter2secret");
+				expect(contents).toContain("«redacted»");
+				expect(contents).toContain("keptFrame (app.ts:3:1)");
+			}
 		}
 	});
 
@@ -1147,23 +1149,41 @@ describe("recordFatalCrash", () => {
 		}
 	});
 
-	it("preserves later diagnostics when quoted credentials are unterminated", () => {
-		const rawDouble = `password="secret
-stack "frame"
-after=keep`;
+	it("masks assignment-shaped continuations after unterminated credentials without dropping stack frames", () => {
+		for (const credential of ['password: "unterminated', "password: 'unterminated", "password: `unterminated"]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const target = tempCrashLog();
+				const keptFrame = "    at keptFrame (app.ts:3:1)";
+				const realFrame = "    at realFrame (app.ts:4:1)";
+				const error = new Error(`${credential}${newline}debug=opaque-secret${newline}${keptFrame}`);
+				error.stack = [`Error: ${error.message}`, realFrame].join(newline);
+
+				expect(recordFatalCrash("Uncaught Exception", error, { path: target })).toBe(target);
+				const contents = fs.readFileSync(target, "utf8");
+				expect(contents).toContain("«redacted»");
+				expect(contents).not.toContain("unterminated");
+				expect(contents).not.toContain("opaque-secret");
+				expect(contents).not.toContain("debug=");
+				expect(contents).toContain(keptFrame);
+				expect(contents.split(/\r?\n/).some(line => line.endsWith("at realFrame (app.ts:4:1)"))).toBe(true);
+			}
+		}
+	});
+
+	it("preserves later diagnostics when quoted credentials are unterminated at a stack frame", () => {
+		const frame = "    at stackFrame (file.ts:1:2)";
+		const rawDouble = `password="secret\n${frame}\nafter=keep`;
 		const escapedDouble = String.raw`password=\"secret
-stack \"frame\"
+${frame}
 after=keep`;
-		const rawSingle = `password='secret
-stack 'frame'
-after=keep`;
-		const escapedSingle = "password=\\'secret\nstack \\'frame\\'\nafter=keep";
-		const rawBacktick = "password=`secret\nstack `frame`\nafter=keep";
-		const escapedBacktick = "password=\\`secret\nstack \\`frame\\`\nafter=keep";
+		const rawSingle = `password='secret\n${frame}\nafter=keep`;
+		const escapedSingle = `password=\\'secret\n${frame}\nafter=keep`;
+		const rawBacktick = `password=\`secret\n${frame}\nafter=keep`;
+		const escapedBacktick = `password=\\\`secret\n${frame}\nafter=keep`;
 
 		for (const input of [rawDouble, escapedDouble, rawSingle, escapedSingle, rawBacktick, escapedBacktick]) {
 			const redacted = redactCrashSecrets(input);
-			expect(redacted.split("\n")[1]).toBe(input.split("\n")[1]);
+			expect(redacted.split("\n")[1]).toBe(frame);
 			expect(redacted.split("\n")[2]).toBe("after=keep");
 			expect(redacted.split("\n")[0]).toContain("«redacted»");
 		}

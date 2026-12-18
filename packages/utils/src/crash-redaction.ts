@@ -574,27 +574,21 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
-const MULTILINE_QUOTED_ASSIGNMENT_BOUNDARY_PATTERN =
-	/^[+-]?(?:[A-Za-z_][A-Za-z0-9_.-]*|"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')\s*[=:]\s*\S/;
 const MULTILINE_QUOTED_STACK_FRAME_PATTERN = /^[+-]?\s*at\s+/;
-const MULTILINE_QUOTED_STACK_QUOTED_FRAME_PATTERN = /^[+-]?[A-Za-z][A-Za-z0-9_.-]*\s+["'`][^"'`\r\n]*["'`]\s*$/;
 
-/** Whether a continuation line is a recognized subsequent diagnostic boundary. */
+/** Whether a continuation line is a recognized subsequent stack diagnostic boundary. */
 function isMultilineQuotedContinuationBoundary(line: string): boolean {
-	return (
-		MULTILINE_QUOTED_ASSIGNMENT_BOUNDARY_PATTERN.test(line) ||
-		MULTILINE_QUOTED_STACK_FRAME_PATTERN.test(line) ||
-		MULTILINE_QUOTED_STACK_QUOTED_FRAME_PATTERN.test(line)
-	);
+	return MULTILINE_QUOTED_STACK_FRAME_PATTERN.test(line);
 }
 
 /**
  * Find where a quoted credential value ends. A closed quote followed by a value
  * boundary ends the value; otherwise every continuation line is treated as part
- * of the ambiguous value until a recognized diagnostic boundary, including
- * opaque unindented lines after an unterminated quote.
+ * of the ambiguous value until a recognized stack diagnostic boundary, including
+ * opaque assignment- or header-shaped lines after an unterminated quote.
  */
 function findMultilineQuotedValueEnd(text: string, start: number, quote: string): number {
+	const openingLineEnd = text.indexOf("\n", start);
 	let diagnosticStart: number | undefined;
 	for (let index = start; index < text.length; index++) {
 		if (text[index] === "\\") {
@@ -602,6 +596,9 @@ function findMultilineQuotedValueEnd(text: string, start: number, quote: string)
 			continue;
 		}
 		if (text[index] === quote) {
+			// A quote closed on the opening line leaves any adjacent suffix to the
+			// line-bounded scalar redactor instead of consuming subsequent lines.
+			if (openingLineEnd === -1 || index < openingLineEnd) return index;
 			// A closed value can itself contain assignment-shaped lines. Only use
 			// the diagnostic boundary when the quote belongs to the next field.
 			if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1))) return index;

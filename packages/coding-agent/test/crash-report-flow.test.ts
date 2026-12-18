@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	appendCrashEvent,
 	computeCrashFingerprint,
+	computeCrashFingerprintV3,
 	formatCrashRecordMarker,
 	sanitizeDisplayLine,
 } from "@gajae-code/utils";
@@ -593,5 +594,94 @@ describe("report body message class", () => {
 		expect(rendered).not.toContain(secret);
 		expect(rendered).toContain('password: "«redacted»');
 		expect(rendered).toContain("keptFrame");
+	});
+
+	it("redacts assignment-shaped credential continuations when constructing a report body", async () => {
+		for (const newline of ["\n", "\r\n"]) {
+			const message = `boom\npassword: "unterminated${newline}debug=opaque-secret`;
+			const stack = "    at keptFrame (app.ts:4:1)";
+			const fingerprint = computeCrashFingerprint({ name: "Error", message, stack });
+			const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));
+			const paths: CrashStatePaths = {
+				index: path.join(dir, "gjc-crash-index.json"),
+				events: path.join(dir, "gjc-crash-events.jsonl"),
+				crashLog: path.join(dir, "gjc-crash.log"),
+			};
+			appendCrashEvent(
+				{
+					kind: "occurrence",
+					fingerprint: fingerprint.fingerprint,
+					fpv: fingerprint.version,
+					recordId: RECORD_ID,
+					at: NOW - 1000,
+					errorName: "Error",
+					messageClass: fingerprint.messageClass,
+				},
+				paths.events,
+			);
+			await fs.writeFile(
+				paths.crashLog,
+				`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: boom\n` +
+					`password: "unterminated${newline}debug=opaque-secret\n${stack}\n` +
+					`${formatCrashRecordMarker(fingerprint.fingerprint, fingerprint.version, RECORD_ID)}\n\n`,
+			);
+			const h: Harness = { paths, snapshotDir: dir, output: [], ghCalls: [] };
+			const outcome = await runCrashReportFlow({
+				io: scriptedIo(h, { selects: [0, 0], confirms: [false], inputs: ["", "", "", "", ""] }),
+				paths,
+				snapshotDir: dir,
+				runGh: gh(h, {}),
+				interactive: true,
+				environment: ENVIRONMENT,
+				now: () => new Date(NOW),
+			});
+			expect(outcome.status).toBe("cancelled");
+			const rendered = h.output.join("");
+			expect(rendered).not.toContain("unterminated");
+			expect(rendered).not.toContain("opaque-secret");
+			expect(rendered).not.toContain("debug=");
+			expect(rendered).toContain('password: "«redacted»');
+			expect(rendered).toContain("    at keptFrame (app.ts:4:1)");
+		}
+	});
+});
+
+describe("stored fingerprint compatibility", () => {
+	it("previews a stored v3 record under the current fingerprint version", async () => {
+		const message = 'password="first\nsecond"x\ntrace: safe';
+		const stack = "    at frame (app.ts:1:1)";
+		const v3 = computeCrashFingerprintV3({ name: "Error", message, stack });
+		const current = computeCrashFingerprint({ name: "Error", message, stack });
+		expect(v3.version).toBe(3);
+		expect(current.version).not.toBe(3);
+		expect(v3.fingerprint).not.toBe(current.fingerprint);
+
+		const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));
+		const paths: CrashStatePaths = {
+			index: path.join(dir, "gjc-crash-index.json"),
+			events: path.join(dir, "gjc-crash-events.jsonl"),
+			crashLog: path.join(dir, "gjc-crash.log"),
+		};
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: password="first\n` +
+				`second"x\ntrace: safe\n${stack}\n` +
+				`${formatCrashRecordMarker(v3.fingerprint, v3.version, RECORD_ID)}\n\n`,
+		);
+		const h: Harness = { paths, snapshotDir: dir, output: [], ghCalls: [] };
+		const outcome = await runCrashReportFlow({
+			io: scriptedIo(h, { selects: [0, 0], confirms: [false], inputs: ["", "", "", "", ""] }),
+			paths,
+			snapshotDir: dir,
+			runGh: gh(h, {}),
+			interactive: true,
+			environment: ENVIRONMENT,
+			now: () => new Date(NOW),
+		});
+		expect(outcome.status).toBe("cancelled");
+		const rendered = h.output.join("");
+		expect(rendered).toContain(`gjc-crash-fp.v1:${v3.fingerprint}`);
+		expect(rendered).toContain("(algorithm v3)");
+		expect(h.ghCalls).toEqual([]);
 	});
 });
