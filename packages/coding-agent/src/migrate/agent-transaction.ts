@@ -13,6 +13,7 @@ import type { BigIntStats, Dirent } from "node:fs";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { flushDirectoryEntryPath } from "@gajae-code/natives";
 import { withFileLock } from "../config/file-lock";
 
 export interface AgentTransactionMarker {
@@ -43,6 +44,31 @@ export class MalformedAgentTransactionMarkerError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "MalformedAgentTransactionMarkerError";
+	}
+}
+
+export const AgentTransactionTestHooks: {
+	flushWindowsDirectory?: (directory: string) => void | Promise<void>;
+} = {};
+
+async function flushAgentTransactionDirectory(directory: string): Promise<void> {
+	if (process.platform === "win32") {
+		const hook = AgentTransactionTestHooks.flushWindowsDirectory;
+		if (hook) {
+			await hook(directory);
+			return;
+		}
+		const result = flushDirectoryEntryPath(directory);
+		if (!result.ok) {
+			throw new Error(`agent transaction directory durability barrier failed: ${result.code ?? "io_error"}`);
+		}
+		return;
+	}
+	const handle = await fs.open(directory, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW);
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
 	}
 }
 
@@ -534,6 +560,9 @@ export async function restoreRetainedAgentPredecessor(
 		if (current.dev !== predecessor.dev || current.ino !== predecessor.ino || current.content !== expectedContent) {
 			throw new Error("destination appeared before the retained predecessor could be restored");
 		}
+		// Flush the restored destination link before retiring any recovery state so a
+		// crash cannot persist the removal without the canonical destination.
+		await flushAgentTransactionDirectory(path.dirname(destination));
 		// An earlier restore linked the retained predecessor to the canonical path and
 		// was interrupted before unlinking the alias. Finish by removing the retained name.
 		await removeVerifiedRetainedFile(recovery.predecessorPath, predecessor.dev, predecessor.ino, predecessor.sha256);
@@ -541,16 +570,21 @@ export async function restoreRetainedAgentPredecessor(
 			await cleanupMarkerResidue(destination, marker);
 			await removeAgentTransactionMarker(recovery.markerPath);
 		}
+		await flushAgentTransactionDirectory(path.dirname(destination));
 		return;
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
 	await fs.link(recovery.predecessorPath, destination);
+	// Make the restored directory entry durable before deleting the retained copy or
+	// marker; a failed barrier must retain recovery state for the next retry.
+	await flushAgentTransactionDirectory(path.dirname(destination));
 	await fs.rm(recovery.predecessorPath, { force: true });
 	if (marker && recovery.markerPath) {
 		await cleanupMarkerResidue(destination, marker);
 		await removeAgentTransactionMarker(recovery.markerPath);
 	}
+	await flushAgentTransactionDirectory(path.dirname(destination));
 }
 
 async function removeMalformedAgentTransactionMarker(markerPath: string): Promise<void> {

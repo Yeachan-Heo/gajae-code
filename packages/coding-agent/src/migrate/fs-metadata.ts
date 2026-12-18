@@ -1,12 +1,16 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import * as os from "node:os";
 
-interface XattrOps {
+export interface XattrOps {
 	listXattr(path: string, buffer: Buffer | null, size: number): number;
 	getXattr(path: string, name: string, buffer: Buffer | null, size: number): number;
 	setXattr(path: string, name: string, buffer: Buffer | null, size: number): number;
 	errno(): number;
 }
+
+export const FsMetadataTestHooks: {
+	xattrOps?: XattrOps;
+} = {};
 
 type ErrnoPointer = Parameters<typeof read.i32>[0];
 
@@ -569,7 +573,7 @@ export function copyExtendedAttributes(source: string, target: string): void {
 		copyWindowsNamedDataStreams(source, target);
 		return;
 	}
-	const ops = xattrOps();
+	const ops = FsMetadataTestHooks.xattrOps ?? xattrOps();
 
 	let names: string[] = [];
 	let listSize = ops.listXattr(source, null, 0);
@@ -605,10 +609,29 @@ export function copyExtendedAttributes(source: string, target: string): void {
 				throw new Error(`failed to read destination extended attribute "${name}": errno ${err}`);
 			}
 		}
+		if (xattrMatchesTarget(ops, target, name, value, valueSize)) continue;
 		if (ops.setXattr(target, name, value, valueSize) < 0) {
 			const err = ops.errno();
 			throw new Error(`failed to preserve destination extended attribute "${name}": errno ${err}`);
 		}
 	}
 	if (process.platform === "darwin") copyDarwinAcl(source, target);
+}
+
+function xattrMatchesTarget(
+	ops: XattrOps,
+	target: string,
+	name: string,
+	value: Buffer | null,
+	valueSize: number,
+): boolean {
+	const targetSize = ops.getXattr(target, name, null, 0);
+	if (targetSize !== valueSize) return false;
+	if (targetSize === 0) return true;
+	if (targetSize < 0) return false;
+	const targetValue = Buffer.alloc(targetSize);
+	const actualSize = ops.getXattr(target, name, targetValue, targetSize);
+	if (actualSize !== valueSize) return false;
+	const sourceValue = value === null ? Buffer.alloc(0) : value.subarray(0, valueSize);
+	return sourceValue.equals(targetValue.subarray(0, actualSize));
 }

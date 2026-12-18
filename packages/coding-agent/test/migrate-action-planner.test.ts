@@ -7,8 +7,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "../src/config/file-lock";
 import { planMigration } from "../src/migrate/action-planner";
-import { agentTransactionMarkerPath, writeAgentTransactionMarker } from "../src/migrate/agent-transaction";
+import {
+	AgentTransactionTestHooks,
+	agentTransactionMarkerPath,
+	writeAgentTransactionMarker,
+} from "../src/migrate/agent-transaction";
 import { executeActions } from "../src/migrate/executor";
+import { copyExtendedAttributes, FsMetadataTestHooks, type XattrOps } from "../src/migrate/fs-metadata";
 import type {
 	AdapterResult,
 	AgentCandidate,
@@ -1909,6 +1914,151 @@ describe("legacy agent repair regressions", () => {
 		expect(persisted).toContain("User customized protected prompt");
 	});
 
+	test("restore retains recovery state when the restored destination directory barrier fails", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		const candidate = agent("executor", oldContent);
+		const markerPath = await writeRetainedTransactionMarker(
+			destination,
+			moved.oldStat,
+			oldContent,
+			candidate.content,
+		);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(moved.predecessorPath);
+
+		const open = fs.open;
+		let failSync = true;
+		let directorySyncs = 0;
+		const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+			const handle = await open(...args);
+			if (String(args[0]) === dest.agentsDir) {
+				const sync = handle.sync.bind(handle);
+				handle.sync = async () => {
+					directorySyncs++;
+					if (failSync) throw new Error("injected directory sync failure");
+					await sync();
+				};
+			}
+			return handle;
+		});
+		try {
+			const [failed] = await executeActions(planned.actions, { project: true });
+			expect(failed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(failed.reason).toContain("injected directory sync failure");
+			expect(directorySyncs).toBe(1);
+			expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(
+				expect.arrayContaining([
+					"claude-code-executor.md",
+					path.basename(moved.predecessorPath),
+					path.basename(markerPath),
+				]),
+			);
+			failSync = false;
+			const retried = await planMigration({
+				results: [result({ agentCandidates: [candidate] })],
+				destinations: dest,
+				force: false,
+			});
+			expect((await executeActions(retried.actions, { project: true }))[0].status).toBe("updated");
+			expect(directorySyncs).toBeGreaterThanOrEqual(3);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		} finally {
+			injected.mockRestore();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"already-linked restore retains the retained alias when the destination barrier fails",
+		async () => {
+			const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", oldContent);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const oldStat = await fs.lstat(destination, { bigint: true });
+			const predecessorPath = path.join(
+				dest.agentsDir,
+				`.gjc-exact-replace-destination-${hexU64(oldStat.dev)}-${hexU64(oldStat.ino)}`,
+			);
+			await fs.link(destination, predecessorPath);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", oldContent)] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(predecessorPath);
+			const open = fs.open;
+			const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+				const handle = await open(...args);
+				if (String(args[0]) === dest.agentsDir) {
+					handle.sync = async () => {
+						throw new Error("injected alias barrier failure");
+					};
+				}
+				return handle;
+			});
+			try {
+				const [failed] = await executeActions(planned.actions, { project: true });
+				expect(failed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(failed.reason).toContain("injected alias barrier failure");
+				expect(await fs.readdir(dest.agentsDir)).toEqual(
+					expect.arrayContaining(["claude-code-executor.md", path.basename(predecessorPath)]),
+				);
+			} finally {
+				injected.mockRestore();
+			}
+		},
+	);
+
+	test("windows restore uses the native directory barrier before removing recovery state", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		const candidate = agent("executor", oldContent);
+		const markerPath = await writeRetainedTransactionMarker(
+			destination,
+			moved.oldStat,
+			oldContent,
+			candidate.content,
+		);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		const flushed: string[] = [];
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalHook = AgentTransactionTestHooks.flushWindowsDirectory;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		AgentTransactionTestHooks.flushWindowsDirectory = directory => {
+			flushed.push(directory);
+			throw new Error("injected windows barrier failure");
+		};
+		try {
+			const [failed] = await executeActions(planned.actions, { project: true });
+			expect(failed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(failed.reason).toContain("injected windows barrier failure");
+			expect(flushed).toEqual([dest.agentsDir]);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(
+				expect.arrayContaining([
+					"claude-code-executor.md",
+					path.basename(moved.predecessorPath),
+					path.basename(markerPath),
+				]),
+			);
+		} finally {
+			AgentTransactionTestHooks.flushWindowsDirectory = originalHook;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
 	test("repair refuses an edit made after the final destination snapshot", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
@@ -1978,6 +2128,98 @@ describe("legacy agent repair regressions", () => {
 			}
 		},
 	);
+});
+
+describe("copyExtendedAttributes", () => {
+	function createXattrTestOps(
+		source: string,
+		target: string,
+		sourceAttrs: Map<string, Buffer>,
+		targetAttrs: Map<string, Buffer>,
+		denySet: boolean,
+	) {
+		let lastErrno = 0;
+		const setCalls: Array<{ path: string; name: string; size: number }> = [];
+		const ops: XattrOps = {
+			listXattr(path, buffer, size) {
+				if (path !== source) return -1;
+				const data = Buffer.from(`${[...sourceAttrs.keys()].join("\0")}\0`);
+				if (buffer === null) return data.length;
+				if (size < data.length) {
+					lastErrno = 34;
+					return -1;
+				}
+				data.copy(buffer);
+				return data.length;
+			},
+			getXattr(path, name, buffer, size) {
+				const attrs = path === source ? sourceAttrs : path === target ? targetAttrs : undefined;
+				const value = attrs?.get(name);
+				if (attrs === undefined || value === undefined) {
+					lastErrno = os.constants.errno.ENODATA ?? 61;
+					return -1;
+				}
+				if (buffer === null) return value.length;
+				if (size < value.length) {
+					lastErrno = 34;
+					return -1;
+				}
+				value.copy(buffer);
+				return value.length;
+			},
+			setXattr(path, name, buffer, size) {
+				setCalls.push({ path, name, size });
+				if (denySet) {
+					lastErrno = 13;
+					return -1;
+				}
+				targetAttrs.set(name, buffer === null ? Buffer.alloc(0) : Buffer.from(buffer.subarray(0, size)));
+				return 0;
+			},
+			errno: () => lastErrno,
+		};
+		return { ops, setCalls };
+	}
+
+	test.skipIf(process.platform !== "linux")(
+		"skips setxattr when the replacement inode already has the identical value",
+		() => {
+			const source = "/migrate-source";
+			const target = "/migrate-target";
+			const label = Buffer.from("system_u:object_r:agent_t:s0");
+			const sourceAttrs = new Map([["security.selinux", label]]);
+			const targetAttrs = new Map([["security.selinux", Buffer.from(label)]]);
+			const { ops, setCalls } = createXattrTestOps(source, target, sourceAttrs, targetAttrs, true);
+			const original = FsMetadataTestHooks.xattrOps;
+			FsMetadataTestHooks.xattrOps = ops;
+			try {
+				expect(() => copyExtendedAttributes(source, target)).not.toThrow();
+				expect(setCalls).toEqual([]);
+			} finally {
+				FsMetadataTestHooks.xattrOps = original;
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")("fails closed when a differing xattr cannot be applied", () => {
+		const source = "/migrate-source";
+		const target = "/migrate-target";
+		const sourceAttrs = new Map([["security.selinux", Buffer.from("system_u:object_r:agent_t:s0")]]);
+		const targetAttrs = new Map([["security.selinux", Buffer.from("system_u:object_r:other_t:s0")]]);
+		const { ops, setCalls } = createXattrTestOps(source, target, sourceAttrs, targetAttrs, true);
+		const original = FsMetadataTestHooks.xattrOps;
+		FsMetadataTestHooks.xattrOps = ops;
+		try {
+			expect(() => copyExtendedAttributes(source, target)).toThrow(
+				/failed to preserve destination extended attribute "security\.selinux"/,
+			);
+			expect(setCalls).toEqual([
+				{ path: target, name: "security.selinux", size: sourceAttrs.get("security.selinux")!.length },
+			]);
+		} finally {
+			FsMetadataTestHooks.xattrOps = original;
+		}
+	});
 });
 
 describe("executeActions — project agent recovery safety", () => {
