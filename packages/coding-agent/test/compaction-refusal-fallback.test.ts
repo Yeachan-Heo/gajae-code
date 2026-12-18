@@ -161,6 +161,30 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		expect(substitution?.message).toContain("Refusal (reasoning_extraction)");
 	});
 
+	it("redacts the refused candidate's attempted key from the substitution notice", async () => {
+		const { currentModel } = await createSession();
+		const echoedKey = "ABCD-EFGH-IJKL-MNOP";
+		authStorage.setRuntimeApiKey(currentModel.provider, echoedKey);
+		const events: Array<{ type: string; source?: string; message?: string }> = [];
+		session.subscribe(event => events.push(event as (typeof events)[number]));
+
+		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model, `Refusal (reasoning_extraction): blocked ${echoedKey}`) as never;
+			}
+			return summaryResponse(model, "fallback summary") as never;
+		});
+
+		await session.compact();
+
+		const substitution = events.find(
+			event => event.type === "notice" && event.source === "compaction-recovery" && event.message,
+		);
+		expect(substitution?.message).toBeDefined();
+		expect(substitution?.message).not.toContain(echoedKey);
+		expect(substitution?.message).toContain("credential details withheld");
+	});
+
 	it("surfaces the refusal after every candidate refused", async () => {
 		const { currentModel, fallbackModel } = await createSession();
 		const events: Array<{ type: string; source?: string; message?: string }> = [];

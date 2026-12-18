@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
-import { type ConfigHotReloadCandidate, ConfigHotReloadWatcher } from "../src/config/config-hot-reload";
+import {
+	type ConfigHotReloadCandidate,
+	type ConfigHotReloadError,
+	ConfigHotReloadWatcher,
+} from "../src/config/config-hot-reload";
 import * as modelProfileActivation from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -547,6 +551,46 @@ describe("AgentSession configuration reload", () => {
 			resumePublicationFence.resolve();
 			watcher.dispose();
 			publicationFenceSpy.mockRestore();
+		}
+	});
+
+	it("retries a transient hot-reload validation failure after path confirmation recovers", async () => {
+		const { configPath, modelsPath } = await createSession();
+		const originalStage = session!.settings.stageGlobalConfigReload.bind(session!.settings);
+		let stageCalls = 0;
+		const stageSpy = vi.spyOn(session!.settings, "stageGlobalConfigReload").mockImplementation(async snapshot => {
+			stageCalls++;
+			if (stageCalls === 1) {
+				throw Object.assign(new Error("Cannot confirm atomic YAML target; retry the operation."), {
+					code: "EAGAIN",
+				});
+			}
+			return originalStage(snapshot);
+		});
+		const watcherErrors: ConfigHotReloadError[] = [];
+		let applyResult: unknown;
+		let applied = false;
+		const watcher = new ConfigHotReloadWatcher({
+			onValidate: candidate => session!.validateConfiguration(candidate),
+			onCandidate: async (candidate, signal) => {
+				applyResult = await session!.reloadConfiguration(candidate, signal);
+				applied = true;
+			},
+			onError: error => watcherErrors.push(error),
+		});
+		try {
+			await watcher.start({ configPath, modelsPath });
+			await Bun.write(configPath, settingsText({ todoEnabled: true, compactionEnabled: false }));
+			watcher.__testRequestScan();
+			await waitFor(() => applied);
+			expect(applyResult).toMatchObject({ applied: true, settingsChanged: true });
+			expect(session!.settings.get("todo.enabled")).toBe(true);
+			expect(stageCalls).toBeGreaterThanOrEqual(3);
+			expect(watcherErrors.map(error => error.operation)).toEqual(["validate"]);
+			expect(watcherErrors[0]?.code).toBe("SETTINGS_INVALID");
+		} finally {
+			watcher.dispose();
+			stageSpy.mockRestore();
 		}
 	});
 

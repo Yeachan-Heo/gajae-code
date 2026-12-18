@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Removed
+
+- Remove the unused GPU cache path helper now that system prompts no longer probe GPU identity.
+
+### Fixed
+
+- Keep a shell value such as `GJC_SESSION_OWNERSHIP=off` when the only project file that repeats it belongs to a mode that a user or agent `.env` set through `BUN_ENV` or `NODE_ENV`. Those files are read after the project files are chosen, so that mode's project files were never loaded. A mode that a project file assigns is still covered, including one it leaves empty.
+
+- Recognize project dotenv values the way Bun loads them, so a value GJC ignores or removes when a project declares it is now recognized whatever its line endings, quoting or layout, and in every `.env.<mode>` file Bun may have loaded, including when the project itself assigns `NODE_ENV` or `BUN_ENV`. A different value from the launching shell is still kept when the project value is plain text.
+
+- A project dotenv variable that takes its value from another one, and that Bun and GJC can read as different text, no longer reports either text as its source. Checks that inspect the declaration now refuse it.
+
+- On macOS, a project `.env` can no longer use `DEVELOPER_DIR` to choose the program behind `/usr/bin/git` and the other Apple command shims, for GJC's own calls or for bash tool commands, or the toolchain directory GJC searches for a tool missing from `PATH`. To select an Xcode, set `DEVELOPER_DIR` in the command itself, or export it in the launching shell and remove it from the project `.env`: an exported value identical to the project's is ignored without a message.
+
+- A project `.env` can no longer set `BUN_INSPECT_PRELOAD`, `PROMPT_COMMAND`, `PYTHONHOME`, `RUBYOPT`, `RUBYLIB`, `LESSOPEN`, `LESSCLOSE`, `CCC_OVERRIDE_OPTIONS`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`, or `LLVM_CACHE_PLUGIN_PATH` for bash tool commands and the other processes GJC starts with the filtered spawn environment. Each names code that Bun, an interactive bash, Python, Ruby, less, clang, or gcc runs on its own. Values exported by the launching shell are still honored.
+
+- On Windows, a variable the launching shell exported in lower or mixed case, such as `virtual_env`, is now recognized as the operator's value. GJC previously treated it as missing when the project `.env` declared another value for the same name, and ignored it.
+
+### Security
+
+- Denied `GJC_DEVIN_CLI_PATH` from project dotenv overlays, giving the Devin provider the same protection as Antigravity: a repository `.env` can no longer set it.
+- A repository `.env` cannot loosen `GJC_DEVIN_PERMISSION_MODE` or `GJC_AGY_PERMISSION_MODE`. An operator's `deny` is no longer dropped when the project declares the same value or a dynamic one.
+
+### Performance
+
+- Add exact length and literal prechecks plus a jump-scan bare AWS secret key matcher in `packages/utils/src/crash-redaction.ts`, and pre-compile credential container assignment regexes, eliminating redundant global regex scans on short strings and credential-free text while preserving identical redaction output.
+
 ## [0.22.5] - 2026-12-07
 
 ## [0.22.4] - 2026-12-04

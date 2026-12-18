@@ -621,6 +621,8 @@ pub struct NativeExactFileIdentity {
 	/// every identity check. This is used by cleanup paths that remove only a
 	/// surplus alias while preserving the live transcript link.
 	pub require_hard_link: Option<bool>,
+	/// Best-effort Unix cleanup of receipt-free append locks after scrubbing.
+	pub reclaim_lock:      Option<bool>,
 }
 
 #[derive(Clone)]
@@ -2173,9 +2175,15 @@ pub fn exact_unlink(path: String, identity: NativeExactFileIdentity) -> NativeEx
 	if path.contains('\0') {
 		return NativeExactUnlinkResult::failure("io_error");
 	}
+	#[cfg(unix)]
+	let reclaim_lock = identity.reclaim_lock.unwrap_or(false);
 	let Some(identity) = exact_file_identity(&identity) else {
 		return NativeExactUnlinkResult::failure("identity_mismatch");
 	};
+	#[cfg(unix)]
+	if reclaim_lock {
+		return platform::unlink_append_lock(Path::new(&path), &identity);
+	}
 	platform::exact_unlink(Path::new(&path), &identity)
 }
 
@@ -2388,6 +2396,19 @@ pub fn exact_restore(
 		return NativeExactUnlinkResult::failure("identity_mismatch");
 	};
 	platform::exact_restore(Path::new(&detached_path), Path::new(&original_path), &identity)
+}
+
+/// Flush a directory entry change (creation, rename, or unlink) to durable
+/// storage.
+///
+/// On Windows this calls `FlushFileBuffers` on a directory handle,
+/// which Node's `FileHandle.sync` cannot provide for directories.
+#[napi]
+pub fn flush_directory_entry_path(path: String) -> NativeExactUnlinkResult {
+	if path.contains('\0') {
+		return NativeExactUnlinkResult::failure("invalid_request");
+	}
+	platform::flush_directory_entry_path(Path::new(&path))
 }
 
 #[napi]
@@ -6074,6 +6095,7 @@ pub(crate) mod platform {
 	enum ScrubDisposition {
 		Retain,
 		RemovePredecessor,
+		ReclaimLock,
 	}
 
 	fn scrub_regular_file_openat(
@@ -6142,8 +6164,8 @@ pub(crate) mod platform {
 			if !file_synced || !parent_synced {
 				return Err("durability_failed");
 			}
-			if matches!(disposition, ScrubDisposition::RemovePredecessor) {
-				// Replacement has no later receipt reconciliation. Keep the scrubbed
+			if !matches!(disposition, ScrubDisposition::Retain) {
+				// Neither case needs a recovery receipt. Keep the scrubbed
 				// inode pinned while rechecking its private name, never the live target.
 				// SAFETY: zero initializes the stat output; parent_fd and name are live.
 				let mut named: libc::stat = unsafe { std::mem::zeroed() };
@@ -6155,10 +6177,16 @@ pub(crate) mod platform {
 					|| named.st_nlink != 1
 					|| named.st_size != 0
 				{
+					// Optional debris removal must never strand the live exchange placeholder.
+					if matches!(disposition, ScrubDisposition::ReclaimLock) {
+						return Ok(());
+					}
 					return Err("identity_mismatch");
 				}
 				// SAFETY: the private entry was just revalidated under the pinned parent.
-				if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0 {
+				if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0
+					&& matches!(disposition, ScrubDisposition::RemovePredecessor)
+				{
 					return Err(security_code(&std::io::Error::last_os_error()));
 				}
 				// The replacement's final parent fsync covers both cleanup unlinks.
@@ -6174,6 +6202,28 @@ pub(crate) mod platform {
 	pub(super) fn exact_unlink(
 		path: &Path,
 		identity: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		unlink_with_scrub(path, identity, ScrubDisposition::Retain)
+	}
+
+	pub(super) fn unlink_append_lock(
+		path: &Path,
+		identity: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		if identity.directory
+			|| identity.detach_only
+			|| identity.allow_hard_link
+			|| identity.nlink != Some(1)
+		{
+			return NativeExactUnlinkResult::failure("invalid_request");
+		}
+		unlink_with_scrub(path, identity, ScrubDisposition::ReclaimLock)
+	}
+
+	fn unlink_with_scrub(
+		path: &Path,
+		identity: &ExactFileIdentity,
+		disposition: ScrubDisposition,
 	) -> NativeExactUnlinkResult {
 		let walk_path = descriptor_walk_path(path);
 		let base = if walk_path.is_absolute() {
@@ -6266,7 +6316,7 @@ pub(crate) mod platform {
 			unsafe { libc::close(parent_fd) };
 			return NativeExactUnlinkResult::failure("io_error");
 		};
-		let result = exact_unlink_at(parent_fd, name, path, identity);
+		let result = exact_unlink_at_with_scrub(parent_fd, name, path, identity, disposition);
 		// SAFETY: this function owns the walked parent descriptor exactly once.
 		unsafe { libc::close(parent_fd) };
 		result
@@ -7039,6 +7089,17 @@ pub(crate) mod platform {
 			libc::close(destination_parent);
 		}
 		result
+	}
+
+	pub(super) fn flush_directory_entry_path(path: &Path) -> NativeExactUnlinkResult {
+		let file = match File::open(path) {
+			Ok(file) => file,
+			Err(error) => return NativeExactUnlinkResult::failure(super::io_code(&error)),
+		};
+		match file.sync_all() {
+			Ok(()) => NativeExactUnlinkResult::success(),
+			Err(error) => NativeExactUnlinkResult::failure(super::io_code(&error)),
+		}
 	}
 
 	#[expect(
@@ -12006,7 +12067,8 @@ mod platform {
 	use windows_sys::Win32::{
 		Foundation::{
 			CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND,
-			ERROR_PATH_NOT_FOUND, GENERIC_ALL, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+			ERROR_PATH_NOT_FOUND, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+			INVALID_HANDLE_VALUE, LocalFree,
 		},
 		Security::{
 			ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
@@ -12024,9 +12086,10 @@ mod platform {
 			FILE_BASIC_INFO, FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
 			FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
 			FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-			FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-			GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile,
-			SetFileInformationByHandle, SetFilePointerEx, VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
+			FileDispositionInfo, FlushFileBuffers, GetFileInformationByHandle,
+			GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL,
+			ReadFile, SetFileInformationByHandle, SetFilePointerEx, VOLUME_NAME_GUID, WRITE_DAC,
+			WRITE_OWNER,
 		},
 		System::Threading::{GetCurrentProcess, OpenProcessToken},
 	};
@@ -12701,27 +12764,35 @@ mod platform {
 	}
 
 	fn open_directory_exact(path: &Path) -> Result<HeldExact, String> {
-		match open_exact(path, "directory", FILE_READ_ATTRIBUTES | FILE_TRAVERSE) {
+		open_directory_exact_with_access(path, FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+	}
+
+	fn open_directory_exact_with_access(
+		path: &Path,
+		desired_access: u32,
+	) -> Result<HeldExact, String> {
+		match open_exact(path, "directory", desired_access) {
 			Ok(handle) => Ok(handle),
-			Err(_result)
-				if path
-					.components()
-					.all(|component| matches!(component, Component::Prefix(_) | Component::RootDir)) =>
+			Err(result)
+				if result.code.as_deref() == Some("not_directory")
+					&& path.is_absolute()
+					&& path.components().all(|component| {
+						matches!(component, Component::Prefix(_) | Component::RootDir)
+					}) =>
 			{
-				let handle = open_path(path, true, FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+				// A volume root has no name to open relative to the retained volume handle.
+				let target = open_path(path, true, desired_access | FILE_READ_ATTRIBUTES)
 					.map_err(str::to_owned)?;
-				let attributes = match handle_attributes(handle) {
-					Ok(attributes) => attributes,
-					Err(code) => {
-						unsafe { CloseHandle(handle) };
-						return Err(code.to_owned());
-					},
-				};
+				let handle = HeldExact { target, ancestors: Vec::new() };
+				let attributes = handle_attributes(handle.target).map_err(str::to_owned)?;
 				if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-					unsafe { CloseHandle(handle) };
 					return Err("reparse_point".to_owned());
 				}
-				Ok(HeldExact { target: handle, ancestors: Vec::new() })
+				if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+					return Err("not_directory".to_owned());
+				}
+				final_path(handle.target).map_err(str::to_owned)?;
+				Ok(handle)
 			},
 			Err(result) => Err(result.code.unwrap_or_else(|| "io_error".to_owned())),
 		}
@@ -13798,6 +13869,21 @@ mod platform {
 
 	pub(super) fn rename_directory_path_no_replace(_: &Path, _: &Path) -> NativeExactUnlinkResult {
 		NativeExactUnlinkResult::failure("atomic_unavailable")
+	}
+
+	pub(super) fn flush_directory_entry_path(path: &Path) -> NativeExactUnlinkResult {
+		let handle =
+			match open_directory_exact_with_access(path, GENERIC_READ | GENERIC_WRITE | FILE_TRAVERSE)
+			{
+				Ok(handle) => handle,
+				Err(code) => return NativeExactUnlinkResult::failure(&code),
+			};
+		let flushed = unsafe { FlushFileBuffers(handle.target) } != 0;
+		if flushed {
+			NativeExactUnlinkResult::success()
+		} else {
+			NativeExactUnlinkResult::failure(last_error_code())
+		}
 	}
 
 	pub(super) fn rename_path_no_replace(
@@ -15892,6 +15978,9 @@ mod platform {
 		NativeCanonicalDirectoryIdentity::failure("identity_unavailable")
 	}
 	pub(super) fn rename_path_no_replace(_: &Path, _: &Path) -> NativeExactUnlinkResult {
+		NativeExactUnlinkResult::failure("atomic_unavailable")
+	}
+	pub(super) fn flush_directory_entry_path(_: &Path) -> NativeExactUnlinkResult {
 		NativeExactUnlinkResult::failure("atomic_unavailable")
 	}
 	pub(super) fn rename_directory_path_no_replace(_: &Path, _: &Path) -> NativeExactUnlinkResult {

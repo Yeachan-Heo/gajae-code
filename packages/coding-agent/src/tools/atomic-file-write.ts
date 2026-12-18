@@ -26,10 +26,10 @@
  * Destination symlinks are followed: the referent is replaced, the link stays.
  * The referent is re-resolved immediately before publication so a retargeted
  * link cannot silently repoint the write. When the lexical destination sits
- * inside the active explicit artifacts local root (`<artifacts>/local`) or a
- * session-scoped `gjc-local` root, the resolved referent and its parent must
- * remain inside that root (a link there must not redirect the write out of
- * the trust boundary).
+ * inside the originating session's explicit artifacts local root
+ * (`<artifacts>/local`) or persistent local root, the resolved referent and its
+ * parent must remain inside that root (a link there must not redirect the write
+ * out of the trust boundary).
  *
  * Staging uses exclusive create (`wx`) so a colliding leftover temp is never
  * truncated or unlinked; only the temp this call created is cleaned on failure.
@@ -42,10 +42,9 @@
  */
 
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { hasFsCode, isEacces, isEisdir, isEnoent, isFsError } from "@gajae-code/utils";
-import { LocalProtocolHandler } from "../internal-urls/local-protocol";
+import { getLocalRootsDir, hasFsCode, isEacces, isEisdir, isEnoent, isFsError } from "@gajae-code/utils";
+import { type LocalProtocolOptions, withManagedLocalRootUse } from "../internal-urls/local-protocol";
 
 const TEMP_CREATE_ATTEMPTS = 8;
 const DEFAULT_FILE_MODE = 0o666;
@@ -113,12 +112,13 @@ export function formatFileWriteError(error: unknown, dest: string, options: { de
 export interface WriteFileAtomicallyOptions {
 	/**
 	 * Trusted root that a resolved symlink referent and its parent must not
-	 * leave. When omitted, a destination inside the active explicit artifacts
-	 * local root (`<artifacts>/local`) uses that root. Otherwise the helper
-	 * still enforces the session-scoped `gjc-local` boundary implied by a
-	 * lexical destination under `<tmpdir>/gjc-local/<session-id>`.
+	 * leave. When omitted, the boundary is derived from `localProtocolOptions`,
+	 * which must belong to the session originating this write. That preserves
+	 * profile isolation when several SDK sessions share a process.
 	 */
 	trustBoundary?: string;
+	/** Originating session's local-root context for automatic boundary derivation. */
+	localProtocolOptions?: LocalProtocolOptions;
 	/** Platform override used by deterministic retry tests. */
 	platform?: NodeJS.Platform;
 	/** Sleep seam used by deterministic retry tests. */
@@ -219,12 +219,13 @@ async function realpathOrSelf(p: string): Promise<string> {
 
 /**
  * Derive the session-scoped `local://` trust boundary from a lexical write
- * destination. Session roots live at `<tmpdir>/gjc-local/<session-id>`, and a
- * symlink placed inside one must not be able to redirect a write out of it.
+ * destination. Session roots live under the persistent agent-state local
+ * directory, and a symlink placed inside one must not be able to redirect a
+ * write out of it.
  */
-function sessionLocalRootFor(lexicalDest: string): string | undefined {
+function sessionLocalRootFor(lexicalDest: string, agentDir?: string): string | undefined {
 	const resolvedDest = path.resolve(lexicalDest);
-	const localParent = path.join(os.tmpdir(), "gjc-local");
+	const localParent = getLocalRootsDir(agentDir);
 	if (!relativeStaysWithin(resolvedDest, localParent)) return undefined;
 	const rest = resolvedDest.slice(localParent.length + path.sep.length);
 	const sessionSegment = rest.split(path.sep, 1)[0] ?? "";
@@ -234,11 +235,10 @@ function sessionLocalRootFor(lexicalDest: string): string | undefined {
 
 /**
  * Active explicit artifacts root (`<artifacts>/local`) when `lexicalDest` is
- * inside it. That root is not under `<tmpdir>/gjc-local`, so the tmp helper
- * above would leave the write unbounded. Managed sessions keep the tmp root.
+ * inside it. That root is not under the session-local roots directory, so the
+ * managed-root helper above would leave the write unbounded.
  */
-function explicitLocalRootFor(lexicalDest: string): string | undefined {
-	const options = LocalProtocolHandler.resolveOptions();
+function explicitLocalRootFor(lexicalDest: string, options: LocalProtocolOptions | undefined): string | undefined {
 	if (!options || options.isManagedDestination?.()) return undefined;
 	const artifactsDir = options.getArtifactsDir?.();
 	if (!artifactsDir) return undefined;
@@ -247,14 +247,17 @@ function explicitLocalRootFor(lexicalDest: string): string | undefined {
 	return root;
 }
 
-function trustBoundaryForDestination(lexicalDest: string): string | undefined {
-	return explicitLocalRootFor(lexicalDest) ?? sessionLocalRootFor(lexicalDest);
+function trustBoundaryForDestination(
+	lexicalDest: string,
+	options: LocalProtocolOptions | undefined,
+): string | undefined {
+	return explicitLocalRootFor(lexicalDest, options) ?? sessionLocalRootFor(lexicalDest, options?.getAgentDir?.());
 }
 
 /**
  * Reject publication when the resolved referent's real parent (and therefore
  * the referent itself) leaves the trust boundary. The boundary root is
- * realpathed so a symlinked `gjc-local` root cannot smuggle a write out.
+ * realpathed so a symlinked session-local root cannot smuggle a write out.
  *
  * This must run before any directory is created. A dangling symlink inside a
  * trusted root resolves to a path outside it, so creating parents first would
@@ -556,95 +559,113 @@ export async function writeFileAtomically(
 	content: string | Uint8Array,
 	options: WriteFileAtomicallyOptions = {},
 ): Promise<void> {
-	let publishPath = dest;
-	try {
-		const platform = options.platform ?? process.platform;
-		const sleep = options.sleep ?? (async (delayMs: number): Promise<void> => await Bun.sleep(delayMs));
-		const trustBoundary = options.trustBoundary ?? trustBoundaryForDestination(dest);
-		const resolved = await resolvePublishPath(dest);
-		publishPath = resolved.publishPath;
-		// Boundary first, then create parents. A dangling symlink inside a trusted
-		// root resolves outside it, so creating directories before this check would
-		// materialize an attacker-selected tree outside the sandbox and only then
-		// refuse to publish.
-		if (trustBoundary !== undefined) {
-			await assertWithinTrustBoundary(publishPath, trustBoundary);
-		}
-		await fs.mkdir(path.dirname(publishPath), { recursive: true });
-		// Re-check after creation: `mkdir -p` follows existing symlinked ancestors,
-		// so the post-creation parent is the one publication must be bound to.
-		if (trustBoundary !== undefined) {
-			await assertWithinTrustBoundary(publishPath, trustBoundary);
-		}
-		const expectedParent = await captureParentIdentity(publishPath);
-		const existing = resolved.existing;
-		if (existing !== undefined && existing.nlink > 1) {
-			throw new Error(
-				`Cannot atomically replace hard-linked file '${dest}': replacement would split its link group.`,
-			);
-		}
-		if (existing !== undefined) {
-			await assertExistingTargetWritable(publishPath);
-		}
-		let lastError: unknown;
-		for (let attempt = 0; attempt < TEMP_CREATE_ATTEMPTS; attempt++) {
-			const tmp = tempPathFor(publishPath);
-			let owned = false;
-			try {
-				const handle = await fs.open(tmp, "wx", existing?.mode ?? DEFAULT_FILE_MODE);
-				owned = true;
+	const execute = async (): Promise<void> => {
+		let publishPath = dest;
+		try {
+			const platform = options.platform ?? process.platform;
+			const sleep = options.sleep ?? (async (delayMs: number): Promise<void> => await Bun.sleep(delayMs));
+			const trustBoundary = options.trustBoundary ?? trustBoundaryForDestination(dest, options.localProtocolOptions);
+			const resolved = await resolvePublishPath(dest);
+			publishPath = resolved.publishPath;
+			// Boundary first, then create parents. A dangling symlink inside a trusted
+			// root resolves outside it, so creating directories before this check would
+			// materialize an attacker-selected tree outside the sandbox and only then
+			// refuse to publish.
+			if (trustBoundary !== undefined) {
+				await assertWithinTrustBoundary(publishPath, trustBoundary);
+			}
+			await fs.mkdir(path.dirname(publishPath), { recursive: true });
+			// Re-check after creation: `mkdir -p` follows existing symlinked ancestors,
+			// so the post-creation parent is the one publication must be bound to.
+			if (trustBoundary !== undefined) {
+				await assertWithinTrustBoundary(publishPath, trustBoundary);
+			}
+			const expectedParent = await captureParentIdentity(publishPath);
+			const existing = resolved.existing;
+			if (existing !== undefined && existing.nlink > 1) {
+				throw new Error(
+					`Cannot atomically replace hard-linked file '${dest}': replacement would split its link group.`,
+				);
+			}
+			if (existing !== undefined) {
+				await assertExistingTargetWritable(publishPath);
+			}
+			let lastError: unknown;
+			for (let attempt = 0; attempt < TEMP_CREATE_ATTEMPTS; attempt++) {
+				const tmp = tempPathFor(publishPath);
+				let owned = false;
 				try {
-					await handle.writeFile(content);
-					await handle.sync();
-				} finally {
-					await handle.close();
-				}
-				if (existing !== undefined) {
-					await preserveExistingMetadata(tmp, existing);
-				}
-				await assertPublishTargetStillIntended(dest, publishPath, trustBoundary, existing, expectedParent);
-				// The staged file lives beside the destination, so rename is one
-				// same-directory atomic publication. A failed rename leaves the
-				// destination untouched and the owned staging file is cleaned below.
-				try {
-					await renameIntoPlace(tmp, publishPath, platform, sleep);
-				} catch (error) {
-					if (existing !== undefined && platform === "win32" && isWindowsSharingViolation(error)) {
-						await replaceInPlaceAfterSharingViolation(
-							publishPath,
-							tmp,
-							platform,
-							existing,
-							options.beforeInPlaceMutation,
-						);
-						try {
-							await fs.unlink(tmp);
-						} catch (cleanupError) {
-							owned = false;
-							throw new FileWriteNotPublishedError(
-								dest,
-								new AggregateError([error, cleanupError], "Published bytes could not be cleaned up."),
-								{ destUnchanged: false, publicationState: "published" },
-							);
-						}
-						owned = false;
-						return;
+					const handle = await fs.open(tmp, "wx", existing?.mode ?? DEFAULT_FILE_MODE);
+					owned = true;
+					try {
+						await handle.writeFile(content);
+						await handle.sync();
+					} finally {
+						await handle.close();
 					}
+					if (existing !== undefined) {
+						await preserveExistingMetadata(tmp, existing);
+					}
+					await assertPublishTargetStillIntended(dest, publishPath, trustBoundary, existing, expectedParent);
+					// The staged file lives beside the destination, so rename is one
+					// same-directory atomic publication. A failed rename leaves the
+					// destination untouched and the owned staging file is cleaned below.
+					try {
+						await renameIntoPlace(tmp, publishPath, platform, sleep);
+					} catch (error) {
+						if (existing !== undefined && platform === "win32" && isWindowsSharingViolation(error)) {
+							await replaceInPlaceAfterSharingViolation(
+								publishPath,
+								tmp,
+								platform,
+								existing,
+								options.beforeInPlaceMutation,
+							);
+							try {
+								await fs.unlink(tmp);
+							} catch (cleanupError) {
+								owned = false;
+								throw new FileWriteNotPublishedError(
+									dest,
+									new AggregateError([error, cleanupError], "Published bytes could not be cleaned up."),
+									{ destUnchanged: false, publicationState: "published" },
+								);
+							}
+							owned = false;
+							return;
+						}
+						throw error;
+					}
+					owned = false;
+					return;
+				} catch (error) {
+					lastError = error;
+					// A temp that never got created was a genuine pre-existing
+					// collision file: leave it alone and try a fresh sibling name.
+					if (hasFsCode(error, "EEXIST") && !owned) continue;
+					// Any failure after we exclusively created the temp must not leak it.
+					if (owned) await cleanupOwnedTemp(tmp, error);
 					throw error;
 				}
-				owned = false;
-				return;
-			} catch (error) {
-				lastError = error;
-				// A temp that never got created was a genuine pre-existing
-				// collision file: leave it alone and try a fresh sibling name.
-				if (hasFsCode(error, "EEXIST") && !owned) continue;
-				// Any failure after we exclusively created the temp must not leak it.
-				if (owned) await cleanupOwnedTemp(tmp, error);
-				throw error;
 			}
+			throw lastError;
+		} catch (error) {
+			if (error instanceof FileWriteNotPublishedError) throw error;
+			throw new FileWriteNotPublishedError(dest, error);
 		}
-		throw lastError;
+	};
+
+	const localOptions = options.localProtocolOptions;
+	const managedRoot =
+		localOptions && localOptions.isManagedDestination?.() !== false
+			? sessionLocalRootFor(dest, localOptions.getAgentDir?.())
+			: undefined;
+	if (!managedRoot || !localOptions) {
+		await execute();
+		return;
+	}
+	try {
+		await withManagedLocalRootUse(managedRoot, localOptions, execute);
 	} catch (error) {
 		if (error instanceof FileWriteNotPublishedError) throw error;
 		throw new FileWriteNotPublishedError(dest, error);

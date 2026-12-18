@@ -445,6 +445,143 @@ describe("configuration hot reload watcher", () => {
 		expect(first.revision).toBeLessThan(latest.revision);
 	});
 
+	test("retries a transient validation failure for the unchanged snapshot", async () => {
+		const directory = await temporaryDirectory();
+		const paths = await configPaths(path.join(directory, "config"));
+		const validationAttempts: ConfigHotReloadCandidate[] = [];
+		const applied: ConfigHotReloadCandidate[] = [];
+		const errors: ConfigHotReloadError[] = [];
+		const watcher = createWatcher(
+			candidate => {
+				applied.push(candidate);
+			},
+			error => {
+				errors.push(error);
+			},
+			candidate => {
+				validationAttempts.push(candidate);
+				if (validationAttempts.length === 1) {
+					throw Object.assign(new Error("temporary validation contention"), { code: "EAGAIN" });
+				}
+			},
+		);
+		await watcher.start(paths);
+
+		await atomicReplace(paths.configPath, "config: transient-validation-recovered\n");
+		const appliedCandidate = await waitFor(() => applied[0]);
+		expect(appliedCandidate.config.text).toBe("config: transient-validation-recovered\n");
+		expect(validationAttempts).toHaveLength(2);
+		expect(validationAttempts[1]).toBe(validationAttempts[0]);
+		await Bun.sleep(550);
+		expect(validationAttempts).toHaveLength(2);
+		expect(errors.map(error => error.operation)).toEqual(["validate"]);
+	});
+
+	test("retains a bounded validation retry after a transient read failure", async () => {
+		const directory = await temporaryDirectory();
+		const paths = await configPaths(path.join(directory, "config"));
+		const validationAttempts: ConfigHotReloadCandidate[] = [];
+		const applied: ConfigHotReloadCandidate[] = [];
+		const errors: ConfigHotReloadError[] = [];
+		const watcher = createWatcher(
+			candidate => {
+				applied.push(candidate);
+			},
+			error => {
+				errors.push(error);
+			},
+			candidate => {
+				validationAttempts.push(candidate);
+				if (validationAttempts.length === 1) {
+					throw Object.assign(new Error("temporary validation contention"), { code: "EAGAIN" });
+				}
+			},
+		);
+		await watcher.start(paths);
+
+		await atomicReplace(paths.configPath, "config: transient-read-recovered\n");
+		await waitFor(() => validationAttempts[0]);
+		await fs.rm(paths.configPath);
+		await fs.mkdir(paths.configPath);
+		await Bun.sleep(160);
+		await fs.rm(paths.configPath, { recursive: true });
+		await fs.writeFile(paths.configPath, "config: transient-read-recovered\n");
+
+		const appliedCandidate = await waitFor(() => applied[0]);
+		expect(appliedCandidate.config.text).toBe("config: transient-read-recovered\n");
+		expect(validationAttempts).toHaveLength(2);
+		expect(validationAttempts[1]).toBe(validationAttempts[0]);
+		await Bun.sleep(550);
+		expect(validationAttempts).toHaveLength(2);
+		expect(errors.some(error => error.operation === "validate")).toBe(true);
+	});
+
+	test("an older validation retry read does not cancel a newer candidate's retry", async () => {
+		const directory = await temporaryDirectory();
+		const paths = await configPaths(path.join(directory, "config"));
+		const validationAttempts: ConfigHotReloadCandidate[] = [];
+		const applied: ConfigHotReloadCandidate[] = [];
+		const errors: ConfigHotReloadError[] = [];
+		const retryReadStarted = Promise.withResolvers<void>();
+		const releaseRetryRead = Promise.withResolvers<void>();
+		let blockNextConfigRead = false;
+		let retryReadBlocked = false;
+		let failedNewCandidate = false;
+		const originalBunFile = Bun.file.bind(Bun);
+		const fileSpy = spyOn(Bun, "file").mockImplementation(
+			(arg: string | URL | Uint8Array | ArrayBufferLike | number, opts?: BlobPropertyBag) => {
+				const bunFile = originalBunFile(arg as string, opts);
+				if (blockNextConfigRead && String(arg) === paths.configPath) {
+					blockNextConfigRead = false;
+					retryReadBlocked = true;
+					retryReadStarted.resolve();
+					const originalText = bunFile.text.bind(bunFile);
+					bunFile.text = async () => {
+						await releaseRetryRead.promise;
+						return originalText();
+					};
+				}
+				return bunFile;
+			},
+		);
+		const watcher = createWatcher(
+			candidate => {
+				applied.push(candidate);
+			},
+			error => {
+				errors.push(error);
+			},
+			candidate => {
+				validationAttempts.push(candidate);
+				if (candidate.config.text === "config: old-queue\n") {
+					throw Object.assign(new Error("temporary validation contention"), { code: "EAGAIN" });
+				}
+				if (candidate.config.text === "config: new-queue\n" && !failedNewCandidate) {
+					failedNewCandidate = true;
+					throw Object.assign(new Error("temporary validation contention"), { code: "EAGAIN" });
+				}
+			},
+		);
+		try {
+			await watcher.start(paths);
+			await atomicReplace(paths.configPath, "config: old-queue\n");
+			await waitFor(() => validationAttempts[0]);
+			blockNextConfigRead = true;
+			await waitFor(() => (retryReadBlocked ? true : undefined));
+			await atomicReplace(paths.configPath, "config: new-queue\n");
+			await waitFor(() => validationAttempts[1]);
+			expect(validationAttempts[1]?.config.text).toBe("config: new-queue\n");
+			releaseRetryRead.resolve();
+			const appliedCandidate = await waitFor(() => applied[0]);
+			expect(appliedCandidate.config.text).toBe("config: new-queue\n");
+			expect(validationAttempts[validationAttempts.length - 1]).toBe(validationAttempts[1]);
+			expect(errors.map(error => error.operation)).toEqual(["validate"]);
+		} finally {
+			releaseRetryRead.resolve();
+			fileSpy.mockRestore();
+		}
+	});
+
 	test("retries a transient apply failure for the unchanged snapshot", async () => {
 		const directory = await temporaryDirectory();
 		const paths = await configPaths(path.join(directory, "config"));
