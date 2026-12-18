@@ -58,6 +58,16 @@ export function getAskAnswerSource(sessionId: string): AskAnswerSource | undefin
 }
 
 /**
+ * Whether `source` is the selected interactive source for `sessionId` (for
+ * example, the notifications extension's Telegram/Discord/Slack source).
+ * Protocol bridges and unregistered sources return false.
+ */
+export function isInteractiveAskAnswerSource(sessionId: string | null | undefined, source: AskAnswerSource): boolean {
+	const entry = sessionId ? selectedEntry(sessionId) : undefined;
+	return entry?.kind === "interactive" && entry.source === source;
+}
+
+/**
  * Whether `source` is the selected interactive source for `sessionId` and
  * explicitly declares that it presents and resolves durable workflow gates.
  * Plain interactive sources retain their own answer path instead of being
