@@ -172,6 +172,7 @@ import {
 	MCPManager,
 	type MCPToolCache,
 	resolveMCPToolCache,
+	resolveMCPToolImplementationIdentity,
 } from "../runtime-mcp";
 import { createMCPFormInputHandler } from "../runtime-mcp/elicitation";
 import { type MCPLoadResult, omitUnapprovedProjectStdio } from "../runtime-mcp/manager";
@@ -289,6 +290,7 @@ import {
 	type SdkStartupCapability,
 } from "./startup-capability";
 import { bindSessionSubsessions, sessionSubsessions } from "./subsession-bootstrap";
+import type { SpawnRelationV1 } from "./subsession-relation";
 
 export type { AutomationToolName, AutomationTools } from "../tools";
 
@@ -535,6 +537,8 @@ export interface CreateAgentSessionOptions {
 	inheritedContext?: InheritedContextGate;
 	/** Broker-owned temporary session; retained on runtime registration. */
 	ephemeral?: boolean;
+	/** @internal Durable hosted-child provenance written into a fresh session header. */
+	spawnProvenance?: SpawnRelationV1;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
 	/** Global config directory. Default: ~/.gjc/agent */
@@ -2217,10 +2221,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			(await logger.time("sessionManager", async () => {
 				// The mode comes from this session's settings, like createSessionManager's: a broker-launched
 				// host or an embedding may have no global Settings.
-				return SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir), undefined, {
-					surface: options.owner?.surface ?? sessionOwnerSurface(),
-					mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
-				});
+				return SessionManager.create(
+					cwd,
+					SessionManager.managedDestination(cwd, agentDir),
+					undefined,
+					{
+						surface: options.owner?.surface ?? sessionOwnerSurface(),
+						mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
+					},
+					options.spawnProvenance === undefined ? undefined : { spawnProvenance: options.spawnProvenance },
+				);
 			}));
 		liveSessionManager = sessionManager;
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
@@ -4662,6 +4672,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						throw new Error("Hosted child lineage is unavailable before parent enrollment.");
 					const rootSessionId = inheritedLineage?.rootSessionId ?? parentSessionId;
 					const depth = inheritedLineage?.depth ?? 0;
+					const activeToolNames = session
+						.getActiveToolNames()
+						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
+					const mcpToolEntries: Array<[string, string]> = [];
+					for (const name of activeToolNames) {
+						const tool = session.getToolByName(name);
+						if (!tool || !isMCPBridgeTool(tool)) continue;
+						const identity = resolveMCPToolImplementationIdentity(
+							tool as typeof tool & { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+							serverName => mcpManager?.getServerImplementationIdentity(serverName),
+						);
+						if (typeof identity !== "string")
+							throw new Error("Hosted children require MCP server implementation identity.");
+						mcpToolEntries.push([name, identity]);
+					}
 					return {
 						version: 1,
 						rootSessionId,
@@ -4671,9 +4696,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
 						enableMcpAutoload,
 						modelId: `${currentModel.provider}/${currentModel.id}`,
-						tools: session
-							.getActiveToolNames()
-							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+						tools: activeToolNames,
+						mcpTools: Object.fromEntries(mcpToolEntries),
 						readOnly: Boolean(
 							options.bashRestrictionProfile ||
 								options.bashAllowedPrefixes?.length ||
@@ -6574,6 +6598,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			rebuildSystemPrompt,
 			getMcpServerInstructions:
 				explicitMcpConfigPath === undefined ? () => mcpManager?.getServerInstructions() : undefined,
+			resolveMcpServerIdentity: serverName => mcpManager?.getServerImplementationIdentity(serverName),
 			workspaceTree:
 				options.workspaceTree ??
 				(workspaceTreeMode === "eager" || noWorkspaceScan ? resolvedWorkspaceTree : undefined),

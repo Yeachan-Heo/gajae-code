@@ -24,6 +24,47 @@ export class MCPPoolConfigError extends Error {
 	}
 }
 
+/**
+ * Cross-process implementation identity for an MCP server configuration.
+ * Excludes session/environment-specific pool fields so a hosted child can bind
+ * its live connection to the server the parent actually authorized.
+ */
+export function computeMCPImplementationIdentity(serverName: string, config: MCPServerConfig): string {
+	if (config.type === "http" || config.type === "sse") {
+		const headers = Object.entries(config.headers ?? {})
+			.map(([name, value]) => [name.toLowerCase(), sha256(value)] as const)
+			.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+		return sha256(
+			JSON.stringify({
+				schemaVersion: 1,
+				serverName,
+				transport: config.type,
+				endpoint: canonicalizeMCPEndpoint(config.url).identity,
+				protocolPreference: resolveMCPProtocolPreference(config.protocol),
+				publicNetwork: config.type === "http" && config.publicNetwork === true,
+				headers,
+				authKind: config.auth?.type ?? "none",
+				authScope: config.auth?.credentialId ?? "",
+			}),
+		);
+	}
+	const env = Object.entries(config.env ?? {})
+		.map(([name, value]) => [name, sha256(value)] as const)
+		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+	return sha256(
+		JSON.stringify({
+			schemaVersion: 1,
+			serverName,
+			transport: "stdio",
+			command: config.command,
+			args: [...(config.args ?? [])],
+			cwd: config.cwd ?? "",
+			env,
+			noInheritEnv: config.noInheritEnv === true,
+		}),
+	);
+}
+
 export interface MCPEndpointIdentity {
 	/** JSON-encoded canonical endpoint identity used in the pool key. */
 	identity: string;

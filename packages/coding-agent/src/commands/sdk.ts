@@ -1299,6 +1299,7 @@ export async function runSessionHost(
 					agentDir,
 					ephemeral: request.ephemeral,
 					sessionManager: opened?.sessionManager,
+					...(request.spawnProvenance === undefined ? {} : { spawnProvenance: request.spawnProvenance }),
 					...(mcpConfigPath ? { mcpConfigPath, lifecycleMcpOrigin: true } : {}),
 					...(mcpStartupTimeoutMs !== undefined ? { mcpStartupTimeoutMs } : {}),
 					...(request.readiness ? { readiness: request.readiness } : {}),

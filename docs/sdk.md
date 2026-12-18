@@ -291,11 +291,15 @@ The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch
 binding. A parent started with `--no-mcp` therefore keeps automatic MCP discovery
-off in the child. Hosted children cannot delegate through `task` or bypass
-parent policy. Runtime-only keys and credential selectors travel only as the
-sealed inherited-context handoff; command-backed keys, custom tool registrations
-and unsupported authority overrides remain non-transferable. Client-only
-permission/fs/terminal capabilities are reported as unavailable to children.
+off in the child. The signed context also binds each active MCP tool name to its
+server implementation identity (canonical transport config plus endpoint or
+command identity); the child refuses to dispatch any MCP tool whose live
+connection does not match the parent-authorized identity. Hosted children cannot
+delegate through `task` or bypass parent policy. Runtime-only keys and credential
+selectors travel only as the sealed inherited-context handoff; command-backed
+keys, custom tool registrations and unsupported authority overrides remain
+non-transferable. Client-only permission/fs/terminal capabilities are reported
+as unavailable to children.
 
 `spawn` takes a prompt and optional label. Keep the returned `handle` and
 `initialTurn` together. `prompt` returns a new turn; `steer` targets an exact
