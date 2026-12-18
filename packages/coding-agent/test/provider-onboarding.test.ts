@@ -877,6 +877,21 @@ describe("provider onboarding setup core", () => {
 			await registry.refreshProvider(providerId, "online");
 			expect(ids()).toEqual([]);
 			expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({ status: "empty", stale: false });
+			// An explicit empty list must evict a previously usable chat model.
+			data = [chat];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([chat.id]);
+			data = [];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([]);
+			expect(registry.find(providerId, chat.id)).toBeUndefined();
+			expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({
+				status: "empty",
+				stale: false,
+				models: [],
+			});
+			await registry.refreshProvider(providerId, "offline");
+			expect(ids()).toEqual([]);
 			data = [{ id: "missing-metadata" }];
 			await registry.refreshProvider(providerId, "online");
 			expect(registry.getProviderDiscoveryState(providerId)?.error).toContain("kunavo.endpoint");

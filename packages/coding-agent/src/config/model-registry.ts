@@ -7266,11 +7266,13 @@ export class ModelRegistry {
 		}
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			// A recognized non-chat Kunavo listing or an all-unpriced Impact Relay
-			// listing is authoritative. Malformed responses still fail discovery.
+			// Kunavo can explicitly return no rows or only media. A nonempty
+			// list of malformed rows still fails discovery.
 			authoritativeEmpty:
 				discovered.length === 0 &&
-				(hasNonChatRow || (impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
+				((kunavo && models.length === 0) ||
+					hasNonChatRow ||
+					(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
 		};
 	}
 
