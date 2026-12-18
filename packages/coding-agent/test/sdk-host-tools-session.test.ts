@@ -43,18 +43,26 @@ function makeHostTool(name: string, options: { hidden?: boolean } = {}): AgentTo
 	};
 }
 
-function buildSession(model: Model, extraTools: AgentTool[] = []): AgentSession {
+function buildSession(
+	model: Model,
+	extraTools: AgentTool[] = [],
+	options: {
+		agentDir?: string;
+		sessionManager?: SessionManager;
+		rebuildSystemPrompt?: (toolNames: string[], tools: Map<string, AgentTool>) => Promise<{ systemPrompt: string[] }>;
+	} = {},
+): AgentSession {
 	const readTool = makeTool("read");
 	const bashTool = makeTool("bash");
 	const tools = [readTool, bashTool, ...extraTools];
-	const sessionManager = SessionManager.inMemory(tempDir.path());
+	const sessionManager = options.sessionManager ?? SessionManager.inMemory(tempDir.path());
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
 			model,
 			systemPrompt: ["Test"],
 			tools,
-			messages: [],
+			messages: options.sessionManager ? sessionManager.buildSessionContext().messages : [],
 		},
 		convertToLlm,
 		streamFn: () => new AssistantMessageEventStream(),
@@ -65,6 +73,8 @@ function buildSession(model: Model, extraTools: AgentTool[] = []): AgentSession 
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry,
 		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+		...(options.agentDir ? { agentDir: options.agentDir } : {}),
+		...(options.rebuildSystemPrompt ? { rebuildSystemPrompt: options.rebuildSystemPrompt } : {}),
 	});
 }
 
@@ -157,6 +167,54 @@ describe("AgentSession SDK host tool refresh", () => {
 		).toThrow("lowercase");
 	});
 
+	test("rejects host tool names incompatible with OpenAI function-name limits", async () => {
+		for (const name of ["host.tool", "host tool", "host/tool", "a".repeat(65)]) {
+			await expect(session.refreshHostTools([makeHostTool(name)])).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+			expect(session.getAllToolNames()).not.toContain(name);
+			expect(() =>
+				normalizeHostToolDefinitions([
+					{ name, description: "Invalid host tool name", parameters: { type: "object" } },
+				]),
+			).toThrow();
+		}
+		const longest = "a".repeat(64);
+		await session.refreshHostTools([makeHostTool(longest)]);
+		expect(session.getActiveToolNames()).toContain(longest);
+		await session.refreshHostTools([]);
+	});
+
+	test("rejects Codex wire aliases as host tool names on Codex sessions", async () => {
+		const codexModel = getBundledModel("openai-codex", "gpt-5.2-codex");
+		if (!codexModel) throw new Error("Expected openai-codex gpt-5.2-codex model to exist");
+		expect(codexModel.api).toBe("openai-codex-responses");
+		const codexSession = buildSession(codexModel);
+		try {
+			for (const name of ["browser_tool", "computer_tool"]) {
+				await expect(codexSession.refreshHostTools([makeHostTool(name)])).rejects.toMatchObject({
+					code: "invalid_input",
+				});
+				expect(codexSession.getAllToolNames()).not.toContain(name);
+			}
+			await codexSession.refreshHostTools([makeHostTool("host_board")]);
+			expect(codexSession.getActiveToolNames()).toContain("host_board");
+		} finally {
+			await codexSession.dispose();
+		}
+		const collisionSession = buildSession(codexModel, [makeTool("browser")]);
+		try {
+			await expect(collisionSession.refreshHostTools([makeHostTool("browser_tool")])).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+			await expect(collisionSession.refreshHostTools([makeHostTool("browser")])).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+		} finally {
+			await collisionSession.dispose();
+		}
+	});
+
 	test("rejects host tool names reserved by the active model provider", async () => {
 		const opencodeModel = getBundledModel("opencode-go", "muse-spark-1.3-contributor");
 		if (!opencodeModel) throw new Error("Expected opencode-go muse-spark-1.3-contributor model to exist");
@@ -171,6 +229,129 @@ describe("AgentSession SDK host tool refresh", () => {
 			expect(providerSession.getActiveToolNames()).toContain("host_board");
 		} finally {
 			await providerSession.dispose();
+		}
+	});
+
+	test("fences a pending host tool install across session branching", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const userEntryId = sessionManager.appendMessage({
+			role: "user",
+			content: "start",
+			timestamp: Date.now(),
+		});
+		const rebuildGate = Promise.withResolvers<void>();
+		const rebuildStarted = Promise.withResolvers<void>();
+		let rebuildCalls = 0;
+		const branchSession = buildSession(model, [], {
+			agentDir: path.join(tempDir.path(), "agent"),
+			sessionManager,
+			rebuildSystemPrompt: async toolNames => {
+				rebuildCalls += 1;
+				if (rebuildCalls === 1) {
+					rebuildStarted.resolve();
+					await rebuildGate.promise;
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const refresh = branchSession.refreshHostTools([makeHostTool("host_old")]);
+			const refreshResult = refresh.then(
+				() => undefined,
+				error => error,
+			);
+			await rebuildStarted.promise;
+			const branched = await branchSession.branch(userEntryId);
+			expect(branched.cancelled).toBe(false);
+			rebuildGate.resolve();
+			const error = await refreshResult;
+			expect(error).toMatchObject({ code: "resource_gone" });
+			expect(branchSession.getAllToolNames()).not.toContain("host_old");
+			expect(branchSession.getActiveToolNames()).not.toContain("host_old");
+			await branchSession.refreshHostTools([makeHostTool("host_new")]);
+			expect(branchSession.getActiveToolNames()).toContain("host_new");
+		} finally {
+			rebuildGate.resolve();
+			await branchSession.dispose();
+		}
+	});
+
+	test("rejects a host tool refresh fenced out by a retired runtime", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const rebuildGate = Promise.withResolvers<void>();
+		const rebuildStarted = Promise.withResolvers<void>();
+		let rebuildCalls = 0;
+		let runtimeCurrent = true;
+		const fencedSession = buildSession(model, [], {
+			rebuildSystemPrompt: async toolNames => {
+				rebuildCalls += 1;
+				if (rebuildCalls === 1) {
+					rebuildStarted.resolve();
+					await rebuildGate.promise;
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const refresh = fencedSession.refreshHostTools([makeHostTool("host_board")], {
+				isCurrent: () => runtimeCurrent,
+			});
+			const refreshResult = refresh.then(
+				() => undefined,
+				error => error,
+			);
+			await rebuildStarted.promise;
+			runtimeCurrent = false;
+			rebuildGate.resolve();
+			await expect(refreshResult).resolves.toMatchObject({ code: "resource_gone" });
+			expect(fencedSession.getAllToolNames()).not.toContain("host_board");
+			expect(fencedSession.getActiveToolNames()).not.toContain("host_board");
+		} finally {
+			rebuildGate.resolve();
+			await fencedSession.dispose();
+		}
+	});
+
+	test("retries host tool activation after an MCP catalog update during prompt rebuild", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const rebuildGate = Promise.withResolvers<void>();
+		const rebuildStarted = Promise.withResolvers<void>();
+		let rebuildCalls = 0;
+		const raceSession = buildSession(model, [], {
+			rebuildSystemPrompt: async toolNames => {
+				rebuildCalls += 1;
+				if (rebuildCalls === 1) {
+					rebuildStarted.resolve();
+					await rebuildGate.promise;
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const refresh = raceSession.refreshHostTools([makeHostTool("host_board")]);
+			const refreshResult = refresh.then(
+				() => undefined,
+				error => error,
+			);
+			await rebuildStarted.promise;
+			await raceSession.refreshMCPTools([], { persistMCPSelection: false });
+			let settled = false;
+			void refreshResult.then(() => {
+				settled = true;
+			});
+			await Bun.sleep(0);
+			expect(settled).toBe(false);
+			rebuildGate.resolve();
+			await expect(refreshResult).resolves.toBeUndefined();
+			expect(raceSession.getAllToolNames()).toContain("host_board");
+			expect(raceSession.getActiveToolNames()).toContain("host_board");
+		} finally {
+			rebuildGate.resolve();
+			await raceSession.dispose();
 		}
 	});
 

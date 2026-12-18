@@ -712,7 +712,7 @@ export class ExtensionUiController {
 			onSessionEvent: listener => this.ctx.session.subscribe(listener, { replayPendingFallbackSwitches: false }),
 			setSdkPermissionProvider: provider => this.ctx.session.setSdkPermissionProvider(provider),
 			setSdkClientBridge: bridge => this.ctx.session.setClientBridge(bridge),
-			setSdkHostTools: tools => this.ctx.session.refreshHostTools(tools ?? []),
+			setSdkHostTools: (tools, options) => this.ctx.session.refreshHostTools(tools ?? [], options),
 			getSdkClientControlOperations: () => getSdkClientControlOperations(this.ctx.session),
 			sdkControl: this.#sdkControl,
 		};
@@ -949,7 +949,7 @@ export class ExtensionUiController {
 			onSessionEvent: listener => this.ctx.session.subscribe(listener, { replayPendingFallbackSwitches: false }),
 			setSdkPermissionProvider: provider => this.ctx.session.setSdkPermissionProvider(provider),
 			setSdkClientBridge: bridge => this.ctx.session.setClientBridge(bridge),
-			setSdkHostTools: tools => this.ctx.session.refreshHostTools(tools ?? []),
+			setSdkHostTools: (tools, options) => this.ctx.session.refreshHostTools(tools ?? [], options),
 			getSdkClientControlOperations: () => getSdkClientControlOperations(this.ctx.session),
 			sdkControl: this.#sdkControl,
 		};

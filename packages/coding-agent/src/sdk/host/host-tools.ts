@@ -1,6 +1,18 @@
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Static, TSchema } from "@gajae-code/ai/core";
 
+export const HOST_TOOL_NAME_MAX_LENGTH = 64;
+const HOST_TOOL_NAME_PATTERN = /^[a-z0-9_-]+$/;
+
+export function hostToolNameValidationError(name: string, label = "host_tools definition names"): string | undefined {
+	if (name !== name.toLowerCase()) return `${label} must be lowercase: ${name}`;
+	if (name.length > HOST_TOOL_NAME_MAX_LENGTH)
+		return `${label} must be at most ${HOST_TOOL_NAME_MAX_LENGTH} characters: ${name}`;
+	if (!HOST_TOOL_NAME_PATTERN.test(name))
+		return `${label} must contain only lowercase ASCII letters, digits, "_" or "-": ${name}`;
+	return undefined;
+}
+
 export interface HostToolDefinition {
 	name: string;
 	label: string;
@@ -29,8 +41,8 @@ export function normalizeHostToolDefinitions(definitions: unknown): HostToolDefi
 		const entry = definition as Record<string, unknown>;
 		if (typeof entry.name !== "string" || entry.name.trim() === "")
 			invalidHostTools("host_tools definitions require a non-empty string name.");
-		if (entry.name !== entry.name.toLowerCase())
-			invalidHostTools(`host_tools definition names must be lowercase: ${entry.name}`);
+		const nameError = hostToolNameValidationError(entry.name);
+		if (nameError) invalidHostTools(nameError);
 		if (typeof entry.description !== "string")
 			invalidHostTools("host_tools definitions require a string description.");
 		if (!entry.parameters || typeof entry.parameters !== "object" || Array.isArray(entry.parameters))

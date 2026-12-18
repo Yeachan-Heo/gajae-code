@@ -86,6 +86,11 @@ export interface ReverseLeaseOptions {
 	now?: () => number;
 	leaseTtlMs?: number;
 	sendFrame: (connectionId: string, frame: SdkFrame) => unknown;
+	/**
+	 * Installs provider definitions for a pending registration. Synchronous work keeps
+	 * `registerProvider` synchronous; a returned Promise makes `registerProvider`
+	 * return a Promise that settles only after installation (or its failure).
+	 */
 	installDefinitions?: (
 		capability: string,
 		definitions: unknown,
@@ -155,6 +160,14 @@ export class ReverseLeaseRuntime {
 		this.#sweepTimer.unref?.();
 	}
 
+	/**
+	 * Registers a provider lease for `capability` and installs its definitions.
+	 *
+	 * The return type is explicit: synchronous installers return `ProviderLease`, while
+	 * asynchronous installers return `Promise<ProviderLease>`. Callers must handle both
+	 * (for example with `await`) and must not assume synchronous lease access when an
+	 * installer can be asynchronous. A rejected installation registers no lease.
+	 */
 	registerProvider(
 		connectionId: string,
 		capability: string,
@@ -279,6 +292,11 @@ export class ReverseLeaseRuntime {
 		return { ...lease };
 	}
 
+	/**
+	 * Releases a lease and removes its definitions. Returns `Promise<ProviderLease>` when
+	 * definition removal is asynchronous, so callers must await both return shapes before
+	 * treating removal as complete.
+	 */
 	release(connectionId: string, leaseId: string, handoffTo?: string): ProviderLease | Promise<ProviderLease> {
 		const lease = this.#owner(connectionId, leaseId);
 		this.#invalidatePendingForCapability(
@@ -302,6 +320,10 @@ export class ReverseLeaseRuntime {
 		return released;
 	}
 
+	/**
+	 * Invalidates a connection's pending registrations and leases. Returns a Promise when
+	 * any asynchronous definition removal must be awaited.
+	 */
 	disconnect(connectionId: string): void | Promise<void> {
 		const now = this.#now();
 		for (const [key, entry] of this.#idempotency) {
@@ -460,6 +482,7 @@ export class ReverseLeaseRuntime {
 		return this.#liveLease(capability)?.definitions;
 	}
 
+	/** Returns a Promise when asynchronous definition removal must be awaited. */
 	dispose(): void | Promise<void> {
 		if (this.#disposing) return;
 		this.#disposing = true;

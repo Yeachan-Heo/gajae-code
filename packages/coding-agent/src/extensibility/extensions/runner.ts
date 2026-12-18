@@ -870,7 +870,7 @@ export class ExtensionRunner {
 				: {}),
 			setSdkPermissionProvider: provider => this.#setSdkPermissionProviderFn?.(provider),
 			setSdkClientBridge: bridge => this.#setSdkClientBridgeFn?.(bridge),
-			setSdkHostTools: tools => this.#setSdkHostToolsFn?.(tools),
+			setSdkHostTools: (tools, options) => this.#setSdkHostToolsFn?.(tools, options),
 			sdkBindings: () => [
 				...(this.#cycleModelFn ? ["cycleModel"] : []),
 				...(this.#setModelProfileFn ? ["setModelProfile"] : []),

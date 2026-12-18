@@ -131,6 +131,8 @@ import type {
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	codexToolCanonicalName,
+	codexToolWireName,
 	getSupportedEfforts,
 	isContextOverflow,
 	isFastModeEffectiveForProvider,
@@ -515,6 +517,7 @@ import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runt
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
+import { hostToolNameValidationError } from "../sdk/host/host-tools";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
@@ -3217,6 +3220,14 @@ type PreparedExactMcpRetirement = {
 interface SessionViewRestoreFence {
 	isCurrent: () => boolean;
 	onApplied: () => void;
+}
+
+interface HostToolRefreshOwnership {
+	readonly sessionTransitionGeneration: number;
+	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
+	readonly sessionIdentityGeneration: number;
+	readonly isCurrent?: () => boolean;
 }
 
 /**
@@ -17875,44 +17886,125 @@ export class AgentSession {
 		return new Set(resolveReservedToolNames(model as Model<"openai-responses">));
 	}
 
+	#captureHostToolRefreshOwnership(options?: { isCurrent?: () => boolean }): HostToolRefreshOwnership {
+		return {
+			sessionTransitionGeneration: this.#sessionTransitionGeneration,
+			sessionId: this.sessionManager.getSessionId(),
+			sessionFile: this.sessionManager.getSessionFile(),
+			sessionIdentityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+			...(options?.isCurrent ? { isCurrent: options.isCurrent } : {}),
+		};
+	}
+
+	#isHostToolRefreshOwned(ownership: HostToolRefreshOwnership): boolean {
+		if (
+			this.#isDisposed ||
+			this.#disposeAbortController.signal.aborted ||
+			this.#sessionAdmissionClosing ||
+			this.#sessionAdmissionClosed ||
+			this.#recoveryPublicationBlocked()
+		)
+			return false;
+		if (ownership.isCurrent) {
+			try {
+				if (!ownership.isCurrent()) return false;
+			} catch {
+				return false;
+			}
+		}
+		return (
+			this.#sessionTransitionGeneration === ownership.sessionTransitionGeneration &&
+			this.sessionManager.getSessionId() === ownership.sessionId &&
+			this.sessionManager.getSessionFile() === ownership.sessionFile &&
+			this.sessionManager.getSessionIdentityGeneration() === ownership.sessionIdentityGeneration
+		);
+	}
+
+	#hostToolRefreshOwnershipError(): Error & { code: string } {
+		const code =
+			this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed
+				? "cancelled"
+				: "resource_gone";
+		return Object.assign(new Error("Host tool refresh was superseded by a session change."), { code });
+	}
+
+	#hostToolNameConflictsWithTool(name: string, tool: AgentTool, codex: boolean): boolean {
+		const toolNames = new Set<string>([tool.name.toLowerCase()]);
+		if (tool.customWireName) toolNames.add(tool.customWireName.toLowerCase());
+		if (!codex) return toolNames.has(name);
+		const hostNames = new Set<string>([name]);
+		const hostWireName = codexToolWireName(name);
+		hostNames.add(hostWireName);
+		hostNames.add(codexToolCanonicalName(hostWireName));
+		hostNames.add(codexToolCanonicalName(name));
+		const expandedToolNames = new Set<string>();
+		for (const candidate of toolNames) {
+			expandedToolNames.add(candidate);
+			const wireName = codexToolWireName(candidate);
+			expandedToolNames.add(wireName);
+			expandedToolNames.add(codexToolCanonicalName(wireName));
+			expandedToolNames.add(codexToolCanonicalName(candidate));
+		}
+		for (const candidate of hostNames) if (expandedToolNames.has(candidate)) return true;
+		return false;
+	}
+
 	/**
 	 * Replace SDK host-owned tools and refresh the active tool set before the next model call.
 	 */
-	async refreshHostTools(hostTools: readonly AgentTool[]): Promise<void> {
-		const refresh = this.#hostToolRefreshTail.then(() => this.#refreshHostToolsNow(hostTools));
+	async refreshHostTools(hostTools: readonly AgentTool[], options?: { isCurrent?: () => boolean }): Promise<void> {
+		const ownership = this.#captureHostToolRefreshOwnership(options);
+		const refresh = this.#hostToolRefreshTail.then(() => this.#refreshHostToolsNow(hostTools, ownership));
 		this.#hostToolRefreshTail = refresh.catch(() => undefined);
 		await refresh;
 	}
 
-	async #refreshHostToolsNow(hostTools: readonly AgentTool[]): Promise<void> {
+	async #refreshHostToolsNow(hostTools: readonly AgentTool[], ownership: HostToolRefreshOwnership): Promise<void> {
+		const assertOwned = (): void => {
+			if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+		};
+		assertOwned();
 		const nextToolNames = hostTools.map(tool => tool.name);
 		const invalid = (message: string): never => {
 			throw Object.assign(new Error(message), { code: "invalid_input" });
 		};
 		for (const name of nextToolNames) {
-			if (name !== name.toLowerCase() || name.trim() !== name)
-				invalid(`Host tool names must be lowercase without surrounding whitespace: ${name}`);
+			const nameError = hostToolNameValidationError(name, "Host tool names");
+			if (nameError) invalid(nameError);
+			if (name.trim() !== name) invalid(`Host tool names must not have surrounding whitespace: ${name}`);
 		}
 		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) invalid("Host tool names must be unique");
 		if (uniqueToolNames.has("ask")) invalid('Host tool "ask" is reserved and cannot be supplied by the host');
 		const nonHostTools = Array.from(this.#toolRegistry.values()).filter(tool => !this.#hostToolNames.has(tool.name));
 		const reservedByModel = this.#reservedToolNamesForModel();
+		const codex = this.model?.api === "openai-codex-responses";
 		for (const name of uniqueToolNames) {
 			if (reservedByModel.has(name)) invalid(`Host tool "${name}" is reserved by the active model provider`);
+			if (codex) {
+				const wireName = codexToolWireName(name);
+				const canonicalName = codexToolCanonicalName(wireName);
+				if (canonicalName !== name)
+					invalid(`Host tool "${name}" conflicts with the Codex wire name for "${canonicalName}"`);
+			}
 			for (const tool of nonHostTools) {
-				if (tool.name.toLowerCase() === name || tool.customWireName?.toLowerCase() === name)
+				if (this.#hostToolNameConflictsWithTool(name, tool, codex))
 					invalid(`Host tool "${name}" conflicts with an existing tool`);
 			}
 		}
 
+		assertOwned();
 		const previousHostToolNames = new Set(this.#hostToolNames);
 		if (previousHostToolNames.size === 0 && hostTools.length === 0) return;
 		const previousActiveToolNames = this.getActiveToolNames();
+		const previousHostTools = new Map<string, AgentTool>();
 		const previousHostToolsHidden = new Map<string, boolean>();
 		for (const name of previousHostToolNames) {
 			const previous = this.#toolRegistry.get(name);
-			if (previous) previousHostToolsHidden.set(name, previous.hidden === true);
+			if (previous) {
+				previousHostTools.set(name, previous);
+				previousHostToolsHidden.set(name, previous.hidden === true);
+			}
 			this.#toolRegistry.delete(name);
 		}
 		this.#hostToolNames.clear();
@@ -17944,6 +18036,17 @@ export class AgentSession {
 		const autoActivatedHostToolNames = hostTools
 			.filter(tool => !tool.hidden && !previousHostToolNames.has(tool.name))
 			.map(tool => tool.name);
+		const restorePreviousHostTools = (): void => {
+			for (const name of Array.from(this.#hostToolNames)) this.#toolRegistry.delete(name);
+			this.#hostToolNames.clear();
+			if (this.#isHostToolRefreshOwned(ownership)) {
+				for (const [name, tool] of previousHostTools) {
+					this.#toolRegistry.set(name, tool);
+					this.#hostToolNames.add(name);
+				}
+			}
+			this.#invalidateDiscoveryCaches();
+		};
 		const dropRetiredHostToolAdapters = (): void => {
 			if (
 				previousHostToolNames.size === 0 ||
@@ -17955,15 +18058,35 @@ export class AgentSession {
 				this.#invalidateDiscoveryCaches();
 			} catch {}
 		};
+		const fence: SessionViewRestoreFence = {
+			isCurrent: () => this.#isHostToolRefreshOwned(ownership),
+			onApplied: () => {},
+		};
+		let desiredToolNames = Array.from(
+			new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames]),
+		);
 		try {
-			const applied = await this.#applyActiveToolsByName(
-				Array.from(new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames])),
-			);
-			// If active-tool publication was refused or superseded after the registry
-			// changed, drop retired host adapters so a stale provider lease is never
-			// offered to the model; callers can retry the refresh.
-			if (applied === undefined) dropRetiredHostToolAdapters();
+			while (true) {
+				const attemptMcpCatalogGeneration = this.#mcpCatalogGeneration;
+				const applied = await this.#applyActiveToolsByName(desiredToolNames, { fence });
+				if (applied !== undefined) return;
+				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				if (attemptMcpCatalogGeneration === this.#mcpCatalogGeneration)
+					throw Object.assign(new Error("Host tool refresh was superseded before it could be applied."), {
+						code: "resource_gone",
+					});
+				// The MCP catalog advanced while the base prompt was rebuilding. Wait for the
+				// admitted rebuild to settle, then retry against the latest MCP selection.
+				await this.#waitForAdmittedBaseSystemPromptRebuilds();
+				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				const nonMCPToolNames = desiredToolNames.filter(name => {
+					const tool = this.#toolRegistry.get(name.toLowerCase());
+					return tool === undefined || !isMCPBridgeTool(tool);
+				});
+				desiredToolNames = Array.from(new Set([...nonMCPToolNames, ...this.getSelectedMCPToolNames()]));
+			}
 		} catch (error) {
+			restorePreviousHostTools();
 			dropRetiredHostToolAdapters();
 			throw error;
 		}

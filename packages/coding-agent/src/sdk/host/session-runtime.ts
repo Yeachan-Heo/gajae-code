@@ -5528,6 +5528,7 @@ export function createIdleReleaseHandler(options: {
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
 	let sdkRuntimeGeneration = 0;
+	let retireProviderInstallations: (() => void) | undefined;
 	const acceptedImages = new Map<
 		string,
 		{
@@ -7281,6 +7282,10 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		completeImageCleanups();
 		if (active) return;
 		const runtimeGeneration = ++sdkRuntimeGeneration;
+		let providerInstallationsRetired = false;
+		retireProviderInstallations = () => {
+			providerInstallationsRetired = true;
+		};
 		const sessionId = ctx.sessionManager.getSessionId();
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
 		const token = crypto.randomBytes(24).toString("base64url");
@@ -8182,12 +8187,17 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			definitions: unknown,
 			registration: ProviderDefinitionRegistration,
 		): void | Promise<void> => {
-			if (runtimeGeneration !== sdkRuntimeGeneration) return;
+			if (providerInstallationsRetired || runtimeGeneration !== sdkRuntimeGeneration)
+				throw Object.assign(new Error("SDK runtime was retired before provider definitions could be installed."), {
+					code: "resource_gone",
+				});
 			if (capability === "host_tools") {
 				const hostTools = createHostToolAdapters(normalizeHostToolDefinitions(definitions), (call, signal) =>
 					registration.request("invoke", call, signal),
 				);
-				return ctx.setSdkHostTools?.(hostTools);
+				return ctx.setSdkHostTools?.(hostTools, {
+					isCurrent: () => !providerInstallationsRetired && runtimeGeneration === sdkRuntimeGeneration,
+				});
 			}
 			if (capability === "permission") {
 				if (externalPermissions.enabled)
@@ -8806,6 +8816,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			runtimeOwner.fenceGateResolutions();
 			imageUploads?.close();
 			active = undefined;
+			providerInstallationsRetired = true;
 			let queueCancellationFailure: unknown;
 			try {
 				await disposeAcceptedQueueCancellations();
@@ -8887,6 +8898,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			}
 			return;
 		}
+		retireProviderInstallations?.();
+		retireProviderInstallations = undefined;
 		current.quiesceInput();
 		current.fenceGateResolutions();
 		current.runtime.abortBtwQuestions();
