@@ -82,6 +82,12 @@ import {
 	resolveOpenAISdkRequestTimeoutMs,
 } from "../utils/idle-iterator";
 import {
+	isIntentPseudoToolName,
+	isMissingToolName,
+	repairAssistantMessageIntentPseudoToolCalls,
+	repairIntentPseudoToolCallList,
+} from "../utils/intent-pseudo-call";
+import {
 	attachUnicodeEscapeEvidence,
 	captureUnicodeEscapeEvidence,
 	isCompleteJson,
@@ -963,6 +969,9 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				/deepseek/i.test(model.id) && (model.provider === "nvidia" || model.provider === "deepseek");
 			type OpenAIStreamBlock = TextContent | ThinkingContent | (ToolCall & { partialArgs: string });
 			let currentBlock: OpenAIStreamBlock | undefined;
+			const toolBlocksByIndex = new Map<number, ToolCall & { partialArgs: string }>();
+			const toolBlocksById = new Map<string, ToolCall & { partialArgs: string }>();
+			let lastToolBlock: (ToolCall & { partialArgs: string }) | undefined;
 			const blockIndex = (block: OpenAIStreamBlock | undefined): number => {
 				if (!block) return Math.max(0, output.content.length - 1);
 				return output.content.indexOf(block);
@@ -974,9 +983,9 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (deferredBlockEvents && block) deferredBlockEvents.push({ event, block });
 				else stream.push(event);
 			};
-			const finishCurrentBlock = (block: OpenAIStreamBlock | undefined): void => {
+			const finishCurrentBlock = (block: AssistantMessage["content"][number] | undefined): void => {
 				if (!block) return;
-				const contentIndex = blockIndex(block);
+				const contentIndex = blockIndex(block as OpenAIStreamBlock);
 				if (contentIndex < 0) return;
 				if (block.type === "text") {
 					publishBlockEvent({ type: "text_end", contentIndex, content: block.text, partial: output });
@@ -986,10 +995,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					publishBlockEvent({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
 					return;
 				}
-				block.arguments = parseStreamingJson(block.partialArgs);
-				captureUnicodeEscapeEvidence(block, block.partialArgs ?? "");
-				delete (block as { partialArgs?: string }).partialArgs;
-				publishBlockEvent({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+				const toolBlock = block as ToolCall & { partialArgs?: string };
+				if (!("partialArgs" in toolBlock)) return;
+				toolBlock.arguments = parseStreamingJson(toolBlock.partialArgs ?? "");
+				captureUnicodeEscapeEvidence(toolBlock, toolBlock.partialArgs ?? "");
+				delete toolBlock.partialArgs;
+				publishBlockEvent({ type: "toolcall_end", contentIndex, toolCall: toolBlock, partial: output });
 			};
 			const appendText = (message: AssistantMessage, text: string): void => {
 				if (currentBlock?.type !== "text") {
@@ -1497,39 +1508,76 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 								// Reset Gemini header runaway detector when transitioning to tool calls.
 								geminiHeaderRunDetector?.reset();
 								for (const toolCall of choice.delta.tool_calls) {
-									if (currentBlock?.type !== "toolCall" || (toolCall.id && currentBlock.id !== toolCall.id)) {
-										finishCurrentBlock(currentBlock);
-										currentBlock = {
+									const toolIndex = typeof toolCall.index === "number" ? toolCall.index : undefined;
+									const toolId =
+										typeof toolCall.id === "string" && toolCall.id.length > 0 ? toolCall.id : undefined;
+									let block = toolId ? toolBlocksById.get(toolId) : undefined;
+									if (!block && toolIndex !== undefined) {
+										const indexed = toolBlocksByIndex.get(toolIndex);
+										// A provider that reuses an index for a different id has started a new call.
+										if (indexed && !(toolId && indexed.id && indexed.id !== toolId)) block = indexed;
+									}
+									if (!block && toolIndex === undefined && !toolId) {
+										if (currentBlock?.type === "toolCall") block = currentBlock;
+										else if (lastToolBlock && "partialArgs" in lastToolBlock) block = lastToolBlock;
+									}
+									if (!block) {
+										// A text/thinking block is complete once a tool call frame begins.
+										if (currentBlock && currentBlock.type !== "toolCall") finishCurrentBlock(currentBlock);
+										block = {
 											type: "toolCall",
-											id: toolCall.id || "",
-											name: toolCall.function?.name || "",
+											id: toolId || "",
+											name: "",
 											arguments: {},
 											partialArgs: "",
 										};
-										output.content.push(currentBlock);
+										output.content.push(block);
+										lastToolBlock = block;
+										currentBlock = block;
 										publishBlockEvent({
 											type: "toolcall_start",
-											contentIndex: blockIndex(currentBlock),
+											contentIndex: blockIndex(block),
 											partial: output,
 										});
+									} else if (currentBlock !== block) {
+										if (currentBlock && currentBlock.type !== "toolCall") finishCurrentBlock(currentBlock);
+										currentBlock = block;
+										lastToolBlock = block;
+									}
+									if (toolIndex !== undefined) toolBlocksByIndex.set(toolIndex, block);
+									if (block.id) toolBlocksById.set(block.id, block);
+									if (toolId) {
+										block.id = toolId;
+										toolBlocksById.set(toolId, block);
 									}
 
-									if (currentBlock.type === "toolCall") {
-										if (toolCall.id) currentBlock.id = toolCall.id;
-										if (toolCall.function?.name) currentBlock.name = toolCall.function.name;
-										let delta = "";
-										if (toolCall.function?.arguments) {
-											delta = toolCall.function.arguments;
-											currentBlock.partialArgs += toolCall.function.arguments;
-											currentBlock.arguments = parseStreamingJson(currentBlock.partialArgs);
+									const incomingName = toolCall.function?.name;
+									if (typeof incomingName === "string" && incomingName.length > 0) {
+										if (!block.name) {
+											block.name = incomingName;
+										} else if (block.name !== incomingName) {
+											const combinedName = block.name + incomingName;
+											if (!submittedToolNames.has(block.name) && submittedToolNames.has(combinedName)) {
+												block.name = combinedName;
+											} else if (!isIntentPseudoToolName(incomingName)) {
+												// Prefer a real tool name over a stray `_i` pseudo name; otherwise keep
+												// the latest provider-supplied name for compatibility.
+												block.name = incomingName;
+											}
 										}
-										publishBlockEvent({
-											type: "toolcall_delta",
-											contentIndex: blockIndex(currentBlock),
-											delta,
-											partial: output,
-										});
 									}
+									let delta = "";
+									if (toolCall.function?.arguments) {
+										delta = toolCall.function.arguments;
+										block.partialArgs += toolCall.function.arguments;
+										block.arguments = parseStreamingJson(block.partialArgs);
+									}
+									publishBlockEvent({
+										type: "toolcall_delta",
+										contentIndex: blockIndex(block),
+										delta,
+										partial: output,
+									});
 								}
 							}
 
@@ -1619,11 +1667,14 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 
 			// Flag truncated structured arguments before recovered-call emission can
 			// close the current block and repair its partial JSON.
-			if (output.stopReason === "length" && currentBlock?.type === "toolCall") {
-				const partial = (currentBlock as { partialArgs?: string }).partialArgs;
-				if (partial !== undefined && !isCompleteJson(partial)) {
-					currentBlock.incompleteArguments = true;
-					currentBlock.incompleteArgumentsReason = "truncated";
+			if (output.stopReason === "length") {
+				for (const block of output.content) {
+					if (block.type !== "toolCall") continue;
+					const partial = (block as { partialArgs?: string }).partialArgs;
+					if (partial !== undefined && !isCompleteJson(partial)) {
+						block.incompleteArguments = true;
+						block.incompleteArgumentsReason = "truncated";
+					}
 				}
 			}
 
@@ -1633,11 +1684,32 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				emitKimiHealedToolCalls();
 			}
 
+			// Collect DSML calls before finalizing structured blocks so their deferred
+			// events keep final content-index ordering after reconciliation.
 			if (dsmlHealer) {
 				const trailing = dsmlHealer.flushPending();
 				if (trailing.length > 0) appendTextDelta(trailing);
 				collectHealedToolCalls();
+			}
 
+			// Finalize real structured calls before repair; pseudo calls stay open so a
+			// dropped `_i` block never receives a toolcall_end event.
+			for (const block of [...output.content]) {
+				if (block.type === "toolCall" && !isMissingToolName(block.name)) finishCurrentBlock(block);
+			}
+
+			const repairTools = (context.tools ?? []).filter(
+				tool => submittedToolNames.size > 0 && submittedToolNames.has(tool.name),
+			);
+			const repairOfferedNames = new Set(repairTools.map(tool => tool.name));
+			// DeepSeek can emit `_i` as a standalone tool call (or split a real
+			// call's arguments onto it). Repair it before dispatch or content
+			// reconciliation can treat it as a real tool.
+			repairAssistantMessageIntentPseudoToolCalls(output, repairTools, {
+				offeredNames: repairOfferedNames,
+			});
+
+			if (dsmlHealer) {
 				// Recovered calls obey both the caller's logical tool choice and the choice
 				// actually sent. Hosts that cannot express tool_choice omit the wire field,
 				// so the logical request must still gate content-recovered calls. `none` on
@@ -1651,14 +1723,41 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				// Recovered calls never bypass the request's tool contract: a name the
 				// request did not offer (or any name when no tools were offered) is dropped.
 				const offeredToolNames = new Set((context.tools ?? []).map(tool => tool.name));
-				const allowedRecoveredCalls = recoveredCalls.filter(
-					({ call }) =>
-						!rejectAll &&
-						!call.incomplete &&
-						offeredToolNames.has(call.name) &&
-						submittedToolNames.has(call.name) &&
-						allowedNames.every(name => call.name === name),
+				const repairedRecoveredEntries = recoveredCalls.map(entry => {
+					const parsed = parseStreamingJson(entry.call.arguments);
+					const args =
+						parsed && typeof parsed === "object" && !Array.isArray(parsed)
+							? (parsed as Record<string, unknown>)
+							: {};
+					return {
+						entry,
+						call: { name: entry.call.name, arguments: args },
+					};
+				});
+				const repairedRecovered = repairIntentPseudoToolCallList(
+					repairedRecoveredEntries.map(item => item.call),
+					repairTools,
+					{ offeredNames: repairOfferedNames },
 				);
+				const keptRecovered = new Set(repairedRecovered.calls);
+				const allowedRecoveredCalls = repairedRecoveredEntries
+					.filter(item => keptRecovered.has(item.call))
+					.map(({ entry, call }) => ({
+						call: {
+							...entry.call,
+							name: call.name,
+							arguments: JSON.stringify(call.arguments),
+						} satisfies HealedToolCall,
+						structuredBefore: entry.structuredBefore,
+					}))
+					.filter(
+						({ call }) =>
+							!rejectAll &&
+							!call.incomplete &&
+							offeredToolNames.has(call.name) &&
+							submittedToolNames.has(call.name) &&
+							allowedNames.every(name => call.name === name),
+					);
 
 				const structuredCalls = output.content.filter((block): block is ToolCall => block.type === "toolCall");
 
@@ -1703,11 +1802,21 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				output.stopReason = "toolUse";
 			}
 
+			if (output.stopReason === "toolUse" && !output.content.some(block => block.type === "toolCall")) {
+				output.stopReason = "stop";
+			}
+
+			for (const block of [...output.content]) {
+				if (block.type === "toolCall") finishCurrentBlock(block);
+			}
 			finishCurrentBlock(currentBlock);
 			if (deferredBlockEvents) {
 				const finalIndices = new Map(output.content.map((block, index) => [block, index] as const));
 				const orderedEvents = deferredBlockEvents
-					.map(({ event, block }) => ({ ...event, contentIndex: finalIndices.get(block) ?? event.contentIndex }))
+					.flatMap(({ event, block }) => {
+						const contentIndex = finalIndices.get(block);
+						return contentIndex === undefined ? [] : [{ ...event, contentIndex }];
+					})
 					.sort((a, b) => a.contentIndex - b.contentIndex);
 				for (const event of orderedEvents) stream.push(event);
 			}
