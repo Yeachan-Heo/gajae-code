@@ -2406,8 +2406,10 @@ function registerInteractiveAnswerSource(
 	id: string,
 	pendingInteractive: Map<string, PendingInteractiveAsk>,
 	presentationArbiter: PresentationArbiter,
+	bridgesWorkflowGates: () => boolean,
 ): () => void {
 	return registerAskAnswerSource(id, {
+		bridgesWorkflowGates,
 		awaitAnswer(question, options, signal) {
 			const result = this.awaitAnswerRequest?.({ question, options, interaction: "selector", controls: [] }, signal);
 			if (!result) return Promise.resolve(undefined);
@@ -4605,6 +4607,7 @@ export function createNotificationsExtension(
 		masterOwnerSessionId?: string;
 		/** Called after each host broker registration, for every session this host serves across switches. */
 		onBrokerRegistered?: (sessionId: string, endpointGeneration: number) => void;
+		onRuntimeReady?: (sessionId: string, isActive: () => boolean) => void;
 		onSdkRequest?: (kind: "control" | "query", connectionId: string, frame: Record<string, unknown>) => void;
 		/**
 		 * Runs one `/btw` side turn. `contextExchanges` are earlier side exchanges, oldest first, that
@@ -9231,6 +9234,15 @@ export function createNotificationsExtension(
 		const startSettled = Promise.withResolvers<SessionStartResult>();
 		sessionStartPromises.set(id, startSettled.promise);
 		const finishStartup = (result: SessionStartResult): void => {
+			if (result.status === "started" && activeRuntimeId === id && runtimes.get(id) === initializedRuntime)
+				options.onRuntimeReady?.(
+					id,
+					() =>
+						activeRuntimeId === id &&
+						runtimes.get(id) === initializedRuntime &&
+						!initializedRuntime.hostStopped &&
+						!initializedRuntime.inboundFenced,
+				);
 			if (lifecycleRequired) {
 				if (result.status === "started") lifecycleStartupCapability?.settleStarted();
 				else
@@ -10134,6 +10146,7 @@ export function createNotificationsExtension(
 					runtime.id,
 					pendingInteractive,
 					gatePresentations,
+					() => runtime.workflowGate !== undefined,
 				);
 				runtime.disposeFileSink = registerTelegramFileSink(runtime.id, async file => {
 					const generation = runtime.policyGeneration;

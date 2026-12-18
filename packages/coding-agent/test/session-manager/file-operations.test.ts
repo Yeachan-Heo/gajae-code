@@ -956,6 +956,39 @@ describe("SessionManager legacy session migration persistence", () => {
 		}
 	});
 
+	it("publishes a direct message edit on flush after passive legacy flushes", async () => {
+		const file = path.join(tempDir, "legacy-edit.jsonl");
+		const legacy = [
+			{ type: "session", id: "legacy-edit", timestamp: "2025-01-01T00:00:00Z", cwd: tempDir },
+			{
+				type: "message",
+				timestamp: "2025-01-01T00:00:01Z",
+				message: { role: "user", content: "old", timestamp: 1 },
+			},
+		];
+		const original = `${legacy.map(row => JSON.stringify(row)).join("\n")}\n`;
+		await Bun.write(file, original);
+		const session = await SessionManager.open(file, tempDir);
+		try {
+			await session.flush();
+			const snapshot = session.captureState();
+			expect(snapshot.needsFullRewriteOnNextPersist).toBe(true);
+			session.restoreState(snapshot);
+			await session.flush();
+			expect(await Bun.file(file).text()).toBe(original);
+			const entry = session.getEntries()[0];
+			if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Expected user entry");
+			session.applyEntryMessageUpdates([{ ...entry, message: { ...entry.message, content: "edited" } }]);
+			await session.flush();
+			const saved = Bun.JSONL.parse(await Bun.file(file).text());
+			expect(saved).toHaveLength(2);
+			expect(saved[0]).toMatchObject({ version: CURRENT_SESSION_VERSION });
+			expect(saved[1]).toMatchObject({ id: entry.id, message: { content: "edited" } });
+		} finally {
+			await session.close();
+		}
+	});
+
 	it("still rewrites immediately when explicitly requested", async () => {
 		const sessionFile = path.join(tempDir, "legacy-rewrite.jsonl");
 		fs.writeFileSync(

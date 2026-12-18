@@ -71,6 +71,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	resolveReadPath,
+	specialFileKind,
 	splitInternalUrlSel,
 	splitPathAndSel,
 } from "./path-utils";
@@ -1519,6 +1520,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			try {
 				const stat = await Bun.file(absolutePath).stat();
 				if (stat.isDirectory()) continue;
+				const kind = specialFileKind(stat);
+				if (kind) {
+					throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+				}
 				if (!(await isSqliteFile(absolutePath))) continue;
 
 				return {
@@ -1528,6 +1533,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					suffixResolution,
 				};
 			} catch (error) {
+				if (error instanceof ToolError) throw error;
 				if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 
 				const suffixMatch = await this.#findUniqueSuffixMatch(candidate.sqlitePath, signal);
@@ -1536,6 +1542,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				try {
 					const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
 					if (retryStat.isDirectory()) continue;
+					const kind = specialFileKind(retryStat);
+					if (kind) {
+						throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+					}
 					if (!(await isSqliteFile(suffixMatch.absolutePath))) continue;
 
 					absolutePath = suffixMatch.absolutePath;
@@ -2183,8 +2193,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const sqliteRoute: ReadRoute = selector.kind === "list" ? "sqlite-list" : "sqlite-rows";
 		const direction = resolveEffectiveDirection(truncationParam, sqliteRoute, this.session.settings);
 		// SQLite row/schema/query/raw selectors are row-selection routes: queryRows and
-		// executeReadQuery apply their SQL row limits, while renderRow/renderTable only
-		// cap individual cell width. No rendered-output truncator runs on these paths.
+		// executeReadQuery apply their SQL row limits, while renderTable caps cell width and
+		// single-row records (renderRow, or a one-row table whose cells did not fit) cap
+		// their own bytes. No rendered-output truncator runs on these paths.
 		// Keep explicit direction as a deliberate no-op there; sqlite-list below
 		// truncates only its rendered table listing.
 
@@ -2654,6 +2665,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const archivePath = await this.#resolveArchiveReadPath(readPath, signal);
 		if (archivePath) {
+			const kind = specialFileKind(await Bun.file(archivePath.absolutePath).stat());
+			if (kind) {
+				throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+			}
 			const archiveSubPath = splitPathAndSel(archivePath.archiveSubPath);
 			const archiveParsed = parseSel(archiveSubPath.sel);
 			return this.#readArchive(
@@ -2734,6 +2749,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				dirResult.details.suffixResolution = suffixResolution;
 			}
 			return dirResult;
+		}
+
+		// Refuse special files (FIFOs, devices, sockets) before any path-backed reader: their reads
+		// can block indefinitely or never end.
+		const kind = specialFileKind(await Bun.file(absolutePath).stat());
+		if (kind) {
+			throw new ToolError(`Cannot open '${localReadPath}': it is a ${kind}, not a regular file or directory.`);
 		}
 
 		if (parsed.kind === "conflicts") {

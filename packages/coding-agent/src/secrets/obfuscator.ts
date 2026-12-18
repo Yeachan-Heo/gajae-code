@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
+import type { AgentMessage } from "@gajae-code/agent-core";
 import type {
 	ImageContent,
 	Message,
@@ -8,7 +9,11 @@ import type {
 	ToolCall,
 } from "@gajae-code/ai/core";
 import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
-import { type SessionContext, transferSessionMessageIdentity } from "../session/session-manager";
+import {
+	getSessionMessageEntryId,
+	type SessionContext,
+	transferSessionMessageIdentity,
+} from "../session/session-manager";
 import { compileSecretRegex } from "./regex";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -500,6 +505,10 @@ function escapeRegex(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Keep the wire tag type-checked without loading the fresh-audit runtime from this module.
+const RESTART_SEED_TYPE: typeof import("../fresh-audit/evidence").FRESH_AUDIT_RESTART_MESSAGE_TYPE =
+	"fresh-audit-restart";
+
 /** Deep-walk an object, transforming all string values. */
 function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 	if (typeof obj === "string") {
@@ -515,10 +524,20 @@ function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 		return (changed ? result : obj) as unknown as T;
 	}
 	if (obj !== null && typeof obj === "object") {
+		const record = obj as Record<string, unknown>;
+		// A projected seed was authorized in this exact masked form. File/tool data that
+		// happens to contain the same role and type has no session message identity.
+		if (
+			(record.role === "custom" || record.role === "hookMessage") &&
+			record.customType === RESTART_SEED_TYPE &&
+			getSessionMessageEntryId(record as unknown as AgentMessage) !== undefined
+		) {
+			return obj;
+		}
 		let changed = false;
 		const result: Record<string, unknown> = {};
-		for (const key of Object.keys(obj)) {
-			const value = (obj as Record<string, unknown>)[key];
+		for (const key of Object.keys(record)) {
+			const value = record[key];
 			const transformed = deepWalkStrings(value, transform);
 			if (transformed !== value) changed = true;
 			result[key] = transformed;

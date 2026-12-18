@@ -1191,20 +1191,31 @@ describe("active managed picker root", () => {
 			else process.env.TMUX_PANE = originalPane;
 		}
 	});
-	it("uses manager-bound picker inventory for explicit-only and managed legacy candidates", async () => {
+	it("keeps all-scope picker inventory managed-root-bound and explicit destinations confined", async () => {
 		const root = makeTempDir();
 		const agentDir = path.join(root, "custom-agent");
 		const cwd = path.join(root, "workspace");
 		const sessionsRoot = path.join(agentDir, "sessions");
 		fs.mkdirSync(cwd, { recursive: true });
 		const destination = SessionManager.managedDestination(cwd, agentDir);
-		const manager = SessionManager.create(cwd, destination);
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(cwd, destination, storage);
 		manager.appendMessage({ role: "user", content: "current", timestamp: 1 });
 		await manager.ensureOnDisk();
 		await manager.flush();
 		const currentPath = manager.getSessionFile();
 		if (!currentPath) throw new Error("Expected managed current transcript");
 		await manager.close();
+
+		const otherCwd = path.join(root, "other-workspace");
+		fs.mkdirSync(otherCwd);
+		const other = SessionManager.create(otherCwd, SessionManager.managedDestination(otherCwd, agentDir));
+		other.appendMessage({ role: "user", content: "other workspace", timestamp: 1 });
+		await other.ensureOnDisk();
+		await other.flush();
+		const otherPath = other.getSessionFile();
+		if (!otherPath) throw new Error("Expected other workspace transcript");
+		await other.close();
 
 		const legacyDirectory = path.join(
 			sessionsRoot,
@@ -1220,9 +1231,19 @@ describe("active managed picker root", () => {
 		const explicitManager = SessionManager.create(cwd, SessionManager.explicitDestination(destination.directory));
 		const explicit = await explicitManager.listForResumePickerReadOnly();
 		expect(explicit.map(session => session.path)).toEqual([currentPath]);
+		const listAll = vi.spyOn(SessionManager, "listAll");
+		const explicitAll = await explicitManager.listForResumePickerReadOnly("all");
+		expect(explicitAll.map(session => session.path)).toEqual([currentPath]);
+		expect(listAll).not.toHaveBeenCalled();
 
 		const managed = await manager.listForResumePickerReadOnly();
 		expect(managed.map(session => session.path)).toEqual(expect.arrayContaining([currentPath, legacyPath]));
+		expect(managed.map(session => session.path)).not.toContain(otherPath);
+		const managedAll = await manager.listForResumePickerReadOnly("all");
+		expect(managedAll.map(session => session.path).sort()).toEqual([currentPath, legacyPath, otherPath].sort());
+		expect(listAll).toHaveBeenCalledTimes(1);
+		expect(listAll).toHaveBeenCalledWith(storage, agentDir);
+		await explicitManager.close();
 	});
 	it("resumes a picked legacy candidate whose metadata changed while the picker was open", async () => {
 		if (process.platform === "win32") return;

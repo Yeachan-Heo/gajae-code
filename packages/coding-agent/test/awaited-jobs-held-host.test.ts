@@ -1,7 +1,10 @@
 import { expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
 import { AwaitedJobs } from "../src/async/awaited-jobs";
 import { runPrintMode } from "../src/modes/print-mode";
+import { type SessionReclaim, sessionClaimSetOf } from "../src/session/internal/session-claim-set";
+import { SessionManager } from "../src/session/session-manager";
 import { awaitedJobSession } from "./helpers/awaited-job-session";
 
 for (const filesystem of [false, true]) {
@@ -65,6 +68,31 @@ for (const route of ["steer", "followUp"] as const) {
 	});
 }
 
+test("interrupt reports exactly the awaited results discarded before idle delivery", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		h.complete();
+		await h.job().promise;
+		for (let i = 0; i < 50 && !h.session.yieldQueue.has("async-result"); i++) await Bun.sleep(1);
+		expect(h.session.yieldQueue.has("async-result")).toBe(true);
+		expect(h.session.isStreaming).toBe(false);
+		h.session.yieldQueue.enqueue("async-result", { job: { id: "ordinary" }, result: "OTHER" });
+		await Promise.all([h.session.abort({ cause: "user_interrupt" }), h.session.abort()]);
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.events.filter(e => e.type === "notice" && e.source === "awaited-jobs")).toEqual([
+			{
+				type: "notice",
+				source: "awaited-jobs",
+				level: "warning",
+				message: `Stop discarded queued results for awaited jobs: ${h.job().id}.`,
+			},
+		]);
+	} finally {
+		await h.dispose();
+	}
+});
+
 test("switch commits while predecessor awaited output is formatting", async () => {
 	const h = await awaitedJobSession();
 	const manager = h.session.sessionManager;
@@ -98,6 +126,289 @@ test("switch commits while predecessor awaited output is formatting", async () =
 		save.mockRestore();
 		await h.dispose();
 	}
+});
+
+test("queued awaited result generation appears only once delayed artifact formatting enqueues it, and an abort drains it", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<string>();
+	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+		started.resolve();
+		return release.promise;
+	});
+	const notified: (number | undefined)[] = [];
+	const unsubscribe = h.session.onQueuedAwaitedResult(() => {
+		notified.push(h.session.queuedAwaitedResultGeneration);
+	});
+	try {
+		await h.session.prompt("launch");
+		// Held: the awaited job still runs, so no result is queued for an abort to drain.
+		expect(h.session.isAwaitingJobs).toBe(true);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		const large = h.manager.register("bash", "large", async () => "LARGE-OUTCOME".repeat(1000), { await: true });
+		await h.manager.getJob(large)!.promise;
+		h.complete();
+		await started.promise;
+		await Bun.sleep(10);
+		// Formatting owns the batch outside the queue: still nothing queued and nothing published.
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		expect(notified).toEqual([]);
+
+		release.resolve("slow-artifact");
+		for (let i = 0; i < 500 && notified.length === 0; i++) await Bun.sleep(1);
+		expect(notified).toHaveLength(1);
+		const generation = notified[0];
+		expect(generation).toBeTypeOf("number");
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.yieldQueue.has("async-result")).toBe(true);
+		expect(h.session.queuedAwaitedResultGeneration).toBe(generation);
+
+		await h.session.abort({ cause: "user_interrupt" });
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		expect(h.session.isAwaitingJobs).toBe(false);
+		const discarded = h.events.filter(e => e.type === "notice" && e.source === "awaited-jobs");
+		expect(discarded).toHaveLength(1);
+		expect(JSON.stringify(discarded)).toContain(h.job().id);
+		await Bun.sleep(10);
+		expect(notified).toHaveLength(1);
+		expect(h.mock.calls).toHaveLength(1);
+	} finally {
+		release.resolve("cleanup");
+		unsubscribe();
+		save.mockRestore();
+		await h.dispose();
+	}
+});
+
+test("ordinary awaited delivery publishes its queued generation once and clears it when the result turn takes it", async () => {
+	const h = await awaitedJobSession();
+	const seen: (number | undefined)[] = [];
+	const listenerError = Object.defineProperty(new Error("listener failure"), "cause", {
+		get() {
+			throw new Error("must not inspect listener errors");
+		},
+	});
+	const throwing = h.session.onQueuedAwaitedResult(() => {
+		throw listenerError;
+	});
+	const rejecting = h.session.onQueuedAwaitedResult(async () => {
+		throw listenerError;
+	});
+	const removed = vi.fn();
+	const unsubscribeRemoved = h.session.onQueuedAwaitedResult(removed);
+	unsubscribeRemoved();
+	unsubscribeRemoved();
+	const unsubscribe = h.session.onQueuedAwaitedResult(() => {
+		seen.push(h.session.queuedAwaitedResultGeneration);
+	});
+	try {
+		await h.session.prompt("launch");
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		h.complete();
+		await h.job().promise;
+		for (let i = 0; i < 500 && seen.length === 0; i++) await Bun.sleep(1);
+		expect(seen).toHaveLength(1);
+		const generation = seen[0];
+		expect(generation).toBeTypeOf("number");
+		// Stays valid while the batch waits in the queue for the turn it starts.
+		expect(h.session.queuedAwaitedResultGeneration).toBe(generation);
+
+		// Throwing listeners neither break nor duplicate the ordinary delivery.
+		await h.continued;
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		h.finish();
+		await h.session.waitForIdle();
+		expect(h.mock.calls).toHaveLength(2);
+		expect(JSON.stringify(h.mock.calls[1]?.context.messages).match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		expect(seen).toEqual([generation]);
+		expect(removed).not.toHaveBeenCalled();
+	} finally {
+		throwing();
+		rejecting();
+		unsubscribe();
+		await h.dispose();
+	}
+});
+
+test("failed handoff after adoption republishes only the restored writer's queued result", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	const previous = manager.getSessionId();
+	const generate = vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("Continue the fixture");
+	const commit = manager.commitPreparedNewSession.bind(manager);
+	const seen: (number | undefined)[] = [];
+	const adopted: (number | undefined)[] = [];
+	const restored: (number | undefined)[] = [];
+	const restore = manager.restoreRollbackState.bind(manager);
+	const restoreSpy = vi.spyOn(manager, "restoreRollbackState").mockImplementationOnce(async state => {
+		await restore(state);
+		restored.push(h.session.queuedAwaitedResultGeneration);
+	});
+	const spy = vi.spyOn(manager, "commitPreparedNewSession").mockImplementationOnce(prepared => {
+		commit(prepared);
+		adopted.push(h.session.queuedAwaitedResultGeneration);
+		throw new Error("post-adoption failure");
+	});
+	try {
+		await h.session.prompt("launch");
+		const queued = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(() => {
+			seen.push(h.session.queuedAwaitedResultGeneration);
+			queued.resolve();
+		});
+		h.complete();
+		await queued.promise;
+		await expect(h.session.handoff()).rejects.toThrow("post-adoption failure");
+		expect(adopted).toEqual([undefined]);
+		expect(restored).toEqual([undefined]);
+		expect(manager.getSessionId()).toBe(previous);
+		expect(seen).toHaveLength(2);
+		expect(seen[1]).not.toBe(seen[0]);
+		expect(h.session.queuedAwaitedResultGeneration).toBe(seen[1]);
+		await h.session.abort();
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+	} finally {
+		spy.mockRestore();
+		restoreSpy.mockRestore();
+		generate.mockRestore();
+		await h.dispose();
+	}
+}, 10_000);
+
+test("an outcome finishing while a target is staged belongs to the enrolling writer", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	try {
+		await h.session.prompt("launch");
+		await h.session.abort();
+		const staged = vi.spyOn(manager, "getSessionId").mockReturnValue("staged-target");
+		try {
+			h.complete();
+			await h.job().promise;
+			for (let i = 0; i < 500 && !h.session.yieldQueue.has("async-result"); i++) await Bun.sleep(1);
+			expect(h.session.yieldQueue.has("async-result")).toBe(true);
+			expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		} finally {
+			staged.mockRestore();
+		}
+		expect(h.session.queuedAwaitedResultGeneration).toBeTypeOf("number");
+		await h.session.abort();
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+	} finally {
+		await h.dispose();
+	}
+}, 10_000);
+
+test("a committed successor cannot observe a predecessor batch while retirement is pending", async () => {
+	const h = await awaitedJobSession();
+	const manager = h.session.sessionManager;
+	try {
+		await h.session.prompt("launch");
+		const queued = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(queued.resolve);
+		h.complete();
+		await queued.promise;
+		const batch = h.session.queuedAwaitedResultGeneration;
+		expect(batch).toBeTypeOf("number");
+		const successor = SessionManager.inMemory(manager.getCwd());
+		try {
+			vi.spyOn(successor, "getSessionId").mockReturnValue(manager.getSessionId());
+			h.session.sessionManager = successor;
+			expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		} finally {
+			h.session.sessionManager = manager;
+			await successor.close();
+		}
+	} finally {
+		await h.dispose();
+	}
+}, 10_000);
+
+test("a branch cannot claim the predecessor's queued result during adoption", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		const user = h.session.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "user");
+		const queued = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(queued.resolve);
+		h.complete();
+		await queued.promise;
+		expect(h.session.queuedAwaitedResultGeneration).toBeTypeOf("number");
+		const queue = h.session.yieldQueue;
+		const clear = queue.clearKind.bind(queue);
+		const atRetirement: (number | undefined)[] = [];
+		const spy = vi.spyOn(queue, "clearKind").mockImplementation(kind => {
+			if (kind === "awaited-ingress") atRetirement.push(h.session.queuedAwaitedResultGeneration);
+			return clear(kind);
+		});
+		try {
+			expect((await h.session.branch(user!.id)).cancelled).toBe(false);
+			expect(atRetirement).toEqual([undefined]);
+			expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		} finally {
+			spy.mockRestore();
+		}
+	} finally {
+		await h.dispose();
+	}
+}, 10_000);
+
+test("discarding a queued awaited outcome preserves parked ordinary outcomes and notifications", async () => {
+	const h = await awaitedJobSession();
+	const q = h.session.yieldQueue;
+	const unregister = q.register<string>("fixture-notification", { build: () => null });
+	try {
+		await h.session.prompt("launch");
+		q.enqueue("async-result", { job: { id: "ordinary" }, generation: "", result: "OTHER" });
+		q.enqueue("fixture-notification", "unrelated");
+		const ready = Promise.withResolvers<void>();
+		h.session.onQueuedAwaitedResult(ready.resolve);
+		h.complete();
+		await ready.promise;
+		const generation = h.session.queuedAwaitedResultGeneration!;
+		expect(h.session.discardQueuedAwaitedResult(generation + 1)).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBe(generation);
+		expect(h.session.discardQueuedAwaitedResult(generation)).toBe(true);
+		expect(h.session.discardQueuedAwaitedResult(generation)).toBe(false);
+		expect(q.has("async-result")).toBe(true);
+		expect(q.has("fixture-notification")).toBe(true);
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		expect(h.events.filter(e => e.type === "notice" && e.source === "awaited-jobs")).toHaveLength(1);
+	} finally {
+		unregister();
+		await h.dispose();
+	}
+}, 10_000);
+
+test("an unrelated async result is never reported as a queued awaited result", async () => {
+	const h = await awaitedJobSession();
+	const listener = vi.fn();
+	h.session.onQueuedAwaitedResult(listener);
+	try {
+		await h.session.prompt("launch");
+		expect(h.session.isAwaitingJobs).toBe(true);
+		h.session.yieldQueue.enqueue("async-result", { job: { id: "ordinary" }, generation: "", result: "OTHER" });
+		await Bun.sleep(0);
+		expect(h.session.yieldQueue.has("async-result")).toBe(true);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+		expect(listener).not.toHaveBeenCalled();
+		await h.session.abort();
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.session.queuedAwaitedResultGeneration).toBeUndefined();
+	} finally {
+		await h.dispose();
+	}
+	// Disposal dropped the subscription; a late subscription is an inert no-op.
+	const late = h.session.onQueuedAwaitedResult(listener);
+	late();
+	expect(listener).not.toHaveBeenCalled();
 });
 
 test("turn cancel releases an indefinite held monitor without cancelling or losing its result", async () => {
@@ -191,6 +502,84 @@ for (const mode of ["text", "json"] as const) {
 			await run.catch(() => {});
 		}
 	});
+}
+
+test("an abort after the awaited job ended, before its result starts a turn, leaves nothing awaited", async () => {
+	const h = await awaitedJobSession();
+	try {
+		await h.session.prompt("launch");
+		expect(h.session.isAwaitingJobs).toBe(true);
+		h.complete();
+		await h.job().promise;
+		// The result waits in the queue for the turn it starts; nothing streams yet.
+		while (!h.session.yieldQueue.has("async-result")) await Bun.sleep(1);
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.isAwaitingJobs).toBe(true);
+
+		await h.session.abort();
+		expect(h.session.yieldQueue.has("async-result")).toBe(false);
+		expect(h.session.isAwaitingJobs).toBe(false);
+
+		// No turn starts on its own afterwards, and the next prompt is an ordinary turn.
+		await Bun.sleep(1_000);
+		expect(h.mock.calls).toHaveLength(1);
+		const next = h.session.prompt("carry on");
+		await h.continued;
+		h.finish();
+		await next;
+		expect(h.mock.calls).toHaveLength(2);
+		expect(h.session.isAwaitingJobs).toBe(false);
+		expect(h.events.filter(e => e.type === "agent_end").map(e => e.stopReason)).toEqual(["paused", "completed"]);
+	} finally {
+		await h.dispose();
+	}
+}, 30_000);
+
+for (const gateOutcome of ["passes", "refuses"] as const) {
+	test(`an abort while the result's delivery waits at the ownership gate keeps it awaited until the gate ${gateOutcome}`, async () => {
+		const h = await awaitedJobSession();
+		const gate = Promise.withResolvers<SessionReclaim>();
+		const atGate = Promise.withResolvers<void>();
+		let hold = false;
+		const reclaim = vi.spyOn(sessionClaimSetOf(h.session.sessionManager), "reclaimCurrent").mockImplementation(() => {
+			if (!hold) return undefined;
+			atGate.resolve();
+			return gate.promise;
+		});
+		try {
+			await h.session.prompt("launch");
+			hold = true;
+			h.complete();
+			await atGate.promise;
+			// The batch has left the queue for its delivery, so the abort's queue drop cannot reach it.
+			expect(h.session.yieldQueue.has("async-result")).toBe(false);
+			expect(h.session.isAwaitingJobs).toBe(true);
+
+			const aborted = h.session.abort();
+			await Bun.sleep(20);
+			expect(h.session.isAwaitingJobs).toBe(true);
+
+			hold = false;
+			h.finish();
+			if (gateOutcome === "passes") gate.resolve({ status: "none" });
+			else gate.reject(new Error("held elsewhere"));
+			await aborted;
+			await h.session.waitForIdle();
+			expect(h.session.isAwaitingJobs).toBe(false);
+			const outcomes = JSON.stringify(h.mock.calls.map(call => call.context.messages)).match(/EXACT-ONCE-OUTCOME/g);
+			if (gateOutcome === "passes") {
+				// The delivery was already under way, so its turn still runs and carries the result once.
+				expect(h.mock.calls).toHaveLength(2);
+				expect(JSON.stringify(h.mock.calls[1]?.context.messages).match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+			} else {
+				expect(h.mock.calls).toHaveLength(1);
+				expect(outcomes).toBeNull();
+			}
+		} finally {
+			reclaim.mockRestore();
+			await h.dispose();
+		}
+	}, 30_000);
 }
 
 for (const route of ["prompt", "skill"] as const) {

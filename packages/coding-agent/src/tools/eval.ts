@@ -400,8 +400,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const backend = cell.resolved.backend;
 					const timeoutSec = timeoutSecondsFromMs(cell.timeoutMs);
 					const deadlineMs = Date.now() + timeoutSec * 1000;
-					const timeoutSignal = AbortSignal.timeout(Math.max(0, deadlineMs - Date.now()));
-					const combinedSignal = AbortSignal.any([timeoutSignal, sessionAbortController.signal]);
 
 					const cellResult = cellResults[i];
 					cellResult.status = "running";
@@ -419,7 +417,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						sessionId,
 						sessionFile: sessionFile ?? undefined,
 						kernelOwnerId: kernelOwnerId ?? undefined,
-						signal: combinedSignal,
+						signal: sessionAbortController.signal,
 						session: evalSession,
 						deadlineMs,
 						reset: cell.reset,

@@ -151,10 +151,17 @@ function boundedLabel(text: string): string {
 const EXTENSION_PROMPT_LABEL = "Enter the authorization answer supplied by the provider";
 const MANUAL_CODE_PROMPT = "Paste the authorization code (or full redirect URL)";
 
+const retiredProviders = new Map([
+	["google-antigravity", "Google Antigravity"],
+	["google-gemini-cli", "Gemini CLI"],
+]);
+
 export interface AuthorizationProviderStatus {
 	provider: string;
 	displayName: string;
 	category: ProviderCategory;
+	/** Catalog page for key issuance or provider setup. */
+	docsUrl?: string;
 	/** Registration methods from the provider auth catalog. */
 	methods: ProviderAuthMethods;
 	/** Not offered by the desktop app: a headless-only flow, or a sign-in the app has no client for. */
@@ -379,9 +386,21 @@ export class AuthorizationControls {
 		return ids;
 	}
 
-	#provider(input: Record<string, unknown>): string {
+	#cleanupName(provider: string, active: Set<string>): string | undefined {
+		const name = retiredProviders.get(provider);
+		if (
+			name &&
+			!active.has(provider) &&
+			this.#session.modelRegistry.authStorage.listCredentialInventory(provider).length
+		)
+			return name;
+		return undefined;
+	}
+
+	#provider(input: Record<string, unknown>, allowCleanup = false, active = this.#providerIds()): string {
 		const provider = requireText(input, "provider", 128);
-		if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(provider) || !this.#providerIds().has(provider))
+		if (allowCleanup && this.#cleanupName(provider, active)) return provider;
+		if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(provider) || !active.has(provider))
 			throw new Error("Unknown authorization provider");
 		return provider;
 	}
@@ -401,13 +420,25 @@ export class AuthorizationControls {
 		};
 	}
 
-	#status(provider: string): AuthorizationProviderStatus {
+	#status(provider: string, cleanupName?: string): AuthorizationProviderStatus {
 		const auth = this.#session.modelRegistry.authStorage;
 		const credentialKinds = new Set<"api_key" | "oauth">();
 		for (const row of auth.listCredentialInventory(resolveOAuthStorageProvider(provider))) {
 			if (!row.disabled && (row.credentialKind === "api_key" || row.credentialKind === "oauth"))
 				credentialKinds.add(row.credentialKind);
 		}
+		if (cleanupName)
+			return {
+				provider,
+				displayName: cleanupName,
+				category: "subscription",
+				methods: {},
+				canEnroll: false,
+				canStoreApiKey: false,
+				stored: true,
+				configured: false,
+				credentialKinds: [...credentialKinds].sort(),
+			};
 		const descriptor = getProviderAuthDescriptor(provider);
 		const methods = this.#methods(provider);
 		return {
@@ -415,6 +446,7 @@ export class AuthorizationControls {
 			// Extension providers name themselves; keep that text a bounded single line.
 			displayName: boundedLabel(descriptor.displayName) || provider,
 			category: descriptor.category,
+			...(descriptor.docsUrl ? { docsUrl: descriptor.docsUrl } : {}),
 			methods,
 			...(descriptor.desktopHidden ? { desktopHidden: true as const } : {}),
 			canEnroll:
@@ -437,16 +469,22 @@ export class AuthorizationControls {
 		this.#assertCurrent();
 		try {
 			switch (operation) {
-				case "auth.providers.status":
+				case "auth.providers.status": {
 					requireFields(input, []);
-					return [...this.#providerIds()]
+					const active = this.#providerIds();
+					const retired = [...retiredProviders.keys()].filter(id => this.#cleanupName(id, active));
+					return [...active, ...retired]
 						.filter(provider => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(provider))
 						.sort()
-						.map(provider => this.#status(provider));
+						.map(provider =>
+							this.#status(provider, active.has(provider) ? undefined : retiredProviders.get(provider)),
+						);
+				}
 				case "auth.status": {
 					requireFields(input, ["provider"]);
-					const provider = this.#provider(input);
-					const status = this.#status(provider);
+					const active = this.#providerIds();
+					const provider = this.#provider(input, true, active);
+					const status = this.#status(provider, this.#cleanupName(provider, active));
 					const flow = this.#retained;
 					if (flow?.state.provider === provider) {
 						status.flow = {
@@ -480,10 +518,10 @@ export class AuthorizationControls {
 					return await this.#storeKey(this.#provider(input), requireText(input, "key", 32_000));
 				case "auth.accounts.list":
 					requireFields(input, ["provider"]);
-					return listAccounts(this.#session.modelRegistry.authStorage, this.#provider(input));
+					return listAccounts(this.#session.modelRegistry.authStorage, this.#provider(input, true));
 				case "auth.accounts.remove":
 					requireFields(input, ["provider", "accountId"]);
-					return await this.#removeAccount(this.#provider(input), requireText(input, "accountId", 32));
+					return await this.#removeAccount(this.#provider(input, true), requireText(input, "accountId", 32));
 				case "auth.import.discover":
 					requireFields(input, []);
 					return await this.#discoverImports();
