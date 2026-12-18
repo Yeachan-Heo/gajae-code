@@ -26,11 +26,11 @@ describe("own JSON argument keys", () => {
 		});
 	}
 	it("still hides only reserved root argument metadata", () => {
-		const args = { _i: "intent", __partialJson: true, normal: 2 };
+		const args = { intent: "intent", __partialJson: true, normal: 2 };
 		expect(formatArgsInline(args, 200)).toBe("normal=2");
 		const output = renderRootTree(args);
 		expect(output).toContain("normal: 2");
-		expect(output).not.toContain("_i:");
+		expect(output).not.toContain("intent:");
 		expect(output).not.toContain("__partialJson:");
 	});
 	it("keeps ordinary and nested object keys", () => {
@@ -42,7 +42,7 @@ describe("own JSON argument keys", () => {
 
 for (const key of ["constructor", "toString", "__proto__"]) {
 	it(`shows ${key} through the real MCP call and expanded result components`, () => {
-		const args = JSON.parse(`{"${key}":1,"_i":"intent","__partialJson":true}`);
+		const args = JSON.parse(`{"${key}":1,"intent":"intent","__partialJson":true}`);
 		const preview = renderMCPCall(args, liveTheme, "MCP example")
 			.render(100)
 			.map(line => Bun.stripANSI(line))
@@ -58,7 +58,7 @@ for (const key of ["constructor", "toString", "__proto__"]) {
 			.join("\n");
 		expect(preview).toContain(`${key}=1`);
 		expect(expanded).toContain(`${key}: 1`);
-		expect(expanded).not.toContain("_i:");
+		expect(expanded).not.toContain("intent:");
 		expect(expanded).not.toContain("__partialJson:");
 	});
 }

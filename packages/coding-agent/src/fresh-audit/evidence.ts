@@ -359,7 +359,7 @@ function boundValue(value: unknown, depth = 0): unknown {
 }
 
 /**
- * Drop the model-authored intent narration (`_i`) that tool calls persist
+ * Drop the model-authored intent narration (`intent`) that tool calls persist
  * alongside their real arguments; it is assistant prose, not evidence.
  */
 function stripIntent(args: Record<string, unknown>): Record<string, unknown> {

@@ -512,7 +512,7 @@ describe("tool descriptor compatibility gate", () => {
 			{ ops: [{ op: "init", list: [{ phase: "P", items: ["a"] }] }] },
 			{ ops: "not-an-array" },
 			{ ops: [{ op: "done", task: "x" }], stray: true },
-			{ _i: "Tracking progress", ops: [{ op: "done", task: "x" }] },
+			{ intent: "Tracking progress", ops: [{ op: "done", task: "x" }] },
 			{ ops: [{ op: "retitle", task: "x", newTask: "y" }] },
 			{ ops: [{ op: "add", phase: "P", items: ["a"] }] },
 		];
@@ -725,13 +725,13 @@ describe("tool descriptor compatibility gate", () => {
 				},
 			},
 		};
-		// `_i` is the harness's own injected intent field; rejecting it fails an
+		// `intent` is the harness's own injected intent field; rejecting it fails an
 		// otherwise canonical payload the model has no way to repair.
 		const recovered = validateToolArguments(ask, {
 			id: "call-intent",
 			type: "toolCall",
 			name: "ask",
-			arguments: { _i: "Confirming topology", questions: [question] },
+			arguments: { intent: "Confirming topology", questions: [question] },
 		});
 		expect(recovered.questions[0].deepInterview.intent_contract).toBeDefined();
 		expect(recovered.questions[0].deepInterview.intent_review).toBeUndefined();
@@ -742,7 +742,7 @@ describe("tool descriptor compatibility gate", () => {
 				id: "call-intent-stray",
 				type: "toolCall",
 				name: "ask",
-				arguments: { _i: "Confirming topology", stray: 1, questions: [question] },
+				arguments: { intent: "Confirming topology", stray: 1, questions: [question] },
 			}),
 		).toThrow('Validation failed for tool "ask"');
 	});
@@ -956,7 +956,7 @@ describe("tool descriptor compatibility gate", () => {
 			expect(lazyRejects).toBe(eagerRejects);
 		}
 	});
-	test("deferred intent metadata preserves dynamic derivation and _i schema policy", async () => {
+	test("deferred intent metadata preserves dynamic derivation and intent schema policy", async () => {
 		const session = makeSession({ "tools.discoveryMode": "all" });
 		const tools = await createTools(session);
 		const bisect = tools.find(tool => tool.name === "bisect");
@@ -968,8 +968,8 @@ describe("tool descriptor compatibility gate", () => {
 		const normalizedBisect = (normalizeTools([bisect], true) ?? [])[0];
 		const normalizedWrite = (normalizeTools([write], true) ?? [])[0];
 		if (!normalizedBisect || !normalizedWrite) throw new Error("expected normalized tools");
-		expect((normalizedBisect.parameters as any).properties?._i).toBeUndefined();
-		expect((normalizedWrite.parameters as any).properties?._i).toBeDefined();
+		expect((normalizedBisect.parameters as any).properties?.intent).toBeUndefined();
+		expect((normalizedWrite.parameters as any).properties?.intent).toBeDefined();
 	});
 	for (const staleOutcome of ["resolved", "rejected"] as const) {
 		test(`session move invalidation keeps a newer load when the old load ${staleOutcome}`, async () => {

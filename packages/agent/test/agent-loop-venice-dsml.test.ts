@@ -24,7 +24,7 @@ const model: Model<"openai-completions"> = {
 };
 const malformed = {
 	content:
-		'Rejected draft.\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
+		'Rejected draft.\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
 };
 const structured = {
 	tool_calls: [{ index: 0, id: "call_real", type: "function", function: { name: "probe", arguments: "{}" } }],

@@ -1593,11 +1593,11 @@
         const isError = result?.isError || false;
         const statusClass = result ? (isError ? 'error' : 'success') : 'pending';
         const rawArgs = call.arguments || {};
-        const intent = typeof rawArgs._i === 'string' ? rawArgs._i.trim() : '';
-        // Strip internal _i intent so renderers don't dump it as JSON.
+        const intent = typeof rawArgs.intent === 'string' ? rawArgs.intent.trim() : '';
+        // Strip internal intent so renderers don't dump it as JSON.
         const args = {};
         for (const k of Object.keys(rawArgs)) {
-          if (k !== '_i') args[k] = rawArgs[k];
+          if (k !== 'intent') args[k] = rawArgs[k];
         }
         const name = call.name;
 

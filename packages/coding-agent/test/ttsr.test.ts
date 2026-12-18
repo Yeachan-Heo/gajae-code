@@ -2370,7 +2370,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			await run(session, "batch reads");
 
 			// Only the non-matching read ran; the matching one never reached the tool.
-			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			expect(reads).toEqual([{ path: "public.txt", intent: "js prelude" }]);
 			expect(triggered).toEqual([["secret-reads"]]);
 			const text = toolResultText(session, "eval-1");
 			expect(text).toContain(READ_RULE_CONTENT);
@@ -2407,7 +2407,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			// The first read ran; the interrupting read never reached the tool, and
 			// catching its error must not let either a retry or a later call run
 			// before the folded reminder is delivered.
-			expect(reads).toEqual([{ path: "public-1.txt", _i: "js prelude" }]);
+			expect(reads).toEqual([{ path: "public-1.txt", intent: "js prelude" }]);
 			expect(triggered).toEqual([["secret-reads"]]);
 			const text = toolResultText(session, "eval-1");
 			expect(text).toContain(READ_RULE_CONTENT);
@@ -2472,12 +2472,12 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			);
 			await run(session, "read once");
 
-			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			expect(reads).toEqual([{ path: "public.txt", intent: "js prelude" }]);
 			expect(scope?.parentToolCallId).toBe("eval-1");
 			// A detached nested call that resumes after the eval result was produced
 			// must not reach the tool or re-claim rules against a finished call id.
 			const late = session.getToolForExecution("read", { nestedToolScope: scope! })!;
-			await expect(late.execute("late-read", { path: "late.txt", _i: "test" })).rejects.toThrow(
+			await expect(late.execute("late-read", { path: "late.txt", intent: "test" })).rejects.toThrow(
 				/aborted|already settled/i,
 			);
 			expect(reads).toHaveLength(1);
@@ -2605,7 +2605,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 			await run(session, "batch reads again");
 
 			// The invalidation is scoped to the interrupted eval call, not the session.
-			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			expect(reads).toEqual([{ path: "public.txt", intent: "js prelude" }]);
 			expect(toolResultText(session, "eval-1")).toContain("invalidated by an interrupting TTSR match");
 			expect(toolResultText(session, "eval-2")).toContain("FILE-BODY");
 		});
@@ -2652,7 +2652,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 
 			// Recursion would rebind attribution to the synthetic bridge id; refuse it
 			// while other nested calls in the same cell keep working.
-			expect(reads).toEqual([{ path: "public.txt", _i: "js prelude" }]);
+			expect(reads).toEqual([{ path: "public.txt", intent: "js prelude" }]);
 			const text = toolResultText(session, "eval-1");
 			expect(text).toContain("NESTED-EVAL-REFUSED");
 			expect(text).toContain("eval cannot be called from inside eval");
@@ -2689,7 +2689,7 @@ describe("TTSR astCondition in the AgentSession tool path", () => {
 
 			// The first read ran with the passthrough rule; the second was blocked by
 			// the other rule. The earlier claim must keep its passthrough wording.
-			expect(reads).toEqual([{ path: "secrets.txt", _i: "js prelude" }]);
+			expect(reads).toEqual([{ path: "secrets.txt", intent: "js prelude" }]);
 			const text = toolResultText(session, "eval-1");
 			expect(text).toContain("TTSR-PASS-A");
 			expect(text).toContain("TTSR-BLOCK-B");

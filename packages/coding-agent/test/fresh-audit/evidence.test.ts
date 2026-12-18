@@ -151,13 +151,13 @@ function sampleEntries(): SessionEntry[] {
 					type: "toolCall",
 					id: "call-1",
 					name: "read",
-					arguments: { _i: "ANCHORED_INTENT reading chart", path: "charts/summary.png" },
+					arguments: { intent: "ANCHORED_INTENT reading chart", path: "charts/summary.png" },
 				},
 				{
 					type: "toolCall",
 					id: "call-2",
 					name: "bash",
-					arguments: { _i: "ANCHORED_INTENT one more gate", command: "bun test export" },
+					arguments: { intent: "ANCHORED_INTENT one more gate", command: "bun test export" },
 				},
 			]),
 		),
@@ -507,7 +507,7 @@ describe("fresh-audit evidence bundle", () => {
 		expect(serialized).not.toContain("HANDOFF_PROSE");
 		expect(serialized).not.toContain("auto continue");
 		expect(serialized).not.toContain("ANCHORED_INTENT");
-		expect(serialized).not.toContain('"_i"');
+		expect(serialized).not.toContain('"intent"');
 	});
 
 	it("cannot distinguish a text-only reply from no reply but preserves an explicit repeat request", () => {

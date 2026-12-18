@@ -82,7 +82,7 @@ function assistantWithProxyAsk(): AssistantMessage {
 				id: "ask-1",
 				name: "proxy_ask",
 				arguments: {
-					_i: "Deciding guardrail package",
+					intent: "Deciding guardrail package",
 					questions: [
 						{
 							id: "r6_guardrails",

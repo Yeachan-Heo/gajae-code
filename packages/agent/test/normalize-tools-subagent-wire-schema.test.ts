@@ -6,7 +6,7 @@ import { normalizeTools } from "../src/agent-loop";
 import type { AgentContext, AgentTool } from "../src/types";
 
 // Issue #4837: canonical sub-sessions run with intent tracing off
-// (`resolveIntentTracingEnabled` forces `_i` omission for task-spawned role
+// (`resolveIntentTracingEnabled` forces `intent` omission for task-spawned role
 // agents). `normalizeTools` used to leave a live ZodObject as
 // `tool.parameters` whenever no intent injection was needed, so any JSON
 // round-trip downstream (append-only stable-prefix cloning, fork-seed
@@ -68,8 +68,8 @@ describe("normalizeTools preserves zod parameter contracts on subagent paths (#4
 		const view = providerViewOfParameters(tool.parameters);
 		expect(Object.keys(view.properties ?? {})).toContain("command");
 		expect(view.required).toContain("command");
-		// No `_i` leaks into a subagent schema: intent tracing stays off.
-		expect(Object.keys(view.properties ?? {})).not.toContain("_i");
+		// No `intent` leaks into a subagent schema: intent tracing stays off.
+		expect(Object.keys(view.properties ?? {})).not.toContain("intent");
 	});
 
 	it("keeps declared parameters after an append-only stable-prefix round-trip (parent intent mode)", () => {
@@ -82,13 +82,13 @@ describe("normalizeTools preserves zod parameter contracts on subagent paths (#4
 		expect(Object.keys(view.properties ?? {})).toContain("command");
 		expect(view.required).toContain("command");
 		// Parent mode still injects the intent field.
-		expect(Object.keys(view.properties ?? {})).toContain("_i");
+		expect(Object.keys(view.properties ?? {})).toContain("intent");
 	});
 
 	it("still injects the intent field when intent tracing is on", () => {
 		const tools = normalizeTools([makeBashLikeTool()], true)!;
 		const view = providerViewOfParameters(tools[0]!.parameters);
-		expect(Object.keys(view.properties ?? {})).toContain("_i");
+		expect(Object.keys(view.properties ?? {})).toContain("intent");
 		expect(Object.keys(view.properties ?? {})).toContain("command");
 	});
 
@@ -115,7 +115,7 @@ describe("normalizeTools preserves zod parameter contracts on subagent paths (#4
 		(tool as { intent?: unknown }).intent = (args: { command?: string }) => `Run ${args.command ?? "command"}`;
 		const tools = normalizeTools([tool], true)!;
 		const view = providerViewOfParameters(tools[0]!.parameters);
-		expect(Object.keys(view.properties ?? {})).not.toContain("_i");
+		expect(Object.keys(view.properties ?? {})).not.toContain("intent");
 		expect(Object.keys(view.properties ?? {})).toContain("command");
 	});
 });

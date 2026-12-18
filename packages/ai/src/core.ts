@@ -39,6 +39,7 @@ export * from "./types";
 export * from "./usage";
 export * from "./utils/event-stream";
 export * from "./utils/fallback-transport";
+export * from "./utils/intent-field";
 export * from "./utils/oauth";
 export type {
 	OAuthCredentials,

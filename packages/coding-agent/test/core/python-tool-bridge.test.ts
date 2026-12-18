@@ -60,14 +60,14 @@ describe("Python tool bridge HTTP server", () => {
 			const res = await call(info, capability, {
 				session: "test-session-1",
 				name: "read",
-				args: { path: "foo.ts", _i: "py prelude" },
+				args: { path: "foo.ts", intent: "py prelude" },
 			});
 			const body = await res.json();
 			expect(res.status).toBe(200);
 			expect(body).toEqual({ ok: true, value: "file body" });
 			expect(calls).toHaveLength(1);
-			// `_i` survives the bridge round trip so transcript renderers have a label.
-			expect((calls[0]!.args as { _i?: string })._i).toBe("py prelude");
+			// `intent` survives the bridge round trip so transcript renderers have a label.
+			expect((calls[0]!.args as { intent?: string }).intent).toBe("py prelude");
 		} finally {
 			unregister();
 		}

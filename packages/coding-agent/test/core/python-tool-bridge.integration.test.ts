@@ -50,7 +50,7 @@ describe.skipIf(!SHOULD_RUN)("Python tool bridge integration", () => {
 			const result = await executePythonWithKernel(kernel, 'tool.read({"path": "example.ts"})');
 			expect(result.exitCode).toBe(0);
 			expect(result.output).toContain("file body");
-			expect(calls).toEqual([{ path: "example.ts", _i: "py prelude" }]);
+			expect(calls).toEqual([{ path: "example.ts", intent: "py prelude" }]);
 		} finally {
 			unregister();
 			await kernel.shutdown();

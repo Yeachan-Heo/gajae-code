@@ -285,7 +285,7 @@ describe("detectHarmonyLeak — leaked <invoke> envelope dialect (I)", () => {
 	const leakedAsk = [
 		"court",
 		'<invoke name="proxy_ask">',
-		'<parameter name="_i">Round 11 self-ref exclusion detail</parameter>',
+		'<parameter name="intent">Round 11 self-ref exclusion detail</parameter>',
 		'<parameter name="questions">[{"id":"r11"}]</parameter>',
 		"</invoke>",
 	].join("\n");

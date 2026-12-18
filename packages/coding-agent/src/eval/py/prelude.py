@@ -385,8 +385,8 @@ if "__gjc_prelude_loaded__" not in globals():
                     f"tool.{self._name}(...) expects a dict of arguments (got {type(args).__name__})"
                 )
             merged.update(kwargs)
-            if "_i" not in merged:
-                merged["_i"] = "py prelude"
+            if "intent" not in merged:
+                merged["intent"] = "py prelude"
             payload = json.dumps(
                 {"session": self._proxy._session, "name": self._name, "args": merged}
             ).encode("utf-8")
