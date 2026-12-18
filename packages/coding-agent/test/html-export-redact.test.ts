@@ -44,6 +44,28 @@ describe("session HTML export embed", () => {
 		}
 	});
 
+	it("scrubs a lower-case padded Basic continuation from the embedded session", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-basic-continuation-"));
+		const token = "ajphajphajphajp=";
+		const session = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		try {
+			session.appendMessage({ role: "user", content: `Basic\n${token} keep`, timestamp: 1 });
+			session.appendMessage({
+				role: "user",
+				content: `{"detail":"Basic\\n${token} keep"}`,
+				timestamp: 2,
+			});
+			const outputPath = path.join(tempDir, "export.html");
+			await exportSessionToHtml(session, undefined, { outputPath });
+			const embedded = embeddedSessionText(await Bun.file(outputPath).text());
+			expect(embedded).not.toContain(token);
+			expect(embedded).toContain("«redacted-auth» keep");
+		} finally {
+			await session.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("scrubs credential-shaped text from the embedded session", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-scrub-"));
 		let session: SessionManager | undefined;

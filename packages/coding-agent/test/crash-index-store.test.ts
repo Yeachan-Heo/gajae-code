@@ -99,6 +99,21 @@ describe("compactCrashIndex", () => {
 		expect(recovered.signatures[fingerprint]?.messageClass).toBe("«redacted-auth»");
 	});
 
+	it("recovers a base-produced v3 record whose diagnostic literally contains an auth marker", async () => {
+		const paths = await tempPaths();
+		const fingerprint = "5aa0c36cc6b2f50f11a3d15491de9010";
+		await Bun.write(
+			paths.crashLog,
+			`2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] Error: Bearer «redacted-auth»\n` +
+				`${formatCrashRecordMarker(fingerprint, 3, "0000000000000789")}\n\n`,
+		);
+
+		const recovered = await compactCrashIndex({ paths, now: NOW });
+		expect(Object.keys(recovered.signatures)).toEqual([fingerprint]);
+		expect(recovered.signatures[fingerprint]?.lifetimeCount).toBe(1);
+		expect(recovered.signatures[fingerprint]?.messageClass).toBe("Bearer «redacted-auth»");
+	});
+
 	it("recovers a base-produced v2 folded-header record without a journal event", async () => {
 		const paths = await tempPaths();
 		// Produced by 8efbdc6523ef4d602ba72fad5555bb6dfabef146, not the current normalizer.

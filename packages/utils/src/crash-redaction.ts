@@ -132,11 +132,12 @@ function findPrivateKeySpansIn(text: string): PrivateKeySpan[] {
 		}
 		end = text.indexOf(PEM_END, end + PEM_END.length);
 	}
+	const quoteScan = createSerializedLineQuoteScan();
 	for (const begin of openers) {
 		// Only an enclosing opener needs body masking. A certificate footer cannot close a key.
 		if (begin > lastPairedFooter) break;
 		const headerEnd = privateKeyMarkerEnd(text, begin, PEM_BEGIN);
-		const bodyEnd = unpairedPrivateKeyBodyEnd(text, headerEnd);
+		const bodyEnd = unpairedPrivateKeyBodyEnd(text, headerEnd, serializedValueQuoteAt(text, headerEnd, quoteScan));
 		if (bodyEnd > headerEnd) spans.push({ start: begin, end: bodyEnd });
 	}
 	spans.sort((left, right) => left.start - right.start);
@@ -189,13 +190,49 @@ function isSerializedValueEnd(character: string | undefined, quote: string | und
 }
 
 /**
- * The quote that opened the serialized string still containing `at`, if any. A serialized string
- * cannot hold a raw line break, so its opening quote is on the same physical line. Text inside
- * that string is bounded by the quote alone; spaces and commas are content, not delimiters.
+ * Forward-only quote state for one physical line across ascending opener positions. The state
+ * advances once over the text, resetting at each line break, so many unmatched openers sharing a
+ * line cannot rescan the prefix before each one.
  */
-function serializedValueQuoteAt(text: string, at: number): string | undefined {
-	const lineStart = text.lastIndexOf("\n", at - 1) + 1;
-	return quoteAt(text, { at: lineStart, quote: undefined }, at, lineStart);
+interface SerializedLineQuoteScan {
+	at: number;
+	lineStart: number;
+	quote: string | undefined;
+}
+
+function createSerializedLineQuoteScan(): SerializedLineQuoteScan {
+	return { at: 0, lineStart: 0, quote: undefined };
+}
+
+/**
+ * The quote that opened the serialized string still containing `target`, if any. A serialized
+ * string cannot hold a raw line break, so its opening quote is on the same physical line. Text
+ * inside that string is bounded by the quote alone; spaces and commas are content, not delimiters.
+ */
+function serializedValueQuoteAt(text: string, target: number, scan: SerializedLineQuoteScan): string | undefined {
+	while (scan.at < target) {
+		const character = text[scan.at] as string;
+		if (character === "\n") {
+			scan.at++;
+			scan.lineStart = scan.at;
+			scan.quote = undefined;
+			continue;
+		}
+		if (character === "\\" && text[scan.at + 1] !== "\n" && text[scan.at + 1] !== "\r") {
+			scan.at += 2;
+			continue;
+		}
+		if (scan.quote !== undefined) {
+			if (character === scan.quote) scan.quote = undefined;
+			scan.at++;
+			continue;
+		}
+		if (character === '"' || character === "'" || character === "`") {
+			if (opensQuotedValue(text, scan.at, scan.lineStart)) scan.quote = character;
+		}
+		scan.at++;
+	}
+	return scan.quote;
 }
 
 /**
@@ -207,10 +244,9 @@ function serializedValueQuoteAt(text: string, at: number): string | undefined {
  * Anything else ends the body, so a sibling field (`Note: keep`) or a prose suffix is not body and
  * a replacement bounded here never deletes it.
  */
-function unpairedPrivateKeyBodyEnd(text: string, headerEnd: number): number {
+function unpairedPrivateKeyBodyEnd(text: string, headerEnd: number, valueQuote: string | undefined): number {
 	// A banner inside a quoted serialized value is ended by that value's quote, never by a comma
 	// or brace that is string content.
-	const valueQuote = serializedValueQuoteAt(text, headerEnd);
 	let bannerEnd = headerEnd;
 	while (text[bannerEnd] === " " || text[bannerEnd] === "\t") bannerEnd++;
 	const firstBreak = lineBreakLengthAt(text, bannerEnd);
@@ -248,6 +284,7 @@ function unpairedPrivateKeyBodyEnd(text: string, headerEnd: number): number {
 export function findUnpairedPrivateKeySpans(text: string): PrivateKeySpan[] {
 	const paired = findPrivateKeySpansIn(text);
 	const spans: PrivateKeySpan[] = [];
+	const quoteScan = createSerializedLineQuoteScan();
 	let at = 0;
 	let pairedIndex = 0;
 	while (at < text.length) {
@@ -267,7 +304,10 @@ export function findUnpairedPrivateKeySpans(text: string): PrivateKeySpan[] {
 			at = headerEnd;
 			continue;
 		}
-		spans.push({ start: begin, end: unpairedPrivateKeyBodyEnd(text, headerEnd) });
+		spans.push({
+			start: begin,
+			end: unpairedPrivateKeyBodyEnd(text, headerEnd, serializedValueQuoteAt(text, headerEnd, quoteScan)),
+		});
 		at = headerEnd;
 	}
 	return spans;
@@ -1180,10 +1220,10 @@ const DIAGNOSTIC_ASSIGNMENT_AT_LINE_START = /^[ \t]*[A-Za-z][A-Za-z0-9_.-]{0,127
 const BASE64_CONTINUATION_LINE = /^[ \t]*([A-Za-z0-9+/]{8,})(={0,2})[ \t]*$/;
 /**
  * A padded token at the start of a line: base64 characters, then one or two `=` and the field
- * separator. The padding must complete a group of four. An all-lower-case payload can be an
- * English word (`diagnostic=`, `diagnostics=`), so it counts as a token only when two pads or a
- * field after it already show that the `=` is padding; otherwise a plain `<word>= value` line is
- * an assignment and keeps its key.
+ * separator. The padding must complete a group of four. A complete padded token immediately
+ * after an auth cue is a credential even for an all-lower-case single-pad payload followed by
+ * prose; the cue makes the padding meaningful, so the generic assignment exception must not
+ * preserve the token.
  */
 const PADDED_TOKEN_AT_LINE_START = /^[ \t]*([A-Za-z0-9+/]{8,})(={1,2})(?=[ \t]|$)/;
 const CONTINUATION_DELIMITER = /[\s,;"'`}\]]/;
@@ -1194,10 +1234,7 @@ function startsWithPaddedToken(line: string): boolean {
 	if (match === null) return false;
 	const payload = match[1] as string;
 	const padding = match[2] as string;
-	if ((payload.length + padding.length) % 4 !== 0) return false;
-	if (/[A-Z0-9+/]/.test(payload)) return true;
-	if (padding === "==") return true;
-	return DIAGNOSTIC_ASSIGNMENT_AT_LINE_START.test(line.slice(match[0].length));
+	return (payload.length + padding.length) % 4 === 0;
 }
 
 /** Whether `line` is one base64 token68 value whose group of four is complete. */

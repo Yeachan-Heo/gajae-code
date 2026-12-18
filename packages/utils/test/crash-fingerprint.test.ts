@@ -121,6 +121,27 @@ describe("computeCrashFingerprint", () => {
 		expect(header.messageClass).toBe("Authorization: «redacted-auth»");
 	});
 
+	it("preserves the frozen base v3 identity for a literal cue and marker diagnostic", () => {
+		// Base v3 left `Bearer «redacted-auth»` unchanged and fingerprinted the literal text.
+		const message = "Bearer «redacted-auth»";
+		const literal = computeCrashFingerprint({ name: "Error", message, stack: "" }, OPTIONS);
+		expect(literal.fingerprint).toBe("5aa0c36cc6b2f50f11a3d15491de9010");
+		expect(literal.messageClass).toBe(message);
+
+		const persisted = computeCrashFingerprint(
+			{ name: "Error", message: "Basic «redacted-auth»", stack: "" },
+			{ ...OPTIONS, alreadyMasked: true, preserveV3LiteralAuthMarkers: true },
+		);
+		expect(persisted.fingerprint).toBe("df89ec92b3e6104dd6437b6c543fa6fc");
+		expect(persisted.messageClass).toBe("Basic «redacted-auth»");
+
+		const folded = computeCrashFingerprint(
+			{ name: "Error", message: "Basic «redacted-auth»", stack: "" },
+			{ ...OPTIONS, alreadyMasked: true },
+		);
+		expect(folded.fingerprint).toBe("1ff9bf2ab48c25721e3b36af9bd89c0a");
+	});
+
 	const stackFor = (root: string, line: number) =>
 		[
 			"Error: shared topic authority unavailable",

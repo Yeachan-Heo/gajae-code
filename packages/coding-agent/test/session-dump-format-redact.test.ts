@@ -127,6 +127,17 @@ describe("formatSessionDumpText credential scrub", () => {
 		expect(dumped).toContain("system with");
 	});
 
+	it("masks a lower-case padded Basic continuation before trailing prose", () => {
+		const token = "ajphajphajphajp=";
+		const dumped = dump([
+			{ role: "user", content: `Basic\n${token} keep`, timestamp: 1 },
+			{ role: "user", content: `{"detail":"Basic\\n${token} keep"}`, timestamp: 2 },
+		] as AgentMessage[]);
+
+		expect(dumped).not.toContain(token);
+		expect(dumped).toContain("«redacted-auth» keep");
+	});
+
 	it("removes a URL password that an auth-token prefix would otherwise hide", () => {
 		const password = "SYNTHETIC_PG_PASSWORD";
 		const bearerPassword = "SYNTHETIC_BEARER_USERINFO";

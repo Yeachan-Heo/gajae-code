@@ -68,6 +68,18 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("«redacted");
 	});
 
+	it("redacts a lower-case padded Basic continuation and keeps following prose", () => {
+		const token = "ajphajphajphajp=";
+
+		const output = sanitized(`Basic\n${token} keep`);
+		expect(output).not.toContain(token);
+		expect(output).toBe("Basic\n«redacted-auth» keep");
+
+		const escaped = sanitized(`{"detail":"Basic\\n${token} keep"}`);
+		expect(escaped).not.toContain(token);
+		expect(escaped).toContain("«redacted-auth» keep");
+	});
+
 	it("refuses rather than guessing when an opaque inline payload survives", () => {
 		// A `data:` URI has no origin to reduce to, so no rule can vouch for it and
 		// the scanner refuses instead of shipping an unreviewed base64 blob.

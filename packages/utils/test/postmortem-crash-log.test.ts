@@ -73,6 +73,15 @@ describe("crash redaction classification", () => {
 		expect(redacted).not.toContain(token);
 	});
 
+	it("masks a lower-case single-pad Basic continuation before trailing prose", () => {
+		const token = "ajphajphajphajp=";
+
+		expect(redactCrashSecrets(`Basic\n${token} keep`)).toBe("Basic\n«redacted-auth» keep");
+		expect(redactCrashSecrets(`{"detail":"Basic\\n${token} keep"}`)).toBe(
+			'{"detail":"Basic\\n«redacted-auth» keep"}',
+		);
+	});
+
 	it("still preserves a genuine key=value diagnostic after an auth cue", () => {
 		// The padding rule must not turn every assignment into a credential, nor every
 		// credential into a diagnostic.
@@ -304,6 +313,18 @@ describe("recordFatalCrash", () => {
 		const contents = fs.readFileSync(target, "utf8");
 		expect(contents).not.toContain(token);
 		expect(contents).toContain("«redacted-auth»");
+	});
+
+	it("redacts a lower-case padded Basic continuation from the persisted crash log", () => {
+		const target = tempCrashLog();
+		const token = "ajphajphajphajp=";
+		const err = new Error(`Basic\n${token} keep`);
+		err.stack = `Error: Basic\n${token} keep\n    at realFrame (app.ts:1:1)`;
+
+		expect(recordFatalCrash("Uncaught Exception", err, { path: target })).toBe(target);
+		const contents = fs.readFileSync(target, "utf8");
+		expect(contents).not.toContain(token);
+		expect(contents).toContain("«redacted-auth» keep");
 	});
 
 	it("keeps the host and trailing note when a private-key block sits inside URL userinfo", () => {

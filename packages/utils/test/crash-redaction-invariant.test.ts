@@ -149,23 +149,33 @@ opaquecredential123"`,
 		secrets: [B64_CONTINUATION, "opaque-one"],
 		survives: ["diagnostic=keep", "password="],
 	},
-	// A bare cue followed by an assignment is a field, not a padded token: neither
-	// `diagnostic=` nor the shorter word is base64, so the whole text must stay byte-identical.
+	// A bare cue followed by an incomplete assignment (padding does not complete a base64
+	// group of four) is a field, not a credential continuation, so it stays byte-identical.
 	{
 		name: "assignment continuation after a bare auth cue",
-		text: "Basic\ndiagnostic= keep\nBasic\ndiagnostics= keep",
+		text: "Basic\ndiagnostic= keep",
 		secrets: [],
 		survives: [],
 	},
-	// Documented limitation: an all-lower-case single-pad payload followed by prose is
-	// indistinguishable from a `<word>= value` assignment without a word list or an entropy
-	// model, so the key is preserved and the token stays. Base removed it only by also deleting
-	// the key and the `Basic` cue. Follow-up: classify the token, do not add another line regex.
+	// A complete padded token after an explicit cue is a credential even when all-lower-case
+	// prose follows it; the token is masked and the prose survives.
 	{
-		name: "documented limitation: all-lower-case single-pad token reads as an assignment",
-		text: "Basic\nabcdefghijklmnopqrs= keep",
-		secrets: [],
-		survives: [],
+		name: "lower-case single-pad continuation token after Basic cue",
+		text: "Basic\najphajphajphajp= keep",
+		secrets: ["ajphajphajphajp="],
+		survives: ["Basic", "keep"],
+	},
+	{
+		name: "complete padded word token after Basic cue wins over assignment exception",
+		text: "Basic\ndiagnostics= keep",
+		secrets: ["diagnostics="],
+		survives: ["Basic", "keep"],
+	},
+	{
+		name: "lower-case single-pad escaped continuation token after Basic cue",
+		text: '{"detail":"Basic\\najphajphajphajp= keep"}',
+		secrets: ["ajphajphajphajp="],
+		survives: ["Basic\\n", "keep"],
 	},
 	{
 		name: "multi-character wrapped URI after an auth cue",

@@ -66,6 +66,21 @@ describe("crash redaction performance regression", () => {
 		expect(duration).toBeLessThan(300);
 	});
 
+	it("should handle many same-line unpaired PEM openers before one footer in linear time", () => {
+		// Only the last opener pairs with the footer; every earlier opener must not rescan the
+		// serialized quote prefix back to the line start.
+		const opener = "-----BEGIN RSA PRIVATE KEY-----";
+		const openerCount = 12000;
+		const text = `${opener.repeat(openerCount)}\nQk9EWQ==\n-----END RSA PRIVATE KEY-----\n`;
+
+		const start = performance.now();
+		const spans = findUnpairedPrivateKeySpans(text);
+		const duration = performance.now() - start;
+
+		expect(spans).toHaveLength(openerCount - 1);
+		expect(duration).toBeLessThan(300);
+	});
+
 	it("should not rescan text for quoted value detection across containers", () => {
 		// This tests the specific case: when finding quoted container values,
 		// we should not rescan the remaining text for each container
