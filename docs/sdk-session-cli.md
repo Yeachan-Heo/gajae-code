@@ -794,6 +794,30 @@ request cannot succeed until the session restarts on a current gjc.
 an SDK-core implementation detail. The raw hatch validates operation names and
 adapter dispositions up front and never renders endpoint-disclosure results.
 
+## Durable session exit receipts
+
+The Broker keeps a durable exit receipt for every session host incarnation that
+provably ended, independent of heartbeat freshness and later incarnations
+reusing the same session id. A receipt carries `sessionId`, `locator`,
+`endpointGeneration`, `pid`, the effective `hostIncarnation`, `reason`
+(`host_unregistered`, `process_exited`, `detached_idle`, `session_closed`, or
+`session_deleted`), `endedAt`, and the terminal event `indexSeq`. It survives a
+Broker or client restart because it is stored beside the session index.
+
+`session.exit_receipt` queries unacknowledged receipts by exact `sessionId` and
+identity fields (`receiptId`, `endpointGeneration`, `pid`, `hostIncarnation`,
+`processIncarnation`, `endpointIncarnation`, `stateRoot`) and returns the latest
+matching receipt or `null`. A missing receipt is not proof of exit. Callers
+must match the receipt's session and host incarnation before settling a held
+turn. When a query finds no receipt for a dead indexed host, the Broker proves
+that exact process exit at once instead of waiting for the periodic dead-host
+sweep.
+
+`session.acknowledge_exit_receipt` marks matching receipts acknowledged and is
+idempotent; acknowledged receipts are retained as tombstones and excluded from
+later queries. Acknowledging requires `receiptId` or an exact identity field so
+one session id cannot clear unrelated incarnations.
+
 ## Lossless prompt results
 
 `turn.result` with `kind: "prompt"` reports `admitted`, `accepted`, `in_flight`,

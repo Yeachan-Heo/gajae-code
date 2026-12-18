@@ -232,6 +232,54 @@ export interface SessionList {
 	warnings: string[];
 }
 
+export const SESSION_EXIT_RECEIPT_VERSION = 1;
+
+/** Why an exact host incarnation stopped owning a session. */
+export type SessionExitReason =
+	| "host_unregistered"
+	| "process_exited"
+	| "detached_idle"
+	| "session_closed"
+	| "session_deleted";
+
+/**
+ * Durable proof that one session host incarnation ended. Kept until the client
+ * acknowledges it, independent of heartbeat freshness or a later incarnation
+ * claiming the same session id. `acknowledgedAt` is retained as an idempotency
+ * tombstone and excluded from receipt queries.
+ */
+export interface SessionExitReceiptV1 {
+	version: typeof SESSION_EXIT_RECEIPT_VERSION;
+	receiptId: string;
+	sessionId: string;
+	locator: SessionLocatorV2;
+	endpointGeneration: number;
+	pid: number;
+	/** Effective host process incarnation at session end (`hostIncarnation ?? processIncarnation`). */
+	hostIncarnation?: string;
+	processIncarnation?: string;
+	endpointIncarnation?: string;
+	endpointMtimeMs?: number;
+	endpointFileId?: string;
+	lifecycleRequestId?: string;
+	reason: SessionExitReason;
+	endedAt: number;
+	indexSeq: number;
+	acknowledgedAt?: number;
+}
+
+/** Exact identity filter for one session exit receipt. */
+export interface SessionExitReceiptFilter {
+	sessionId: string;
+	receiptId?: string;
+	endpointGeneration?: number;
+	pid?: number;
+	hostIncarnation?: string;
+	processIncarnation?: string;
+	endpointIncarnation?: string;
+	stateRoot?: string;
+}
+
 export type SessionGenerationIndexStatus =
 	| {
 			status: "current";
@@ -1204,6 +1252,177 @@ async function replaceAtomically(file: string, contents: Buffer | string): Promi
 	if (cleanupError) throw cleanupError;
 }
 
+const SESSION_EXIT_REASONS: ReadonlySet<string> = new Set([
+	"host_unregistered",
+	"process_exited",
+	"detached_idle",
+	"session_closed",
+	"session_deleted",
+]);
+const exitReceiptDirFor = (agentDir: string) => path.join(dirFor(agentDir), "exit-receipts");
+const exitReceiptSessionDirFor = (agentDir: string, sessionId: string) =>
+	path.join(exitReceiptDirFor(agentDir), createHash("sha256").update(sessionId).digest("hex"));
+const exitReceiptFileFor = (agentDir: string, sessionId: string, receiptId: string) =>
+	path.join(exitReceiptSessionDirFor(agentDir, sessionId), `${receiptId}.json`);
+
+function sessionExitReasonFor(event: SessionIndexEvent): SessionExitReason {
+	if (event.type === "host_unregistered")
+		return event.hostUnregisteredReason === "process_exited" || event.hostUnregisteredReason === "detached_idle"
+			? event.hostUnregisteredReason
+			: "host_unregistered";
+	return event.type === "session_closed" || event.type === "session_deleted" ? event.type : "host_unregistered";
+}
+
+function sessionExitReceiptIdFor(event: SessionIndexEvent): string {
+	const identity = [
+		event.sessionId,
+		String(event.endpointGeneration),
+		resolveEquivalentPath(event.locator.stateRoot),
+		String(event.pid),
+		event.hostIncarnation ?? "",
+		event.processIncarnation ?? "",
+		event.endpointFileId ?? "",
+	].join("\u0000");
+	return createHash("sha256").update(identity).digest("hex");
+}
+
+function sessionExitReceiptFromEvent(event: SessionIndexEvent): SessionExitReceiptV1 {
+	const hostIncarnation = event.hostIncarnation ?? event.processIncarnation;
+	const endpoint = endpointIncarnation(event, event.sessionId);
+	return {
+		version: SESSION_EXIT_RECEIPT_VERSION,
+		receiptId: sessionExitReceiptIdFor(event),
+		sessionId: event.sessionId,
+		locator: event.locator,
+		endpointGeneration: event.endpointGeneration,
+		pid: event.pid,
+		...(hostIncarnation === undefined ? {} : { hostIncarnation }),
+		...(event.processIncarnation === undefined ? {} : { processIncarnation: event.processIncarnation }),
+		...(endpoint === undefined ? {} : { endpointIncarnation: endpoint }),
+		...(event.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: event.endpointMtimeMs }),
+		...(event.endpointFileId === undefined ? {} : { endpointFileId: event.endpointFileId }),
+		...(event.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: event.lifecycleRequestId }),
+		reason: sessionExitReasonFor(event),
+		endedAt: event.ts,
+		indexSeq: event.indexSeq,
+	};
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+	return value === undefined || typeof value === "string";
+}
+
+function isOptionalFiniteNumber(value: unknown): value is number | undefined {
+	return value === undefined || (typeof value === "number" && Number.isFinite(value));
+}
+
+export function isSessionExitReceiptV1(value: unknown): value is SessionExitReceiptV1 {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const record = value as Partial<SessionExitReceiptV1>;
+	return (
+		record.version === SESSION_EXIT_RECEIPT_VERSION &&
+		typeof record.receiptId === "string" &&
+		record.receiptId.length > 0 &&
+		typeof record.sessionId === "string" &&
+		record.sessionId.length > 0 &&
+		sessionLocatorV2(record.locator) &&
+		typeof record.endpointGeneration === "number" &&
+		Number.isSafeInteger(record.endpointGeneration) &&
+		record.endpointGeneration >= 0 &&
+		typeof record.pid === "number" &&
+		Number.isSafeInteger(record.pid) &&
+		record.pid >= 0 &&
+		isOptionalString(record.hostIncarnation) &&
+		isOptionalString(record.processIncarnation) &&
+		isOptionalString(record.endpointIncarnation) &&
+		isOptionalFiniteNumber(record.endpointMtimeMs) &&
+		isOptionalString(record.endpointFileId) &&
+		isOptionalString(record.lifecycleRequestId) &&
+		typeof record.reason === "string" &&
+		SESSION_EXIT_REASONS.has(record.reason) &&
+		typeof record.endedAt === "number" &&
+		Number.isFinite(record.endedAt) &&
+		record.endedAt >= 0 &&
+		typeof record.indexSeq === "number" &&
+		Number.isSafeInteger(record.indexSeq) &&
+		record.indexSeq >= 0 &&
+		isOptionalFiniteNumber(record.acknowledgedAt)
+	);
+}
+
+function sessionExitReceiptMatches(receipt: SessionExitReceiptV1, filter: SessionExitReceiptFilter): boolean {
+	if (receipt.sessionId !== filter.sessionId) return false;
+	if (filter.receiptId !== undefined && receipt.receiptId !== filter.receiptId) return false;
+	if (filter.endpointGeneration !== undefined && receipt.endpointGeneration !== filter.endpointGeneration)
+		return false;
+	if (filter.pid !== undefined && receipt.pid !== filter.pid) return false;
+	if (
+		filter.hostIncarnation !== undefined &&
+		receipt.hostIncarnation !== filter.hostIncarnation &&
+		receipt.processIncarnation !== filter.hostIncarnation
+	)
+		return false;
+	if (
+		filter.processIncarnation !== undefined &&
+		receipt.processIncarnation !== filter.processIncarnation &&
+		receipt.hostIncarnation !== filter.processIncarnation
+	)
+		return false;
+	if (filter.endpointIncarnation !== undefined && receipt.endpointIncarnation !== filter.endpointIncarnation)
+		return false;
+	if (
+		filter.stateRoot !== undefined &&
+		resolveEquivalentPath(receipt.locator.stateRoot) !== resolveEquivalentPath(filter.stateRoot)
+	)
+		return false;
+	return true;
+}
+
+async function readSessionExitReceiptsUnderLock(agentDir: string, sessionId: string): Promise<SessionExitReceiptV1[]> {
+	const dir = exitReceiptSessionDirFor(agentDir, sessionId);
+	let names: string[];
+	try {
+		names = await fs.readdir(dir);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const receipts: SessionExitReceiptV1[] = [];
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		const file = path.join(dir, name);
+		try {
+			const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+			if (!isSessionExitReceiptV1(parsed) || parsed.sessionId !== sessionId) {
+				logger.warn("sdk broker: ignoring malformed session exit receipt", { file });
+				continue;
+			}
+			receipts.push(parsed);
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			logger.warn("sdk broker: ignoring unreadable session exit receipt", { file, error: String(error) });
+		}
+	}
+	return receipts;
+}
+
+async function writeSessionExitReceiptUnderLock(agentDir: string, receipt: SessionExitReceiptV1): Promise<void> {
+	const file = exitReceiptFileFor(agentDir, receipt.sessionId, receipt.receiptId);
+	try {
+		const existing: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+		if (
+			isSessionExitReceiptV1(existing) &&
+			existing.receiptId === receipt.receiptId &&
+			(existing.acknowledgedAt !== undefined || existing.indexSeq > receipt.indexSeq)
+		)
+			return;
+	} catch {
+		// A missing or malformed receipt is replaced by the authoritative terminal event.
+	}
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	await replaceAtomically(file, `${JSON.stringify(receipt)}\n`);
+}
+
 const EVENT_GENERATION_RECORD_VERSION = 1;
 const eventGenerationFor = (agentDir: string, sessionId: string) =>
 	path.join(agentDir, "sdk", "event-generations", `${createHash("sha256").update(sessionId).digest("hex")}.json`);
@@ -2009,6 +2228,75 @@ export class SessionIndex {
 		// capturing here covers the tail-only and missing-log paths.
 		this.#changeStamp = await readIndexChangeStamp(this.#agentDir);
 	}
+	async #recordExitReceiptUnderLock(event: SessionIndexEvent): Promise<void> {
+		if (!isTerminalEvent(event)) return;
+		const admitted = admitEvents(this.#events).admitted;
+		if (!admitted.some(candidate => candidate.indexSeq === event.indexSeq && candidate.sessionId === event.sessionId))
+			return;
+		const identity = identityKey(event);
+		if (
+			!admitted.some(
+				candidate =>
+					candidate.type === "host_registered" &&
+					candidate.sessionId === event.sessionId &&
+					candidate.indexSeq < event.indexSeq &&
+					identityKey(candidate) === identity,
+			)
+		)
+			return;
+		await writeSessionExitReceiptUnderLock(this.#agentDir, sessionExitReceiptFromEvent(event));
+	}
+
+	/** Active (unacknowledged) durable receipts for one exact session exit identity. */
+	async listExitReceipts(filter: SessionExitReceiptFilter): Promise<SessionExitReceiptV1[]> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			try {
+				await fs.stat(exitReceiptSessionDirFor(this.#agentDir, filter.sessionId));
+			} catch (error) {
+				if (isEnoent(error)) return [];
+				throw error;
+			}
+			return await withSessionIndexLock("exit receipt query", this.#agentDir, async () => {
+				const receipts = await readSessionExitReceiptsUnderLock(this.#agentDir, filter.sessionId);
+				return receipts
+					.filter(receipt => receipt.acknowledgedAt === undefined && sessionExitReceiptMatches(receipt, filter))
+					.sort((a, b) => b.endedAt - a.endedAt || b.indexSeq - a.indexSeq);
+			});
+		});
+	}
+
+	/**
+	 * Mark matching receipts acknowledged. Returns true when an exact matching
+	 * receipt existed, including an already-acknowledged one (idempotent retry).
+	 */
+	async acknowledgeExitReceipt(filter: SessionExitReceiptFilter): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			try {
+				await fs.stat(exitReceiptSessionDirFor(this.#agentDir, filter.sessionId));
+			} catch (error) {
+				if (isEnoent(error)) return false;
+				throw error;
+			}
+			return await withSessionIndexLock("exit receipt acknowledgement", this.#agentDir, async () => {
+				const receipts = await readSessionExitReceiptsUnderLock(this.#agentDir, filter.sessionId);
+				const matching = receipts.filter(receipt => sessionExitReceiptMatches(receipt, filter));
+				if (matching.length === 0) return false;
+				const now = this.#policy.clock();
+				for (const receipt of matching) {
+					if (receipt.acknowledgedAt !== undefined) continue;
+					const updated: SessionExitReceiptV1 = { ...receipt, acknowledgedAt: now };
+					await replaceAtomically(
+						exitReceiptFileFor(this.#agentDir, updated.sessionId, updated.receiptId),
+						`${JSON.stringify(updated)}\n`,
+					);
+				}
+				return true;
+			});
+		});
+	}
+
 	get indexSeq(): number {
 		return this.#events.at(-1)?.indexSeq ?? 0;
 	}
@@ -2108,6 +2396,7 @@ export class SessionIndex {
 				this.#events.push(JSON.parse(serialized) as SessionIndexEvent);
 				this.#logOffset += Buffer.byteLength(serialized) + 1;
 				if (!hasSessionLocatorV2(event)) this.#warn(legacyLocatorDiagnostic(event));
+				await this.#recordExitReceiptUnderLock(event);
 				await this.#writeAuditUnderLock();
 				if (this.#logOffset >= ROTATE_BYTES) await this.#rotate();
 				this.#changeStamp = await readIndexChangeStamp(this.#agentDir);
@@ -2185,6 +2474,7 @@ export class SessionIndex {
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				await appendSync(logFor(this.#agentDir), JSON.stringify(event));
 				await this.#refreshUnderLock();
+				await this.#recordExitReceiptUnderLock(event);
 				if ((await fs.stat(logFor(this.#agentDir))).size >= ROTATE_BYTES) await this.#rotate();
 				return "retired";
 			});
@@ -2291,6 +2581,7 @@ export class SessionIndex {
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				await appendSync(logFor(this.#agentDir), JSON.stringify(event));
 				await this.#refreshUnderLock();
+				await this.#recordExitReceiptUnderLock(event);
 				if ((await fs.stat(logFor(this.#agentDir))).size >= ROTATE_BYTES) await this.#rotate();
 				return true;
 			});

@@ -136,6 +136,7 @@ import { reconcileRunningManagedVerification, verifyManagedTaskAttempt } from ".
 import { createMasterCapabilityVerifier, readEndpoint } from "./master-capability";
 import {
 	isProcessIncarnation,
+	observeProcess,
 	observeProcessIncarnation,
 	type ProcessIncarnationObservation,
 } from "./process-incarnation";
@@ -151,6 +152,7 @@ import { sdkInternalRuntimeImage } from "./runtime";
 import {
 	type IndexedSession,
 	isSessionAuthorityEligible,
+	type SessionExitReceiptFilter,
 	SessionIndex,
 	type SessionList,
 	sessionIndexStartupLockOptions,
@@ -1575,6 +1577,67 @@ function lifecycleTarget(operation: string, input: Record<string, unknown>): unk
 		default:
 			return { operation, root, sessionId: id };
 	}
+}
+
+function parseSessionExitReceiptFilter(
+	input: Record<string, unknown>,
+	requireIdentity: boolean,
+): SessionExitReceiptFilter | BrokerResponse {
+	const sessionId = input.sessionId;
+	if (typeof sessionId !== "string" || !isCanonicalSessionId(sessionId))
+		return error("invalid_input", "sessionId must be a canonical safe identifier");
+	const filter: SessionExitReceiptFilter = { sessionId };
+	const optionalString = (
+		field: "receiptId" | "hostIncarnation" | "processIncarnation" | "endpointIncarnation" | "stateRoot",
+	): string | undefined => {
+		const value = input[field];
+		if (value === undefined) return undefined;
+		if (typeof value !== "string" || value.length === 0 || value.length > 512 || /[\u0000-\u001f\u007f]/u.test(value))
+			throw new Error(`${field} must be a non-empty bounded string`);
+		return value;
+	};
+	try {
+		const receiptId = optionalString("receiptId");
+		if (receiptId !== undefined) filter.receiptId = receiptId;
+		const hostIncarnation = optionalString("hostIncarnation");
+		if (hostIncarnation !== undefined) filter.hostIncarnation = hostIncarnation;
+		const processIncarnation = optionalString("processIncarnation");
+		if (processIncarnation !== undefined) filter.processIncarnation = processIncarnation;
+		const endpointIncarnation = optionalString("endpointIncarnation");
+		if (endpointIncarnation !== undefined) filter.endpointIncarnation = endpointIncarnation;
+		const stateRoot = optionalString("stateRoot");
+		if (stateRoot !== undefined) filter.stateRoot = stateRoot;
+	} catch (failure) {
+		return error("invalid_input", failure instanceof Error ? failure.message : "invalid receipt filter");
+	}
+	if (input.endpointGeneration !== undefined) {
+		if (
+			typeof input.endpointGeneration !== "number" ||
+			!Number.isSafeInteger(input.endpointGeneration) ||
+			input.endpointGeneration < 0
+		)
+			return error("invalid_input", "endpointGeneration must be a non-negative safe integer");
+		filter.endpointGeneration = input.endpointGeneration;
+	}
+	if (input.pid !== undefined) {
+		if (typeof input.pid !== "number" || !Number.isSafeInteger(input.pid) || input.pid <= 0)
+			return error("invalid_input", "pid must be a positive safe integer");
+		filter.pid = input.pid;
+	}
+	if (
+		requireIdentity &&
+		filter.receiptId === undefined &&
+		filter.endpointGeneration === undefined &&
+		filter.hostIncarnation === undefined &&
+		filter.processIncarnation === undefined &&
+		filter.endpointIncarnation === undefined &&
+		filter.pid === undefined
+	)
+		return error(
+			"invalid_input",
+			"Acknowledging an exit receipt requires receiptId or an exact session identity field",
+		);
+	return filter;
 }
 
 function closeTargetAuthority(input: Record<string, unknown>): {
@@ -5494,6 +5557,55 @@ export class Broker {
 			request.kind === "signal" ? request.signal : null,
 		);
 	}
+	async #exitReceipt(input: Record<string, unknown>): Promise<BrokerResponse> {
+		const filter = parseSessionExitReceiptFilter(input, false);
+		if (isBrokerResponse(filter)) return filter;
+		let receipts = await this.index.listExitReceipts(filter);
+		if (receipts.length === 0 && filter.receiptId === undefined) {
+			// A dead host may have died while the broker was down. Prove that exact
+			// process exit now instead of waiting for the periodic dead-registration
+			// sweep, so the receipt settles a held turn immediately after restart.
+			await this.index.refresh();
+			const dead = this.index.listSessionIdentities().filter(session => {
+				if (session.sessionId !== filter.sessionId || session.terminal || session.terminalUncertain) return false;
+				if (filter.endpointGeneration !== undefined && session.endpointGeneration !== filter.endpointGeneration)
+					return false;
+				if (filter.pid !== undefined && session.pid !== filter.pid) return false;
+				const incarnation = session.hostIncarnation ?? session.processIncarnation;
+				if (
+					filter.hostIncarnation !== undefined &&
+					incarnation !== filter.hostIncarnation &&
+					session.processIncarnation !== filter.hostIncarnation
+				)
+					return false;
+				if (
+					filter.processIncarnation !== undefined &&
+					session.processIncarnation !== filter.processIncarnation &&
+					incarnation !== filter.processIncarnation
+				)
+					return false;
+				if (
+					filter.endpointIncarnation !== undefined &&
+					endpointIncarnation(session, session.sessionId) !== filter.endpointIncarnation
+				)
+					return false;
+				if (
+					filter.stateRoot !== undefined &&
+					resolveEquivalentPath(session.locator.stateRoot) !== resolveEquivalentPath(filter.stateRoot)
+				)
+					return false;
+				return observeProcess(session.pid, incarnation, pid => processIncarnationForBroker(this, pid)) === "exited";
+			});
+			for (const session of dead) await this.index.unregisterIfCurrent(session, "process_exited");
+			if (dead.length > 0) receipts = await this.index.listExitReceipts(filter);
+		}
+		return { ok: true, result: { receipt: receipts[0] ?? null } };
+	}
+	async #acknowledgeExitReceipt(input: Record<string, unknown>): Promise<BrokerResponse> {
+		const filter = parseSessionExitReceiptFilter(input, true);
+		if (isBrokerResponse(filter)) return filter;
+		return { ok: true, result: { acknowledged: await this.index.acknowledgeExitReceipt(filter) } };
+	}
 	async #endpoint(input: Record<string, unknown>): Promise<BrokerResponse> {
 		const sessionId = input.sessionId;
 		if (typeof sessionId !== "string" || !isCanonicalSessionId(sessionId))
@@ -6052,6 +6164,8 @@ export class Broker {
 			if (this.#spawnAuthority?.claims().some(claim => claim.childId === input.sessionId))
 				return error("close_refused", "Spawn-owned hosts do not support idle release.");
 		}
+		if (operation === "session.exit_receipt") return this.#exitReceipt(input);
+		if (operation === "session.acknowledge_exit_receipt") return this.#acknowledgeExitReceipt(input);
 		const fingerprint = lifecycleFingerprint(operation, input);
 		if (operation === "session.list") {
 			if (input.cursor === undefined) await this.index.refresh();
