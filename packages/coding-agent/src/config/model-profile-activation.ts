@@ -423,14 +423,86 @@ export function resolveMaterializedDefaultSelector(
 	return profileDefault ?? globalDefault;
 }
 
-function modelRolesForMaterialization(
-	options: Pick<MaterializeModelProfileAssignmentOptions, "session" | "settings">,
-): Record<string, ModelSelectorValue> {
-	const modelRoles = { ...options.settings.get("modelRoles") };
-	const defaultChain = options.session.getConfiguredModelChainState?.("default");
-	if (defaultChain?.origin !== "startup-override" || !defaultChain.entries[0]) return modelRoles;
+function asRoleRecord(value: unknown): Record<string, ModelSelectorValue> {
+	return value && typeof value === "object" && !Array.isArray(value)
+		? { ...(value as Record<string, ModelSelectorValue>) }
+		: {};
+}
 
-	// The merged runtime roles can still contain the CLI model; materialize the
+function rawRoleRecord(
+	current: Readonly<Record<string, unknown>>,
+	path: "modelRoles" | "task.agentModelOverrides",
+): Record<string, ModelSelectorValue> {
+	if (current[path] !== undefined) return asRoleRecord(current[path]);
+	let value: unknown = current;
+	for (const segment of path.split(".")) {
+		if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+		value = (value as Record<string, unknown>)[segment];
+	}
+	return asRoleRecord(value);
+}
+
+/**
+ * Read the runtime overrides a profile activation owns. Project layers and
+ * runtime keys unrelated to the profile stay out of durable materialization.
+ */
+function profileOwnedRuntimeRoles(options: Pick<MaterializeModelProfileAssignmentOptions, "session" | "settings">): {
+	modelRoles: Record<string, ModelSelectorValue>;
+	agentModelOverrides: Record<string, ModelSelectorValue>;
+} {
+	const runtimeModelRoles = asRoleRecord(options.settings.getOverride("modelRoles"));
+	const runtimeAgentOverrides = asRoleRecord(options.settings.getOverride("task.agentModelOverrides"));
+	const installed = options.session.getProfileInstalledOverrideState?.();
+	// Sessions without installed-key tracking (older/test doubles) treat their
+	// runtime role map as profile-owned; project settings never enter it.
+	if (!installed) return { modelRoles: runtimeModelRoles, agentModelOverrides: runtimeAgentOverrides };
+	const pickOwned = (
+		runtime: Record<string, ModelSelectorValue>,
+		installedKeys: ReadonlyMap<string, ModelSelectorValue | undefined>,
+		installedValues: ReadonlyMap<string, ModelSelectorValue>,
+	): Record<string, ModelSelectorValue> => {
+		const owned: Record<string, ModelSelectorValue> = {};
+		for (const role of new Set([...installedKeys.keys(), ...installedValues.keys()])) {
+			if (Object.hasOwn(runtime, role)) owned[role] = runtime[role];
+			else {
+				const value = installedValues.get(role);
+				if (value !== undefined) owned[role] = value;
+			}
+		}
+		return owned;
+	};
+	return {
+		modelRoles: pickOwned(runtimeModelRoles, installed.modelRoles, installed.installedModelRoles),
+		agentModelOverrides: pickOwned(
+			runtimeAgentOverrides,
+			installed.agentModelOverrides,
+			installed.installedAgentModelOverrides,
+		),
+	};
+}
+
+function materializationRoleBases(
+	options: Pick<MaterializeModelProfileAssignmentOptions, "session" | "settings">,
+	current?: Readonly<Record<string, unknown>>,
+): {
+	modelRoles: Record<string, ModelSelectorValue>;
+	agentModelOverrides: Record<string, ModelSelectorValue>;
+} {
+	const globalModelRoles = current
+		? rawRoleRecord(current, "modelRoles")
+		: asRoleRecord(options.settings.getGlobal("modelRoles"));
+	const globalAgentModelOverrides = current
+		? rawRoleRecord(current, "task.agentModelOverrides")
+		: asRoleRecord(options.settings.getGlobal("task.agentModelOverrides"));
+	const owned = profileOwnedRuntimeRoles(options);
+	const modelRoles = { ...globalModelRoles, ...owned.modelRoles };
+	const agentModelOverrides = { ...globalAgentModelOverrides, ...owned.agentModelOverrides };
+	const defaultChain = options.session.getConfiguredModelChainState?.("default");
+	if (defaultChain?.origin !== "startup-override" || !defaultChain.entries[0]) {
+		return { modelRoles, agentModelOverrides };
+	}
+
+	// The runtime roles can still contain the CLI model; materialize the
 	// profile's default instead. Profile-derived defaults require an activated
 	// profile: a persisted profile that failed activation contributes nothing.
 	const activeProfile = options.session.getActivatedModelProfile?.();
@@ -441,14 +513,14 @@ function modelRolesForMaterialization(
 		configuredDefault = resolveMaterializedDefaultSelector(
 			activatedDefaultChain,
 			profile ? resolveProfileBindings(profile).defaultSelector : undefined,
-			options.settings.getGlobal("modelRoles")?.default,
+			globalModelRoles.default,
 		);
 	} else {
-		configuredDefault = options.settings.getGlobal("modelRoles")?.default;
+		configuredDefault = globalModelRoles.default;
 	}
 	if (configuredDefault === undefined) delete modelRoles.default;
 	else modelRoles.default = configuredDefault;
-	return modelRoles;
+	return { modelRoles, agentModelOverrides };
 }
 
 function materializeConfiguredDefaultChain(
@@ -687,10 +759,13 @@ export function getModelProfileAssignmentMaterializationPatches(
 		/** Omit to materialize the configured roles without replacing any selection. */
 		selector?: string;
 		assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>;
+		/** Durable transaction snapshot; rebuilds maps without merged project/runtime layers. */
+		current?: Readonly<Record<string, unknown>>;
 	},
 ): SettingsAtomicPatch[] {
-	const nextModelRoles = modelRolesForMaterialization(options);
-	const nextAgentModelOverrides = { ...options.settings.get("task.agentModelOverrides") };
+	const bases = materializationRoleBases(options, options.current);
+	const nextModelRoles = bases.modelRoles;
+	const nextAgentModelOverrides = bases.agentModelOverrides;
 	if (options.selector !== undefined) {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[options.role];
 		if (options.role === "default") nextModelRoles.default = options.selector;
@@ -727,8 +802,9 @@ export async function materializeActiveModelProfileAssignment(
 ): Promise<boolean> {
 	if (!resolveMaterializationProfile(options, options.role === "default")) return false;
 
-	const nextModelRoles = modelRolesForMaterialization(options);
-	const nextAgentModelOverrides = { ...options.settings.get("task.agentModelOverrides") };
+	const bases = materializationRoleBases(options);
+	const nextModelRoles = bases.modelRoles;
+	const nextAgentModelOverrides = bases.agentModelOverrides;
 	const target = GJC_MODEL_ASSIGNMENT_TARGETS[options.role];
 
 	if (options.role === "default") {
@@ -761,8 +837,9 @@ export async function materializeActiveModelProfileAssignments(
 	if (!resolveMaterializationProfile(options, includesDefault)) return false;
 	if (materializedAssignments.length === 0) return true;
 
-	const nextModelRoles = modelRolesForMaterialization(options);
-	const nextAgentModelOverrides = { ...options.settings.get("task.agentModelOverrides") };
+	const bases = materializationRoleBases(options);
+	const nextModelRoles = bases.modelRoles;
+	const nextAgentModelOverrides = bases.agentModelOverrides;
 
 	if (!includesDefault && !nextModelRoles.default) {
 		const defaultChain = materializeConfiguredDefaultChain(options.session);

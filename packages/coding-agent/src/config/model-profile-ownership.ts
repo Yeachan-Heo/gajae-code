@@ -235,18 +235,28 @@ export function nextDurableModelProfileOwnership(
 	return { schemaVersion: 1, version: current.version + 1, marker };
 }
 
+export type DurableModelProfileOwnershipExtraPatches =
+	| readonly SettingsAtomicPatch[]
+	| ((
+			current: Readonly<Record<string, unknown>>,
+	  ) => readonly SettingsAtomicPatch[] | Promise<readonly SettingsAtomicPatch[]>);
+
+function assertOwnershipExtraPatchPaths(patches: readonly SettingsAtomicPatch[]): void {
+	if (patches.some(patch => OWNERSHIP_PROJECTION_PATHS.has(patch.path))) {
+		throw new Error("Durable ownership extra patches cannot target modelProfile.ownership or modelProfile.default.");
+	}
+}
+
 export async function commitDurableModelProfileOwnershipWithResult(
 	settings: DurableModelProfileOwnershipStore,
 	marker: ModelProfileOwnershipMarker,
-	extraPatches: readonly SettingsAtomicPatch[] = [],
+	extraPatches: DurableModelProfileOwnershipExtraPatches = [],
 	validateCurrent?: () => Promise<void> | void,
 	observedOwnership?: DurableModelProfileOwnership,
 ): Promise<DurableModelProfileOwnershipCommit> {
 	const requestedMarker = validateModelProfileOwnershipMarker(marker);
 	if (!requestedMarker) throw new InvalidModelProfileOwnershipError();
-	if (extraPatches.some(patch => OWNERSHIP_PROJECTION_PATHS.has(patch.path))) {
-		throw new Error("Durable ownership extra patches cannot target modelProfile.ownership or modelProfile.default.");
-	}
+	if (typeof extraPatches !== "function") assertOwnershipExtraPatchPaths(extraPatches);
 	const expected = observedOwnership ?? readDurableModelProfileOwnership(settings);
 	let result = expected;
 	let wrote = false;
@@ -256,10 +266,12 @@ export async function commitDurableModelProfileOwnershipWithResult(
 			throw new ModelProfileOwnershipConflictError(expected.version, actual.version, actual.marker);
 		}
 		await validateCurrent?.();
+		const patches = typeof extraPatches === "function" ? await extraPatches(current) : extraPatches;
+		assertOwnershipExtraPatchPaths(patches);
 		if (
 			actual.version > 0 &&
 			markersEqual(actual.marker, requestedMarker) &&
-			extraPatchesAlreadyApplied(current, extraPatches)
+			extraPatchesAlreadyApplied(current, patches)
 		) {
 			result = actual;
 			return [];
@@ -271,7 +283,7 @@ export async function commitDurableModelProfileOwnershipWithResult(
 			requestedMarker.kind === "profile"
 				? { path: "modelProfile.default", op: "set", value: requestedMarker.profile }
 				: { path: "modelProfile.default", op: "unset" },
-			...extraPatches,
+			...patches,
 		];
 	});
 	return { ownership: result, wrote };
@@ -280,7 +292,7 @@ export async function commitDurableModelProfileOwnershipWithResult(
 export async function commitDurableModelProfileOwnership(
 	settings: DurableModelProfileOwnershipStore,
 	marker: ModelProfileOwnershipMarker,
-	extraPatches: readonly SettingsAtomicPatch[] = [],
+	extraPatches: DurableModelProfileOwnershipExtraPatches = [],
 	validateCurrent?: () => Promise<void> | void,
 	observedOwnership?: DurableModelProfileOwnership,
 ): Promise<DurableModelProfileOwnership> {

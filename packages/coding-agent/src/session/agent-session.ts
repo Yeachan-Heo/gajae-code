@@ -27020,6 +27020,7 @@ export class AgentSession {
 		selectorOverride?: string,
 		assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>,
 		preserveRoleConfiguration = false,
+		current?: Readonly<Record<string, unknown>>,
 	) {
 		const selector = selectorOverride ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
 		const activatedProfile = this.getActivatedModelProfile();
@@ -27036,6 +27037,7 @@ export class AgentSession {
 					? undefined
 					: formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel),
 				assignments,
+				...(current !== undefined ? { current } : {}),
 			});
 		}
 		const requested = new Map(assignments);
@@ -27052,8 +27054,32 @@ export class AgentSession {
 	#publishConcreteDefaultProfileState(materialized: boolean): void {
 		this.settings.clearOverride("modelProfile.default");
 		if (materialized) {
-			this.settings.override("modelRoles", this.settings.getGlobal("modelRoles") ?? {});
-			this.settings.override("task.agentModelOverrides", this.settings.getGlobal("task.agentModelOverrides") ?? {});
+			// Materialized profile bindings now live in durable global config. Drop only
+			// those runtime keys so unrelated runtime role layers remain intact.
+			const installed = this.getProfileInstalledOverrideState();
+			const consumeRuntimeRoles = (
+				path: "modelRoles" | "task.agentModelOverrides",
+				installedRoles: ReadonlySet<string>,
+				clearDefault: boolean,
+			) => {
+				const overrides = this.settings.getOverride(path);
+				if (!overrides) return;
+				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
+				for (const role of installedRoles) delete remaining[role];
+				if (clearDefault) delete remaining.default;
+				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
+				else this.settings.clearOverride(path);
+			};
+			consumeRuntimeRoles(
+				"modelRoles",
+				new Set([...installed.modelRoles.keys(), ...installed.installedModelRoles.keys()]),
+				true,
+			);
+			consumeRuntimeRoles(
+				"task.agentModelOverrides",
+				new Set([...installed.agentModelOverrides.keys(), ...installed.installedAgentModelOverrides.keys()]),
+				false,
+			);
 			this.clearProfileInstalledOverrides();
 		}
 		this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
@@ -28036,13 +28062,16 @@ export class AgentSession {
 					if (this.sessionId !== expectedSessionId) {
 						throw new Error("Session changed while selecting model");
 					}
-					const patches = this.#concreteDefaultModelSelectionPatches(
-						model,
-						effectiveLevel,
-						options?.selectionIntent?.selector,
-						requestedAssignments,
-						options?.roleCycle !== undefined,
-					);
+					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
+						this.#concreteDefaultModelSelectionPatches(
+							model,
+							effectiveLevel,
+							options?.selectionIntent?.selector,
+							requestedAssignments,
+							options?.roleCycle !== undefined,
+							current,
+						);
+					const patches = buildSelectionPatches();
 					const materializedRolesPatch = patches.find(patch => patch.path === "modelRoles");
 					const materializedRoles =
 						materializedRolesPatch?.op === "set"
@@ -28087,11 +28116,14 @@ export class AgentSession {
 					};
 					try {
 						if (observedAtRequest.marker.kind === "profile" || materialized) {
+							// Rebase materialized role maps on the transaction's durable values so a
+							// concurrent role-only write during session staging is not overwritten.
+							const extraPatches = materialized ? buildSelectionPatches : patches;
 							durableCommit = (
 								await commitDurableModelProfileOwnershipWithResult(
 									this.settings,
 									{ kind: "cleared" },
-									patches,
+									extraPatches,
 									assertCurrent,
 									observedAtRequest,
 								)
@@ -28158,7 +28190,7 @@ export class AgentSession {
 									if (role === "default") continue;
 									const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 									this.settings.override(target.settingsPath, {
-										...this.settings.get(target.settingsPath),
+										...(this.settings.getOverride(target.settingsPath) ?? {}),
 										[role]: selector,
 									});
 									this.markProfileRoleOverrideManual(target.settingsPath, role);

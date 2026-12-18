@@ -9,7 +9,11 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ConfigHotReloadCandidate } from "../src/config/config-hot-reload";
-import { activateModelProfile, materializeActiveModelProfileAssignments } from "../src/config/model-profile-activation";
+import {
+	activateModelProfile,
+	commitModelAssignments,
+	materializeActiveModelProfileAssignments,
+} from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { CommandController } from "../src/modes/controllers/command-controller";
@@ -100,12 +104,19 @@ function modelsConfig(profileDefault: readonly string[]): string {
 	});
 }
 
-async function fixture(options?: { durableDefaultProfile?: string }): Promise<Fixture> {
+async function fixture(options?: {
+	durableDefaultProfile?: string;
+	projectSettings?: Record<string, unknown>;
+}): Promise<Fixture> {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-root-control-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
 	const agentDir = path.join(root, "agent");
 	await fs.mkdir(cwd, { recursive: true });
+	if (options?.projectSettings) {
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify(options.projectSettings));
+	}
 	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
 	await Bun.write(
 		path.join(agentDir, "config.yml"),
@@ -436,6 +447,78 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			expect(f.settings.get("modelProfile.default")).toBeUndefined();
 		});
 	}
+
+	it("keeps project-scoped model roles out of global config on materialization", async () => {
+		const f = await fixture({
+			projectSettings: { modelRoles: { image: fallbackSelector } },
+		});
+		await activatePreset(f);
+		expect(f.settings.get("modelRoles").image).toBe(fallbackSelector);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.get("modelRoles")?.image).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+	});
+
+	it("preserves unrelated runtime role overrides in their layer on materialization", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		f.settings.override("modelRoles", {
+			...(f.settings.getOverride("modelRoles") ?? {}),
+			image: fallbackSelector,
+		});
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getOverride("modelRoles")?.image).toBe(fallbackSelector);
+		expect(f.settings.get("modelRoles")?.image).toBe(fallbackSelector);
+	});
+
+	it("keeps a concurrent role-only update committed while default selection is staging", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+		const stageEntered = Promise.withResolvers<void>();
+		const releaseStage = Promise.withResolvers<void>();
+		const originalStage = f.manager.stageDefaultModelSelection.bind(f.manager);
+		vi.spyOn(f.manager, "stageDefaultModelSelection").mockImplementation(async (...args) => {
+			stageEntered.resolve();
+			await releaseStage.promise;
+			return originalStage(...args);
+		});
+
+		const selection = f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+		await stageEntered.promise;
+		await commitModelAssignments(f.settings, new Map([["critic", selectedSelector]]));
+		releaseStage.resolve();
+		await selection;
+
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({
+			executor: fallbackSelector,
+			critic: selectedSelector,
+		});
+	});
 });
 
 describe("#7824 configuration reload that changes the active profile in a root TUI session", () => {
