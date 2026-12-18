@@ -396,6 +396,31 @@ const tupleKey = (event: SessionIndexEvent) =>
 	`${event.sessionId}\u0000${event.endpointGeneration}\u0000${event.locator.stateRoot}`;
 /** Composite identity (C1): (sessionId, generation, process incarnation, stateRoot). */
 const effectiveIncarnation = (event: SessionIndexEvent) => event.hostIncarnation ?? event.processIncarnation;
+
+type RegistrationAuthorityFields = Pick<
+	SessionIndexEvent,
+	| "sessionId"
+	| "endpointGeneration"
+	| "pid"
+	| "processIncarnation"
+	| "hostIncarnation"
+	| "lifecycleRequestId"
+	| "endpointMtimeMs"
+	| "endpointFileId"
+>;
+
+/** True when a broker-authored event belongs to the exact host registration it follows. */
+function sameRegistrationAuthority(left: RegistrationAuthorityFields, right: RegistrationAuthorityFields): boolean {
+	return (
+		left.sessionId === right.sessionId &&
+		left.endpointGeneration === right.endpointGeneration &&
+		left.pid === right.pid &&
+		(left.hostIncarnation ?? left.processIncarnation) === (right.hostIncarnation ?? right.processIncarnation) &&
+		left.lifecycleRequestId === right.lifecycleRequestId &&
+		left.endpointMtimeMs === right.endpointMtimeMs &&
+		left.endpointFileId === right.endpointFileId
+	);
+}
 const identityKey = (event: SessionIndexEvent) => `${tupleKey(event)}\u0000${effectiveIncarnation(event) ?? ""}`;
 
 function hasSessionLocatorV2(event: SessionIndexEvent): boolean {
@@ -2062,18 +2087,37 @@ export class SessionIndex {
 					);
 				}
 				// A delayed consent change must never revive an unregistered or replaced host.
+				// A broker-recorded cwd reconciliation for the same authority is not a
+				// replacement, so consent may update the original registration and must
+				// retain the reconciled locator.
+				let reconciledLocator: SessionLocatorV2 | undefined;
 				if (expectedRegistrationSeq !== undefined) {
-					const latest = this.#events.findLast(
+					const stateRoot = path.resolve(input.locator.stateRoot);
+					const registration = this.#events.findLast(
 						event =>
+							event.type === "host_registered" &&
 							event.sessionId === input.sessionId &&
-							event.type !== "host_heartbeat" &&
-							path.resolve(event.locator.stateRoot) === path.resolve(input.locator.stateRoot),
+							event.indexSeq === expectedRegistrationSeq &&
+							path.resolve(event.locator.stateRoot) === stateRoot,
 					);
-					if (latest?.type !== "host_registered" || latest.indexSeq !== expectedRegistrationSeq)
+					if (!registration || !sameRegistrationAuthority(input, registration))
 						throw new Error("Session registration changed before notification consent was published");
+					for (const event of this.#events) {
+						if (
+							event.sessionId !== input.sessionId ||
+							event.indexSeq <= expectedRegistrationSeq ||
+							event.type === "host_heartbeat" ||
+							path.resolve(event.locator.stateRoot) !== stateRoot
+						)
+							continue;
+						if (event.type !== "record_reconciled" || !sameRegistrationAuthority(event, registration))
+							throw new Error("Session registration changed before notification consent was published");
+						reconciledLocator = event.locator;
+					}
 				}
 				const unsigned: Omit<SessionIndexEvent, "checksum"> = {
 					...input,
+					...(reconciledLocator ? { locator: reconciledLocator } : {}),
 					version: SESSION_INDEX_EVENT_VERSION,
 					indexSeq: this.indexSeq + 1,
 					ts: input.ts ?? Date.now(),

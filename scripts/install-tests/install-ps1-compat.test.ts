@@ -66,10 +66,14 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 	test("retires daemons before publishing a verified binary and runs full recovery after", async () => {
 		const installer = await Bun.file(installPs1Path).text();
 		const publishIndex = installer.indexOf("Publish-Binary -SourcePath $DownloadTmp");
-		const retirementIndex = installer.indexOf("Invoke-PrePublishRetirement -ExePath $DownloadTmp");
+		const retirementIndex = installer.indexOf(
+			"Invoke-PrePublishRetirementWithRecovery -ExePath $DownloadTmp",
+		);
 		const recoveryIndex = installer.indexOf("Invoke-PostInstallRecovery -ExePath $OutPath");
 		expect(installer).toContain("update update-recovery");
 		expect(installer).toContain("retire-only");
+		expect(installer).toContain("function Invoke-PrePublishRetirementWithRecovery");
+		expect(installer).toContain("Invoke-PostInstallRecovery -ExePath $InstalledPath");
 		expect(publishIndex).toBeGreaterThan(-1);
 		expect(retirementIndex).toBeGreaterThan(-1);
 		expect(retirementIndex).toBeLessThan(publishIndex);

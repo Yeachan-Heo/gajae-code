@@ -2667,6 +2667,93 @@ describe("SDK session index", () => {
 			expect(afterRotation.indexSeq).toBe(heartbeat.indexSeq + 1);
 		});
 	}
+	it("allows consent updates after a same-authority reconciled registration and preserves its locator", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-reconciled-consent-"));
+		try {
+			const index = await new SessionIndex(dir).open();
+			const stateRoot = path.join(dir, ".gjc", "state");
+			const reconciledLocator = {
+				cwd: path.join(dir, "canonical"),
+				worktreeRoot: null,
+				stateRoot,
+			};
+			const registration = await index.append({
+				...event("reconciled-consent"),
+				locator: { cwd: path.join(dir, "registered"), worktreeRoot: null, stateRoot },
+				endpointMtimeMs: 1234,
+				lifecycleRequestId: "reconciled-consent-request",
+				notificationsOptOut: true,
+			});
+			await index.append({
+				type: "record_reconciled",
+				sessionId: registration.sessionId,
+				locator: reconciledLocator,
+				endpointGeneration: registration.endpointGeneration,
+				pid: registration.pid,
+				...(registration.processIncarnation === undefined
+					? {}
+					: { processIncarnation: registration.processIncarnation }),
+				...(registration.hostIncarnation === undefined ? {} : { hostIncarnation: registration.hostIncarnation }),
+				...(registration.lifecycleRequestId === undefined
+					? {}
+					: { lifecycleRequestId: registration.lifecycleRequestId }),
+				endpointMtimeMs: registration.endpointMtimeMs,
+				...(registration.endpointFileId === undefined ? {} : { endpointFileId: registration.endpointFileId }),
+			});
+			const { checksum: _checksum, indexSeq: _indexSeq, version: _version, ts: _ts, ...host } = registration;
+			const updated = await index.append({ ...host, notificationsOptOut: false }, registration.indexSeq);
+			expect(updated.notificationsOptOut).toBe(false);
+			expect(updated.locator).toEqual(reconciledLocator);
+			expect(index.listSessions().sessions.find(row => row.sessionId === registration.sessionId)).toMatchObject({
+				notificationsOptOut: false,
+				locator: reconciledLocator,
+			});
+
+			// Terminal events still supersede the registration and reject delayed consent.
+			await index.append({
+				type: "host_unregistered",
+				sessionId: registration.sessionId,
+				locator: reconciledLocator,
+				endpointGeneration: registration.endpointGeneration,
+				pid: registration.pid,
+			});
+			const {
+				checksum: _updatedChecksum,
+				indexSeq: _updatedIndexSeq,
+				version: _updatedVersion,
+				ts: _updatedTs,
+				...updatedHost
+			} = updated;
+			await expect(index.append({ ...updatedHost, notificationsOptOut: true }, updated.indexSeq)).rejects.toThrow(
+				"Session registration changed before notification consent was published",
+			);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+	it("rejects consent updates after a reconciliation from another authority", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-reconciled-authority-"));
+		try {
+			const index = await new SessionIndex(dir).open();
+			const stateRoot = path.join(dir, ".gjc", "state");
+			const locator = { cwd: dir, worktreeRoot: null, stateRoot };
+			const registration = await index.append({ ...event("reconciled-authority"), locator });
+			await index.append({
+				type: "record_reconciled",
+				sessionId: registration.sessionId,
+				locator: { ...locator, cwd: path.join(dir, "canonical") },
+				endpointGeneration: registration.endpointGeneration + 1,
+				pid: registration.pid,
+				...(registration.hostIncarnation === undefined ? {} : { hostIncarnation: registration.hostIncarnation }),
+			});
+			const { checksum: _checksum, indexSeq: _indexSeq, version: _version, ts: _ts, ...host } = registration;
+			await expect(index.append({ ...host, notificationsOptOut: true }, registration.indexSeq)).rejects.toThrow(
+				"Session registration changed before notification consent was published",
+			);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 	it("canonicalizes cwd and reports null worktree root outside Git", async () => {
 		const real = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-canonical-"));
 		const link = `${real}-link`;

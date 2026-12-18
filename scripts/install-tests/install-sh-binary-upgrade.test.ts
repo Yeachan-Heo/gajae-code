@@ -675,11 +675,13 @@ exec "${realMv}" "$@"
 		expect(recoveryIndex).toBeGreaterThan(retirementIndex);
 	});
 
-	test("a failed pre-publish daemon retirement fails closed before publishing the binary", async () => {
+	test("a failed pre-publish daemon retirement fails closed and recovers the existing runtime", async () => {
 		const existingPath = path.join(sandbox.installDir, "gjc");
-		fs.writeFileSync(existingPath, EXISTING_BINARY);
+		const existing = fakeGjcScript({ version: "0.8.1", logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
 		fs.chmodSync(existingPath, 0o755);
-		const payload = fakeGjcScript({ version: VERSION, retireFails: true });
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION, retireFails: true, logPrefix: "new:" });
 		writeCurlShim(sandbox.shimDir, {
 			assets: {
 				[hostBinaryName()]: payload,
@@ -687,10 +689,13 @@ exec "${realMv}" "$@"
 			},
 		});
 
-		const result = await runInstaller(["--binary"]);
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
-		expect(fs.readFileSync(existingPath, "utf8")).toBe(EXISTING_BINARY);
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:update update-recovery --retire-only");
+		expect(calls).toContain("old:update update-recovery");
 	});
 
 	test("a failed post-install daemon recovery reports failure after verified replacement", async () => {

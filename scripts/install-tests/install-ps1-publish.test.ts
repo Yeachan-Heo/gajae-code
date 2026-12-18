@@ -272,4 +272,22 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		expect(result.stdout).toContain("ERROR: Verification failed");
 		expect(await fs.readdir(installDir)).toEqual([]);
 	}, 60_000);
+
+	test("a failed pre-publish retirement recovers the existing runtime", async () => {
+		const installDir = await makeDir();
+		const installedPath = path.join(installDir, "gjc.exe");
+		await Bun.write(installedPath, "old-binary");
+		const recoveryLog = path.join(installDir, "recovery.log");
+		const script = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PrePublishRetirementWithRecovery' }, $true)",
+			"Invoke-Expression $fn.Extent.Text",
+			"function Invoke-PrePublishRetirement { param($ExePath) throw 'Pre-publish daemon retirement failed after stopping telegram' }",
+			"function Invoke-PostInstallRecovery { param($ExePath, $ExpectedVersion, [switch]$RestoredPrevious) Add-Content -LiteralPath $env:GJC_TEST_RECOVERY_LOG -Value \"$ExePath|$ExpectedVersion|$RestoredPrevious\" }",
+			`try { Invoke-PrePublishRetirementWithRecovery -ExePath 'C:\\fake\\candidate.exe' -InstalledPath '${installedPath}' -ExpectedVersion '9.9.9'; 'OK' } catch { 'ERROR: ' + $_.Exception.Message }`,
+		].join("\n");
+		const result = await runPowershell(script, { GJC_TEST_RECOVERY_LOG: recoveryLog });
+		expect(result.stdout).toContain("ERROR: Pre-publish daemon retirement failed after stopping telegram");
+		expect((await Bun.file(recoveryLog).text()).trim()).toBe(`${installedPath}|9.9.9|True`);
+	}, 60_000);
 });

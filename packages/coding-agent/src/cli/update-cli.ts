@@ -1762,8 +1762,10 @@ export async function runBinaryUpdateFlow(
 		await flow.download(url, tempPath);
 		await flow.fsync(tempPath);
 
-		await flow.beforeReplace?.(tempPath);
+		// Retirement may stop providers sequentially before failing, so treat it as
+		// side-effecting before awaiting it and allow rollback recovery.
 		servicesRetired = flow.beforeReplace !== undefined;
+		await flow.beforeReplace?.(tempPath);
 		verification = await flow.replace({
 			targetPath,
 			tempPath,

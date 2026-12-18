@@ -903,6 +903,9 @@ install_binary() {
     # attached to a resumed opted-out session. Retirement only: the verified
     # installed binary runs full recovery only after verification succeeds.
     if ! run_pre_publish_retirement "$DOWNLOAD_TMP"; then
+        if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
+            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed for the existing install at ${DEST_PATH}. Existing install was not changed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+        fi
         die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
     fi
 

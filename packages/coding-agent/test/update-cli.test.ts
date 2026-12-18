@@ -2125,7 +2125,8 @@ describe("update-cli managed notification recovery", () => {
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		const priorExitCode = process.exitCode;
 		process.exitCode = 0;
-		let recoveryCalls = 0;
+		const recoveryPaths: string[] = [];
+		const retirementSteps: string[] = [];
 		try {
 			await expect(
 				runUpdateCommand(
@@ -2139,10 +2140,11 @@ describe("update-cli managed notification recovery", () => {
 						}),
 						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
 						runPreReplaceRetirement: async () => {
+							retirementSteps.push("stopped:telegram");
 							throw new Error("daemon retirement blocked");
 						},
-						runPostUpdateRecovery: async () => {
-							recoveryCalls += 1;
+						runPostUpdateRecovery: async runtimePath => {
+							recoveryPaths.push(runtimePath);
 						},
 						refreshInstalledDefaultSkills: async () => {},
 						recordTelemetryEvent: () => {},
@@ -2153,7 +2155,8 @@ describe("update-cli managed notification recovery", () => {
 				),
 			).rejects.toThrow("exit called");
 			expect(errorSpy.mock.calls.flat().join("\n")).toContain("daemon retirement blocked");
-			expect(recoveryCalls).toBe(0);
+			expect(retirementSteps).toEqual(["stopped:telegram"]);
+			expect(recoveryPaths).toEqual([targetPath]);
 		} finally {
 			fetchSpy.mockRestore();
 			logSpy.mockRestore();

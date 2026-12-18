@@ -627,6 +627,27 @@ function Invoke-PrePublishRetirement {
     }
 }
 
+function Invoke-PrePublishRetirementWithRecovery {
+    param(
+        [string]$ExePath,
+        [string]$InstalledPath,
+        [string]$ExpectedVersion
+    )
+    try {
+        Invoke-PrePublishRetirement -ExePath $ExePath
+    } catch {
+        $retirementError = $_.Exception.Message
+        if (Test-Path -LiteralPath $InstalledPath) {
+            try {
+                Invoke-PostInstallRecovery -ExePath $InstalledPath -ExpectedVersion $ExpectedVersion -RestoredPrevious
+            } catch {
+                throw "Pre-publish daemon retirement failed ($retirementError), and post-update daemon recovery failed for the existing install at $InstalledPath ($($_.Exception.Message)). Existing install was not changed."
+            }
+        }
+        throw $retirementError
+    }
+}
+
 function Restore-PreviousBinary {
     param(
         [string]$BackupPath,
@@ -956,7 +977,7 @@ function Install-Binary {
         # binary so interruption after publication cannot leave a stale daemon
         # attached to a resumed opted-out session. Retirement only: the verified
         # installed binary runs full recovery only after verification succeeds.
-        Invoke-PrePublishRetirement -ExePath $DownloadTmp
+        Invoke-PrePublishRetirementWithRecovery -ExePath $DownloadTmp -InstalledPath $OutPath -ExpectedVersion $ExpectedVersion
 
         Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion -RecoverRestoredRuntime { param($RestoredPath) Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious }
         Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion

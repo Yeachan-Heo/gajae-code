@@ -5192,7 +5192,7 @@ export function createNotificationsExtension(
 		// Registration opt-out is also the host-side delivery fence: legacy notification
 		// adapters (which do not advertise NOTIFICATION_ROUTER_CAPABILITY) must be
 		// blocked from replay and live delivery while this host is opted out.
-		const notificationsOptOut = hardOptOut || (needsConsent && !notificationsEnabledForSession);
+		const notificationsOptOut = hardOptOut || !notificationsEnabledForSession;
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
 		const lifecycleRequired = lifecycleStartupCapability !== undefined;
@@ -10219,7 +10219,7 @@ export function createNotificationsExtension(
 					});
 					throwIfLifecycleStopped();
 					initializedRuntime.brokerRegistrationActive = true;
-					if (needsConsent && !hardOptOut) {
+					if (!hardOptOut) {
 						initializedRuntime.setDaemonConsent = async consent => {
 							const expected = registration;
 							const optOut = !consent;

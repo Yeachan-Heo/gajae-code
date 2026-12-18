@@ -373,7 +373,7 @@ export class NotificationSessionController {
 			if (nonTelegramEffective) this.#blockedRuntimeSessions.delete(binding.sessionId);
 			const status = this.#status(binding, cfg, runtime);
 			if (runtime?.setDaemonConsent && isCurrentTranscript(binding)) {
-				const consent = this.#manualOptInSessions.has(consentKey(binding));
+				const consent = status.genericSessionEnabled;
 				try {
 					await runtime.setDaemonConsent(binding, consent);
 				} catch (error) {
