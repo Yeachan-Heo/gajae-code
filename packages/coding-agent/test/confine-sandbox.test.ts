@@ -187,6 +187,32 @@ describe("--confine shell sandbox", () => {
 			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
+	it("refuses a root where a file under .gjc or a bunfig.toml has another name inside it", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-control-alias-"));
+		try {
+			await fs.mkdir(path.join(root, ".gjc", "state", "sdk"), { recursive: true });
+			await fs.mkdir(path.join(root, "sub", ".GJC"), { recursive: true });
+			for (const file of [".gjc/config.yml", ".gjc/state/sdk/s.json", "sub/.GJC/a.json", "bunfig.toml"])
+				await fs.writeFile(path.join(root, file), "x");
+			// Two names, both under .gjc: the profile denies writes to each.
+			await fs.link(path.join(root, ".gjc", "config.yml"), path.join(root, ".gjc", "config-copy.yml"));
+			expect(confinedShellHardLinkRefusal(root)).toBeUndefined();
+
+			await fs.link(path.join(root, ".gjc", "state", "sdk", "s.json"), path.join(root, "token-alias"));
+			const token = confinedShellHardLinkRefusal(root);
+			expect(token).toContain("another name inside the root");
+			expect(token).toContain(path.join(".gjc", "state", "sdk", "s.json"));
+
+			await fs.link(path.join(root, "sub", ".GJC", "a.json"), path.join(root, "sub", "a-alias.json"));
+			await fs.link(path.join(root, "bunfig.toml"), path.join(root, "bun-alias"));
+			const all = confinedShellHardLinkRefusal(root);
+			expect(all).toContain("3 files under");
+			expect(all).toContain("bunfig.toml");
+			expect(all).toContain(path.join("sub", ".GJC", "a.json"));
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
 	it.skipIf(process.platform !== "darwin")(
 		"refuses to launch a sandboxed shell over an outside hard-link alias",
 		async () => {

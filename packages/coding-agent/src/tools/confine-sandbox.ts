@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { confinedSandboxKill } from "@gajae-code/natives";
 import { logger, postmortem } from "@gajae-code/utils";
-import { WorkspaceConfinement } from "./workspace-confine";
+import { isBunConfigPath, isGjcControlPath, WorkspaceConfinement } from "./workspace-confine";
 
 const UNSAFE_PROFILE_PATH = /[\u0000-\u001f"()#]/;
 
@@ -545,15 +545,20 @@ const TRUSTED_ENV = "/usr/bin/env";
 const HARD_LINK_REFUSAL_PATHS = 5;
 
 /**
- * A Seatbelt profile checks pathnames, so an in-root hard link to a file outside the
- * root would let the sandboxed shell read or overwrite that file through the allowed
- * path. Walk the root and count the links that name each multiply linked inode: when
- * the in-root count is less than its link count, at least one alias lies outside the
- * root and the shell is refused. The walk runs before every command, so its cost grows
- * with the number of files beneath the root, and it uses an explicit stack, so a deep
- * tree cannot exhaust the call stack. The refusal names several offending files at
- * once, so a tree of linked files (a package store linked into the root, for one) can be
- * fixed in one pass.
+ * A Seatbelt profile checks pathnames, so a hard link gives the sandboxed shell a second,
+ * allowed name for a file the profile protects by name. Walk the root and count the
+ * links that name each multiply linked inode. When the in-root count is less than its
+ * link count, at least one alias lies outside the root, and the shell could read or
+ * overwrite that outside file. When any of its names lies under `.gjc` or is a
+ * `bunfig.toml` (folded as the volume folds names), every other name, inside the root
+ * too, would let the shell write the host's control state or Bun configuration, or read
+ * an SDK endpoint token, past the profile's denials. Either refuses the shell. The
+ * sandbox itself refuses to create such a link, so only one placed by the user or a host
+ * process is found here. The walk runs before every command, so its cost grows with the
+ * number of files beneath the root, and it uses an explicit stack, so a deep tree cannot
+ * exhaust the call stack. The refusal names several offending files at once, so a tree
+ * of linked files (a package store linked into the root, for one) can be fixed in one
+ * pass.
  */
 export function confinedShellHardLinkRefusal(root: string): string | undefined {
 	let realRoot: string;
@@ -562,7 +567,10 @@ export function confinedShellHardLinkRefusal(root: string): string | undefined {
 	} catch (error) {
 		return `Confined shell refused: cannot inspect the confined root ${root} for hard links: ${error instanceof Error ? error.message : String(error)}`;
 	}
-	const linked = new Map<string, { count: bigint; nlink: bigint; path: string }>();
+	const linked = new Map<
+		string,
+		{ count: bigint; nlink: bigint; path: string; protectedPath?: string; unprotectedName: boolean }
+	>();
 	const pending = [realRoot];
 	for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
 		let entries: fs.Dirent[];
@@ -585,19 +593,53 @@ export function confinedShellHardLinkRefusal(root: string): string | undefined {
 			}
 			if (stat.nlink <= 1n) continue;
 			const key = `${stat.dev}:${stat.ino}`;
+			const relative = path.relative(realRoot, full);
+			const protectedPath = isGjcControlPath(relative) || isBunConfigPath(relative) ? full : undefined;
 			const record = linked.get(key);
-			if (record) record.count += 1n;
-			else linked.set(key, { count: 1n, nlink: stat.nlink, path: full });
+			if (record) {
+				record.count += 1n;
+				record.protectedPath ??= protectedPath;
+				record.unprotectedName ||= protectedPath === undefined;
+			} else
+				linked.set(key, {
+					count: 1n,
+					nlink: stat.nlink,
+					path: full,
+					protectedPath,
+					unprotectedName: protectedPath === undefined,
+				});
 		}
 	}
-	const outside = [...linked.values()].filter(record => record.count < record.nlink);
-	if (outside.length === 0) return undefined;
-	const named = outside
-		.slice(0, HARD_LINK_REFUSAL_PATHS)
-		.map(record => `${record.path} (${record.nlink} links, ${record.count} inside the root)`)
-		.join(", ");
-	const more = outside.length > HARD_LINK_REFUSAL_PATHS ? ` and ${outside.length - HARD_LINK_REFUSAL_PATHS} more` : "";
-	return `Confined shell refused: ${outside.length === 1 ? "a file is" : `${outside.length} files are`} hard-linked to a name outside the confined root ${root}: ${named}${more}. Replace those links with copies before running a confined shell command.`;
+	const records = [...linked.values()];
+	const outside = records.filter(record => record.count < record.nlink);
+	const aliased = records.filter(
+		record => record.count >= record.nlink && record.protectedPath !== undefined && record.unprotectedName,
+	);
+	if (outside.length === 0 && aliased.length === 0) return undefined;
+	const reasons: string[] = [];
+	if (outside.length > 0) {
+		const named = outside
+			.slice(0, HARD_LINK_REFUSAL_PATHS)
+			.map(record => `${record.path} (${record.nlink} links, ${record.count} inside the root)`)
+			.join(", ");
+		const more =
+			outside.length > HARD_LINK_REFUSAL_PATHS ? ` and ${outside.length - HARD_LINK_REFUSAL_PATHS} more` : "";
+		reasons.push(
+			`${outside.length === 1 ? "a file is" : `${outside.length} files are`} hard-linked to a name outside the confined root ${root}: ${named}${more}`,
+		);
+	}
+	if (aliased.length > 0) {
+		const named = aliased
+			.slice(0, HARD_LINK_REFUSAL_PATHS)
+			.map(record => `${record.protectedPath} (${record.nlink} links)`)
+			.join(", ");
+		const more =
+			aliased.length > HARD_LINK_REFUSAL_PATHS ? ` and ${aliased.length - HARD_LINK_REFUSAL_PATHS} more` : "";
+		reasons.push(
+			`${aliased.length === 1 ? "a file" : `${aliased.length} files`} under \`.gjc\` or named \`bunfig.toml\` ${aliased.length === 1 ? "has" : "have"} another name inside the root that the sandbox does not protect: ${named}${more}`,
+		);
+	}
+	return `Confined shell refused: ${reasons.join("; ")}. Replace those links with copies before running a confined shell command.`;
 }
 
 export function sandboxExecAvailable(): boolean {
