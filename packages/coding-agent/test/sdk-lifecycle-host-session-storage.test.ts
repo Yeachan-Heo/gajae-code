@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV } from "@gajae-code/utils/env";
 import { openLifecycleSessionManager } from "../src/commands/sdk";
 import {
 	deriveLifecycleDeadlines,
@@ -25,10 +26,12 @@ describe("lifecycle host with a host-supplied session store", () => {
 	let previousModule: string | undefined;
 	let previousSessionId: string | undefined;
 	let previousMarker: string | undefined;
+	let previousRejectedModule: string | undefined;
 
 	beforeEach(async () => {
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-host-store-"));
 		previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		previousRejectedModule = process.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV];
 		previousSessionId = process.env.GJC_SESSION_ID;
 		previousMarker = process.env.GJC_LIFECYCLE_REQUEST_ID;
 		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = moduleFile;
@@ -44,6 +47,7 @@ describe("lifecycle host with a host-supplied session store", () => {
 			else process.env[name] = value;
 		};
 		restore(HOST_SESSION_STORAGE_MODULE_ENV, previousModule);
+		restore(HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, previousRejectedModule);
 		restore("GJC_SESSION_ID", previousSessionId);
 		restore("GJC_LIFECYCLE_REQUEST_ID", previousMarker);
 		await fs.rm(root, { recursive: true, force: true });
@@ -129,6 +133,24 @@ describe("lifecycle host with a host-supplied session store", () => {
 		} finally {
 			await resumed.sessionManager.close();
 		}
+	});
+
+	it("refuses non-ephemeral creation when a configured module was scrubbed, without selecting file storage", async () => {
+		const agentDir = path.join(root, "agent");
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		process.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
+		await expect(openLifecycleSessionManager(request("session.create"), root, agentDir)).rejects.toThrow(
+			"rejected during project dotenv sanitization",
+		);
+		const onDisk = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
+		expect(onDisk).toEqual([]);
+		const ephemeral = await openLifecycleSessionManager(
+			request("session.create", { ephemeral: true }),
+			root,
+			agentDir,
+		);
+		expect(ephemeral.sessionManager).toBeDefined();
+		await ephemeral.sessionManager?.close();
 	});
 
 	it("refuses to resume when the host-store transcript changed after broker admission", async () => {

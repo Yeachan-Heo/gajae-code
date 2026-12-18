@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
+import { FileSessionReader, type SessionStorageReader } from "../src/sdk/session-readonly/storage";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -68,6 +69,35 @@ describe("readonly session metadata", () => {
 			before.size,
 			before.mtimeNs,
 		]);
+	});
+
+	it("applies trailing header patches for a custom store without optional range reads", async () => {
+		const file = path.join(await directory(), "no-range.jsonl");
+		const records = [
+			{
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "no-range-history",
+				cwd: "/original",
+				timestamp: "2026-01-02T03:04:05.000Z",
+				starredPatchVersion: 1,
+			},
+			{ type: "message", id: "large", message: { role: "assistant", content: "x".repeat(16_000) } },
+			{ type: "header_patch", patch: { cwd: "/moved", title: "Later title", starred: true } },
+		];
+		await Bun.write(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		const base = new FileSessionReader();
+		const store: SessionStorageReader = {
+			existsSync: value => base.existsSync(value),
+			readTextSync: value => base.readTextSync(value),
+			statSync: value => base.statSync(value),
+			exists: value => base.exists(value),
+			readText: value => base.readText(value),
+			readTextPrefix: (value, maxBytes) => base.readTextPrefix(value, maxBytes),
+		};
+		const rows = await readSessionMetadata([file], store);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ cwd: "/moved", title: "Later title", starred: true });
 	});
 
 	it("omits unreadable selected paths without creating their parent directory", async () => {

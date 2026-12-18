@@ -2124,6 +2124,11 @@ function brokerHostSessionStorageModule(): string | undefined {
 			"Host session storage module provenance is not trusted; refusing to launch a session host without it.",
 		);
 	}
+	if (resolution.kind === "rejected") {
+		throw new Error(
+			"Host session storage module configuration was rejected during project dotenv sanitization; refusing to launch a session host without it.",
+		);
+	}
 	throw new Error(
 		"Host session storage module provenance is incomplete; refusing to launch a session host without it.",
 	);
@@ -9094,8 +9099,16 @@ async function executeLifecycleResponse(
 				}
 			}
 		}
-		const hostStorageLoading = loadHostSessionStorage(undefined, { failOnRejected: true });
-		if (hostStorageLoading || cleanup?.hostStorage === true) {
+		// Select the replay backend from durable receipt provenance: hostStore-tagged
+		// receipts replay through the configured host store, historical untagged file
+		// receipts replay through the legacy file-backed path even when a host store is
+		// now configured, and current configuration applies only to a new delete.
+		const hostReceiptReplay = cleanup?.hostStorage === true;
+		const hostStorageLoading =
+			cleanup !== undefined && !hostReceiptReplay
+				? undefined
+				: loadHostSessionStorage(undefined, { failOnRejected: true });
+		if (hostReceiptReplay || (cleanup === undefined && hostStorageLoading)) {
 			if (!hostStorageLoading)
 				return fail("terminal_uncertain", "The configured host session store is unavailable for cleanup replay.");
 			const hostValidated = await validateHostStoreDelete(broker, input, id, record, cleanup, hostStorageLoading);

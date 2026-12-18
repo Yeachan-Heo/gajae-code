@@ -8,6 +8,7 @@ import {
 	$pickflag,
 	agentFileEnvForChild,
 	filterProcessEnv,
+	HOST_SESSION_STORAGE_MODULE_REJECTED_ENV,
 	restrictiveSetting,
 	startupProjectEnvSnapshot,
 	withoutUserFileEnv,
@@ -202,7 +203,10 @@ export function withoutProjectEnv(
 	platform: NodeJS.Platform = process.platform,
 ): Record<string, string | undefined> {
 	const kept = { ...env };
-	const removed = projectDeclaredNames(kept, key => key !== "PATH");
+	const removed = projectDeclaredNames(
+		kept,
+		key => key !== "PATH" && key !== canonicalEnvKey(HOST_SESSION_STORAGE_MODULE_REJECTED_ENV),
+	);
 	for (const name of removed) {
 		const key = canonicalEnvKey(name);
 		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;

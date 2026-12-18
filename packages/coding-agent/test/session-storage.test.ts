@@ -5153,6 +5153,91 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		expect(result.retainedSuccessorPath).toBe(successorPath);
 		expect(fs.existsSync(transcriptPath)).toBe(true);
 	});
+
+	it("reconciles a crash after native exchange moved the transcript to the planned quarantine", async () => {
+		for (const mode of ["full", "scrubbed", "scrubbed-no-placeholder"] as const) {
+			const name = `exchange-crash-${mode}`;
+			const transcriptPath = await createTranscript(name);
+			const plannedTranscriptPath = path.join(tempDir, `.gjc-delete-${name}-transcript`);
+			const plannedArtifactsPath = path.join(tempDir, `.gjc-delete-${name}-artifacts`);
+			const transcriptIdentity = verifiedIdentity(transcriptPath);
+			await fsp.rename(transcriptPath, plannedTranscriptPath);
+			if (mode !== "scrubbed-no-placeholder") await fsp.writeFile(transcriptPath, "", { mode: 0o600 });
+			if (mode !== "full") await fsp.truncate(plannedTranscriptPath, 0);
+			const result = await storage.deleteSessionVerified({
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity,
+				plannedArtifactsPath,
+				plannedTranscriptPath,
+				artifactsRemoved: true,
+			});
+			expect(result).toEqual({ kind: "deleted" });
+			expect(await fsp.stat(transcriptPath).catch(() => null)).toBeNull();
+			expect(await fsp.stat(plannedTranscriptPath).catch(() => null)).toBeNull();
+		}
+	});
+
+	it("preserves a possible successor while completing exchange-crash detached payload cleanup", async () => {
+		const transcriptPath = await createTranscript("exchange-crash-successor");
+		const plannedTranscriptPath = path.join(tempDir, ".gjc-delete-exchange-crash-successor-transcript");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-exchange-crash-successor-artifacts");
+		const transcriptIdentity = verifiedIdentity(transcriptPath);
+		await fsp.rename(transcriptPath, plannedTranscriptPath);
+		await fsp.writeFile(transcriptPath, "live successor", { mode: 0o600 });
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			artifactsRemoved: true,
+		});
+		expect(result.kind).toBe("cleanup_pending");
+		if (result.kind !== "cleanup_pending" || result.phase !== "transcript") throw new Error("unreachable");
+		expect(result.retainedSuccessorPath).toBe(transcriptPath);
+		expect(await fsp.readFile(transcriptPath, "utf8")).toBe("live successor");
+		expect(await fsp.stat(plannedTranscriptPath).catch(() => null)).toBeNull();
+		const retried = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			retainedTranscriptSuccessorPath: transcriptPath,
+			artifactsRemoved: true,
+		});
+		expect(retried.kind).toBe("cleanup_pending");
+		if (retried.kind !== "cleanup_pending" || retried.phase !== "transcript") throw new Error("unreachable");
+		expect(retried.retainedSuccessorPath).toBe(transcriptPath);
+		expect(await fsp.readFile(transcriptPath, "utf8")).toBe("live successor");
+	});
+
+	it("removes a stale pre-exchange placeholder before normal transcript deletion", async () => {
+		const transcriptPath = await createTranscript("pre-exchange-placeholder");
+		const plannedTranscriptPath = path.join(tempDir, ".gjc-delete-pre-exchange-transcript");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-pre-exchange-artifacts");
+		const transcriptIdentity = verifiedIdentity(transcriptPath);
+		await fsp.writeFile(plannedTranscriptPath, "", { mode: 0o600 });
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			artifactsRemoved: true,
+		});
+		expect(result).toEqual({ kind: "deleted" });
+		expect(await fsp.stat(transcriptPath).catch(() => null)).toBeNull();
+	});
 });
 
 describe("MemorySessionStorage.deleteSessionVerified parity", () => {

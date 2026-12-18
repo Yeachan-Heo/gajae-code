@@ -14,7 +14,7 @@
  */
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
 import type { SessionStorage } from "./session-storage";
@@ -50,18 +50,26 @@ export type HostStorageModuleResolution =
 	| { kind: "trusted"; specifier: string }
 	| { kind: "untrusted" }
 	| { kind: "unprovable" }
-	| { kind: "ambiguous" };
+	| { kind: "ambiguous" }
+	| { kind: "rejected" };
 
 export function resolveHostSessionStorageModule(
 	env: Record<string, string | undefined>,
 	snapshots?: readonly ProjectEnvSnapshot[],
 ): HostStorageModuleResolution {
 	const candidates: Array<{ name: string; value: string }> = [];
+	let rejectedBySanitization = false;
 	for (const name of Object.keys(env)) {
-		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		const normalized = name.toUpperCase();
+		if (normalized === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV) {
+			if (env[name]) rejectedBySanitization = true;
+			continue;
+		}
+		if (normalized !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
 		const value = env[name];
 		if (value) candidates.push({ name, value });
 	}
+	if (rejectedBySanitization) return { kind: "rejected" };
 	if (candidates.length === 0) return { kind: "unset" };
 	let environmentSnapshots: readonly ProjectEnvSnapshot[];
 	try {
@@ -126,7 +134,15 @@ export function setBrokerLaunchHostSessionStorageEnvironment(environment: NodeJS
 	brokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
 }
 
+function hasHostStorageModuleRejection(env: Record<string, string | undefined>): boolean {
+	for (const name of Object.keys(env)) {
+		if (name.toUpperCase() === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV && env[name]) return true;
+	}
+	return false;
+}
+
 export function resolveConfiguredHostSessionStorageModule(): HostStorageModuleResolution {
+	if (brokerLaunchEnvironment && hasHostStorageModuleRejection(process.env)) return { kind: "rejected" };
 	return resolveHostSessionStorageModule(brokerLaunchEnvironment ?? process.env);
 }
 
@@ -172,7 +188,17 @@ export function loadHostSessionStorage(
 		return loadHostSessionStorageSpecifier(options.brokerVerifiedModule.trim());
 	}
 	const resolvedEnv = env ?? brokerLaunchEnvironment ?? process.env;
-	const resolution = resolveHostSessionStorageModule(resolvedEnv);
+	const resolution =
+		resolvedEnv !== process.env && hasHostStorageModuleRejection(process.env)
+			? ({ kind: "rejected" } as const)
+			: resolveHostSessionStorageModule(resolvedEnv);
+	if (resolution.kind === "rejected") {
+		return Promise.reject(
+			new Error(
+				"Host session storage module configuration was rejected during project dotenv sanitization; refusing to fall back to plaintext file storage.",
+			),
+		);
+	}
 	if (resolution.kind === "unset") return undefined;
 	if (resolution.kind === "unprovable" || resolution.kind === "ambiguous") {
 		return Promise.reject(

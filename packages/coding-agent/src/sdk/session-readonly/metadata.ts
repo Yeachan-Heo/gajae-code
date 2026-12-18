@@ -147,9 +147,23 @@ export async function readSessionListTrailingPatches(
 		if (size <= SESSION_LIST_PREFIX_BYTES) return [];
 		const readRangeSync = storage.readRangeSync?.bind(storage);
 		const readRange = storage.readRange?.bind(storage);
-		// A custom store without bounded range reads keeps the header-only view
-		// instead of pulling the entire transcript into memory for list metadata.
-		if (!readRangeSync && !readRange) return [];
+		if (!readRangeSync && !readRange) {
+			// Preserve header_patch parsing for valid stores that expose no optional
+			// bounded range reads. The prefix reader only sees the first 4 KiB, so
+			// fall back to the canonical full-text parser for tail metadata.
+			const content = await storage.readText(file);
+			const entries = parseStoredSessionEntries(content);
+			const header = entries[0] as SessionListHeader | undefined;
+			return header?.type === "session"
+				? [
+						{
+							cwd: header.cwd,
+							title: header.title,
+							...(includeStarred ? { starred: header.starred } : {}),
+						},
+					]
+				: [];
+		}
 		return await scanSessionListTrailingPatches(size, includeStarred, async (start, length) => {
 			if (readRangeSync) {
 				try {

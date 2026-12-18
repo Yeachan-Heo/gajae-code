@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { brokerSpawnEnvironmentForTest } from "../src/sdk/broker/ensure";
 
 const ENV = "GJC_SESSION_STORAGE_MODULE";
+const REJECTED_ENV = "GJC_SESSION_STORAGE_MODULE_REJECTED";
 const MARKER_ENV = "GJC_TEST_HOST_STORAGE_IMPORT_MARKER";
 const MODULE = path.join(import.meta.dir, "fixtures", "host-session-storage-marker-module.ts");
 const HOST_STORAGE = path.join(import.meta.dir, "../src/session/host-session-storage.ts");
@@ -85,9 +86,16 @@ describe.each([
 		});
 	});
 
-	it("refuses a project-declared path even when the shell exports the same value", async () => {
+	it("keeps a scrubbed operator path rejected when the shell exports the same value", async () => {
 		expect(await probe({ projectEnv: `${ENV}=${MODULE}\n`, inherited: MODULE, autoload })).toEqual({
-			result: "unset",
+			result: "error",
+			marker: false,
+		});
+	});
+
+	it("keeps a scrubbed operator path rejected when the project declaration is dynamic", async () => {
+		expect(await probe({ projectEnv: `${ENV}=$PROJECT_MODULE_PATH\n`, inherited: MODULE, autoload })).toEqual({
+			result: "error",
 			marker: false,
 		});
 	});
@@ -139,8 +147,10 @@ describe("broker auto-start environment host storage module provenance", () => {
 		});
 	});
 
-	it("drops a project-declared module path", async () => {
-		expect(await brokerChildEnv(`${ENV}=/project/module.ts\n`, "/project/module.ts")).not.toHaveProperty(ENV);
+	it("rejects a shell module path repeated by the project declaration", async () => {
+		const environment = await brokerChildEnv(`${ENV}=/project/module.ts\n`, "/project/module.ts");
+		expect(environment).not.toHaveProperty(ENV);
+		expect(environment[REJECTED_ENV]).toBe("1");
 	});
 
 	it("keeps a trusted operator path that overrides a different project declaration", async () => {
@@ -149,11 +159,12 @@ describe("broker auto-start environment host storage module provenance", () => {
 		});
 	});
 
-	it("drops a lowercase project dotenv key passed through the named launch environment", async () => {
+	it("rejects a lowercase project dotenv key passed through the named launch environment", async () => {
 		const lower = ENV.toLowerCase();
 		const environment = await brokerChildEnv(`${lower}=/project/module.ts\n`, "/project/module.ts", lower);
 		expect(environment).not.toHaveProperty(ENV);
 		expect(environment).not.toHaveProperty(lower);
+		expect(environment[REJECTED_ENV]).toBe("1");
 	});
 
 	it("fails broker startup when a configured operator module has incomplete provenance", async () => {

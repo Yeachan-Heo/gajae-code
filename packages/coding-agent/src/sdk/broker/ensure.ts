@@ -5,6 +5,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
+import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { gjcChildInheritedEnv, withAbsoluteAgentDir } from "@gajae-code/utils/shell-config";
@@ -812,14 +813,26 @@ function trustedBrokerTestSignalDirectory(
  * to plaintext file storage. Provenance is checked under the original key spelling (POSIX
  * environment names are case-sensitive) before the accepted value is normalized.
  */
-function trustedHostSessionStorageModule(environment: NodeJS.ProcessEnv): string | undefined {
+function hasHostSessionStorageModuleRejection(environment: NodeJS.ProcessEnv): boolean {
+	for (const name of Object.keys(environment)) {
+		if (name.toUpperCase() === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV && environment[name]) return true;
+	}
+	return false;
+}
+
+function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
+	specifier?: string;
+	rejected: boolean;
+} {
+	if (hasHostSessionStorageModuleRejection(environment) || hasHostSessionStorageModuleRejection(process.env))
+		return { rejected: true };
 	const candidates: Array<{ name: string; value: string }> = [];
 	for (const name of Object.keys(environment)) {
 		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
 		const value = environment[name];
 		if (value) candidates.push({ name, value });
 	}
-	if (candidates.length === 0) return undefined;
+	if (candidates.length === 0) return { rejected: false };
 	const snapshots = brokerSignalSnapshots();
 	if (snapshots.some(snapshot => snapshot.incomplete))
 		throw new Error("Host session storage module provenance is incomplete; refusing to start the SDK broker.");
@@ -837,10 +850,10 @@ function trustedHostSessionStorageModule(environment: NodeJS.ProcessEnv): string
 		}
 		if (!rejected && trustedValue !== undefined) trustedValues.add(trustedValue);
 	}
-	if (trustedValues.size === 0) return undefined;
+	if (trustedValues.size === 0) return { rejected: true };
 	if (trustedValues.size > 1)
 		throw new Error("Host session storage module configuration is ambiguous; refusing to start the SDK broker.");
-	return [...trustedValues][0];
+	return { specifier: [...trustedValues][0], rejected: false };
 }
 
 /** Drop a project-dotenv signal directory. Keep a trusted directory as the value that was accepted. */
@@ -1460,11 +1473,15 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 	// configuration (for example GJC_TMUX_SESSION, GJC_TMUX_COMMAND, GJC_MOUSE,
 	// and GJC_TMUX_PROFILE) intact. Windows environment names are case-insensitive.
 	// The process-wide host storage module is preserved only from trusted operator
-	// configuration, never from a project dotenv.
-	const trustedHostStorageModule = trustedHostSessionStorageModule(environment);
+	// configuration, never from a project dotenv. A configured-but-rejected module keeps
+	// explicit rejection state instead of becoming indistinguishable from unset.
+	const hostStorageModule = hostSessionStorageModuleLaunchState(environment);
 	for (const name of Object.keys(environment)) {
 		const normalizedName = name.toUpperCase();
-		if (normalizedName === HOST_SESSION_STORAGE_MODULE_ENV) {
+		if (
+			normalizedName === HOST_SESSION_STORAGE_MODULE_ENV ||
+			normalizedName === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV
+		) {
 			delete environment[name];
 			continue;
 		}
@@ -1475,7 +1492,9 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 		)
 			delete environment[name];
 	}
-	if (trustedHostStorageModule !== undefined) environment[HOST_SESSION_STORAGE_MODULE_ENV] = trustedHostStorageModule;
+	if (hostStorageModule.specifier !== undefined)
+		environment[HOST_SESSION_STORAGE_MODULE_ENV] = hostStorageModule.specifier;
+	if (hostStorageModule.rejected) environment[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
 	scrubUntrustedBrokerTestSignalDirectory(environment);
 	return environment;
 }

@@ -221,6 +221,91 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect(onDisk).toEqual([]);
 	});
 
+	it("replays an exchange-crash quarantine under durable host-store transcript identity", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const marker = path.join(root, "fail-delete-exchange-crash");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		const logicalRoot = path.join(agentDir, "sessions");
+		const toPhysical = (value: string) => path.join(vault, path.relative(logicalRoot, value));
+		try {
+			for (const scrubbed of [false, true]) {
+				const { storage, sessionId, sessionPath } = await saveThroughStore(
+					root,
+					agentDir,
+					`exchange crash ${scrubbed}`,
+				);
+				await fs.writeFile(marker, "1");
+				process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+				const key = `vault-delete-exchange-crash-${scrubbed}`;
+				const pending = (await broker.handleRequest(
+					"session.delete",
+					{ sessionId, sessionPath, cwd: root, target: { path: root } },
+					key,
+				)) as {
+					ok: false;
+					error: { code: string; cleanup?: { hostStorage?: boolean; plannedTranscriptPath?: string } };
+				};
+				expect(pending).toMatchObject({
+					ok: false,
+					error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+				});
+				const plannedTranscriptPath = pending.error.cleanup?.plannedTranscriptPath;
+				if (!plannedTranscriptPath) throw new Error("Expected a persisted planned transcript quarantine");
+				const physicalTranscript = toPhysical(sessionPath);
+				const physicalPlanned = toPhysical(plannedTranscriptPath);
+				await fs.rename(physicalTranscript, physicalPlanned);
+				await fs.writeFile(physicalTranscript, "", { mode: 0o600 });
+				if (scrubbed) await fs.truncate(physicalPlanned, 0);
+				const completed = await broker.handleRequest("session.delete", { sessionId }, key);
+				expect(completed).toMatchObject({ ok: true, result: { sessionId } });
+				expect(storage.existsSync(sessionPath)).toBe(false);
+				expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+				expect(await fs.stat(physicalPlanned).catch(() => null)).toBeNull();
+			}
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+	});
+
+	it("keeps a possible successor pending during exchange-crash host-store replay", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const marker = path.join(root, "fail-delete-exchange-successor");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		const logicalRoot = path.join(agentDir, "sessions");
+		const toPhysical = (value: string) => path.join(vault, path.relative(logicalRoot, value));
+		try {
+			const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "exchange successor");
+			await fs.writeFile(marker, "1");
+			process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+			const key = "vault-delete-exchange-successor";
+			const pending = (await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				key,
+			)) as {
+				ok: false;
+				error: { code: string; cleanup?: { plannedTranscriptPath?: string } };
+			};
+			const plannedTranscriptPath = pending.error.cleanup?.plannedTranscriptPath;
+			if (!plannedTranscriptPath) throw new Error("Expected a persisted planned transcript quarantine");
+			const physicalTranscript = toPhysical(sessionPath);
+			const physicalPlanned = toPhysical(plannedTranscriptPath);
+			await fs.rename(physicalTranscript, physicalPlanned);
+			await fs.writeFile(physicalTranscript, "live successor", { mode: 0o600 });
+			const retried = await broker.handleRequest("session.delete", { sessionId }, key);
+			expect(retried).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { retainedTranscriptSuccessorPath: sessionPath } },
+			});
+			expect(storage.readTextSync(sessionPath)).toBe("live successor");
+			expect(await fs.stat(physicalPlanned).catch(() => null)).toBeNull();
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+	});
+
 	it("refuses host-store deletion when the store lacks verified deletion", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
 		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "not deletable");

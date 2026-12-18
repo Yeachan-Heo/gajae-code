@@ -14,14 +14,18 @@ import { loadHindsightConfig } from "../src/hindsight/config";
 import { brokerWorkingDirectory } from "../src/sdk/broker/ensure";
 
 type Env = Record<string, string>;
-type Seen = Record<"launched" | "spawned" | "multiplexer" | "inherited" | "loaded", Env>;
+type Seen = Record<"launched" | "spawned" | "multiplexer" | "inherited" | "loaded", Env> & {
+	spawnError?: string;
+	sessionResponse?: unknown;
+};
 
 const PROBE = path.join(import.meta.dir, "fixtures", "broker-project-env-probe.ts");
 const HOST = path.join(import.meta.dir, "fixtures", "broker-project-env-host.ts");
 const DAEMON_PROBE = path.join(import.meta.dir, "fixtures", "daemon-project-env-probe.ts");
 const DAEMON_STANDIN = path.join(import.meta.dir, "fixtures", "daemon-project-env-standin.ts");
 const NAMES =
-	/^(?:OPENAI_|PROBE_|NODE_OPTIONS$|(?:GJC_)?(?:DEVIN|AGY)_PERMISSION_MODE$|GJC_DISABLE_TELEMETRY$|GJC_NOTIFY$|GJC_NOTIFICATIONS$|HINDSIGHT_AUTO_|CLAUDE_CODE_DISABLE_CRON$|TMUX_TMPDIR$|GJC_TMUX_COMMAND$|GJC_SESSION_STORAGE_MODULE$)/;
+	/^(?:OPENAI_|PROBE_|NODE_OPTIONS$|(?:GJC_)?(?:DEVIN|AGY)_PERMISSION_MODE$|GJC_DISABLE_TELEMETRY$|GJC_NOTIFY$|GJC_NOTIFICATIONS$|HINDSIGHT_AUTO_|CLAUDE_CODE_DISABLE_CRON$|TMUX_TMPDIR$|GJC_TMUX_COMMAND$|GJC_SESSION_STORAGE_MODULE(?:_REJECTED)?$)/;
+const REJECTION = { GJC_SESSION_STORAGE_MODULE_REJECTED: "1" };
 const tempDirs: string[] = [];
 
 function tempDir(): string {
@@ -181,14 +185,22 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 			expect(probed(env)).toEqual({ GJC_SESSION_STORAGE_MODULE: modulePath });
 	}, 60_000);
 
-	it("drops an operator GJC_SESSION_STORAGE_MODULE that repeats the project declaration", async () => {
+	it("keeps a scrubbed operator GJC_SESSION_STORAGE_MODULE rejected instead of falling back to file storage", async () => {
 		const modulePath = "/project/host-session-storage.ts";
-		const seen = await probe({
-			project: { GJC_SESSION_STORAGE_MODULE: modulePath },
-			shell: { GJC_SESSION_STORAGE_MODULE: modulePath },
-		});
-		for (const env of [seen.launched, seen.spawned, seen.inherited, seen.loaded]) expect(probed(env)).toEqual({});
-	}, 60_000);
+		for (const noEnvFile of [false, true]) {
+			const seen = await probe({
+				project: { GJC_SESSION_STORAGE_MODULE: modulePath },
+				shell: { GJC_SESSION_STORAGE_MODULE: modulePath },
+				noEnvFile,
+			});
+			expect(probed(seen.launched)).toEqual(REJECTION);
+			expect(seen.spawnError).toContain("Host session storage module");
+			expect(seen.sessionResponse).toMatchObject({
+				ok: false,
+				error: { code: "invalid_input", message: expect.stringContaining("Host session storage module") },
+			});
+		}
+	}, 120_000);
 
 	it("does not pass on a project's value that allows more", async () => {
 		const seen = await probe({

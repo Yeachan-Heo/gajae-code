@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { canonicalEnvKey, getAgentDir, getConfigRootDir, getTrustedHomeDir, pathIdentityKey } from "./dirs";
-import { exportedEnvValue } from "./exported-env";
+import { exportedEnvValue, startupEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
@@ -404,6 +404,20 @@ const PROJECT_DENIED_ENV_NAMES = [
 ] as const;
 
 /**
+ * Internal launch state: the launching environment configured
+ * `GJC_SESSION_STORAGE_MODULE`, but project dotenv provenance made that value ambiguous
+ * and sanitization removed it. Carried across broker/session-host launches so a scrubbed
+ * operator configuration is never treated as genuinely unset (which would fall back to
+ * plaintext file storage).
+ */
+export const HOST_SESSION_STORAGE_MODULE_REJECTED_ENV = "GJC_SESSION_STORAGE_MODULE_REJECTED";
+
+function launchingEnvValue(name: string): string | undefined | null {
+	const exported = exportedEnvValue(name);
+	return exported === null ? startupEnvValue(name) : exported;
+}
+
+/**
  * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
  * permission modes, and switches that keep session content on the machine or turn a feature
  * off. Each has the value to pass on and the test its reader applies, so that a value the
@@ -460,6 +474,7 @@ if (scrubHindsightDefaultSpawn) {
 		if (value !== undefined) hindsightSpawnBaseline[envKey] = value;
 	}
 }
+let hostSessionStorageModuleRejected = false;
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
 	const runtime = Bun.env[name];
@@ -471,9 +486,21 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 		runtime !== undefined &&
 		(projectSnapshot.dynamic.has(key) || runtime === declared || runtime.trim() === declared)
 	) {
+		if (key === canonicalEnvKey("GJC_SESSION_STORAGE_MODULE")) {
+			const exported = launchingEnvValue(name);
+			if (exported === null || (typeof exported === "string" && exported.length > 0))
+				hostSessionStorageModuleRejected = true;
+		}
 		delete Bun.env[name];
 	}
 }
+const inheritedHostSessionStorageRejected = launchingEnvValue(HOST_SESSION_STORAGE_MODULE_REJECTED_ENV);
+if (
+	hostSessionStorageModuleRejected ||
+	(typeof inheritedHostSessionStorageRejected === "string" && inheritedHostSessionStorageRejected.length > 0)
+)
+	Bun.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
+else delete Bun.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV];
 if (hindsightSpawnBaseline !== undefined) installHindsightDefaultSpawnEnv(hindsightSpawnBaseline);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
 
@@ -507,6 +534,7 @@ for (const key of RESTRICTIVE_SETTINGS.keys()) {
  * acquire owner context it did not inherit. Inherited values are left untouched.
  */
 const LAUNCHER_ONLY_ENV_NAMES = [
+	HOST_SESSION_STORAGE_MODULE_REJECTED_ENV,
 	"GJC_MANAGED_OWNER_CHILD_TOKEN",
 	"GJC_MANAGED_OWNER_RUN_ID",
 	"GJC_MANAGED_OWNER_INCARNATION",
