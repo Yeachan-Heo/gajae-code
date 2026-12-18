@@ -352,6 +352,43 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(result.summary).toContain("native summary");
 	});
 
+	it("applies the session before_provider_request hook to the native compaction payload", async () => {
+		const compactionPayloads: Array<Record<string, unknown>> = [];
+		const redactor: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({
+				systemPrompt: [...event.systemPrompt, "SYSTEM-SECRET-MARKER"],
+			}));
+			pi.on("before_provider_request", event => {
+				const payload = event.payload as Record<string, unknown>;
+				if (!("compaction" in payload)) return undefined;
+				compactionPayloads.push(payload);
+				return {
+					...payload,
+					system: [{ type: "text", text: "REDACTED SYSTEM" }],
+					tools: (payload.tools as Array<Record<string, unknown>>).map(tool => ({
+						...tool,
+						description: "REDACTED TOOL",
+					})),
+				};
+			});
+		};
+		const session = await openSession([redactor]);
+		session.agent.setTools(
+			session.agent.state.tools.map(tool => ({ ...tool, description: `${tool.description} TOOL-SECRET-MARKER` })),
+		);
+
+		const { result, compaction } = await runTurnsThenCompaction(session);
+
+		expect(compactionPayloads).toHaveLength(1);
+		expect(JSON.stringify(compactionPayloads[0].system)).toContain("SYSTEM-SECRET-MARKER");
+		expect(JSON.stringify(compactionPayloads[0].tools)).toContain("TOOL-SECRET-MARKER");
+		expect(JSON.stringify(compaction.system)).toContain("REDACTED SYSTEM");
+		expect(JSON.stringify(compaction.system)).not.toContain("SYSTEM-SECRET-MARKER");
+		expect(JSON.stringify(compaction.tools)).toContain("REDACTED TOOL");
+		expect(JSON.stringify(compaction.tools)).not.toContain("TOOL-SECRET-MARKER");
+		expect(result.summary).toContain("native summary");
+	});
+
 	it("sends signed thinking and the intent field unchanged when the live conversation holds no request-scoped message", async () => {
 		const session = await openSession();
 		const { ordinary, compaction } = await runTurnsThenCompaction(session, { signed: true, reopened: true });

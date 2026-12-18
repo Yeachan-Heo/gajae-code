@@ -252,6 +252,40 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(health.events).toEqual([{ kind: "success", model: OPUS.id, provider: OPUS.provider }]);
 	});
 
+	it("applies the payload shaping hook to the native request before dispatch", async () => {
+		using wire = hookAnthropic(() => compactionResponse("Native summary."));
+		const shaped: Array<Record<string, unknown>> = [];
+		const secretTools = [{ ...TOOLS[0], description: "TOOL-SECRET-MARKER" }];
+
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: ["SYSTEM-SECRET-MARKER"],
+			tools: secretTools,
+			onPayload: async payload => {
+				const request = payload as Record<string, unknown>;
+				if (!("compaction" in request)) return undefined;
+				shaped.push(request);
+				return {
+					...request,
+					system: [{ type: "text", text: "REDACTED SYSTEM" }],
+					tools: (request.tools as Array<Record<string, unknown>>).map(tool => ({
+						...tool,
+						description: "REDACTED TOOL",
+					})),
+				};
+			},
+		});
+
+		expect(shaped).toHaveLength(1);
+		expect(result.summary).toContain("Native summary.");
+		expect(wire.calls).toHaveLength(1);
+		const body = wire.calls[0].body;
+		expect("compaction" in body).toBe(true);
+		expect(JSON.stringify(body.system)).toContain("REDACTED SYSTEM");
+		expect(JSON.stringify(body.system)).not.toContain("SYSTEM-SECRET-MARKER");
+		expect(JSON.stringify(body.tools)).toContain("REDACTED TOOL");
+		expect(JSON.stringify(body.tools)).not.toContain("TOOL-SECRET-MARKER");
+	});
+
 	it("normalizes the live tools like a turn: the intent field only when intent tracing is on", async () => {
 		using wire = hookAnthropic(() => compactionResponse("Native summary."));
 

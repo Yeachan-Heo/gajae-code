@@ -31957,10 +31957,15 @@ export class AgentSession {
 	 * transforms get a copy of the history, so the local path summarizes it unchanged.
 	 * The reasoning level is the turns' own when the candidate is the session's model: the
 	 * effort is part of the cached prefix, so another level would not read the conversation cache.
+	 * The session's payload hook also shapes this request, since the live system prompt and
+	 * tools are provider-payload fields like any turn's.
 	 */
 	#nativeCompactionRequestOptions(
 		candidate: Model,
-	): Pick<SummaryOptions, "systemPrompt" | "tools" | "intentTracing" | "requestConvertToLlm" | "turnReasoning"> {
+	): Pick<
+		SummaryOptions,
+		"systemPrompt" | "tools" | "intentTracing" | "requestConvertToLlm" | "turnReasoning" | "onPayload"
+	> {
 		const live = this.agent.state.model;
 		// Credential fallbacks may receive the summary transcript, not private reasoning or live turn context.
 		if (!live || !modelsAreEqual(candidate, live)) return {};
@@ -31969,6 +31974,7 @@ export class AgentSession {
 			systemPrompt: this.agent.state.systemPrompt,
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
+			onPayload: this.#onPayload,
 			requestConvertToLlm: async (messages, signal) => {
 				const { history, turnHistory, scopedTypes } = this.#nativeCompactionHistory(messages);
 				// A handler may rewrite persisted messages only when it sees request-scoped context.

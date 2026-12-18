@@ -14,6 +14,7 @@ import {
 	type MessageAttribution,
 	type Model,
 	type ProviderSessionState,
+	type SimpleStreamOptions,
 	type Usage,
 } from "@gajae-code/ai";
 import { assertEndpointConfiguration, type EndpointConfiguration, logger, prompt } from "@gajae-code/utils";
@@ -978,6 +979,13 @@ export interface SummaryOptions {
 	 * the turns built; without this field the request uses the maintenance level.
 	 */
 	turnReasoning?: { level: Effort | undefined };
+	/**
+	 * Payload shaping hook for the native Anthropic compaction request
+	 * (`before_provider_request`). The request carries the live system prompt and
+	 * tools, so the hook must be able to observe and replace that payload like an
+	 * ordinary turn's before dispatch.
+	 */
+	onPayload?: SimpleStreamOptions["onPayload"];
 }
 
 /**
@@ -2130,6 +2138,7 @@ export async function compact(
 		intentTracing: options?.intentTracing,
 		requestConvertToLlm: options?.requestConvertToLlm,
 		turnReasoning: options?.turnReasoning,
+		onPayload: options?.onPayload,
 	};
 
 	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
@@ -2367,6 +2376,7 @@ async function tryAnthropicNativeSummary(
 				preferWebsockets: options.preferWebsockets,
 				endpointConfiguration: options.endpointConfiguration,
 				authCredentialType: options.authCredentialType,
+				onPayload: options.onPayload,
 			},
 			options.telemetry,
 		);
