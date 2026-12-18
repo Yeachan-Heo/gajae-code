@@ -1098,6 +1098,10 @@ export function confinedRootMismatch(sessionRoot: string, launchRoot: string): s
 	return `--confine refused: the session is confined to ${sessionRoot}, not to this directory (${launchRoot}). A confined session resumes only in its own root: run gjc --confine there.`;
 }
 
+function confinedUnknownRootRefusal(launchRoot: string): string {
+	return `--confine refused: the session does not record the root it is confined to, so it cannot run in this directory (${launchRoot}). A confined session resumes only in its own root: run gjc --confine there.`;
+}
+
 /**
  * {@link confinedRootMismatch} for a transcript named by path, read from its header
  * before anything opens it. A missing or unreadable header is left to the open, which
@@ -1105,7 +1109,26 @@ export function confinedRootMismatch(sessionRoot: string, launchRoot: string): s
  */
 function confinedResumeRootRefusal(sessionFile: string, launchRoot: string): string | undefined {
 	const header = SessionManager.inspectTranscriptScope(sessionFile);
-	return header?.confined && header.cwd !== undefined ? confinedRootMismatch(header.cwd, launchRoot) : undefined;
+	if (!header?.confined) return undefined;
+	return header.cwd === undefined
+		? confinedUnknownRootRefusal(launchRoot)
+		: confinedRootMismatch(header.cwd, launchRoot);
+}
+
+/** {@link confinedRootMismatch} for a confined fork source, rejecting a source with no recorded root. */
+function confinedForkRootRefusal(
+	sourceScope: { readonly confined: boolean; readonly cwd: string | undefined },
+	launchRoot: string,
+): string | undefined {
+	if (!sourceScope.confined) return undefined;
+	return sourceScope.cwd === undefined
+		? confinedUnknownRootRefusal(launchRoot)
+		: confinedRootMismatch(sourceScope.cwd, launchRoot);
+}
+
+/** True when a confined picker listing belongs to the launch root. */
+function sessionMatchesConfinedRoot(session: SessionInfo, launchRoot: string): boolean {
+	return session.cwd.length > 0 && resolveEquivalentPath(session.cwd) === resolveEquivalentPath(launchRoot);
 }
 
 export const CONFINE_WORKTREE_ERROR =
@@ -1706,6 +1729,10 @@ export async function createSessionManager(
 			if (!sourceScope || sourceScope.confined !== (parsed.confine === true)) {
 				throw new SessionNotFoundError(forkSource);
 			}
+			if (parsed.confine === true) {
+				const rootRefusal = confinedForkRootRefusal(sourceScope, cwd);
+				if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
+			}
 			return await SessionManager.forkFrom(
 				forkSource,
 				cwd,
@@ -1727,6 +1754,12 @@ export async function createSessionManager(
 		);
 		if (!match) {
 			throw new SessionNotFoundError(forkSource);
+		}
+		if (parsed.confine === true) {
+			const sourceScope = SessionManager.inspectTranscriptScope(match.session.path);
+			if (!sourceScope?.confined) throw new SessionNotFoundError(forkSource);
+			const rootRefusal = confinedForkRootRefusal(sourceScope, cwd);
+			if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
 		}
 		return await SessionManager.forkFrom(
 			match.session.path,
@@ -2670,6 +2703,7 @@ export async function runRootCommand(
 		const managedAgentDir = parsedArgs.sessionDir
 			? undefined
 			: (deps.resolveManagedAgentDirForScope ?? resolveManagedAgentDirForScope)(resumeCwd);
+		const confinedLaunch = parsedArgs.confine === true;
 		const sessions = (
 			parsedArgs.sessionDir
 				? await (deps.listForResumePickerReadOnly ?? SessionManager.listForResumePickerReadOnly)(
@@ -2680,7 +2714,11 @@ export async function runRootCommand(
 						resumeCwd,
 						managedAgentDir,
 					)
-		).filter(session => sessionMatchesConfinement(session, parsedArgs.confine === true));
+		).filter(
+			session =>
+				sessionMatchesConfinement(session, confinedLaunch) &&
+				(!confinedLaunch || sessionMatchesConfinedRoot(session, resumeCwd)),
+		);
 		if (sessions.length === 0) {
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);
 			return;
@@ -2713,6 +2751,17 @@ export async function runRootCommand(
 		}
 		// Continue here's claim (design §13 L1) covers the open below until the open's own claim lands.
 		const handoverAdmission = selection.kind === "selected" ? selection.admission : undefined;
+		if (parsedArgs.confine === true) {
+			const rootRefusal = confinedResumeRootRefusal(selection.path, resumeCwd);
+			if (rootRefusal) {
+				handoverAdmission?.release();
+				process.stderr.write(
+					`${operatorFacingSessionOpenMessage(new ConfinedResumeRootError(rootRefusal)) ?? BARE_RESUME_OPEN_ERROR}\n`,
+				);
+				if (!deps.suppressProcessExit) process.exitCode = 1;
+				return;
+			}
+		}
 		// Released in the `finally` below once loaded; a failed load must release it here.
 		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)(
 			parsedArgs.confine ? { cwd: resumeCwd, projectSettings: false } : { cwd: resumeCwd },

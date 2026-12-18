@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getProjectDir } from "@gajae-code/utils";
+import { getProjectDir, setProjectDir } from "@gajae-code/utils";
 import * as utilsEnv from "@gajae-code/utils/env";
 import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { parseArgs } from "../src/cli/args";
@@ -15,7 +15,7 @@ import {
 	runRootCommand,
 } from "../src/main";
 import { AuthStorage } from "../src/session/auth-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { type SessionInfo, SessionManager } from "../src/session/session-manager";
 
 const STATE_FILE_KEY = "GJC_COORDINATOR_SESSION_STATE_FILE";
 const PY_KEY = "GJC_PY";
@@ -42,6 +42,16 @@ async function tempRoot(prefix: string): Promise<string> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
 	roots.push(root);
 	return root;
+}
+
+async function createConfinedTranscript(cwd: string, store: string): Promise<{ file: string; id: string }> {
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(store), undefined, undefined, true);
+	await manager.ensureOnDisk();
+	const file = manager.getSessionFile();
+	const id = manager.getSessionId();
+	await manager.close();
+	if (!file) throw new Error("confined session was not persisted");
+	return { file, id };
 }
 
 /** A project `.env` that declared two host knobs statically, an operator-overridden key, and one dynamic key. */
@@ -278,6 +288,211 @@ describe("confined resume root", () => {
 			expect(await fs.readFile(file, "utf8")).toBe(before);
 			expect(await fs.readFile(orphanBackup, "utf8")).toBe("orphan-backup");
 			expect(await fs.stat(orphanPrimary).catch(() => undefined)).toBeUndefined();
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses, before forking, a confined path source recorded for another directory",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-fork-path-root-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const source = await createConfinedTranscript(elsewhere, store);
+			const before = await fs.readFile(source.file, "utf8");
+			const storeBefore = (await fs.readdir(store)).sort();
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+			try {
+				const attempt = createSessionManager(
+					parseArgs(["--confine", "--fork", source.file, "--session-dir", store]),
+					root,
+					Settings.isolated(),
+				);
+				await expect(attempt).rejects.toBeInstanceOf(ConfinedResumeRootError);
+				await expect(attempt).rejects.toThrow(
+					`--confine refused: the session is confined to ${elsewhere}, not to this directory (${root}).`,
+				);
+				expect(forkFrom).not.toHaveBeenCalled();
+			} finally {
+				forkFrom.mockRestore();
+			}
+			expect(await fs.readFile(source.file, "utf8")).toBe(before);
+			expect((await fs.readdir(store)).sort()).toEqual(storeBefore);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses, before forking, a confined id source recorded for another directory",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-fork-id-root-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const source = await createConfinedTranscript(elsewhere, store);
+			const before = await fs.readFile(source.file, "utf8");
+			const storeBefore = (await fs.readdir(store)).sort();
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+			try {
+				const attempt = createSessionManager(
+					parseArgs(["--confine", "--fork", source.id, "--session-dir", store]),
+					root,
+					Settings.isolated(),
+				);
+				await expect(attempt).rejects.toBeInstanceOf(ConfinedResumeRootError);
+				await expect(attempt).rejects.toThrow(
+					`--confine refused: the session is confined to ${elsewhere}, not to this directory (${root}).`,
+				);
+				expect(forkFrom).not.toHaveBeenCalled();
+			} finally {
+				forkFrom.mockRestore();
+			}
+			expect(await fs.readFile(source.file, "utf8")).toBe(before);
+			expect((await fs.readdir(store)).sort()).toEqual(storeBefore);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a confined fork source whose header does not record its root",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-fork-missing-root-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const source = await createConfinedTranscript(root, store);
+			const lines = (await fs.readFile(source.file, "utf8")).split("\n");
+			const header = JSON.parse(lines[0]!) as Record<string, unknown>;
+			delete header.cwd;
+			lines[0] = JSON.stringify(header);
+			await fs.writeFile(source.file, lines.join("\n"));
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+			try {
+				const attempt = createSessionManager(
+					parseArgs(["--confine", "--fork", source.file, "--session-dir", store]),
+					root,
+					Settings.isolated(),
+				);
+				await expect(attempt).rejects.toBeInstanceOf(ConfinedResumeRootError);
+				await expect(attempt).rejects.toThrow(
+					"--confine refused: the session does not record the root it is confined to",
+				);
+				expect(forkFrom).not.toHaveBeenCalled();
+			} finally {
+				forkFrom.mockRestore();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"filters another root's confined session out of the bare-resume picker",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-picker-filter-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const sameRoot = await createConfinedTranscript(root, store);
+			const otherRoot = await createConfinedTranscript(elsewhere, store);
+			let listedIds: string[] = [];
+			const previousCwd = getProjectDir();
+			const previousExitCode = process.exitCode;
+			setProjectDir(root);
+			try {
+				const argv = ["--confine", "--resume", "--session-dir", store];
+				await runRootCommand(parseArgs(argv), argv, {
+					suppressProcessExit: true,
+					initTheme: async () => {},
+					isResumePickerTerminal: () => true,
+					selectResumeSession: async sessions => {
+						listedIds = sessions.map(session => session.id);
+						return { kind: "cancelled" };
+					},
+				});
+			} finally {
+				setProjectDir(previousCwd);
+				process.exitCode = previousExitCode ?? 0;
+			}
+			expect(listedIds).toEqual([sameRoot.id]);
+			expect(listedIds).not.toContain(otherRoot.id);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a wrong-root picker selection before strict open mutates the transcript",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-picker-revalidate-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const source = await createConfinedTranscript(elsewhere, store);
+			const before = await fs.readFile(source.file, "utf8");
+			const listed: SessionInfo = {
+				path: source.file,
+				id: source.id,
+				cwd: root,
+				filesystemScope: "cwd",
+				starred: false,
+				created: new Date(0),
+				modified: new Date(0),
+				messageCount: 0,
+				size: 1,
+				firstMessage: "",
+				allMessagesText: "",
+			};
+			const identity = {
+				canonicalPath: source.file,
+				sessionId: source.id,
+				dev: 1n,
+				ino: 1n,
+				size: 1,
+				mtimeMs: 1,
+				mtimeNs: 1_000_000n,
+				sha256: "hash",
+			};
+			const open = vi.spyOn(SessionManager, "openExistingStrict");
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+			const previousCwd = getProjectDir();
+			const previousExitCode = process.exitCode;
+			setProjectDir(root);
+			let stderr: string;
+			try {
+				const argv = ["--confine", "--resume", "--session-dir", store];
+				stderr = await captureStderr(() =>
+					runRootCommand(parseArgs(argv), argv, {
+						suppressProcessExit: true,
+						initTheme: async () => {},
+						isResumePickerTerminal: () => true,
+						listForResumePickerReadOnly: async () => [listed],
+						selectResumeSession: async () => ({
+							kind: "selected",
+							path: source.file,
+							identity,
+							action: "open-idle",
+						}),
+						loadSettingsForScope: async () =>
+							({
+								get: () => "copy-retain",
+								getGlobal: () => undefined,
+								getAgentDir: () => path.join(parent, "agent"),
+								close: async () => {},
+							}) as unknown as Settings,
+					}),
+				);
+			} finally {
+				setProjectDir(previousCwd);
+				process.exitCode = previousExitCode ?? 0;
+				open.mockRestore();
+				forkFrom.mockRestore();
+			}
+			expect(stderr).toBe(
+				`--confine refused: the session is confined to ${elsewhere}, not to this directory (${root}). A confined session resumes only in its own root: run gjc --confine there.\n`,
+			);
+			expect(open).not.toHaveBeenCalled();
+			expect(forkFrom).not.toHaveBeenCalled();
+			expect(await fs.readFile(source.file, "utf8")).toBe(before);
 		},
 	);
 });

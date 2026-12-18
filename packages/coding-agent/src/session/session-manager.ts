@@ -25217,6 +25217,17 @@ export class SessionManager {
 			assertConfinementSupported();
 			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: dir });
 			if (refusal) throw new Error(refusal);
+			const [listed] = await readSessionMetadata([sourcePath], storage).catch(() => []);
+			if (
+				!listed ||
+				!sessionMatchesConfinement(listed, true) ||
+				listed.cwd.length === 0 ||
+				resolveEquivalentPath(listed.cwd) !== resolveEquivalentPath(cwd)
+			) {
+				throw new Error(
+					`Cannot fork a confined session into ${cwd}: the source is not confined to that root or does not record it.`,
+				);
+			}
 		}
 		const manager = new SessionManager(
 			cwd,
