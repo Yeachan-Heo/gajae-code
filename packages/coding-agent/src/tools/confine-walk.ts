@@ -62,15 +62,16 @@ async function runWalk(
 	onMatch?: (match: ConfineWalkMatch) => void,
 ): Promise<ConfineWalkResult> {
 	if (signal?.aborted) throw abortError(signal);
-	const sourceRefusal = confineSourceWorkerRefusal(operation.root);
+	// The worker sandboxes itself to the pinned root, never to a fresh resolution of its name,
+	// and the worker-source check compares against that root too.
+	const pinned = WorkspaceConfinement.forRoot(operation.root).verifiedRoot();
+	const sourceRefusal = confineSourceWorkerRefusal(pinned.realPath);
 	if (sourceRefusal) throw new Error(sourceRefusal);
 	// A concurrent writer can swap a checked path even when the session has no shell.
 	if (!sandboxExecAvailable()) {
 		const name = operation.op === "directory" ? "directory listing" : operation.op;
 		throw new Error(`Confined ${name} is unavailable on this platform: a process sandbox is required`);
 	}
-	// The worker sandboxes itself to the pinned root, never to a fresh resolution of its name.
-	const pinned = WorkspaceConfinement.forRoot(operation.root).verifiedRoot();
 	const request: ConfineWalkRequest = { ...operation, root: pinned.realPath, rootId: pinned.id };
 	const proc = Bun.spawn(confineWalkWorkerArgv(), {
 		stdin: new Blob([JSON.stringify(request)]),
