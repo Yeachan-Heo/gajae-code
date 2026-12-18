@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { redactCrashSecrets, redactCrashSecretsV1 } from "../src/crash-redaction";
+import { redactCrashSecrets, redactCrashSecretsPreservingLines, redactCrashSecretsV1 } from "../src/crash-redaction";
 
 const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
@@ -18,6 +18,18 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		// Unindented source-like continuations must redact literal values too.
 		expect(redactCrashSecrets('Authorization:\nreturn "opaque-private-value";')).toBe(
 			'Authorization:\nreturn "«redacted»";',
+		);
+	});
+
+	it("redacts unterminated multiline quoted credential values", () => {
+		const input = 'Error: failure\npassword="first-secret\nsecret-continuation\nfinal-secret';
+		expect(redactCrashSecrets(input)).toBe('Error: failure\npassword="«redacted»\n«redacted»\n«redacted»');
+		expect(redactCrashSecrets(input)).not.toContain("secret");
+		const preserving = redactCrashSecretsPreservingLines(input);
+		expect(preserving).not.toContain("secret");
+		expect(preserving.split("\n")).toHaveLength(input.split("\n").length);
+		expect(redactCrashSecretsPreservingLines('password="first-secret\nsecret-continuation')).toBe(
+			'password="«redacted»\n«redacted»',
 		);
 	});
 

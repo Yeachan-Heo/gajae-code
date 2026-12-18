@@ -46,6 +46,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
 		: undefined;
 }
 
+/** Absolute locator syntax independent of the host OS that reads a persisted record. */
+export function isPersistedAbsolutePath(value: string): boolean {
+	return path.posix.isAbsolute(value) || path.win32.isAbsolute(value);
+}
+
 function validWorktree(value: unknown): value is SpawnRelationWorktreeV1 {
 	const worktree = record(value);
 	if (!worktree) return false;
@@ -54,7 +59,7 @@ function validWorktree(value: unknown): value is SpawnRelationWorktreeV1 {
 			key => key === "path" || key === "name" || key === "branch" || key === "created" || key === "reused",
 		) ||
 		!opaque(worktree.path, 4096) ||
-		!path.isAbsolute(worktree.path) ||
+		!isPersistedAbsolutePath(worktree.path) ||
 		(worktree.name !== undefined && !opaque(worktree.name, 256)) ||
 		(worktree.branch !== undefined && !opaque(worktree.branch, 256)) ||
 		(worktree.created !== undefined && typeof worktree.created !== "boolean") ||
@@ -73,9 +78,9 @@ function validWorkspace(value: unknown): value is SpawnRelationWorkspaceV1 {
 		return false;
 	return (
 		opaque(workspace.cwd, 4096) &&
-		path.isAbsolute(workspace.cwd) &&
+		isPersistedAbsolutePath(workspace.cwd) &&
 		(workspace.worktreeRoot === null ||
-			(opaque(workspace.worktreeRoot, 4096) && path.isAbsolute(workspace.worktreeRoot))) &&
+			(opaque(workspace.worktreeRoot, 4096) && isPersistedAbsolutePath(workspace.worktreeRoot))) &&
 		(workspace.worktree === undefined || validWorktree(workspace.worktree))
 	);
 }

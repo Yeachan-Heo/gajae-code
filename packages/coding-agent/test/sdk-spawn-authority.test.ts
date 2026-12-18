@@ -43,7 +43,7 @@ import {
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../src/sdk/host/control/runtime-gate";
-import { isSpawnRelationV1 } from "../src/sdk/subsession-relation";
+import { isSpawnRelationV1, SPAWN_RELATION_VERSION, type SpawnRelationV1 } from "../src/sdk/subsession-relation";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const trackedTemp = trackTempDirs();
@@ -568,6 +568,150 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "/workspace/legacy-child", worktreeRoot: null },
 			},
 		});
+	});
+
+	it("replays a mixed-platform parent relation on the current host", async () => {
+		const agentDir = await temp();
+		const store = new SpawnAuthorityStore(agentDir, identityKey);
+		await store.open();
+		const owner = await store.claimOrJoin("windows-relation", bindingMac);
+		if (owner.kind !== "owner") throw new Error("expected owner");
+		const at = Date.now();
+		await store.persistTransition("windows-relation", {
+			claimId: owner.claim.claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "windows-child",
+		});
+		const relation: SpawnRelationV1 = {
+			version: SPAWN_RELATION_VERSION,
+			relationId: "windows-relation-id",
+			parentSessionId: "windows-parent",
+			rootSessionId: "windows-parent",
+			childSessionId: "windows-child",
+			createdAt: at,
+			workspace: {
+				cwd: "C:\\workspace\\windows-child",
+				worktreeRoot: "C:\\workspace\\windows-child",
+				worktree: {
+					path: "C:\\workspace\\windows-child",
+					name: "task-a",
+					branch: "task-a",
+					created: true,
+					reused: false,
+				},
+			},
+		};
+		await store.persistTransition("windows-relation", {
+			claimId: owner.claim.claimId,
+			from: "substrate_starting",
+			to: "authority_active",
+			childId: "windows-child",
+			authority: {
+				version: 1,
+				authorityId: "windows-authority",
+				claimId: owner.claim.claimId,
+				childId: "windows-child",
+				ownerSessionId: "windows-parent",
+				ownerKind: "parent",
+				ownerEndpointGeneration: 1,
+				ownerPid: 4242,
+				ownerIncarnation: "owner-inc",
+				ownerCwd: "C:\\workspace\\parent",
+				ownerStateRoot: "C:\\workspace\\parent\\.gjc\\state",
+				lifecycleIdentity: "windows-relation",
+				substrateKind: "headless",
+				providerIdentity: "test-provider",
+				pid: 4242,
+				processIncarnation: "inc-4242",
+				endpointGeneration: 2,
+				endpointPid: 4242,
+				endpointIncarnation: "inc-4242",
+				endpointCwd: "C:\\workspace\\windows-child",
+				endpointStateRoot: "C:\\workspace\\windows-child\\.gjc\\state",
+				closeState: "active",
+				relation,
+				createdAt: at,
+				updatedAt: at,
+			},
+		});
+		const reopened = new SpawnAuthorityStore(agentDir, identityKey);
+		await reopened.open();
+		expect(reopened.relationsForParent("windows-parent")).toEqual([{ relation, closeState: "active" }]);
+	});
+
+	it("projects a legacy authority with a foreign-platform locator into the retained graph", async () => {
+		const agentDir = await temp();
+		const store = new SpawnAuthorityStore(agentDir, identityKey);
+		await store.open();
+		const owner = await store.claimOrJoin("legacy-windows", bindingMac);
+		if (owner.kind !== "owner") throw new Error("expected owner");
+		await store.persistTransition("legacy-windows", {
+			claimId: owner.claim.claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "legacy-windows-child",
+		});
+		const at = Date.now();
+		await store.persistTransition("legacy-windows", {
+			claimId: owner.claim.claimId,
+			from: "substrate_starting",
+			to: "authority_active",
+			childId: "legacy-windows-child",
+			authority: {
+				version: 1,
+				authorityId: "legacy-windows-authority",
+				claimId: owner.claim.claimId,
+				childId: "legacy-windows-child",
+				ownerSessionId: "legacy-windows-parent",
+				lifecycleIdentity: "legacy-windows",
+				substrateKind: "headless",
+				providerIdentity: "legacy-provider",
+				pid: 123,
+				processIncarnation: "legacy-inc",
+				endpointGeneration: 2,
+				endpointPid: 123,
+				endpointIncarnation: "legacy-inc",
+				endpointCwd: "C:\\workspace\\legacy-child",
+				endpointStateRoot: "C:\\workspace\\legacy-child\\.gjc\\state",
+				closeState: "active",
+				createdAt: at,
+				updatedAt: at,
+			},
+		});
+		const relations = store.relationsForParent("legacy-windows-parent");
+		expect(relations).toHaveLength(1);
+		expect(isSpawnRelationV1(relations[0]!.relation)).toBe(true);
+		expect(relations[0]).toMatchObject({
+			closeState: "active",
+			relation: {
+				parentSessionId: "legacy-windows-parent",
+				childSessionId: "legacy-windows-child",
+				workspace: { cwd: "C:\\workspace\\legacy-child", worktreeRoot: null },
+			},
+		});
+	});
+
+	it("persists and replays a foreign-platform worktree intent on the current host", async () => {
+		const agentDir = await temp();
+		const store = new SpawnAuthorityStore(agentDir, identityKey);
+		await store.open();
+		const intent = {
+			version: 1 as const,
+			repoRoot: "C:\\workspace\\repo",
+			worktreePath: "C:\\workspace\\repo\\.worktrees\\shared",
+			detached: false,
+			baseRef: "HEAD",
+			branchName: "shared",
+			existedBefore: true,
+			branchExistedBefore: true,
+			ownershipProof: "shared-worktree-ownership-proof",
+		};
+		const owner = await store.claimOrJoin("windows-worktree", bindingMac, bindingMac, "parent-session", intent);
+		expect(owner.kind).toBe("owner");
+		const reopened = new SpawnAuthorityStore(agentDir, identityKey);
+		await reopened.open();
+		expect(reopened.claim("windows-worktree")?.worktree).toEqual(intent);
 	});
 
 	it("reserves a worktree target across pending claims until the host is indexed or the claim closes", async () => {

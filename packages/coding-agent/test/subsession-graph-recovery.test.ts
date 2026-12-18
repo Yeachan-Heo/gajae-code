@@ -1,11 +1,18 @@
 import { beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { AuthStorage, getBundledModel } from "@gajae-code/ai";
 import { TempDir } from "@gajae-code/utils";
+import { runSessionHost } from "../src/commands/sdk";
+import { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { TreeSelectorComponent } from "../src/modes/components/tree-selector";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
+import { deriveLifecycleDeadlines } from "../src/sdk/broker/lifecycle";
+import { createLifecycleAgentSession } from "../src/sdk/lifecycle-session";
 import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
 import { bindSessionSubsessions } from "../src/sdk/subsession-bootstrap";
 import {
@@ -113,6 +120,56 @@ describe("durable subsession graph and recovery", () => {
 		expect(isSpawnRelationV1({ ...older, version: 2 })).toBe(false);
 	});
 
+	test("accepts persisted relations with absolute locators from another operating system", () => {
+		const windowsDrive = relation({
+			childSessionId: "windows-child",
+			createdAt: 10,
+			workspace: {
+				cwd: "C:\\workspace\\windows-child",
+				worktreeRoot: "C:\\workspace\\windows-child",
+				worktree: {
+					path: "C:\\workspace\\windows-child",
+					name: "task-a",
+					branch: "task-a",
+					created: true,
+					reused: false,
+				},
+			},
+		});
+		const windowsUnc = relation({
+			childSessionId: "unc-child",
+			createdAt: 20,
+			workspace: {
+				cwd: "\\\\server\\share\\windows-child",
+				worktreeRoot: "\\\\server\\share\\windows-child",
+			},
+		});
+		expect(isSpawnRelationV1(windowsDrive)).toBe(true);
+		expect(isSpawnRelationV1(windowsUnc)).toBe(true);
+		expect(
+			isSpawnRelationV1(
+				relation({
+					childSessionId: "drive-relative",
+					workspace: { cwd: "C:repo", worktreeRoot: null },
+				}),
+			),
+		).toBe(false);
+		expect(
+			isSpawnRelationV1(
+				relation({
+					childSessionId: "relative-worktree",
+					workspace: { cwd: "/workspace/child", worktreeRoot: null, worktree: { path: "relative" } },
+				}),
+			),
+		).toBe(false);
+		expect(
+			readSubsessionLinks([
+				{ type: "custom", customType: SUBSESSION_LINK_CUSTOM_TYPE, data: windowsUnc },
+				{ type: "custom", customType: SUBSESSION_LINK_CUSTOM_TYPE, data: windowsDrive },
+			]).map(link => link.childSessionId),
+		).toEqual(["windows-child", "unc-child"]);
+	});
+
 	test("writes child provenance into the fresh session header and metadata projection", async () => {
 		using temp = TempDir.createSync("@gjc-spawn-provenance-");
 		const provenance = relation({
@@ -154,6 +211,136 @@ describe("durable subsession graph and recovery", () => {
 		expect(records.some(record => record.customType === SUBSESSION_LINK_CUSTOM_TYPE)).toBe(true);
 		const metadata = await readSessionMetadata([file!]);
 		expect(metadata[0]?.spawnProvenance).toEqual(provenance);
+	});
+
+	test("forwards lifecycle request provenance into lifecycle session construction", async () => {
+		using temp = TempDir.createSync("@gjc-lifecycle-forward-");
+		const cwd = path.join(temp.path(), "workspace");
+		const agentDir = path.join(temp.path(), "agent");
+		const stateRoot = path.join(cwd, ".gjc", "state");
+		const sessionId = "lifecycle-forward-child";
+		const effectMarker = "lifecycle-forward-marker";
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(
+			path.join(stateRoot, "sdk", `${sessionId}.lifecycle.json`),
+			JSON.stringify({ pid: process.pid, effectMarker, incarnation: "test-incarnation" }),
+		);
+		const names = [
+			"GJC_AGENT_DIR",
+			"GJC_STATE_ROOT",
+			"GJC_LIFECYCLE_REQUEST_ID",
+			"GJC_SDK_LIFECYCLE_REQUEST",
+			"GJC_SESSION_ID",
+		] as const;
+		const previous = names.map(name => process.env[name]);
+		const provenance = relation({ childSessionId: sessionId });
+		let received: unknown;
+		try {
+			process.env.GJC_AGENT_DIR = agentDir;
+			process.env.GJC_STATE_ROOT = stateRoot;
+			process.env.GJC_LIFECYCLE_REQUEST_ID = effectMarker;
+			process.env.GJC_SESSION_ID = sessionId;
+			process.env.GJC_SDK_LIFECYCLE_REQUEST = JSON.stringify({
+				operation: "session.create",
+				sessionId,
+				cwd,
+				stateRoot,
+				effectMarker,
+				spawnProvenance: provenance,
+				...deriveLifecycleDeadlines(1_000, 10_000),
+			});
+			await expect(
+				runSessionHost({
+					cwd,
+					now: () => 1_000,
+					sleep: async ms => {
+						if (ms > 0) await new Promise<void>(() => {});
+					},
+					processIncarnation: () => "test-incarnation",
+					createLifecycleAgentSession: async (options, owner) => {
+						if (!owner) throw new Error("Expected lifecycle startup owner.");
+						expect(options?.sessionManager).toBeUndefined();
+						received = options?.spawnProvenance;
+						return {
+							capability: owner.capability,
+							rollback: owner.rollback,
+							failure: owner.capability.normalizeFailure("registration", "failed", "controlled capture stop"),
+							cleanupComplete: true,
+						};
+					},
+				}),
+			).rejects.toThrow("controlled capture stop");
+			expect(received).toEqual(provenance);
+		} finally {
+			names.forEach((name, index) => {
+				const value = previous[index];
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			});
+		}
+	});
+
+	test("writes spawn provenance into persistent lifecycle-created child headers and metadata", async () => {
+		using temp = TempDir.createSync("@gjc-lifecycle-header-");
+		const cwd = path.join(temp.path(), "workspace");
+		const agentDir = path.join(temp.path(), "agent");
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const sessionId = "lifecycle-header-child";
+		const provenance = relation({
+			childSessionId: sessionId,
+			parentSessionId: "lifecycle-parent",
+			rootSessionId: "lifecycle-parent",
+		});
+		const previous = [process.env.GJC_LIFECYCLE_REQUEST_ID, process.env.GJC_SESSION_ID];
+		const authStorage = await AuthStorage.create(":memory:");
+		const settings = Settings.isolated();
+		process.env.GJC_LIFECYCLE_REQUEST_ID = "lifecycle-header-marker";
+		process.env.GJC_SESSION_ID = sessionId;
+		try {
+			const created = await createLifecycleAgentSession({
+				cwd,
+				agentDir,
+				authStorage,
+				modelRegistry: new ModelRegistry(authStorage),
+				settings,
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableLsp: false,
+				toolNames: [],
+				spawnProvenance: provenance,
+			});
+			if ("failure" in created) throw new Error(`Lifecycle session construction failed: ${created.failure.message}`);
+			try {
+				const manager = created.session.sessionManager;
+				expect(manager.getSessionId()).toBe(sessionId);
+				await manager.ensureOnDisk();
+				const file = manager.getSessionFile();
+				expect(file).toBeDefined();
+				const records = (await Bun.file(file!).text())
+					.trim()
+					.split("\n")
+					.map(line => JSON.parse(line) as Record<string, unknown>);
+				expect(records[0]?.id).toBe(sessionId);
+				expect(records[0]?.spawnProvenance).toEqual(provenance);
+				const metadata = await readSessionMetadata([file!]);
+				expect(metadata[0]?.spawnProvenance).toEqual(provenance);
+			} finally {
+				await created.session.dispose();
+			}
+		} finally {
+			authStorage.close();
+			await settings.close().catch(() => {});
+			if (previous[0] === undefined) delete process.env.GJC_LIFECYCLE_REQUEST_ID;
+			else process.env.GJC_LIFECYCLE_REQUEST_ID = previous[0];
+			if (previous[1] === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous[1];
+		}
 	});
 
 	test("records the parent transcript link after spawn and forwards explicit worktree metadata", async () => {
@@ -635,6 +822,56 @@ describe("durable subsession graph and recovery", () => {
 			inventory.mockRestore();
 			await unavailable.dispose();
 			await omitting.dispose();
+		}
+	});
+
+	test("resolves a linked child transcript whose relation has another platform's locator", async () => {
+		using temp = TempDir.createSync("@gjc-link-mixed-os-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linkedFile = path.join(temp.path(), "linked-child.jsonl");
+		await Bun.write(linkedFile, sessionFile("linked-child", [messageRecord("m1", "linked history")]));
+		const linked = relation({
+			childSessionId: "linked-child",
+			label: "Windows child",
+			workspace: { cwd: "C:\\workspace\\linked-child", worktreeRoot: "C:\\workspace\\linked-child" },
+		});
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
+			{ id: "linked-child", path: linkedFile } as never,
+		]);
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => {
+					throw new Error("broker unavailable");
+				},
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		try {
+			const expected = [
+				{
+					sessionId: "linked-child",
+					label: "Windows child",
+					cwd: "C:\\workspace\\linked-child",
+					hostState: "offline" as const,
+					relation: linked,
+					sessionFile: linkedFile,
+				},
+			];
+			expect(await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path())).toEqual(expected);
+			expect(await service.loadRetainedChildren()).toEqual(expected);
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
 		}
 	});
 
