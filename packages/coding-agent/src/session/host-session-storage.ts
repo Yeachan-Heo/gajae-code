@@ -45,30 +45,48 @@ export function resetHostSessionStorageForTests(): void {
  * of silently falling back to plaintext file storage. The path selects code to import, so a
  * repository `.env` must not choose it.
  */
-type HostStorageModuleResolution =
+export type HostStorageModuleResolution =
 	| { kind: "unset" }
 	| { kind: "trusted"; specifier: string }
 	| { kind: "untrusted" }
-	| { kind: "unprovable" };
+	| { kind: "unprovable" }
+	| { kind: "ambiguous" };
 
-function trustedHostSessionStorageModule(env: Record<string, string | undefined>): HostStorageModuleResolution {
-	const raw = env[HOST_SESSION_STORAGE_MODULE_ENV];
-	if (!raw) return { kind: "unset" };
-	let snapshots: ProjectEnvSnapshot[];
+export function resolveHostSessionStorageModule(
+	env: Record<string, string | undefined>,
+	snapshots?: readonly ProjectEnvSnapshot[],
+): HostStorageModuleResolution {
+	const candidates: Array<{ name: string; value: string }> = [];
+	for (const name of Object.keys(env)) {
+		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		const value = env[name];
+		if (value) candidates.push({ name, value });
+	}
+	if (candidates.length === 0) return { kind: "unset" };
+	let environmentSnapshots: readonly ProjectEnvSnapshot[];
 	try {
-		snapshots = [projectEnvSnapshot(process.cwd()), startupProjectEnvSnapshot()];
+		environmentSnapshots = snapshots ?? [projectEnvSnapshot(process.cwd()), startupProjectEnvSnapshot()];
 	} catch {
 		return { kind: "unprovable" };
 	}
-	if (snapshots.some(snapshot => snapshot.incomplete)) return { kind: "unprovable" };
-	let accepted: string | undefined;
-	for (const snapshot of snapshots) {
-		const trusted = trustedCoordinatorEnv(HOST_SESSION_STORAGE_MODULE_ENV, env, snapshot);
-		if (trusted === undefined) return { kind: "untrusted" };
-		if (accepted !== undefined && accepted !== trusted) return { kind: "untrusted" };
-		accepted = trusted;
+	if (environmentSnapshots.some(snapshot => snapshot.incomplete)) return { kind: "unprovable" };
+	const trustedValues = new Set<string>();
+	for (const candidate of candidates) {
+		let trustedValue: string | undefined;
+		let rejected = false;
+		for (const snapshot of environmentSnapshots) {
+			const trusted = trustedCoordinatorEnv(candidate.name, env, snapshot);
+			if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) {
+				rejected = true;
+				break;
+			}
+			trustedValue = trusted;
+		}
+		if (!rejected && trustedValue !== undefined) trustedValues.add(trustedValue);
 	}
-	return accepted === undefined ? { kind: "unset" } : { kind: "trusted", specifier: accepted };
+	if (trustedValues.size === 0) return { kind: "untrusted" };
+	if (trustedValues.size > 1) return { kind: "ambiguous" };
+	return { kind: "trusted", specifier: [...trustedValues][0]! };
 }
 
 function moduleUrl(specifier: string): string {
@@ -76,6 +94,16 @@ function moduleUrl(specifier: string): string {
 	if (!path.isAbsolute(specifier))
 		throw new Error(`${HOST_SESSION_STORAGE_MODULE_ENV} must be an absolute path or a file: URL.`);
 	return pathToFileURL(specifier).href;
+}
+
+export function isValidHostSessionStorageModuleSpecifier(specifier: unknown): specifier is string {
+	if (typeof specifier !== "string" || specifier.length === 0) return false;
+	try {
+		moduleUrl(specifier.trim());
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function assertSessionStorage(value: unknown, specifier: string): SessionStorage {
@@ -89,26 +117,20 @@ function assertSessionStorage(value: unknown, specifier: string): SessionStorage
 }
 
 /**
- * The host-supplied storage named by `env`, or `undefined` when none is configured. One
- * instance per module specifier is built and reused for the life of the process.
+ * The broker launch environment named through `setBrokerLaunchEnvironment`, so in-process readers
+ * (ACP history, offline tail) load the same configured store as the broker they configure.
  */
-export function loadHostSessionStorage(
-	env: Record<string, string | undefined> = process.env,
-): Promise<SessionStorage> | undefined {
-	if (!env[HOST_SESSION_STORAGE_MODULE_ENV]) return undefined;
-	const resolution = trustedHostSessionStorageModule(env);
-	if (resolution.kind === "unprovable") {
-		return Promise.reject(
-			new Error(
-				"Host session storage module provenance is incomplete; refusing to fall back to plaintext file storage.",
-			),
-		);
-	}
-	if (resolution.kind !== "trusted") {
-		if (env === process.env) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
-		return undefined;
-	}
-	const specifier = resolution.specifier;
+let brokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
+
+export function setBrokerLaunchHostSessionStorageEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
+	brokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
+}
+
+export function resolveConfiguredHostSessionStorageModule(): HostStorageModuleResolution {
+	return resolveHostSessionStorageModule(brokerLaunchEnvironment ?? process.env);
+}
+
+function loadHostSessionStorageSpecifier(specifier: string): Promise<SessionStorage> {
 	let pending = cache.get(specifier);
 	if (!pending) {
 		pending = (async () => {
@@ -125,4 +147,50 @@ export function loadHostSessionStorage(
 		pending.catch(() => cache.delete(specifier));
 	}
 	return pending;
+}
+
+export interface LoadHostSessionStorageOptions {
+	/** Broker-verified provenance carried across the host launch boundary. */
+	brokerVerifiedModule?: string;
+	/** A configured but rejected module fails closed instead of selecting file storage. */
+	failOnRejected?: boolean;
+}
+
+/**
+ * The host-supplied storage named by `env`, or `undefined` when none is configured. One
+ * instance per module specifier is built and reused for the life of the process.
+ */
+export function loadHostSessionStorage(
+	env?: Record<string, string | undefined>,
+	options: LoadHostSessionStorageOptions = {},
+): Promise<SessionStorage> | undefined {
+	if (options.brokerVerifiedModule !== undefined) {
+		if (!isValidHostSessionStorageModuleSpecifier(options.brokerVerifiedModule))
+			return Promise.reject(
+				new Error(`${HOST_SESSION_STORAGE_MODULE_ENV} must be an absolute path or a file: URL.`),
+			);
+		return loadHostSessionStorageSpecifier(options.brokerVerifiedModule.trim());
+	}
+	const resolvedEnv = env ?? brokerLaunchEnvironment ?? process.env;
+	const resolution = resolveHostSessionStorageModule(resolvedEnv);
+	if (resolution.kind === "unset") return undefined;
+	if (resolution.kind === "unprovable" || resolution.kind === "ambiguous") {
+		return Promise.reject(
+			new Error(
+				"Host session storage module provenance is incomplete; refusing to fall back to plaintext file storage.",
+			),
+		);
+	}
+	if (resolution.kind === "untrusted") {
+		if (options.failOnRejected) {
+			return Promise.reject(
+				new Error(
+					"Host session storage module provenance is not trusted; refusing to fall back to plaintext file storage.",
+				),
+			);
+		}
+		if (resolvedEnv === process.env) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		return undefined;
+	}
+	return loadHostSessionStorageSpecifier(resolution.specifier);
 }

@@ -343,6 +343,8 @@ export type BrokerArtifactTree = {
 export type BrokerCleanupEvidence = {
 	phase: "artifacts" | "transcript" | "metadata" | "lifecycle";
 	cleanupReceiptVersion?: 1;
+	/** Delete cleanup replayed through the configured host session store instead of managed files. */
+	hostStorage?: true;
 	/** Ledger-bound deletion target; never reconstructed from a retry request. */
 	sessionsRoot?: string;
 	transcriptPath?: string;

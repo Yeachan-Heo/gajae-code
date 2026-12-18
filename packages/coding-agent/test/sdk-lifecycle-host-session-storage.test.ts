@@ -173,6 +173,84 @@ describe("lifecycle host with a host-supplied session store", () => {
 		).rejects.toThrow("Lifecycle saved session authority changed before the session host consumed it.");
 	});
 
+	it("rejects a host-store resume whose admitted inode changed while bytes and digest stayed equal", async () => {
+		const agentDir = path.join(root, "agent");
+		const created = await openLifecycleSessionManager(request("session.create"), root, agentDir);
+		const manager = created.sessionManager;
+		if (!manager) throw new Error("Expected the host store to produce a session manager");
+		manager.appendMessage({ role: "user", content: "sealed hello", timestamp: Date.now() });
+		manager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "sealed reply" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await manager.flush();
+		const sessionFile = manager.getSessionFile();
+		const sessionId = manager.getSessionId();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await manager.close();
+
+		const sessionIdentity = await admittedIdentity(sessionFile);
+		const tamperedIdentity = {
+			...sessionIdentity,
+			ino: (BigInt(sessionIdentity.ino) + 1n).toString(),
+		};
+		await expect(
+			openLifecycleSessionManager(
+				request("session.resume", {
+					sessionId,
+					sessionPath: sessionFile,
+					sessionIdentity: tamperedIdentity,
+				}),
+				root,
+				agentDir,
+			),
+		).rejects.toThrow("Lifecycle saved session authority changed before the session host consumed it.");
+	});
+
+	it("keeps a target project's dotenv from downgrading a broker-verified host store", async () => {
+		const agentDir = path.join(root, "agent");
+		await fs.writeFile(path.join(root, ".env"), `${HOST_SESSION_STORAGE_MODULE_ENV}=${moduleFile}\n`);
+		const previousCwd = process.cwd();
+		process.chdir(root);
+		try {
+			await expect(openLifecycleSessionManager(request("session.create"), root, agentDir)).rejects.toThrow(
+				/provenance/,
+			);
+			const created = await openLifecycleSessionManager(
+				request("session.create", { hostSessionStorageModule: moduleFile }),
+				root,
+				agentDir,
+			);
+			const manager = created.sessionManager;
+			if (!manager) throw new Error("Expected the host store to produce a session manager");
+			manager.appendMessage({ role: "user", content: "verified provenance", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session file");
+			await manager.close();
+			expect(store().existsSync(sessionFile)).toBe(true);
+			expect(store().readTextSync(sessionFile)).toContain("verified provenance");
+			const onDisk = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
+			expect(onDisk).toEqual([]);
+		} finally {
+			process.chdir(previousCwd);
+		}
+	});
+
 	it("refuses to fork through a host store and never falls back to files", async () => {
 		await expect(
 			openLifecycleSessionManager(

@@ -13,7 +13,7 @@ import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
-import { brokerOwnerForTest } from "../src/sdk/broker/ensure";
+import { brokerOwnerForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import { canonicalSessionCwd, DEFAULT_SESSION_RETENTION_MAX_AGE_MS } from "../src/sdk/broker/session-index";
 import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -206,7 +206,12 @@ test("session/list includes validated host-store transcripts for their workspace
 	const vault = path.join(root, "vault");
 	const logicalRoot = path.join(agentDir, "sessions");
 	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
-	const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+	const envNames = [
+		HOST_SESSION_STORAGE_MODULE_ENV,
+		"GJC_TEST_VAULT_DIR",
+		"GJC_TEST_VAULT_LOGICAL_ROOT",
+		"GJC_TEST_VAULT_DENY_READ_SNAPSHOT",
+	] as const;
 	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
 	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
 	process.env.GJC_TEST_VAULT_DIR = vault;
@@ -230,16 +235,59 @@ test("session/list includes validated host-store transcripts for their workspace
 	await manager.close();
 	if (!sessionPath) throw new Error("Expected a host-store transcript path");
 	await expect(fs.stat(sessionPath)).rejects.toThrow();
+	const managed = await saveTranscript(cwd, agentDir, { prompt: "managed plaintext", mtimeMs: Date.now() });
+	const oversizedId = "oversized-host-header";
+	await storage.writeTextSync(
+		path.join(logicalRoot, `${oversizedId}.jsonl`),
+		`${JSON.stringify({ type: "session", id: oversizedId, cwd, padding: "x".repeat(70 * 1024) })}\n`,
+	);
+	process.env.GJC_TEST_VAULT_DENY_READ_SNAPSHOT = "1";
 	await fakeIndexBroker(agentDir, []);
 	const acp = new AcpAgent(connection([]), { agentDir });
 	const canonicalCwd = await canonicalSessionCwd(cwd);
 	const listed = await acp.listSessions({ cwd });
 	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+	expect(listed.sessions.some(session => session.sessionId === managed.sessionId)).toBe(false);
 	expect(listed.sessions[0]?.cwd).toBe(canonicalCwd);
 	const foreign = await acp.listSessions({ cwd: other });
 	expect(foreign.sessions.some(session => session.sessionId === sessionId)).toBe(false);
 	const global = await acp.listSessions({});
 	expect(global.sessions.some(session => session.sessionId === sessionId)).toBe(true);
+	expect(global.sessions.some(session => session.sessionId === oversizedId)).toBe(false);
+});
+
+test("session/list loads a host store configured only in the broker launch environment", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-launch-env-");
+	const vault = path.join(root, "vault");
+	const logicalRoot = path.join(agentDir, "sessions");
+	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+	const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
+	restoreEnv.push(() => {
+		setBrokerLaunchEnvironment(undefined);
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	setBrokerLaunchEnvironment({ ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule });
+	const storage = createSessionStorage();
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+	manager.appendMessage({ role: "user", content: "launch env saved history", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const sessionId = manager.getSessionId();
+	await manager.close();
+	await fakeIndexBroker(agentDir, []);
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
 });
 
 test("session/list pages one consistent snapshot of mixed index and transcript rows", async () => {

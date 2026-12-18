@@ -514,71 +514,83 @@ export async function openLifecycleSessionManager(
 		) {
 			throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
 		}
-		const hostStorage = await loadHostSessionStorage();
+		const loadHostStorage = async () => {
+			const loading = loadHostSessionStorage(undefined, {
+				...(request.hostSessionStorageModule ? { brokerVerifiedModule: request.hostSessionStorageModule } : {}),
+				failOnRejected: true,
+			});
+			return loading ? await loading : undefined;
+		};
 		if (request.operation === "session.create") {
 			if (request.ephemeral === true) {
 				// Ephemeral sessions keep transcripts in memory only
 				sessionManager = SessionManager.inMemory(cwd);
-			} else if (hostStorage) {
-				sessionManager = SessionManager.create(
-					cwd,
+			} else {
+				const hostStorage = await loadHostStorage();
+				if (hostStorage) {
+					sessionManager = SessionManager.create(
+						cwd,
+						SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+						hostStorage,
+						ownership,
+					);
+				} else {
+					sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				}
+			}
+		} else {
+			const hostStorage = await loadHostStorage();
+			if (hostStorage) {
+				// The host-owned store is not a managed directory on disk, so the filesystem inventory
+				// and native capture do not apply: the store itself is the authority for the transcript.
+				if (request.operation !== "session.resume")
+					throw new Error("A host-supplied session store supports create and resume, not fork.");
+				const source = lifecycleTranscriptSource(request, cwd);
+				const inspected = await SessionManager.inspectSessionTailReadOnly(source.path, hostStorage);
+				if (inspected.kind === "error" || inspected.identity.sessionId !== source.id)
+					throw new Error("The host-supplied session store has no resumable transcript for this session.");
+				if (!source.identity || !sameTranscriptIdentity(inspected.identity, source.identity))
+					throw new Error("Lifecycle saved session authority changed before the session host consumed it.");
+				const opened = await SessionManager.openExistingStrict(
+					inspected.identity,
 					SessionManager.explicitDestination(path.join(agentDir, "sessions")),
 					hostStorage,
-					ownership,
-				);
-			} else {
-				sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
-			}
-		} else if (hostStorage) {
-			// The host-owned store is not a managed directory on disk, so the filesystem inventory
-			// and native capture do not apply: the store itself is the authority for the transcript.
-			if (request.operation !== "session.resume")
-				throw new Error("A host-supplied session store supports create and resume, not fork.");
-			const source = lifecycleTranscriptSource(request, cwd);
-			const inspected = await SessionManager.inspectSessionTailReadOnly(source.path, hostStorage);
-			if (inspected.kind === "error" || inspected.identity.sessionId !== source.id)
-				throw new Error("The host-supplied session store has no resumable transcript for this session.");
-			if (!source.identity || inspected.identity.sha256 !== source.identity.sha256)
-				throw new Error("Lifecycle saved session authority changed before the session host consumed it.");
-			const opened = await SessionManager.openExistingStrict(
-				inspected.identity,
-				SessionManager.explicitDestination(path.join(agentDir, "sessions")),
-				hostStorage,
-				migrationPolicy,
-				lifecycleSettings.get("sessionMemory.mode"),
-				ownership,
-			);
-			if (opened.kind === "error")
-				throw new Error("The host-supplied session store changed while the session host opened it.");
-			sessionManager = opened.manager;
-		} else {
-			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
-			if (request.operation === "session.resume") {
-				const opened = await SessionManager.openExistingStrict(
-					snapshot.identity,
-					SessionManager.managedDestination(cwd, agentDir),
-					undefined,
 					migrationPolicy,
 					lifecycleSettings.get("sessionMemory.mode"),
 					ownership,
 				);
 				if (opened.kind === "error")
-					throw new Error("Lifecycle saved session authority changed while the session host opened it.");
+					throw new Error("The host-supplied session store changed while the session host opened it.");
 				sessionManager = opened.manager;
-				await revalidateLifecycleTranscript(snapshot.identity);
 			} else {
-				const forked = await SessionManager.forkFromCaptured(
-					snapshot,
-					cwd,
-					SessionManager.managedDestination(cwd, agentDir),
-					migrationPolicy,
-					lifecycleSettings.get("sessionMemory.mode"),
-					request.sourceEntryId,
-					ownership,
-				);
-				if (forked.kind === "error")
-					throw new Error("Lifecycle saved session authority changed while the session host forked it.");
-				sessionManager = forked.manager;
+				const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
+				if (request.operation === "session.resume") {
+					const opened = await SessionManager.openExistingStrict(
+						snapshot.identity,
+						SessionManager.managedDestination(cwd, agentDir),
+						undefined,
+						migrationPolicy,
+						lifecycleSettings.get("sessionMemory.mode"),
+						ownership,
+					);
+					if (opened.kind === "error")
+						throw new Error("Lifecycle saved session authority changed while the session host opened it.");
+					sessionManager = opened.manager;
+					await revalidateLifecycleTranscript(snapshot.identity);
+				} else {
+					const forked = await SessionManager.forkFromCaptured(
+						snapshot,
+						cwd,
+						SessionManager.managedDestination(cwd, agentDir),
+						migrationPolicy,
+						lifecycleSettings.get("sessionMemory.mode"),
+						request.sourceEntryId,
+						ownership,
+					);
+					if (forked.kind === "error")
+						throw new Error("Lifecycle saved session authority changed while the session host forked it.");
+					sessionManager = forked.manager;
+				}
 			}
 		}
 		result = { parsed, sessionManager };

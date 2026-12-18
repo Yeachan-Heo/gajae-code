@@ -24,7 +24,9 @@ import {
 } from "../../sdk/session-directory";
 import { readSessionMetadata } from "../../sdk/session-readonly/metadata";
 import { identityFor } from "../../sdk/session-readonly/scope";
+import type { SessionStorageStat } from "../../sdk/session-readonly/storage";
 import { loadHostSessionStorage } from "../../session/host-session-storage";
+import type { SessionStorage } from "../../session/session-storage";
 
 export const ACP_SESSION_PAGE_SIZE = 50;
 export const ACP_SESSION_LIST_CURSOR_TTL_MS = 15 * 60 * 1_000;
@@ -92,6 +94,65 @@ async function scanScope(scope: ManagedSessionScope, cwd: string): Promise<AcpSa
 }
 
 const HOST_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ACP_HOST_TRANSCRIPT_HEADER_MAX_BYTES = 64 * 1024;
+
+async function loadAcpHostSessionStorage(): Promise<SessionStorage | undefined> {
+	const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (!loading) return undefined;
+	try {
+		return await loading;
+	} catch (error) {
+		throw new AcpSdkAdapterError(
+			"unavailable",
+			`Saved ACP sessions could not be listed: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+}
+
+/** Bounded header read; full transcript snapshots are never used for enumeration. */
+async function readHostTranscriptHeader(
+	storage: SessionStorage,
+	file: string,
+): Promise<{ header: { type?: unknown; id?: unknown; cwd?: unknown }; stat: SessionStorageStat } | undefined> {
+	let stat: SessionStorageStat;
+	try {
+		stat = storage.statSync(file);
+	} catch {
+		return undefined;
+	}
+	if (!stat.isFile || stat.size <= 0) return undefined;
+	let bytes: Uint8Array | undefined;
+	let observedStat = stat;
+	if (typeof storage.readRangeSync === "function") {
+		try {
+			const length = Math.min(stat.size, ACP_HOST_TRANSCRIPT_HEADER_MAX_BYTES);
+			const range = storage.readRangeSync(file, 0, length);
+			bytes = range.bytes;
+			observedStat = range.stat;
+		} catch {
+			bytes = undefined;
+		}
+	}
+	if (!bytes) {
+		try {
+			const prefix = await storage.readTextPrefix(file, ACP_HOST_TRANSCRIPT_HEADER_MAX_BYTES);
+			bytes = Buffer.from(prefix, "utf8");
+		} catch {
+			return undefined;
+		}
+	}
+	const newline = bytes.indexOf(0x0a);
+	if (newline < 0 || !observedStat.isFile) return undefined;
+	const lineBytes = bytes.subarray(0, newline);
+	if (lineBytes.byteLength > ACP_HOST_TRANSCRIPT_HEADER_MAX_BYTES) return undefined;
+	let header: { type?: unknown; id?: unknown; cwd?: unknown };
+	try {
+		header = JSON.parse(Buffer.from(lineBytes).toString("utf8"));
+	} catch {
+		return undefined;
+	}
+	return { header, stat: observedStat };
+}
 
 function hostWorkspaceIdentity(cwd: string) {
 	try {
@@ -107,19 +168,14 @@ function hostWorkspaceIdentity(cwd: string) {
  * header workspace/session-id checks as the broker's exact lookup, and ids that would
  * be ambiguous within a workspace are omitted. No plaintext managed file is consulted.
  */
-async function listHostStoredTranscripts(input: {
-	agentDir: string;
-	cwd?: string;
-	canonicalCwd?: string;
-}): Promise<AcpSavedTranscriptRow[]> {
-	const loading = loadHostSessionStorage();
-	if (!loading) return [];
-	const storage = await loading.catch(error => {
-		throw new AcpSdkAdapterError(
-			"unavailable",
-			`Saved ACP sessions could not be listed: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	});
+async function listHostStoredTranscripts(
+	input: {
+		agentDir: string;
+		cwd?: string;
+		canonicalCwd?: string;
+	},
+	storage: SessionStorage,
+): Promise<AcpSavedTranscriptRow[]> {
 	const root = path.resolve(input.agentDir, "sessions");
 	const requestedIdentity = input.cwd === undefined ? undefined : hostWorkspaceIdentity(input.cwd);
 	if (input.cwd !== undefined && requestedIdentity === undefined) return [];
@@ -142,22 +198,9 @@ async function listHostStoredTranscripts(input: {
 		const relative = path.relative(root, resolvedFile);
 		if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !resolvedFile.endsWith(".jsonl"))
 			continue;
-		let snapshot: ReturnType<NonNullable<typeof storage.readSnapshotSync>>;
-		try {
-			if (!storage.readSnapshotSync) continue;
-			snapshot = storage.readSnapshotSync(resolvedFile);
-		} catch {
-			continue;
-		}
-		if (!snapshot.stat.isFile) continue;
-		const newline = snapshot.bytes.indexOf(0x0a);
-		if (newline < 0) continue;
-		let header: { type?: unknown; id?: unknown; cwd?: unknown };
-		try {
-			header = JSON.parse(Buffer.from(snapshot.bytes.subarray(0, newline)).toString("utf8"));
-		} catch {
-			continue;
-		}
+		const parsed = await readHostTranscriptHeader(storage, resolvedFile);
+		if (!parsed) continue;
+		const { header } = parsed;
 		if (
 			header.type !== "session" ||
 			typeof header.id !== "string" ||
@@ -178,7 +221,7 @@ async function listHostStoredTranscripts(input: {
 				sessionId: header.id,
 				cwd: requestedIdentity ? (input.canonicalCwd ?? requestedIdentity.canonicalPath) : workspace.canonicalPath,
 				path: resolvedFile,
-				mtimeMs: snapshot.stat.mtimeMs,
+				mtimeMs: parsed.stat.mtimeMs,
 			},
 			workspaceKey: `${workspace.platform}\0${workspace.canonicalPath}`,
 			sessionId: header.id,
@@ -205,21 +248,20 @@ export async function listAcpSavedTranscripts(input: {
 	cwd?: string;
 	canonicalCwd?: string;
 }): Promise<AcpSavedTranscriptRow[]> {
+	const hostStorage = await loadAcpHostSessionStorage();
+	// A configured host store is authoritative: managed plaintext files are not candidates.
+	if (hostStorage) return await listHostStoredTranscripts(input, hostStorage);
 	if (input.cwd !== undefined) {
 		const resolved = await resolveManagedSessionScope({ cwd: input.cwd, agentDir: input.agentDir });
-		const managed =
-			resolved.kind !== "resolved"
-				? []
-				: await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd);
-		const hosted = await listHostStoredTranscripts(input);
-		return [...managed, ...hosted];
+		return resolved.kind !== "resolved"
+			? []
+			: await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd);
 	}
 	const scopes = await resolveRecentSessionScopes({ agentDir: input.agentDir, allWorkspaces: true });
 	if (scopes.kind !== "complete")
 		throw new AcpSdkAdapterError("unavailable", `Saved ACP sessions could not be listed: ${scopes.message}`);
 	const rows: AcpSavedTranscriptRow[] = [];
 	for (const scope of scopes.scopes) rows.push(...(await scanScope(scope, scope.canonicalCwd)));
-	rows.push(...(await listHostStoredTranscripts(input)));
 	return rows;
 }
 
@@ -315,7 +357,11 @@ export async function acpSessionInfos(
 	const unnamed = rows.filter(row => !liveMetadata.get(row.sessionId)?.title && !row.title && row.transcriptPath);
 	const transcriptTitles = new Map<string, string>();
 	if (unnamed.length > 0) {
-		for (const info of await readSessionMetadata(unnamed.map(row => row.transcriptPath!))) {
+		const hostStorage = await loadAcpHostSessionStorage();
+		for (const info of await readSessionMetadata(
+			unnamed.map(row => row.transcriptPath!),
+			hostStorage,
+		)) {
 			const title =
 				(info.title ? oneLineTitle(info.title) : undefined) ??
 				(info.messageCount > 0 ? oneLineTitle(info.firstMessage) : undefined);

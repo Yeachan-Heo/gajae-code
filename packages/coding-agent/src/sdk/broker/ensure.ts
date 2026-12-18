@@ -16,7 +16,10 @@ import {
 	withFileLock,
 } from "../../config/file-lock";
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
-import { HOST_SESSION_STORAGE_MODULE_ENV } from "../../session/host-session-storage";
+import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	setBrokerLaunchHostSessionStorageEnvironment,
+} from "../../session/host-session-storage";
 import { SdkClient, SdkClientError } from "../client/client";
 import { type BrokerStartupExitRecord, clearBrokerStartupExitRecord, readBrokerStartupExitRecord } from "./broker-exit";
 import {
@@ -1415,6 +1418,7 @@ let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
  */
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
 	defaultBrokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
+	setBrokerLaunchHostSessionStorageEnvironment(defaultBrokerLaunchEnvironment);
 }
 
 /**

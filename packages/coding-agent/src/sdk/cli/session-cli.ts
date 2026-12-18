@@ -1748,7 +1748,7 @@ async function readRetainedTranscriptTail(
 	savedSession: SessionLifecycleSavedSession,
 	afterTranscriptId?: string,
 ): Promise<unknown[]> {
-	const hostStorage = loadHostSessionStorage();
+	const hostStorage = loadHostSessionStorage(undefined, { failOnRejected: true });
 	if (hostStorage) {
 		try {
 			const storage = await hostStorage;

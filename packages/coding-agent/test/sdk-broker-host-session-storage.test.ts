@@ -9,6 +9,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
+import { setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
 import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
@@ -135,6 +136,125 @@ describe("broker session.resume with a host-supplied session store", () => {
 		// Stop the resumed host so Windows releases its handles on the workspace before cleanup.
 		expect((await broker.handleRequest("session.close", { sessionId }, "vault-resume-close")).ok).toBe(true);
 	}, 90_000);
+
+	it("keeps a broker-verified store when the target project's dotenv declares the same or dynamic module", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		for (const [index, declaration] of [
+			`${HOST_SESSION_STORAGE_MODULE_ENV}=${vaultModule}`,
+			`${HOST_SESSION_STORAGE_MODULE_ENV}=$GJC_TEST_VAULT_MODULE`,
+		].entries()) {
+			await fs.writeFile(path.join(root, ".env"), `${declaration}\n`);
+			const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, `dotenv ${index}`);
+			const resumed = await broker.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+				`dotenv-resume-${index}`,
+			);
+			expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+			expect((await broker.handleRequest("session.close", { sessionId }, `dotenv-close-${index}`)).ok).toBe(true);
+		}
+	}, 120_000);
+
+	it("loads a store from the broker launch environment for host launch and offline tail", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const launchEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		setBrokerLaunchEnvironment(launchEnv);
+		cleanups.push(async () => {
+			setBrokerLaunchEnvironment(undefined);
+		});
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "launch env only");
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"launch-env-resume",
+		);
+		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+		expect((await broker.handleRequest("session.close", { sessionId }, "launch-env-close")).ok).toBe(true);
+		const tail = await runTail(root, agentDir, sessionId, {});
+		expect(tail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
+		expect(JSON.stringify(tail)).toContain("launch env only");
+	}, 120_000);
+
+	it("deletes a host-store transcript through session.delete with durable cleanup replay", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "delete me");
+		const marker = path.join(root, "fail-delete-once");
+		await fs.writeFile(marker, "1");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+		try {
+			const pending = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				"vault-delete-replay",
+			);
+			expect(pending).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+			});
+			expect(storage.existsSync(sessionPath)).toBe(true);
+			const completed = await broker.handleRequest("session.delete", { sessionId }, "vault-delete-replay");
+			expect(completed).toMatchObject({ ok: true, result: { sessionId } });
+			expect(storage.existsSync(sessionPath)).toBe(false);
+			expect(await broker.handleRequest("session.delete", { sessionId }, "vault-delete-replay")).toMatchObject({
+				ok: true,
+				result: { sessionId },
+			});
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		expect(listed).toMatchObject({ ok: true, result: { savedSessionOmission: { reason: "candidate_not_found" } } });
+		const onDisk = (await fs.readdir(root, { recursive: true }))
+			.map(file => file.replaceAll("\\", "/"))
+			.filter(file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"));
+		expect(onDisk).toEqual([]);
+	});
+
+	it("refuses host-store deletion when the store lacks verified deletion", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "not deletable");
+		const previous = process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE;
+		process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE = "1";
+		try {
+			const response = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				"vault-delete-unsupported",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(storage.existsSync(sessionPath)).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE;
+			else process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE = previous;
+		}
+	});
+
+	it("rejects a broker resume identity with matching digest but changed inode", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "identity bound");
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		const identity = (listed as { result?: { savedSession?: { identity?: Record<string, unknown> } } }).result
+			?.savedSession?.identity;
+		if (!identity) throw new Error("Expected saved session identity");
+		const tampered = { ...identity, ino: (BigInt(String(identity.ino)) + 1n).toString() };
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, sessionIdentity: tampered },
+			"tampered-identity",
+		);
+		expect(resumed).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	});
 
 	it("admits a host-store transcript through a symlink alias of the workspace", async () => {
 		if (process.platform === "win32") return;
