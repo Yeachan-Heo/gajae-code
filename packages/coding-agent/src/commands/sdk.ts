@@ -505,7 +505,7 @@ export async function openLifecycleSessionManager(
 	// this early. The post-open backstop below stays as the authoritative check.
 	if (request.operation === "session.resume" || request.operation === "session.fork") {
 		const transcriptPath = request.operation === "session.resume" ? request.sessionPath : request.sourceSessionPath;
-		if (transcriptPath && SessionManager.inspectTranscriptScope(transcriptPath)?.confined)
+		if (transcriptPath && (await SessionManager.isConfinedTranscriptHeader(transcriptPath)))
 			throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
 	}
 	const parsed = await lifecycleArgs(request, cwd, agentDir);

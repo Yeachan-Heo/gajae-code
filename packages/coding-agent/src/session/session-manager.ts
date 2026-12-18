@@ -26132,6 +26132,16 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether the transcript at `filePath` is confined, judged from the bounded header prefix
+	 * the session listing reads: no capture, claim, or full read. A fast refusal ahead of work
+	 * a confined target must not reach; the manager opened afterwards stays authoritative.
+	 */
+	static async isConfinedTranscriptHeader(filePath: string): Promise<boolean> {
+		const [listed] = await readSessionMetadata([filePath]).catch(() => []);
+		return listed !== undefined && sessionMatchesConfinement(listed, true);
+	}
+
+	/**
 	 * Read the filesystem scope and cwd recorded in an existing transcript header without
 	 * opening it for writing or creating it. Only the first line is decoded.
 	 * Returns `undefined` when the transcript cannot be captured (missing,

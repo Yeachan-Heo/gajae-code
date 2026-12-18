@@ -6612,7 +6612,7 @@ async function launchInput(
 		// Read-only, bounded header peek: refuses a confined target before a host is spawned
 		// with its cwd in the confined root, so the root's project settings and `.env` are
 		// never read by an unsandboxed process for it.
-		if (SessionManager.inspectTranscriptScope(saved.path)?.confined)
+		if (await SessionManager.isConfinedTranscriptHeader(saved.path))
 			return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 		return {
 			id: requested,
@@ -6649,7 +6649,7 @@ async function launchInput(
 	if ("ok" in source) return source;
 	// Same read-only, bounded peek as the resume path above: refuses a confined fork source
 	// before a host is spawned with its cwd in the confined root.
-	if (SessionManager.inspectTranscriptScope(source.path)?.confined)
+	if (await SessionManager.isConfinedTranscriptHeader(source.path))
 		return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 	return {
 		id: randomUUID(),
