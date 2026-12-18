@@ -4064,15 +4064,9 @@ async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> 
 	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
 }
 
-async function hasBlockedGjcTarget(
-	cwd: string,
-	targets: ExtractedTargets,
-	options: { allowPlanningArtifacts?: boolean; sessionId?: string | null } = {},
-): Promise<boolean> {
+async function hasBlockedGjcTarget(cwd: string, targets: ExtractedTargets): Promise<boolean> {
 	for (const rawPath of targets.paths) {
-		if (!(await isBlockedGjcPath(cwd, rawPath))) continue;
-		if (options.allowPlanningArtifacts && isAllowlistedPath(cwd, rawPath, options.sessionId)) continue;
-		return true;
+		if (await isBlockedGjcPath(cwd, rawPath)) return true;
 	}
 	return false;
 }
@@ -4341,15 +4335,12 @@ export async function getWorkflowMutationDecision(
 	if (!planning) {
 		// Bash is a compound command list, but its recognized writes to runtime-owned
 		// `.gjc/**` paths still bypass the planning phase guard outside a planning
-		// posture (notably during Ultragoal execution). Keep current-session spec/plan
-		// artifacts writable while blocking state, including cancellation markers.
+		// posture (notably during Ultragoal execution), where they could forge state
+		// such as the persistent Ultragoal cancellation marker.
 		if (
 			input.tool.name === "bash" &&
 			input.enforceWorkflowState !== false &&
-			(await hasBlockedGjcTarget(input.cwd, targets, {
-				allowPlanningArtifacts: true,
-				sessionId: guardContext.sessionId,
-			}))
+			(await hasBlockedGjcTarget(input.cwd, targets))
 		) {
 			const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
 			const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
