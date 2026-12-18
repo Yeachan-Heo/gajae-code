@@ -2,7 +2,13 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { BROKER_SPAWN_LOG_TAIL_BYTES, openBrokerSpawnLog, readBrokerSpawnLogTail } from "../src/sdk/broker/ensure";
+import {
+	BROKER_SPAWN_LOG_TAIL_BYTES,
+	brokerOwnerForTest,
+	ensureBroker,
+	openBrokerSpawnLog,
+	readBrokerSpawnLogTail,
+} from "../src/sdk/broker/ensure";
 
 test("concurrent broker spawn logs retain only their own diagnostics", async () => {
 	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawnlog-"));
@@ -34,3 +40,18 @@ test("concurrent broker spawn logs retain only their own diagnostics", async () 
 		await fs.rm(agentDir, { recursive: true, force: true });
 	}
 });
+
+test("broker stderr log survives a successful start", async () => {
+	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawnlog-retain-"));
+	try {
+		const discovery = await ensureBroker({ agentDir });
+		const logName = `broker-${discovery.pid}.log`;
+		const sdkEntries = await fs.readdir(path.join(agentDir, "sdk"));
+		expect(sdkEntries).toContain(logName);
+		expect(sdkEntries.filter(name => name.startsWith("broker-spawn."))).toEqual([]);
+		expect((await fs.stat(path.join(agentDir, "sdk", logName))).isFile()).toBe(true);
+	} finally {
+		await brokerOwnerForTest(agentDir)?.stop();
+		await fs.rm(agentDir, { recursive: true, force: true });
+	}
+}, 30_000);

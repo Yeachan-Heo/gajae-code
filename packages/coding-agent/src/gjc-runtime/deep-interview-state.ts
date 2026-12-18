@@ -151,6 +151,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+/** Older recorder envelopes relied on the session-scoped path. An explicit
+ * identity, including a malformed one, must never override that path. */
+export function matchesDeepInterviewIdentity(value: unknown, sessionId: string | undefined): boolean {
+	if (!isPlainObject(value)) return false;
+	return (
+		(value.session_id === undefined || value.session_id === sessionId) &&
+		(value.skill === undefined || value.skill === "deep-interview") &&
+		(value.mode === undefined || value.mode === "deep-interview") &&
+		(!isPlainObject(value.receipt) || value.receipt.skill === undefined || value.receipt.skill === "deep-interview")
+	);
+}
+
 /**
  * Interview transcript/scoring fields that are canonical under `state`. When a
  * legacy flattened envelope carries them at the top level they are hoisted into
@@ -209,6 +221,7 @@ export const ENVELOPE_RESERVED_STATE_KEYS = [
 	"source_state_revision",
 	"last_applied_draft_id",
 	"session_id",
+	"interview_generation",
 ] as const;
 
 /**
@@ -344,6 +357,11 @@ function asRecordArray(value: unknown): Record<string, unknown>[] {
 	return Array.isArray(value) ? value.filter(isPlainObject) : [];
 }
 
+function deepInterviewGeneration(envelope: DeepInterviewStateEnvelope): number {
+	const generation = envelope.interview_generation;
+	return typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0;
+}
+
 /**
  * Deep-interview-specific envelope merge. Unlike the generic shallow null-delete
  * merge, this keeps interview data nested under `state`, never deletes `state`,
@@ -381,17 +399,28 @@ export function mergeDeepInterviewEnvelope(
 	if (existingState.intent_contract_required === true) incomingState.intent_contract_required = true;
 	if (options.replace) {
 		normalizedIncoming.state = incomingState;
+		// A replacement is a runtime-owned new interview generation; ignore any
+		// caller-supplied generation so an old post-Other guard cannot survive it.
+		normalizedIncoming.interview_generation = deepInterviewGeneration(normalizedExisting) + 1;
 		return normalizedIncoming;
 	}
 
 	const merged: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(normalizedExisting)) {
-		if (key !== "state") merged[key] = value;
+		if (key !== "state" && key !== "interview_generation") merged[key] = value;
 	}
 	for (const [key, value] of Object.entries(normalizedIncoming)) {
-		if (key === "state") continue;
+		if (key === "state" || key === "interview_generation") continue;
 		if (value === null) delete merged[key];
 		else merged[key] = value;
+	}
+	// The interview generation is runtime-owned: an incremental write must not
+	// alter the post-Other guard discriminator, only --replace advances it.
+	if (
+		Object.hasOwn(normalizedExisting, "interview_generation") ||
+		Object.hasOwn(normalizedIncoming, "interview_generation")
+	) {
+		merged.interview_generation = deepInterviewGeneration(normalizedExisting);
 	}
 
 	const mergedState: Record<string, unknown> = { ...existingState };

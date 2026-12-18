@@ -134,7 +134,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function createHarness(turns: Scripted[], rules: Rule[]) {
+async function createHarness(turns: Scripted[], rules: Rule[], slowPublication = false) {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-ttsr-"));
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected bundled Anthropic test model");
@@ -161,6 +161,21 @@ async function createHarness(turns: Scripted[], rules: Rule[]) {
 			return "call" in scripted ? toolCallStream(m, scripted.call, scripted.deltas) : textStream(m, scripted.text);
 		}) satisfies AgentOptions["streamFn"],
 	});
+	if (slowPublication) {
+		const subscribe = agent.subscribeCanonicalEvents.bind(agent);
+		spyOn(agent, "subscribeCanonicalEvents").mockImplementation(processor =>
+			subscribe(async event => {
+				await processor(event);
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "aborted"
+				) {
+					await Bun.sleep(250);
+				}
+			}),
+		);
+	}
 	const settings = Settings.isolated({ "compaction.enabled": false, "todo.reminders": false });
 	settings.setModelRole("default", `${model.provider}/${model.id}`);
 	const ttsrManager = new TtsrManager({ interruptMode: "always", contextMode: "keep" });
@@ -332,6 +347,66 @@ test("an SDK turn interrupted once by a tool-only TTSR rule settles completed wi
 	// The interrupted call never ran.
 	expect(h.executed).not.toContainEqual({ command: "run --danger now" });
 }, 30_000);
+
+test("a slow interrupted publication settles before TTSR resumes the SDK turn", async () => {
+	const h = await createHarness([blocked, { text: "Recovered" }], [rule()], true);
+	const ids = await h.submit("run the probe");
+	await expectCompleted(h, ids, "Recovered");
+	expect(h.streamCalls()).toBe(2);
+	expect(h.assistantStops()).toEqual(["aborted", "stop"]);
+	expect(h.executed).toEqual([]);
+}, 15_000);
+
+test("cancelling a pending preflight preserves the active turn's TTSR reminder", async () => {
+	const h = await createHarness([blocked, { text: "Recovered" }], [rule()], true);
+	const ids = await h.submit("run the probe");
+	await h.waitFor(() => h.assistantStops().length === 1, "aborted message");
+	h.session.cancelPendingPreflightForTerminalAbort();
+	await expectCompleted(h, ids, "Recovered");
+	expect(
+		h.sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === "ttsr-injection"),
+	).toHaveLength(1);
+}, 15_000);
+
+test("history navigation during the retry delay discards the interrupted reminder", async () => {
+	const h = await createHarness([blocked, { text: "Clean" }], [rule()]);
+	const ids = await h.submit("run the probe");
+	await h.waitFor(() => h.assistantStops().length === 1 && !h.session.isStreaming, "interrupted run ended");
+	expect(h.session.isTtsrAbortPending).toBe(true);
+	const target = h.sessionManager.getEntries().find(e => e.type === "message" && e.message.role === "user");
+	if (!target) throw new Error("Expected a user entry");
+	expect((await h.session.navigateTree(target.id)).cancelled).toBe(false);
+	await h.settleAgent();
+	await h.settledStatus(ids);
+	await expectCompleted(h, await h.submit("benign"), "Clean");
+	expect(h.streamCalls()).toBe(2);
+}, 30_000);
+
+for (const phase of ["before wait", "during wait", "at idle"]) {
+	test(`terminal abort ${phase} does not leak a reminder into the next turn`, async () => {
+		const h = await createHarness([blocked, { text: "Clean" }], [rule()], true);
+		const ids = await h.submit("run the probe");
+		await h.waitFor(() => h.assistantStops().length === 1, "aborted message");
+		if (phase !== "before wait") await Bun.sleep(100);
+		expect(h.session.isTtsrAbortPending).toBe(true);
+		const handle = h.session.activePromptHandle;
+		if (!handle) throw new Error("Expected an interrupted prompt");
+		const abort = () => h.session.abortPromptAndWait(handle, { graceMs: 3000, terminal: { scope: "turn" } });
+		const proof = await (phase === "at idle" ? h.session.agent.waitForIdle().then(abort) : abort());
+		expect(proof.status).toBe("settled");
+		await h.settleAgent();
+		expect(await h.settledStatus(ids)).toMatchObject({ status: "terminal_ok", outcome: { reason: "cancelled" } });
+		expect(h.correlated("agent_end", ids)).toHaveLength(1);
+		await expectCompleted(h, await h.submit("benign"), "Clean");
+		expect(h.streamCalls()).toBe(2);
+		expect(h.session.agent.state.messages.some(m => m.role === "custom" && m.customType === "ttsr-injection")).toBe(
+			false,
+		);
+		expect(
+			h.sessionManager.getEntries().some(e => e.type === "custom_message" && e.customType === "ttsr-injection"),
+		).toBe(false);
+	}, 30_000);
+}
 
 test("a non-interrupting TTSR rule keeps settling the SDK turn completed", async () => {
 	const h = await createHarness([blocked, { text: "All done." }], [rule({ interruptMode: "never" })]);

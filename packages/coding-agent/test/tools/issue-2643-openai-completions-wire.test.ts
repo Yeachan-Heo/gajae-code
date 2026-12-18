@@ -75,7 +75,7 @@ function positiveRoundIntentReviewArguments(): JsonObject {
 			{
 				id: "round-1-intent-review",
 				question: "Approve the observed intent",
-				options: [{ label: "Approve" }],
+				options: [{ label: "Approve", is_approval_option: null }],
 				multi: null,
 				recommended: null,
 				deepInterview: {

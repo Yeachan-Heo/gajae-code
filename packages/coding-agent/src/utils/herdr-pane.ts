@@ -246,6 +246,13 @@ export interface HerdrReporterOptions {
 	/** Watch for Herdr server replacement. Parameterized so the re-assert path is
 	 * testable without a live server; returns a disposer. */
 	watchServerReplacement?: (socketPath: string, onReplaced: () => void) => () => void;
+	/** Background work still running after a turn ends; while any runs, a finished turn reports `working`. */
+	background?: HerdrBackgroundSource;
+}
+
+export interface HerdrBackgroundSource {
+	running(): number;
+	onChange(cb: () => void): () => void;
 }
 
 export type HerdrProcessProbe =
@@ -815,14 +822,22 @@ function createHerdrReporterWithClaim(
 		runHerdrCommand(paneEnv.binPath, args, timeoutMs, options);
 	};
 
-	const report = (state: HerdrAgentState): void => {
+	const send = (state: HerdrAgentState): void => {
 		if (released || state === currentState) return;
 		currentState = state;
 		seq = nextSequence(seq);
 		run(buildHerdrReportArgs(paneEnv.paneId, state, seq), HERDR_REPORT_TIMEOUT_MS);
 	};
 
+	/** The turn's own state; a resting turn shows `working` while background work runs. */
+	let turnState: HerdrAgentState = "idle";
+	const report = (state: HerdrAgentState): void => {
+		turnState = state;
+		send(state === "idle" && (options.background?.running() ?? 0) > 0 ? "working" : state);
+	};
+
 	let unsubscribe: (() => void) | null = subscribe(createHerdrLifecycleListener(report));
+	let unwatchBackground: (() => void) | null = options.background?.onChange(() => report(turnState)) ?? null;
 
 	/**
 	 * A replaced server starts with an empty agent registry, and `report` is
@@ -832,9 +847,8 @@ function createHerdrReporterWithClaim(
 	 */
 	const reassert = (): void => {
 		if (released) return;
-		const state = currentState ?? "idle";
 		currentState = null;
-		report(state);
+		report(turnState);
 		const title = lastReportedTitles.get(titleScope);
 		if (title) {
 			run(buildHerdrTitleArgs(paneEnv.paneId, title, nextMetadataSeq()), HERDR_REPORT_TIMEOUT_MS);
@@ -859,6 +873,8 @@ function createHerdrReporterWithClaim(
 			released = true;
 			unsubscribe?.();
 			unsubscribe = null;
+			unwatchBackground?.();
+			unwatchBackground = null;
 			unwatch?.();
 			unwatch = null;
 			// The title memo dies with the reporter so a later pane's re-assert

@@ -35,6 +35,7 @@ function createHarness(options: { btwOpen?: boolean; accepted?: boolean; streami
 	const ctx = {
 		settings: { get: () => undefined },
 		editor,
+		updatePendingMessagesDisplay: vi.fn(),
 		ui: { requestRender: vi.fn(), addInputListener: vi.fn(() => () => {}) },
 		session: {
 			isStreaming: options.streaming ?? false,
@@ -334,6 +335,13 @@ describe("InputController /btw multi-turn routing", () => {
 		harness.editor.setText(text);
 		await new InputController(harness.ctx).handleFollowUp();
 
-		expect(harness.prompt).toHaveBeenCalledWith(text);
+		// The literal text, no rewrite mark, and opted into rejection if its preflight is cancelled.
+		expect(harness.prompt).toHaveBeenCalledWith(text, {
+			streamingBehavior: "followUp",
+			images: undefined,
+			followUpQueuePolicy: "sequential",
+			onPendingSubmissionChange: expect.any(Function),
+			onPreflightAccepted: expect.any(Function),
+		});
 	});
 });
