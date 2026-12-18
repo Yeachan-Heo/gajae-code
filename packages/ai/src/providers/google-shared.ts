@@ -189,12 +189,10 @@ function supportsNativeArgumentStreaming(model: Model<GoogleApiType>): boolean {
 }
 
 function supportsGeminiToolCallIds(model: Model<GoogleApiType>): boolean {
-	// Gemini 3+ FunctionCall/FunctionResponse accepts and requires matching `id` values
-	// on both native Gemini and Vertex v1.
-	return (
-		(getGeminiMajorVersion(model.id) ?? 0) >= 3 &&
-		(model.api === "google-generative-ai" || model.api === "google-vertex")
-	);
+	// Generative Language v1beta documents FunctionCall/FunctionResponse `id` for Gemini 3+.
+	// The Vertex v1 Content schema/proto has no `id` on either message, and canonical
+	// ProtoJSON rejects unknown fields, so keep IDs out of Vertex v1 history.
+	return model.api === "google-generative-ai" && (getGeminiMajorVersion(model.id) ?? 0) >= 3;
 }
 
 function supportsMultimodalFunctionResponse(modelId: string): boolean {
