@@ -2916,6 +2916,10 @@ fn hex_locator(value: &serde_json::Value) -> bool {
 }
 
 fn valid_inherited_context(value: &serde_json::Value) -> bool {
+	let Some(object) = value.as_object() else {
+		return false;
+	};
+	let auth = value.get("auth").and_then(serde_json::Value::as_str);
 	only_keys(value, &[
 		"version",
 		"agentDir",
@@ -2926,8 +2930,35 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 		"tools",
 		"readOnly",
 		"plan",
+		"runtimeAuth",
+		"clientOnlyCapabilities",
+		"rootSessionId",
+		"depth",
 	]) && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
-		&& value.get("auth").and_then(serde_json::Value::as_str) == Some("persisted")
+		&& matches!(auth, Some("persisted" | "runtime"))
+		&& match auth {
+			Some("runtime") => value
+				.get("runtimeAuth")
+				.is_some_and(valid_sealed_runtime_auth),
+			_ => !object.contains_key("runtimeAuth"),
+		} && value
+		.get("clientOnlyCapabilities")
+		.is_none_or(|capabilities| {
+			capabilities.as_array().is_some_and(|capabilities| {
+				capabilities.len() <= 32
+					&& capabilities.iter().all(|capability| {
+						capability
+							.as_str()
+							.is_some_and(|capability| capability.encode_utf16().count() <= 128)
+					})
+			})
+		}) && value.get("rootSessionId").is_none_or(|root| {
+		root
+			.as_str()
+			.is_some_and(|root| !root.is_empty() && root.encode_utf16().count() <= 256)
+	}) && value
+		.get("depth")
+		.is_none_or(|depth| depth.as_u64().is_some_and(|depth| depth <= 64))
 		&& value.get("authStore").is_some_and(hex_locator)
 		&& value
 			.get("enableMcpAutoload")
@@ -2958,6 +2989,29 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 						})
 					})
 			})
+}
+
+fn valid_sealed_runtime_auth(value: &serde_json::Value) -> bool {
+	let Some(object) = value.as_object() else {
+		return false;
+	};
+	let field_length = |key: &str, min: usize, max: usize| {
+		value
+			.get(key)
+			.and_then(serde_json::Value::as_str)
+			.is_some_and(|field| {
+				(min..=max).contains(&field.len())
+					&& field
+						.bytes()
+						.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+			})
+	};
+	object.len() == 4
+		&& only_keys(value, &["algorithm", "iv", "tag", "ciphertext"])
+		&& value.get("algorithm").and_then(serde_json::Value::as_str) == Some("aes-256-gcm")
+		&& field_length("iv", 16, 64)
+		&& field_length("tag", 16, 64)
+		&& field_length("ciphertext", 1, 16384)
 }
 
 fn valid_context_install(value: &serde_json::Value) -> bool {
@@ -4090,6 +4144,49 @@ mod tests {
 			*frame.pointer_mut(pointer).unwrap() = invalid;
 			assert!(!is_v3_frame(&frame.to_string()), "invalid {pointer}");
 		}
+	}
+
+	#[test]
+	fn inherited_context_install_accepts_runtime_auth_and_lineage_fields() {
+		let mut frame = context_install_fixture();
+		frame["context"]["auth"] = "runtime".into();
+		frame["context"]["runtimeAuth"] = serde_json::json!({
+			"algorithm": "aes-256-gcm",
+			"iv": "a".repeat(16),
+			"tag": "b".repeat(22),
+			"ciphertext": "c".repeat(64),
+		});
+		frame["context"]["clientOnlyCapabilities"] =
+			serde_json::json!(["fs.readTextFile", "terminal"]);
+		frame["context"]["rootSessionId"] = serde_json::json!("root-session-01234567890");
+		frame["context"]["depth"] = serde_json::json!(2);
+		assert!(is_v3_frame(&frame.to_string()));
+		let context = frame["context"].clone();
+		let result = serde_json::json!({
+			"type": "parent_capability_verify_result", "id": "verify", "ok": true,
+			"nonce": "nonce", "epoch": "epoch", "context": context,
+		});
+		assert!(validate_directed_frame(result.to_string()).is_some());
+		for (pointer, invalid) in [
+			("/context/runtimeAuth", serde_json::json!({"algorithm": "aes-256-gcm"})),
+			("/context/runtimeAuth/iv", serde_json::json!("short")),
+			("/context/runtimeAuth/ciphertext", serde_json::json!("bad+char")),
+			("/context/clientOnlyCapabilities", serde_json::json!(["x".repeat(129)])),
+			("/context/clientOnlyCapabilities", serde_json::json!(null)),
+			("/context/rootSessionId", serde_json::json!("")),
+			("/context/depth", serde_json::json!(65)),
+			("/context/depth", serde_json::json!(-1)),
+		] {
+			let mut invalidFrame = frame.clone();
+			*invalidFrame.pointer_mut(pointer).unwrap() = invalid;
+			assert!(!is_v3_frame(&invalidFrame.to_string()), "invalid {pointer}");
+		}
+		let mut persisted = context_install_fixture();
+		persisted["context"]["runtimeAuth"] = frame["context"]["runtimeAuth"].clone();
+		assert!(!is_v3_frame(&persisted.to_string()));
+		let mut missing = context_install_fixture();
+		missing["context"]["auth"] = "runtime".into();
+		assert!(!is_v3_frame(&missing.to_string()));
 	}
 
 	#[test]
