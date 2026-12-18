@@ -541,7 +541,11 @@ export class SubsessionService {
 
 	/** Retained relation children that are not currently live in this process. */
 	retainedRoster(): readonly RetainedSubsessionSummary[] {
-		const live = new Set([...this.#children.values()].map(record => record.child.sessionId));
+		const live = new Set(
+			[...this.#children.values()]
+				.filter(record => record.hostState !== "closed")
+				.map(record => record.child.sessionId),
+		);
 		return [...this.#retained.values()]
 			.filter(record => !live.has(record.sessionId))
 			.map(record => ({
@@ -577,6 +581,17 @@ export class SubsessionService {
 			});
 		for (const record of this.#children.values()) {
 			const relation = record.child.relation;
+			const existing = bySession.get(record.child.sessionId);
+			if (existing?.sessionFile !== undefined && record.hostState === "closed") {
+				bySession.set(record.child.sessionId, {
+					...existing,
+					label: record.label,
+					cwd: record.child.cwd,
+					hostState: record.hostState,
+					...(relation === undefined ? {} : { relation: cloneSpawnRelation(relation) }),
+				});
+				continue;
+			}
 			bySession.set(record.child.sessionId, {
 				sessionId: record.child.sessionId,
 				label: record.label,
@@ -638,9 +653,13 @@ export class SubsessionService {
 			return (await agentInventory).find(session => session.id === sessionId)?.path;
 		};
 		const next = new Map<string, RetainedSubsessionSummary>();
+		const liveChildren = new Map(
+			[...this.#children.values()].map(record => [record.child.sessionId, record] as const),
+		);
 		for (const { relation, closeState } of selected) {
 			this.#recordParentLink(relation);
-			if (this.#children.has(relation.childSessionId) || next.has(relation.childSessionId)) continue;
+			const live = liveChildren.get(relation.childSessionId);
+			if ((live !== undefined && live.hostState !== "closed") || next.has(relation.childSessionId)) continue;
 			const sessionFile = await findRetainedSessionFile(relation.workspace.cwd, relation.childSessionId);
 			const hostState: HostedSessionHostState = sessionFile
 				? closeState === "closed"
@@ -688,14 +707,16 @@ export class SubsessionService {
 
 	/** Internal observer view. Never resolve controls by a display label or a session id. */
 	focusRoster(): HostedFocusTarget[] {
-		return [...this.#children.values()].map(record => ({
-			sessionId: record.child.sessionId,
-			label: record.label,
-			cwd: record.child.cwd,
-			hostState: record.hostState,
-			handle: record.handle,
-			turn: copyTurn([...record.turns.values()].at(-1)!),
-		}));
+		return [...this.#children.values()]
+			.filter(record => record.hostState !== "closed" || !this.#retained.has(record.child.sessionId))
+			.map(record => ({
+				sessionId: record.child.sessionId,
+				label: record.label,
+				cwd: record.child.cwd,
+				hostState: record.hostState,
+				handle: record.handle,
+				turn: copyTurn([...record.turns.values()].at(-1)!),
+			}));
 	}
 
 	assertFocus(target: HostedFocusTarget): void {
