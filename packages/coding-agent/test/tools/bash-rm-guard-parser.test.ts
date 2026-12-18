@@ -1406,6 +1406,15 @@ describe("recursive deletion preflight (parser only)", () => {
 		}
 	});
 
+	it("allows shell test builtins while refusing globbed command names", () => {
+		for (const command of ["[ -n x ]", "if [ -n x ]; then printf ok; fi", "[[ -n x ]]", "[ x = y ]"]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		}
+		for (const command of ["[r]m -rf /home/agent", "?m -rf /home/agent", "*m -rf /home/agent"]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+	});
+
 	it("classifies glob-generated destructive options and actions", () => {
 		for (const command of [
 			"rm [-]rf /home/agent",
