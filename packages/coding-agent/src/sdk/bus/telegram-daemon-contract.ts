@@ -327,9 +327,10 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
  * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
- * Generation 246 combines headless notification gate bridging with the human-authoritative goal force-drop seam.
+ * Generation 246 reclaims scrubbed append lock files after release on Unix.
+ * Generation 247 combines headless notification gate bridging with the human-authoritative goal force-drop seam.
  */
-export const DAEMON_GENERATION = 246;
+export const DAEMON_GENERATION = 247;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
