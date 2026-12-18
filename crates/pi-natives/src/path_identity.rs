@@ -621,6 +621,8 @@ pub struct NativeExactFileIdentity {
 	/// every identity check. This is used by cleanup paths that remove only a
 	/// surplus alias while preserving the live transcript link.
 	pub require_hard_link: Option<bool>,
+	/// Best-effort Unix cleanup of receipt-free append locks after scrubbing.
+	pub reclaim_lock:      Option<bool>,
 }
 
 #[derive(Clone)]
@@ -2173,9 +2175,15 @@ pub fn exact_unlink(path: String, identity: NativeExactFileIdentity) -> NativeEx
 	if path.contains('\0') {
 		return NativeExactUnlinkResult::failure("io_error");
 	}
+	#[cfg(unix)]
+	let reclaim_lock = identity.reclaim_lock.unwrap_or(false);
 	let Some(identity) = exact_file_identity(&identity) else {
 		return NativeExactUnlinkResult::failure("identity_mismatch");
 	};
+	#[cfg(unix)]
+	if reclaim_lock {
+		return platform::unlink_append_lock(Path::new(&path), &identity);
+	}
 	platform::exact_unlink(Path::new(&path), &identity)
 }
 
@@ -6087,6 +6095,7 @@ pub(crate) mod platform {
 	enum ScrubDisposition {
 		Retain,
 		RemovePredecessor,
+		ReclaimLock,
 	}
 
 	fn scrub_regular_file_openat(
@@ -6155,8 +6164,8 @@ pub(crate) mod platform {
 			if !file_synced || !parent_synced {
 				return Err("durability_failed");
 			}
-			if matches!(disposition, ScrubDisposition::RemovePredecessor) {
-				// Replacement has no later receipt reconciliation. Keep the scrubbed
+			if !matches!(disposition, ScrubDisposition::Retain) {
+				// Neither case needs a recovery receipt. Keep the scrubbed
 				// inode pinned while rechecking its private name, never the live target.
 				// SAFETY: zero initializes the stat output; parent_fd and name are live.
 				let mut named: libc::stat = unsafe { std::mem::zeroed() };
@@ -6168,10 +6177,16 @@ pub(crate) mod platform {
 					|| named.st_nlink != 1
 					|| named.st_size != 0
 				{
+					// Optional debris removal must never strand the live exchange placeholder.
+					if matches!(disposition, ScrubDisposition::ReclaimLock) {
+						return Ok(());
+					}
 					return Err("identity_mismatch");
 				}
 				// SAFETY: the private entry was just revalidated under the pinned parent.
-				if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0 {
+				if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0
+					&& matches!(disposition, ScrubDisposition::RemovePredecessor)
+				{
 					return Err(security_code(&std::io::Error::last_os_error()));
 				}
 				// The replacement's final parent fsync covers both cleanup unlinks.
@@ -6187,6 +6202,28 @@ pub(crate) mod platform {
 	pub(super) fn exact_unlink(
 		path: &Path,
 		identity: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		unlink_with_scrub(path, identity, ScrubDisposition::Retain)
+	}
+
+	pub(super) fn unlink_append_lock(
+		path: &Path,
+		identity: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		if identity.directory
+			|| identity.detach_only
+			|| identity.allow_hard_link
+			|| identity.nlink != Some(1)
+		{
+			return NativeExactUnlinkResult::failure("invalid_request");
+		}
+		unlink_with_scrub(path, identity, ScrubDisposition::ReclaimLock)
+	}
+
+	fn unlink_with_scrub(
+		path: &Path,
+		identity: &ExactFileIdentity,
+		disposition: ScrubDisposition,
 	) -> NativeExactUnlinkResult {
 		let walk_path = descriptor_walk_path(path);
 		let base = if walk_path.is_absolute() {
@@ -6279,7 +6316,7 @@ pub(crate) mod platform {
 			unsafe { libc::close(parent_fd) };
 			return NativeExactUnlinkResult::failure("io_error");
 		};
-		let result = exact_unlink_at(parent_fd, name, path, identity);
+		let result = exact_unlink_at_with_scrub(parent_fd, name, path, identity, disposition);
 		// SAFETY: this function owns the walked parent descriptor exactly once.
 		unsafe { libc::close(parent_fd) };
 		result
