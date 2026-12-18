@@ -2446,6 +2446,8 @@ export interface NativeExactFileIdentity {
    * surplus alias while preserving the live transcript link.
    */
   requireHardLink?: boolean
+  /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
+  reclaimLock?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
