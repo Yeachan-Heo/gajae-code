@@ -751,9 +751,31 @@ function Resolve-InstalledGjc {
     return $null
 }
 
+function Test-OptOutAwareRuntime {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    return $helpExit -eq 0 -and $help -match "retire-only"
+}
+
 function Invoke-PreReplaceRecovery {
     $existingGjc = Resolve-InstalledGjc
     if (-not $existingGjc) { return }
+    # Older opt-out-blind runtimes are left running here because a failed Bun
+    # install must not leave the previous installation without notification
+    # service and restarting an opt-out-blind daemon is unsafe. The new runtime
+    # retires and replaces that daemon during post-install recovery after the
+    # package replacement succeeds. Runtimes whose full recovery honors opt-out
+    # can be stopped now and safely recovered if the Bun install fails.
+    if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) { return }
     try {
         # Stop only: restarting from the old binary could spawn the same
         # opt-out-blind daemon we are retiring before the package replacement.
@@ -762,7 +784,7 @@ function Invoke-PreReplaceRecovery {
         if ($stopExit -ne 0) {
             # Older installed runtimes reject `daemon stop --all` when a provider
             # is unconfigured, even when no daemon is running. Accept that exact
-            # no-op rejection while failing closed on any real stop error.
+            # no-op rejection while still failing closed on any real stop error.
             $lines = @($stopOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
             $unexpected = @($lines | Where-Object { $_ -notmatch 'notifications are not configured' })
             if ($lines.Count -eq 0 -or $unexpected.Count -gt 0) {
@@ -773,6 +795,26 @@ function Invoke-PreReplaceRecovery {
         throw "Pre-install daemon stop failed for $existingGjc. Existing install was not changed. $($_.Exception.Message)"
     }
     try { & $existingGjc notify recovery | Out-Null } catch {}
+}
+
+# A failed Bun replacement can leave the pre-replace stop in place. Recover with
+# the currently installed runtime only when its generation honors opt-out, which
+# restores notification service safely after a rollback to that runtime or a
+# partial replacement to the new runtime. Never restart an opt-out-blind daemon.
+function Invoke-FailedSourceInstallRecovery {
+    param(
+        [string]$BaseMessage
+    )
+    $installedGjc = Resolve-InstalledGjc
+    if (-not $installedGjc) { throw $BaseMessage }
+    if (Test-OptOutAwareRuntime -ExePath $installedGjc) {
+        try {
+            Invoke-PostInstallRecovery -ExePath $installedGjc -ExpectedVersion "source" -RestoredPrevious
+        } catch {
+            throw "$BaseMessage Post-update daemon recovery failed for $installedGjc. $($_.Exception.Message)"
+        }
+    }
+    throw $BaseMessage
 }
 
 function Install-ViaBun {
@@ -824,19 +866,31 @@ function Install-ViaBun {
             # interruption before post-install recovery cannot leave an
             # opt-out-blind daemon attached to a resumed opted-out session.
             Invoke-PreReplaceRecovery
-            bun install -g $packagePath
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to install from $packagePath via bun"
+            $installError = $null
+            try {
+                bun install -g $packagePath
+                if ($LASTEXITCODE -ne 0) {
+                    $installError = "Failed to install from $packagePath via bun"
+                }
+            } catch {
+                $installError = "Failed to install from $packagePath via bun: $($_.Exception.Message)"
             }
+            if ($installError) { Invoke-FailedSourceInstallRecovery $installError }
         } finally {
             Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue
         }
     } else {
         Invoke-PreReplaceRecovery
-        bun install -g $Package
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to install $Package via bun"
+        $installError = $null
+        try {
+            bun install -g $Package
+            if ($LASTEXITCODE -ne 0) {
+                $installError = "Failed to install $Package via bun"
+            }
+        } catch {
+            $installError = "Failed to install $Package via bun: $($_.Exception.Message)"
         }
+        if ($installError) { Invoke-FailedSourceInstallRecovery $installError }
     }
 
     Write-Host ""

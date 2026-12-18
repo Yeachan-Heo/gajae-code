@@ -29,13 +29,15 @@ function fakeGjcScript(options: {
 	recoveryFails?: boolean;
 	retireFails?: boolean;
 	supportsRecovery?: boolean;
+	supportsRetireOnly?: boolean;
 	logPrefix?: string;
 }): string {
 	if (options.truncated) return "truncated";
 	const smoke = options.smokeFails ? "exit 1" : "exit 0";
 	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
 	const retirement = options.retireFails ? "exit 1" : "exit 0";
-	const help = options.supportsRecovery === false ? "usage" : "update-recovery retire-only";
+	const baseHelp = options.supportsRecovery === false ? "usage" : "update-recovery";
+	const help = options.supportsRetireOnly === false ? baseHelp : `${baseHelp} retire-only`;
 	const logPrefix = options.logPrefix ?? "";
 	return [
 		"#!/bin/sh",
@@ -810,6 +812,118 @@ exit 98
 		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
 	});
 
+	test("--source failure with an opt-out-aware runtime pre-stops then recovers the daemon", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-failure-order.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\n' "bun install -g FAILED" >> "$GJC_ORDER_LOG"; exit 1; fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(["--source"], {
+			GJC_FAKE_GJC_LOG: orderLog,
+			GJC_ORDER_LOG: orderLog,
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Failed to install @gajae-code/coding-agent");
+		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
+		const installIndex = lines.indexOf("bun install -g FAILED");
+		expect(installIndex).toBeGreaterThan(0);
+		expect(lines.slice(0, installIndex)).toContain("daemon stop --all --force");
+		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
+		expect(lines.slice(0, installIndex)).not.toContain("update update-recovery");
+	});
+
+	test("--source failure with an opt-out-blind runtime leaves its running daemon untouched", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-blind-failure.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(
+			gjcPath,
+			fakeGjcScript({ version: VERSION, supportsRetireOnly: false }),
+		);
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\n' "bun install -g FAILED" >> "$GJC_ORDER_LOG"; exit 1; fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(["--source"], {
+			GJC_FAKE_GJC_LOG: orderLog,
+			GJC_ORDER_LOG: orderLog,
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Failed to install @gajae-code/coding-agent");
+		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
+		expect(lines).toContain("bun install -g FAILED");
+		expect(lines).not.toContain("daemon stop --all --force");
+		expect(lines).not.toContain("notify recovery");
+		expect(lines).not.toContain("update update-recovery");
+	});
+
+	test("--dev failure with a pre-stopped opt-out-aware runtime restores the daemon", async () => {
+		const commandLog = path.join(sandbox.root, "dev-failure-bun.log");
+		const cwdLog = path.join(sandbox.root, "dev-failure-cwd.log");
+		const gjcLog = path.join(sandbox.root, "dev-failure-gjc.log");
+		const gjcPath = path.join(sandbox.shimDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then exit 1; fi
+printf '%s\n' "$*" >> "$GJC_DEV_COMMAND_LOG"
+printf '%s\n' "$(pwd)" >> "$GJC_DEV_CWD_LOG"
+case "$*" in
+  "run build") exit 0 ;;
+  "run install:dev:bin") exit 1 ;;
+  *) echo "unexpected bun command: $*" >&2; exit 98 ;;
+esac
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(
+			["--dev"],
+			{
+				GJC_DEV_COMMAND_LOG: commandLog,
+				GJC_DEV_CWD_LOG: cwdLog,
+				GJC_FAKE_GJC_LOG: gjcLog,
+			},
+			{ cwd: sandbox.root },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("--dev install failed.");
+		expect(fs.readFileSync(commandLog, "utf8").trim().split("\n")).toEqual([
+			"run build",
+			"run install:dev:bin",
+		]);
+		const calls = fs.readFileSync(gjcLog, "utf8").trim().split("\n");
+		const stopIndex = calls.indexOf("daemon stop --all --force");
+		expect(stopIndex).toBeGreaterThan(-1);
+		expect(calls.slice(stopIndex + 1)).toContain("update update-recovery");
+	});
+
 	test("--source tolerates an unconfigured-provider stop rejection with no daemon running", async () => {
 		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
 		fs.mkdirSync(sourceBinDir, { recursive: true });
@@ -819,7 +933,7 @@ exit 98
 			`#!/bin/sh
 if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
 if [ "$1" = "--smoke-test" ]; then exit 0; fi
-if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery"; exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery retire-only"; exit 0; fi
 if [ "$1" = "update" ] && [ "$2" = "update-recovery" ]; then exit 0; fi
 if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then
   echo "telegram stop: failed - telegram notifications are not configured"
@@ -846,7 +960,7 @@ exit 0
 			`#!/bin/sh
 if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
 if [ "$1" = "--smoke-test" ]; then exit 0; fi
-if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery"; exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery retire-only"; exit 0; fi
 if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then echo "old daemon did not exit after SIGKILL"; exit 1; fi
 exit 0
 `,

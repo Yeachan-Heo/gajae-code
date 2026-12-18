@@ -94,6 +94,26 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(installer.slice(recoveryStart, recoveryEnd)).toContain("notifications are not configured");
 	});
 
+	test("source package failure recovery only restarts opt-out-aware runtimes", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		const bunInstallIndex = installer.indexOf("function Install-ViaBun");
+		const block = installer.slice(bunInstallIndex, installer.indexOf("function Install-Binary", bunInstallIndex));
+		const packageInstall = block.indexOf("bun install -g $packagePath");
+		const packageInstallOther = block.indexOf("bun install -g $Package");
+		expect(block.slice(packageInstall, packageInstallOther)).toContain("Invoke-FailedSourceInstallRecovery");
+		expect(block.slice(packageInstallOther)).toContain("Invoke-FailedSourceInstallRecovery");
+		const helperStart = installer.indexOf("function Invoke-FailedSourceInstallRecovery");
+		const helperEnd = installer.indexOf("function Install-ViaBun", helperStart);
+		expect(helperStart).toBeGreaterThan(-1);
+		const helper = installer.slice(helperStart, helperEnd);
+		expect(helper).toContain("Test-OptOutAwareRuntime");
+		expect(helper).toContain("Invoke-PostInstallRecovery");
+		const preStart = installer.indexOf("function Invoke-PreReplaceRecovery");
+		const preEnd = installer.indexOf("function Invoke-FailedSourceInstallRecovery", preStart);
+		const pre = installer.slice(preStart, preEnd);
+		expect(pre).toContain("if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) { return }");
+	});
+
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {
 		const script = [
 			"$errors = $null",

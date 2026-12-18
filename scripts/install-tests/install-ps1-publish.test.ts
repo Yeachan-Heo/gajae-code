@@ -104,6 +104,33 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		}
 	}, 60_000);
 
+	test("failed source install recovery skips opt-out-blind runtimes and restores aware runtimes", async () => {
+		const preludeFn = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-FailedSourceInstallRecovery' }, $true)",
+			"Invoke-Expression $fn.Extent.Text",
+			"function Resolve-InstalledGjc { return 'C:\\fake\\gjc.exe' }",
+			"function Invoke-PostInstallRecovery { param($ExePath, $ExpectedVersion, [switch]$RestoredPrevious) Add-Content -LiteralPath $env:GJC_TEST_RECOVERY_LOG -Value \"$ExePath|$ExpectedVersion|$RestoredPrevious\" }",
+		].join("\n");
+		const scriptFor = (aware: boolean) =>
+			[
+				preludeFn,
+				`function Test-OptOutAwareRuntime { param($ExePath) return $${aware ? "true" : "false"} }`,
+				"try { Invoke-FailedSourceInstallRecovery 'Failed to install source' } catch { Write-Output ('ERROR: ' + $_.Exception.Message) }",
+			].join("\n");
+		const blindDir = await makeDir();
+		const blindLog = path.join(blindDir, "recovery.log");
+		const blind = await runPowershell(scriptFor(false), { GJC_TEST_RECOVERY_LOG: blindLog });
+		expect(blind.stdout).toContain("ERROR: Failed to install source");
+		expect(await fs.exists(blindLog)).toBe(false);
+
+		const awareDir = await makeDir();
+		const awareLog = path.join(awareDir, "recovery.log");
+		const aware = await runPowershell(scriptFor(true), { GJC_TEST_RECOVERY_LOG: awareLog });
+		expect(aware.stdout).toContain("ERROR: Failed to install source");
+		expect((await Bun.file(awareLog).text()).trim()).toBe("C:\\fake\\gjc.exe|source|True");
+	}, 60_000);
+
 	test("a failed verification restores the previous binary and leaves no backup", async () => {
 		const installDir = await makeDir();
 		await Bun.write(path.join(installDir, "gjc.exe"), "old-binary");
