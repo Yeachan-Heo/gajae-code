@@ -2196,6 +2196,9 @@ function parseSessionStorageLockOwner(bytes: Buffer): SessionStorageLockOwner | 
 	}
 }
 
+const APPEND_LOCK_ENTRY =
+	/^gjc-[a-f0-9]{64}\.append-lock(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.owner\.tmp)?$/;
+
 function exactRemoveSessionStorageLockPathResult(
 	lockPath: string,
 	expected: fs.BigIntStats,
@@ -2205,7 +2208,23 @@ function exactRemoveSessionStorageLockPathResult(
 	try {
 		const parent = fs.lstatSync(path.dirname(lockPath), { bigint: true });
 		if (!parent.isDirectory() || parent.isSymbolicLink()) return { ok: false, code: "parent_mismatch" };
+		let reclaimLock = false;
+		if (
+			process.platform !== "win32" &&
+			!allowHardLink &&
+			expected.nlink === 1n &&
+			APPEND_LOCK_ENTRY.test(path.basename(lockPath))
+		) {
+			try {
+				reclaimLock =
+					path.dirname(lockPath) ===
+					path.join(canonicalPathSync(getTrustedHomeDir()), ".gjc", "runtime", "append-locks");
+			} catch {
+				// Home resolution is optional for cleanup, never for deciding lock ownership.
+			}
+		}
 		return nativeSessionStorage().exactUnlink(lockPath, {
+			reclaimLock,
 			dev: expected.dev,
 			ino: expected.ino,
 			nlink: expected.nlink,

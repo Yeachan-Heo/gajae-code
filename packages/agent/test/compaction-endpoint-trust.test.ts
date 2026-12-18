@@ -221,10 +221,12 @@ delete Bun.env.OPENAI_BASE_URL;
 await native(endpointConfiguration);
 await native(endpointConfiguration, "key", { baseUrl: "https://explicit.example/v1/?route=two" });
 await native(endpointConfiguration, "key", { provider: "openai-codex", baseUrl: "https://codex.example/backend-api/codex?route=three" });
+await native(endpointConfiguration, "key", { provider: "openai-codex", baseUrl: "https://codex.example/backend-api/codex/responses/?route=four" });
 assert.deepEqual(requests.map(request => request.url), [
  "https://retained.example/v1/responses/compact?route=tenant%2Fone",
  "https://explicit.example/v1/responses/compact?route=two",
  "https://codex.example/backend-api/codex/responses?route=three",
+ "https://codex.example/backend-api/codex/responses?route=four",
 ]);
 `);
 	});
