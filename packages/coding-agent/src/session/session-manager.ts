@@ -82,7 +82,18 @@ import {
 	RECOVERED_AUDIT_CONTEXT,
 } from "../fresh-audit/compaction";
 import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../fresh-audit/evidence";
-import { isRestartSeedMessage, projectableRestartSeeds } from "../fresh-audit/seed-provenance";
+import {
+	FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+	type FreshAuditRestartCleanupIntent,
+	renderRecoveredCleanupWarning,
+	restartCleanupDigest,
+} from "../fresh-audit/restart-cleanup";
+import {
+	hasRestartWarningReceipt,
+	isRestartSeedMessage,
+	projectableRestartSeeds,
+	recordRestartWarning,
+} from "../fresh-audit/seed-provenance";
 import { assertSafePathComponent } from "../gjc-runtime/session-layout";
 import { writeTextAtomic } from "../gjc-runtime/state-writer";
 import type { ManagedLegacyLocalMigrationSource } from "../internal-urls/local-protocol";
@@ -872,6 +883,7 @@ export interface SessionMessageEntry extends SessionEntryBase {
 }
 
 const sessionMessageEntryIds = new WeakMap<object, string>();
+const restartWarningRows = new WeakMap<object, Pick<SessionEntry, "id" | "parentId" | "timestamp">>();
 const sessionMessageViewportAnchorIds = new WeakMap<object, string>();
 const sessionMessageObservationIds = new WeakMap<object, string>();
 
@@ -916,6 +928,8 @@ export function getUserMessageViewportAnchorIds(messages: readonly AgentMessage[
 }
 
 function transferSingleSessionMessageIdentity(source: AgentMessage, target: AgentMessage): void {
+	const warning = restartWarningRows.get(source);
+	if (warning) restartWarningRows.set(target, warning);
 	const entryId = getSessionMessageEntryId(source);
 	if (entryId) associateSessionMessageEntryId(target, entryId);
 	const observationId = getSessionMessageObservationId(source);
@@ -2942,6 +2956,36 @@ export class SessionContextTooLargeError extends Error {
 }
 
 export type ResumeTailInspection = ResumeTailResumable | ResumeTailTerminal | ResumeTailError;
+
+/** A system recovery notice stays visible but does not constitute a turn to resume. */
+export function isFreshAuditRestartRecoveryWarningMessage(
+	message: AgentMessage,
+	agentDir: string,
+	sessionId: string,
+): boolean {
+	if (
+		message.role !== "custom" ||
+		message.customType !== FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE ||
+		message.attribution !== "agent" ||
+		message.display !== true ||
+		message.content !== renderRecoveredCleanupWarning()
+	)
+		return false;
+	const row = restartWarningRows.get(message);
+	const details = message.details;
+	return (
+		!!row &&
+		getSessionMessageEntryId(message) === row.id &&
+		message.timestamp === Date.parse(row.timestamp) &&
+		!!details &&
+		typeof details === "object" &&
+		Object.keys(details).length === 1 &&
+		"seedId" in details &&
+		typeof details.seedId === "string" &&
+		hasRestartWarningReceipt(agentDir, sessionId, details.seedId, row)
+	);
+}
+
 export interface StrictSessionOpenSuccess {
 	kind: "opened";
 	manager: SessionManager;
@@ -3650,6 +3694,9 @@ function projectSessionContext(
 				entry.attribution,
 			);
 			associateSessionMessageEntryId(message, entry.id);
+			if (entry.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE && entry.attribution === "agent") {
+				restartWarningRows.set(message, { id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp });
+			}
 			associateSessionMessageObservationId(message, observationId);
 			messages.push(message);
 		} else if (entry.type === "branch_summary" && entry.summary) {
@@ -19464,9 +19511,14 @@ export class SessionManager {
 						throw error;
 					}
 				}
-				let totalBytes = 0;
-				for (const entry of snapshot.entries) if (entry.kind === "file") totalBytes += Number(entry.size);
-				if (totalBytes > 64 * 1024 * 1024) throw new Error("Legacy local:// migration exceeds the safe size limit");
+				let totalBytes = 0n;
+				for (const entry of snapshot.entries) {
+					if (entry.kind !== "file") continue;
+					totalBytes += BigInt(entry.size);
+					if (totalBytes > 64n * 1024n * 1024n) {
+						throw new Error("Legacy local:// migration exceeds the safe size limit");
+					}
+				}
 				const entries = snapshot.entries.map(entry => {
 					if (entry.kind === "directory") return { relativePath: entry.relativePath, kind: "directory" as const };
 					const captured = store.readExpected(path.posix.join(legacyLocalRoot, entry.relativePath));
@@ -21110,6 +21162,12 @@ export class SessionManager {
 	}
 
 	#appendMessageWithId(message: Parameters<SessionManager["appendMessage"]>[0], id: string): string {
+		if (
+			(message.role === "custom" || message.role === "hookMessage") &&
+			message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE
+		) {
+			throw new Error("Recovery warning messages are reserved for restart from audit.");
+		}
 		const entry: SessionMessageEntry = {
 			type: "message",
 			id,
@@ -21946,6 +22004,28 @@ export class SessionManager {
 		}
 	}
 
+	/** @internal Only a verified cleanup may publish a warning that is transparent to continuation. */
+	appendRestartCleanupWarning(
+		intent: FreshAuditRestartCleanupIntent,
+		agentDir: string,
+		cleanupCwd: string = this.getCwd(),
+	): string {
+		const entry: CustomMessageEntry = {
+			type: "custom_message",
+			customType: FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE,
+			content: renderRecoveredCleanupWarning(),
+			display: true,
+			attribution: "agent",
+			details: { seedId: intent.seedId },
+			id: this.#generateEntryId(),
+			parentId: this.#leafId,
+			timestamp: new Date().toISOString(),
+		};
+		recordRestartWarning(agentDir, this.#sessionId, intent, restartCleanupDigest(cleanupCwd, intent), entry);
+		this.#appendEntry(entry);
+		return entry.id;
+	}
+
 	#appendCustomMessageEntryWithId<T>(
 		customType: string,
 		content: string | (TextContent | ImageContent)[],
@@ -21955,6 +22035,8 @@ export class SessionManager {
 		observationId: string | undefined,
 		entryId: string,
 	): string {
+		if (customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE)
+			throw new Error("Recovery warning messages are reserved for restart from audit.");
 		const stableObservationId =
 			observationId ?? (customType.startsWith("irc:") ? `session:${this.#sessionId}:entry:${entryId}` : undefined);
 		const persistedDetails =
@@ -26161,10 +26243,13 @@ export class SessionManager {
 	static async inspectSessionTailReadOnly(
 		filePath: string,
 		storage: SessionStorage = new FileSessionStorage(),
+		agentDir: string = getAgentDir(),
 	): Promise<ResumeTailInspection> {
 		const inspected = inspectResumeSessionFile(filePath, storage);
 		if ("kind" in inspected) return inspected;
-		return canContinuePersistedHistory(inspected.context.messages)
+		return canContinuePersistedHistory(inspected.context.messages, message =>
+			isFreshAuditRestartRecoveryWarningMessage(message, agentDir, inspected.identity.sessionId),
+		)
 			? { kind: "resumable", identity: inspected.identity }
 			: { kind: "terminal", identity: inspected.identity };
 	}
@@ -26643,7 +26728,10 @@ export class SessionManager {
 				try {
 					snapshot = await SessionManager.openReadOnlySnapshot(selectedPath, storage);
 					if (restartSeedAgentDir !== undefined) snapshot.setRestartSeedProjectionPolicy(restartSeedAgentDir);
-					return canContinuePersistedHistory(snapshot.buildSessionContext().messages);
+					const sessionId = snapshot.getSessionId();
+					return canContinuePersistedHistory(snapshot.buildSessionContext().messages, message =>
+						isFreshAuditRestartRecoveryWarningMessage(message, restartSeedAgentDir ?? getAgentDir(), sessionId),
+					);
 				} catch {
 					// Unreadable as a snapshot: count it as chosen, so the search still ends at it.
 					return true;
@@ -26651,7 +26739,7 @@ export class SessionManager {
 					await snapshot?.close().catch(() => undefined);
 				}
 			}
-			const inspected = await SessionManager.inspectSessionTailReadOnly(selectedPath, storage);
+			const inspected = await SessionManager.inspectSessionTailReadOnly(selectedPath, storage, restartSeedAgentDir);
 			return (
 				inspected.kind !== "error" || inspected.reason === "oversized" || inspected.reason === "context_too_large"
 			);
@@ -26702,11 +26790,20 @@ export class SessionManager {
 					owner,
 				);
 				if (restartSeedAgentDir !== undefined) manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
-				if (canContinuePersistedHistory(manager.buildSessionContext().messages)) return manager;
+				if (
+					canContinuePersistedHistory(manager.buildSessionContext().messages, message =>
+						isFreshAuditRestartRecoveryWarningMessage(
+							message,
+							restartSeedAgentDir ?? getAgentDir(),
+							manager.getSessionId(),
+						),
+					)
+				)
+					return manager;
 				await manager.close();
 				return undefined;
 			}
-			const inspected = await SessionManager.inspectSessionTailReadOnly(openPath, storage);
+			const inspected = await SessionManager.inspectSessionTailReadOnly(openPath, storage, restartSeedAgentDir);
 			if (inspected.kind === "error") {
 				if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 				if (inspected.reason === "context_too_large") throw new SessionContextTooLargeError(inspected.size ?? 0);

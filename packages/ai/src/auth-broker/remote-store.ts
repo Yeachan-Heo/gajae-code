@@ -43,6 +43,10 @@ import {
 	AuthBrokerError,
 	AuthBrokerStreamUnsupportedError,
 } from "./client";
+import {
+	brokerLocalInferenceCredentialError,
+	isBrokerRestrictedLocalInferenceCredential,
+} from "./local-inference-credentials";
 import { cleanReason } from "./redact";
 
 import {
@@ -190,6 +194,18 @@ async function rejectBeforeMutation<T>(request: Promise<T>): Promise<T> {
 		}
 		throw error;
 	}
+}
+
+/**
+ * Legacy brokers (and stale mixed-version snapshots) may still include local
+ * inference keys that must stay client-local. Strip them at every ingestion
+ * boundary before they become visible to credential lookup.
+ */
+function sanitizeSnapshotForClient(snapshot: SnapshotResponse): SnapshotResponse {
+	const credentials = snapshot.credentials.filter(
+		entry => !isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential),
+	);
+	return credentials.length === snapshot.credentials.length ? snapshot : { ...snapshot, credentials };
 }
 
 interface CacheEntry {
@@ -482,6 +498,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#applySnapshot(snapshot: SnapshotResponse, generation: number, scheduleMetadata = true): boolean {
+		snapshot = sanitizeSnapshotForClient(snapshot);
 		// Broker generations are process-local and reset when the broker restarts.
 		// A lower generation from a newer server timestamp is therefore a new
 		// broker epoch, while an older timestamp is an out-of-order response from
@@ -1084,6 +1101,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * the uploaded rows come back.
 	 */
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		const requestEpoch = this.#epoch;
 		const response = await rejectBeforeMutation(this.#client.uploadCredential(provider, credential));
 		await this.refreshSnapshot();
@@ -1095,6 +1113,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		const requestEpoch = this.#epoch;
 		const {
 			inserted,
@@ -1112,6 +1131,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		const requestEpoch = this.#epoch;
 		let response: CredentialIfAbsentUploadResponse;
 		try {
@@ -1143,6 +1163,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, credentials);
 		const requestEpoch = this.#epoch;
 		let uploaded: readonly AuthCredentialSnapshotEntry[] | undefined;
 		let receiptEpoch: string | undefined;
@@ -1172,6 +1193,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			else await this.#confirmLegacyReplacementServed(provider, credentials, requestEpoch);
 		}
 		return this.listAuthCredentials(provider);
+	}
+
+	#assertNoLoopbackLocalInferenceWrite(provider: string, credentials: readonly AuthCredential[]): void {
+		for (const credential of credentials) {
+			const error = brokerLocalInferenceCredentialError(provider, credential);
+			if (error) throw new Error(error);
+		}
 	}
 
 	#removeCredentialEntry(credentialId: number): void {

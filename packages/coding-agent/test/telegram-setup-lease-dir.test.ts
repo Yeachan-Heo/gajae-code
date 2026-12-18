@@ -1,0 +1,57 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { withTelegramSetupLease } from "../src/sdk/bus/telegram-setup";
+
+const posix = process.platform !== "win32";
+const uid = process.getuid?.();
+
+describe.skipIf(!posix)("Telegram setup lease directory", () => {
+	let sandbox: string;
+	let sharedTemp: string;
+	let victimTarget: string;
+	let previousTmpdir: string | undefined;
+
+	beforeEach(async () => {
+		sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tg-lease-dir-"));
+		sharedTemp = path.join(sandbox, "shared-tmp");
+		victimTarget = path.join(sandbox, "redirect-target");
+		await fs.mkdir(sharedTemp);
+		await fs.mkdir(victimTarget);
+		previousTmpdir = process.env.TMPDIR;
+		process.env.TMPDIR = sharedTemp;
+	});
+
+	afterEach(async () => {
+		if (previousTmpdir === undefined) delete process.env.TMPDIR;
+		else process.env.TMPDIR = previousTmpdir;
+		await fs.rm(sandbox, { recursive: true, force: true });
+	});
+
+	it("never places setup lock files through a symlink planted at the shared lease path", async () => {
+		await fs.symlink(victimTarget, path.join(sharedTemp, "gjc-telegram-setup"));
+		await fs.symlink(victimTarget, path.join(sharedTemp, `gjc-telegram-setup-${uid}`));
+		let ran = false;
+
+		await expect(
+			withTelegramSetupLease("123:token", async () => {
+				ran = true;
+			}),
+		).rejects.toThrow("is not a private directory owned by this user");
+
+		expect(ran).toBe(false);
+		expect(await fs.readdir(victimTarget)).toEqual([]);
+	});
+
+	it("tightens an own lease directory that was left group or world accessible", async () => {
+		const dir = path.join(sharedTemp, `gjc-telegram-setup-${uid}`);
+		await fs.mkdir(dir);
+		await fs.chmod(dir, 0o777);
+
+		const result = await withTelegramSetupLease("123:token", async () => "done");
+
+		expect(result).toBe("done");
+		expect((await fs.lstat(dir)).mode & 0o777).toBe(0o700);
+	});
+});
