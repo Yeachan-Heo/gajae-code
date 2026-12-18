@@ -10208,8 +10208,84 @@ test("host_tools provider registration installs, invokes, cancels, replaces and 
 			snapshots.at(-1)?.some(entry => entry.name === "host_process") === true,
 		"host tool re-registration",
 	);
+	const requestCount = frames.filter(frame => frame.type === "reverse_request").length;
+	await expect(tool.execute("call-stale", { value: "stale" } as never, undefined, undefined)).rejects.toMatchObject({
+		code: "not_lease_owner",
+	});
+	expect(frames.filter(frame => frame.type === "reverse_request")).toHaveLength(requestCount);
 	socket.close();
 	await waitFor(() => installed === undefined, "host disconnect cleanup");
+});
+
+test("host_tools lease release waits for async removal and orders a successor install", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-tools-release-"));
+	dirs.push(cwd);
+	const sessionId = `sdk-host-tools-release-${Date.now()}`;
+	let installed: readonly AgentTool[] | undefined;
+	let removalGate = Promise.withResolvers<void>();
+	let removalStarted = false;
+	const order: string[] = [];
+	process.env.GJC_NOTIFICATIONS = "1";
+	start({
+		...context(cwd, sessionId),
+		setSdkHostTools: async (tools: readonly AgentTool[] | undefined) => {
+			if (tools === undefined) {
+				order.push("remove:start");
+				removalStarted = true;
+				await removalGate.promise;
+				installed = undefined;
+				order.push("remove:done");
+				return;
+			}
+			order.push(`install:${tools.map(tool => tool.name).join(",")}`);
+			installed = tools;
+		},
+	});
+	const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+	await waitFor(() => fs.existsSync(endpointFile), "SDK endpoint");
+	const endpoint = JSON.parse(fs.readFileSync(endpointFile, "utf8")) as { url: string; token: string };
+	const frames: Record<string, unknown>[] = [];
+	const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+	sockets.push(socket);
+	socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+	await awaitSocketOpen(socket);
+	await waitFor(() => frames.some(frame => frame.type === "hello"), "SDK hello");
+	const connectionId = String(frames.find(frame => frame.type === "hello")!.connectionId);
+	const sendProvider = (id: string, definitions: unknown) =>
+		socket.send(
+			JSON.stringify({
+				type: "register_provider",
+				id,
+				connectionId,
+				capability: "host_tools",
+				definitions,
+			}),
+		);
+
+	sendProvider("first", [{ name: "host_first", description: "First host tool.", parameters: { type: "object" } }]);
+	await waitFor(() => frames.some(frame => frame.type === "register_provider_result"), "first host tool registration");
+	expect(installed?.map(tool => tool.name)).toEqual(["host_first"]);
+	const leaseId = String(frames.find(frame => frame.type === "register_provider_result")!.leaseId);
+
+	removalGate = Promise.withResolvers<void>();
+	socket.send(JSON.stringify({ type: "lease_release", connectionId, leaseId }));
+	await waitFor(() => removalStarted, "host tool removal start");
+	await Bun.sleep(20);
+	expect(frames.some(frame => frame.type === "lease_state")).toBe(false);
+
+	sendProvider("second", [{ name: "host_second", description: "Second host tool.", parameters: { type: "object" } }]);
+	await Bun.sleep(20);
+	expect(installed?.map(tool => tool.name)).toEqual(["host_first"]);
+	removalGate.resolve();
+	await waitFor(
+		() =>
+			frames.some(frame => frame.type === "lease_state") &&
+			frames.filter(frame => frame.type === "register_provider_result").length === 2,
+		"release acknowledgement and successor registration",
+	);
+	expect(installed?.map(tool => tool.name)).toEqual(["host_second"]);
+	expect(order).toEqual(["install:host_first", "remove:start", "remove:done", "install:host_second"]);
+	socket.close();
 });
 
 test("SDK host replay gaps are generation-scoped and sequence gaps remain coherent", async () => {

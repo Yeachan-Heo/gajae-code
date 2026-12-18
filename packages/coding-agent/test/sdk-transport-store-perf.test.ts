@@ -111,47 +111,55 @@ describe("SDK transport/store bounded hot paths", () => {
 		}
 	});
 
-	test("disconnect preserves receipts for connection IDs containing the disconnected ID and NUL", () => {
+	test("disconnect preserves receipts for connection IDs containing the disconnected ID and NUL", async () => {
 		const runtime = new ReverseLeaseRuntime({ sendFrame: () => {} });
 		try {
-			runtime.registerProvider("a", "filesystem", { old: true }, undefined, "receipt");
-			runtime.registerProvider("a\u0000x", "network", { old: true }, undefined, "receipt");
-			runtime.disconnect("a");
+			await runtime.registerProvider("a", "filesystem", { old: true }, undefined, "receipt");
+			await runtime.registerProvider("a\u0000x", "network", { old: true }, undefined, "receipt");
+			await runtime.disconnect("a");
 			expect(() => runtime.registerProvider("a\u0000x", "network", { changed: true }, undefined, "receipt")).toThrow(
 				"idempotency_conflict",
 			);
-			const registered = runtime.registerProvider("a", "filesystem", { changed: true }, undefined, "receipt");
+			const registered = await runtime.registerProvider("a", "filesystem", { changed: true }, undefined, "receipt");
 			expect(registered.definitions).toEqual({ changed: true });
 			expect(runtime.getInstalledDefinitions("network")).toEqual({ old: true });
 		} finally {
-			runtime.dispose();
+			await runtime.dispose();
 		}
 	});
 
-	test("disconnect clears only matching connection receipts and preserves lease reclaim grace", () => {
+	test("disconnect clears only matching connection receipts and preserves lease reclaim grace", async () => {
 		let now = 100;
 		const removed: string[] = [];
 		const runtime = new ReverseLeaseRuntime({
 			now: () => now,
 			sendFrame: () => {},
-			onDefinitionsRemoved: capability => removed.push(capability),
+			onDefinitionsRemoved: capability => {
+				removed.push(capability);
+			},
 		});
 		try {
-			const lease = runtime.registerProvider("one", "filesystem", { old: true }, undefined, "receipt");
-			const other = runtime.registerProvider("one-extra", "network", {}, undefined, "receipt");
-			runtime.disconnect("one");
+			const lease = await runtime.registerProvider("one", "filesystem", { old: true }, undefined, "receipt");
+			const other = await runtime.registerProvider("one-extra", "network", {}, undefined, "receipt");
+			await runtime.disconnect("one");
 			expect(removed).toEqual(["filesystem"]);
 			expect(runtime.heartbeat("one-extra", other.leaseId).leaseId).toBe(other.leaseId);
 			expect(() =>
 				runtime.registerProvider("one-extra", "network", { changed: true }, undefined, "receipt"),
 			).toThrow("idempotency_conflict");
 			now += REVERSE_RECLAIM_GRACE_MS;
-			const reclaimed = runtime.registerProvider("one", "filesystem", { changed: true }, lease.leaseId, "receipt");
+			const reclaimed = await runtime.registerProvider(
+				"one",
+				"filesystem",
+				{ changed: true },
+				lease.leaseId,
+				"receipt",
+			);
 			expect(reclaimed.leaseId).toBe(lease.leaseId);
 			expect(reclaimed.graceUntil).toBeUndefined();
 			expect(reclaimed.expiresAt).toBeGreaterThan(now);
 		} finally {
-			runtime.dispose();
+			await runtime.dispose();
 		}
 	});
 

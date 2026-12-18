@@ -6048,6 +6048,60 @@ test("host_tools reverse provider installs and removes tools through the SDK-onl
 	}
 });
 
+test("session_branch fences stale host_tools reconciliation from a replaced runtime", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-branch-"));
+	const staleInstall = Promise.withResolvers<void>();
+	let installCalls = 0;
+	let installed: readonly AgentTool[] | undefined;
+	const removals: Array<readonly AgentTool[] | undefined> = [];
+	const harness = await invocationHarness("host-tools-branch", cwd, {
+		setSdkHostTools: async tools => {
+			if (tools !== undefined) {
+				installCalls += 1;
+				if (installCalls === 1) {
+					await staleInstall.promise;
+					return;
+				}
+				installed = tools;
+				return;
+			}
+			removals.push(tools);
+			installed = tools;
+		},
+	});
+	try {
+		void harness
+			.requestOnSession("host-tools-branch", {
+				type: "register_provider",
+				connectionId: "client",
+				capability: "host_tools",
+				definitions: [{ name: "host_old", description: "Old host tool.", parameters: { type: "object" } }],
+			})
+			.catch(() => undefined);
+		for (let attempt = 0; attempt < 200 && installCalls === 0; attempt++) await Bun.sleep(5);
+		expect(installCalls).toBe(1);
+
+		await harness.branch("host-tools-branch");
+		const successor = await harness.requestOnSession("host-tools-branch", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [{ name: "host_new", description: "New host tool.", parameters: { type: "object" } }],
+		});
+		expect(successor).toMatchObject({ type: "register_provider_result" });
+		expect(installed?.map(tool => tool.name)).toEqual(["host_new"]);
+
+		staleInstall.resolve();
+		await Bun.sleep(20);
+		expect(installed?.map(tool => tool.name)).toEqual(["host_new"]);
+		expect(removals).toEqual([]);
+	} finally {
+		staleInstall.resolve();
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("external permissions cross transient SDK connections and cancel at lifecycle boundaries", async () => {
 	const cwd = await fsPromises.mkdtemp(path.join(os.tmpdir(), "sdk-permission-"));
 	let provider:

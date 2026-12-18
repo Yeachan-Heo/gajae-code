@@ -5348,6 +5348,7 @@ export class AgentSession {
 	#gjcSubskillToolNames = new Set<string>();
 	#gjcSubskillToolSignature: string | undefined;
 	#hostToolNames = new Set<string>();
+	#hostToolRefreshTail: Promise<void> = Promise.resolve();
 	#defaultSelectedMCPServerNames = new Set<string>();
 	#defaultSelectedMCPToolNames = new Set<string>();
 	#defaultSelectedConventionalMCPToolNames = new Set<string>();
@@ -17878,6 +17879,12 @@ export class AgentSession {
 	 * Replace SDK host-owned tools and refresh the active tool set before the next model call.
 	 */
 	async refreshHostTools(hostTools: readonly AgentTool[]): Promise<void> {
+		const refresh = this.#hostToolRefreshTail.then(() => this.#refreshHostToolsNow(hostTools));
+		this.#hostToolRefreshTail = refresh.catch(() => undefined);
+		await refresh;
+	}
+
+	async #refreshHostToolsNow(hostTools: readonly AgentTool[]): Promise<void> {
 		const nextToolNames = hostTools.map(tool => tool.name);
 		const invalid = (message: string): never => {
 			throw Object.assign(new Error(message), { code: "invalid_input" });
@@ -17902,17 +17909,22 @@ export class AgentSession {
 		const previousHostToolNames = new Set(this.#hostToolNames);
 		if (previousHostToolNames.size === 0 && hostTools.length === 0) return;
 		const previousActiveToolNames = this.getActiveToolNames();
+		const previousHostToolsHidden = new Map<string, boolean>();
 		for (const name of previousHostToolNames) {
+			const previous = this.#toolRegistry.get(name);
+			if (previous) previousHostToolsHidden.set(name, previous.hidden === true);
 			this.#toolRegistry.delete(name);
 		}
 		this.#hostToolNames.clear();
 
+		const nextHostToolByName = new Map<string, AgentTool>();
 		for (const tool of hostTools) {
 			const finalTool = (
 				this.#extensionRunner ? new ExtensionToolWrapper(tool, this.#extensionRunner) : tool
 			) as AgentTool;
 			this.#toolRegistry.set(finalTool.name, finalTool);
 			this.#hostToolNames.add(finalTool.name);
+			nextHostToolByName.set(finalTool.name, tool);
 		}
 
 		// Registry contents changed — invalidate discovery caches so the next lookup sees
@@ -17920,15 +17932,41 @@ export class AgentSession {
 		this.#invalidateDiscoveryCaches();
 
 		const activeNonHostToolNames = previousActiveToolNames.filter(name => !previousHostToolNames.has(name));
-		const preservedHostToolNames = previousActiveToolNames.filter(
-			name => previousHostToolNames.has(name) && this.#hostToolNames.has(name),
-		);
+		const preservedHostToolNames = previousActiveToolNames.filter(name => {
+			if (!previousHostToolNames.has(name) || !this.#hostToolNames.has(name)) return false;
+			const nextTool = nextHostToolByName.get(name);
+			if (!nextTool) return false;
+			if (!nextTool.hidden) return true;
+			// A hidden replacement is only kept active when the prior active tool was
+			// itself hidden (i.e. explicitly activated), never from auto-activation.
+			return previousHostToolsHidden.get(name) === true;
+		});
 		const autoActivatedHostToolNames = hostTools
 			.filter(tool => !tool.hidden && !previousHostToolNames.has(tool.name))
 			.map(tool => tool.name);
-		await this.#applyActiveToolsByName(
-			Array.from(new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames])),
-		);
+		const dropRetiredHostToolAdapters = (): void => {
+			if (
+				previousHostToolNames.size === 0 ||
+				!this.agent.state.tools.some(tool => previousHostToolNames.has(tool.name))
+			)
+				return;
+			try {
+				this.#setGuardedAgentTools(this.agent.state.tools.filter(tool => !previousHostToolNames.has(tool.name)));
+				this.#invalidateDiscoveryCaches();
+			} catch {}
+		};
+		try {
+			const applied = await this.#applyActiveToolsByName(
+				Array.from(new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames])),
+			);
+			// If active-tool publication was refused or superseded after the registry
+			// changed, drop retired host adapters so a stale provider lease is never
+			// offered to the model; callers can retry the refresh.
+			if (applied === undefined) dropRetiredHostToolAdapters();
+		} catch (error) {
+			dropRetiredHostToolAdapters();
+			throw error;
+		}
 	}
 
 	async #hasActiveGjcSubskillTools(parent: string, sessionId: string | undefined): Promise<boolean> {

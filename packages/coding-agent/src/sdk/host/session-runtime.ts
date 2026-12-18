@@ -148,6 +148,7 @@ import { createHostToolAdapters, normalizeHostToolDefinitions } from "./host-too
 import { clearAutoroutingInactive, isAutoroutingInactive, markAutoroutingInactive } from "./internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "./query";
+import type { ProviderDefinitionRegistration } from "./reverse-leases";
 import { createSdkRunCapability } from "./sdk-run-capability";
 import {
 	createSdkCapabilities,
@@ -794,7 +795,7 @@ export class SessionSdkSessionRuntime {
 			} catch (cleanupError) {
 				hostError = cleanupError;
 			}
-			this.host.reverse.dispose();
+			await this.host.reverse.dispose();
 			this.#transportStarted = false;
 			if (hostError !== undefined)
 				throw new AggregateError([error, hostError], "SDK runtime startup cleanup failed.");
@@ -821,7 +822,7 @@ export class SessionSdkSessionRuntime {
 		} catch (error) {
 			hostError = error;
 		} finally {
-			this.host.reverse.dispose();
+			await this.host.reverse.dispose();
 		}
 		this.#transportStarted = false;
 		try {
@@ -5526,6 +5527,7 @@ export function createIdleReleaseHandler(options: {
 
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
+	let sdkRuntimeGeneration = 0;
 	const acceptedImages = new Map<
 		string,
 		{
@@ -7278,6 +7280,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (acceptedQueueCancellations.size > 0) await disposeAcceptedQueueCancellations();
 		completeImageCleanups();
 		if (active) return;
+		const runtimeGeneration = ++sdkRuntimeGeneration;
 		const sessionId = ctx.sessionManager.getSessionId();
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
 		const token = crypto.randomBytes(24).toString("base64url");
@@ -8174,10 +8177,15 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
 			ctx.ui.notify(message, "warning"),
 		);
-		const installProviderDefinitions = (capability: string, definitions: unknown): void | Promise<void> => {
+		const installProviderDefinitions = (
+			capability: string,
+			definitions: unknown,
+			registration: ProviderDefinitionRegistration,
+		): void | Promise<void> => {
+			if (runtimeGeneration !== sdkRuntimeGeneration) return;
 			if (capability === "host_tools") {
 				const hostTools = createHostToolAdapters(normalizeHostToolDefinitions(definitions), (call, signal) =>
-					runtime.host.reverse.request("host_tools", "invoke", call, signal),
+					registration.request("invoke", call, signal),
 				);
 				return ctx.setSdkHostTools?.(hostTools);
 			}
@@ -8245,17 +8253,17 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			};
 			ctx.setSdkClientBridge?.(bridge);
 		};
-		const removeProviderDefinitions = (capability: string): void => {
+		const removeProviderDefinitions = (capability: string): void | Promise<void> => {
+			if (runtimeGeneration !== sdkRuntimeGeneration) return;
 			if (capability === "host_tools") {
 				const pending = ctx.setSdkHostTools?.(undefined);
-				if (pending) {
-					void Promise.resolve(pending).catch(error => {
-						logger.warn("sdk: host tool removal failed", {
-							error: error instanceof Error ? error.message : String(error),
-						});
+				if (!pending) return;
+				return Promise.resolve(pending).catch(error => {
+					logger.warn("sdk: host tool removal failed", {
+						error: error instanceof Error ? error.message : String(error),
 					});
-				}
-				return;
+					throw error;
+				});
 			}
 			if (capability === "permission") ctx.setSdkPermissionProvider?.(undefined);
 			if (capability === "fs") ctx.setSdkClientBridge?.(undefined);

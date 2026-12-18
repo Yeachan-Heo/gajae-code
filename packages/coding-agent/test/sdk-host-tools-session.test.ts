@@ -125,6 +125,25 @@ describe("AgentSession SDK host tool refresh", () => {
 		).rejects.toMatchObject({ code: "invalid_input" });
 	});
 
+	test("deactivates an automatically active host tool replaced by a hidden definition", async () => {
+		await session.refreshHostTools([makeHostTool("host_board")]);
+		expect(session.getActiveToolNames()).toContain("host_board");
+		const replacement = makeHostTool("host_board", { hidden: true });
+		await session.refreshHostTools([replacement]);
+		expect(session.getAllToolNames()).toContain("host_board");
+		expect(session.getActiveToolNames()).not.toContain("host_board");
+		expect(session.getAllToolNames()).toContain("host_board");
+	});
+
+	test("serializes overlapping host tool refreshes in call order", async () => {
+		const first = makeHostTool("host_first");
+		const second = makeHostTool("host_second");
+		await session.refreshHostTools([first]);
+		await Promise.all([session.refreshHostTools([]), session.refreshHostTools([second])]);
+		expect(session.getActiveToolNames()).toContain("host_second");
+		expect(session.getActiveToolNames()).not.toContain("host_first");
+	});
+
 	test("rejects mixed-case host tool names before installation", async () => {
 		await expect(session.refreshHostTools([makeHostTool("hostBoard")])).rejects.toMatchObject({
 			code: "invalid_input",

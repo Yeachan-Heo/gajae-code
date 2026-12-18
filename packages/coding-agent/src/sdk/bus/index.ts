@@ -148,6 +148,7 @@ import { isAutoroutingInactive, markAutoroutingInactive } from "../host/internal
 import { PromptImageUploadStore, retirePromptImageReservation } from "../host/prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "../host/query";
 import { RESPONSE_CEILING_BYTES } from "../host/query/handlers";
+import type { ProviderDefinitionRegistration } from "../host/reverse-leases";
 import { createIdleReleaseHandler } from "../host/session-runtime";
 import type { SdkFrame } from "../host/types";
 import {
@@ -4663,6 +4664,7 @@ export function createNotificationsExtension(
 	// declares itself ineligible, so nothing was ever delivered).
 	const telegramTopicsEnabled = (): boolean => isTelegramSessionEligible(resolveSettings(options.settings).cfg);
 	const runtimes = new Map<string, SessionRuntime>();
+	const sdkRuntimeGenerations = new Map<string, number>();
 	let permissionProviderOwner: symbol | undefined;
 	const controller =
 		options.controller ??
@@ -5056,7 +5058,7 @@ export function createNotificationsExtension(
 				logger.warn(`sdk host: stop failed: ${String(e)}`);
 			}
 		}
-		rt.host.reverse.dispose();
+		await rt.host.reverse.dispose();
 		const pollingEnabled = rt.externalPermissions.enabled;
 		rt.externalPermissions.dispose();
 		if (pollingEnabled) rt.clearPermissionProvider();
@@ -5149,6 +5151,8 @@ export function createNotificationsExtension(
 
 	async function startSession(ctx: ExtensionContext): Promise<SessionStartResult> {
 		const id = sessionId(ctx);
+		const runtimeGeneration = (sdkRuntimeGenerations.get(id) ?? 0) + 1;
+		sdkRuntimeGenerations.set(id, runtimeGeneration);
 		const { settings, cfg, settingsAvailable } = resolveSettings(options.settings);
 		const notificationStatus = controller.query(ctx);
 		let identityFile = ctx.sessionManager.getSessionFile?.();
@@ -5385,11 +5389,16 @@ export function createNotificationsExtension(
 				"protocol",
 			);
 		};
-		const installProviderDefinitions = (capability: string, definitions: unknown): void | Promise<void> => {
+		const installProviderDefinitions = (
+			capability: string,
+			definitions: unknown,
+			registration: ProviderDefinitionRegistration,
+		): void | Promise<void> => {
+			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration) return;
 			validateProviderDefinitions(capability, definitions);
 			if (capability === "host_tools") {
 				const hostTools = createHostToolAdapters(normalizeHostToolDefinitions(definitions), (call, signal) =>
-					host!.reverse.request("host_tools", "invoke", call, signal),
+					registration.request("invoke", call, signal),
 				);
 				return ctx.setSdkHostTools?.(hostTools);
 			}
@@ -5476,17 +5485,17 @@ export function createNotificationsExtension(
 			if (!canWrite) delete bridge.writeTextFile;
 			ctx.setSdkClientBridge?.(bridge);
 		};
-		const removeProviderDefinitions = (capability: string) => {
+		const removeProviderDefinitions = (capability: string): void | Promise<void> => {
+			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration) return;
 			if (capability === "host_tools") {
 				const pending = ctx.setSdkHostTools?.(undefined);
-				if (pending) {
-					void Promise.resolve(pending).catch(error => {
-						logger.warn("sdk: host tool removal failed", {
-							error: error instanceof Error ? error.message : String(error),
-						});
+				if (!pending) return;
+				return Promise.resolve(pending).catch(error => {
+					logger.warn("sdk: host tool removal failed", {
+						error: error instanceof Error ? error.message : String(error),
 					});
-				}
-				return;
+					throw error;
+				});
 			}
 			if (capability === "permission") {
 				setPermissionProvider(undefined);
@@ -10698,7 +10707,7 @@ export function createNotificationsExtension(
 		predecessor.hostStopped = true;
 		predecessor.brokerRegistrationReleased = !predecessor.brokerRegistrationActive || predecessor.hostStopped;
 		if (predecessor.brokerRegistrationActive && predecessor.hostStopped) predecessor.brokerRegistrationActive = false;
-		predecessor.host.reverse.dispose();
+		await predecessor.host.reverse.dispose();
 	};
 
 	const rotateSessionAuthority = async (
