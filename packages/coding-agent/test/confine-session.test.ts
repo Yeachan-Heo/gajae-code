@@ -8,6 +8,7 @@ import { parseArgs } from "../src/cli/args";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
+import { executeBash } from "../src/exec/bash-executor";
 import {
 	confineBunConfigRefusal,
 	confineStorageLaunchRefusal,
@@ -31,6 +32,8 @@ import {
 } from "../src/session/session-confinement";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
+import { confineSourceWorkerRefusal } from "../src/tools/confine-source-worker";
+import { confinedDirectoryTree } from "../src/tools/confine-walk";
 import { confinedStorageRefusal } from "../src/tools/workspace-confine";
 
 function writeTranscript(file: string, id: string, cwd: string, confined: boolean, padding = ""): void {
@@ -283,77 +286,154 @@ describe("--confine CLI launch", () => {
 			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
+
+	it("refuses source-run roots that expose worker source or dependencies, and allows them compiled", async () => {
+		const src = path.resolve(import.meta.dir, "../src");
+		const temp = await fs.mkdtemp(path.join(os.tmpdir(), "confine-worker-root-"));
+		try {
+			for (const root of [
+				src,
+				path.join(src, "tools"),
+				path.join(src, "exec"),
+				path.resolve(import.meta.dir, "../../utils/src"),
+				path.resolve(import.meta.dir, "../../natives"),
+			]) {
+				expect(confineSourceWorkerRefusal(root, false)).toContain("--confine refused");
+				expect(confineSourceWorkerRefusal(root, true)).toBeUndefined();
+			}
+			expect(confineSourceWorkerRefusal(temp, false)).toBeUndefined();
+		} finally {
+			await fs.rm(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses confined walk and shell invocations rooted in worker source", async () => {
+		const src = path.resolve(import.meta.dir, "../src");
+		await expect(confinedDirectoryTree(path.join(src, "tools"), path.join(src, "tools"), {})).rejects.toThrow(
+			"--confine refused",
+		);
+		await expect(executeBash("true", { sandboxRoot: path.join(src, "exec") })).rejects.toThrow("--confine refused");
+	});
 });
 
 describe("--confine session format version", () => {
-	it("writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
-		try {
-			const sessions = path.join(dir, ".gjc", "sessions");
-			const confined = SessionManager.create(
-				dir,
-				SessionManager.explicitDestination(sessions),
-				undefined,
-				undefined,
-				true,
-			);
-			const ordinary = SessionManager.create(
-				dir,
-				SessionManager.explicitDestination(sessions),
-				undefined,
-				undefined,
-				false,
-			);
-			await confined.ensureOnDisk();
-			await ordinary.ensureOnDisk();
-			const confinedHeader = await readHeader(confined.getSessionFile()!);
-			const ordinaryHeader = await readHeader(ordinary.getSessionFile()!);
-			await confined.close();
-			await ordinary.close();
+	it.skipIf(process.platform === "win32")(
+		"writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5",
+		async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
+			try {
+				const sessions = path.join(dir, ".gjc", "sessions");
+				const confined = SessionManager.create(
+					dir,
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					undefined,
+					true,
+				);
+				const ordinary = SessionManager.create(
+					dir,
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					undefined,
+					false,
+				);
+				await confined.ensureOnDisk();
+				await ordinary.ensureOnDisk();
+				const confinedHeader = await readHeader(confined.getSessionFile()!);
+				const ordinaryHeader = await readHeader(ordinary.getSessionFile()!);
+				await confined.close();
+				await ordinary.close();
 
-			expect(confinedHeader).toMatchObject({ version: CONFINED_SESSION_VERSION, filesystemScope: "cwd" });
-			expect(ordinaryHeader.version).toBe(CURRENT_SESSION_VERSION);
-			expect(ordinaryHeader.filesystemScope).toBeUndefined();
-			// A v5 binary accepts integer versions up to 5 only.
-			expect(confinedHeader.version as number).toBeGreaterThan(5);
-			expect(isSupportedSessionVersion(confinedHeader.version)).toBe(true);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
+				expect(confinedHeader).toMatchObject({ version: CONFINED_SESSION_VERSION, filesystemScope: "cwd" });
+				expect(ordinaryHeader.version).toBe(CURRENT_SESSION_VERSION);
+				expect(ordinaryHeader.filesystemScope).toBeUndefined();
+				// A v5 binary accepts integer versions up to 5 only.
+				expect(confinedHeader.version as number).toBeGreaterThan(5);
+				expect(isSupportedSessionVersion(confinedHeader.version)).toBe(true);
+			} finally {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
+	it.skipIf(process.platform === "win32")(
+		"persists the confined header when a created manager is confined before publication",
+		async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-late-header-"));
+			const sessions = path.join(dir, ".gjc", "sessions");
+			const manager = SessionManager.create(dir, SessionManager.explicitDestination(sessions));
+			try {
+				expect(manager.getHeader()?.filesystemScope).toBeUndefined();
+				manager.confineToCwd();
+				expect(manager.getHeader()).toMatchObject({ filesystemScope: "cwd", version: CONFINED_SESSION_VERSION });
+				await manager.ensureOnDisk();
+				const file = manager.getSessionFile()!;
+				expect(await readHeader(file)).toMatchObject({
+					cwd: dir,
+					filesystemScope: "cwd",
+					version: CONFINED_SESSION_VERSION,
+				});
+				await manager.close();
+
+				const reopened = await SessionManager.open(
+					file,
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					"copy-retain",
+					"off",
+					undefined,
+					"none",
+				);
+				try {
+					expect(reopened.isFilesystemConfined()).toBe(true);
+					expect(reopened.getHeader()).toMatchObject({
+						filesystemScope: "cwd",
+						version: CONFINED_SESSION_VERSION,
+					});
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				await manager.close();
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
 	it("rejects a v6 header that does not record the confined scope", () => {
 		const base = { type: "session", id: "s", timestamp: "2025-01-01T00:00:00Z", cwd: "/w" };
 		expect(() => buildStoredSessionEntries([{ ...base, version: 6 }])).toThrow(/Unsupported session version: 6/);
 		expect(buildStoredSessionEntries([{ ...base, version: 6, filesystemScope: "cwd" } as never])).toHaveLength(1);
 		expect(() => buildStoredSessionEntries([{ ...base, version: 7 }])).toThrow(/Unsupported session version: 7/);
 	});
-	it("upgrades an older confined header to v6 and keeps it confined", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-migrate-"));
-		const file = path.join(dir, "legacy.jsonl");
-		writeTranscript(file, "legacy-confined", dir, true);
-		try {
-			const opened = await SessionManager.open(
-				file,
-				SessionManager.explicitDestination(dir),
-				undefined,
-				"copy-retain",
-				"off",
-				undefined,
-				"resume",
-			);
-			expect(opened.isFilesystemConfined()).toBe(true);
-			opened.appendMessage({ role: "user", content: "after upgrade", timestamp: 2 });
-			await opened.flush();
-			await opened.close();
-			expect(await readHeader(file)).toMatchObject({
-				id: "legacy-confined",
-				version: CONFINED_SESSION_VERSION,
-				filesystemScope: "cwd",
-			});
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
+	it.skipIf(process.platform === "win32")(
+		"upgrades an older confined header to v6 and keeps it confined",
+		async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-migrate-"));
+			const file = path.join(dir, "legacy.jsonl");
+			writeTranscript(file, "legacy-confined", dir, true);
+			try {
+				const opened = await SessionManager.open(
+					file,
+					SessionManager.explicitDestination(dir),
+					undefined,
+					"copy-retain",
+					"off",
+					undefined,
+					"resume",
+				);
+				expect(opened.isFilesystemConfined()).toBe(true);
+				opened.appendMessage({ role: "user", content: "after upgrade", timestamp: 2 });
+				await opened.flush();
+				await opened.close();
+				expect(await readHeader(file)).toMatchObject({
+					id: "legacy-confined",
+					version: CONFINED_SESSION_VERSION,
+					filesystemScope: "cwd",
+				});
+			} finally {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
 });
 
 describe("--confine session selection", () => {
@@ -683,6 +763,82 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("continues an older matching-root confined transcript past a newer foreign-root one", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "confine-continue-root-"));
+		const rootA = path.join(base, "a");
+		const rootB = path.join(base, "b");
+		const sessions = path.join(base, "sessions");
+		await fs.mkdir(rootA);
+		await fs.mkdir(rootB);
+		await fs.mkdir(sessions);
+		const older = path.join(sessions, "older.jsonl");
+		const newer = path.join(sessions, "newer.jsonl");
+		writeTranscript(older, "root-a-session", rootA, true);
+		writeTranscript(newer, "root-b-session", rootB, true);
+		const past = new Date(Date.now() - 60_000);
+		await fs.utimes(older, past, past);
+		try {
+			const resumed = await SessionManager.continueRecent(
+				rootA,
+				SessionManager.explicitDestination(sessions),
+				undefined,
+				"copy-retain",
+				"shadow",
+				undefined,
+				undefined,
+				true,
+			);
+			try {
+				expect(resumed.getSessionId()).toBe("root-a-session");
+				expect(resumed.getCwd()).toBe(rootA);
+				expect(resumed.isFilesystemConfined()).toBe(true);
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
+	it("does not publish an ordinary transcript when a confined bounded candidate disappears", async () => {
+		const base = await fs.mkdtemp(path.join(os.tmpdir(), "confine-continue-stale-"));
+		const root = path.join(base, "root");
+		const sessions = path.join(base, "sessions");
+		await fs.mkdir(root);
+		await fs.mkdir(sessions);
+		const candidate = path.join(sessions, "candidate.jsonl");
+		writeTranscript(candidate, "stale-confined", root, true);
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		let removed = false;
+		SessionManagerTestHooks.beforeExplicitSourceInspection = async filePath => {
+			if (!removed && path.resolve(filePath) === path.resolve(candidate)) {
+				removed = true;
+				await fs.rm(candidate, { force: true });
+			}
+		};
+		let resumed: SessionManager | undefined;
+		try {
+			resumed = await SessionManager.continueRecent(
+				root,
+				SessionManager.explicitDestination(sessions),
+				undefined,
+				"copy-retain",
+				"enabled",
+				undefined,
+				undefined,
+				true,
+			);
+			expect(resumed.getSessionId()).not.toBe("stale-confined");
+			expect(resumed.isFilesystemConfined()).toBe(true);
+			expect(fsSync.existsSync(candidate)).toBe(false);
+		} finally {
+			SessionManagerTestHooks.beforeExplicitSourceInspection = undefined;
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await resumed?.close();
+			await fs.rm(base, { recursive: true, force: true });
+		}
+	});
+
 	it("continues an older matching-scope transcript past a newer over-budget opposite-scope one", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-continue-"));
 		const older = path.join(dir, "older.jsonl");
@@ -925,9 +1081,13 @@ describe("--confine scope adoption guard", () => {
 		await fs.mkdir(root);
 		const ordinaryFile = path.join(sessions, "ordinary.jsonl");
 		const confinedFile = path.join(sessions, "confined.jsonl");
+		const otherRoot = path.join(parent, "other");
+		const otherConfinedFile = path.join(sessions, "other-confined.jsonl");
 		await fs.mkdir(sessions);
+		await fs.mkdir(otherRoot);
 		writeTranscript(ordinaryFile, "ordinary-session", root, false);
 		writeTranscript(confinedFile, "confined-session", root, true);
+		writeTranscript(otherConfinedFile, "other-confined", otherRoot, true);
 		const before = { ordinary: await fs.readFile(ordinaryFile), confined: await fs.readFile(confinedFile) };
 		const destination = SessionManager.explicitDestination(sessions);
 		const ordinary = SessionManager.create(root, destination);
@@ -945,6 +1105,9 @@ describe("--confine scope adoption guard", () => {
 			);
 			await expect(confined.setSessionFile(ordinaryFile)).rejects.toThrow(
 				/Cannot switch between confined and unconfined sessions/,
+			);
+			await expect(confined.setSessionFile(otherConfinedFile)).rejects.toThrow(
+				`Cannot switch a session confined to ${root} to one confined to ${otherRoot}.`,
 			);
 
 			expect(ordinary.getSessionId()).toBe(ordinaryId);
@@ -1135,8 +1298,8 @@ describe("--confine platform support", () => {
 		const sessions = path.join(dir, "sessions");
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
 		// Created while the real platform is in effect, as an SDK caller could on a Unix host.
-		const supplied = SessionManager.inMemory(dir);
-		supplied.confineToCwd();
+		const supplied = process.platform === "win32" ? undefined : SessionManager.inMemory(dir);
+		supplied?.confineToCwd();
 		try {
 			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
 			expect(() =>
@@ -1155,13 +1318,15 @@ describe("--confine platform support", () => {
 					dir,
 				),
 			).rejects.toThrow(CONFINEMENT_UNSUPPORTED_ERROR);
-			await expect(createAgentSession({ cwd: dir, sessionManager: supplied })).rejects.toThrow(
-				CONFINEMENT_UNSUPPORTED_ERROR,
-			);
+			if (supplied) {
+				await expect(createAgentSession({ cwd: dir, sessionManager: supplied })).rejects.toThrow(
+					CONFINEMENT_UNSUPPORTED_ERROR,
+				);
+			}
 			expect(fsSync.existsSync(sessions)).toBe(false);
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);
-			await supplied.close();
+			await supplied?.close();
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});

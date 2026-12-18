@@ -298,6 +298,12 @@ test("session/list hides a confined indexed session stored outside managed stora
 	manager.appendMessage({ role: "user", content: "confined explicit", timestamp: Date.now() - DAY_MS });
 	await manager.ensureOnDisk();
 	await manager.flush();
+	const header = JSON.parse((await fs.readFile(manager.getSessionFile()!, "utf8")).split(/\r?\n/, 1)[0]!) as Record<
+		string,
+		unknown
+	>;
+	expect(header).toMatchObject({ filesystemScope: "cwd" });
+	expect(header.version as number).toBeGreaterThan(5);
 	await registerDirectSession(manager, agentDir, undefined, {
 		processIncarnation: () => undefined,
 		registerPostmortem: () => () => {},

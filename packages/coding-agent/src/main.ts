@@ -154,6 +154,7 @@ import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import { resolvePromptInput } from "./system-prompt";
 import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } from "./task/token-log";
 import type { LspStartupServerInfo } from "./tools";
+import { confineSourceWorkerRefusal } from "./tools/confine-source-worker";
 import { BUN_CONFIG_FILE, confinedStorageRefusal } from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
@@ -2610,12 +2611,14 @@ export async function runRootCommand(
 			? path.resolve(process.cwd(), parsedArgs.resume)
 			: undefined;
 	const earlyStorageRefusal = parsedArgs.confine
-		? (confineStorageLaunchRefusal(
+		? (confineSourceWorkerRefusal(process.cwd()) ??
+			confineStorageLaunchRefusal(
 				{ getCwd: () => process.cwd(), getSessionFile: () => launchResumePath },
 				getAgentDir(),
 				launchSessionDir,
 				launchMcpConfig,
-			) ?? (launchResumePath ? confinedResumeRootRefusal(launchResumePath, process.cwd()) : undefined))
+			) ??
+			(launchResumePath ? confinedResumeRootRefusal(launchResumePath, process.cwd()) : undefined))
 		: undefined;
 	if (earlyStorageRefusal) {
 		process.stderr.write(`${earlyStorageRefusal}\n`);
@@ -3111,6 +3114,7 @@ export async function runRootCommand(
 	}
 	const confineLaunchRefusal = sessionManager?.isFilesystemConfined()
 		? (confinedRootMismatch(sessionManager.getCwd(), cwd) ??
+			confineSourceWorkerRefusal(sessionManager.getCwd()) ??
 			(await confineBunConfigRefusal(sessionManager.getCwd())) ??
 			confineStorageLaunchRefusal(sessionManager, getAgentDir(), launchSessionDir, launchMcpConfig))
 		: undefined;

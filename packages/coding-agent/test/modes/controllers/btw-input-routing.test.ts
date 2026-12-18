@@ -52,6 +52,7 @@ function createHarness(options: { btwOpen?: boolean; accepted?: boolean; streami
 		},
 		sessionManager: {
 			getSessionName: () => "existing",
+			isFilesystemConfined: () => false,
 			getSessionId: () => "existing",
 			getBranchGeneration: () => 0,
 			getCwd: () => process.cwd(),

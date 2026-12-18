@@ -1399,7 +1399,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "appearance",
 			label: "Clear on Shrink",
-			description: "Clear empty rows when content shrinks (may cause flicker)",
+			description:
+				"Clear empty rows when content shrinks by replaying the frame; may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed (may cause flicker)",
 		},
 	},
 
@@ -2982,7 +2983,7 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "editing",
 			label: "Eval: JavaScript backend",
-			description: "Allow the eval tool to dispatch to the in-process JavaScript runtime",
+			description: "Allow the eval tool to run JavaScript cells in the QuickJS sandbox",
 		},
 	},
 
@@ -3238,7 +3239,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "tools",
 			label: "GitHub view cache",
-			description: "Cache rendered issue/PR view output in ~/.gjc/cache/github-cache.db so repeated reads are free",
+			description:
+				"Cache rendered issue/PR view output in ~/.gjc/cache/github-cache-v5.db so repeated reads are free (GJC_GITHUB_CACHE_DB gets -v5 before its extension, or appended without one)",
 		},
 	},
 

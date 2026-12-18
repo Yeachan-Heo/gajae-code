@@ -43,6 +43,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal committed-switch subscription used by the interactive mode to reconcile plan and goal controllers; not a user-facing SDK control seam",
 	"agent_session:clearPlanModeBinding":
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
+	"agent_session:publishRestartCleanupWarning":
+		"internal restart-cleanup warning delivery shared by live restart and open-time recovery; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
 	"slash_command:mcp":
@@ -202,6 +204,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:canReleaseDependenciesAfterDisposeFailure":
 		"in-process dependency ownership check requiring the exact disposal error, not a serializable SDK operation",
 	"agent_session:setDisposeTimeoutForTests": "test-only disposal timeout seam, not a user-facing SDK control seam",
+	"agent_session:getSdkCommandContextForTests":
+		"test-only SDK command context accessor for testing SDK extension behavior, not a user-facing SDK control seam",
 	"agent_session:trackPostPromptTaskForTests": "test-only post-prompt task seam, not a user-facing SDK control seam",
 	"agent_session:requestWorkerIntegrationForTests":
 		"test-only worker integration seam, not a user-facing SDK control seam",

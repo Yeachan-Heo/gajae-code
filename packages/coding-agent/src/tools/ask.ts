@@ -75,11 +75,12 @@ import type {
 	AskSettlementResult,
 	ToolSession,
 } from ".";
-import { GJC_ASK_TIMEOUT_CODE } from "./ask-answer-registry";
+import { GJC_ASK_TIMEOUT_CODE, isWorkflowGateBridgingAskSource } from "./ask-answer-registry";
 import {
 	type AskParametersSchema,
 	type AskToolInput,
 	askSchema,
+	type DeepInterviewMeta,
 	intentContract,
 	intentReview,
 	recoverRoundZeroIntentContract,
@@ -962,6 +963,102 @@ type AskParams = AskToolInput;
 /** Human-blocked ask admissions that are open, or answered without a durable spend row, keyed by session and classification. */
 const humanBlockedAsksInFlight = new Set<string>();
 
+const STANDING_EXIT_SCORE_SUFFIX = /\s*[（(]\s*(\d+(?:\.\d+)?)\s*[%％]\s*[)）]\s*$/u;
+const INTERVIEW_ROUND_HEADER = /^\s*Round\s+(\d+)\s*\|/im;
+const INTERVIEW_AMBIGUITY_HEADER = /^\s*Round\s+\d+\s*\|.*?\bAmbiguity:\s*(\d+(?:\.\d+)?)\s*[%％]/im;
+
+// The standing early-exit option is only offered on positive interview rounds
+// (never the Round 0 topology gate or a review/approval gate), and its score
+// suffix always mirrors the round's displayed ambiguity. Requiring all three
+// facts positively identifies that option so semantic gate labels that happen
+// to carry percentages stay part of the pending decision identity.
+function interviewStandingExitScorePercent(question: {
+	question: string;
+	deepInterview?: DeepInterviewMeta;
+}): number | undefined {
+	if (question.deepInterview) {
+		if ("intent_contract" in question.deepInterview || "intent_review" in question.deepInterview) return undefined;
+		if (question.deepInterview.round < 1) return undefined;
+	}
+	const roundMatch = INTERVIEW_ROUND_HEADER.exec(question.question);
+	if (roundMatch) {
+		if (Number(roundMatch[1]) < 1) return undefined;
+	} else if (!question.deepInterview) {
+		return undefined;
+	}
+	const headerMatch = INTERVIEW_AMBIGUITY_HEADER.exec(question.question);
+	if (headerMatch) return Number(headerMatch[1]);
+	if (question.deepInterview && Number.isFinite(question.deepInterview.ambiguity)) {
+		return Math.round(question.deepInterview.ambiguity * 10000) / 100;
+	}
+	return undefined;
+}
+
+function normalizeInterviewOptionLabel(
+	label: string,
+	index: number,
+	total: number,
+	standingExitScorePercent: number | undefined,
+): string {
+	const normalized = label.trim();
+	if (index !== total - 1) return normalized;
+	const suffix = STANDING_EXIT_SCORE_SUFFIX.exec(normalized);
+	if (!suffix || standingExitScorePercent === undefined) return normalized;
+	const labelScore = Number(suffix[1]);
+	if (!Number.isFinite(labelScore) || Math.abs(labelScore - standingExitScorePercent) > 1e-6) return normalized;
+	return normalized.slice(0, suffix.index).trimEnd();
+}
+
+/**
+ * Normalize a raw deep-interview prompt as published to a headless workflow
+ * gate: keep all reader-visible text (including lines before the Round header),
+ * but ignore blank-line formatting and the scoring metadata that is not part of
+ * the pending decision identity.
+ */
+function normalizeInterviewGatePrompt(prompt: string): string {
+	return prompt
+		.replaceAll("\r\n", "\n")
+		.split("\n")
+		.map(line => line.trimEnd())
+		.filter(line => line.trim().length > 0)
+		.map(line =>
+			line.replace(
+				/^(\s*Round\s+\d+\s*\|.*?\bAmbiguity:\s*)\d+(?:\.\d+)?(\s*[%％])?/i,
+				(_match, prefix: string, percent: string | undefined) => `${prefix}<ambiguity>${percent ?? ""}`,
+			),
+		)
+		.join("\n")
+		.trim();
+}
+
+async function readDeepInterviewGuardScope(
+	cwd: string,
+	sessionId: string | null | undefined,
+): Promise<{ stateRoot: string; generation: number }> {
+	const trimmedSessionId = sessionId?.trim();
+	let stateRoot = path.resolve(cwd);
+	if (trimmedSessionId) {
+		try {
+			stateRoot = deepInterviewStatePath(cwd, trimmedSessionId);
+		} catch {
+			// Fall back to the resolved cwd; the key still cannot cross state roots.
+		}
+	}
+	if (!trimmedSessionId) return { stateRoot, generation: 0 };
+	try {
+		const parsed: unknown = JSON.parse(await Bun.file(stateRoot).text());
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { stateRoot, generation: 0 };
+		const generation = (parsed as Record<string, unknown>).interview_generation;
+		return {
+			stateRoot,
+			generation:
+				typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0,
+		};
+	} catch {
+		return { stateRoot, generation: 0 };
+	}
+}
+
 export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	readonly name = "ask";
 	readonly label = "Ask";
@@ -982,6 +1079,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	 */
 	readonly displaySafeEscapedArgFields = ["questions.question", "questions.options.label"] as const;
 	readonly loadMode = "discoverable";
+	#interviewOtherKeys = new Set<string>();
+	#interviewAsksInFlight = new Set<string>();
 	constructor(private readonly session: ToolSession) {
 		this.description = prompt.render(askDescription);
 	}
@@ -1241,6 +1340,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		);
 		let activeRemoteReceipt: AskRemoteReceipt | undefined;
 		let activeRemoteRequest: AskAnswerRequest | undefined;
+		let activeAskRoute: "workflow_gate" | "remote" | undefined;
 		let remoteGeneration = 0;
 		type RemoteRaceResult = {
 			winner: "remote";
@@ -1275,8 +1375,22 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		if (context?.isHumanBlockedAsk === true && initialAnswerSource) {
 			initialAnswerSource = undefined;
 		}
+		// Only sources that explicitly bridge workflow gates are answered through the
+		// durable gate instead of their own interactive path. Protocol bridges own
+		// their answers instead.
 		const canUseWorkflowGate =
-			!hasInteractiveUi && !initialAnswerSource && gateEmitter?.supportsRemoteGateAnswers() === true;
+			!hasInteractiveUi &&
+			(!initialAnswerSource ||
+				isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), initialAnswerSource)) &&
+			gateEmitter?.supportsRemoteGateAnswers() === true;
+		// Routing can change while an ask is suspended (e.g. an earlier question or
+		// an approval preflight is awaiting): a newly registered protocol source
+		// takes priority over the durable gate and owns the answer.
+		const shouldUseWorkflowGate = (): boolean => {
+			if (!gateEmitter || hasInteractiveUi || gateEmitter.supportsRemoteGateAnswers() !== true) return false;
+			const source = this.session.getAskAnswerSource?.();
+			return !source || isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), source);
+		};
 		// Headless fallback: an SDK answer source or workflow gate is the non-TUI answer path.
 		// Human-blocked asks cannot use headless mode; they require interactive UI.
 		if (!hasInteractiveUi && !initialAnswerSource && !canUseWorkflowGate) {
@@ -1310,12 +1424,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				if (settled !== askDeadlineExpired) return settled;
 				logger.warn("ask_answer_deadline_exceeded", {
 					sessionId: this.session.getSessionId?.() ?? null,
-					// Re-derive the routed channel at expiry: the answer source can be
-					// registered or removed after the ask entered `execute`.
-					answerSource:
-						!this.session.getAskAnswerSource?.() && gateEmitter?.supportsRemoteGateAnswers() === true
-							? "workflow_gate"
-							: "remote",
+					answerSource: activeAskRoute ?? (shouldUseWorkflowGate() ? "workflow_gate" : "remote"),
 					deadlineMs: askAnswerDeadlineMs,
 				});
 				await settleActiveRemote({ kind: "resolve_without_commit", reason: "aborted" });
@@ -1720,30 +1829,27 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			const isExecutionApprovalQuestion =
 				(q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution") ||
 				(q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval");
-			// Route headless asks through the SDK workflow-gate emitter; a connected
-			// SDK responder supplies the durable answer instead of an interactive UI.
-			if (gateEmitter && canUseWorkflowGate) {
-				let executionGateId: string | undefined = isExecutionApprovalQuestion
-					? `interactive-${randomUUID()}`
-					: undefined;
-				let executionPresentation: ExecutionApprovalPresentation | undefined;
-				if (isExecutionApprovalQuestion) {
-					const sessionId = this.session.getSessionId?.();
-					if (!sessionId) throw new ToolAbortError("Execution approval requires a session");
-					try {
-						executionPresentation = await captureExecutionApprovalPresentation(
-							this.session.cwd,
-							sessionId,
-							q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview",
-						);
-					} catch (error) {
-						throw new ToolAbortError(
-							error instanceof Error
-								? `Execution approval publication could not be authenticated: ${error.message}`
-								: "Execution approval publication could not be authenticated",
-						);
-					}
+			const captureApprovalPresentation = async (): Promise<ExecutionApprovalPresentation | undefined> => {
+				if (!isExecutionApprovalQuestion) return undefined;
+				const sessionId = this.session.getSessionId?.();
+				if (!sessionId) throw new ToolAbortError("Execution approval requires a session");
+				try {
+					return await captureExecutionApprovalPresentation(
+						this.session.cwd,
+						sessionId,
+						q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview",
+					);
+				} catch (error) {
+					throw new ToolAbortError(
+						error instanceof Error
+							? `Execution approval publication could not be authenticated: ${error.message}`
+							: "Execution approval publication could not be authenticated",
+					);
 				}
+			};
+			const emitWorkflowGate = async (executionPresentation: ExecutionApprovalPresentation | undefined) => {
+				if (!gateEmitter) throw new ToolError("Workflow gate emitter is unavailable");
+				activeAskRoute = "workflow_gate";
 				const gateOptions = isExecutionApprovalQuestion
 					? withExecutionApprovalOptionLabel(q.options, approvalStageOf(q), executionPresentation)
 					: q.options;
@@ -1759,9 +1865,9 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					allowEmpty: q.multi === true && params.questions.length > 1,
 					navigationLabel: questionIndex === params.questions.length - 1 ? "Done" : "Next",
 				};
-				// Cancellation can land during an awaited preflight; never publish a gate
-				// that would be revoked as soon as it opens.
-				if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
+				let executionGateId: string | undefined = isExecutionApprovalQuestion
+					? `interactive-${randomUUID()}`
+					: undefined;
 				const stopGateObservation = gateEmitter.onGateEmitted?.(gate => {
 					const stageState = gate.context?.stage_state;
 					if (
@@ -1803,25 +1909,29 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					cancelled: false,
 					timedOut: false,
 				};
+			};
+			// Route headless asks through the SDK workflow-gate emitter; a connected
+			// SDK responder supplies the durable answer instead of an interactive UI.
+			const useWorkflowGate = shouldUseWorkflowGate();
+			activeAskRoute = useWorkflowGate ? "workflow_gate" : "remote";
+			if (gateEmitter && useWorkflowGate) {
+				const executionPresentation = await captureApprovalPresentation();
+				// Cancellation can land during an awaited preflight; never publish a gate
+				// that would be revoked as soon as it opens. Re-check the selected answer
+				// source too: a protocol bridge may have registered during the preflight.
+				if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
+				if (shouldUseWorkflowGate()) return await emitWorkflowGate(executionPresentation);
+				activeAskRoute = "remote";
 			}
 			try {
-				let executionPresentation: ExecutionApprovalPresentation | undefined;
-				if (isExecutionApprovalQuestion) {
-					const sessionId = this.session.getSessionId?.();
-					if (!sessionId) throw new ToolAbortError("Execution approval requires a session");
-					try {
-						executionPresentation = await captureExecutionApprovalPresentation(
-							this.session.cwd,
-							sessionId,
-							q.workflowGate?.stage === "ralplan" ? "ralplan" : "deep-interview",
-						);
-					} catch (error) {
-						throw new ToolAbortError(
-							error instanceof Error
-								? `Execution approval publication could not be authenticated: ${error.message}`
-								: "Execution approval publication could not be authenticated",
-						);
-					}
+				const executionPresentation = await captureApprovalPresentation();
+				// A protocol source that registered during the first preflight can be
+				// disposed before the remote path uses it; a re-evaluation after this
+				// await keeps the ask on the still-available durable gate, reusing the
+				// already captured presentation instead of stranding headless callers.
+				if (shouldUseWorkflowGate() && gateEmitter) {
+					if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
+					return await emitWorkflowGate(executionPresentation);
 				}
 				if (isExecutionApprovalQuestion)
 					rawOptionLabels = withExecutionApprovalOptionLabel(
@@ -2026,88 +2136,137 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 
 		if (params.questions.length === 1) {
 			const [q] = params.questions;
-			const {
-				optionLabels,
-				selectedOptions,
-				customInput,
-				clarificationQuestion,
-				executionGateId,
-				executionPresentation,
-				cancelled,
-				timedOut,
-			} = await askQuestion(q);
-
-			if (
-				!timedOut &&
-				(cancelled ||
-					(selectedOptions.length === 0 && customInput === undefined && clarificationQuestion === undefined))
-			) {
-				context?.abort();
-				throw new ToolAbortError("Ask tool was cancelled by the user");
+			// Compare the displayed decision, selection mode, and ordered selector labels,
+			// not regenerated ids, raw label numbering, or scoring metadata. The interview
+			// generation keeps a deliberate reset from inheriting an old Other guard.
+			const isInterviewQuestion = Boolean(q.deepInterview || isDeepInterviewAskQuestion(q.question));
+			let interviewKey: string | undefined;
+			if (isInterviewQuestion) {
+				const sessionId = this.session.getSessionId?.();
+				const selectorLabels = numberOptionLabels(q.options.map(o => o.label));
+				const standingExitScorePercent = interviewStandingExitScorePercent(q);
+				const guardScope = await readDeepInterviewGuardScope(this.session.cwd, sessionId);
+				// Key on the prompt the selected answer path publishes: the interactive/
+				// remote selector renders the parsed decision prompt, while the headless
+				// workflow gate publishes the raw question (including any lead-in text).
+				const guardPrompt = shouldUseWorkflowGate()
+					? normalizeInterviewGatePrompt(q.question)
+					: (formatDeepInterviewSelectorPrompt(q.question, { includeAmbiguity: false }) ?? q.question).trim();
+				interviewKey = JSON.stringify([
+					sessionId,
+					guardScope.stateRoot,
+					guardScope.generation,
+					guardPrompt,
+					q.multi === true,
+					selectorLabels.map((label, index) =>
+						normalizeInterviewOptionLabel(label, index, selectorLabels.length, standingExitScorePercent),
+					),
+				]);
 			}
-			// An ordinary ask keeps the `ask.timeout` auto-selection as its result. A
-			// human-blocked ask exists to get the user's own answer, so there a timeout
-			// is no answer: nothing is recorded as a round or reported as a selection.
-			const unanswered = timedOut && context?.isHumanBlockedAsk === true;
-			if (
-				clarificationQuestion === undefined &&
-				!unanswered &&
-				!(timedOut && (intentContract(q.deepInterview) || intentReview(q.deepInterview)))
-			) {
-				await this.#recordDeepInterviewRound(q, selectedOptions, customInput);
-			}
-			await this.#recordDeepInterviewExecutionApproval(
-				q,
-				selectedOptions,
-				customInput,
-				_toolCallId,
-				executionGateId,
-				executionPresentation,
-			);
-			const details: AskToolDetails = {
-				question: q.question,
-				options: optionLabels,
-				multi: q.multi ?? false,
-				selectedOptions,
-				customInput,
-				clarificationQuestion,
-				...(timedOut ? { timedOut: true } : {}),
+			const assertInterviewNotRepeated = () => {
+				if (interviewKey && this.#interviewOtherKeys.has(interviewKey)) {
+					throw new ToolError(
+						"The user replied via Other. Address their question or correction, then rephrase the decision instead of repeating the same interview prompt. Only a listed confirmation can approve intent.",
+					);
+				}
 			};
+			assertInterviewNotRepeated();
+			if (interviewKey && this.#interviewAsksInFlight.has(interviewKey)) {
+				throw new ToolError(
+					"An identical interview prompt is already open. Wait for its answer before repeating it.",
+				);
+			}
+			if (interviewKey) this.#interviewAsksInFlight.add(interviewKey);
+			try {
+				const {
+					optionLabels,
+					selectedOptions,
+					customInput,
+					clarificationQuestion,
+					executionGateId,
+					executionPresentation,
+					cancelled,
+					timedOut,
+				} = await askQuestion(q);
 
-			const responseParts: string[] = [];
-			if (clarificationQuestion !== undefined) {
-				responseParts.push(
-					clarificationQuestion.includes("\n")
-						? `User asked a clarification question about the choices:\n${clarificationQuestion
-								.split("\n")
-								.map(line => `  ${line}`)
-								.join("\n")}`
-						: `User asked a clarification question about the choices: ${clarificationQuestion}`,
+				if (
+					!timedOut &&
+					(cancelled ||
+						(selectedOptions.length === 0 && customInput === undefined && clarificationQuestion === undefined))
+				) {
+					context?.abort();
+					throw new ToolAbortError("Ask tool was cancelled by the user");
+				}
+				assertInterviewNotRepeated();
+				// An ordinary ask keeps the `ask.timeout` auto-selection as its result. A
+				// human-blocked ask exists to get the user's own answer, so there a timeout
+				// is no answer: nothing is recorded as a round or reported as a selection.
+				const unanswered = timedOut && context?.isHumanBlockedAsk === true;
+				if (
+					clarificationQuestion === undefined &&
+					!unanswered &&
+					!(timedOut && (intentContract(q.deepInterview) || intentReview(q.deepInterview)))
+				) {
+					await this.#recordDeepInterviewRound(q, selectedOptions, customInput);
+				}
+				await this.#recordDeepInterviewExecutionApproval(
+					q,
+					selectedOptions,
+					customInput,
+					_toolCallId,
+					executionGateId,
+					executionPresentation,
 				);
-			}
-			if (selectedOptions.length > 0 && !unanswered) {
-				responseParts.push(
-					q.multi ? `User selected: ${selectedOptions.join(", ")}` : `User selected: ${selectedOptions[0]}`,
-				);
-			}
-			if (customInput !== undefined) {
-				responseParts.push(
-					customInput.includes("\n")
-						? `User provided custom input:\n${customInput
-								.split("\n")
-								.map(line => `  ${line}`)
-								.join("\n")}`
-						: `User provided custom input: ${customInput}`,
-				);
-			}
-			const responseText =
-				responseParts.length > 0
-					? responseParts.join("\n")
-					: unanswered
-						? "Ask timed out without user response"
-						: "User cancelled the selection";
+				if (interviewKey && customInput?.trim() && !timedOut) {
+					this.#interviewOtherKeys.add(interviewKey);
+				}
+				const details: AskToolDetails = {
+					question: q.question,
+					options: optionLabels,
+					multi: q.multi ?? false,
+					selectedOptions,
+					customInput,
+					clarificationQuestion,
+					...(timedOut ? { timedOut: true } : {}),
+				};
 
-			return { content: [{ type: "text" as const, text: responseText }], details };
+				const responseParts: string[] = [];
+				if (clarificationQuestion !== undefined) {
+					responseParts.push(
+						clarificationQuestion.includes("\n")
+							? `User asked a clarification question about the choices:\n${clarificationQuestion
+									.split("\n")
+									.map(line => `  ${line}`)
+									.join("\n")}`
+							: `User asked a clarification question about the choices: ${clarificationQuestion}`,
+					);
+				}
+				if (selectedOptions.length > 0 && !unanswered) {
+					responseParts.push(
+						q.multi ? `User selected: ${selectedOptions.join(", ")}` : `User selected: ${selectedOptions[0]}`,
+					);
+				}
+				if (customInput !== undefined) {
+					responseParts.push(
+						customInput.includes("\n")
+							? `User provided custom input:\n${customInput
+									.split("\n")
+									.map(line => `  ${line}`)
+									.join("\n")}`
+							: `User provided custom input: ${customInput}`,
+					);
+				}
+				const responseText =
+					responseParts.length > 0
+						? responseParts.join("\n")
+						: unanswered
+							? "Ask timed out without user response"
+							: "User cancelled the selection";
+
+				return { content: [{ type: "text" as const, text: responseText }], details };
+			} finally {
+				if (interviewKey) this.#interviewAsksInFlight.delete(interviewKey);
+			}
 		}
 
 		const resultsByIndex: Array<QuestionResult | undefined> = Array.from({ length: params.questions.length });

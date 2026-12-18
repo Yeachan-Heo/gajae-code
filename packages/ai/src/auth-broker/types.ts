@@ -19,6 +19,14 @@ import type { UsageReport } from "../usage";
 export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER = "X-GJC-Auth-Broker-Rejected-Token-Refresh";
 export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION = "1";
 
+/**
+ * Local-inference credential isolation capability advertised on `/v1/healthz` and
+ * snapshot/stream responses. A broker without this capability may still export
+ * loopback-bound or unbound vLLM/SGLang keys in snapshots.
+ */
+export const AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER = "X-GJC-Auth-Broker-Local-Inference-Isolation";
+export const AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION = "1";
+
 /** A single credential metadata projection; secret-bearing fields are intentionally absent. */
 export interface CredentialMetadataRecord {
 	id: number;

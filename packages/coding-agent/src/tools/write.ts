@@ -7,8 +7,14 @@ import { isEnoent, isRecord, pathIsWithin, prompt, sanitizeText, untilAborted } 
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { InternalUrlRouter } from "../internal-urls";
+import type { LocalProtocolOptions } from "../internal-urls/local-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
-import { createLspWritethrough, type FileDiagnosticsResult, type WritethroughCallback, writethroughNoop } from "../lsp";
+import {
+	createLspWritethrough,
+	createNoopWritethrough,
+	type FileDiagnosticsResult,
+	type WritethroughCallback,
+} from "../lsp";
 import { getLanguageFromPath, highlightCode, type Theme } from "../modes/theme/theme";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -31,9 +37,9 @@ import {
 	existsInsideActiveWorkspace,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
-	pathKindInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
 	readFileTextInsideActiveWorkspace,
+	statInsideActiveWorkspace,
 } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import {
@@ -115,6 +121,11 @@ interface ResolvedSqliteWritePath {
 	exists: boolean;
 }
 
+function isArchivePathNotFound(error: unknown): boolean {
+	if (isEnoent(error)) return true;
+	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOTDIR";
+}
+
 function normalizeArchiveWriteSubPath(rawPath: string): string {
 	const normalized = rawPath.replace(/\\/g, "/");
 	if (normalized.length === 0) {
@@ -169,10 +180,14 @@ function parseSqliteWriteTarget(subPath: string, queryString: string): { table: 
  * path a shell swapped for an outside symlink after the check fails instead of being
  * followed; the pathname-based atomic writer would follow it.
  */
-async function publishArchiveBytes(absolutePath: string, bytes: Uint8Array): Promise<void> {
+async function publishArchiveBytes(
+	absolutePath: string,
+	bytes: Uint8Array,
+	localProtocolOptions?: LocalProtocolOptions,
+): Promise<void> {
 	const confinement = getActiveWorkspaceConfinement();
 	if (confinement) await confinement.writeFile(absolutePath, bytes);
-	else await writeFileAtomically(absolutePath, bytes);
+	else await writeFileAtomically(absolutePath, bytes, { localProtocolOptions });
 }
 
 /**
@@ -229,9 +244,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const enableLsp = session.enableLsp ?? true;
 		const enableFormat = enableLsp && session.settings.get("lsp.formatOnWrite");
 		const enableDiagnostics = enableLsp && session.settings.get("lsp.diagnosticsOnWrite");
+		const localProtocolOptions = session.getLocalProtocolOptions?.();
 		this.#writethrough = enableLsp
-			? createLspWritethrough(session.cwd, { enableFormat, enableDiagnostics })
-			: writethroughNoop;
+			? createLspWritethrough(session.cwd, { enableFormat, enableDiagnostics, localProtocolOptions })
+			: createNoopWritethrough(localProtocolOptions);
 		this.description = prompt.render(writeDescription);
 	}
 
@@ -253,7 +269,19 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		for (const candidate of candidates) {
 			const absolutePath = resolvePlanPath(this.session, candidate.archivePath);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
-			if ((await pathKindInsideActiveWorkspace(absolutePath)) !== "file") continue;
+			let stat: { isDirectory: boolean; size: number; specialKind: string | undefined };
+			try {
+				stat = await statInsideActiveWorkspace(absolutePath);
+			} catch (error) {
+				if (isArchivePathNotFound(error)) continue;
+				throw error;
+			}
+			if (stat.isDirectory) continue;
+			if (stat.specialKind) {
+				throw new ToolError(
+					`Cannot open '${candidate.archivePath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+				);
+			}
 			return {
 				absolutePath,
 				archivePath: candidate.archivePath,
@@ -292,7 +320,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const { zipSync } = await loadFflate();
 				const zipBuffer = zipSync(zipEntries);
-				await publishArchiveBytes(resolvedArchivePath.absolutePath, zipBuffer);
+				await publishArchiveBytes(
+					resolvedArchivePath.absolutePath,
+					zipBuffer,
+					this.session.getLocalProtocolOptions?.(),
+				);
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
@@ -323,7 +355,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const archive = new Bun.Archive(archiveEntries);
 				const archiveBytes = await archive.bytes();
-				await publishArchiveBytes(resolvedArchivePath.absolutePath, archiveBytes);
+				await publishArchiveBytes(
+					resolvedArchivePath.absolutePath,
+					archiveBytes,
+					this.session.getLocalProtocolOptions?.(),
+				);
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
@@ -361,7 +397,19 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const target = parseSqliteWriteTarget(candidate.subPath, candidate.queryString);
 			const absolutePath = resolvePlanPath(this.session, candidate.sqlitePath);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
-			if ((await pathKindInsideActiveWorkspace(absolutePath)) !== "file") continue;
+			let stat: { isDirectory: boolean; size: number; specialKind: string | undefined };
+			try {
+				stat = await statInsideActiveWorkspace(absolutePath);
+			} catch (error) {
+				if (isArchivePathNotFound(error)) continue;
+				throw error;
+			}
+			if (stat.isDirectory) continue;
+			if (stat.specialKind) {
+				throw new ToolError(
+					`Cannot open '${candidate.sqlitePath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+				);
+			}
 			if (!(await isSqliteFile(absolutePath))) {
 				sawExistingNonSqlite = true;
 				continue;

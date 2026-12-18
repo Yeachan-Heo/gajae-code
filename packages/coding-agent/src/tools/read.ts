@@ -1542,6 +1542,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			try {
 				const stat = await statInsideActiveWorkspace(absolutePath);
 				if (stat.isDirectory) continue;
+				if (stat.specialKind) {
+					throw new ToolError(
+						`Cannot open '${readPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+					);
+				}
 				if (!(await isSqliteFile(absolutePath))) continue;
 
 				return {
@@ -1551,6 +1556,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					suffixResolution,
 				};
 			} catch (error) {
+				if (error instanceof ToolError) throw error;
 				if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 
 				const suffixMatch = await this.#findUniqueSuffixMatch(candidate.sqlitePath, signal);
@@ -1560,6 +1566,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 					if (retryStat.isDirectory) continue;
+					if (retryStat.specialKind) {
+						throw new ToolError(
+							`Cannot open '${readPath}': it is a ${retryStat.specialKind}, not a regular file or directory.`,
+						);
+					}
 					if (!(await isSqliteFile(suffixMatch.absolutePath))) continue;
 
 					absolutePath = suffixMatch.absolutePath;
@@ -2682,6 +2693,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const archivePath = await this.#resolveArchiveReadPath(readPath, signal);
 		if (archivePath) {
+			const stat = await statInsideActiveWorkspace(archivePath.absolutePath);
+			if (stat.specialKind) {
+				throw new ToolError(
+					`Cannot open '${readPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+				);
+			}
 			const archiveSubPath = splitPathAndSel(archivePath.archiveSubPath);
 			const archiveParsed = parseSel(archiveSubPath.sel);
 			return this.#readArchive(
@@ -2764,6 +2781,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				dirResult.details.suffixResolution = suffixResolution;
 			}
 			return dirResult;
+		}
+
+		// Refuse special files (FIFOs, devices, sockets) before any path-backed reader: their reads
+		// can block indefinitely or never end.
+		const stat = await statInsideActiveWorkspace(absolutePath);
+		if (stat.specialKind) {
+			throw new ToolError(
+				`Cannot open '${localReadPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+			);
 		}
 
 		if (parsed.kind === "conflicts") {

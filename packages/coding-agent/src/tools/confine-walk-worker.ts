@@ -64,17 +64,26 @@ export async function runConfineWalkWorker(): Promise<void> {
 			case "grep":
 				write({
 					type: "result",
-					result: await natives.grep(request.options, request.stream ? stream : undefined),
+					result: await natives.grep(
+						{ ...request.options, rejectHardLinks: true },
+						request.stream ? stream : undefined,
+					),
 				});
 				break;
 			case "glob":
 				write({ type: "result", result: await natives.glob(request.options, stream) });
 				break;
 			case "astGrep":
-				write({ type: "result", result: await natives.astGrep(request.options) });
+				write({
+					type: "result",
+					result: await natives.astGrep({ ...request.options, rejectHardLinks: true }),
+				});
 				break;
 			case "astEdit":
-				write({ type: "result", result: await natives.astEdit(request.options) });
+				write({
+					type: "result",
+					result: await natives.astEdit({ ...request.options, rejectHardLinks: true }),
+				});
 				break;
 		}
 	} catch (error) {

@@ -681,7 +681,10 @@ export declare function __gjcInstallTokioRuntime(): void
  */
 export declare function __piNativesPublishOutcomeV1(): void
 
-/** Distinguishes mark-before-remove pruning from the same-signature one-pass API. */
+/**
+ * Distinguishes mark-before-remove pruning from the same-signature one-pass
+ * API.
+ */
 export declare function __piNativesTwoPassPruneV1(): void
 
 /**
@@ -702,7 +705,7 @@ export declare function __piNativesTwoPassPruneV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_22_5(): void
+export declare function __piNativesV0_23_0(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -788,6 +791,8 @@ export interface AstFindOptions {
   timeoutMs?: number
   /** When true, `path` was already checked and is not trimmed. */
   literalPath?: boolean
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Aggregated search statistics and any parse or compile diagnostics. */
@@ -950,6 +955,8 @@ export interface AstReplaceOptions {
   timeoutMs?: number
   /** When true, `path` was already checked and is not trimmed. */
   literalPath?: boolean
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Summary of an ast-grep rewrite pass, including whether disk writes occurred. */
@@ -1576,6 +1583,15 @@ export declare enum FileType {
   Symlink = 3
 }
 
+/**
+ * Flush a directory entry change (creation, rename, or unlink) to durable
+ * storage.
+ *
+ * On Windows this calls `FlushFileBuffers` on a directory handle,
+ * which Node's `FileHandle.sync` cannot provide for directories.
+ */
+export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
+
 /** Fuzzy file path search for autocomplete. */
 export declare function fuzzyFind(options: FuzzyFindOptions): Promise<FuzzyFindResult>
 
@@ -1781,6 +1797,8 @@ export interface GrepOptions {
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
   timeoutMs?: number
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Output mode for [`search`] and [`grep`] (string values match JS callers). */
@@ -2443,6 +2461,8 @@ export interface NativeExactFileIdentity {
    * surplus alias while preserving the live transcript link.
    */
   requireHardLink?: boolean
+  /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
+  reclaimLock?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */

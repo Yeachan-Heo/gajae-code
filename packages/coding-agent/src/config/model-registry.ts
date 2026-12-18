@@ -2316,6 +2316,8 @@ interface ConfiguredDiscoveryResult {
 }
 
 type ProviderRefreshFence = { providerId: string; generation: number } | { generations: ReadonlyMap<string, number> };
+/** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
+type SavedModelCommit = { pending: boolean; failed: boolean; readonly settled: Promise<void> };
 
 interface StagedConfigApiKey {
 	readonly apiKey: string;
@@ -2523,6 +2525,132 @@ interface RegistryLeaseWaiter {
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
+interface ModelsConfigContentKey {
+	present: boolean;
+	rows: string;
+	profiles: string;
+}
+
+// Bounds the key of a document whose aliases repeat large scalars (an alias bomb), in UTF-16 code units.
+const MODELS_CONFIG_KEY_BUDGET = 32 * 1024 * 1024;
+
+interface ModelsConfigKeyState {
+	objects: Map<object, number>;
+	parts: string[];
+	units: number;
+}
+
+// Charges each emitted token once, before it is kept.
+function emitModelsConfigKeyToken(state: ModelsConfigKeyState, token: string): void {
+	state.units += token.length;
+	if (state.units > MODELS_CONFIG_KEY_BUDGET) throw new RangeError("Models config key budget exceeded");
+	state.parts.push(token);
+}
+
+// Length-prefixed, so the raw string is kept as is: no escaped copy is allocated.
+function emitModelsConfigKeyString(state: ModelsConfigKeyState, value: string): void {
+	emitModelsConfigKeyToken(state, `s${value.length}:`);
+	emitModelsConfigKeyToken(state, value);
+}
+
+// Serializes a parsed YAML value without losing what JSON would merge: map keys keep document order
+// (later case-variant overrides win), non-finite numbers and -0 stay distinct from null and 0, and a
+// node an alias repeats encodes as a reference to its first visit, so sharing and cycles both count.
+function encodeModelsConfigValue(value: unknown, state: ModelsConfigKeyState): void {
+	switch (typeof value) {
+		case "undefined":
+			emitModelsConfigKeyToken(state, "u");
+			return;
+		case "string":
+			emitModelsConfigKeyString(state, value);
+			return;
+		case "number":
+			emitModelsConfigKeyToken(state, Object.is(value, -0) ? "n-0" : `n${value}`);
+			return;
+		case "boolean":
+			emitModelsConfigKeyToken(state, value ? "t" : "f");
+			return;
+		case "object": {
+			if (value === null) {
+				emitModelsConfigKeyToken(state, "null");
+				return;
+			}
+			const seen = state.objects.get(value);
+			if (seen !== undefined) {
+				emitModelsConfigKeyToken(state, `@${seen}`);
+				return;
+			}
+			state.objects.set(value, state.objects.size);
+			if (value instanceof Date) {
+				emitModelsConfigKeyToken(state, `d${value.getTime()}`);
+				return;
+			}
+			if (Array.isArray(value)) {
+				emitModelsConfigKeyToken(state, "[");
+				value.forEach((item, index) => {
+					if (index > 0) emitModelsConfigKeyToken(state, ",");
+					encodeModelsConfigValue(item, state);
+				});
+				emitModelsConfigKeyToken(state, "]");
+				return;
+			}
+			const prototype = Object.getPrototypeOf(value);
+			if (prototype !== Object.prototype && prototype !== null)
+				throw new TypeError("Unsupported models config value");
+			emitModelsConfigKeyToken(state, "{");
+			let first = true;
+			for (const [key, item] of Object.entries(value)) {
+				if (!first) emitModelsConfigKeyToken(state, ",");
+				first = false;
+				emitModelsConfigKeyString(state, key);
+				encodeModelsConfigValue(item, state);
+			}
+			emitModelsConfigKeyToken(state, "}");
+			return;
+		}
+		default:
+			throw new TypeError("Unsupported models config value");
+	}
+}
+
+function encodeModelsConfigKey(value: unknown): string {
+	const state: ModelsConfigKeyState = { objects: new Map(), parts: [], units: 0 };
+	encodeModelsConfigValue(value, state);
+	return state.parts.join("");
+}
+
+// `rows` holds the catalog inputs: a missing file loads the same rows as an empty document.
+// Undefined when the value has no supported encoding, exceeds the key budget, or nests past the
+// stack: callers then rebuild.
+function modelsConfigContentKey(
+	value: ModelsConfig | undefined,
+	empty: ModelsConfig,
+): ModelsConfigContentKey | undefined {
+	const { profiles, ...rows } = value ?? empty;
+	try {
+		return {
+			present: value !== undefined,
+			rows: encodeModelsConfigKey(rows),
+			profiles: encodeModelsConfigKey(profiles ?? null),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function sameModelsConfigContent(
+	current: ModelsConfigContentKey | undefined,
+	published: ModelsConfigContentKey | undefined,
+): boolean {
+	return (
+		!!current &&
+		!!published &&
+		current.present === published.present &&
+		current.rows === published.rows &&
+		current.profiles === published.profiles
+	);
+}
+
 export class ModelRegistry {
 	#models: Model<Api>[] = [];
 	#catalogChangeListeners: Set<() => void> = new Set();
@@ -2591,6 +2719,9 @@ export class ModelRegistry {
 	#ownedConfigApiKeys = new Map<string, StagedConfigApiKey>();
 	#disposeAuthStorageFallbackResolver: (() => void) | undefined;
 	#lastStaticLoadMtime: number | null = null;
+	// Content the last static load published, and whether its mtime stamp may predate that content.
+	#lastStaticLoadContent: ModelsConfigContentKey | undefined;
+	#lastStaticLoadMtimeUnverified = false;
 	#lastStaticLoadEnvironmentFingerprint: string | undefined;
 	#lastModelPresetRegistryFingerprint: string | undefined;
 	#loadedModelPresetRegistryManifestSha256: string | undefined;
@@ -2611,6 +2742,15 @@ export class ModelRegistry {
 	#pendingCatalogMutations = 0;
 	#catalogRefreshGeneration = 0;
 	#providerRefreshGenerations = new Map<string, number>();
+	// Resumed scopes validating and selecting saved models; other contexts' discovery waits.
+	#savedModelRestoreReservations = new Map<string, { count: number; released: PromiseWithResolvers<void> }>();
+	// Synchronous static reloads requested during a restore; applied when the last reservation releases.
+	#savedModelRestoreDeferredReloads: Array<() => void> = [];
+	// The latest commit reload (`refresh("offline", scope, after)`). Restore acquisition waits for it.
+	#savedModelCommit: SavedModelCommit | undefined;
+	#savedModelCommitGeneration = 0;
+	// Settles every pending `#untilDisposed` wait; each removes itself when it settles first.
+	#disposeWaiters = new Set<() => void>();
 	#disposed = false;
 	// Runtime extension model overlays — persist across refresh() cycles so that
 	// models registered by extensions survive the model selector's offline reload.
@@ -2704,14 +2844,15 @@ export class ModelRegistry {
 					agentDir: this.#modelPresetRegistryAgentDir,
 					knownManifestSha256: this.#loadedModelPresetRegistryManifestSha256,
 				},
-				() => {
-					void this.#enqueueCatalogMutation(() => {
-						if (this.#disposed) return;
-						this.#reloadStaticModels();
-						this.#modelBindingsApplier.apply();
-						this.#notifyCatalogChanged();
-					}).catch(() => undefined);
-				},
+				() =>
+					this.#afterSavedModelRestores(() => {
+						void this.#enqueueCatalogMutation(() => {
+							if (this.#disposed) return;
+							this.#reloadStaticModels();
+							this.#modelBindingsApplier.apply();
+							this.#notifyCatalogChanged();
+						}).catch(() => undefined);
+					}),
 			);
 		}
 	}
@@ -2877,6 +3018,14 @@ export class ModelRegistry {
 		[this.#configError, other.#configError] = [other.#configError, this.#configError];
 		[this.#ownedConfigApiKeys, other.#ownedConfigApiKeys] = [other.#ownedConfigApiKeys, this.#ownedConfigApiKeys];
 		[this.#lastStaticLoadMtime, other.#lastStaticLoadMtime] = [other.#lastStaticLoadMtime, this.#lastStaticLoadMtime];
+		[this.#lastStaticLoadContent, other.#lastStaticLoadContent] = [
+			other.#lastStaticLoadContent,
+			this.#lastStaticLoadContent,
+		];
+		[this.#lastStaticLoadMtimeUnverified, other.#lastStaticLoadMtimeUnverified] = [
+			other.#lastStaticLoadMtimeUnverified,
+			this.#lastStaticLoadMtimeUnverified,
+		];
 		[this.#lastStaticLoadEnvironmentFingerprint, other.#lastStaticLoadEnvironmentFingerprint] = [
 			other.#lastStaticLoadEnvironmentFingerprint,
 			this.#lastStaticLoadEnvironmentFingerprint,
@@ -3333,6 +3482,7 @@ export class ModelRegistry {
 	dispose(): Promise<void> {
 		if (this.#disposePromise) return this.#disposePromise;
 		this.#disposed = true;
+		for (const settle of [...this.#disposeWaiters]) settle();
 		for (const waiter of this.#leaseWaiters.splice(0)) {
 			waiter.settled = true;
 			if (waiter.abort) waiter.signal?.removeEventListener("abort", waiter.abort);
@@ -3347,6 +3497,11 @@ export class ModelRegistry {
 		this.#disposeAuthStorageFallbackResolver?.();
 		this.#disposeAuthStorageFallbackResolver = undefined;
 		this.#catalogChangeListeners.clear();
+		// Release every restore holder's waiters; their later release calls stay harmless.
+		this.#savedModelRestoreDeferredReloads.length = 0;
+		const reservations = [...this.#savedModelRestoreReservations.values()];
+		this.#savedModelRestoreReservations.clear();
+		for (const reservation of reservations) reservation.released.resolve();
 		this.#disposePromise = awaitRefreshDisposal;
 		return this.#disposePromise;
 	}
@@ -3377,19 +3532,31 @@ export class ModelRegistry {
 		};
 	}
 
-	/** Replace the read-only settings snapshot used by profile-scoped resolution. */
+	/**
+	 * Replace the read-only settings snapshot used by profile-scoped resolution. While a saved-model
+	 * restore is reserved, the swap and its static reload apply when the reservation releases.
+	 */
 	setScopedSettings(settingsReader: Pick<Settings, "get" | "getGlobal">): void {
-		this.#catalogRefreshGeneration++;
-		this.#settings = settingsReader;
-		this.#staticModelsLoaded = false;
-		this.#reloadStaticModels();
-		this.#invalidateCanonicalIndex();
+		this.#afterSavedModelRestores(() => {
+			this.#catalogRefreshGeneration++;
+			this.#settings = settingsReader;
+			this.#staticModelsLoaded = false;
+			this.#reloadStaticModels();
+			this.#invalidateCanonicalIndex();
+		});
 	}
 
 	/**
 	 * Reload models from disk (embedded + accepted registry + custom from models.yml).
 	 */
 	async refreshStatic(): Promise<void> {
+		for (
+			let wait = this.#foreignSavedModelRestore(undefined);
+			wait;
+			wait = this.#foreignSavedModelRestore(undefined)
+		) {
+			await wait;
+		}
 		if (this.#disposed) return;
 		await this.#enqueueCatalogMutation(async () => {
 			if (this.#disposed) return;
@@ -3420,7 +3587,8 @@ export class ModelRegistry {
 	/**
 	 * Reload models from disk and refresh runtime provider discovery state.
 	 * With `after`, the reload takes its place in the catalog queue now but starts once `after`
-	 * settles, so a refresh queued in between runs on the config reloaded then.
+	 * settles, so a refresh queued in between runs on the config reloaded then. An offline reload
+	 * with `after` is a config commit's reload: see {@link #commitReloadGate}.
 	 */
 	async refresh(
 		strategy: ModelRefreshStrategy = "online-if-uncached",
@@ -3428,8 +3596,19 @@ export class ModelRegistry {
 		after?: Promise<unknown>,
 	): Promise<void> {
 		if (this.#disposed) return;
-		await this.#enqueueCatalogMutation(async () => {
-			await after?.catch(() => undefined);
+		const commitGate = strategy === "offline" && after !== undefined ? this.#commitReloadGate(after) : undefined;
+		const gate = commitGate ?? after;
+		// A full reload can reintroduce last-known disk rows before online discovery,
+		// even in the restoring scope. Only scoped provider discovery may proceed.
+		for (let wait = commitGate ? undefined : this.#foreignSavedModelRestore(undefined); wait; ) {
+			await wait;
+			if (this.#disposed) return;
+			wait = this.#foreignSavedModelRestore(undefined);
+		}
+		// models.yml read/parse failures do not throw: they leave a config error instead.
+		let configFailed = false;
+		const run = this.#enqueueCatalogMutation(async () => {
+			await gate?.catch(() => undefined);
 			if (this.#disposed) return;
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
@@ -3437,7 +3616,11 @@ export class ModelRegistry {
 			};
 			this.#suspendRebuild();
 			try {
+				// A commit can replace models.yml within the same mtime tick: never skip its reload.
+				if (commitGate) this.#staticModelsLoaded = false;
 				this.#reloadStaticModels();
+				// Only models.yml failures fail the commit; preset-registry errors leave it published (as provider setup reports).
+				configFailed = this.#configError?.id === "models";
 				this.#suppressedSelectors.clear();
 				this.#selectorCircuits.clear();
 				await this.#refreshRuntimeDiscoveries(
@@ -3451,7 +3634,70 @@ export class ModelRegistry {
 			} finally {
 				this.#resumeRebuild();
 			}
+			// A later complete reload republished the config a failed commit reload left unapplied.
+			if (!configFailed && this.#savedModelCommit?.failed) this.#savedModelCommit = undefined;
 		});
+		if (commitGate) this.#trackSavedModelCommit(run, () => configFailed);
+		await run;
+	}
+
+	/**
+	 * A config commit's reload takes its queue slot synchronously, without waiting for restores, so
+	 * discovery started after the commit resolves the committed descriptor. It runs once `after`
+	 * settles and every restore holder admitted before it has released, or once the registry is
+	 * disposed; holders admitted later wait for it (see {@link reserveSavedModelRestore}).
+	 */
+	#commitReloadGate(after: Promise<unknown>): Promise<unknown> {
+		const holders = [...this.#savedModelRestoreReservations.values()].map(
+			reservation => reservation.released.promise,
+		);
+		return this.#untilDisposed(Promise.all([after.catch(() => undefined), ...holders]));
+	}
+
+	/** Settles once `promise` settles or the registry is disposed, without retaining a dispose registration. */
+	#untilDisposed(promise: Promise<unknown>): Promise<void> {
+		if (this.#disposed) return Promise.resolve();
+		const { promise: settled, resolve } = Promise.withResolvers<void>();
+		const settle = (): void => {
+			this.#disposeWaiters.delete(settle);
+			resolve();
+		};
+		this.#disposeWaiters.add(settle);
+		promise.then(settle, settle);
+		return settled;
+	}
+
+	#trackSavedModelCommit(run: Promise<void>, configFailed: () => boolean): void {
+		this.#savedModelCommitGeneration++;
+		const commit: SavedModelCommit = {
+			pending: true,
+			failed: false,
+			settled: run.then(
+				() => {
+					commit.pending = false;
+					commit.failed = configFailed();
+				},
+				(error: unknown) => {
+					commit.pending = false;
+					commit.failed = true;
+					// The reload error can name the config path; keep it out of logs.
+					logger.debug("Provider setup commit reload failed", {
+						error: error instanceof Error ? error.name : typeof error,
+					});
+				},
+			),
+		};
+		this.#savedModelCommit = commit;
+	}
+
+	/** @internal Identity of the latest commit reload; changes synchronously when a commit is queued. */
+	get savedModelCommitGeneration(): number {
+		return this.#savedModelCommitGeneration;
+	}
+
+	/** @internal A commit reload is queued and has not settled. Synchronous, for admission checks. */
+	hasPendingSavedModelCommit(): boolean {
+		return this.#savedModelCommit?.pending === true;
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
@@ -3481,6 +3727,13 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 	): Promise<void> {
 		if (this.#disposed) return;
+		// Offline refresh can reuse another account's last-known rows, even for this scope.
+		const scope = strategy === "offline" ? undefined : credentialSessionId;
+		for (let wait = this.#foreignSavedModelRestore(scope); wait; ) {
+			await wait;
+			if (this.#disposed) return;
+			wait = this.#foreignSavedModelRestore(scope);
+		}
 		const providerRefreshGeneration = (this.#providerRefreshGenerations.get(providerId) ?? 0) + 1;
 		this.#providerRefreshGenerations.set(providerId, providerRefreshGeneration);
 		await this.#enqueueCatalogMutation(async () => {
@@ -3520,6 +3773,166 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 		});
+	}
+
+	/**
+	 * @internal Defer discovery admitted for other credential contexts until a resumed scope has
+	 * cleaned and selected its saved models. Same-scope online provider discovery proceeds. Reservations for
+	 * different scopes serialize at acquisition, before the holder waits on anything, so two
+	 * holders never wait on each other. Callers must release in `finally`.
+	 *
+	 * A pending commit reload (`refresh("offline", scope, after)`) is admitted ahead of new holders
+	 * and runs once current holders release. A holder must therefore never await same-scope discovery
+	 * or cleanup queued after that commit while holding its lease: check
+	 * {@link hasPendingSavedModelCommit} right before each admission and, if one is pending, release
+	 * and reserve again. Acquisition waits for pending commit reloads and rejects if the latest one
+	 * failed or left a config error (until a later commit or complete reload succeeds without one), or once the registry is disposed.
+	 */
+	async reserveSavedModelRestore(credentialSessionId: string): Promise<() => void> {
+		for (;;) {
+			if (this.#disposed) throw new Error("Model registry is disposed");
+			const commit = this.#savedModelCommit;
+			if (commit?.pending) {
+				// A commit's pending write can outlive disposal; disposal settles this wait.
+				await this.#untilDisposed(commit.settled);
+				continue;
+			}
+			const wait = this.#foreignSavedModelRestore(credentialSessionId);
+			if (!wait) break;
+			await wait;
+		}
+		// Checked with the grant: a restore never adopts the descriptors a failed commit reload left.
+		if (this.#savedModelCommit?.failed)
+			throw new Error("Provider configuration changed but could not be reloaded; saved model was not restored.");
+		const reservation = this.#savedModelRestoreReservations.get(credentialSessionId) ?? {
+			count: 0,
+			released: Promise.withResolvers<void>(),
+		};
+		reservation.count++;
+		this.#savedModelRestoreReservations.set(credentialSessionId, reservation);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (--reservation.count > 0) return;
+			if (this.#savedModelRestoreReservations.get(credentialSessionId) === reservation)
+				this.#savedModelRestoreReservations.delete(credentialSessionId);
+			// Apply deferred reloads before waiters resume, so a queued refresh sees their state.
+			this.#applyDeferredSavedModelRestoreReloads();
+			reservation.released.resolve();
+		};
+	}
+
+	// A static reload republishes last-known disk rows, even another account's. While any scope
+	// is restoring saved models, defer it; otherwise run it synchronously.
+	#afterSavedModelRestores(reload: () => void): void {
+		if (this.#savedModelRestoreReservations.size === 0) {
+			reload();
+			return;
+		}
+		this.#savedModelRestoreDeferredReloads.push(reload);
+	}
+
+	#applyDeferredSavedModelRestoreReloads(): void {
+		while (this.#savedModelRestoreReservations.size === 0) {
+			const reload = this.#savedModelRestoreDeferredReloads.shift();
+			if (!reload) return;
+			if (this.#disposed) {
+				this.#savedModelRestoreDeferredReloads.length = 0;
+				return;
+			}
+			// Runs from a holder's `finally`: one failed reload must neither throw there nor drop later ones.
+			try {
+				reload();
+			} catch {
+				logger.warn("deferred model catalog reload failed");
+			}
+		}
+	}
+
+	// Checked synchronously right before admission: an await between the check and the
+	// enqueue would let a reservation and its cleanup slip in ahead of this refresh.
+	#foreignSavedModelRestore(credentialSessionId: string | undefined): Promise<void> | undefined {
+		for (const [scope, reservation] of this.#savedModelRestoreReservations) {
+			if (scope !== credentialSessionId) return reservation.released.promise;
+		}
+		return undefined;
+	}
+
+	/** @internal A dedicated registry may have loaded another account's rows before pin replay. */
+	async invalidateUnscopedSavedModels(providerId: string, credentialSessionId: string): Promise<boolean> {
+		const provider = this.getRefreshableProviders().find(id => id.toLowerCase() === providerId.toLowerCase());
+		if (
+			!provider ||
+			!(
+				this.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
+				this.authStorage.hasSessionCredentialAuto(provider, credentialSessionId)
+			)
+		)
+			return false;
+		let invalidated = false;
+		// Wait for earlier refreshes to publish before validating the catalog they left.
+		await this.#enqueueCatalogMutation(async () => {
+			if (this.#disposed) return;
+			const staticIds = this.#providerActivity.get(provider)?.staticModelIds;
+			const ids = new Set<string>();
+			for (const model of this.#models) {
+				if (model.provider === provider && !staticIds?.has(model.id)) ids.add(model.id);
+			}
+			// Bind even a cold AUTO session before descriptor discovery can peek the global pool.
+			const coldAuto =
+				this.authStorage.hasSessionCredentialAuto(provider, credentialSessionId) &&
+				this.authStorage.getSessionCredentialRowId(provider, credentialSessionId) === undefined;
+			if (!ids.size && !coldAuto) return;
+			const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+			const baseUrl = configured
+				? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+				: this.#getProviderBaseUrlForDiscovery(provider);
+			// A failed secondary credential invalidates evidence, not the entire chain.
+			const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+			if (this.#disposed || !ids.size) return;
+			const evidence = configured
+				? this.#configuredDiscoveryEvidence.get(provider)
+				: this.#descriptorDiscoveryEvidence.get(provider);
+			// Keep the live catalog for the same account even if another owner replaced the
+			// disk cache. Treat a missing key or missing provenance as unverified.
+			if (
+				key &&
+				evidence &&
+				evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
+				evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "")
+			) {
+				for (const id of evidence.modelIds) ids.delete(id);
+			}
+			if (ids.size && this.#removeDescriptorDiscoveredModels(provider, ids)) {
+				this.#invalidateCanonicalIndex();
+				invalidated = true;
+			}
+		});
+		return invalidated;
+	}
+
+	/**
+	 * @internal Whether `model` is a static catalog entry, or a discovered one that the provider's
+	 * current endpoint listed for this scope's credential. An offline reload can carry a cached row
+	 * from a previous endpoint, rebased onto the current one; that row has no such evidence.
+	 */
+	async hasCurrentModelEvidence(model: Model<Api>, credentialSessionId: string | undefined): Promise<boolean> {
+		const provider = model.provider;
+		if (this.#providerActivity.get(provider)?.staticModelIds.has(model.id)) return true;
+		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+		const baseUrl = configured
+			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+			: this.#getProviderBaseUrlForDiscovery(provider);
+		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+		const descriptor = configured ? undefined : this.#descriptorDiscoveryEvidence.get(provider);
+		const evidence = configured ? this.#configuredDiscoveryEvidence.get(provider) : descriptor?.fresh && descriptor;
+		return (
+			!!evidence &&
+			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
+			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "") &&
+			evidence.modelIds.has(model.id)
+		);
 	}
 
 	admitCachedProviderForStoredLiteralCredential(providerId: string, selector: AuthCredentialSelector): boolean {
@@ -3628,13 +4041,26 @@ export class ModelRegistry {
 		});
 		if (
 			this.#staticModelsLoaded &&
-			currentMtime === this.#lastStaticLoadMtime &&
 			disabledProviderKey === this.#lastDisabledProviderKey &&
 			environmentFingerprint === this.#lastStaticLoadEnvironmentFingerprint &&
 			modelPresetRegistryFingerprint === this.#lastModelPresetRegistryFingerprint
 		) {
 			// Config, settings-derived provider state, and effective credential selectors are unchanged.
-			return;
+			if (!this.#lastStaticLoadMtimeUnverified) {
+				if (currentMtime === this.#lastStaticLoadMtime) return;
+			} else {
+				// The stamp may not describe the published content (a write raced the read, or a reserved
+				// profile write published without rebuilding), so even an equal mtime proves nothing.
+				// Rebuilding would drop live-only discovered rows, so only rebuild when models.yml now
+				// differs from what is published.
+				this.#modelsConfigFile.invalidate();
+				if (sameModelsConfigContent(this.#modelsConfigContentKey(), this.#lastStaticLoadContent)) {
+					this.#lastStaticLoadMtime = currentMtime;
+					// A write after the stat may have produced the content just compared.
+					this.#lastStaticLoadMtimeUnverified = this.#modelsConfigFile.getMtimeMs() !== currentMtime;
+					return;
+				}
+			}
 		}
 		this.#modelsConfigFile.invalidate();
 		this.#customProviderApiKeys.clear();
@@ -3659,7 +4085,7 @@ export class ModelRegistry {
 		this.#equivalenceConfig = undefined;
 		this.#modelBindingsApplier.setBindings(undefined);
 		this.#configError = undefined;
-		this.#loadModels();
+		this.#loadModels(currentMtime);
 		for (const [provider, apiKeyConfig] of this.#runtimeProviderApiKeys) {
 			const resolved = this.#runtimeProviderApiKeyEnvNames.has(provider)
 				? $rotatingCredentialEnv(this.#runtimeProviderApiKeyEnvNames.get(provider)!)
@@ -3715,7 +4141,7 @@ export class ModelRegistry {
 				});
 			}
 		}
-		this.#loadModels();
+		this.#loadModels(currentMtime);
 		for (const [provider, apiKeyConfig] of this.#runtimeProviderApiKeys) {
 			const resolved = this.#runtimeProviderApiKeyEnvNames.has(provider)
 				? $rotatingCredentialEnv(this.#runtimeProviderApiKeyEnvNames.get(provider)!)
@@ -3736,7 +4162,8 @@ export class ModelRegistry {
 		return this.#configError;
 	}
 
-	#loadModels() {
+	// `observedMtime` is taken before the config is read, so the stamp below never postdates the content.
+	#loadModels(observedMtime = this.#modelsConfigFile.getMtimeMs()) {
 		// Load custom models from models.json first (to know which providers to override)
 		const {
 			models: customModels = [],
@@ -3801,17 +4228,14 @@ export class ModelRegistry {
 		const combined = this.#mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
 		const withModelOverrides = this.#applyModelOverrides(combined, this.#modelOverrides);
 		this.#models = this.#finalizeModels(this.#applyRuntimeProviderOverrides(withModelOverrides));
-		this.#modelProfiles = mergeModelProfiles(
-			profiles,
-			filterMaterializedRegistryProfiles(
-				acceptedPresets.profiles,
-				this.#models,
-				new Set(acceptedPresets.dynamicProviders),
-			),
-		);
+		this.#publishModelProfiles(profiles, acceptedPresets);
 		this.#rebuildProviderActivity();
 		this.#invalidateCanonicalIndex();
-		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
+		// A write that lands after the read must still trigger the next reload, even when this
+		// reload runs outside the models.yml lock.
+		this.#lastStaticLoadMtime = observedMtime;
+		this.#lastStaticLoadContent = this.#modelsConfigContentKey();
+		this.#lastStaticLoadMtimeUnverified = this.#modelsConfigFile.getMtimeMs() !== observedMtime;
 		this.#lastStaticLoadEnvironmentFingerprint = this.#getStaticLoadEnvironmentFingerprint();
 		this.#lastModelPresetRegistryFingerprint = JSON.stringify({
 			revision: acceptedPresets.revision,
@@ -3821,6 +4245,31 @@ export class ModelRegistry {
 		});
 		this.#loadedModelPresetRegistryManifestSha256 = acceptedPresets.manifestSha256;
 		this.#staticModelsLoaded = true;
+	}
+
+	// Builtins, then registry profiles whose models the current catalog materializes, then user definitions.
+	#publishModelProfiles(
+		profiles: ModelsConfig["profiles"],
+		acceptedPresets: AcceptedModelPresetRegistry | undefined = this.#acceptedPresets,
+	): void {
+		this.#modelProfiles = mergeModelProfiles(
+			profiles,
+			acceptedPresets
+				? filterMaterializedRegistryProfiles(
+						acceptedPresets.profiles,
+						this.#models,
+						new Set(acceptedPresets.dynamicProviders),
+					)
+				: undefined,
+		);
+	}
+
+	// Identity of the models.yml content the registry reads; undefined when it cannot vouch for it.
+	#modelsConfigContentKey(): ModelsConfigContentKey | undefined {
+		if (this.#modelsConfigSource) return undefined;
+		const { status, value } = this.#modelsConfigFile.tryLoad();
+		if (status === "error") return undefined;
+		return modelsConfigContentKey(status === "ok" ? value : undefined, this.#modelsConfigFile.createDefault());
 	}
 
 	#rebuildProviderActivity(): void {
@@ -4861,6 +5310,33 @@ export class ModelRegistry {
 		beforeCommit?.();
 		writeExplicitOwnerOnlyTextSync(path.join(parent, path.basename(configPath)), Bun.YAML.stringify(config, null, 2));
 		this.#modelsConfigFile.invalidate();
+		// A static reload republishes last-known disk rows, even another account's, and drops rows
+		// discovered only in memory. While a scope is restoring saved models, publish only the written
+		// profiles. The next reload compares models.yml against the published content, so a revert
+		// rebuilds even if the mtime comes back unchanged, and rows another writer changed since the
+		// last load rebuild unconditionally. The accepted value tracks the published profiles, so a
+		// staged reload compares a later revert against what is live.
+		if (this.#savedModelRestoreReservations.size > 0) {
+			this.#publishModelProfiles(config.profiles);
+			const { profiles: _previous, ...accepted } = this.#acceptedConfigValue ?? {};
+			this.#acceptedConfigValue = config.profiles ? { ...accepted, profiles: config.profiles } : accepted;
+			this.#acceptedModelsConfigPresent = true;
+			// Key the content just published, not a reread another writer may already have replaced.
+			const written = this.#modelsConfigSource
+				? undefined
+				: modelsConfigContentKey(config, this.#modelsConfigFile.createDefault());
+			if (written && written.rows === this.#lastStaticLoadContent?.rows) {
+				this.#lastStaticLoadContent = written;
+				this.#lastStaticLoadMtime = null;
+				this.#lastStaticLoadMtimeUnverified = true;
+			} else {
+				this.#staticModelsLoaded = false;
+			}
+			// Profile views refresh without a catalog rebuild. Listeners run last: one may release the
+			// reservation and reload, which must see the content just published.
+			this.#invalidateCanonicalIndex();
+			return;
+		}
 		this.#reloadStaticModels();
 	}
 	applyConfiguredModelBindings(targetSettings: Settings): void {
@@ -5356,9 +5832,10 @@ export class ModelRegistry {
 				}
 			} catch (error) {
 				preflightFailed = true;
+				// Credential errors can name an unavailable account or email pin; log only the category.
 				logger.warn("model discovery credential preflight failed", {
 					provider,
-					error: error instanceof Error ? error.message : String(error),
+					errorName: error instanceof Error ? error.name : typeof error,
 				});
 			}
 			preflightApiKey = apiKey;
@@ -5803,9 +6280,10 @@ export class ModelRegistry {
 						credentialRowId: effectiveRowId,
 					}));
 			} catch (error) {
+				// Credential errors can name an unavailable account or email pin; log only the category.
 				logger.warn("model discovery credential preflight failed", {
 					provider: descriptor.providerId,
-					error: error instanceof Error ? error.message : String(error),
+					errorName: error instanceof Error ? error.name : typeof error,
 				});
 				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
 			}
@@ -8191,7 +8669,8 @@ export class ModelRegistry {
 		if (storageProvider === "parallel") return "https://api.parallel.ai";
 		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
 		if (storageProvider === "tavily") return "https://api.tavily.com";
-		let baseUrl = this.#getProviderBaseUrlForDiscovery(storageProvider);
+		let baseUrl =
+			this.#getProviderBaseUrlForDiscovery(storageProvider) ?? localInferenceDefaultBaseUrl(storageProvider);
 		if (baseUrl === undefined && storageProvider === "openai") {
 			const model = this.#models.find(model => model.provider === storageProvider);
 			if (model) baseUrl = modelCredentialBaseUrl(model);
@@ -8645,12 +9124,19 @@ export class ModelRegistry {
 		} catch {
 			return undefined;
 		}
-		if (options.refreshOAuth && this.authStorage.hasOAuth(provider)) {
+		// A pool peek ignores AUTO affinity. Resolve in the session scope so normal
+		// override precedence and origin checks apply without pinning a previous row.
+		const credentialRowId = options.credentialRowId;
+		if (
+			options.refreshOAuth &&
+			(this.authStorage.hasOAuth(provider) ||
+				this.authStorage.hasSessionCredentialAuto(provider, options.credentialSessionId))
+		) {
 			return this.authStorage.getApiKey(provider, options.credentialSessionId, {
 				baseUrl: options.baseUrl,
 				owner: this.#authStorageConfigOwner,
-				...(options.credentialRowId !== undefined
-					? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+				...(credentialRowId !== undefined
+					? { credentialSelector: { kind: "id" as const, value: String(credentialRowId) } }
 					: {}),
 			});
 		}
@@ -8658,8 +9144,8 @@ export class ModelRegistry {
 			baseUrl: options.baseUrl,
 			owner: this.#authStorageConfigOwner,
 			sessionId: options.credentialSessionId,
-			...(options.credentialRowId !== undefined
-				? { credentialSelector: { kind: "id" as const, value: String(options.credentialRowId) } }
+			...(credentialRowId !== undefined
+				? { credentialSelector: { kind: "id" as const, value: String(credentialRowId) } }
 				: {}),
 		};
 		return options.ignoreCredentiallessFallback
