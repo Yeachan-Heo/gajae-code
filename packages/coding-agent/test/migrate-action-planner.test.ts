@@ -801,9 +801,10 @@ describe("planMigration — agents", () => {
 		expect(forced.actions[0]).toMatchObject({ operation: "update", status: "updated" });
 	});
 
-	test("[P2] protected agent name is renamed; non-force repair preserves existing content", async () => {
-		// Issue 1: When an existing file has a protected name (e.g., 'executor'),
-		// non-force repair should preserve its body and only update the name.
+	test("[P2] protected agent name is renamed; ambiguous legacy repair fails closed and preserves existing content", async () => {
+		// A base-version file whose source has since changed cannot be proven complete:
+		// an interrupted partial write and a user-customized legacy file are
+		// indistinguishable without durable provenance.
 		const existingContent = `---
 name: executor
 description: Original executor
@@ -819,36 +820,22 @@ description: New executor
 New default prompt`;
 		const candidate = result({ agentCandidates: [agent("executor", newContent)] });
 
-		// Without force: should rename to claude-code-executor, preserve existing body
 		const planned = await planMigration({ results: [candidate], destinations: dest, force: false });
 		expect(planned.actions).toHaveLength(1);
 		const action = planned.actions[0];
 		expect(action).toMatchObject({
 			type: "agent",
 			name: "claude-code-executor",
-			operation: "update",
-			status: "updated",
+			operation: "fail",
+			status: "failed_invalid_destination",
 		});
-		// The agent content should have:
-		// - new name (claude-code-executor)
-		// - original description (from existing file)
-		// - original body (from existing file, NOT the new content)
-		expect(action.agent?.content).toContain("claude-code-executor");
-		expect(action.agent?.content).toContain("Original executor");
-		expect(action.agent?.content).toContain("Customized prompt body with user edits");
-		expect(action.agent?.content).not.toContain("New default prompt");
+		expect(action.reason).toContain("complete");
+		expect(action.reason).toContain("--force");
 
-		// Execute the action
 		const executed = await executeActions(planned.actions, { project: true });
-		expect(executed[0].status).toBe("updated");
-
-		// Verify the destination file was written correctly
+		expect(executed[0].status).toBe("failed_invalid_destination");
 		const destination = action.destination as string;
-		const written = await fs.readFile(destination, "utf-8");
-		expect(written).toContain("claude-code-executor");
-		expect(written).toContain("Original executor");
-		expect(written).toContain("Customized prompt body with user edits");
-		expect(written).not.toContain("New default prompt");
+		expect(await fs.readFile(destination, "utf-8")).toBe(existingContent);
 	});
 
 	test("[P2] protected agent names are renamed with source prefix", async () => {
@@ -894,14 +881,16 @@ describe("planMigration — agents", () => {
 	});
 
 	test("existing agent with stale protected-role frontmatter is repaired on normal rerun", async () => {
-		// Simulate a base-version migration that created an agent file with protected-role name
-		await writeDestAgent("claude-code-executor", "name: executor\ndescription: Old executor agent\n");
+		// Simulate an unmodified base-version migration that created an agent file
+		// with protected-role name and matching source content.
+		const content = `---\nname: executor\ndescription: Old executor agent\n---\nbody`;
+		await writeDestAgentContent("claude-code-executor", content);
 
 		// Run a normal (non-force) migration
 		const { actions } = await planMigration({
 			results: [
 				result({
-					agentCandidates: [agent("executor", `---\nname: executor\ndescription: New executor agent\n---\nbody`)],
+					agentCandidates: [agent("executor", content)],
 				}),
 			],
 			destinations: dest,
@@ -959,13 +948,15 @@ describe("legacy agent repair regressions", () => {
 	test("duplicate destinations repair persisted protected identity regardless of candidate order", async () => {
 		const body = "\r\n  Customized prompt  \r\n<!-- keep this -->\r\n";
 		const content = `---\r\nname: executor\r\ndescription: custom\r\n---\r\n${body}`;
+		const candidateFor = (name: string) =>
+			agent(name, `---\r\nname: ${name}\r\ndescription: custom\r\n---\r\n${body}`);
 		for (const names of [
 			["claude-code-executor", "executor"],
 			["executor", "claude-code-executor"],
 		]) {
 			await writeDestAgentContent("claude-code-executor", content);
 			const planned = await planMigration({
-				results: [result({ agentCandidates: names.map(name => agent(name)) })],
+				results: [result({ agentCandidates: names.map(candidateFor) })],
 				destinations: dest,
 				force: false,
 			});
@@ -1052,7 +1043,7 @@ describe("legacy agent repair regressions", () => {
 		const content = `---\r\nname: executor\r\ndescription: custom\r\nmetadata:\r\n\towner: user\r\n---\r\n${body}`;
 		await writeDestAgentContent("claude-code-executor", content);
 		const planned = await planMigration({
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", content)] })],
 			destinations: dest,
 			force: false,
 		});
@@ -1076,7 +1067,7 @@ describe("legacy agent repair regressions", () => {
 		expect(setTestXattr(destination, "system.posix_acl_access", acl)).toBe(true);
 		expect((await fs.stat(destination)).mode & 0o777).toBe(0o640);
 		const planned = await planMigration({
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", content)] })],
 			destinations: dest,
 			force: false,
 		});
@@ -1116,7 +1107,7 @@ describe("legacy agent repair regressions", () => {
 			const before = aclLines(destination);
 			expect(before.length).toBeGreaterThan(0);
 			const planned = await planMigration({
-				results: [result({ agentCandidates: [agent("executor")] })],
+				results: [result({ agentCandidates: [agent("executor", content)] })],
 				destinations: dest,
 				force: false,
 			});
@@ -1148,7 +1139,7 @@ describe("legacy agent repair regressions", () => {
 			const siblingAcl = normalize(runIcacls([sibling]), sibling);
 			expect(before).not.toBe(siblingAcl);
 			const planned = await planMigration({
-				results: [result({ agentCandidates: [agent("executor")] })],
+				results: [result({ agentCandidates: [agent("executor", content)] })],
 				destinations: dest,
 				force: false,
 			});
@@ -1156,6 +1147,31 @@ describe("legacy agent repair regressions", () => {
 			expect(normalize(runIcacls([destination]), destination)).toBe(before);
 		},
 	);
+
+	test.skipIf(process.platform !== "win32")("legacy repair preserves Windows named data streams", async () => {
+		const candidate = agent("executor");
+		await writeDestAgentContent("claude-code-executor", candidate.content);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const psPath = `'${destination.replaceAll("'", "''")}'`;
+		const runPowerShell = (command: string): string => {
+			const result = Bun.spawnSync(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], {
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0) {
+				throw new Error(`PowerShell failed (${result.exitCode}): ${new TextDecoder().decode(result.stderr)}`);
+			}
+			return new TextDecoder().decode(result.stdout);
+		};
+		runPowerShell(`Set-Content -LiteralPath ${psPath} -Stream gjc-test -Value 'stream payload'`);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		expect(runPowerShell(`Get-Content -LiteralPath ${psPath} -Stream gjc-test -Raw`).trim()).toBe("stream payload");
+	});
 
 	test("complete legacy header with an empty prompt is rejected", async () => {
 		for (const body of ["", " \n\t"]) {
@@ -1174,9 +1190,10 @@ describe("legacy agent repair regressions", () => {
 	});
 
 	test("repair refuses in-place edits made after planning", async () => {
-		await writeDestAgentContent("claude-code-executor", "---\nname: executor\n---\nOriginal");
+		const content = "---\nname: executor\n---\nOriginal";
+		await writeDestAgentContent("claude-code-executor", content);
 		const planned = await planMigration({
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", content)] })],
 			destinations: dest,
 			force: false,
 		});
@@ -1195,7 +1212,7 @@ describe("legacy agent repair regressions", () => {
 			const content = "---\nname: executor\n---\nOriginal";
 			await writeDestAgentContent("claude-code-executor", content);
 			const input = {
-				results: [result({ agentCandidates: [agent("executor")] })],
+				results: [result({ agentCandidates: [agent("executor", content)] })],
 				destinations: dest,
 				force: false,
 			};
@@ -1237,12 +1254,10 @@ describe("legacy agent repair regressions", () => {
 
 	test("identity repair preserves CRLF body whitespace and comments", async () => {
 		const body = "\r\n  Customized prompt  \r\n<!-- keep this -->\r\n\r\n";
-		await writeDestAgentContent(
-			"claude-code-executor",
-			`\uFEFF---\r\nname: executor\r\ndescription: custom\r\n---\r\n${body}`,
-		);
+		const content = `\uFEFF---\r\nname: executor\r\ndescription: custom\r\n---\r\n${body}`;
+		await writeDestAgentContent("claude-code-executor", content);
 		const planned = await planMigration({
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", content)] })],
 			destinations: dest,
 			force: false,
 		});
@@ -1252,12 +1267,13 @@ describe("legacy agent repair regressions", () => {
 	});
 
 	test("repair refuses destination symlinks introduced after planning", async () => {
-		await writeDestAgentContent("claude-code-executor", "---\nname: executor\n---\nOriginal");
+		const content = "---\nname: executor\n---\nOriginal";
+		await writeDestAgentContent("claude-code-executor", content);
 		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
 		const outside = path.join(tmp, "outside.md");
 		await fs.writeFile(outside, "Outside content");
 		const planned = await planMigration({
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", content)] })],
 			destinations: dest,
 			force: false,
 		});
@@ -1340,7 +1356,11 @@ describe("legacy agent repair regressions", () => {
 		const content = "---\nname: executor\ndescription: customized\n---\nUser body";
 		await writeDestAgentContent("claude-code-executor", content);
 		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
-		const input = { results: [result({ agentCandidates: [agent("executor")] })], destinations: dest, force: false };
+		const input = {
+			results: [result({ agentCandidates: [agent("executor", content)] })],
+			destinations: dest,
+			force: false,
+		};
 		const planned = await planMigration(input);
 		const open = fs.open;
 		const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
@@ -1416,15 +1436,48 @@ describe("legacy agent repair regressions", () => {
 		expect(persisted).toContain("Complete prompt body that must survive recovery.");
 	});
 
+	test("changed source cannot certify a truncated base-version write as complete", async () => {
+		const oldComplete =
+			"---\nname: executor\ndescription: Old source description\n---\nOld prompt body that was interrupted mid-write.";
+		const partial = oldComplete.slice(0, oldComplete.length - 15);
+		await writeDestAgentContent("claude-code-executor", partial);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const changed = agent(
+			"executor",
+			"---\nname: executor\ndescription: New source description\n---\nNew prompt body from the changed source.",
+		);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [changed] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({
+			operation: "fail",
+			status: "failed_invalid_destination",
+		});
+		expect(planned.actions[0].reason).toContain("complete");
+		expect(planned.actions[0].reason).toContain("--force");
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("failed_invalid_destination");
+		expect(await fs.readFile(destination, "utf-8")).toBe(partial);
+
+		const forced = await planMigration({
+			results: [result({ agentCandidates: [changed] })],
+			destinations: dest,
+			force: true,
+		});
+		expect(forced.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect((await executeActions(forced.actions, { project: true }))[0].status).toBe("updated");
+		const persisted = await fs.readFile(destination, "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("New prompt body from the changed source.");
+	});
+
 	test("retained transaction predecessor restores customized protected agent before repair", async () => {
 		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
 		await writeDestAgentContent("claude-code-executor", oldContent);
 		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
 		const moved = await moveDestinationToRetainedPredecessor(destination);
-		const candidate = agent(
-			"executor",
-			"---\nname: executor\ndescription: source\n---\nSource prompt that must not replace edits",
-		);
+		const candidate = agent("executor", oldContent);
 		await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, candidate.content);
 		const planned = await planMigration({
 			results: [result({ agentCandidates: [candidate] })],
@@ -1478,6 +1531,24 @@ describe("legacy agent repair regressions", () => {
 		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
 		expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+	});
+
+	test("markerless recovery rejects another source's ambiguous bare protected-role predecessor", async () => {
+		const codexContent = "---\nname: executor\ndescription: Codex\n---\nCodex customized prompt";
+		await writeDestAgentContent("codex-executor", codexContent);
+		const codexDestination = path.join(dest.agentsDir, "codex-executor.md");
+		const moved = await moveDestinationToRetainedPredecessor(codexDestination);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({
+			operation: "fail",
+			status: "failed_invalid_destination",
+		});
+		expect(planned.actions[0].reason).toContain("ambiguous");
+		expect(await fs.readdir(dest.agentsDir)).toEqual([path.basename(moved.predecessorPath)]);
 	});
 
 	test("completed retained transaction marker is cleaned on retry", async () => {
@@ -1635,6 +1706,58 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
+	test("successful legacy repair removes its replacement quarantine residue", async () => {
+		const candidate = agent("executor");
+		await writeDestAgentContent("claude-code-executor", candidate.content);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+	});
+
+	test("retry reconciles a hex-PID scrubbed destination quarantine before removing the marker", async () => {
+		const oldContent = "---\nname: executor\ndescription: Test agent\n---\nTest prompt";
+		const newContent = "---\nname: claude-code-executor\ndescription: Test agent\n---\nTest prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const oldStat = await fs.lstat(destination, { bigint: true });
+		const quarantinePath = path.join(dest.agentsDir, `.gjc-exact-replace-destination-${hexU64(oldStat.ino)}-a1b`);
+		await fs.rename(destination, quarantinePath);
+		await fs.truncate(quarantinePath, 0);
+		await fs.writeFile(destination, newContent, "utf-8");
+		await writeAgentTransactionMarker(destination, {
+			version: 1,
+			destination: path.basename(destination),
+			destinationDev: oldStat.dev.toString(),
+			destinationIno: oldStat.ino.toString(),
+			destinationSha256: testSha256(oldContent),
+			sourceDev: "111",
+			sourceIno: "222",
+			sourceSha256: testSha256(newContent),
+			stagedName: `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`,
+		});
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		expect(
+			await fs.access(agentTransactionMarkerPath(destination)).then(
+				() => true,
+				() => false,
+			),
+		).toBe(false);
+	});
+
 	test("completed marker cleanup waits for a live destination transaction lock", async () => {
 		const oldContent = "---\nname: executor\n---\nOld prompt";
 		const newContent = "---\nname: claude-code-executor\n---\nOld prompt";
@@ -1676,7 +1799,7 @@ describe("legacy agent repair regressions", () => {
 		await writeDestAgentContent("claude-code-executor", oldContent);
 		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
 		const input = {
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", oldContent)] })],
 			destinations: dest,
 			force: false,
 		};
@@ -1717,7 +1840,7 @@ describe("legacy agent repair regressions", () => {
 		const markerPath = agentTransactionMarkerPath(destination);
 		await fs.writeFile(markerPath, "{", "utf-8");
 		const input = {
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", oldContent)] })],
 			destinations: dest,
 			force: false,
 		};
@@ -1768,7 +1891,7 @@ describe("legacy agent repair regressions", () => {
 		await fs.link(destination, predecessorPath);
 		expect((await fs.lstat(destination, { bigint: true })).nlink).toBe(2n);
 		const planned = await planMigration({
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", oldContent)] })],
 			destinations: dest,
 			force: false,
 		});
@@ -1790,7 +1913,7 @@ describe("legacy agent repair regressions", () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
 		const planned = await planMigration({
-			results: [result({ agentCandidates: [agent("executor")] })],
+			results: [result({ agentCandidates: [agent("executor", content)] })],
 			destinations: dest,
 			force: false,
 		});

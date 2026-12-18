@@ -108,6 +108,51 @@ function isStrictPathPrefix(prefix: string[], candidate: string[]): boolean {
 	return prefix.length < candidate.length && prefix.every((segment, index) => segment === candidate[index]);
 }
 
+const FRONTMATTER_DOCUMENT_PATTERN = /^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/;
+
+function metadataValuesEqual(left: unknown, right: unknown): boolean {
+	if (left === right) return true;
+	if (Array.isArray(left) || Array.isArray(right)) {
+		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+		return left.every((value, index) => metadataValuesEqual(value, right[index]));
+	}
+	if (typeof left === "object" && left !== null && typeof right === "object" && right !== null) {
+		const leftRecord = left as Record<string, unknown>;
+		const rightRecord = right as Record<string, unknown>;
+		const leftKeys = Object.keys(leftRecord);
+		const rightKeys = Object.keys(rightRecord);
+		if (leftKeys.length !== rightKeys.length) return false;
+		return leftKeys.every(
+			key => Object.hasOwn(rightRecord, key) && metadataValuesEqual(leftRecord[key], rightRecord[key]),
+		);
+	}
+	return false;
+}
+
+function legacyDocumentBody(body: string): string {
+	return body.replace(/\r\n/g, "\n");
+}
+
+/**
+ * A legacy destination can be certified only when its frontmatter and body still
+ * match the complete current candidate apart from the stale legacy name. A
+ * truncated base-version write after a source change is otherwise
+ * indistinguishable from a customized file once the old source revision is gone.
+ */
+function legacyDocumentMatchesCandidate(
+	existingDocument: RegExpMatchArray,
+	existingMetadata: Record<string, unknown>,
+	candidateContent: string,
+	existingName: string,
+): boolean {
+	const candidateDocument = candidateContent.match(FRONTMATTER_DOCUMENT_PATTERN);
+	if (!candidateDocument) return false;
+	const candidateMetadata = parseFrontmatterMetadata(candidateDocument[2] ?? "");
+	if (!candidateMetadata) return false;
+	if (!metadataValuesEqual(existingMetadata, { ...candidateMetadata, name: existingName })) return false;
+	return legacyDocumentBody(existingDocument[4] ?? "") === legacyDocumentBody(candidateDocument[4] ?? "");
+}
+
 function commandNameFromDestination(commandsDir: string, destination: string): string {
 	return path.relative(commandsDir, destination).replace(/\.md$/, "").split(path.sep).join(":");
 }
@@ -985,17 +1030,25 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 				}
 				if (!exists) {
 					// Recover predecessors left by the earlier markerless replacement path.
+					// A bare protected role name does not identify which source namespace
+					// owned the retained document, so only destination-specific evidence may
+					// restore it. Ambiguous bare-role predecessors fail closed.
 					const legacyMatches: Array<{ path: string; content: string }> = [];
+					const ambiguousProtectedMatches: Array<{ path: string; content: string }> = [];
 					try {
-						const allowedNames = new Set<string>([name.toLowerCase()]);
-						if (protectedNameBefore) allowedNames.add(protectedNameBefore.toLowerCase());
+						const destinationName = name.toLowerCase();
+						const protectedNameLower = protectedNameBefore?.toLowerCase();
 						const predecessors = await findLegacyRetainedPredecessors(input.destinations.agentsDir);
 						for (const predecessor of predecessors) {
 							try {
 								const { frontmatter } = parseFrontmatter(predecessor.content, { level: "off" });
 								const persistedName =
 									typeof frontmatter.name === "string" ? frontmatter.name.trim().toLowerCase() : "";
-								if (persistedName && allowedNames.has(persistedName)) legacyMatches.push(predecessor);
+								if (persistedName && persistedName === destinationName) {
+									legacyMatches.push(predecessor);
+								} else if (persistedName && protectedNameLower && persistedName === protectedNameLower) {
+									ambiguousProtectedMatches.push(predecessor);
+								}
 							} catch {
 								// Ignore unparseable retained files; they are not identity matches.
 							}
@@ -1025,6 +1078,16 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						exists = true;
 						existingContent = legacyMatches[0]!.content;
 						recoveredRetained = { predecessorPath: legacyMatches[0]!.path };
+					} else if (ambiguousProtectedMatches.length > 0) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"retained agent predecessor has an ambiguous protected-role identity that does not identify this destination; resolve the retained files before migrating",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
 					}
 				}
 			}
@@ -1107,19 +1170,9 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						continue;
 					}
 					// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
-					const document = existing.match(
-						/^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/,
-					);
-					let repairedContent: string;
-					try {
-						if (!document) throw new Error("missing frontmatter delimiters");
-						if (!document[4].trim()) throw new Error("empty prompt in partial destination");
-						const metadata = parseFrontmatterMetadata(document[2]);
-						if (!metadata) {
-							throw new Error("frontmatter must be a mapping");
-						}
-						repairedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
-					} catch {
+					const document = existing.match(FRONTMATTER_DOCUMENT_PATTERN);
+					let metadata: Record<string, unknown> | null | undefined;
+					if (!document?.[4]?.trim()) {
 						actions.push({
 							...base,
 							operation: "fail",
@@ -1130,6 +1183,34 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						plannedAgents.set(collisionKey, { name, destination });
 						continue;
 					}
+					try {
+						metadata = parseFrontmatterMetadata(document[2] ?? "");
+					} catch {
+						metadata = undefined;
+					}
+					if (!metadata) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					if (!legacyDocumentMatchesCandidate(document, metadata, candidate.content, existingName)) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination does not match the complete imported agent and may be an interrupted write or a customized legacy file; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					const repairedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
 					actions.push({
 						...base,
 						operation: "update",

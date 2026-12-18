@@ -60,6 +60,8 @@ function sha256(content: string): string {
 	return nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex");
 }
 
+const EMPTY_CONTENT_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 function toHexU64(value: bigint): string {
 	return (value & UINT64_MASK).toString(16);
 }
@@ -271,9 +273,16 @@ async function removeVerifiedRetainedFile(
 	await fs.rm(file, { force: true });
 }
 
+interface ExpectedRetainedIdentity {
+	dev: bigint;
+	ino: bigint;
+	sha256: string;
+	size?: bigint;
+}
+
 async function removeVerifiedRetainedFileMatching(
 	file: string,
-	expected: readonly { dev: bigint; ino: bigint; sha256: string }[],
+	expected: readonly ExpectedRetainedIdentity[],
 ): Promise<void> {
 	let stat: BigIntStats;
 	try {
@@ -287,7 +296,15 @@ async function removeVerifiedRetainedFileMatching(
 	}
 	const content = await fs.readFile(file, "utf-8");
 	const actualSha = sha256(content);
-	if (!expected.some(match => stat.dev === match.dev && stat.ino === match.ino && actualSha === match.sha256)) {
+	if (
+		!expected.some(
+			match =>
+				stat.dev === match.dev &&
+				stat.ino === match.ino &&
+				(match.size === undefined || stat.size === match.size) &&
+				actualSha === match.sha256,
+		)
+	) {
 		throw new Error("refusing to remove a retained transaction file with an unexpected identity");
 	}
 	await fs.rm(file, { force: true });
@@ -313,11 +330,25 @@ async function cleanupNativePidRetainedResidue(dir: string, marker: AgentTransac
 	const sourceIno = BigInt(marker.sourceIno);
 	const destinationDev = BigInt(marker.destinationDev);
 	const destinationIno = BigInt(marker.destinationIno);
-	const sourceIdentity = { dev: sourceDev, ino: sourceIno, sha256: marker.sourceSha256 };
-	const destinationIdentity = {
+	const sourceIdentity: ExpectedRetainedIdentity = {
+		dev: sourceDev,
+		ino: sourceIno,
+		sha256: marker.sourceSha256,
+	};
+	const destinationIdentity: ExpectedRetainedIdentity = {
 		dev: destinationDev,
 		ino: destinationIno,
 		sha256: marker.destinationSha256,
+	};
+	// POSIX exact replacement descriptor-scrubs the superseded destination before
+	// retiring it, leaving the same inode truncated to zero bytes under the
+	// process-scoped quarantine name. Authenticate either the pre-scrub bytes or
+	// that terminal zero-length state.
+	const scrubbedDestinationIdentity: ExpectedRetainedIdentity = {
+		dev: destinationDev,
+		ino: destinationIno,
+		sha256: EMPTY_CONTENT_SHA256,
+		size: 0n,
 	};
 	const sourcePrefix = `.gjc-exact-replace-source-${toHexU64(sourceDev)}-${toHexU64(sourceIno)}-`;
 	const sourceCleanupPrefix = `.gjc-exact-replace-source-cleanup-${toHexU64(sourceIno)}-`;
@@ -325,7 +356,7 @@ async function cleanupNativePidRetainedResidue(dir: string, marker: AgentTransac
 	for (const entry of entries) {
 		const name = entry.name;
 		let prefix: string | undefined;
-		let identities: readonly { dev: bigint; ino: bigint; sha256: string }[] | undefined;
+		let identities: readonly ExpectedRetainedIdentity[] | undefined;
 		if (name.startsWith(sourcePrefix)) {
 			prefix = sourcePrefix;
 			// Before exchange this alias holds the source; after exchange it holds the
@@ -336,11 +367,12 @@ async function cleanupNativePidRetainedResidue(dir: string, marker: AgentTransac
 			identities = [sourceIdentity];
 		} else if (name.startsWith(destinationQuarantinePrefix)) {
 			prefix = destinationQuarantinePrefix;
-			identities = [destinationIdentity];
+			identities = [destinationIdentity, scrubbedDestinationIdentity];
 		}
 		if (!prefix || !identities) continue;
 		const suffix = name.slice(prefix.length);
-		if (!/^[1-9][0-9]*$/.test(suffix)) continue;
+		// Native names use a lowercase hexadecimal process id (`{:x}`).
+		if (!/^[1-9a-f][0-9a-f]*$/.test(suffix)) continue;
 		await removeVerifiedRetainedFileMatching(path.join(dir, name), identities);
 	}
 }

@@ -53,6 +53,42 @@ interface WindowsAclOps {
 	lastError(): number;
 }
 
+interface WindowsStreamOps {
+	findFirstStreamW(
+		path: ReturnType<typeof ptr>,
+		infoLevel: number,
+		findStreamData: ReturnType<typeof ptr>,
+		flags: number,
+	): number | bigint | null;
+	findNextStreamW(handle: number, findStreamData: ReturnType<typeof ptr>): number;
+	findClose(handle: number): number;
+	createFileW(
+		path: ReturnType<typeof ptr>,
+		desiredAccess: number,
+		shareMode: number,
+		securityAttributes: ReturnType<typeof ptr> | null,
+		creationDisposition: number,
+		flagsAndAttributes: number,
+		templateFile: ReturnType<typeof ptr> | null,
+	): number | bigint | null;
+	readFile(
+		handle: number,
+		buffer: ReturnType<typeof ptr>,
+		bytesToRead: number,
+		bytesRead: ReturnType<typeof ptr>,
+		overlapped: ReturnType<typeof ptr> | null,
+	): number;
+	writeFile(
+		handle: number,
+		buffer: ReturnType<typeof ptr>,
+		bytesToWrite: number,
+		bytesWritten: ReturnType<typeof ptr>,
+		overlapped: ReturnType<typeof ptr> | null,
+	): number;
+	closeHandle(handle: number): number;
+	lastError(): number;
+}
+
 const ACL_TYPE_EXTENDED = 0x00000100;
 const ACL_ERRNO_NO_ACL = 2;
 const SE_FILE_OBJECT = 1;
@@ -64,6 +100,19 @@ const SE_DACL_PROTECTED = 0x1000;
 let xattrOpsCache: XattrOps | undefined;
 let darwinAclOpsCache: DarwinAclOps | undefined;
 let windowsAclOpsCache: WindowsAclOps | undefined;
+let windowsStreamOpsCache: WindowsStreamOps | undefined;
+
+const WIN32_FIND_STREAM_DATA_CHARS = 260 + 36;
+const ERROR_HANDLE_EOF = 38;
+const ERROR_FILE_NOT_FOUND = 2;
+const GENERIC_READ = 0x80000000;
+const GENERIC_WRITE = 0x40000000;
+const FILE_SHARE_READ = 0x00000001;
+const FILE_SHARE_WRITE = 0x00000002;
+const FILE_SHARE_DELETE = 0x00000004;
+const OPEN_EXISTING = 3;
+const CREATE_ALWAYS = 2;
+const FILE_ATTRIBUTE_NORMAL = 0x00000080;
 
 function darwinAclOps(): DarwinAclOps {
 	if (darwinAclOpsCache) return darwinAclOpsCache;
@@ -171,6 +220,207 @@ function windowsAclOps(): WindowsAclOps {
 		lastError: () => kernelSymbols.GetLastError(),
 	};
 	return windowsAclOpsCache;
+}
+
+function windowsStreamOps(): WindowsStreamOps {
+	if (windowsStreamOpsCache) return windowsStreamOpsCache;
+	const kernel32 = dlopen("kernel32.dll", {
+		FindFirstStreamW: {
+			args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32],
+			returns: FFIType.ptr,
+		},
+		FindNextStreamW: {
+			args: [FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		FindClose: {
+			args: [FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		CreateFileW: {
+			args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr],
+			returns: FFIType.ptr,
+		},
+		ReadFile: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		WriteFile: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		CloseHandle: {
+			args: [FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		GetLastError: { args: [], returns: FFIType.u32 },
+	});
+	const symbols = kernel32.symbols as unknown as {
+		FindFirstStreamW: (
+			path: ReturnType<typeof ptr>,
+			infoLevel: number,
+			findStreamData: ReturnType<typeof ptr>,
+			flags: number,
+		) => number | bigint | null;
+		FindNextStreamW: (handle: number, findStreamData: ReturnType<typeof ptr>) => number;
+		FindClose: (handle: number) => number;
+		CreateFileW: (
+			path: ReturnType<typeof ptr>,
+			desiredAccess: number,
+			shareMode: number,
+			securityAttributes: ReturnType<typeof ptr> | null,
+			creationDisposition: number,
+			flagsAndAttributes: number,
+			templateFile: ReturnType<typeof ptr> | null,
+		) => number | bigint | null;
+		ReadFile: (
+			handle: number,
+			buffer: ReturnType<typeof ptr>,
+			bytesToRead: number,
+			bytesRead: ReturnType<typeof ptr>,
+			overlapped: ReturnType<typeof ptr> | null,
+		) => number;
+		WriteFile: (
+			handle: number,
+			buffer: ReturnType<typeof ptr>,
+			bytesToWrite: number,
+			bytesWritten: ReturnType<typeof ptr>,
+			overlapped: ReturnType<typeof ptr> | null,
+		) => number;
+		CloseHandle: (handle: number) => number;
+		GetLastError: () => number;
+	};
+	windowsStreamOpsCache = {
+		findFirstStreamW: (path, infoLevel, findStreamData, flags) =>
+			symbols.FindFirstStreamW(path, infoLevel, findStreamData, flags),
+		findNextStreamW: (handle, findStreamData) => symbols.FindNextStreamW(handle, findStreamData),
+		findClose: handle => symbols.FindClose(handle),
+		createFileW: (
+			path,
+			desiredAccess,
+			shareMode,
+			securityAttributes,
+			creationDisposition,
+			flagsAndAttributes,
+			templateFile,
+		) =>
+			symbols.CreateFileW(
+				path,
+				desiredAccess,
+				shareMode,
+				securityAttributes,
+				creationDisposition,
+				flagsAndAttributes,
+				templateFile,
+			),
+		readFile: (handle, buffer, bytesToRead, bytesRead, overlapped) =>
+			symbols.ReadFile(handle, buffer, bytesToRead, bytesRead, overlapped),
+		writeFile: (handle, buffer, bytesToWrite, bytesWritten, overlapped) =>
+			symbols.WriteFile(handle, buffer, bytesToWrite, bytesWritten, overlapped),
+		closeHandle: handle => symbols.CloseHandle(handle),
+		lastError: () => symbols.GetLastError(),
+	};
+	return windowsStreamOpsCache;
+}
+
+function windowsHandleNumber(handle: number | bigint | null): number | undefined {
+	if (handle === null || handle === undefined) return undefined;
+	if (handle === -1 || handle === -1n) return undefined;
+	const value = Number(handle);
+	return value > 0 ? value : undefined;
+}
+
+function readWindowsStreamName(data: BigUint64Array): string {
+	const bytes = Buffer.from(data.buffer, data.byteOffset + 8, WIN32_FIND_STREAM_DATA_CHARS * 2);
+	let end = 0;
+	while (end + 1 < bytes.length) {
+		if (bytes[end] === 0 && bytes[end + 1] === 0) break;
+		end += 2;
+	}
+	return bytes.subarray(0, end).toString("utf16le");
+}
+
+function copyWindowsNamedDataStream(source: string, target: string, streamName: string): void {
+	const ops = windowsStreamOps();
+	const sourceStream = widePath(`${source}${streamName}`);
+	const targetStream = widePath(`${target}${streamName}`);
+	const sourceHandle = windowsHandleNumber(
+		ops.createFileW(
+			ptr(sourceStream),
+			GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			null,
+			OPEN_EXISTING,
+			FILE_ATTRIBUTE_NORMAL,
+			null,
+		),
+	);
+	if (sourceHandle === undefined) {
+		throw new Error(`failed to open destination named stream "${streamName}": Windows error ${ops.lastError()}`);
+	}
+	try {
+		const targetHandle = windowsHandleNumber(
+			ops.createFileW(ptr(targetStream), GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null),
+		);
+		if (targetHandle === undefined) {
+			throw new Error(`failed to create replacement named stream "${streamName}": Windows error ${ops.lastError()}`);
+		}
+		try {
+			const buffer = Buffer.allocUnsafe(64 * 1024);
+			const bytesRead = new Uint32Array(1);
+			const bytesWritten = new Uint32Array(1);
+			while (true) {
+				if (ops.readFile(sourceHandle, ptr(buffer), buffer.length, ptr(bytesRead), null) === 0) {
+					throw new Error(
+						`failed to read destination named stream "${streamName}": Windows error ${ops.lastError()}`,
+					);
+				}
+				const count = bytesRead[0] ?? 0;
+				if (count === 0) break;
+				if (
+					ops.writeFile(targetHandle, ptr(buffer), count, ptr(bytesWritten), null) === 0 ||
+					(bytesWritten[0] ?? 0) !== count
+				) {
+					throw new Error(
+						`failed to preserve destination named stream "${streamName}": Windows error ${ops.lastError()}`,
+					);
+				}
+			}
+		} finally {
+			ops.closeHandle(targetHandle);
+		}
+	} finally {
+		ops.closeHandle(sourceHandle);
+	}
+}
+
+function copyWindowsNamedDataStreams(source: string, target: string): void {
+	const ops = windowsStreamOps();
+	const findData = new BigUint64Array(1 + Math.ceil((WIN32_FIND_STREAM_DATA_CHARS * 2) / 8));
+	const sourceWide = widePath(source);
+	const handle = ops.findFirstStreamW(ptr(sourceWide), 0, ptr(findData), 0);
+	const handleNumber = windowsHandleNumber(handle);
+	if (handleNumber === undefined) {
+		const error = ops.lastError();
+		if (error === ERROR_HANDLE_EOF || error === ERROR_FILE_NOT_FOUND) return;
+		throw new Error(`failed to enumerate destination named streams: Windows error ${error}`);
+	}
+	try {
+		while (true) {
+			const streamName = readWindowsStreamName(findData);
+			if (streamName && streamName !== "::$DATA" && streamName.startsWith(":")) {
+				copyWindowsNamedDataStream(source, target, streamName);
+			}
+			if (ops.findNextStreamW(handleNumber, ptr(findData)) !== 0) continue;
+			const error = ops.lastError();
+			if (error !== ERROR_HANDLE_EOF) {
+				throw new Error(`failed to enumerate destination named streams: Windows error ${error}`);
+			}
+			break;
+		}
+	} finally {
+		ops.findClose(handleNumber);
+	}
 }
 
 function copyWindowsDacl(source: string, target: string): void {
@@ -316,6 +566,7 @@ function xattrOps(): XattrOps {
 export function copyExtendedAttributes(source: string, target: string): void {
 	if (process.platform === "win32") {
 		copyWindowsDacl(source, target);
+		copyWindowsNamedDataStreams(source, target);
 		return;
 	}
 	const ops = xattrOps();

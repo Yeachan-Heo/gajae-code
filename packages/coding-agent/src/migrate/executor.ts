@@ -126,6 +126,12 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 					}
 					throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
 				}
+				// Reconcile the scrubbed predecessor quarantine and other native residue
+				// before retiring the marker. A cleanup failure keeps the marker so a retry
+				// can finish reconciliation instead of orphaning the residue.
+				keepMarker = true;
+				await cleanupRetainedAgentTransaction(destination);
+				keepMarker = false;
 			} finally {
 				if (markerWritten && !keepMarker && markerPath) await removeAgentTransactionMarker(markerPath);
 			}
