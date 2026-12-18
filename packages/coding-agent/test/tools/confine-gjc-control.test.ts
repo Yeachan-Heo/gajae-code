@@ -73,6 +73,27 @@ describe("--confine .gjc control directory", () => {
 		expect((await confinement.readFile(path.join(root, ".gjc", "state", "other.json"))).toString()).toBe("{}");
 	});
 
+	it("keeps persisted session transcripts under .gjc from the file tools at any depth", async () => {
+		const { root } = await tempRoot();
+		const transcripts = [
+			path.join(root, ".gjc", "sessions", "old.jsonl"),
+			path.join(root, ".GJC", "sessions", "backup.jsonl.123.bak"),
+			path.join(root, "pkg", ".gjc", "nested", "prior.jsonl"),
+		];
+		for (const transcript of transcripts) {
+			await fs.mkdir(path.dirname(transcript), { recursive: true });
+			await fs.writeFile(transcript, "outside-secret\n");
+		}
+		await fs.writeFile(path.join(root, ".gjc", "sessions", "notes.txt"), "ordinary\n");
+		const confinement = WorkspaceConfinement.forRoot(root);
+		for (const transcript of transcripts) {
+			await expect(confinement.readFile(transcript)).rejects.toThrow("cannot read a persisted session transcript");
+		}
+		expect((await confinement.readFile(path.join(root, ".gjc", "sessions", "notes.txt"))).toString()).toBe(
+			"ordinary\n",
+		);
+	});
+
 	it.skipIf(process.platform !== "darwin")(
 		"denies the sandboxed shell any change to .gjc at any depth while it can still read it",
 		async () => {

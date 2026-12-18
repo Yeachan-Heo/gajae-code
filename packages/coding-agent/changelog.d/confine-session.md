@@ -48,7 +48,7 @@
 - A source-run gjc starts its confined shell supervisor, shell worker, and walk worker with `--no-env-file`, so a project `.env` can no longer make them load native code from the root before the sandbox applies.
 - The confined shell can no longer open `/dev/ptmx` or another terminal's device, and can no longer write the `xcrun` cache that the `/usr/bin` developer tool shims trust; the selected developer tools directory is on its `PATH` instead.
 - The model's environment no longer reaches the launcher that starts the confined shell sandbox.
-- `--confine` is refused, before a session is opened, when the session directory or agent directory is inside the root, outside its `.gjc`, including an in-root link to an outside session directory, because the model could redirect gjc's own transcript and state writes with symlinks there.
+- `--confine` is refused, before a session is opened, when the session directory or agent directory is inside the root, `.gjc` included, including an in-root link to an outside session directory, because the model could redirect gjc's own transcript and state writes with symlinks there.
 - A confined Cursor delete outside the root is refused with one message whether or not the path exists.
 - Confined writes of a file whose name is near the 255-byte limit no longer fail on the temp name, and a name such as `..foo` beneath the root is no longer refused as an escape.
 - A confined `read` refuses a file with another hard link, which may name a file outside the root; confined writes already refused one.
@@ -80,3 +80,4 @@
 - Processes a confined command detached from the shell are killed when gjc exits, found by the sandbox profile they run under; ones left by a killed gjc, or by a sweep that failed, are killed by the next gjc process that runs a confined command.
 - The SDK broker and its session host (also used by `gjc acp`) refuse a confined resume or fork target before starting a host process in the root or reading its project settings and `.env`.
 - Confined `search`, `ast_grep`, and `ast_edit` skip a file beneath the root that has another hard link, checked on the opened file, so they no longer read or rewrite a file shared with a name outside the root.
+- A confined session can no longer keep its transcript or artifacts inside its root, `.gjc` included, and neither its file tools, shell, nor walk workers read a persisted session transcript under `.gjc` at any depth, since an ordinary transcript can hold output read outside the root.

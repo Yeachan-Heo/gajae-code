@@ -1055,10 +1055,14 @@ export function confineStorageLaunchRefusal(
 	// (plugins and natives it loads, its databases and logs) may not lie there either.
 	const unreadable = { allowControlDirectory: false };
 	let refusal =
-		(sessionDir ? confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
-		(sessionFile ? confinedStorageRefusal(root, path.dirname(sessionFile), "session directory") : undefined) ??
+		(sessionDir ? confinedStorageRefusal(root, sessionDir, "session directory", unreadable) : undefined) ??
+		(sessionFile
+			? confinedStorageRefusal(root, path.dirname(sessionFile), "session directory", unreadable)
+			: undefined) ??
 		confinedStorageRefusal(root, agentDir, "agent directory", unreadable) ??
-		(mcpConfig ? confinedStorageRefusal(root, mcpConfig, "MCP config file") : undefined);
+		(mcpConfig
+			? confinedStorageRefusal(root, mcpConfig, "MCP config file", { allowControlDirectory: true })
+			: undefined);
 	for (const directory of userStorage) {
 		refusal ??= confinedStorageRefusal(root, directory, "gjc data directory", unreadable);
 	}
@@ -1156,6 +1160,16 @@ export class SessionNotFoundError extends Error {
 	}
 }
 
+/** A confined launch selected a transcript confined to another root; rejected before opening it. */
+export class ConfinedRootMismatchError extends Error {
+	readonly code = "confined_root_mismatch" as const;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "ConfinedRootMismatchError";
+	}
+}
+
 /** Cancel chosen in the held-session warning at launch: gjc exits 0 without opening anything (design §3.1). */
 export class SessionResumeCancelledError extends Error {
 	constructor() {
@@ -1208,6 +1222,7 @@ export function operatorFacingSessionOpenMessage(
 	if (value instanceof SessionHeldError)
 		return sessionHeldCliMessage(value, options.print === true, options.fork ?? {});
 	if (value instanceof SessionOwnershipError) return value.operatorMessage;
+	if (value instanceof ConfinedRootMismatchError) return value.message;
 	const code =
 		value instanceof SessionForkDeclinedError
 			? value.code
@@ -1854,6 +1869,10 @@ export async function createSessionManager(
 		);
 		if (!match) {
 			throw new SessionNotFoundError(sessionArg);
+		}
+		if (parsed.confine === true) {
+			const rootRefusal = confinedRootMismatch(match.session.cwd, cwd);
+			if (rootRefusal) throw new ConfinedRootMismatchError(rootRefusal);
 		}
 		// A session from another folder is only ever forked here, so the held warning offers Fork
 		// (which answers this question too), not Continue here.

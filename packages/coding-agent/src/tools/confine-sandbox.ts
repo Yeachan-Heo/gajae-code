@@ -299,6 +299,7 @@ export function confineSandboxProfile(
 		GJC_CONTROL_WRITE_DENY,
 		BUN_CONFIG_WRITE_DENY,
 		SDK_ENDPOINT_READ_DENY,
+		GJC_SESSION_TRANSCRIPT_READ_DENY,
 		// git and realpath(3) stat every ancestor of the working directory. Metadata
 		// only: listing or reading an ancestor stays denied.
 		...[...new Set(writable.flatMap(ancestorsOf))].map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
@@ -329,8 +330,9 @@ function pinnedEntryDeny(dirs: readonly string[]): string {
 
 /**
  * gjc keeps its session state and reads project configuration under `.gjc` from the
- * unsandboxed host by pathname, so sandboxed code may read `.gjc` at any depth but not
- * create, change, or replace it (a symlink there would redirect the host's writes).
+ * unsandboxed host by pathname, so sandboxed code may read `.gjc` at any depth except
+ * persisted session transcripts, but not create, change, or replace it (a symlink there
+ * would redirect the host's writes).
  * Matched without case: the default macOS volume resolves `.GJC` to the same directory.
  * Later rules win, so this follows the rules that open the root for writing.
  */
@@ -352,6 +354,14 @@ const BUN_CONFIG_WRITE_DENY =
  * drives the session outside the sandbox. Sandboxed code may not read it at any depth.
  */
 const SDK_ENDPOINT_READ_DENY = '(deny file-read* (regex #"/[.][Gg][Jj][Cc]/[Ss][Tt][Aa][Tt][Ee]/[Ss][Dd][Kk](/|$)"))';
+
+/**
+ * A persisted session transcript under `.gjc` at any depth can contain output an
+ * ordinary session obtained outside the root. The file tools and the walk worker use
+ * the matching root-relative check, so sandboxed and host-side reads agree.
+ */
+const GJC_SESSION_TRANSCRIPT_READ_DENY =
+	'(deny file-read* (regex #"/[.][Gg][Jj][Cc](/[^/]*)*/[^/]*[.][Jj][Ss][Oo][Nn][Ll]($|[.][^/]*[.][Bb][Aa][Kk]$)"))';
 
 /**
  * Every terminal device: the pseudo-terminal master, its `ttys` replicas (each a
@@ -404,6 +414,7 @@ export function confineWalkProfile(root: string, writable = false): string {
 				]
 			: []),
 		SDK_ENDPOINT_READ_DENY,
+		GJC_SESSION_TRANSCRIPT_READ_DENY,
 	].join("\n");
 }
 

@@ -756,6 +756,8 @@ describe("--confine shell sandbox", () => {
 					await fs.writeFile(path.join(dir, "s.json"), "endpoint-token");
 				}
 				await fs.writeFile(path.join(root, ".gjc", "state", "other.json"), "endpoint-free");
+				await fs.mkdir(path.join(root, ".gjc", "sessions"), { recursive: true });
+				await fs.writeFile(path.join(root, ".gjc", "sessions", "old.jsonl"), "transcript-secret");
 				const proc = Bun.spawn(
 					[
 						"/bin/sh",
@@ -766,6 +768,7 @@ describe("--confine shell sandbox", () => {
 								"cat sub/.gjc/state/sdk/s.json 2>/dev/null || echo nested-endpoint-denied",
 								"ls .gjc/state/sdk >/dev/null 2>&1 || echo listing-denied",
 								"cat .gjc/state/other.json",
+								"cat .gjc/sessions/old.jsonl 2>/dev/null || echo transcript-denied",
 							].join("; "),
 							root,
 						),
@@ -774,17 +777,25 @@ describe("--confine shell sandbox", () => {
 				);
 				const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 				expect(stdout).not.toContain("endpoint-token");
+				expect(stdout).not.toContain("transcript-secret");
 				for (const marker of [
 					"root-endpoint-denied",
 					"nested-endpoint-denied",
 					"listing-denied",
 					"endpoint-free",
+					"transcript-denied",
 				]) {
 					expect(stdout).toContain(marker);
 				}
-				const found = await confinedGrep(root)({ pattern: "endpoint", path: root, hidden: true, gitignore: false });
+				const found = await confinedGrep(root)({
+					pattern: "endpoint|transcript",
+					path: root,
+					hidden: true,
+					gitignore: false,
+				});
 				expect(JSON.stringify(found)).toContain("endpoint-free");
 				expect(JSON.stringify(found)).not.toContain("endpoint-token");
+				expect(JSON.stringify(found)).not.toContain("transcript-secret");
 			} finally {
 				await fs.rm(root, { recursive: true, force: true });
 			}

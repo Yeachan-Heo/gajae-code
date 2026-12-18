@@ -8375,7 +8375,9 @@ export async function resolveResumableSession(
 	confined = false,
 ): Promise<ResolvedSessionMatch | undefined> {
 	const localSessions = sessionDir
-		? await SessionManager.list(cwd, sessionDir, storage)
+		? await (confined
+				? SessionManager.listForResumePickerReadOnly(cwd, sessionDir, storage)
+				: SessionManager.list(cwd, sessionDir, storage))
 		: await SessionManager.listManagedForResumePickerReadOnly(cwd, managedAgentDir, storage);
 	const localMatch = pickResumableSession(localSessions, sessionArg, confined);
 	if (localMatch) {
