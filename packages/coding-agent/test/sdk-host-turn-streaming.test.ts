@@ -28,6 +28,7 @@ import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtim
 import type { SdkFrame } from "../src/sdk/host/types";
 import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../src/session/response-language";
 import { SessionManager } from "../src/session/session-manager";
 import { EventBus } from "../src/utils/event-bus";
 import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
@@ -1219,6 +1220,49 @@ describe("SDK host turn streaming", () => {
 
 			expect(harness.sent).toHaveLength(0);
 			expect(harness.broadcasts).toHaveLength(0);
+		} finally {
+			await harness.stop();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("does not stream the ephemeral response-language reminder message event", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-stream-reminder-"));
+		const harness = await createHostHarness(SESSION_ID, cwd);
+		try {
+			harness.setCapabilities("owner-reminder", [TURN_STREAM_CAPABILITY]);
+			const accepted = await harness.control("turn.prompt", { text: "guard reminder" }, "owner-reminder");
+			expect(accepted.ok).toBe(true);
+			await harness.emit("agent_start");
+			await waitForStartOnWire(harness);
+			harness.clearFrames();
+
+			await harness.emit("message_end", {
+				type: "message_end",
+				message: {
+					role: "custom",
+					customType: RESPONSE_LANGUAGE_REMINDER_TYPE,
+					content: "Your last message was not in Korean.",
+					display: false,
+					details: { language: "Korean" },
+					attribution: "agent",
+					timestamp: 1,
+				},
+			} as unknown as AgentSessionEvent);
+
+			expect(harness.sent).toHaveLength(0);
+			expect(harness.broadcasts).toHaveLength(0);
+
+			const ordinary = {
+				role: "custom",
+				customType: "status-note",
+				content: "visible note",
+				display: true,
+				attribution: "agent",
+				timestamp: 2,
+			};
+			await harness.emit("message_end", { type: "message_end", message: ordinary } as unknown as AgentSessionEvent);
+			expect(harness.sent.some(entry => entry.frame.kind === "message_end")).toBe(true);
 		} finally {
 			await harness.stop();
 			await rm(cwd, { recursive: true, force: true });
