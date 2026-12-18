@@ -11731,6 +11731,61 @@ test("PresentationArbiter terminalizes a queued direct control with explicit non
 	expect(publications).toHaveLength(1);
 });
 
+test("PresentationArbiter queues an SDK-only durable gate with no native presentation as an unpublished direct control", async () => {
+	const store = new MemoryGateStore();
+	const emitter = new BrokerWorkflowGateEmitter("sdk-only-unpublished-gate", store, { advance: async () => {} });
+	const publications: string[] = [];
+	const arbiter = new PresentationArbiter(
+		{
+			registerArbitratedAsk(json: string) {
+				const action = JSON.parse(json) as { id: string };
+				publications.push(action.id);
+				return { actionId: action.id, registrationEpoch: publications.length };
+			},
+			retireIfUnclaimed: () => ({ status: "retired" as const }),
+		} as never,
+		() => false,
+	);
+	// No listener retains a native presentation; the durable gate is still listed
+	// through Q12 (listPendingGates / listWorkflowGateQueryRecords).
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	const pending = emitter.listPendingGates!();
+	expect(pending).toHaveLength(1);
+	const gateId = pending[0]!.gate_id;
+	expect(publications).toHaveLength(0);
+
+	const prepared = arbiter.prepareDirectControl(gateId);
+	expect(prepared).toEqual({ status: "queued", ordinal: 0, terminalProof: "not_published" });
+	if (prepared.status !== "queued" || prepared.terminalProof !== "not_published")
+		throw new Error("Expected an explicitly unpublished direct control");
+
+	// A rejected direct answer leaves the durable gate pending and answerable.
+	arbiter.finishDirectControl(gateId, prepared, "rejected");
+	const retried = arbiter.prepareDirectControl(gateId);
+	expect(retried).toEqual({ status: "queued", ordinal: 0, terminalProof: "not_published" });
+	if (retried.status !== "queued" || retried.terminalProof !== "not_published")
+		throw new Error("Expected a retryable unpublished direct control");
+
+	// The durable terminalization seam remains the authority on resolution.
+	expect(emitter.prepareTerminalization!(gateId, retried.terminalProof)).toBe(true);
+	await expect(
+		emitter.resolveGate!({ gate_id: gateId, answer: "approve", idempotency_key: gateId }),
+	).resolves.toMatchObject({ status: "accepted" });
+	await expect(continuation).resolves.toBe("approve");
+	arbiter.finishDirectControl(gateId, retried, "accepted");
+	expect(store.get(gateId)).toMatchObject({
+		status: "accepted",
+		terminalized: true,
+		terminalProof: "not_published",
+		advanced: true,
+	});
+	expect(publications).toHaveLength(0);
+});
+
 test("PresentationArbiter defers suspended gates, direct controls, and stale source leases", () => {
 	const publications: string[] = [];
 	const arbiter = new PresentationArbiter(
