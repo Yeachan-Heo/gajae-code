@@ -5306,7 +5306,10 @@ export class AcpAgent implements AcpAgentHandlers {
 				const discovery = await readSdkBrokerDiscovery(this.#agentDir);
 				if (!discovery) throw new AcpSdkAdapterError("unavailable", "SDK broker discovery is unavailable.");
 				this.#brokerEndpoint = { connection: pending, url: discovery.url, token: discovery.token };
-				const client = await SdkClient.connect(discovery.url, discovery.token, { ...ACP_SESSION_RECONNECT });
+				const client = await SdkClient.connect(discovery.url, discovery.token, {
+					...ACP_SESSION_RECONNECT,
+					acpParentEnrollment: true,
+				});
 				const adapter = new AcpSdkAdapter({ client });
 				adapter.onReconnectFailed(() => {
 					if (this.#broker === pending) this.#broker = undefined;
@@ -7307,11 +7310,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		mcpServers: SessionLifecycleMcpServer[],
 	): Promise<unknown> {
 		try {
-			return await (await this.#brokerAdapter()).lifecycle(
-				operation,
-				{ ...input, parentSurface: "acp" },
-				idempotencyKey,
-			);
+			return await (await this.#brokerAdapter()).lifecycle(operation, input, idempotencyKey);
 		} catch (error) {
 			throw acpMcpLaunchFailure(error, mcpServers);
 		}

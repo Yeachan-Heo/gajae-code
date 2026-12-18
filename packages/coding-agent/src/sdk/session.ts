@@ -270,6 +270,7 @@ import type { WorkspaceTree } from "../workspace-tree";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
 import {
 	credentialStoreFingerprint,
+	hostedChildToolAllowlist,
 	type InheritedContextGate,
 	type InheritedRuntimeAuth,
 	sealRuntimeAuth,
@@ -4668,13 +4669,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						? sealRuntimeAuth(await getSecureLocalAuthority(agentDir), runtimeAuth)
 						: undefined;
 					const inheritedLineage = options.inheritedContext?.context;
-					if (parentSurface === "hosted" && !inheritedLineage)
+					if (parentSurface === "hosted" && (!inheritedLineage || !options.inheritedContext?.installed))
 						throw new Error("Hosted child lineage is unavailable before parent enrollment.");
 					const rootSessionId = inheritedLineage?.rootSessionId ?? parentSessionId;
 					const depth = inheritedLineage?.depth ?? 0;
-					const activeToolNames = session
-						.getActiveToolNames()
-						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
+					const activeToolNames = hostedChildToolAllowlist(
+						session.getActiveToolNames(),
+						depth + 1,
+						Boolean(options.goalToolAllowedOps),
+					);
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
 						const tool = session.getToolByName(name);
@@ -4734,7 +4737,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
-				if (!runtimeAuthForParent()) {
+				// A hosted child receives sealed runtime credentials only when its
+				// authenticated inherited context is installed after construction. The
+				// Broker challenge re-runs this credential check once that install exists.
+				if (parentSurface !== "hosted" && !runtimeAuthForParent()) {
 					authStorage.assertPersistedCredentialContext(
 						model.provider,
 						credentialSessionId,

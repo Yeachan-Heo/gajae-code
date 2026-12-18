@@ -12,8 +12,10 @@ import * as mcpClient from "../src/runtime-mcp/client";
 import { computeMCPImplementationIdentity } from "../src/runtime-mcp/pool-key";
 import { MCPTool } from "../src/runtime-mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "../src/runtime-mcp/types";
+import { HOSTED_CHILDREN_MAX_DEPTH } from "../src/sdk/broker/spawn-authority";
 import {
 	credentialStoreFingerprint,
+	hostedChildToolAllowlist,
 	type InheritedContext,
 	type InheritedContextBinding,
 	InheritedContextGate,
@@ -56,6 +58,18 @@ function gate(enableMcpAutoload = true) {
 }
 
 describe("private inherited context", () => {
+	it("includes subsession in signed child tools only while the child may spawn within the root depth budget", () => {
+		const active = ["read", "write", "bash", "subsession", "goal"];
+		expect(hostedChildToolAllowlist(active, 1, false)).toEqual(["read", "write", "bash", "subsession", "goal"]);
+		expect(hostedChildToolAllowlist(active, 1, true)).toEqual(["read", "write", "bash", "subsession"]);
+		expect(hostedChildToolAllowlist(active, HOSTED_CHILDREN_MAX_DEPTH, false)).toEqual([
+			"read",
+			"write",
+			"bash",
+			"goal",
+		]);
+	});
+
 	it("rejects missing or malformed MCP policy before launch and installation", () => {
 		for (const enableMcpAutoload of [undefined, null, "false", 0]) {
 			expect(isInheritedLaunchBinding({ ...binding, enableMcpAutoload })).toBe(false);
