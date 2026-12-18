@@ -598,7 +598,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
-import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
+import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
 export { DefaultModelSelectionRecoveryError } from "./default-model-selection";
@@ -3591,6 +3591,8 @@ interface SendCustomMessageOptions {
 	expectedPromptHandle?: string;
 	triggerTurn?: boolean;
 	onQueuedOwner?: (owner: QueuedFollowUpOwner) => void;
+	/** Called when preflight abort withdraws the queued owner. */
+	onPreflightWithdrawn?: () => void;
 	/** Cancels queued delivery before the message is consumed. */
 	preflightSignal?: AbortSignal;
 	deliverAs?: "steer" | "followUp" | "nextTurn";
@@ -20681,6 +20683,7 @@ export class AgentSession {
 			if (preclaimedUserIntentEpoch !== undefined)
 				this.#deepInterviewPreclaimedCustomInputEpochs.set(message, preclaimedUserIntentEpoch);
 			let queuedOwner: QueuedFollowUpOwner | undefined;
+			let queuedOwnerWithdrawn = false;
 			try {
 				await this.sendCustomMessage(message, {
 					skillWait: options.skillWait,
@@ -20693,6 +20696,9 @@ export class AgentSession {
 					preflightSignal: options.preflightSignal,
 					onQueuedOwner: owner => {
 						queuedOwner = owner;
+					},
+					onPreflightWithdrawn: () => {
+						queuedOwnerWithdrawn = true;
 					},
 				});
 				options.promptPreflightGuard?.();
@@ -20710,7 +20716,7 @@ export class AgentSession {
 					);
 				options.promptPrelude?.onQueued?.();
 			} catch (error) {
-				if (queuedOwner) this.#throwQueuedSubmissionRefusal(error, queuedOwner.cancel());
+				if (queuedOwner) this.#throwQueuedSubmissionRefusal(error, queuedOwnerWithdrawn || queuedOwner.cancel());
 				throw error;
 			}
 			return;
@@ -21640,10 +21646,7 @@ export class AgentSession {
 	 */
 	#throwQueuedSubmissionRefusal(error: unknown, withdrawn: boolean): never {
 		if (withdrawn) throw error;
-		throw new Error(
-			"The session changed after this message was queued. Check the conversation before sending it again.",
-			{ cause: error },
-		);
+		throw new QueuedSubmissionUncertainError(error);
 	}
 
 	/**
@@ -22585,7 +22588,12 @@ export class AgentSession {
 					this.#releaseDeferredSdkFollowUps();
 					return true;
 				};
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, { cancel: cancelAdmittedSteer });
+				this.#bindPreflightAbortCancellation(
+					options?.preflightSignal,
+					{ cancel: cancelAdmittedSteer },
+					undefined,
+					options.onPreflightWithdrawn,
+				);
 				options.onQueuedOwner?.({ cancel: cancelAdmittedSteer });
 			} else {
 				if (target !== undefined) throw new AgentBusyError();
@@ -22621,7 +22629,12 @@ export class AgentSession {
 				);
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+				this.#bindPreflightAbortCancellation(
+					options?.preflightSignal,
+					queuedFollowUp,
+					undefined,
+					options.onPreflightWithdrawn,
+				);
 				options.onQueuedOwner?.(queuedFollowUp);
 				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
@@ -22665,7 +22678,12 @@ export class AgentSession {
 				},
 			);
 			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
-			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+			this.#bindPreflightAbortCancellation(
+				options?.preflightSignal,
+				queuedFollowUp,
+				undefined,
+				options?.onPreflightWithdrawn,
+			);
 			options?.onQueuedOwner?.(queuedFollowUp);
 			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 			this.#bindCustomDisplayEntry(appMessage, "followUp");

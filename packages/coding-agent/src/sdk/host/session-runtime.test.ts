@@ -8497,6 +8497,76 @@ test("SDK turn.steer preserves its expected run token and propagates a stale-run
 	}
 });
 
+test("SDK turn.steer settles an unwithdrawn refusal as uncertain and keeps a confirmed withdrawal rejected", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-turn-steer-uncertain-"));
+	const uncertainRef = "uncertain-steer-ref";
+	const withdrawnRef = "withdrawn-steer-ref";
+	const calls: Array<{ content: unknown; deliverAs?: string; expectedSdkRunToken?: string }> = [];
+	let harness: InvocationHarness | undefined;
+	try {
+		harness = await invocationHarness("steer-uncertain-settlement", cwd, {
+			sendUserMessage: async (content, options) => {
+				calls.push({
+					content,
+					deliverAs: options?.deliverAs,
+					expectedSdkRunToken: options?.expectedSdkRunToken,
+				});
+				if (content === "uncertain steer")
+					throw Object.assign(
+						new Error(
+							"The session changed after this message was queued. Check the conversation before sending it again.",
+						),
+						{ code: "delivery_uncertain" },
+					);
+				throw Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" });
+			},
+		});
+
+		const uncertain = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: uncertainRef,
+		});
+		expect(uncertain).toMatchObject({
+			ok: true,
+			result: {
+				accepted: false,
+				status: "uncertain",
+				clientRef: uncertainRef,
+				error: { code: "delivery_uncertain" },
+			},
+		});
+		expect(await harness.query("turn.steer_status", { clientRef: uncertainRef })).toMatchObject({
+			ok: true,
+			result: { status: "uncertain", error: { code: "delivery_uncertain" } },
+		});
+		const replay = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: uncertainRef,
+		});
+		expect(replay).toMatchObject({
+			ok: true,
+			result: { accepted: false, status: "uncertain", clientRef: uncertainRef },
+		});
+		expect(calls).toHaveLength(1);
+
+		const withdrawn = await harness.control("turn.steer", {
+			text: "withdrawn steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: withdrawnRef,
+		});
+		expect(withdrawn).toMatchObject({ ok: false, error: { code: "busy" } });
+		expect(await harness.query("turn.steer_status", { clientRef: withdrawnRef })).toMatchObject({
+			ok: true,
+			result: { status: "rejected" },
+		});
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 describe("post-acceptance invocation terminalization", () => {
 	test("completion fallback and a held lifecycle end publish one terminal boundary", async () => {
 		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-completion-lifecycle-race-"));
