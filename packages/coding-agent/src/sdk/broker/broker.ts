@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -1290,6 +1290,10 @@ const BROKER_TASK_ARTIFACT_OWNER_CLEANUP_FIELDS = [
 ] as const;
 
 export function normalizeBrokerInput(operation: string, input: Record<string, unknown>): InputNormalization {
+	if (input.parentSurface !== undefined)
+		return error("invalid_input", "parentSurface is broker-issued and cannot be selected by clients.");
+	if (input.acpParentCapability !== undefined)
+		return error("invalid_input", "acpParentCapability is broker-issued and cannot be selected by clients.");
 	if (operation === "session.revise") {
 		const request = brokerSessionRevisionRequest(input);
 		return isBrokerResponse(request) ? request : { input: { ...request } };
@@ -2165,6 +2169,7 @@ export class Broker {
 	readonly #parentSpawnPending = new WeakMap<BrokerConnectionIdentity, Map<string, Set<Promise<void>>>>();
 	readonly #parentTurns = new Map<string, Map<string, string>>();
 	readonly #parentTurnCancellations = new Map<string, Promise<BrokerResponse>>();
+	readonly #acpParentCapabilityKey = randomBytes(32);
 	discovery: BrokerDiscovery | null = null;
 	#lock: string;
 	#owner = randomBytes(12).toString("hex");
@@ -6031,6 +6036,28 @@ export class Broker {
 	status(): RedactedBrokerDiscovery | null {
 		return this.discovery ? redactBrokerDiscovery(this.discovery) : null;
 	}
+
+	/** Mint one unforgeable, broker-issued ACP parent-enrollment capability. */
+	issueAcpParentCapability(): string {
+		const nonce = randomBytes(24).toString("base64url");
+		return `${nonce}.${createHmac("sha256", this.#acpParentCapabilityKey)
+			.update(`acp-parent-enrollment-v1:${nonce}`)
+			.digest("base64url")}`;
+	}
+
+	#acceptsAcpParentCapability(value: unknown): boolean {
+		if (typeof value !== "string" || value.length > 128) return false;
+		const dot = value.indexOf(".");
+		if (dot !== 32 || dot !== value.lastIndexOf(".")) return false;
+		const nonce = value.slice(0, dot);
+		const presented = value.slice(dot + 1);
+		if (!/^[A-Za-z0-9_-]{32}$/.test(nonce) || !/^[A-Za-z0-9_-]{43}$/.test(presented)) return false;
+		const expected = createHmac("sha256", this.#acpParentCapabilityKey)
+			.update(`acp-parent-enrollment-v1:${nonce}`)
+			.digest();
+		const actual = Buffer.from(presented, "base64url");
+		return actual.length === expected.length && timingSafeEqual(actual, expected);
+	}
 	#fence(kind: BrokerFenceReason): void {
 		if (this.#publicationState === "stopping") return;
 		this.#publicationState = kind;
@@ -6867,6 +6894,18 @@ export class Broker {
 		connection?: BrokerConnectionIdentity,
 	): Promise<BrokerResponse> {
 		if (this.#stopping) return error("broker_restarting", "broker is stopping");
+		if (input.parentSurface !== undefined)
+			return error("invalid_input", "parentSurface is broker-issued and cannot be selected by clients.");
+		let acpParentLaunch = false;
+		if (Object.hasOwn(input, "acpParentCapability")) {
+			if (operation !== "session.create" && operation !== "session.fork" && operation !== "session.resume")
+				return error("invalid_input", "acpParentCapability is only accepted for lifecycle session launches.");
+			if (!this.#acceptsAcpParentCapability(input.acpParentCapability))
+				return error("not_owned", "ACP parent enrollment capability is invalid.");
+			const { acpParentCapability: _acpParentCapability, ...rest } = input;
+			input = rest;
+			acpParentLaunch = true;
+		}
 		if (operation === "subsession.enroll") {
 			if (
 				Object.keys(input).some(key => !["ownerSessionId", "epoch", "capability", "cwd"].includes(key)) ||
@@ -6951,6 +6990,7 @@ export class Broker {
 		const normalization = normalizeBrokerInput(operation, input);
 		if (isBrokerResponse(normalization)) return normalization;
 		input = normalization.input;
+		if (acpParentLaunch) input = { ...input, parentSurface: "acp" };
 		if (operation === "session.release_idle") {
 			if (
 				!closeTargetAuthority(input).endpointIncarnation ||

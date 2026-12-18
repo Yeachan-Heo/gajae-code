@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { HOSTED_CHILDREN_MAX_DEPTH } from "./broker/spawn-authority";
 import type { SdkFrame } from "./host/types";
 
 export type InheritedRuntimeAuth =
@@ -247,6 +248,22 @@ export function inheritedContextFrame(
 		context,
 		signature: signature(key, binding, context),
 	};
+}
+
+/**
+ * Signed tool allowlist for a hosted child at `childDepth`. A child may spawn
+ * only while its own children remain inside the Broker's root depth budget.
+ */
+export function hostedChildToolAllowlist(
+	activeToolNames: readonly string[],
+	childDepth: number,
+	omitGoal: boolean,
+): string[] {
+	const allowSubsession = childDepth < HOSTED_CHILDREN_MAX_DEPTH;
+	return activeToolNames.filter(name => {
+		if (name === "subsession") return allowSubsession;
+		return name !== "goal" || !omitGoal;
+	});
 }
 
 export function credentialStoreFingerprint(identity: string): string {

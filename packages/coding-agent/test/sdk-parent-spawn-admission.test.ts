@@ -12,13 +12,22 @@ import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
-import { HOSTED_CHILDREN_PER_ROOT, SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
+import {
+	HOSTED_CHILDREN_MAX_DEPTH,
+	HOSTED_CHILDREN_PER_ROOT,
+	SpawnAuthorityStore,
+} from "../src/sdk/broker/spawn-authority";
 import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
-import { credentialStoreFingerprint, type InheritedContext, InheritedContextGate } from "../src/sdk/inherited-context";
+import {
+	credentialStoreFingerprint,
+	hostedChildToolAllowlist,
+	type InheritedContext,
+	InheritedContextGate,
+} from "../src/sdk/inherited-context";
 import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
@@ -27,6 +36,7 @@ import { createSubsessionService } from "../src/sdk/subsession-bootstrap";
 import { isSpawnRelationV1, type SpawnRelationV1 } from "../src/sdk/subsession-relation";
 import { SubsessionService } from "../src/sdk/subsession-service";
 import { SessionManager } from "../src/session/session-manager";
+import { SubsessionTool } from "../src/tools/subsession";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
@@ -763,6 +773,50 @@ describe("connection-owned parent spawn admission", () => {
 		} finally {
 			release.resolve();
 			f.setCloseReleases(true);
+			await service.dispose();
+			await f.dispose();
+		}
+	});
+
+	it("routes a hosted child's allowlisted subsession tool to Broker admission and stops at the root depth budget", async () => {
+		const f = await fixture("supported", true);
+		const active = ["read", "write", "bash", "subsession", "goal"];
+		const denied = hostedChildToolAllowlist(active, HOSTED_CHILDREN_MAX_DEPTH, false);
+		f.context.rootSessionId = "parent-session";
+		f.context.depth = 0;
+		f.context.tools = hostedChildToolAllowlist(active, 1, false);
+		const service = new SubsessionService(
+			new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd),
+			f.parentConnection,
+			{ allowPersistedChildren: true },
+		);
+		const tool = new SubsessionTool(() => service);
+		try {
+			const receipt = await service.spawn({ requestKey: "hosted-child", prompt: "start" });
+			expect(receipt.hostState).toBe("open");
+			expect((f.frame as { context?: InheritedContext } | undefined)?.context).toMatchObject({
+				depth: 1,
+				tools: f.context.tools,
+			});
+			expect(() => f.gate.assertTool("subsession")).not.toThrow();
+
+			f.context.depth = 1;
+			f.context.tools = denied;
+			const nested = await tool.execute("hosted-grandchild", { action: "spawn", prompt: "grandchild" });
+			expect(nested.isError).not.toBe(true);
+			expect(f.counts.launches).toBe(2);
+			expect((f.frame as { context?: InheritedContext } | undefined)?.context).toMatchObject({
+				depth: 2,
+				tools: denied,
+			});
+			expect(() => f.gate.assertTool("subsession")).toThrow("inherited parent restrictions");
+
+			f.context.depth = HOSTED_CHILDREN_MAX_DEPTH;
+			const refused = await tool.execute("hosted-depth-limit", { action: "spawn", prompt: "too deep" });
+			expect(refused.isError).toBe(true);
+			expect(refused.details?.error).toMatchObject({ code: "capacity" });
+			expect(f.counts.launches).toBe(2);
+		} finally {
 			await service.dispose();
 			await f.dispose();
 		}
