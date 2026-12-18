@@ -60,6 +60,7 @@ import {
 	isFsError,
 	isRecord,
 	logger,
+	normalizePathForComparison,
 	parseJsonlLenient,
 	pathIsWithin,
 	postmortem,
@@ -25549,6 +25550,7 @@ export class SessionManager {
 		cwd: string,
 		managedAgentDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
+		extraResumeCwds: readonly string[] = [],
 	): Promise<SessionInfo[]> {
 		if (!(storage instanceof FileSessionStorage)) return [];
 		const sessionsRoot = getSessionsDir(managedAgentDir);
@@ -25564,7 +25566,29 @@ export class SessionManager {
 			listing.owned.filter(candidate => !isStagedSessionPath(candidate.path)).map(candidate => candidate.path),
 			storage,
 		);
-		return mergeSessionInventories(managed, await collectProjectSessions(cwd, storage));
+		const inventories: SessionInfo[][] = [managed, await collectProjectSessions(cwd, storage)];
+		const seenCwds = new Set([normalizePathForComparison(cwd)]);
+		for (const extraCwd of extraResumeCwds) {
+			const normalizedExtra = normalizePathForComparison(extraCwd);
+			if (seenCwds.has(normalizedExtra)) continue;
+			seenCwds.add(normalizedExtra);
+			const extraResolved = resolveManagedScope({
+				cwd: extraCwd,
+				agentDir: managedAgentDir ?? path.resolve(sessionsRoot, ".."),
+				sessionsRoot,
+			});
+			if (extraResolved.kind !== "resolved") continue;
+			const extraListing = listManagedCandidates(extraResolved.scope);
+			if (extraListing.kind !== "complete") continue;
+			const extraManaged = await collectSessionsFromFiles(
+				extraListing.owned
+					.filter(candidate => !isStagedSessionPath(candidate.path))
+					.map(candidate => candidate.path),
+				storage,
+			);
+			inventories.push(extraManaged);
+		}
+		return mergeSessionInventories(...inventories);
 	}
 
 	/**
@@ -26701,6 +26725,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
 		explicitProfileAgentDir?: string,
+		legacyCwds: readonly string[] = [],
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);
@@ -26747,16 +26772,31 @@ export class SessionManager {
 		// Per candidate, in today's order (design §1 row 4): enforce refuses a held candidate inside its
 		// open, before any write. A held candidate that would have been chosen ends the search with that
 		// refusal, for the caller to start fresh or refuse; one that is not continuable is skipped.
-		const openSelectedStrictly = async (selectedPath: string): Promise<SessionManager | undefined> => {
+		const destinationForManagedCandidate = (candidateCwd: string | undefined): SessionDestination => {
+			if (destination.kind !== "managed" || !candidateCwd) return destination;
+			if (
+				!legacyCwds.some(legacy => normalizePathForComparison(legacy) === normalizePathForComparison(candidateCwd))
+			) {
+				return destination;
+			}
+			return managedDestination(candidateCwd, storage, destination.securityContext.profileAgentDir);
+		};
+		const openSelectedStrictly = async (
+			selectedPath: string,
+			targetDestination: SessionDestination = destination,
+		): Promise<SessionManager | undefined> => {
 			try {
-				return await openCandidate(selectedPath);
+				return await openCandidate(selectedPath, targetDestination);
 			} catch (error) {
 				if (error instanceof SessionHeldError && !(await heldCandidateWouldBeChosen(selectedPath)))
 					return undefined;
 				throw error;
 			}
 		};
-		const openCandidate = async (selectedPath: string): Promise<SessionManager | undefined> => {
+		const openCandidate = async (
+			selectedPath: string,
+			targetDestination: SessionDestination = destination,
+		): Promise<SessionManager | undefined> => {
 			let selectedSize: number | undefined;
 			try {
 				selectedSize = storage.statSync(selectedPath).size;
@@ -26765,17 +26805,17 @@ export class SessionManager {
 			}
 			let openPath = selectedPath;
 			if (
-				destination.kind === "managed" &&
+				targetDestination.kind === "managed" &&
 				storage instanceof FileSessionStorage &&
 				selectedSize !== undefined &&
 				selectedSize > eagerHydrationMaxBytes() &&
-				path.dirname(path.resolve(selectedPath)) !== path.resolve(destination.directory) &&
-				pathIsWithin(path.resolve(destination.securityContext.sessionsRoot), path.resolve(selectedPath))
+				path.dirname(path.resolve(selectedPath)) !== path.resolve(targetDestination.directory) &&
+				pathIsWithin(path.resolve(targetDestination.securityContext.sessionsRoot), path.resolve(selectedPath))
 			) {
 				openPath = await SessionManager.prepareManagedCandidateForWrite(
 					selectedPath,
 					migrationPolicy,
-					destination,
+					targetDestination,
 					undefined,
 					{ ownership: owner },
 				);
@@ -26783,7 +26823,7 @@ export class SessionManager {
 			if (boundedCandidate(selectedSize)) {
 				const manager = await SessionManager.open(
 					openPath,
-					destination,
+					targetDestination,
 					storage,
 					migrationPolicy,
 					sessionMemoryMode,
@@ -26811,7 +26851,7 @@ export class SessionManager {
 			}
 			const opened = await SessionManager.openExistingStrict(
 				inspected.identity,
-				destination,
+				targetDestination,
 				storage,
 				migrationPolicy,
 				sessionMemoryMode,
@@ -26826,7 +26866,8 @@ export class SessionManager {
 			return opened.manager;
 		};
 		// Legacy paths are candidates only: the managed scan validates each transcript
-		// header cwd before it can affect default resume authority.
+		// header cwd before it can affect default resume authority. Legacy auto-chdir
+		// workspace scopes are included so prior /tmp sessions stay discoverable.
 		const managedCandidates =
 			destination.kind === "explicit"
 				? []
@@ -26834,6 +26875,7 @@ export class SessionManager {
 						cwd,
 						destination.securityContext.agentDir,
 						storage,
+						legacyCwds,
 					);
 
 		const terminalSession = await readTerminalBreadcrumb(cwd, {
@@ -26852,11 +26894,17 @@ export class SessionManager {
 			return pathIsWithin(canonicalRoot, canonicalSessionPath);
 		})();
 		if (terminalSession && terminalSessionIsInExplicitRoot) {
-			const opened = await openSelectedStrictly(terminalSession);
+			const terminalCandidate = managedCandidates.find(
+				candidate => path.resolve(candidate.path) === path.resolve(terminalSession),
+			);
+			const opened = await openSelectedStrictly(
+				terminalSession,
+				destinationForManagedCandidate(terminalCandidate?.cwd),
+			);
 			if (opened) return opened;
 		}
 		for (const candidate of managedCandidates) {
-			const opened = await openSelectedStrictly(candidate.path);
+			const opened = await openSelectedStrictly(candidate.path, destinationForManagedCandidate(candidate.cwd));
 			if (opened) return opened;
 		}
 		const mostRecent = await findMostRecentSession(dir, storage);

@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolveAutoChdirWorkspace } from "../../src/cli/auto-chdir-workspace";
+import {
+	resolveAutoChdirWorkspace,
+	resolveLegacyAutoChdirResumeCwds,
+	resolveLegacyAutoChdirWorkspace,
+} from "../../src/cli/auto-chdir-workspace";
 
 async function withSandbox<T>(fn: (sandbox: string) => Promise<T>): Promise<T> {
 	const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-auto-chdir-"));
@@ -64,6 +68,21 @@ describe("resolveAutoChdirWorkspace", () => {
 			} finally {
 				tmpdir.mockRestore();
 			}
+		});
+	});
+
+	it("identifies the former default workspace and includes it only for the private workspace", async () => {
+		await withSandbox(async sandbox => {
+			const home = path.join(sandbox, "home");
+			const homeTmp = path.join(home, "tmp");
+			const workspace = path.join(home, ".gjc", "workspace");
+			await fs.mkdir(homeTmp, { recursive: true });
+			await fs.mkdir(workspace, { recursive: true });
+
+			expect(await resolveLegacyAutoChdirWorkspace(home)).toBe(homeTmp);
+			expect(await resolveLegacyAutoChdirResumeCwds(home, workspace)).toEqual([homeTmp]);
+			expect(await resolveLegacyAutoChdirResumeCwds(home, homeTmp)).toEqual([]);
+			expect(await resolveLegacyAutoChdirResumeCwds(home, path.join(sandbox, "project"))).toEqual([]);
 		});
 	});
 });

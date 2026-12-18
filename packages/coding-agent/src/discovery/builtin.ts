@@ -5,7 +5,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger, parseFrontmatter, tryParseJson } from "@gajae-code/utils";
+import { logger, normalizePathForComparison, parseFrontmatter, tryParseJson } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
@@ -78,11 +78,12 @@ async function readBuiltinFile(ctx: LoadContext, filePath: string, scope: ReadSc
 
 function getProjectStopDirectory(ctx: LoadContext): string | undefined {
 	if (ctx.repoRoot) return ctx.repoRoot;
-	const homeRelative = path.relative(ctx.home, ctx.cwd);
+	const normalizedHome = normalizePathForComparison(ctx.home);
+	const homeRelative = path.relative(normalizedHome, normalizePathForComparison(ctx.cwd));
 	const cwdIsWithinHome =
 		homeRelative === "" ||
 		(homeRelative !== ".." && !homeRelative.startsWith(`..${path.sep}`) && !path.isAbsolute(homeRelative));
-	return ctx.isolatedHome || cwdIsWithinHome ? ctx.home : undefined;
+	return ctx.isolatedHome || cwdIsWithinHome ? normalizedHome : undefined;
 }
 
 function getProjectConfigDirs(): string[] {
@@ -351,8 +352,9 @@ registerProvider<SystemPrompt>(systemPromptCapability.id, {
 // Skills
 async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	// Walk up from cwd finding .gjc/skills/ in ancestors (closest first)
+	const normalizedHome = normalizePathForComparison(ctx.home);
 	const ancestors = getAncestorDirs(ctx.cwd, getProjectStopDirectory(ctx)).filter(
-		({ dir }) => path.resolve(dir) !== path.resolve(ctx.home),
+		({ dir }) => normalizePathForComparison(dir) !== normalizedHome,
 	);
 	const projectScans = ancestors.flatMap(({ dir }) =>
 		getProjectConfigDirs().map(projectConfigDir =>

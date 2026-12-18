@@ -25,7 +25,7 @@ import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
-import { resolveAutoChdirWorkspace } from "./cli/auto-chdir-workspace";
+import { resolveAutoChdirWorkspace, resolveLegacyAutoChdirResumeCwds } from "./cli/auto-chdir-workspace";
 import { processFileArguments } from "./cli/file-processor";
 import { fetchGithubChannelRelease } from "./cli/github-release";
 import { buildInitialMessage } from "./cli/initial-message";
@@ -952,6 +952,7 @@ type ListManagedForResumePickerReadOnly = (
 	cwd: string,
 	managedAgentDir?: string,
 	storage?: undefined,
+	extraResumeCwds?: readonly string[],
 ) => Promise<SessionInfo[]>;
 
 type ResolveManagedAgentDirForScope = (cwd: string) => string;
@@ -1714,6 +1715,7 @@ export async function createSessionManager(
 	// Enforce ends `continueRecent`'s search at a held session it would continue (design §1 row 4):
 	// gjc then starts fresh with a notice, except `-p --continue`, which asked for that session and
 	// refuses (row 10).
+	const legacyResumeCwds = parsed.sessionDir ? [] : await resolveLegacyAutoChdirResumeCwds(os.homedir(), cwd);
 	const continueOrStartFresh = async (refuseWhenHeld: boolean): Promise<SessionManager> => {
 		try {
 			return await SessionManager.continueRecent(
@@ -1724,6 +1726,7 @@ export async function createSessionManager(
 				sessionMemoryMode,
 				ownership,
 				activeSettings.getAgentDir(),
+				legacyResumeCwds,
 			);
 		} catch (error) {
 			if (!(error instanceof SessionHeldError) || refuseWhenHeld) throw error;
@@ -2346,6 +2349,9 @@ export async function runRootCommand(
 		await logger.time("maybeAutoChdir", maybeAutoChdir, parsedArgs);
 		autoChdirApplied = true;
 		const resumeCwd = getProjectDir();
+		const legacyResumeCwds = parsedArgs.sessionDir
+			? []
+			: await resolveLegacyAutoChdirResumeCwds(os.homedir(), resumeCwd);
 		const managedAgentDir = parsedArgs.sessionDir
 			? undefined
 			: (deps.resolveManagedAgentDirForScope ?? resolveManagedAgentDirForScope)(resumeCwd);
@@ -2357,6 +2363,8 @@ export async function runRootCommand(
 			: await (deps.listManagedForResumePickerReadOnly ?? SessionManager.listManagedForResumePickerReadOnly)(
 					resumeCwd,
 					managedAgentDir,
+					undefined,
+					legacyResumeCwds,
 				);
 		if (sessions.length === 0) {
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);
@@ -2390,8 +2398,21 @@ export async function runRootCommand(
 		}
 		// Continue here's claim (design §13 L1) covers the open below until the open's own claim lands.
 		const handoverAdmission = selection.kind === "selected" ? selection.admission : undefined;
+		const selectedSession =
+			selection.kind === "selected"
+				? sessions.find(session => path.resolve(session.path) === path.resolve(selection.path))
+				: undefined;
+		const selectedLegacyCwd =
+			selection.kind === "selected" &&
+			selectedSession?.cwd &&
+			legacyResumeCwds.some(
+				legacy => normalizePathForComparison(legacy) === normalizePathForComparison(selectedSession.cwd!),
+			)
+				? selectedSession.cwd
+				: undefined;
+		const destinationCwd = selection.kind === "fork" ? resumeCwd : (selectedLegacyCwd ?? resumeCwd);
 		// Released in the `finally` below once loaded; a failed load must release it here.
-		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)({ cwd: resumeCwd }).catch(
+		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)({ cwd: destinationCwd }).catch(
 			(error: unknown) => {
 				handoverAdmission?.release();
 				throw error;
@@ -2403,7 +2424,7 @@ export async function runRootCommand(
 			let opened: StrictSessionOpenResult;
 			const destination = parsedArgs.sessionDir
 				? SessionManager.explicitDestination(parsedArgs.sessionDir)
-				: SessionManager.managedDestination(resumeCwd, scopedSettings.getAgentDir());
+				: SessionManager.managedDestination(destinationCwd, scopedSettings.getAgentDir());
 			// Opened before Settings.init, so the mode comes from the scoped settings.
 			const ownership = {
 				surface: "terminal" as const,
