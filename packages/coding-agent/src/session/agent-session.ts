@@ -3346,6 +3346,7 @@ export interface AgentSessionProfileInstalledOverrideState {
 	configuredAgentModelOverrides: ReadonlySet<string>;
 	configuredDefaultChain?: readonly string[];
 	preProfileModel: Model | undefined;
+	projectSourcedActivation?: boolean;
 }
 
 export interface PreparedProfileModelSelection {
@@ -3680,6 +3681,7 @@ export class AgentSession {
 	#thinkingLevel: ThinkingLevel | undefined;
 	#activeModelProfile: string | undefined;
 	#activatedModelProfile: string | undefined;
+	#activatedModelProfileProjectSourced = false;
 	#unavailableModelProfile: string | undefined;
 	#sessionAgentModelSelections: Record<string, string> = {};
 	#sessionAgentModelSelectionOwner:
@@ -25968,13 +25970,14 @@ export class AgentSession {
 	}
 
 	/** History may restore the identity without proving this process activated the profile. */
-	setActiveModelProfile(name: string | undefined, activatedByThisProcess = false): void {
+	setActiveModelProfile(name: string | undefined, activatedByThisProcess = false, projectSourced = false): void {
 		if (name !== this.#activeModelProfile) {
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
+		this.#activatedModelProfileProjectSourced = activatedByThisProcess && projectSourced;
 		if (name !== undefined) {
 			this.#unavailableModelProfile = undefined;
 		}
@@ -25993,6 +25996,21 @@ export class AgentSession {
 	/** A restored profile identity is not eligible for role-only materialization until activation succeeds. */
 	getActivatedModelProfile(): string | undefined {
 		return this.#activatedModelProfile === this.#activeModelProfile ? this.#activeModelProfile : undefined;
+	}
+
+	/**
+	 * Activated profile authorized to publish role bindings into durable global
+	 * config. A project-sourced startup default stays session-scoped unless the
+	 * same profile is already the durable global default.
+	 */
+	getMaterializableModelProfile(): string | undefined {
+		const activated = this.getActivatedModelProfile();
+		if (activated === undefined) return undefined;
+		if (!this.#activatedModelProfileProjectSourced) return activated;
+		const durableProfile = this.settings.getGlobal("modelProfile.default");
+		return durableProfile !== undefined && this.#modelProfileNamesMatch(durableProfile, activated)
+			? activated
+			: undefined;
 	}
 
 	setUnavailableModelProfile(name: string | undefined): void {
@@ -26925,6 +26943,7 @@ export class AgentSession {
 				? [...this.#activeProfileConfiguredDefaultChain]
 				: undefined,
 			preProfileModel: this.#preProfileModel,
+			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
 		};
 	}
 
@@ -26940,6 +26959,8 @@ export class AgentSession {
 			? [...state.configuredDefaultChain]
 			: undefined;
 		this.#preProfileModel = state.preProfileModel;
+		this.#activatedModelProfileProjectSourced =
+			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
 	}
 
 	/** Drop the recorded profile-installed override keys after materialization. */
@@ -27023,10 +27044,9 @@ export class AgentSession {
 		current?: Readonly<Record<string, unknown>>,
 	) {
 		const selector = selectorOverride ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
-		const activatedProfile = this.getActivatedModelProfile();
 		const durableProfile = this.settings.getGlobal("modelProfile.default");
 		if (
-			activatedProfile !== undefined ||
+			this.getMaterializableModelProfile() !== undefined ||
 			(durableProfile !== undefined && this.#modelProfileNamesMatch(durableProfile, this.getActiveModelProfile()))
 		) {
 			return getModelProfileAssignmentMaterializationPatches({

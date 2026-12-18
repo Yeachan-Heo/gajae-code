@@ -16,6 +16,7 @@ import {
 } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { applyStartupModelProfiles } from "../src/main";
 import { CommandController } from "../src/modes/controllers/command-controller";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { setThemeInstance } from "../src/modes/theme/theme";
@@ -487,6 +488,82 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
 		expect(f.settings.getOverride("modelRoles")?.image).toBe(fallbackSelector);
 		expect(f.settings.get("modelRoles")?.image).toBe(fallbackSelector);
+	});
+
+	it("preserves unrelated runtime role overrides on role-only materialization", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		f.settings.override("task.agentModelOverrides", {
+			...(f.settings.getOverride("task.agentModelOverrides") ?? {}),
+			critic: selectedSelector,
+		});
+
+		expect(
+			await materializeActiveModelProfileAssignments({
+				session: f.session,
+				settings: f.settings,
+				assignments: new Map([["executor", selectedSelector]]),
+			}),
+		).toBe(true);
+
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
+		expect(f.settings.getOverride("task.agentModelOverrides")?.critic).toBe(selectedSelector);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBeUndefined();
+		expect(f.settings.get("task.agentModelOverrides")).toEqual({
+			executor: selectedSelector,
+			critic: selectedSelector,
+		});
+	});
+
+	it("does not materialize a project-sourced default profile into global config", async () => {
+		const f = await fixture({
+			projectSettings: { modelProfile: { default: profileName } },
+		});
+		await applyStartupModelProfiles({
+			session: f.session,
+			settings: f.settings,
+			modelRegistry: f.registry,
+			parsedArgs: {},
+			preferCachedDefaultProfile: true,
+		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
+		expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+	});
+
+	it("does not let a project-sourced default profile authorize role-only materialization", async () => {
+		const f = await fixture({
+			projectSettings: { modelProfile: { default: profileName } },
+		});
+		await applyStartupModelProfiles({
+			session: f.session,
+			settings: f.settings,
+			modelRegistry: f.registry,
+			parsedArgs: {},
+			preferCachedDefaultProfile: true,
+		});
+
+		expect(
+			await materializeActiveModelProfileAssignments({
+				session: f.session,
+				settings: f.settings,
+				assignments: new Map([["executor", selectedSelector]]),
+			}),
+		).toBe(false);
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 	});
 
 	it("keeps a concurrent role-only update committed while default selection is staging", async () => {
