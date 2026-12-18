@@ -68,15 +68,16 @@ describe("preset catalog model entries", () => {
 		}
 	});
 
-	test("bundles GPT-6.3 Astra only on verified base-model routes with low through max effort", () => {
-		for (const [provider, id] of [
-			["openai", "gpt-6.3-astra"],
-			["openai-codex", "gpt-6.3-astra"],
-			["opencode-zen", "gpt-6.3-astra"],
-			["openrouter", "openai/gpt-6.3-astra"],
-			["kilo", "openai/gpt-6.3-astra"],
-			["vercel-ai-gateway", "openai/gpt-6.3-astra"],
-			["cloudflare-ai-gateway", "openai/gpt-6.3-astra"],
+	test("bundles GPT-6.3 Astra only on verified base-model routes with low through max and first-party persistent support", () => {
+		const baseEfforts = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+		for (const [provider, id, supportsPersistent] of [
+			["openai", "gpt-6.3-astra", true],
+			["openai-codex", "gpt-6.3-astra", true],
+			["opencode-zen", "gpt-6.3-astra", false],
+			["openrouter", "openai/gpt-6.3-astra", false],
+			["kilo", "openai/gpt-6.3-astra", false],
+			["vercel-ai-gateway", "openai/gpt-6.3-astra", false],
+			["cloudflare-ai-gateway", "openai/gpt-6.3-astra", false],
 		] as const) {
 			const model = getBundledModel(provider, id);
 			expect(model).toMatchObject({
@@ -85,7 +86,9 @@ describe("preset catalog model entries", () => {
 				contextWindow: 1_050_000,
 				maxTokens: 128_000,
 			});
-			expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+			expect(getSupportedEfforts(model)).toEqual(
+				supportsPersistent ? [...baseEfforts, Effort.Persistent] : baseEfforts,
+			);
 			expect(model.compat).not.toHaveProperty("supportsUltrafastTier", true);
 		}
 		for (const models of Object.values(modelsJson)) {
