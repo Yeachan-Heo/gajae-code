@@ -468,6 +468,21 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion(`eval "HOME=/home/agent"; rm -rf "$HOME"`, scratch).block).toBe(true);
 	});
 
+	it("propagates prefixed eval state changes to later commands", () => {
+		const scratch = { ...options, env: { HOME: "/tmp/scratch" } };
+		expect(checkRecursiveDeletion(`FOO=1 eval 'HOME=/home/agent'; rm -rf "$HOME"`, scratch).block).toBe(true);
+		expect(
+			checkRecursiveDeletion(`FOO=1 eval 'HOME=$(getent passwd "$USER" | cut -d: -f6)'; rm -rf "$HOME"`, scratch)
+				.block,
+		).toBe(true);
+		// Prefix-only assignments stay scoped; the eval still persists a changed HOME.
+		expect(checkRecursiveDeletion(`FOO=1 eval 'HOME=/tmp/scratch'; rm -rf "$HOME"`, scratch).block).toBe(false);
+		// A skipped branch that would change HOME must not leave a stale safe value.
+		expect(
+			checkRecursiveDeletion(`if false; then FOO=1 eval 'HOME=/home/agent'; fi; rm -rf "$HOME"`, scratch).block,
+		).toBe(true);
+	});
+
 	it.each(['CDPATH="$HOME" cd', 'CDPATH="$HOME"; cd'])("tracks shell search paths for %s", cd => {
 		expect(checkRecursiveDeletion(`${cd} -- work && rm -rf repo`, options).block).toBe(true);
 	});
@@ -956,6 +971,52 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", noPath).block).toBe(true);
 	});
 
+	it("mirrors Brush PATHEXT order when selecting the Windows runtime executable", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\Program Files\\Git\\bin\\bash.exe",
+			posixMounts: parseWindowsPosixMounts(["C:/Users /cygdrive/c ntfs binary,posix=0,user 0 0"]),
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			sessionRoot: "C:/work/repo",
+			env: {
+				HOME: "C:/Users/Alice",
+				PATH: "C:\\cygwin64\\bin;C:\\Program Files\\Git\\usr\\bin",
+			},
+		};
+		const probe = (files: readonly string[]) => (target: string) => {
+			const normalized = path.win32.normalize(target).toLowerCase();
+			const found = files.some(file => path.win32.normalize(file).toLowerCase() === normalized);
+			return found ? ("file" as const) : ("missing" as const);
+		};
+		// Brush checks .com before .exe in the earlier PATH directory, so a later
+		// rm.exe must not be used to validate the shell's POSIX mount mapping.
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/build-output", {
+				...windows,
+				windowsPathKind: probe(["C:\\cygwin64\\bin\\rm.com", "C:\\Program Files\\Git\\usr\\bin\\rm.exe"]),
+			}).block,
+		).toBe(true);
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/build-output", {
+				...windows,
+				env: {
+					...windows.env,
+					PATH: "C:\\Program Files\\Git\\usr\\bin;C:\\cygwin64\\bin",
+				},
+				windowsPathKind: probe(["C:\\Program Files\\Git\\usr\\bin\\rm.com", "C:\\cygwin64\\bin\\rm.exe"]),
+			}).block,
+		).toBe(false);
+		// A first selected executable whose runtime root cannot be established fails closed.
+		expect(
+			checkRecursiveDeletion("rm -rf /tmp/build-output", {
+				...windows,
+				env: { ...windows.env, PATH: "C:\\bin;C:\\Program Files\\Git\\usr\\bin" },
+				windowsPathKind: probe(["C:\\bin\\rm.com", "C:\\Program Files\\Git\\usr\\bin\\rm.exe"]),
+			}).block,
+		).toBe(true);
+	});
+
 	it("resolves earlier relative Windows PATH entries in search order", () => {
 		const windows = {
 			platform: "win32" as const,
@@ -1161,6 +1222,35 @@ describe("recursive deletion preflight (parser only)", () => {
 		);
 	});
 
+	it.skipIf(process.platform !== "linux")(
+		"fails closed when find traversal cannot resolve an inaccessible symlink",
+		async () => {
+			const root1 = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-inaccessible-session-"));
+			const root2 = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-inaccessible-alias-"));
+			const aliasDir = path.join(root2, "sub", "aliases");
+			try {
+				const protectedHome = path.join(root1, "home", "agent");
+				const sessionRoot = path.join(protectedHome, "work", "repo");
+				await fs.promises.mkdir(sessionRoot, { recursive: true });
+				await fs.promises.mkdir(aliasDir, { recursive: true });
+				await fs.promises.symlink(sessionRoot, path.join(aliasDir, "link"));
+				await fs.promises.chmod(aliasDir, 0o000);
+				const local = {
+					home: protectedHome,
+					cwd: sessionRoot,
+					sessionRoot,
+					env: { HOME: protectedHome },
+				};
+				const operand = `${aliasDir}/link/../..`;
+				expect(checkRecursiveDeletion(`sudo find ${operand} -delete`, local).block).toBe(true);
+			} finally {
+				await fs.promises.chmod(aliasDir, 0o755).catch(() => {});
+				await fs.promises.rm(root1, { recursive: true, force: true });
+				await fs.promises.rm(root2, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it.skipIf(process.platform === "win32")("follows symlink parents forced by a trailing dot", async () => {
 		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-dot-"));
 		try {
@@ -1203,6 +1293,31 @@ describe("recursive deletion preflight (parser only)", () => {
 			await fs.promises.rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"resolves command-local PATH executable symlinks before dispatch",
+		async () => {
+			const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-path-alias-"));
+			try {
+				const rm = ["/bin/rm", "/usr/bin/rm"].find(candidate => fs.existsSync(candidate));
+				if (!rm) return;
+				const realHome = path.join(root, "home");
+				const deleteBin = path.join(root, "delete-bin");
+				await fs.promises.mkdir(realHome);
+				await fs.promises.mkdir(deleteBin);
+				await fs.promises.symlink(rm, path.join(deleteBin, "fake"));
+				const local = { home: realHome, cwd: root, env: { HOME: realHome, PATH: "/usr/bin:/bin" } };
+				expect(checkRecursiveDeletion(`PATH=${deleteBin} fake -rf "$HOME"`, local).block).toBe(true);
+				expect(checkRecursiveDeletion(`echo "$HOME" | PATH=${deleteBin} xargs fake -rf`, local).block).toBe(true);
+				expect(
+					checkRecursiveDeletion(`PATH=${deleteBin} find /tmp -maxdepth 0 -exec fake -rf "$HOME" \\;`, local)
+						.block,
+				).toBe(true);
+			} finally {
+				await fs.promises.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it.skipIf(process.platform === "win32")("treats BusyBox applet symlinks as the invoked applet", async () => {
 		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-busybox-"));

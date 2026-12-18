@@ -22,6 +22,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 
+export type WindowsPathKind = "file" | "directory" | "other" | "missing" | "unknown";
+
 export interface RecursiveDeleteGuardOptions {
 	/** Configured execution shell. Omitted for the default shell grammar. */
 	shell?: string;
@@ -53,6 +55,8 @@ export interface RecursiveDeleteGuardOptions {
 	accountIdentity?: string;
 	/** Preloaded mount points for Linux find traversal checks. Defaults to reading /proc/self/mountinfo. */
 	linuxMountPoints?: string[];
+	/** Probe used for Windows executable lookup. Defaults to the filesystem on Windows hosts. */
+	windowsPathKind?: (target: string) => WindowsPathKind;
 }
 
 export interface RecursiveDeleteGuardResult {
@@ -157,6 +161,7 @@ interface Context {
 	realpath: boolean;
 	directoryId?: (target: string) => string | undefined;
 	linuxMountPoints?: string[];
+	windowsPathKind?: (target: string) => WindowsPathKind;
 	/** Shared even across subshells: they can change the same filesystem. */
 	linksMayChange: boolean;
 	unmodeledScope?: string;
@@ -168,6 +173,70 @@ const UNKNOWN = "\uE000";
 const MAX_DEPTH = 8;
 const MAX_EXPANSIONS = 64;
 const SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash", "mksh"]);
+const SHELL_BUILTINS = new Set([
+	".",
+	":",
+	"[",
+	"alias",
+	"bg",
+	"bind",
+	"break",
+	"builtin",
+	"caller",
+	"cd",
+	"command",
+	"compgen",
+	"complete",
+	"compopt",
+	"continue",
+	"coproc",
+	"declare",
+	"dirs",
+	"disown",
+	"echo",
+	"enable",
+	"eval",
+	"exec",
+	"exit",
+	"export",
+	"false",
+	"fc",
+	"fg",
+	"getopts",
+	"hash",
+	"help",
+	"history",
+	"jobs",
+	"kill",
+	"let",
+	"local",
+	"logout",
+	"mapfile",
+	"popd",
+	"printf",
+	"pushd",
+	"pwd",
+	"read",
+	"readarray",
+	"readonly",
+	"return",
+	"set",
+	"shift",
+	"shopt",
+	"source",
+	"suspend",
+	"test",
+	"times",
+	"trap",
+	"true",
+	"type",
+	"typeset",
+	"ulimit",
+	"umask",
+	"unalias",
+	"unset",
+	"wait",
+]);
 const KEYWORDS = new Set(["{", "!", "if", "then", "else", "elif", "do", "while", "until", "coproc"]);
 const WRAPPERS = new Set([
 	"sudo",
@@ -1587,12 +1656,75 @@ function pathVariableValue(state: State): { known: boolean; text?: string } {
 	return { known: false };
 }
 
-function windowsExecutableNames(program: string): string[] {
-	const lower = program.toLowerCase();
-	const names = new Set([program, lower]);
-	if (lower.endsWith(".exe")) names.add(lower.slice(0, -4));
-	else names.add(`${lower}.exe`);
-	return [...names];
+const DEFAULT_WINDOWS_PATHEXT = [".com", ".exe", ".bat", ".cmd"];
+
+/** Mirror Brush's cached PATHEXT list, which reads the host process environment. */
+function windowsPathExtensions(): string[] {
+	const value = process.env.PATHEXT;
+	if (value === undefined) return DEFAULT_WINDOWS_PATHEXT;
+	const extensions = value
+		.split(";")
+		.map(entry => entry.trim())
+		.filter(entry => entry !== "")
+		.map(entry => (entry.startsWith(".") ? entry : `.${entry}`).toLowerCase());
+	return extensions.length > 0 ? extensions : DEFAULT_WINDOWS_PATHEXT;
+}
+
+function windowsExecutableExtensionIndex(file: string, extensions: readonly string[]): number | undefined {
+	const base = path.win32.basename(file);
+	const dot = base.lastIndexOf(".");
+	if (dot <= 0) return undefined;
+	const ext = base.slice(dot + 1).toLowerCase();
+	return extensions.findIndex(entry => entry.slice(1).toLowerCase() === ext);
+}
+
+/** Brush searches each PATH directory in PATHEXT order and takes the first file. */
+function windowsExecutableCandidatesInDirectory(
+	program: string,
+	directory: string,
+	extensions: readonly string[],
+): string[] {
+	const joined = path.win32.join(directory, program);
+	const candidates: string[] = [];
+	if (windowsExecutableExtensionIndex(joined, extensions) !== undefined) candidates.push(joined);
+	for (const ext of extensions) candidates.push(`${joined}${ext}`);
+	return candidates;
+}
+
+function windowsFilesystemPathKind(target: string): WindowsPathKind {
+	try {
+		const stat = fs.statSync(target);
+		if (stat.isFile()) return "file";
+		if (stat.isDirectory()) return "directory";
+		return "other";
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unknown";
+	}
+}
+
+function selectWindowsExecutable(
+	program: string,
+	directory: string,
+	ctx: Context,
+	probe: (target: string) => WindowsPathKind,
+): { path?: string; problem?: string } {
+	const joined = ctx.pathApi.join(directory, program);
+	const joinedKind = probe(joined);
+	if (joinedKind === "unknown") return { problem: "the executable's Windows lookup cannot be checked" };
+	// Brush skips a PATH directory outright when <dir>/<program> is a directory.
+	if (joinedKind === "directory") return {};
+	const extensions = windowsPathExtensions();
+	if (joinedKind === "file" && windowsExecutableExtensionIndex(joined, extensions) !== undefined) {
+		return { path: joined };
+	}
+	for (const ext of extensions) {
+		const candidate = `${joined}${ext}`;
+		const kind = probe(candidate);
+		if (kind === "unknown") return { problem: "the executable's Windows lookup cannot be checked" };
+		if (kind === "file") return { path: candidate };
+	}
+	return {};
 }
 
 /**
@@ -1642,7 +1774,7 @@ function resolveWindowsExecutableRuntime(
 	if (!pathValue.known || pathValue.text === undefined) {
 		return { problem: "the executable's Windows runtime PATH cannot be established" };
 	}
-	const names = windowsExecutableNames(program);
+	const probe = ctx.windowsPathKind ?? (process.platform === "win32" ? windowsFilesystemPathKind : undefined);
 	for (const rawEntry of pathValue.text.split(";")) {
 		const unquoted = rawEntry.trim().replace(/^"|"$/gu, "");
 		if (!unquoted) continue;
@@ -1664,32 +1796,14 @@ function resolveWindowsExecutableRuntime(
 			}
 			for (const cwd of state.cwds) directories.push(ctx.pathApi.resolve(cwd, directory));
 		}
-		if (process.platform === "win32") {
-			let found = false;
-			let foundRoot: string | undefined;
-			for (const candidate of directories) {
-				let exists = false;
-				for (const name of names) {
-					try {
-						if (fs.existsSync(ctx.pathApi.join(candidate, name))) {
-							exists = true;
-							break;
-						}
-					} catch {
-						// Keep searching PATH entries.
-					}
-				}
-				if (!exists) continue;
-				found = true;
-				const candidateRoot = windowsRuntimeRootForDirectory(candidate);
-				if (!candidateRoot) return checkRoot(undefined);
-				if (foundRoot && comparableWindowsRoot(foundRoot) !== comparableWindowsRoot(candidateRoot)) {
-					return { problem: "the executable that will run does not share the shell's POSIX mount mapping" };
-				}
-				foundRoot = candidateRoot;
+		if (probe) {
+			for (const directory of directories) {
+				const selection = selectWindowsExecutable(program, directory, ctx, probe);
+				if (selection.problem) return { problem: selection.problem };
+				if (!selection.path) continue;
+				return checkRoot(windowsRuntimeRootForDirectory(directory));
 			}
-			if (!found) continue;
-			return checkRoot(foundRoot);
+			continue;
 		}
 		const roots = directories
 			.map(candidate => windowsRuntimeRootForDirectory(candidate))
@@ -1777,15 +1891,21 @@ function directoryId(target: string): string | undefined {
 	}
 }
 
-function canonical(target: string, ctx: Context): string[] {
+function canonicalResult(target: string, ctx: Context): { forms: string[]; failure?: boolean } {
 	const resolved = ctx.pathApi.resolve(target);
-	if (!ctx.realpath) return [resolved];
+	if (!ctx.realpath) return { forms: [resolved] };
 	try {
 		const real = fs.realpathSync(resolved);
-		return real === resolved ? [resolved] : [resolved, real];
-	} catch {
-		return [resolved];
+		return { forms: real === resolved ? [resolved] : [resolved, real] };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { forms: [resolved] };
+		return { forms: [resolved], failure: true };
 	}
+}
+
+function canonical(target: string, ctx: Context): string[] {
+	return canonicalResult(target, ctx).forms;
 }
 
 function protectedTargets(cwd: string, homes: Set<string>, sessionRoot: string | undefined, ctx: Context) {
@@ -1825,7 +1945,13 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 	if (ctx.realpath && parts.includes("..")) {
 		let physical = root;
 		for (const part of parts) {
-			if (part === "..") physical = canonical(physical, ctx).at(-1)!;
+			if (part === "..") {
+				const targetPhysical = canonicalResult(physical, ctx);
+				if (targetPhysical.failure) {
+					return `the deletion path's symlink traversal cannot be verified (${physical})`;
+				}
+				physical = targetPhysical.forms.at(-1)!;
+			}
 			physical = pathApi.join(physical, part);
 		}
 		if (physical !== resolved) {
@@ -1838,10 +1964,12 @@ function protectedHit(target: string, ctx: Context): string | undefined {
 	// linked directory's contents instead of unlinking `link`.
 	const parent = pathApi.dirname(resolved);
 	// `rm -r link` removes a symlink, not what it points to, so only the parent directory is resolved.
-	const forms =
-		parent === resolved
-			? [resolved]
-			: canonical(parent, ctx).map(dir => pathApi.join(dir, pathApi.basename(resolved)));
+	let forms = [resolved];
+	if (parent !== resolved) {
+		const parentResult = canonicalResult(parent, ctx);
+		if (parentResult.failure) return `the deletion path's parent directory cannot be verified (${parent})`;
+		forms = parentResult.forms.map(dir => pathApi.join(dir, pathApi.basename(resolved)));
+	}
 	for (const form of new Set([resolved, ...forms])) {
 		const label = ctx.targets.get(keyOf(form, ctx));
 		if (label) return `it would delete ${label} (${form})`;
@@ -2029,6 +2157,7 @@ interface ExecutableIdentity {
 	base: string;
 	pathQualified: boolean;
 	unresolved: boolean;
+	uncertain: boolean;
 }
 
 function executablePathQualified(program: string, ctx: Context): boolean {
@@ -2044,7 +2173,6 @@ function executableCandidates(program: string, state: State, ctx: Context): stri
 	}
 	const pathValue = pathVariableValue(state);
 	if (!pathValue.known || pathValue.text === undefined) return undefined;
-	const names = ctx.windows ? windowsExecutableNames(program) : [program];
 	const directories: string[] = [];
 	for (const rawEntry of pathValue.text.split(ctx.windows ? ";" : ":")) {
 		const entry = ctx.windows ? rawEntry.trim().replace(/^"|"$/gu, "") : rawEntry;
@@ -2061,8 +2189,13 @@ function executableCandidates(program: string, state: State, ctx: Context): stri
 		for (const cwd of state.cwds) directories.push(pathApi.resolve(cwd, entry));
 	}
 	const candidates: string[] = [];
-	for (const directory of directories) {
-		for (const name of names) candidates.push(pathApi.join(directory, name));
+	if (ctx.windows) {
+		const extensions = windowsPathExtensions();
+		for (const directory of directories) {
+			candidates.push(...windowsExecutableCandidatesInDirectory(program, directory, extensions));
+		}
+	} else {
+		for (const directory of directories) candidates.push(pathApi.join(directory, program));
 	}
 	return candidates;
 }
@@ -2071,9 +2204,9 @@ function executableCandidates(program: string, state: State, ctx: Context): stri
 function resolveExecutableIdentity(program: string, state: State, ctx: Context): ExecutableIdentity {
 	const lexical = executable(program, ctx);
 	const pathQualified = executablePathQualified(program, ctx);
-	if (!ctx.realpath) return { base: lexical, pathQualified, unresolved: false };
+	if (!ctx.realpath) return { base: lexical, pathQualified, unresolved: false, uncertain: false };
 	const candidates = executableCandidates(program, state, ctx);
-	if (!candidates) return { base: lexical, pathQualified, unresolved: true };
+	if (!candidates) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 	for (const candidate of candidates) {
 		try {
 			const stat = fs.statSync(candidate);
@@ -2087,7 +2220,7 @@ function resolveExecutableIdentity(program: string, state: State, ctx: Context):
 						// Match the shell's PATH lookup: skip non-executable candidates.
 						continue;
 					}
-					return { base: lexical, pathQualified, unresolved: true };
+					return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 				}
 			}
 			const real = fs.realpathSync(candidate);
@@ -2096,14 +2229,14 @@ function resolveExecutableIdentity(program: string, state: State, ctx: Context):
 			// the invoked applet name, not the symlink target, so preserve it for
 			// dispatch instead of treating the command as an explicit busybox wrapper.
 			const base = resolvedBase === "busybox" && lexical !== "busybox" ? lexical : resolvedBase;
-			return { base, pathQualified, unresolved: false };
+			return { base, pathQualified, unresolved: false, uncertain: false };
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT" || code === "ENOTDIR") continue;
-			return { base: lexical, pathQualified, unresolved: true };
+			return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 		}
 	}
-	return { base: lexical, pathQualified, unresolved: true };
+	return { base: lexical, pathQualified, unresolved: true, uncertain: false };
 }
 
 const RECURSIVE_LONG_OPTION_CANDIDATES = Array.from({ length: "--recursive".length - 2 }, (_, index) =>
@@ -2238,7 +2371,7 @@ function argumentsMayRequestRecursiveDeletion(args: Word[], state: State, ctx: C
 function unverifiedExecutableAlias(identity: ExecutableIdentity, args: Word[], state: State, ctx: Context): boolean {
 	if (!identity.unresolved) return false;
 	if (!argumentsMayRequestRecursiveDeletion(args, state, ctx)) return false;
-	return identity.pathQualified || ctx.linksMayChange;
+	return identity.uncertain || identity.pathQualified || ctx.linksMayChange;
 }
 
 /** A command word with an unquoted glob is expanded by the shell before dispatch. */
@@ -2432,7 +2565,13 @@ function recursiveRmOperandsFromExpansions(
 }
 
 /** Check fixed action operands as well as the traversal supplying `{}`. */
-function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0): Expansion[] | undefined {
+function findDeleteOperands(
+	args: Word[],
+	state: State,
+	ctx: Context,
+	depth = 0,
+	runtimeState: State = state,
+): Expansion[] | undefined {
 	if (depth > MAX_DEPTH) return [unknown()];
 	const expansions = args.map(arg => expandWord(arg, state, ctx));
 	const texts = expansions.map(options => (options.length === 1 ? options[0]!.text : undefined));
@@ -2463,14 +2602,11 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0)
 		const [program, ...rest] = action.words;
 		const name = textOf(program, state, ctx);
 		if (name === undefined || commandWordGlobbed(program, state, ctx) || name === "{}") return [unknown()];
-		const identity = resolveExecutableIdentity(name, action.child, ctx);
+		const actionState = overlayStateDelta(runtimeState, action.child, state);
+		const identity = resolveExecutableIdentity(name, actionState, ctx);
 		const actionBase = identity.base;
 		if (SHELLS.has(actionBase)) return [unknown()];
-		if (
-			actionBase !== "rm" &&
-			actionBase !== "find" &&
-			unverifiedExecutableAlias(identity, rest, action.child, ctx)
-		) {
+		if (actionBase !== "rm" && actionBase !== "find" && unverifiedExecutableAlias(identity, rest, state, ctx)) {
 			return [unknown()];
 		}
 		if (actionBase === "rm") {
@@ -2481,7 +2617,7 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0)
 			continue;
 		}
 		if (actionBase === "find") {
-			const operands = findDeleteOperands(rest, action.child, ctx, depth + 1);
+			const operands = findDeleteOperands(rest, action.child, ctx, depth + 1, actionState);
 			if (!operands) continue;
 			deletes = true;
 			if (!addOperands(operands, changesDirectory)) return [unknown()];
@@ -2497,7 +2633,8 @@ function findDeleteOperands(args: Word[], state: State, ctx: Context, depth = 0)
 			if (commandWordGlobbed(innerName, action.child, ctx)) return [unknown()];
 			const innerText = textOf(innerName, action.child, ctx);
 			if (innerText === undefined) return [unknown()];
-			const innerBase = resolveExecutableIdentity(innerText, inner.child, ctx).base;
+			const innerState = overlayStateDelta(actionState, inner.child, action.child);
+			const innerBase = resolveExecutableIdentity(innerText, innerState, ctx).base;
 			if (innerBase === "rm" || innerBase === "find" || innerBase === "xargs" || SHELLS.has(innerBase)) {
 				return [unknown()];
 			}
@@ -2523,8 +2660,9 @@ function findDeletionActionPrograms(
 		if (action.splitString || action.chdirs.length) continue;
 		const [program] = action.words;
 		const name = program ? textOf(program, state, ctx) : undefined;
-		if (name && resolveExecutableIdentity(name, action.child, ctx).base === "rm") {
-			programs.push({ program: name, state: overlayStateDelta(baseState, action.child, state) });
+		const actionState = overlayStateDelta(baseState, action.child, state);
+		if (name && resolveExecutableIdentity(name, actionState, ctx).base === "rm") {
+			programs.push({ program: name, state: actionState });
 		}
 	}
 	return programs;
@@ -2543,9 +2681,9 @@ function findActionsMayChangeLinks(args: Word[], state: State, baseState: State,
 		const [program, ...rest] = action.words;
 		const name = program ? textOf(program, state, ctx) : undefined;
 		if (!name || commandWordGlobbed(program, state, ctx)) return true;
-		const base = resolveExecutableIdentity(name, action.child, ctx).base;
-		if (SHELLS.has(base)) return true;
 		const actionState = overlayStateDelta(baseState, action.child, state);
+		const base = resolveExecutableIdentity(name, actionState, ctx).base;
+		if (SHELLS.has(base)) return true;
 		if (base === "find" && findActionsMayChangeLinks(rest, action.child, actionState, ctx)) return true;
 		if (commandMayChangeLinks(base, rest, actionState, ctx)) return true;
 	}
@@ -2668,7 +2806,7 @@ function checkFindDeletion(
 	runtimeState: State,
 	ctx: Context,
 ): string | undefined {
-	const operands = findDeleteOperands(args, state, ctx);
+	const operands = findDeleteOperands(args, state, ctx, 0, runtimeState);
 	if (findActionsMayChangeLinks(args, state, runtimeState, ctx)) ctx.linksMayChange = true;
 	if (!operands) return undefined;
 	const runtimeCheck = checkWindowsRuntimeForOperands(runtimeProgram, operands, runtimeState, ctx);
@@ -3399,6 +3537,27 @@ function checkInlineScripts(scripts: Iterable<string>, state: State, ctx: Contex
 	return undefined;
 }
 
+/** Propagate eval's effects back to the invoking shell without leaking prefix-only assignments. */
+function propagateEvalState(target: State, before: State, after: State, scoped: ReadonlySet<string>) {
+	for (const [name, value] of after.vars) {
+		if (value === before.vars.get(name)) continue;
+		target.vars.set(name, scoped.has(name) ? [unknown()] : value);
+	}
+	if (after.cwdUnknown && !before.cwdUnknown) target.cwdUnknown = true;
+	if (
+		after.cwds.length !== before.cwds.length ||
+		after.cwds.some(cwd => !before.cwds.includes(cwd)) ||
+		after.pendingCwds.length > 0
+	) {
+		target.cwds = [...new Set([...target.cwds, ...after.cwds])];
+		if (after.cwdUnknown && target.cwds.length > 1) target.cwdUnknown = true;
+	}
+	mergeTraps(target.traps, after.traps);
+	mergeGlobOptions(target, after);
+	if (after.xtrace !== before.xtrace) target.xtrace = undefined;
+	if (after.physicalDirectory !== before.physicalDirectory) target.physicalDirectory = undefined;
+}
+
 function checkOperands(operands: Expansion[] | undefined, state: State, ctx: Context): string | undefined {
 	if (operands && ctx.unmodeledScope) return refusal(ctx.unmodeledScope);
 	for (const operand of operands ?? []) {
@@ -3959,11 +4118,12 @@ function checkUnwrappedSimple(
 	if (commandWordGlobbed(name, state, ctx)) {
 		return refusal("the command name uses a pathname expansion that cannot be checked before the command runs");
 	}
-	const identity = resolveExecutableIdentity(program, state, ctx);
+	const identity = resolveExecutableIdentity(program, unwrapped.child, ctx);
 	const base = identity.base;
 	const knownDispatch =
 		["rm", "find", "xargs", "eval", "trap", "su", "unshare", "nsenter"].includes(base) ||
 		SHELLS.has(base) ||
+		SHELL_BUILTINS.has(base) ||
 		WRAPPERS.has(base);
 	if (!knownDispatch && unverifiedExecutableAlias(identity, args, state, ctx)) {
 		return refusal("the executable's identity cannot be established before checking recursive deletion");
@@ -3995,7 +4155,21 @@ function checkUnwrappedSimple(
 		) {
 			return undefined;
 		}
-		return checkInlineScripts(scriptsOf(args, state, ctx), unwrapped.child, ctx, depth);
+		const scripts = scriptsOf(args, state, ctx);
+		if (unwrapped.child === state) return checkInlineScripts(scripts, state, ctx, depth);
+		const before = cloneState(unwrapped.child);
+		const evalState = cloneState(unwrapped.child);
+		const problem = checkInlineScripts(scripts, evalState, ctx, depth);
+		if (problem) return problem;
+		const scoped = new Set<string>();
+		for (const [name, value] of before.vars) {
+			if (value !== state.vars.get(name)) scoped.add(name);
+		}
+		for (const [name, value] of state.vars) {
+			if (value !== before.vars.get(name)) scoped.add(name);
+		}
+		propagateEvalState(state, before, evalState, scoped);
+		return undefined;
 	}
 	if (base === "trap") {
 		const parsed = parseTrapCommand(args, state, ctx);
@@ -4138,7 +4312,8 @@ function checkUnwrappedSimple(
 		if (innerCommand.error) return refusal(innerCommand.error);
 		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
-		const innerIdentity = inner === undefined ? undefined : resolveExecutableIdentity(inner, innerCommand.child, ctx);
+		const runtimeState = overlayStateDelta(unwrapped.child, innerCommand.child, state);
+		const innerIdentity = inner === undefined ? undefined : resolveExecutableIdentity(inner, runtimeState, ctx);
 		const innerBase = innerIdentity?.base;
 		if (
 			innerCommand.splitString ||
@@ -4153,11 +4328,10 @@ function checkUnwrappedSimple(
 			innerIdentity &&
 			innerBase !== "rm" &&
 			innerBase !== "find" &&
-			unverifiedExecutableAlias(innerIdentity, innerArgs, innerCommand.child, ctx)
+			unverifiedExecutableAlias(innerIdentity, innerArgs, state, ctx)
 		) {
 			return refusal("the xargs executable's identity cannot be established before checking recursive deletion");
 		}
-		const runtimeState = overlayStateDelta(unwrapped.child, innerCommand.child, state);
 		if (innerBase !== "rm" && innerBase !== "find") {
 			// Only rm and find have their effects modeled below. A recognized link/path
 			// mutator or any other unmodeled xargs utility can reroute later deletion,
@@ -4761,8 +4935,6 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		if (nested) return nested;
 		const separator = previousSeparator;
 		const simple: Simple = { command, previous: separator === "|" ? previous : undefined };
-		const problem = checkSimple(simple, state, ctx, depth);
-		if (problem) return problem;
 		// A skipped branch must not replace a known protected value with a safe one.
 		const uncertain =
 			conditionalDepth > 0 ||
@@ -4773,6 +4945,8 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 			separator === "&&" ||
 			separator === "||";
 		const before = uncertain ? cloneState(state) : undefined;
+		const problem = checkSimple(simple, state, ctx, depth);
+		if (problem) return problem;
 		if (!ctx.unmodeledScope) applyEffects(simple, state, ctx);
 		if (before) {
 			for (const [name, values] of state.vars) {
@@ -4830,6 +5004,7 @@ export function checkRecursiveDeletion(
 		realpath: platform === process.platform,
 		directoryId: options.directoryId ?? (platform === process.platform ? directoryId : undefined),
 		linuxMountPoints: options.linuxMountPoints,
+		windowsPathKind: options.windowsPathKind,
 		accountIdentity,
 		linksMayChange: false,
 		requiresFreshShell: false,
