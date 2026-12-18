@@ -1435,6 +1435,81 @@ describe("AgentSession active model rebind after a provider configuration change
 		expectProviderFailure(published, "provider_rejected");
 	});
 
+	it("falls back from a statusless retry-eligible provider model_unavailable error to the healthy backup", async () => {
+		const primary = `${provider}/${modelId}`;
+		const backup = `backup/${modelId}`;
+		const { session, requests } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: "backup", baseUrl: endpointB },
+			],
+			{
+				settings: {
+					modelRoles: { default: [primary, backup] },
+					"fallback.maxAttempts": 1,
+				},
+				stream: model => {
+					if (model.provider !== provider) return undefined;
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						const message: AssistantMessage = {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: "Provider returned error: overloaded",
+							errorCode: MODEL_UNAVAILABLE_CODE,
+							timestamp: Date.now(),
+						};
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "error", reason: "error", error: message });
+					});
+					return stream;
+				},
+			},
+		);
+		const switches: Extract<AgentSessionEvent, { type: "model_fallback_switched" }>[] = [];
+		const retries: Extract<AgentSessionEvent, { type: "auto_retry_start" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "model_fallback_switched") switches.push(event);
+			if (event.type === "auto_retry_start") retries.push(event);
+		});
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual([primary, backup]);
+		expect(switches).toEqual([
+			expect.objectContaining({
+				from: primary,
+				to: backup,
+				reason: "server",
+				role: "default",
+				scope: "session",
+				activeIndex: 1,
+				chainLength: 2,
+				attemptsUsed: 1,
+			}),
+		]);
+		expect(retries).toEqual([expect.objectContaining({ maxAttempts: 1, unbounded: false })]);
+		expect(session.model).toMatchObject({ provider: "backup", id: modelId });
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: "ok" }],
+		});
+	});
+
 	it("ends a managed overflow's run with one failure terminal when admission refuses its synthetic successor", async () => {
 		let onCompact: () => Promise<void> = async () => {};
 		const hook: ExtensionFactory = api => {

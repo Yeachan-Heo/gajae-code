@@ -520,7 +520,7 @@ import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
 import {
 	formatNoCredentialOnboardingError,
-	MODEL_UNAVAILABLE_CODE,
+	isLocalModelRefusal,
 	ModelUnavailableError,
 	markLocalModelRefusal,
 	NoModelSelectedError,
@@ -33449,8 +33449,8 @@ export class AgentSession {
 		// A 2xx body in the wrong protocol replays identically; its embedded body text
 		// (e.g. "HTTP 503") must not be reparsed as a transient failure.
 		if (message.errorCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE) return "terminal";
-		// A model refused at admission stays refused until the operator chooses a model again.
-		if (message.errorCode === MODEL_UNAVAILABLE_CODE) return "terminal";
+		// Providers can report the same code; only a local admission refusal rules out fallback.
+		if (isLocalModelRefusal(message)) return "terminal";
 		if (message.errorKind === "local_snapshot_failure") return "local_snapshot";
 		if (message.errorKind === "local_buffer_overflow") return "local_buffer_overflow";
 		if (this.#isTypedFirstEventTimeout(message)) return "first_event_timeout";
