@@ -1282,6 +1282,44 @@ export declare function exactRemoveDirectoryTree(path: string, snapshot: NativeD
  */
 export declare function exactReplacePath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
 
+/**
+ * Atomically replace an in-place executable (or other running-process
+ * payload) only after validating the exact staged source and current
+ * destination.
+ *
+ * The old destination bytes are retired to a caller-preauthorized backup
+ * name instead of being scrubbed or unlinked.
+ *
+ * This exists for D4 self-replacement: [`exact_replace_path`] retires its
+ * predecessor through the same descriptor-scrub/exchange-cleanup protocol
+ * [`exact_unlink`] uses, which either truncates the old bytes in place
+ * (POSIX, when the exchange succeeds) or deletes them outright (Windows).
+ * Both are safe for a config file with no open executing mapping, but unsafe
+ * for a binary a running process may still be mapped from or about to
+ * re-exec: scrubbing or deleting those bytes out from under a live mapping
+ * can crash the very process performing the update. `exact_replace_retained`
+ * therefore never truncates or deletes the predecessor at all -- it commits
+ * the atomic exchange (POSIX) or native rename swap (Windows) and then
+ * renames the old destination to `backup_name` in the same parent, leaving
+ * its bytes byte-for-byte intact and readable at that retained path.
+ *
+ * `backup_name` must be a bounded (<=255 bytes), single-path-component,
+ * separator-free, non-`.`/`..` name; it is used verbatim, with no
+ * auto-suffixing, and an already-occupied backup name is refused rather than
+ * overwritten -- the caller is responsible for choosing a name that will not
+ * collide with a foreign object, and a collision leaves the retired
+ * predecessor's replacement decision to a later caller rather than losing
+ * data. Both identities must describe regular files in the same retained
+ * parent, never directories or detach-only requests, and both are
+ * CAS-checked (parent identity + dev/ino/size/mtime/hash + regular/
+ * single-link ownership; hard-linked or symlinked source/destination are
+ * rejected) before anything is mutated. On Windows a pre-mutation
+ * `STATUS_SHARING_VIOLATION` on the destination open is reported as a
+ * distinct `sharing_violation` code, while `STATUS_ACCESS_DENIED` on a
+ * retained open or rename is reported as `access_denied`. Pre-mutation
+ * failures include the original `windows_error_code`; only known-safe rename
+ * operations retry transient access-denied or sharing-violation statuses.
+ */
 export declare function exactReplaceRetained(sourcePath: string, destinationPath: string, backupName: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
 
 /**
@@ -1491,42 +1529,6 @@ export declare enum FileType {
 }
 
 /**
- * Atomically replace an in-place executable (or other running-process
- * payload) only after validating the exact staged source and current
- * destination.
- *
- * The old destination bytes are retired to a caller-preauthorized backup
- * name instead of being scrubbed or unlinked.
- *
- * This exists for D4 self-replacement: [`exact_replace_path`] retires its
- * predecessor through the same descriptor-scrub/exchange-cleanup protocol
- * [`exact_unlink`] uses, which either truncates the old bytes in place
- * (POSIX, when the exchange succeeds) or deletes them outright (Windows).
- * Both are safe for a config file with no open executing mapping, but unsafe
- * for a binary a running process may still be mapped from or about to
- * re-exec: scrubbing or deleting those bytes out from under a live mapping
- * can crash the very process performing the update. `exact_replace_retained`
- * therefore never truncates or deletes the predecessor at all -- it commits
- * the atomic exchange (POSIX) or native rename swap (Windows) and then
- * renames the old destination to `backup_name` in the same parent, leaving
- * its bytes byte-for-byte intact and readable at that retained path.
- *
- * `backup_name` must be a bounded (<=255 bytes), single-path-component,
- * separator-free, non-`.`/`..` name; it is used verbatim, with no
- * auto-suffixing, and an already-occupied backup name is refused rather than
- * overwritten -- the caller is responsible for choosing a name that will not
- * collide with a foreign object, and a collision leaves the retired
- * predecessor's replacement decision to a later caller rather than losing
- * data. Both identities must describe regular files in the same retained
- * parent, never directories or detach-only requests, and both are
- * CAS-checked (parent identity + dev/ino/size/mtime/hash + regular/
- * single-link ownership; hard-linked or symlinked source/destination are
- * rejected) before anything is mutated. On Windows a pre-mutation
- * `STATUS_SHARING_VIOLATION` on the destination open is reported as a
- * distinct `sharing_violation` code, while `STATUS_ACCESS_DENIED` on a
- * retained open or rename is reported as `access_denied`. Pre-mutation
- * failures include the original `windows_error_code`; only known-safe rename
- * operations retry transient access-denied or sharing-violation statuses.
  * Take an exclusive POSIX `flock` on an already-open descriptor, waiting at
  * most `timeout_ms` for another holder. This is the inode-level fence shared
  * by plain transcript appends and [`exact_replace_path`]'s destination lock,

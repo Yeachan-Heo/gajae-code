@@ -349,6 +349,7 @@ import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	replaceSessionCommitMarkerCheckedSync,
+	SessionStorageExactReplacementBusyError,
 	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -2063,6 +2064,7 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
  * A detached or retained path means we cannot assume nothing changed.
  */
 function isTranscriptBusy(error: unknown): boolean {
+	if (error instanceof SessionStorageExactReplacementBusyError) return true;
 	if (error instanceof ManagedReplaceError) {
 		// Only a refusal from the replacement itself can prove nothing was published. A receipt
 		// cleanup failure happens after the new transcript is durable, so the manager must latch it
@@ -7511,6 +7513,10 @@ class NdjsonFileWriter {
 
 	failedWriteUnderLock(): boolean {
 		return this.#writer.failedWriteUnderLock?.() === true;
+	}
+
+	failedWriteSha256(): string | undefined {
+		return this.#writer.failedWriteSha256?.();
 	}
 
 	lastWriteBaseStat(): SessionStorageStat | undefined {
@@ -14194,7 +14200,16 @@ export class SessionManager {
 						// The serialized operation started from this manager's last known complete view,
 						// so the file it left contains only its own bytes (or is unchanged).
 						if (writer.failedWriteUnderLock()) {
-							this.#diskFullRepairExpected = { sessionFile, stat: plainLeftBehind };
+							const leftSha256 = writer.failedWriteSha256();
+							if (leftSha256 !== undefined) {
+								this.#diskFullRepairExpected = { sessionFile, stat: plainLeftBehind, sha256: leftSha256 };
+							} else if (knownSha256 === undefined) {
+								this.#diskFullRepairExpected = { sessionFile, stat: plainLeftBehind };
+							} else {
+								// The digest fence cannot be re-proven for the bytes left under the lock;
+								// keep the prior fence so the repair fails closed instead of accepting peers.
+								this.#diskFullRepairExpected = { sessionFile, stat: known, sha256: knownSha256 };
+							}
 						} else {
 							this.#diskFullRepairExpected = {
 								sessionFile,
@@ -18438,9 +18453,10 @@ export class SessionManager {
 						tempConsumed = true;
 					}
 				}
+				const publishedStat = this.#bindPublishedPlainTranscript(sessionFile, repairedSha256);
 				this.#diskFullRepairExpected = undefined;
 				this.#plainDiskFullRepairPending = false;
-				this.#rememberPlainTranscriptStat(sessionFile, undefined, repairedSha256);
+				this.#rememberPlainTranscriptStat(sessionFile, publishedStat, repairedSha256);
 			} catch (err) {
 				const normalized = toError(err);
 				if (
@@ -18511,6 +18527,19 @@ export class SessionManager {
 			lock.releaseSync();
 			throw error;
 		}
+	}
+
+	/**
+	 * Verify the canonical path holds exactly the repaired bytes and bind the baseline
+	 * to that verified stat. The stat is taken from the same stable snapshot as the
+	 * digest, so a peer append after the exchange cannot be paired with this manager's
+	 * digest and later accepted as the repair baseline.
+	 */
+	#bindPublishedPlainTranscript(sessionFile: string, expectedSha256: string): SessionStorageStat {
+		const stat = this.#storage.statSync(sessionFile);
+		const sha256 = this.#hashPlainTranscriptForRepair(sessionFile, stat);
+		if (sha256 !== expectedSha256) throw new SessionTranscriptChangedError(sessionFile);
+		return stat;
 	}
 
 	#hashPlainTranscriptForRepair(sessionFile: string, expected: SessionStorageStat): string {

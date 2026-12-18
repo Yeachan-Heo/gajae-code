@@ -287,6 +287,17 @@ export class SessionStorageExactReplacementCommittedError extends Error {
 		this.retainedUnknownPath = outcome.retainedUnknownPath ?? undefined;
 	}
 }
+/**
+ * The native exact replacement refused at its destination lock before mutating
+ * anything: another writer held the destination inode past its bounded wait.
+ * This is retryable, not an identity change.
+ */
+export class SessionStorageExactReplacementBusyError extends Error {
+	constructor(readonly destinationPath: string) {
+		super("destination_busy");
+		this.name = "SessionStorageExactReplacementBusyError";
+	}
+}
 function normalizeBufferedWriterCapacity(value: number | undefined): number {
 	const capacity = value ?? SESSION_STORAGE_BUFFERED_WRITER_DEFAULT_BYTES;
 	if (
@@ -438,6 +449,8 @@ export interface SessionStorageWriter {
 	failedWriteBaseStat?(): SessionStorageStat | undefined;
 	/** Whether the failed operation held the append lock through its write or fsync. */
 	failedWriteUnderLock?(): boolean;
+	/** Digest of the file as the failed serialized operation left it, when captured under the lock. */
+	failedWriteSha256?(): string | undefined;
 	/** The transcript descriptor the last serialized operation started from, captured under the lock. */
 	lastWriteBaseStat?(): SessionStorageStat | undefined;
 	/** The transcript descriptor the last serialized operation ended with, captured before lock release. */
@@ -1161,6 +1174,39 @@ function sameDescriptorIdentity(left: SessionStorageStat, right: SessionStorageS
 	);
 }
 
+function isDiskFullStorageError(error: unknown): boolean {
+	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
+		const code = (current as NodeJS.ErrnoException).code;
+		if (code === "ENOSPC" || code === "EDQUOT" || current.message === "no_space") return true;
+		current = current.cause;
+	}
+	return false;
+}
+
+/** Hash the file as a failed write left it, only if it is still the same descriptor state. */
+function hashFailedWriteFile(pathname: string, expected: SessionStorageStat): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+		const before = statFromNode(fs.fstatSync(fd, { bigint: true }));
+		if (!sameDescriptorIdentity(before, expected)) return undefined;
+		const hash = createHash("sha256");
+		const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
+		for (;;) {
+			const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
+			if (count === 0) break;
+			hash.update(chunk.subarray(0, count));
+		}
+		const after = statFromNode(fs.fstatSync(fd, { bigint: true }));
+		if (!sameDescriptorIdentity(after, before)) return undefined;
+		return hash.digest("hex");
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+}
+
 /** Physically observed commit-marker state; corrupt JSON is still `present`. */
 export type SessionCommitMarkerState =
 	| { kind: "missing" }
@@ -1423,6 +1469,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#failedWriteStat: SessionStorageStat | undefined;
 	#failedWriteBaseStat: SessionStorageStat | undefined;
 	#failedWriteUnderLock = false;
+	#failedWriteSha256: string | undefined;
 	#lastWriteBaseStat: SessionStorageStat | undefined;
 	#lastWriteStat: SessionStorageStat | undefined;
 
@@ -1526,6 +1573,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#failedWriteStat = undefined;
 		this.#failedWriteBaseStat = undefined;
 		this.#failedWriteUnderLock = false;
+		this.#failedWriteSha256 = undefined;
 		this.#lastWriteBaseStat = undefined;
 		this.#lastWriteStat = undefined;
 		let preLockStat: SessionStorageStat | undefined;
@@ -1598,6 +1646,9 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 					this.#failedWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 				} catch {
 					this.#failedWriteStat = operationBaseStat;
+				}
+				if (this.#failedWriteStat && isDiskFullStorageError(error)) {
+					this.#failedWriteSha256 = hashFailedWriteFile(this.#path, this.#failedWriteStat);
 				}
 				throw error;
 			}
@@ -1751,6 +1802,10 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 
 	failedWriteUnderLock(): boolean {
 		return this.#failedWriteUnderLock;
+	}
+
+	failedWriteSha256(): string | undefined {
+		return this.#failedWriteSha256;
 	}
 
 	lastWriteBaseStat(): SessionStorageStat | undefined {
@@ -2656,6 +2711,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					sha256: expected.sha256,
 				},
 			);
+			if (!outcome.ok && outcome.code === "destination_busy")
+				throw new SessionStorageExactReplacementBusyError(destinationPath);
 			if (outcome.ok) {
 				try {
 					fsyncDirectorySync(dir);
