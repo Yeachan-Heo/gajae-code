@@ -12016,6 +12016,7 @@ export class AgentSession {
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);
+									let continuationRunAccepted = false;
 									try {
 										await continueQueued({
 											...(options?.disableManagedFallback
@@ -12027,6 +12028,7 @@ export class AgentSession {
 											// continuations retain predecessor accounting, and resetAttemptBudget keeps
 											// the sticky fallback cursor unchanged.
 											onRunAccepted: (handle: AttemptRunHandle, acceptance) => {
+												continuationRunAccepted = true;
 												// Maintenance continuations continue the logical run without a new
 												// agent_start (review P1); their queued messages are in-run
 												// consumptions, not own-run promotions.
@@ -12094,9 +12096,11 @@ export class AgentSession {
 												}
 											},
 										});
+										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
 										// Returning under an armed refusal means the consumption hook took the whole batch.
-										if (startRefusal !== undefined) handOffAfterRefusal();
+										// A filtered queued batch also leaves no run accepted and no agent_end to hand off.
+										if (startRefusal !== undefined || !acceptedRun) handOffAfterRefusal();
 									} catch (error) {
 										if (
 											options?.rescheduleOnBusy &&
