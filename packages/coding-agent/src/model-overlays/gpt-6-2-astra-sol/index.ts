@@ -31,7 +31,7 @@ export interface OverlaySelection {
 	systemPrompt: string[];
 }
 
-/** Apply the GPT-6.2 Astra/Sol overlay if the model matches and all contracts are valid. */
+/** Apply the shared GPT-6.2 Astra/Sol and GPT-6.3 Astra overlay when all contracts are valid. */
 export function selectBehaviorOverlay(event: BeforeAgentStartEvent, ctx: OverlayContext): OverlaySelection {
 	const unchanged = (status: "skipped" | "refused", reason: string): OverlaySelection => ({
 		status,
@@ -107,7 +107,10 @@ export function selectBehaviorOverlay(event: BeforeAgentStartEvent, ctx: Overlay
 }
 
 /**
- * Apply the GPT-6.2 Astra/Sol overlay to a system prompt if the model matches.
+ * Apply the shared GPT-6.2 Astra/Sol and GPT-6.3 Astra overlay to a matching system prompt.
+ * The historical directory and API names retain the vendored prompt's provenance.
+ * OpenAI recommends starting GPT-6.3 Astra with the existing prompt:
+ * https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra
  * This is called at the before_agent_start point to inject the overlay.
  */
 export function applyGpt62OverlayToSystemPrompt(

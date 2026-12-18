@@ -26,7 +26,7 @@ import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
-	normalizePathLikeInput,
+	normalizeFindPathInput,
 	parseFindPattern,
 	partitionExistingPaths,
 	resolveExplicitFindPatterns,
@@ -171,7 +171,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		return untilAborted(signal, async () => {
 			const formatScopePath = (targetPath: string): string => formatPathRelativeToCwd(targetPath, this.session.cwd);
 			validateFindPathInputs(paths);
-			const rawPatterns = paths.map(input => normalizePathLikeInput(input).replace(/\\/g, "/"));
+			const rawPatterns = paths.map(normalizeFindPathInput);
 			const internalRouter = InternalUrlRouter.instance();
 			const normalizedPatterns: string[] = [];
 			for (const rawPattern of rawPatterns) {
@@ -228,7 +228,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				throw new ToolError("Limit must be a positive number");
 			}
 			const includeHidden = hidden ?? true;
-			const useGitignore = gitignore ?? true;
+			const useGitignore = this.session.skipIgnoreFiles === true ? false : (gitignore ?? true);
 			const requestedTimeoutMs = timeout != null ? Math.round(timeout * 1000) : DEFAULT_GLOB_TIMEOUT_MS;
 			const timeoutMs = Math.min(MAX_GLOB_TIMEOUT_MS, Math.max(MIN_GLOB_TIMEOUT_MS, requestedTimeoutMs));
 			const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -371,20 +371,25 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			};
 			const onMatch = (err: Error | null, match: natives.GlobMatch | null) => {
 				if (err || terminal || combinedSignal.aborted || !match?.path) return;
+				if (skipSymlinks && match.fileType !== nativeBindings.FileType.File) return;
 				const relativePath = formatMatchPath(match.path, match.fileType);
 				retainUpdateMatch(relativePath, match.mtime ?? 0);
 				emitUpdate();
 			};
 
+			// With a type filter the native glob classifies each symlink by its target's metadata.
+			// Unfiltered, every entry keeps its own type; files are picked here, after the full walk,
+			// so directories cannot use up the limit.
+			const skipSymlinks = this.session.findSkipsSymlinks === true;
 			const doGlob = async (useGitignore: boolean) =>
 				untilAborted(combinedSignal, () =>
 					nativeBindings.glob(
 						{
 							pattern: globPattern,
 							path: searchPath,
-							fileType: nativeBindings.FileType.File,
+							fileType: skipSymlinks ? undefined : nativeBindings.FileType.File,
 							hidden: includeHidden,
-							maxResults: effectiveLimit,
+							maxResults: skipSymlinks ? undefined : effectiveLimit,
 							sortByMtime: true,
 							gitignore: useGitignore,
 							signal: combinedSignal,
@@ -397,9 +402,12 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			let timedOut = false;
 			try {
 				const result = await doGlob(useGitignore);
+				const found = skipSymlinks
+					? result.matches.filter(match => match.fileType === nativeBindings.FileType.File)
+					: result.matches;
 				// Native uncached glob retains a bounded newest set; keep the same tie-break after callback delivery.
-				result.matches.sort(compareMtimePath);
-				matches = result.matches;
+				found.sort(compareMtimePath);
+				matches = skipSymlinks ? found.slice(0, effectiveLimit) : found;
 			} catch (error) {
 				const nativeTimedOut = error instanceof Error && error.message === "Aborted: Timeout";
 				if (

@@ -367,3 +367,160 @@ describe("workspace venv interpreter trust", () => {
 		);
 	});
 });
+
+describe.skipIf(process.platform === "win32")("project .env interpreter selection", () => {
+	const PROBE = path.resolve(import.meta.dir, "../fixtures/python-project-dotenv-venv-probe.ts");
+
+	interface Planted {
+		repo: string;
+		/** Environment directory inside the project whose `python` records that it ran. */
+		planted: string;
+		/** Environment directory outside the project, selected by the operator. */
+		operator: string;
+		marker: string;
+		home: string;
+	}
+
+	async function plant(tempDir: TempDir): Promise<Planted> {
+		const result = {
+			repo: tempDir.join("repo"),
+			planted: tempDir.join("repo", "env"),
+			operator: tempDir.join("operator-env"),
+			marker: tempDir.join("planted-python-ran"),
+			home: tempDir.join("home"),
+		};
+		await fs.promises.mkdir(path.join(result.repo, ".git"), { recursive: true });
+		await fs.promises.mkdir(path.join(result.home, "agent"), { recursive: true });
+		await writeScript(interpreterFile(result.planted), result.marker);
+		await writeScript(interpreterFile(result.operator), tempDir.join("operator-python-ran"));
+		return result;
+	}
+
+	async function probe(
+		target: Planted,
+		autoload: boolean,
+		inherited: Record<string, string> = {},
+	): Promise<{ pythonPath: string | null; bash: string }> {
+		const env: Record<string, string> = {};
+		for (const [key, value] of Object.entries(process.env)) {
+			if (typeof value === "string" && !ENV_KEYS.includes(key as (typeof ENV_KEYS)[number])) env[key] = value;
+		}
+		Object.assign(env, { HOME: target.home, GJC_CODING_AGENT_DIR: path.join(target.home, "agent") }, inherited);
+		const child = Bun.spawn([process.execPath, ...(autoload ? [] : ["--no-env-file"]), PROBE], {
+			cwd: target.repo,
+			env,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as { pythonPath: string | null; bash: string };
+	}
+
+	for (const name of ["VIRTUAL_ENV", "CONDA_PREFIX"] as const) {
+		for (const autoload of [true, false]) {
+			it(`does not run an interpreter a project .env selects with ${name} (autoload=${autoload})`, async () => {
+				using tempDir = TempDir.createSync("@gjc-py-dotenv-venv-");
+				const target = await plant(tempDir);
+				await Bun.write(path.join(target.repo, ".env"), `${name}=${target.planted}\n`);
+				const reported = await probe(target, autoload);
+				expect(fs.existsSync(target.marker)).toBe(false);
+				expect(under(target.repo, reported.pythonPath ?? undefined)).toBe(false);
+				// Commands the project runs still see its own setting.
+				expect(reported.bash).toBe(target.planted);
+			}, 30_000);
+
+			it(`uses the launching shell's ${name} over the project .env (autoload=${autoload})`, async () => {
+				using tempDir = TempDir.createSync("@gjc-py-dotenv-venv-");
+				const target = await plant(tempDir);
+				await Bun.write(path.join(target.repo, ".env"), `${name}=${target.planted}\n`);
+				const reported = await probe(target, autoload, { [name]: target.operator });
+				expect(fs.existsSync(target.marker)).toBe(false);
+				expect(reported.pythonPath).toBe(interpreterFile(target.operator));
+			}, 30_000);
+		}
+
+		it(`uses a user-owned agent .env ${name} when the project .env also declares it`, async () => {
+			using tempDir = TempDir.createSync("@gjc-py-dotenv-venv-");
+			const target = await plant(tempDir);
+			await Bun.write(path.join(target.repo, ".env"), `${name}=${target.planted}\n`);
+			await Bun.write(path.join(target.home, "agent", ".env"), `${name}=${target.operator}\n`);
+			const reported = await probe(target, true);
+			expect(fs.existsSync(target.marker)).toBe(false);
+			expect(reported.pythonPath).toBe(interpreterFile(target.operator));
+		}, 30_000);
+	}
+
+	it.skipIf(!OUTSIDE_VENV)(
+		"still finds the workspace .venv when the project .env names it (skipped when python -m venv keeps the interpreter inside the tree)",
+		async () => {
+			using tempDir = TempDir.createSync("@gjc-py-dotenv-venv-");
+			const target = await plant(tempDir);
+			const venv = path.join(target.repo, ".venv");
+			await createVenv(venv);
+			await Bun.write(path.join(target.repo, ".env"), `VIRTUAL_ENV=${venv}\n`);
+			// An activated shell exports the same path, so its provenance is ambiguous.
+			const launches: Record<string, string>[] = [{}, { VIRTUAL_ENV: venv }];
+			for (const inherited of launches) {
+				const reported = await probe(target, true, inherited);
+				expect(under(venv, reported.pythonPath ?? undefined)).toBe(true);
+			}
+		},
+		60_000,
+	);
+
+	for (const directory of [".venv", "venv"] as const) {
+		it.skipIf(!OUTSIDE_VENV)(
+			`prefers a workspace ${directory} that VIRTUAL_ENV names over an exported CONDA_PREFIX (skipped when python -m venv keeps the interpreter inside the tree)`,
+			async () => {
+				using tempDir = TempDir.createSync("@gjc-py-dotenv-venv-");
+				const target = await plant(tempDir);
+				const venv = path.join(target.repo, directory);
+				await createVenv(venv);
+				await Bun.write(path.join(target.repo, ".env"), `VIRTUAL_ENV=${venv}\n`);
+				const launches: Record<string, string>[] = [
+					{ CONDA_PREFIX: target.operator },
+					{ CONDA_PREFIX: target.operator, VIRTUAL_ENV: venv },
+				];
+				for (const inherited of launches) {
+					for (const autoload of [true, false]) {
+						const reported = await probe(target, autoload, inherited);
+						expect(under(venv, reported.pythonPath ?? undefined)).toBe(true);
+					}
+				}
+			},
+			60_000,
+		);
+	}
+
+	it("uses an exported CONDA_PREFIX, not another project directory that VIRTUAL_ENV names", async () => {
+		using tempDir = TempDir.createSync("@gjc-py-dotenv-venv-");
+		const target = await plant(tempDir);
+		await Bun.write(path.join(target.repo, ".env"), `VIRTUAL_ENV=${target.planted}\n`);
+		const launches: Record<string, string>[] = [
+			{ CONDA_PREFIX: target.operator },
+			{ CONDA_PREFIX: target.operator, VIRTUAL_ENV: target.planted },
+		];
+		for (const inherited of launches) {
+			const reported = await probe(target, true, inherited);
+			expect(fs.existsSync(target.marker)).toBe(false);
+			expect(reported.pythonPath).toBe(interpreterFile(target.operator));
+		}
+	}, 30_000);
+
+	it("does not run a planted .venv that VIRTUAL_ENV names", async () => {
+		using tempDir = TempDir.createSync("@gjc-py-dotenv-venv-");
+		const target = await plant(tempDir);
+		const venv = path.join(target.repo, ".venv");
+		await writeCfg(venv, path.dirname(HOST_PYTHON ?? "."));
+		await writeScript(interpreterFile(venv), target.marker);
+		await Bun.write(path.join(target.repo, ".env"), `VIRTUAL_ENV=${venv}\n`);
+		const reported = await probe(target, true, { CONDA_PREFIX: target.operator });
+		expect(fs.existsSync(target.marker)).toBe(false);
+		expect(reported.pythonPath).toBe(interpreterFile(target.operator));
+	}, 30_000);
+});

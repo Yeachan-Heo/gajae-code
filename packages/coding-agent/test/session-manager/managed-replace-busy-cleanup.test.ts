@@ -10,9 +10,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import { captureManagedFileNoFollow } from "../../src/sdk/session-readonly/inspection";
 import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
+	refusedReplacementCopyAttemptsForTests,
+	replaceManagedFileSync,
 } from "../../src/session/internal/managed-session-storage";
 import { SessionManager } from "../../src/session/session-manager";
 import { makeAssistantMessage } from "./helpers";
@@ -316,11 +319,17 @@ describe.skipIf(process.platform === "linux")("a busy managed replacement", () =
 			.mockImplementation((pathname, identity) =>
 				pathname === staging ? { ok: false, code: "io_error" } : original(pathname, identity),
 			);
-		manager.appendMessage(makeAssistantMessage());
-		await manager.flush();
+		const before = await Bun.file(manager.getSessionFile()!).text();
+		// The refused copy is still unreclaimed, so the next write must stop before staging another
+		// copy. It stays retryable: nothing was written and no failure latches.
+		expect(() => manager.appendMessage(makeAssistantMessage())).toThrow(
+			"managed_replace_receipt_cleanup_pending:io_error",
+		);
 		expect(unlink.mock.calls.some(([pathname]) => pathname === staging)).toBe(true);
 		expect(fs.existsSync(staging)).toBe(true);
 		expect(receipts()).toHaveLength(1);
+		expect(await Bun.file(manager.getSessionFile()!).text()).toBe(before);
+		expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
 
 		// Once the unlink can finish, the next write reclaims the copy and retires the receipt.
 		unlink.mockRestore();
@@ -329,5 +338,135 @@ describe.skipIf(process.platform === "linux")("a busy managed replacement", () =
 		expect(fs.existsSync(staging)).toBe(false);
 		expect(receipts()).toEqual([]);
 		await manager.close();
+	});
+});
+
+// An exact replacement stages a copy on every platform; a store write reconciles its receipts first.
+describe("a refused copy whose cleanup keeps failing", () => {
+	it("refuses later mutations without accumulating copies, then resumes once cleanup succeeds", () => {
+		const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "replace-refused-cleanup-pending-"));
+		roots.push(root);
+		fs.chmodSync(root, 0o700);
+		const managedRoot = managedDirectoryRoot(root);
+		const store = new ManagedSessionDescendantStore(managedRoot, root);
+		const name = "transcript.jsonl";
+		const transcript = path.join(root, name);
+		const record = (id: string) => Buffer.from(`${JSON.stringify({ type: "session", id })}\n`);
+		store.publishNoReplaceSync(name, record("seed"));
+		const expected = captureManagedFileNoFollow(transcript).identity;
+		const stagingEntries = () => fs.readdirSync(root).filter(entry => entry.endsWith(".replacement"));
+		const receipts = () => fs.readdirSync(root).filter(entry => entry.startsWith(".gjc-replace-cleanup-"));
+		try {
+			const originalReplace = native.exactReplacePath;
+			vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) =>
+				target === transcript
+					? { ok: false, code: "sharing_violation" }
+					: originalReplace(source, target, from, to),
+			);
+			const unlinkSync = fs.unlinkSync;
+			vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+				if (String(file).endsWith(".replacement")) throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+				return unlinkSync(file);
+			});
+			expect(() =>
+				replaceManagedFileSync(transcript, record("refused"), managedRoot, "default", undefined, expected),
+			).toThrow("sharing_violation");
+			vi.restoreAllMocks();
+
+			expect(stagingEntries()).toHaveLength(1);
+			expect(receipts()).toHaveLength(1);
+			const staging = path.join(root, stagingEntries()[0]!);
+			const originalUnlink = native.exactUnlinkDirect;
+			const blocked = vi
+				.spyOn(native, "exactUnlinkDirect")
+				.mockImplementation((pathname, identity) =>
+					pathname === staging ? { ok: false, code: "sharing_violation" } : originalUnlink(pathname, identity),
+				);
+			const before = fs.readFileSync(transcript);
+			for (let round = 0; round < 3; round++) {
+				expect(() => store.publishNoReplaceSync(`next-${round}.jsonl`, record(`next-${round}`))).toThrow(
+					"managed_replace_receipt_cleanup_pending:io_error",
+				);
+				expect(stagingEntries()).toHaveLength(1);
+				expect(receipts()).toHaveLength(1);
+				expect(fs.readdirSync(root).filter(entry => entry.startsWith("next-"))).toEqual([]);
+				expect(fs.readFileSync(transcript).equals(before)).toBe(true);
+			}
+			expect(blocked).toHaveBeenCalled();
+
+			blocked.mockRestore();
+			store.publishNoReplaceSync("after.jsonl", record("after"));
+			expect(stagingEntries()).toEqual([]);
+			expect(receipts()).toEqual([]);
+			expect(fs.existsSync(path.join(root, "after.jsonl"))).toBe(true);
+		} finally {
+			vi.restoreAllMocks();
+			store.close();
+		}
+	});
+});
+
+describe("a refused copy whose receipt no longer matches its record", () => {
+	it("is forgotten once the receipt is retired, never kept for the life of the process", () => {
+		const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "replace-refused-gate-"));
+		roots.push(root);
+		fs.chmodSync(root, 0o700);
+		const managedRoot = managedDirectoryRoot(root);
+		const store = new ManagedSessionDescendantStore(managedRoot, root);
+		const name = "transcript.jsonl";
+		const transcript = path.join(root, name);
+		const record = (id: string) => Buffer.from(`${JSON.stringify({ type: "session", id })}\n`);
+		store.publishNoReplaceSync(name, record("seed"));
+		const receipts = () => fs.readdirSync(root).filter(entry => entry.startsWith(".gjc-replace-cleanup-"));
+		// The registry is module-global and earlier tests in this file (off Linux) leave their own attempts in
+		// it, so only the attempt each refusal adds is asserted on.
+		const refuse = (tamper: boolean) => {
+			const before = new Set(refusedReplacementCopyAttemptsForTests());
+			const original = native.exactReplacePath;
+			vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) =>
+				target === transcript ? { ok: false, code: "destination_busy" } : original(source, target, from, to),
+			);
+			const unlink = fs.unlinkSync;
+			vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+				if (String(file).endsWith(".replacement")) throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+				return unlink(file);
+			});
+			const expected = captureManagedFileNoFollow(transcript).identity;
+			expect(() =>
+				replaceManagedFileSync(transcript, record("refused"), managedRoot, "default", undefined, expected),
+			).toThrow("destination_busy");
+			vi.restoreAllMocks();
+			const [receipt] = receipts();
+			expect(receipt).toBeDefined();
+			const added = refusedReplacementCopyAttemptsForTests().filter(attempt => !before.has(attempt));
+			expect(added).toHaveLength(1);
+			if (tamper) {
+				// Rewrite the receipt's recorded copy in place (same inode): the gate no longer matches.
+				const receiptPath = path.join(root, receipt!);
+				const parsed = JSON.parse(fs.readFileSync(receiptPath, "utf8")) as { successor: { size: number } };
+				parsed.successor.size += 1;
+				fs.writeFileSync(receiptPath, JSON.stringify(parsed));
+			}
+			return added[0]!;
+		};
+		try {
+			// Control: a matching receipt is reclaimed and its record dropped.
+			const control = refuse(false);
+			store.publishNoReplaceSync("control.jsonl", record("control"));
+			expect(receipts()).toEqual([]);
+			expect(refusedReplacementCopyAttemptsForTests()).not.toContain(control);
+
+			// A mismatched receipt is retired as before (its copy left alone), and its record goes with it.
+			for (let round = 0; round < 3; round++) {
+				const attempt = refuse(true);
+				store.publishNoReplaceSync(`round-${round}.jsonl`, record(`round-${round}`));
+				expect(receipts()).toEqual([]);
+				expect(refusedReplacementCopyAttemptsForTests()).not.toContain(attempt);
+			}
+			// Nothing proves those copies are the refused ones any more, so all three stay where they are.
+			expect(fs.readdirSync(root).filter(entry => entry.endsWith(".replacement"))).toHaveLength(3);
+		} finally {
+			store.close();
+		}
 	});
 });

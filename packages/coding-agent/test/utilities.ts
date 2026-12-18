@@ -114,10 +114,15 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 	session.subscribe(() => {});
 
 	const cleanup = async () => {
-		await session.dispose();
-		authStorage.close();
-		if (tempDir && fs.existsSync(tempDir)) {
-			fs.rmSync(tempDir, { recursive: true });
+		// A registry left undisposed keeps its preset refresh timer and change subscription for the rest of the run.
+		try {
+			await session.dispose();
+		} finally {
+			await modelRegistry.dispose();
+			authStorage.close();
+			if (tempDir && fs.existsSync(tempDir)) {
+				fs.rmSync(tempDir, { recursive: true });
+			}
 		}
 	};
 

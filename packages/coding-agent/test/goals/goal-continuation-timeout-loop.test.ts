@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
@@ -81,6 +82,7 @@ async function createHarness(): Promise<Harness> {
 	};
 	const tools = await createTools(toolSession, ["read"]);
 	const session = new AgentSession({
+		ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
 		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] } }),
 		sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
 		settings,
@@ -188,6 +190,46 @@ describe("goal continuation repeated timeout guard", () => {
 	afterEach(async () => {
 		await harness.cleanup();
 		vi.restoreAllMocks();
+	});
+
+	it("an already scheduled timer cannot admit a continuation after awaited work enrolls", async () => {
+		const input = harness.mode.getUserInput();
+		await flush();
+		harness.mode.goalModeController.scheduleContinuation();
+		const timer = continuationTimers.findLast(timer => !timer.cancelled);
+		expect(timer).toBeDefined();
+		const done = Promise.withResolvers<string>();
+		const manager = harness.session.getAsyncJobManager()!;
+		harness.session.yieldQueue.register<{ generation: string }>("async-result", {
+			build: entries => {
+				for (const entry of entries) manager.releaseDeliveryClaim(entry.generation);
+				return null;
+			},
+		});
+		const id = manager.register(
+			"bash",
+			"dependency",
+			({ signal }) => {
+				signal.addEventListener("abort", () => done.resolve("cancelled"), { once: true });
+				return done.promise;
+			},
+			{ await: true },
+		);
+		let submitted = false;
+		void input.then(() => {
+			submitted = true;
+		});
+		timer!.callback();
+		await flush();
+		expect(submitted).toBe(false);
+		continuationTimers = [];
+		harness.mode.goalModeController.scheduleContinuation();
+		expect(continuationTimers).toHaveLength(0);
+		harness.mode.onInputCallback?.(harness.mode.startPendingSubmission({ text: "user interruption" }));
+		await input;
+		expect(submitted).toBe(true);
+		manager.cancel(id);
+		await manager.getJob(id)!.promise;
 	});
 
 	it("holds after repeated turns with multiple identical timeout calls and surfaces attention status", async () => {

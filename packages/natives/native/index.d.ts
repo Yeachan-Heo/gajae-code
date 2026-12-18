@@ -51,7 +51,6 @@ export declare class ComputerController {
   keypress(expectedEpoch: number | undefined | null, keys: Array<string>): void
   wait(expectedEpoch: number | undefined | null, ms: number): void
 }
-
 /**
  * Incrementally ingests old/new text and computes an exact line diff on a
  * worker thread once both sides finish.
@@ -207,7 +206,7 @@ export declare class NotificationServer {
    * `state_root` (when given) is where the endpoint discovery file is written
    * (e.g. `<repo>/.gjc/state`). `resolver_available` defaults to `true`.
    */
-  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null)
+  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null, idleReleaseV1?: boolean | undefined | null)
   /** Register the reply callback. Must be called before [`Self::start`]. */
   onReply(callback: (err: null | Error, reply: ReplyEvent) => void): void
   /**
@@ -683,6 +682,12 @@ export declare function __gjcInstallTokioRuntime(): void
 export declare function __piNativesPublishOutcomeV1(): void
 
 /**
+ * Distinguishes mark-before-remove pruning from the same-signature one-pass
+ * API.
+ */
+export declare function __piNativesTwoPassPruneV1(): void
+
+/**
  * Version sentinel — exists solely so the JS loader can prove at load time
  * that the `.node` file on disk is from the same package release as the
  * `index.js` ESM wrapper invoking it.
@@ -700,7 +705,7 @@ export declare function __piNativesPublishOutcomeV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_22_5(): void
+export declare function __piNativesV0_23_0(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1522,6 +1527,31 @@ export declare enum FileType {
   /** Symbolic link. */
   Symlink = 3
 }
+
+/**
+ * Take an exclusive POSIX `flock` on an already-open descriptor, waiting at
+ * most `timeout_ms` for another holder. This is the inode-level fence shared
+ * by plain transcript appends and [`exact_replace_path`]'s destination lock,
+ * independent of any per-home lock namespace. Returns `""` on success,
+ * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
+ * `"unsupported"` on platforms with no advisory flock.
+ */
+export declare function flockExclusiveFd(fd: number, timeoutMs: number): string
+
+/**
+ * Release the exclusive `flock` taken by [`flock_exclusive_fd`]. Returns `""`
+ * on success or `"io_error"` if the kernel rejected the unlock.
+ */
+export declare function flockUnlockFd(fd: number): string
+
+/**
+ * Flush a directory entry change (creation, rename, or unlink) to durable
+ * storage.
+ *
+ * On Windows this calls `FlushFileBuffers` on a directory handle,
+ * which Node's `FileHandle.sync` cannot provide for directories.
+ */
+export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
 
 /** Fuzzy file path search for autocomplete. */
 export declare function fuzzyFind(options: FuzzyFindOptions): Promise<FuzzyFindResult>
@@ -2390,6 +2420,8 @@ export interface NativeExactFileIdentity {
    * surplus alias while preserving the live transcript link.
    */
   requireHardLink?: boolean
+  /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
+  reclaimLock?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */

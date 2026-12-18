@@ -362,6 +362,8 @@ export interface ServerConfig {
 	supersedes?: string[];
 	/** If true, this is a linter/formatter server (e.g., Biome) - used only for diagnostics/actions, not type intelligence */
 	isLinter?: boolean;
+	/** Set during config loading for the `gopls` entry, whose command a user may replace with a wrapper. */
+	isGopls?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
 	/**

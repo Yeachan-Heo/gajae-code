@@ -1123,6 +1123,51 @@ describe("online-if-uncached model refresh", () => {
 		expect(discoveryCalls).toBe(2);
 	});
 
+	test("online refresh bypasses a fresh non-authoritative retry backoff", async () => {
+		const providerId = "cache-online-bypasses-non-authoritative-backoff";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		let discoveryCalls = 0;
+
+		const failed = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModels: async () => {
+					discoveryCalls += 1;
+					return null;
+				},
+			},
+			"online",
+		);
+		expect(failed.models.map(entry => entry.id)).toEqual(["static"]);
+		expect(discoveryCalls).toBe(1);
+
+		// The tombstone is fresh and non-authoritative, so online-if-uncached honors
+		// retry backoff, but an explicit online refresh still fetches immediately.
+		const forced = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModels: async () => {
+					discoveryCalls += 1;
+					return [model(providerId, "dynamic")];
+				},
+			},
+			"online",
+		);
+		expect(forced.fetched).toBe(true);
+		expect(discoveryCalls).toBe(2);
+		expect(forced.models.map(entry => entry.id)).toEqual(["static", "dynamic"]);
+	});
+
 	test("fails closed when a failed fetch re-reads a same-provenance row with inconsistent or absent dynamic IDs", async () => {
 		for (const inconsistentIds of [undefined, ["dynamic-a"]] as const) {
 			const providerId = `cache-failed-fetch-inconsistent-ids-${inconsistentIds === undefined ? "absent" : "mismatch"}`;

@@ -7,7 +7,15 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $env, $which, getPythonEnvDir, relativePathEscapesRoot, WhichCachePolicy } from "@gajae-code/utils";
+import {
+	$credentialEnv,
+	$env,
+	$which,
+	getPythonEnvDir,
+	pathIdentityKey,
+	relativePathEscapesRoot,
+	WhichCachePolicy,
+} from "@gajae-code/utils";
 import {
 	canonicalEnvKey,
 	PROJECT_TOOL_BRIDGE_ENV_NAMES,
@@ -268,16 +276,50 @@ export function filterEnv(env: Record<string, string | undefined>): Record<strin
 }
 
 /**
- * Detect virtual environment path from VIRTUAL_ENV or common locations.
+ * Detect virtual environment path from VIRTUAL_ENV/CONDA_PREFIX or common locations.
+ *
+ * The variables name an interpreter GJC runs without checking it, so they are
+ * read from the launching shell and user-owned `.env` files only. A project
+ * `.env` may still set them for the commands it runs. A project's own
+ * environment must pass the on-disk `.venv`/`venv` check, which refuses an
+ * interpreter that resolves inside the project. When `VIRTUAL_ENV` names one of
+ * those directories, whatever its source, it keeps its precedence over
+ * `CONDA_PREFIX`: an activated `.venv` that the project `.env` also declares
+ * must not lose to the Conda base environment.
  */
-export function resolveVenvPath(cwd: string): string | undefined {
-	if ($env.VIRTUAL_ENV) return $env.VIRTUAL_ENV;
-	if ($env.CONDA_PREFIX) return $env.CONDA_PREFIX;
+function selectPythonEnv(cwd: string): { venvPath: string; conda: boolean } | undefined {
+	const virtualEnv = $credentialEnv("VIRTUAL_ENV");
+	if (virtualEnv) return { venvPath: virtualEnv, conda: false };
 	const candidates = [path.join(cwd, ".venv"), path.join(cwd, "venv")];
-	for (const candidate of candidates) {
-		if (isAutoDetectedWorkspaceVenv(candidate, cwd)) return candidate;
+	const declared = $env.VIRTUAL_ENV ? pathIdentityKey(path.resolve(cwd, $env.VIRTUAL_ENV)) : undefined;
+	const named = candidates.find(candidate => declared === pathIdentityKey(candidate));
+	if (named && isAutoDetectedWorkspaceVenv(named, cwd)) return { venvPath: named, conda: false };
+	const condaPrefix = $credentialEnv("CONDA_PREFIX");
+	if (condaPrefix) return { venvPath: condaPrefix, conda: true };
+	const venvPath = candidates.find(candidate => isAutoDetectedWorkspaceVenv(candidate, cwd));
+	return venvPath ? { venvPath, conda: false } : undefined;
+}
+
+export function resolveVenvPath(cwd: string): string | undefined {
+	return selectPythonEnv(cwd)?.venvPath;
+}
+
+function resolveSelectedRuntime(cwd: string, env: Record<string, string | undefined>): PythonRuntime | undefined {
+	const selected = selectPythonEnv(cwd);
+	if (!selected) return;
+	const { venvPath, conda } = selected;
+	if (conda && process.platform === "win32") {
+		const pythonPath = path.join(venvPath, "python.exe");
+		if (!fs.existsSync(pythonPath)) return;
+		const key = resolvePathKey(env);
+		const dirs = [venvPath, path.join(venvPath, "Library", "bin"), path.join(venvPath, "Scripts")];
+		if (env[key]) dirs.push(env[key]);
+		env[key] = dirs.join(path.delimiter);
+		env.CONDA_PREFIX = venvPath;
+		return { venvPath, pythonPath, env };
 	}
-	return undefined;
+	const { pythonPath, binDir } = resolvePythonCandidateInVenv(venvPath);
+	if (fs.existsSync(pythonPath)) return runtimeFromVenv(venvPath, pythonPath, binDir, env);
 }
 
 function createRuntimeCancellationError(timedOut: boolean): Error {
@@ -539,14 +581,8 @@ export function resolvePythonRuntime(
 	options: PythonRuntimeOptions = {},
 ): PythonRuntime {
 	const env = { ...baseEnv };
-	const venvPath = env.VIRTUAL_ENV ?? resolveVenvPath(cwd);
-
-	if (venvPath) {
-		const candidate = resolvePythonCandidateInVenv(venvPath);
-		if (fs.existsSync(candidate.pythonPath)) {
-			return runtimeFromVenv(candidate.venvPath, candidate.pythonPath, candidate.binDir, env);
-		}
-	}
+	const selected = resolveSelectedRuntime(cwd, env);
+	if (selected) return selected;
 
 	if (options.managedWorkspaceVenv) {
 		const workspaceManaged = resolveWorkspaceManagedPythonCandidate(cwd);
@@ -577,14 +613,8 @@ export async function ensurePythonRuntime(
 	lifecycle?: PythonRuntimeLifecycleOptions,
 ): Promise<PythonRuntime> {
 	if (options.managedWorkspaceVenv) {
-		const env = { ...baseEnv };
-		const venvPath = env.VIRTUAL_ENV ?? resolveVenvPath(cwd);
-		if (venvPath) {
-			const candidate = resolvePythonCandidateInVenv(venvPath);
-			if (fs.existsSync(candidate.pythonPath)) {
-				return runtimeFromVenv(candidate.venvPath, candidate.pythonPath, candidate.binDir, env);
-			}
-		}
+		const selected = resolveSelectedRuntime(cwd, { ...baseEnv });
+		if (selected) return selected;
 		await ensureWorkspaceManagedVenv(cwd, baseEnv, options.seedPackages ?? RLM_MANAGED_PYTHON_PACKAGES, lifecycle);
 	}
 	return resolvePythonRuntime(cwd, baseEnv, options);
