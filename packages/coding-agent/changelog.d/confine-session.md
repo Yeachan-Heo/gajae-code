@@ -79,3 +79,4 @@
 - A confined session loads only operator grants named for the launch (`--mcp-config`, `--extension`, and explicit SDK options): the user's MCP config, settings-listed and discovered extensions, user hooks, and user-installed plugins no longer load, since their tools run on the host outside the sandbox.
 - Processes a confined command detached from the shell are killed when gjc exits, found by the sandbox profile they run under; ones left by a killed gjc are killed by the next gjc process that runs a confined command.
 - The SDK broker and its session host (also used by `gjc acp`) refuse a confined resume or fork target before starting a host process in the root or reading its project settings and `.env`.
+- Confined `search`, `ast_grep`, and `ast_edit` skip a file beneath the root that has another hard link, checked on the opened file, so they no longer read or rewrite a file shared with a name outside the root.
