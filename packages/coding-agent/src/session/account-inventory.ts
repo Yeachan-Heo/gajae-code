@@ -684,7 +684,10 @@ function selectorMatchesRemovedRow(
 				? row.email?.trim().toLowerCase() === parsed.value.trim().toLowerCase()
 				: parsed.kind === "account"
 					? row.accountId === parsed.value
-					: row.projectId === parsed.value),
+					: parsed.kind === "org"
+						? row.organizationId?.trim().toLowerCase() === parsed.value.trim().toLowerCase() ||
+							row.organizationName?.trim().toLowerCase() === parsed.value.trim().toLowerCase()
+						: row.projectId === parsed.value),
 	);
 }
 
@@ -728,7 +731,7 @@ export async function reconcileFallbackCredentialPins(
 		const selector = parsePersistedCredentialSelector(raw);
 		if (selector?.kind !== "id") continue;
 		const target = resolveFallbackPin(provider, Number(selector.value));
-		if (target?.kind === "email" || target?.kind === "account") {
+		if (target?.kind === "email" || target?.kind === "account" || target?.kind === "org") {
 			candidates.set(provider, `${target.kind}:${target.value}`);
 		}
 	}
@@ -750,7 +753,7 @@ export async function reconcileFallbackCredentialPins(
 			const existingSelector = parsePersistedCredentialSelector(existing);
 			if (existingSelector?.kind !== "id") continue;
 			const resolved = resolveFallbackPin(provider, Number(existingSelector.value));
-			if (resolved?.kind !== "email" && resolved?.kind !== "account") continue;
+			if (resolved?.kind !== "email" && resolved?.kind !== "account" && resolved?.kind !== "org") continue;
 			updated[provider] = `${resolved.kind}:${resolved.value}`;
 			if (updated[provider] !== existing) changed = true;
 		}

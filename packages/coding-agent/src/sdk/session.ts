@@ -216,6 +216,7 @@ import { createReadonlySessionManager, SessionManager, sessionArtifactCapability
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
+	brokerCredentialStoreIdentity,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
@@ -928,6 +929,7 @@ export async function discoverAuthStorage(
 				sourceLabel: `broker ${brokerConfig.url}`,
 				credentialRankingMode,
 				credentialPreferences,
+				credentialStoreIdentity: brokerCredentialStoreIdentity(brokerConfig.url, brokerStore.brokerIncarnation),
 			});
 		} catch (error) {
 			try {
@@ -947,6 +949,7 @@ export async function discoverAuthStorage(
 			sourceLabel: `local ${dbPath}`,
 			credentialRankingMode,
 			credentialPreferences,
+			credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
 		});
 	} catch (error) {
 		// A read-only home (or agent dir) fails here first at startup (#8074). With an
@@ -2274,8 +2277,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
 		authStorage.acquireCredentialScope(credentialSessionId);
 		credentialScopeLeased = true;
-		const persistedPinStoreMatches =
-			startupAuthConfig?.credentialPinStoreIdentity === startupAuthConfig?.credentialStoreIdentity;
+		const activeCredentialStoreIdentity =
+			authStorage.credentialStoreIdentity ?? startupAuthConfig?.credentialStoreIdentity;
+		const persistedPinStoreMatches = startupAuthConfig?.credentialPinStoreIdentity === activeCredentialStoreIdentity;
 		let configuredPins = startupAuthConfig?.credentialPins ?? {};
 		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
 			try {
@@ -2417,14 +2421,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					staleDurableCredentialPins.delete(resolveOAuthStorageProvider(record.provider));
 				} else if (
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 				) {
 					if (
 						pin.kind === "id" &&
-						(!startupAuthConfig?.credentialStoreIdentity ||
-							parseCredentialStoreIdentity(record.credentialStoreIdentity) !==
-								startupAuthConfig.credentialStoreIdentity)
+						(!activeCredentialStoreIdentity ||
+							parseCredentialStoreIdentity(record.credentialStoreIdentity) !== activeCredentialStoreIdentity)
 					) {
 						throw new Error("Durable numeric credential pin authority changed");
 					}
@@ -2442,7 +2449,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			} catch {
 				const unavailableSelector: AuthCredentialSelector | undefined =
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 						? { kind: pin.kind, value: pin.value }
 						: undefined;
@@ -6475,7 +6486,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			asyncJobProviderSessionId: options.providerSessionId,
 			providerSessionId: options.providerSessionId,
 			credentialSessionId,
-			credentialStoreIdentity: startupAuthConfig?.credentialStoreIdentity,
+			credentialStoreIdentity: activeCredentialStoreIdentity,
 			providerCacheSessionId: providerSessionId,
 			forkContextSeed: options.forkContextSeed,
 			providerSessionState: options.providerSessionState,

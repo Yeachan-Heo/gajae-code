@@ -983,4 +983,130 @@ describe("PR 7930 public routing regressions", () => {
 			mismatch.mockRestore();
 		}
 	});
+
+	test("R19 broker snapshot and metadata exclude fallback rows in a shared agent.db", async () => {
+		const sharedDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr7930-shared-"));
+		const sharedPath = path.join(sharedDir, "agent.db");
+		const sharedBrokerStorage = new AuthStorage(await SqliteAuthCredentialStore.open(sharedPath));
+		const sharedServer = startAuthBroker({
+			storage: sharedBrokerStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["token"],
+			disableRefresher: true,
+		});
+		const client = new AuthBrokerClient({ url: sharedServer.url, token: "token" });
+		const sharedLocal = await SqliteAuthCredentialStore.open(sharedPath);
+		let sharedRemote: RemoteAuthCredentialStore | undefined;
+		try {
+			const initial = await client.fetchSnapshot();
+			if (initial.status !== 200) throw new Error("Missing shared snapshot");
+			sharedRemote = new RemoteAuthCredentialStore({
+				client,
+				initialSnapshot: initial.snapshot,
+				streamSnapshots: false,
+			});
+			sharedLocal.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+			sharedLocal.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
+			await sharedBrokerStorage.reload();
+			expect(sharedBrokerStorage.listCredentialInventory()).toEqual([]);
+			const pulled = await client.fetchSnapshot();
+			if (pulled.status !== 200) throw new Error("Missing refreshed snapshot");
+			expect(pulled.snapshot.credentials).toEqual([]);
+			const metadata = await client.fetchCredentialMetadata();
+			expect(metadata.credentials).toEqual([]);
+			const hybridStore = new HybridAuthCredentialStore({
+				broker: sharedRemote,
+				local: sharedLocal,
+				brokerAuthority: AUTHORITY,
+			});
+			expect(hybridStore.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([credential]);
+			const write = await fetch(`${sharedServer.url}/v1/credential`, {
+				method: "POST",
+				headers: { authorization: "Bearer token", "content-type": "application/json" },
+				body: JSON.stringify({ provider: `${AUTHORITY}:${PROVIDER}`, credential }),
+			});
+			expect(write.status).toBe(400);
+		} finally {
+			sharedRemote?.close();
+			sharedLocal.close();
+			await sharedServer.close();
+			sharedBrokerStorage.close();
+			await fs.rm(sharedDir, { recursive: true, force: true });
+		}
+	});
+
+	test("R19 fallback preserves workspace selector across a second workspace with the same email", async () => {
+		const sharedEmailOauth = {
+			type: "oauth" as const,
+			access: "workspace-a-access",
+			refresh: "workspace-a-refresh",
+			expires: Date.now() + 3_600_000,
+			email: "shared@example.com",
+			accountId: "shared-account",
+			organizationId: "org-a",
+		};
+		const unserved = spyOn(remote, "replaceAuthCredentialsRemote").mockRejectedValue(
+			new AuthBrokerUnservedProviderError("openai", [
+				{
+					id: 42,
+					provider: "openai",
+					identityKey: null,
+					credential: { ...sharedEmailOauth, refresh: "__remote__" as const },
+				},
+			]),
+		);
+		try {
+			const store = hybrid();
+			await store.replaceAuthCredentialsRemote("openai", [sharedEmailOauth]);
+			expect(store.resolveFallbackCredentialPin("openai", 42)).toEqual({
+				kind: "org",
+				value: "org-a",
+			});
+			local.upsertAuthCredentialForProvider(`${AUTHORITY}:openai`, {
+				...sharedEmailOauth,
+				access: "workspace-b-access",
+				refresh: "workspace-b-refresh",
+				organizationId: "org-b",
+			});
+			expect(store.resolveFallbackCredentialPin("openai", 42)).toEqual({
+				kind: "org",
+				value: "org-a",
+			});
+			const storage = new AuthStorage(store);
+			await storage.reload();
+			const inventory = storage.listCredentialInventory("openai");
+			const orgA = inventory.find(row => row.organizationId === "org-a");
+			const orgB = inventory.find(row => row.organizationId === "org-b");
+			if (!orgA || !orgB) throw new Error("missing workspace inventory rows");
+			expect(orgA.id).not.toBe(orgB.id);
+			expect(storage.resolveOAuthPinTarget("openai", { kind: "org", value: "org-a" }).credentialId).toBe(orgA.id);
+			expect(() => storage.resolveOAuthPinTarget("openai", { kind: "email", value: "shared@example.com" })).toThrow(
+				/multiple/,
+			);
+			storage.close();
+		} finally {
+			unserved.mockRestore();
+		}
+	});
+
+	test("R19 fallback mapping resolution requires the same durable broker incarnation", async () => {
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		expect(brokerStorage.getOrCreateBrokerIncarnation()).toBe(incarnation);
+		await remote.refreshSnapshot();
+		expect(remote.snapshot.incarnation).toBe(incarnation);
+		local.writeFallbackPinReconciliation(
+			AUTHORITY,
+			PROVIDER,
+			42,
+			{ kind: "email", value: "fallback@example.com" },
+			incarnation,
+		);
+		expect(local.resolveFallbackPinReconciliation(AUTHORITY, PROVIDER, 42, incarnation)).toEqual({
+			kind: "email",
+			value: "fallback@example.com",
+		});
+		expect(
+			local.resolveFallbackPinReconciliation(AUTHORITY, PROVIDER, 42, "replacement-incarnation"),
+		).toBeUndefined();
+	});
 });

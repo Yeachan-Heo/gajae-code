@@ -33,7 +33,7 @@ import type {
 	SnapshotCredential,
 	StoredAuthCredential,
 } from "../auth-storage";
-import { SqliteAuthCredentialStore } from "../auth-storage";
+import { SqliteAuthCredentialStore, selectOrganizationMatches } from "../auth-storage";
 import type { Provider } from "../types";
 import type { RemoteAuthCredentialStore } from "./remote-store";
 import { AuthBrokerMutationRejectedError, AuthBrokerUnservedProviderError } from "./remote-store";
@@ -1017,21 +1017,29 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	/** Resolve a proved broker-id translation whose portable selector still selects one active local row. */
 	resolveFallbackCredentialPin(provider: string, brokerCredentialId: number): AuthCredentialSelector | undefined {
 		if (!this.#brokerAuthority) return undefined;
+		const incarnation = this.#broker.brokerIncarnation;
+		if (!incarnation) return undefined;
 		this.#refreshLocalProviders();
 		if (!this.#localProviders.has(provider)) return undefined;
 		const local = this.#local;
 		if (!local) return undefined;
-		const selector = local.resolveFallbackPinReconciliation(this.#brokerAuthority, provider, brokerCredentialId);
+		const selector = local.resolveFallbackPinReconciliation(
+			this.#brokerAuthority,
+			provider,
+			brokerCredentialId,
+			incarnation,
+		);
 		if (!selector) return undefined;
 		const rows = local.listCredentialInventory(this.#qualifyLocalProvider(provider));
-		const matches = rows.filter(
-			row =>
-				!row.disabled &&
-				row.credentialKind === "oauth" &&
-				(selector.kind === "email"
-					? normalizeEmail(row.email) === selector.value.trim().toLowerCase()
-					: row.accountId?.trim() === selector.value),
-		);
+		const activeOAuthRows = rows.filter(row => !row.disabled && row.credentialKind === "oauth");
+		const matches =
+			selector.kind === "org"
+				? selectOrganizationMatches(activeOAuthRows, selector.value, row => row)
+				: activeOAuthRows.filter(row =>
+						selector.kind === "email"
+							? normalizeEmail(row.email) === selector.value.trim().toLowerCase()
+							: row.accountId?.trim() === selector.value,
+					);
 		return matches.length === 1 ? selector : undefined;
 	}
 
@@ -1075,6 +1083,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		credentials: readonly AuthCredential[],
 	): void {
 		if (unservedEntries.length === 0) return;
+		const incarnation = this.#broker.brokerIncarnation;
+		if (!incarnation) return;
 		const local = this.#requireLocal();
 		const inventory = local.listCredentialInventory(this.#qualifyLocalProvider(provider));
 		for (const entry of unservedEntries) {
@@ -1084,7 +1094,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			if (matching.length !== 1) continue;
 			const selector = portableFallbackPinSelector(matching[0]!, inventory);
 			if (!selector) continue;
-			local.writeFallbackPinReconciliation(authority, provider, entry.id, selector);
+			local.writeFallbackPinReconciliation(authority, provider, entry.id, selector, incarnation);
 		}
 	}
 
@@ -1184,6 +1194,9 @@ function credentialMatchesSnapshotAccount(expected: AuthCredential, actual: Snap
 	const actualEmail = normalizeEmail(actual.email);
 	const expectedAccount = expected.accountId?.trim();
 	const actualAccount = actual.accountId?.trim();
+	const expectedOrg = expected.organizationId?.trim();
+	const actualOrg = actual.organizationId?.trim();
+	if (expectedOrg && actualOrg && expectedOrg.toLowerCase() !== actualOrg.toLowerCase()) return false;
 	if (expectedEmail && actualEmail) {
 		if (expectedEmail !== actualEmail) return false;
 		if (expectedAccount && actualAccount && expectedAccount !== actualAccount) return false;
@@ -1197,6 +1210,18 @@ function credentialMatchesSnapshotAccount(expected: AuthCredential, actual: Snap
 	return false;
 }
 
+function uniqueOrganizationSelector(
+	row: CredentialInventoryRecord,
+	activeOAuthRows: readonly CredentialInventoryRecord[],
+): AuthCredentialSelector | undefined {
+	const organizationId = row.organizationId?.trim();
+	if (!organizationId || !/^\S+$/.test(organizationId)) return undefined;
+	const matches = activeOAuthRows.filter(
+		candidate => candidate.organizationId?.trim().toLowerCase() === organizationId.toLowerCase(),
+	);
+	return matches.length === 1 ? { kind: "org", value: organizationId } : undefined;
+}
+
 /** Persist only a unique portable identity that still names one active local OAuth row. */
 function portableFallbackPinSelector(
 	credential: AuthCredential,
@@ -1204,20 +1229,30 @@ function portableFallbackPinSelector(
 ): AuthCredentialSelector | undefined {
 	if (credential.type !== "oauth") return undefined;
 	const oauthRows = inventory.filter(row => row.credentialKind === "oauth");
+	const activeOAuthRows = oauthRows.filter(row => !row.disabled);
+	const credentialOrg = credential.organizationId?.trim();
+	if (credentialOrg && /^\S+$/.test(credentialOrg)) {
+		const orgMatches = activeOAuthRows.filter(
+			row => row.organizationId?.trim().toLowerCase() === credentialOrg.toLowerCase(),
+		);
+		if (orgMatches.length === 1) return { kind: "org", value: credentialOrg };
+	}
 	const email = credential.email?.trim();
 	if (email && /^[^@\s]+@[^@\s]+$/.test(email)) {
 		const matches = oauthRows.filter(row => normalizeEmail(row.email) === email.toLowerCase());
 		if (matches.length === 1 && !matches[0]!.disabled) {
 			const account = credential.accountId?.trim();
 			if (!account || !matches[0]!.accountId || matches[0]!.accountId === account) {
-				return { kind: "email", value: email };
+				return uniqueOrganizationSelector(matches[0]!, activeOAuthRows) ?? { kind: "email", value: email };
 			}
 		}
 	}
 	const account = credential.accountId?.trim();
 	if (account && /^\S+$/.test(account)) {
 		const matches = oauthRows.filter(row => (row.accountId?.trim() ?? "") === account);
-		if (matches.length === 1 && !matches[0]!.disabled) return { kind: "account", value: account };
+		if (matches.length === 1 && !matches[0]!.disabled) {
+			return uniqueOrganizationSelector(matches[0]!, activeOAuthRows) ?? { kind: "account", value: account };
+		}
 	}
 	return undefined;
 }

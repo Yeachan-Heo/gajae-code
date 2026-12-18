@@ -314,7 +314,7 @@ async function runPin(
 			storage,
 			target,
 			canonicalSelector,
-			credentialStoreIdentity: startupAuth.credentialStoreIdentity,
+			credentialStoreIdentity: storage.credentialStoreIdentity ?? startupAuth.credentialStoreIdentity,
 		});
 		if (flags.json) writeJson({ ok: true, provider, selector: canonicalSelector });
 		else writeText([`Pinned ${provider} to ${canonicalSelector}.`]);
@@ -549,7 +549,7 @@ async function runLogout(providerArg: string | undefined, flags: AccountsCommand
 			inventory,
 			selected.map(candidate => candidate.target.id),
 			{
-				activeStoreIdentity: startupAuth.credentialStoreIdentity,
+				activeStoreIdentity: storage.credentialStoreIdentity ?? startupAuth.credentialStoreIdentity,
 			},
 		);
 		const result = storage.removeAuthCredentialsHard(

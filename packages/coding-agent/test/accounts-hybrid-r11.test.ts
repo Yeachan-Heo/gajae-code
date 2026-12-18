@@ -17,7 +17,7 @@ import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { listAccounts, removeAccount } from "../src/sdk/authorization-accounts";
 import { createAgentSession, discoverAuthStorage } from "../src/sdk/session";
 import { SessionManager } from "../src/session/session-manager";
-import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
+import { brokerCredentialStoreIdentity, resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
 const oauth = (email = "fallback@example.com", organizationId = "org-a") => ({
 	type: "oauth" as const,
@@ -178,14 +178,24 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 	});
 
 	test("F1 refuses a fallback pin without a unique persistable identity and leaves startup usable", async () => {
-		local.upsertAuthCredentialForProvider(`${authority}:anthropic`, oauth("fallback@example.com", "org-b"));
-		expect(await pin("org:org-a")).toMatchObject({
+		local.replaceAuthCredentialsForProvider(`${authority}:anthropic`, [
+			{
+				type: "oauth",
+				access: "access-local",
+				refresh: "refresh-local",
+				expires: Date.now() + 3_600_000,
+				organizationName: "Acme Workspace",
+			},
+		]);
+		expect(await pin("org:Acme Workspace")).toMatchObject({
 			ok: false,
 			error: { message: "This fallback account has no unique portable identity; no pin was written." },
 		});
 		const auth = await discoverAuthStorage(dir, await resolveStartupAuthConfig(dir));
 		try {
-			expect(auth.resolveOAuthPinTarget("anthropic", { kind: "org", value: "org-a" }).credentialId).toBeLessThan(0);
+			expect(
+				auth.resolveOAuthPinTarget("anthropic", { kind: "org", value: "Acme Workspace" }).credentialId,
+			).toBeLessThan(0);
 		} finally {
 			auth.close();
 		}
@@ -212,7 +222,8 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 	});
 
 	test("R18 startup reconciles a numeric broker pin after proven fallback", async () => {
-		const startupBefore = await resolveStartupAuthConfig(dir);
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const activeStoreIdentity = brokerCredentialStoreIdentity(server.url, incarnation);
 		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
 		try {
 			await settings.commitAtomicBatchWithCurrent(() => [
@@ -220,13 +231,19 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 				{
 					path: "auth.credentialPinStoreIdentity",
 					op: "set",
-					value: startupBefore.credentialStoreIdentity,
+					value: activeStoreIdentity,
 				},
 			]);
-			local.writeFallbackPinReconciliation(authority, "anthropic", 42, {
-				kind: "email",
-				value: "fallback@example.com",
-			});
+			local.writeFallbackPinReconciliation(
+				authority,
+				"anthropic",
+				42,
+				{
+					kind: "email",
+					value: "fallback@example.com",
+				},
+				incarnation,
+			);
 			const startup = await resolveStartupAuthConfig(dir);
 			expect(startup.credentialPins).toEqual({ anthropic: "id:42" });
 			using _offline = hookFetch((input, init, next) =>
@@ -261,8 +278,153 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		}
 	});
 
+	test("R19 legacy URL-only numeric pin is never reconciled from a fallback mapping", async () => {
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const legacyIdentity = `broker:${server.url}`;
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:42" } },
+				{ path: "auth.credentialPinStoreIdentity", op: "set", value: legacyIdentity },
+			]);
+			local.writeFallbackPinReconciliation(
+				authority,
+				"anthropic",
+				42,
+				{ kind: "email", value: "other@example.com" },
+				incarnation,
+			);
+			using _offline = hookFetch((input, init, next) =>
+				String(input).startsWith(server.url) ? next(input, init) : Response.json({ data: [] }),
+			);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				startupAuthConfig: await resolveStartupAuthConfig(dir),
+				settings,
+				sessionManager: SessionManager.inMemory(dir),
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				deferOptionalModelRefresh: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+			});
+			try {
+				const reconciled = await resolveStartupAuthConfig(dir);
+				expect(reconciled.credentialPins).toEqual({ anthropic: "id:42" });
+				expect(reconciled.credentialPinStoreIdentity).toBe(legacyIdentity);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("R19 replaced broker database cannot retarget a numeric pin through a reused fallback ID", async () => {
+		const oldIncarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const oldIdentity = brokerCredentialStoreIdentity(server.url, oldIncarnation);
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:42" } },
+				{ path: "auth.credentialPinStoreIdentity", op: "set", value: oldIdentity },
+			]);
+			const url = new URL(server.url);
+			await server.close();
+			brokerStorage.close();
+			brokerStorage = new AuthStorage(await SqliteAuthCredentialStore.open(path.join(dir, "replacement-broker.db")));
+			server = startAuthBroker({
+				storage: brokerStorage,
+				bind: `${url.hostname}:${url.port}`,
+				bearerTokens: ["token"],
+				disableRefresher: true,
+			});
+			const newIncarnation = brokerStorage.getOrCreateBrokerIncarnation();
+			expect(newIncarnation).not.toBe(oldIncarnation);
+			local.upsertAuthCredentialForProvider(`${authority}:anthropic`, oauth("replacement@example.com", "org-b"));
+			local.writeFallbackPinReconciliation(
+				authority,
+				"anthropic",
+				42,
+				{ kind: "email", value: "replacement@example.com" },
+				newIncarnation,
+			);
+			using _offline = hookFetch((input, init, next) =>
+				String(input).startsWith(server.url) ? next(input, init) : Response.json({ data: [] }),
+			);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				startupAuthConfig: await resolveStartupAuthConfig(dir),
+				settings,
+				sessionManager: SessionManager.inMemory(dir),
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				deferOptionalModelRefresh: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+			});
+			try {
+				const reconciled = await resolveStartupAuthConfig(dir);
+				expect(reconciled.credentialPins).toEqual({ anthropic: "id:42" });
+				expect(reconciled.credentialPinStoreIdentity).toBe(oldIdentity);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("R19 org fallback pin survives adding a second workspace with the same email", async () => {
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const activeIdentity = brokerCredentialStoreIdentity(server.url, incarnation);
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:42" } },
+				{ path: "auth.credentialPinStoreIdentity", op: "set", value: activeIdentity },
+			]);
+			local.upsertAuthCredentialForProvider(`${authority}:anthropic`, oauth("fallback@example.com", "org-b"));
+			local.writeFallbackPinReconciliation(authority, "anthropic", 42, { kind: "org", value: "org-a" }, incarnation);
+			using _offline = hookFetch((input, init, next) =>
+				String(input).startsWith(server.url) ? next(input, init) : Response.json({ data: [] }),
+			);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				startupAuthConfig: await resolveStartupAuthConfig(dir),
+				settings,
+				sessionManager: SessionManager.inMemory(dir),
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				deferOptionalModelRefresh: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+			});
+			try {
+				const reconciled = await resolveStartupAuthConfig(dir);
+				expect(reconciled.credentialPins).toEqual({ anthropic: "org:org-a" });
+				expect(reconciled.credentialPinStoreIdentity).toBeUndefined();
+				const sessionStorage = session.modelRegistry.authStorage;
+				expect(sessionStorage.hasSessionCredentialUnavailable("anthropic", session.credentialSessionId)).toBe(
+					false,
+				);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("R18 unproved numeric fallback pin fails closed with repin guidance", async () => {
-		const startupBefore = await resolveStartupAuthConfig(dir);
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const activeStoreIdentity = brokerCredentialStoreIdentity(server.url, incarnation);
 		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
 		try {
 			await settings.commitAtomicBatchWithCurrent(() => [
@@ -270,7 +432,7 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 				{
 					path: "auth.credentialPinStoreIdentity",
 					op: "set",
-					value: startupBefore.credentialStoreIdentity,
+					value: activeStoreIdentity,
 				},
 			]);
 			const startup = await resolveStartupAuthConfig(dir);

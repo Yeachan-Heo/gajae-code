@@ -33,7 +33,7 @@ type SettingDefinition = SettingsSchema[keyof SettingsSchema];
 
 const DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema";
 const PERSISTED_CREDENTIAL_SELECTOR_PATTERN =
-	"^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+)$";
+	"^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+|org:\\S+)$";
 export const JSON_SCHEMA_OUTPUTS = [
 	{
 		path: "schemas/config.schema.json",

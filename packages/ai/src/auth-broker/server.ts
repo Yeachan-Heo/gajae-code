@@ -309,15 +309,23 @@ function computeRotatesInMs(
 	return Math.max(0, rotatesAt - serverNowMs);
 }
 
-/** Drop restricted local-inference rows from every outbound credential-entry payload. */
-function outboundBrokerCredentialEntries<T extends AuthCredentialSnapshotEntry>(entries: readonly T[]): T[] {
-	return entries.filter(entry => !isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential));
+/** Drop restricted local-inference and broker-local fallback rows from outbound credential payloads. */
+function outboundBrokerCredentialEntries<T extends AuthCredentialSnapshotEntry>(
+	storage: AuthStorage,
+	entries: readonly T[],
+): T[] {
+	return entries.filter(
+		entry =>
+			!isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential) &&
+			!storage.isBrokerLocalOnlyProvider(entry.provider),
+	);
 }
 
 function buildSnapshot(
 	storage: AuthStorage,
 	refresher: AuthBrokerRefresher | undefined,
 	epoch: string,
+	incarnation: string,
 	includeEpoch: boolean,
 ): SnapshotResponse {
 	const serverNowMs = Date.now();
@@ -325,18 +333,24 @@ function buildSnapshot(
 	const { wire, nextSweepAt } = resolveRefresherSchedule(refresher, serverNowMs);
 	// The same loopback origin names a different listener on each broker client.
 	// Keep local inference keys in the host store, not in pull or stream snapshots.
-	const credentials: SnapshotEntry[] = outboundBrokerCredentialEntries(base.credentials).map(entry => ({
+	const credentials: SnapshotEntry[] = outboundBrokerCredentialEntries(storage, base.credentials).map(entry => ({
 		...entry,
 		rotatesInMs: computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs),
 	}));
 	return {
-		...(includeEpoch ? { epoch } : {}),
+		...(includeEpoch ? { epoch, incarnation } : {}),
 		generation: base.generation,
 		generatedAt: base.generatedAt,
 		serverNowMs,
 		refresher: wire,
 		credentials,
 	};
+}
+
+/** Reject writes addressed to a broker-local fallback scope in a shared database. */
+function rejectBrokerLocalProviderWrite(storage: AuthStorage, provider: string): Response | undefined {
+	if (!storage.isBrokerLocalOnlyProvider(provider)) return undefined;
+	return json(400, { error: "Provider is stored locally by a hybrid client and cannot be served by the auth-broker" });
 }
 
 /** Build the payload-free credential inventory projection for the metadata route. */
@@ -356,13 +370,16 @@ function buildCredentialMetadata(
 	epoch: string,
 	includeEpoch: boolean,
 ): CredentialMetadataResponse {
-	const credentials = storage.listCredentialInventory().map(record => ({
-		id: record.id,
-		provider: record.provider,
-		type: record.credentialKind,
-		identity: record.identityLabel,
-		disabledCause: record.disabledCause === null ? null : "disabled via auth-broker",
-	}));
+	const credentials = storage
+		.listCredentialInventory()
+		.filter(record => !storage.isBrokerLocalOnlyProvider(record.provider))
+		.map(record => ({
+			id: record.id,
+			provider: record.provider,
+			type: record.credentialKind,
+			identity: record.identityLabel,
+			disabledCause: record.disabledCause === null ? null : "disabled via auth-broker",
+		}));
 	return {
 		...(includeEpoch ? { epoch } : {}),
 		generation: storage.getGeneration(),
@@ -378,6 +395,7 @@ async function serveSnapshot(
 	gate: GenerationGate,
 	refresher: AuthBrokerRefresher | undefined,
 	epoch: string,
+	incarnation: string,
 	peer: string,
 ): Promise<Response> {
 	await storage.reload();
@@ -395,7 +413,7 @@ async function serveSnapshot(
 		currentGeneration !== clientGeneration ||
 		waitMs <= 0
 	) {
-		const body = buildSnapshot(storage, refresher, epoch, includeEpoch);
+		const body = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
 		logger.info("auth-broker snapshot served", {
 			peer,
 			credentials: body.credentials.length,
@@ -416,7 +434,7 @@ async function serveSnapshot(
 	await storage.reload();
 	currentGeneration = storage.getGeneration();
 	if (currentGeneration !== clientGeneration || (includeEpoch && clientTag?.epoch !== epoch)) {
-		const body = buildSnapshot(storage, refresher, epoch, includeEpoch);
+		const body = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
 		logger.info("auth-broker snapshot long-poll changed", {
 			peer,
 			credentials: body.credentials.length,
@@ -438,6 +456,7 @@ function serveSnapshotStream(
 	storage: AuthStorage,
 	refresher: AuthBrokerRefresher | undefined,
 	epoch: string,
+	incarnation: string,
 	peer: string,
 	keepaliveMs: number,
 ): Response {
@@ -510,7 +529,7 @@ function serveSnapshotStream(
 					return;
 				}
 				if (closed) return;
-				const snapshot = buildSnapshot(storage, refresher, epoch, includeEpoch);
+				const snapshot = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
 				// Generation must move forward; a duplicate listener firing without a
 				// real bump is a no-op below (fingerprints unchanged).
 				if (snapshot.generation < lastGeneration) {
@@ -552,7 +571,7 @@ function serveSnapshotStream(
 					cleanup();
 					return;
 				}
-				const initial = buildSnapshot(storage, refresher, epoch, includeEpoch);
+				const initial = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
 				lastGeneration = initial.generation;
 				const initialEvent: SnapshotStreamSnapshotEvent = { kind: "snapshot", ...initial };
 				if (!write(sseEvent("snapshot", initialEvent))) return;
@@ -614,6 +633,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 	}
 	const version = opts.version;
 	const streamKeepaliveMs = opts.streamKeepaliveMs ?? DEFAULT_STREAM_KEEPALIVE_MS;
+	opts.storage.hideBrokerLocalProviders();
 	let epochSequence: number;
 	try {
 		epochSequence = opts.storage.allocateMonotonicSequence(
@@ -626,6 +646,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		);
 	}
 	const epoch = `${epochSequence}-${crypto.randomUUID()}`;
+	const incarnation = opts.storage.getOrCreateBrokerIncarnation();
 
 	const refresher = opts.disableRefresher
 		? undefined
@@ -697,10 +718,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					return json(200, body);
 				}
 				if (req.method === "GET" && pathname === "/v1/snapshot/stream") {
-					return serveSnapshotStream(req, opts.storage, refresher, epoch, peer, streamKeepaliveMs);
+					return serveSnapshotStream(req, opts.storage, refresher, epoch, incarnation, peer, streamKeepaliveMs);
 				}
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
-					return serveSnapshot(req, url, opts.storage, generationGate, refresher, epoch, peer);
+					return serveSnapshot(req, url, opts.storage, generationGate, refresher, epoch, incarnation, peer);
 				}
 				if (req.method === "GET" && (pathname === "/v1/usage" || pathname === "/v1/usage/scoped")) {
 					try {
@@ -792,6 +813,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const { provider, credential } = parsed.data;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					if (localRejected) return localRejected;
 					try {
 						const result = await opts.storage.importCredentialIfAbsent(provider, credential);
 						logger.info("auth-broker credential import-if-absent", {
@@ -805,7 +828,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const response: CredentialIfAbsentUploadResponse = {
 							inserted: result.inserted,
 							reason: result.reason,
-							entries: outboundBrokerCredentialEntries(result.entries),
+							entries: outboundBrokerCredentialEntries(opts.storage, result.entries),
 							...(includeMutationEpoch ? { epoch } : {}),
 						};
 						return json(200, response);
@@ -821,6 +844,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const { provider, credential } = parsed.data;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					if (localRejected) return localRejected;
 					try {
 						// Checked and inserted in the broker store's transaction: a row another client
 						// committed first makes this skipped-existing, never an update of that row.
@@ -836,7 +861,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const response: CredentialIfAbsentUploadResponse = {
 							inserted: result.inserted,
 							reason: result.reason,
-							entries: outboundBrokerCredentialEntries(result.entries),
+							entries: outboundBrokerCredentialEntries(opts.storage, result.entries),
 							...(includeMutationEpoch ? { epoch } : {}),
 						};
 						return json(200, response);
@@ -852,6 +877,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const { provider, credentials } = parsed.data;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, credentials);
 					if (rejected) return rejected;
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					if (localRejected) return localRejected;
 					try {
 						// AuthStorage.set replaces all provider rows in one SQLite transaction.
 						const entries = await opts.storage.setWithReceipt(provider, credentials);
@@ -872,6 +899,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const { provider, credential } = parsed.data;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					if (localRejected) return localRejected;
 					try {
 						const entries = opts.storage.upsertCredential(provider, credential);
 						const identity =
@@ -886,7 +915,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							providerTotal: entries.length,
 						});
 						const response: CredentialUploadResponse = {
-							entries: outboundBrokerCredentialEntries(entries),
+							entries: outboundBrokerCredentialEntries(opts.storage, entries),
 							...(includeMutationEpoch ? { epoch } : {}),
 						};
 						return json(200, response);

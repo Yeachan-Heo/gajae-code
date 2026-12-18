@@ -137,6 +137,7 @@ export const refresherScheduleSchema = z
 export const snapshotResponseSchema = z
 	.object({
 		epoch: z.string().min(1).optional(),
+		incarnation: z.string().min(1).optional(),
 		generation: z.number().int(),
 		generatedAt: z.number(),
 		serverNowMs: z.number(),

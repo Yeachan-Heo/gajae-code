@@ -274,6 +274,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#snapshotReceivedAt = Date.now();
 	#generation = 0;
 	#epoch?: string;
+	#incarnation?: string;
 	#retiredEpochs = new Set<string>();
 	#snapshotAuthorityTail: Promise<void> = Promise.resolve();
 	#snapshotListeners = new Set<() => void>();
@@ -337,6 +338,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	get client(): AuthBrokerClient {
 		return this.#client;
+	}
+
+	/** Durable identity of the broker database learned from the latest snapshot. */
+	get brokerIncarnation(): string | undefined {
+		return this.#incarnation;
 	}
 
 	/** Wait for redacted presentation hydration and initial inventory metadata. */
@@ -542,6 +548,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#generation = generation;
 		if (!this.#loadingInitialSnapshot) this.#snapshotAuthoritative = true;
 		this.#epoch = snapshot.epoch ?? this.#epoch;
+		this.#incarnation = snapshot.incarnation;
 		this.#snapshotReceivedAt = Date.now();
 		if (generationChanged) {
 			this.#inventoryMetadata.clear();

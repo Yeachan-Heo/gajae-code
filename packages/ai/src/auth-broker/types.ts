@@ -73,6 +73,8 @@ export type SnapshotEntry = AuthCredentialSnapshotEntry & {
 export interface SnapshotResponse extends Omit<AuthCredentialSnapshot, "credentials"> {
 	/** Stable for one broker process; changes when the broker restarts. */
 	epoch?: string;
+	/** Durable broker database identity; stable across restarts, changes when the database is replaced. */
+	incarnation?: string;
 	serverNowMs: number;
 	refresher: RefresherSchedule;
 	credentials: SnapshotEntry[];
