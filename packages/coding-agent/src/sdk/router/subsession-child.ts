@@ -246,6 +246,7 @@ class RouterSubsessionChild implements SubsessionChild {
 	readonly transcriptRef: string;
 	readonly #connectionId: string;
 	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string }>();
+	#closing = false;
 	readonly #steers = new Map<string, { binding: string; wireRef: string }>();
 	readonly #cursors = new Map<string, ReadCursor>();
 
@@ -276,15 +277,35 @@ class RouterSubsessionChild implements SubsessionChild {
 		if (JSON.stringify(pinFrom(value)) !== JSON.stringify(this.pin))
 			throw new SubsessionError("not_owned", "Child host authority changed.");
 	}
+	#assertNotClosing(): void {
+		if (this.#closing) throw new SubsessionError("closed", "The child is closing.");
+	}
 	async #authorize(): Promise<void> {
 		this.#assertAttachment();
 		this.#assertPin(result(await this.parent.childAuthority(this.sessionId)).pin);
 		this.#assertAttachment();
 	}
-	async #request(frame: Record<string, unknown>): Promise<Record<string, unknown>> {
+	async #request(frame: Record<string, unknown>, options?: { turn?: boolean }): Promise<Record<string, unknown>> {
+		const turn = options?.turn === true;
+		if (turn) this.#assertNotClosing();
 		await this.#authorize();
+		if (turn) this.#assertNotClosing();
 		const response = await this.router.request(this.sessionId, frame, this.attachment.generation, this.attachment, {
-			beforeDispatch: () => this.#assertAttachment(),
+			beforeDispatch: () => {
+				this.#assertAttachment();
+				if (turn) this.#assertNotClosing();
+			},
+			...(turn
+				? {
+						dispatchFence: async (dispatch: () => Promise<Record<string, unknown>>) => {
+							// Re-observe the Broker's close barrier at the dispatch boundary so an
+							// authorization that raced close initiation cannot still send the turn.
+							await this.#authorize();
+							this.#assertNotClosing();
+							return await dispatch();
+						},
+					}
+				: {}),
 		});
 		this.#assertAttachment();
 		return response;
@@ -296,7 +317,9 @@ class RouterSubsessionChild implements SubsessionChild {
 		return owned.wireRef;
 	}
 	async prompt(text: string, clientRef: string): Promise<SubsessionTurn> {
+		this.#assertNotClosing();
 		await this.#authorize();
+		this.#assertNotClosing();
 		let reserved = this.#turns.get(clientRef);
 		if (reserved && reserved.text !== text)
 			throw new SubsessionError("idempotency_conflict", "Prompt reference already used.");
@@ -308,17 +331,21 @@ class RouterSubsessionChild implements SubsessionChild {
 			this.#turns.set(clientRef, reserved);
 		}
 		const response = result(
-			await this.#request({
-				type: "control_request",
-				operation: "turn.prompt",
-				input: { text, clientRef: reserved.wireRef },
-			}),
+			await this.#request(
+				{
+					type: "control_request",
+					operation: "turn.prompt",
+					input: { text, clientRef: reserved.wireRef },
+				},
+				{ turn: true },
+			),
 		);
 		const turn = { clientRef, commandId: string(response.commandId), turnId: string(response.turnId) };
 		reserved.turn = turn;
 		return turn;
 	}
 	async steer(text: string, clientRef: string, expected: SubsessionTurn): Promise<"queued" | "acknowledged"> {
+		this.#assertNotClosing();
 		this.#owned(expected);
 		const binding = JSON.stringify([text, expected.commandId, expected.turnId]);
 		let steer = this.#steers.get(clientRef);
@@ -330,11 +357,18 @@ class RouterSubsessionChild implements SubsessionChild {
 			this.#steers.set(clientRef, steer);
 		}
 		const response = result(
-			await this.#request({
-				type: "control_request",
-				operation: "turn.steer",
-				input: { text, clientRef: steer.wireRef, expectedSdkRunToken: `${expected.commandId}:${expected.turnId}` },
-			}),
+			await this.#request(
+				{
+					type: "control_request",
+					operation: "turn.steer",
+					input: {
+						text,
+						clientRef: steer.wireRef,
+						expectedSdkRunToken: `${expected.commandId}:${expected.turnId}`,
+					},
+				},
+				{ turn: true },
+			),
 		);
 		if (response.accepted !== true) throw new SubsessionError("unavailable", "Child steer was not accepted.");
 		return response.status === "acknowledged" ? "acknowledged" : "queued";
@@ -437,6 +471,7 @@ class RouterSubsessionChild implements SubsessionChild {
 		return response.status;
 	}
 	async close(): Promise<"closed" | "uncertain"> {
+		this.#closing = true;
 		return await closeChild(this.parent, this.sessionId);
 	}
 }

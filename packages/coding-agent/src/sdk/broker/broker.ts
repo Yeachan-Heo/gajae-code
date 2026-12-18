@@ -2068,6 +2068,11 @@ export class Broker {
 	readonly parentConnections = new ParentConnections();
 	readonly #parentSeedAbortListeners = new Map<string, () => void>();
 	readonly #parentCloses = new Map<string, Promise<"closed" | "uncertain" | "retained">>();
+	/**
+	 * Synchronously set before a spawn close awaits proof verification, so child
+	 * turn/steer authorization rejects while the authority is still "active".
+	 */
+	readonly #closingSpawnAuthorities = new Set<string>();
 	readonly #parentSpawnPending = new WeakMap<BrokerConnectionIdentity, Map<string, Set<Promise<void>>>>();
 	readonly #parentTurns = new Map<string, Map<string, string>>();
 	readonly #parentTurnCancellations = new Map<string, Promise<BrokerResponse>>();
@@ -2461,7 +2466,13 @@ export class Broker {
 		}
 		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
 		const pin = authority && spawnPinFromAuthority(authority);
-		if (!pin || !authority || !this.parentConnections.owns(authority) || authority.closeState !== "active")
+		if (
+			!pin ||
+			!authority ||
+			!this.parentConnections.owns(authority) ||
+			authority.closeState !== "active" ||
+			this.#closingSpawnAuthorities.has(claim.lifecycleIdentity)
+		)
 			return error("not_owned", "Child authority is unavailable or closing.");
 		if (operation === "subsession.child") return { ok: true, result: { pin } };
 		const turns = this.#parentTurns.get(claim.lifecycleIdentity) ?? new Map<string, string>();
@@ -4783,6 +4794,9 @@ export class Broker {
 	): Promise<"closed" | "uncertain" | "retained"> {
 		const store = this.#spawnAuthority;
 		if (!store) return "retained";
+		// Fence child turns/steers synchronously, before the first await can leave
+		// authority.closeState "active" while substrate proof verification is pending.
+		this.#closingSpawnAuthorities.add(lifecycleIdentity);
 		try {
 			const claim = store.claim(lifecycleIdentity);
 			let authority = store.authority(lifecycleIdentity);
@@ -4906,6 +4920,7 @@ export class Broker {
 				store.authority(lifecycleIdentity)?.closeState === "closed" ||
 				store.claim(lifecycleIdentity)?.state === "closed"
 			) {
+				this.#closingSpawnAuthorities.delete(lifecycleIdentity);
 				this.#parentSeedAbortListeners.get(lifecycleIdentity)?.();
 				this.#parentSeedAbortListeners.delete(lifecycleIdentity);
 			}

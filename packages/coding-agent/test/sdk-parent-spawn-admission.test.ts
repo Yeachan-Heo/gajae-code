@@ -87,6 +87,7 @@ async function fixture(
 	let rejectSeed = false;
 	let closeReleases = true;
 	let beforeClose: (() => Promise<void>) | undefined;
+	let beforeVerify: (() => Promise<void>) | undefined;
 	let activeSeedToken: string | undefined;
 	let beforeSeedResult: (() => Promise<void>) | undefined;
 	let seedUncertain = false;
@@ -250,7 +251,10 @@ async function fixture(
 					},
 				};
 			},
-			verify: async () => (childAlive ? "verified" : "gone"),
+			verify: async () => {
+				await beforeVerify?.();
+				return childAlive ? "verified" : "gone";
+			},
 			resolveLifecycleOwner: async () => ({ ok: true, owner: { pid: process.pid, incarnation } }),
 			close: async () => {
 				closeCount++;
@@ -359,6 +363,9 @@ async function fixture(
 		},
 		setBeforeClose(value: () => Promise<void>) {
 			beforeClose = value;
+		},
+		setBeforeVerify(value: (() => Promise<void>) | undefined) {
+			beforeVerify = value;
 		},
 		setActiveSeedToken(token: string) {
 			activeSeedToken = token;
@@ -828,6 +835,35 @@ describe("connection-owned parent spawn admission", () => {
 				error: { code: "not_owned" },
 			});
 		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("fences child turn authorization while close awaits proof verification", async () => {
+		const f = await fixture();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			await f.spawn();
+			f.setBeforeVerify(async () => {
+				f.setBeforeVerify(undefined);
+				entered.resolve();
+				await release.promise;
+			});
+			const input = { sessionId: f.childId };
+			const closing = f.owner.global("subsession.close", input);
+			await entered.promise;
+			// The close barrier is set before the first verify await, while closeState is still active.
+			expect((await f.store()).listAuthorities()[0]?.closeState).toBe("active");
+			await expect(f.owner.global("subsession.child", input)).rejects.toMatchObject({ code: "not_owned" });
+			await expect(
+				f.owner.global("subsession.turn.prepare", input, { idempotencyKey: "during-close" }),
+			).rejects.toMatchObject({ code: "not_owned" });
+			release.resolve();
+			expect(await closing).toMatchObject({ result: { status: "closed" } });
+			expect((await f.store()).listAuthorities()[0]?.closeState).toBe("closed");
+		} finally {
+			release.resolve();
 			await f.dispose();
 		}
 	});
