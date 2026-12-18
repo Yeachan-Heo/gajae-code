@@ -108,6 +108,8 @@ function modelsConfig(profileDefault: readonly string[]): string {
 async function fixture(options?: {
 	durableDefaultProfile?: string;
 	projectSettings?: Record<string, unknown>;
+	globalModelRoles?: Record<string, unknown>;
+	globalAgentModelOverrides?: Record<string, unknown>;
 }): Promise<Fixture> {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-root-control-"));
 	roots.push(root);
@@ -126,8 +128,10 @@ async function fixture(options?: {
 			todo: { reminders: false },
 			startup: { networkPrewarm: false },
 			defaultThinkingLevel: ThinkingLevel.Low,
-			modelRoles: { default: initialSelector },
-			task: { agentModelOverrides: { executor: initialSelector } },
+			modelRoles: { default: initialSelector, ...(options?.globalModelRoles ?? {}) },
+			task: {
+				agentModelOverrides: { executor: initialSelector, ...(options?.globalAgentModelOverrides ?? {}) },
+			},
 			...(options?.durableDefaultProfile ? { modelProfile: { default: options.durableDefaultProfile } } : {}),
 		}),
 	);
@@ -488,6 +492,33 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
 		expect(f.settings.getOverride("modelRoles")?.image).toBe(fallbackSelector);
 		expect(f.settings.get("modelRoles")?.image).toBe(fallbackSelector);
+	});
+
+	it("preserves unrelated durable bare role aliases on session-preset default selection", async () => {
+		const retiredAlias = "retired-bare-alias";
+		const f = await fixture({
+			globalModelRoles: { image: retiredAlias },
+			globalAgentModelOverrides: { critic: retiredAlias },
+		});
+		await activatePreset(f);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({
+			default: `${initialSelector}:off`,
+			image: retiredAlias,
+		});
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({
+			executor: fallbackSelector,
+			critic: retiredAlias,
+		});
 	});
 
 	it("preserves unrelated runtime role overrides on role-only materialization", async () => {

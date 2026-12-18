@@ -4662,6 +4662,40 @@ describe("model profile activation", () => {
 		expect(session.getActiveModelProfile()).toBeUndefined();
 	});
 
+	test("materialization preserves unrelated durable stale bare aliases verbatim", async () => {
+		const baseRegistry = fakeRegistry();
+		const registry = {
+			...baseRegistry,
+			getAvailable: () => baseRegistry.getAll(),
+		} as unknown as ModelRegistry;
+		const session = Object.assign(fakeSession(), { modelRegistry: registry });
+		session.setActiveModelProfile("profile-a", true);
+		const settings = Settings.isolated({
+			"modelProfile.default": "profile-a",
+			modelRoles: { image: "retired-bare-alias" },
+			"task.agentModelOverrides": { critic: "retired-bare-alias" },
+		});
+
+		const materialized = await materializeActiveModelProfileAssignments({
+			session,
+			settings,
+			assignments: new Map([
+				["default", "provider-c/default"],
+				["executor", "provider-c/executor"],
+			]),
+		});
+
+		expect(materialized).toBe(true);
+		expect(settings.get("modelRoles")).toEqual({
+			default: "provider-c/default",
+			image: "retired-bare-alias",
+		});
+		expect(settings.get("task.agentModelOverrides")).toEqual({
+			critic: "retired-bare-alias",
+			executor: "provider-c/executor",
+		});
+	});
+
 	test("materialization retains committed ownership and fail-closes when chain publication fails", async () => {
 		const session = fakeSession();
 		const settings = Settings.isolated({ "modelProfile.default": "profile-a" });
