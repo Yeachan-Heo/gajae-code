@@ -1542,6 +1542,15 @@ export declare function flockExclusiveFd(fd: number, timeoutMs: number): string
  */
 export declare function flockUnlockFd(fd: number): string
 
+/**
+ * Flush a directory entry change (creation, rename, or unlink) to durable
+ * storage.
+ *
+ * On Windows this calls `FlushFileBuffers` on a directory handle,
+ * which Node's `FileHandle.sync` cannot provide for directories.
+ */
+export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
+
 /** Fuzzy file path search for autocomplete. */
 export declare function fuzzyFind(options: FuzzyFindOptions): Promise<FuzzyFindResult>
 

@@ -72,6 +72,7 @@ export const executeShell = nativeBindings.executeShell;
 export const extractSegments = nativeBindings.extractSegments;
 export const flockExclusiveFd = nativeBindings.flockExclusiveFd;
 export const flockUnlockFd = nativeBindings.flockUnlockFd;
+export const flushDirectoryEntryPath = nativeBindings.flushDirectoryEntryPath;
 export const fuzzyFind = nativeBindings.fuzzyFind;
 export const getDoctorLinkProtocolVersion = nativeBindings.getDoctorLinkProtocolVersion;
 export const getSupportedLanguages = nativeBindings.getSupportedLanguages;
