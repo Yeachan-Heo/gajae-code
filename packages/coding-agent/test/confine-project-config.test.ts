@@ -457,6 +457,9 @@ describe("confined resume root", () => {
 			const previousCwd = getProjectDir();
 			const previousExitCode = process.exitCode;
 			setProjectDir(root);
+			// The launch reports the root as the project directory spells it (`/var` rather than
+			// `/private/var` on macOS).
+			const launchRoot = getProjectDir();
 			let stderr: string;
 			try {
 				const argv = ["--confine", "--resume", "--session-dir", store];
@@ -488,7 +491,7 @@ describe("confined resume root", () => {
 				forkFrom.mockRestore();
 			}
 			expect(stderr).toBe(
-				`--confine refused: the session is confined to ${elsewhere}, not to this directory (${root}). A confined session resumes only in its own root: run gjc --confine there.\n`,
+				`--confine refused: the session is confined to ${elsewhere}, not to this directory (${launchRoot}). A confined session resumes only in its own root: run gjc --confine there.\n`,
 			);
 			expect(open).not.toHaveBeenCalled();
 			expect(forkFrom).not.toHaveBeenCalled();
