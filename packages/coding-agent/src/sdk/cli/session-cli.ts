@@ -139,6 +139,7 @@ const TAIL_OFFLINE_SCAN_CHUNK_BYTES = 64 * 1024;
 const TAIL_OFFLINE_MAX_SCAN_BYTES = 4 * 1024 * 1024;
 const TAIL_OFFLINE_MAX_SCANNED_LINES = 4_096;
 const TAIL_OFFLINE_MAX_LINE_BYTES = 256 * 1024;
+const HOST_TAIL_HASH_CHUNK_BYTES = 1024 * 1024;
 const transcriptDecoder = new TextDecoder("utf-8", { fatal: true });
 const SEARCH_PROBE_TIMEOUT_MS = 2_000;
 const SEARCH_PROBE_MAX_ROWS = 100;
@@ -1752,17 +1753,40 @@ async function readRetainedTranscriptTail(
 	if (hostStorage) {
 		try {
 			const storage = await hostStorage;
-			if (!storage.readSnapshotSync) throw retainedTranscriptUnavailable();
-			const snapshot = storage.readSnapshotSync(savedSession.path);
-			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, snapshot.stat))
+			if (savedSession.identity.size < 0 || !Number.isSafeInteger(savedSession.identity.size))
+				throw retainedTranscriptUnavailable();
+			const readRangeSnapshot = storage.readRangeSync
+				? async (start: number, length: number) => storage.readRangeSync!(savedSession.path, start, length)
+				: storage.readRange
+					? (start: number, length: number) => storage.readRange!(savedSession.path, start, length)
+					: undefined;
+			if (!readRangeSnapshot) throw retainedTranscriptUnavailable();
+			const before = storage.statSync(savedSession.path);
+			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, before))
 				throw retainedTranscriptIdentityMismatch();
-			if (snapshot.bytes.byteLength !== snapshot.stat.size) throw retainedTranscriptUnavailable();
-			const sha256 = createHash("sha256").update(snapshot.bytes).digest("hex");
-			if (sha256 !== savedSession.identity.sha256) throw retainedTranscriptIdentityMismatch();
+			if (before.size !== savedSession.identity.size) throw retainedTranscriptUnavailable();
+			const hasher = createHash("sha256");
+			for (let offset = 0; offset < before.size; offset += HOST_TAIL_HASH_CHUNK_BYTES) {
+				const length = Math.min(HOST_TAIL_HASH_CHUNK_BYTES, before.size - offset);
+				const range = await readRangeSnapshot(offset, length);
+				if (range.bytes.byteLength !== length) throw retainedTranscriptUnavailable();
+				if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, range.stat))
+					throw retainedTranscriptIdentityMismatch();
+				hasher.update(range.bytes);
+			}
+			if (hasher.digest("hex") !== savedSession.identity.sha256) throw retainedTranscriptIdentityMismatch();
 			const entries = await scanRetainedTranscriptTail(
 				{
-					size: snapshot.stat.size,
-					readRange: async (start, end) => snapshot.bytes.subarray(start, end),
+					size: before.size,
+					readRange: async (start, end) => {
+						const range = await readRangeSnapshot(start, end - start);
+						if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, range.stat))
+							throw new RetainedTranscriptTailError(
+								"changed",
+								"Retained transcript history changed while reading; refusing to replay it.",
+							);
+						return range.bytes;
+					},
 				},
 				{ boundaryId: afterTranscriptId },
 			);

@@ -465,6 +465,20 @@ export interface SessionStorage extends SessionStorageReader {
 	 * for a partial deletion.
 	 */
 	deleteSessionVerified?(target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult>;
+	/**
+	 * Capture exact artifact-directory authority before a verified delete detaches it.
+	 * Uses the same backend path mapping as deleteSessionVerified; returns absent when
+	 * no artifact directory exists and fails closed on a non-directory sibling.
+	 */
+	captureVerifiedDeleteArtifactsSync?(transcriptPath: string): SessionArtifactsDeletionAuthority;
+	/**
+	 * Verify that a real-name-removal backend retained only its payload-free
+	 * deterministic `.removing` namespace for the authorized artifact identity.
+	 */
+	verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?(
+		plannedArtifactsPath: string,
+		identity: SessionStorageFileIdentity,
+	): boolean;
 	openWriter(path: string, options?: SessionStorageWriterOpenOptions): SessionStorageWriter;
 	/** Open a bounded synchronous byte-oriented writer for disposable sidecars. */
 	openBufferedWriter?(path: string, options?: SessionStorageWriterOpenOptions): SessionStorageBufferedWriter;
@@ -490,6 +504,10 @@ export interface SessionStorageFileIdentity {
 	mtimeNs: bigint;
 	sha256: string;
 }
+
+export type SessionArtifactsDeletionAuthority =
+	| { kind: "absent" }
+	| { kind: "present"; identity: SessionStorageFileIdentity; tree: NativeDirectoryTreeSnapshot };
 
 /** Kind of verification failure surfaced by {@link deleteSessionVerified}. */
 export type VerifiedDeleteFailureKind =
@@ -2552,6 +2570,37 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	 * revalidate, transcript last. Partial deletion returns typed cleanup_pending
 	 * evidence; identity/symlink/containment/header/cwd mismatch throws.
 	 */
+	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority {
+		const artifactsDir = transcriptPath.endsWith(".jsonl") ? transcriptPath.slice(0, -6) : transcriptPath;
+		const identity = this.#optionalDirectoryIdentity(artifactsDir);
+		if (!identity) return { kind: "absent" };
+		return { kind: "present", identity, tree: snapshotDirectoryTree(artifactsDir) };
+	}
+
+	verifyVerifiedDeleteArtifactsNamespaceScrubbedSync(
+		plannedArtifactsPath: string,
+		identity: SessionStorageFileIdentity,
+	): boolean {
+		const retainedPath = `${plannedArtifactsPath}.removing`;
+		try {
+			const retainedIdentity = this.#optionalDirectoryIdentity(retainedPath);
+			if (!retainedIdentity || retainedIdentity.dev !== identity.dev || retainedIdentity.ino !== identity.ino)
+				return false;
+			const tree = snapshotDirectoryTree(retainedPath);
+			return (
+				tree.rootDev === String(identity.dev) &&
+				tree.rootIno === String(identity.ino) &&
+				tree.entries.every(
+					entry =>
+						entry.kind === "directory" ||
+						(entry.kind === "file" && entry.size === "0" && entry.sha256 === emptyFileSha256),
+				)
+			);
+		} catch {
+			return false;
+		}
+	}
+
 	async deleteSessionVerified(
 		target: VerifiedSessionDeleteTarget,
 		inspectProtocol?: ManagedGcProtocolScopeInspector,
@@ -3077,11 +3126,79 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (!artifactsIdentity && expectedArtifactsIdentity && !detachedArtifactsPath && !artifactsRemoved) {
 			// Absence at the original path alone is not completion: native recursive removal
 			// may retain the planned root or its deterministic `.removing` final-stage root.
-			if (fs.existsSync(plannedArtifactsPath) || fs.existsSync(artifactRemovalRoot))
+			const retainedCandidates = [plannedArtifactsPath, artifactRemovalRoot].filter(candidate =>
+				fs.existsSync(candidate),
+			);
+			if (retainedCandidates.length === 0) {
+				if (!expectedArtifactsTree)
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Artifact removal cannot be inferred from canonical-path absence without a persisted tree snapshot",
+					);
+				return await finishArtifactPhase();
+			}
+			if (!expectedArtifactsTree)
 				throw new SessionDeleteVerificationError(
 					"artifacts",
-					"Authorized artifact removal root remains after restart",
+					"Authorized artifact removal root remains without a persisted tree snapshot",
 				);
+			for (const candidate of retainedCandidates) {
+				const retainedIdentity = this.#optionalDirectoryIdentity(candidate);
+				if (
+					!retainedIdentity ||
+					retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
+					retainedIdentity.ino !== expectedArtifactsIdentity.ino
+				)
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Detached artifact identity changed before restart reconciliation",
+					);
+				const removal = removeDirectoryTreeExact(
+					candidate,
+					expectedArtifactsTree,
+					authorizedTranscriptParentIdentity,
+				);
+				if (removal.ok) continue;
+				const retainedRoot = removal.detachedPath ?? candidate;
+				if (retainedRoot !== candidate && retainedRoot !== retainedArtifactRoot(candidate))
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Native artifact removal returned an unauthorized root",
+					);
+				const retainedTree = snapshotDirectoryTree(retainedRoot);
+				if (
+					retainedTree.rootDev !== String(expectedArtifactsIdentity.dev) ||
+					retainedTree.rootIno !== String(expectedArtifactsIdentity.ino)
+				)
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Retained artifact root identity changed during partial cleanup",
+					);
+				if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Partial artifact cleanup expanded retained tree authority",
+					);
+				return {
+					kind: "cleanup_pending",
+					phase: "artifacts",
+					error: new SessionDeleteVerificationError(
+						"artifacts",
+						`Exact detached artifact removal rejected: ${removal.code}`,
+					),
+					artifactsIdentity: expectedArtifactsIdentity,
+					detachedArtifactsPath: retainedRoot,
+					artifactsTree: retainedTree,
+					...((removal as typeof removal & { payloadDurable?: boolean }).payloadDurable === true
+						? { artifactsPayloadDurable: true as const }
+						: {}),
+					...(removal.retainedSuccessorPath ? { retainedSuccessorPath: removal.retainedSuccessorPath } : {}),
+					...(removal.retainedPlaceholderPath ? { retainedPlaceholderPath: removal.retainedPlaceholderPath } : {}),
+					...(removal.retainedUnknownPath ? { retainedUnknownPath: removal.retainedUnknownPath } : {}),
+					transcriptIdentity,
+					...ownerResultFields(),
+				};
+			}
 			return await finishArtifactPhase();
 		}
 
@@ -4002,6 +4119,20 @@ export class MemorySessionStorage implements SessionStorage {
 		const entry = this.#files.get(path);
 		if (!entry) throw new Error(`File not found: ${path}`);
 		return { bytes: Buffer.from(entry.content), stat: this.#statFor(entry) };
+	}
+	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority {
+		const artifactsPath = transcriptPath.endsWith(".jsonl") ? transcriptPath.slice(0, -6) : transcriptPath;
+		if (this.#files.has(artifactsPath))
+			throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+		return { kind: "absent" };
+	}
+	verifyVerifiedDeleteArtifactsNamespaceScrubbedSync(
+		plannedArtifactsPath: string,
+		_identity: SessionStorageFileIdentity,
+	): boolean {
+		return [plannedArtifactsPath, `${plannedArtifactsPath}.removing`].every(
+			candidate => !this.#files.has(candidate) || this.#files.get(candidate)?.content.byteLength === 0,
+		);
 	}
 	/**
 	 * Bounded recorded-length read with descriptor identity validation: mirrors the

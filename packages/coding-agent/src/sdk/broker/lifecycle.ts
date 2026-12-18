@@ -74,6 +74,7 @@ import { liveSessionOwnershipModeFor, type SessionOwnershipMode } from "../../se
 import {
 	FileSessionStorage,
 	type NativeDirectoryTreeSnapshot,
+	type SessionArtifactsDeletionAuthority,
 	SessionDeleteVerificationError,
 	type SessionStorage,
 	type SessionStorageFileIdentity,
@@ -7140,6 +7141,7 @@ function hostStoreDeleteReceipt(input: {
 	metadataRoot: string;
 	phase: "artifacts" | "transcript";
 	artifactsRemoved?: boolean;
+	artifactsAbsentAtAuthorization?: true;
 	artifactsIdentity?: SessionStorageFileIdentity;
 	artifactTree?: NativeDirectoryTreeSnapshot;
 	detachedArtifactsPath?: string;
@@ -7169,6 +7171,9 @@ function hostStoreDeleteReceipt(input: {
 		metadataRoot: input.metadataRoot,
 		transcriptIdentity: serializeCleanupIdentity(transcriptIdentity),
 		...(input.artifactsRemoved === true ? { artifactsRemoved: true } : {}),
+		...(input.artifactsAbsentAtAuthorization === true && input.artifactsRemoved !== true
+			? { artifactsAbsentAtAuthorization: true as const }
+			: {}),
 		...(input.artifactsIdentity ? { artifactsIdentity: serializeCleanupIdentity(input.artifactsIdentity) } : {}),
 		...(input.artifactTree && input.artifactsIdentity && target.plannedArtifactsPath
 			? {
@@ -7246,6 +7251,19 @@ function replayHostStoreDeleteTarget(
 		(artifactsIdentity || cleanup.artifactTree || cleanup.detachedArtifactsPath)
 	)
 		return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains artifact authority.");
+	if (cleanup.artifactsRemoved === true && cleanup.artifactsAbsentAtAuthorization !== undefined)
+		return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains absence authority.");
+	if (cleanup.artifactsAbsentAtAuthorization !== undefined && cleanup.artifactsAbsentAtAuthorization !== true)
+		return fail("terminal_uncertain", "Host-store artifact absence receipt is invalid.");
+	if (cleanup.artifactsRemoved !== true && cleanup.artifactsAbsentAtAuthorization === true) {
+		if (artifactsIdentity || cleanup.artifactTree || cleanup.detachedArtifactsPath)
+			return fail("terminal_uncertain", "Host-store artifact absence receipt retains artifact authority.");
+	} else if (cleanup.artifactsRemoved !== true && (!artifactsIdentity || !artifactTreeIdentity)) {
+		return fail(
+			"terminal_uncertain",
+			"Host-store artifact cleanup receipt lacks persisted artifact-tree identity authority.",
+		);
+	}
 	if (cleanup.artifactsRemoved !== true && (artifactsIdentity !== undefined) !== (artifactTreeIdentity !== undefined))
 		return fail("terminal_uncertain", "Host-store artifact cleanup receipt lacks its immutable tree snapshot.");
 	if (
@@ -7265,6 +7283,9 @@ function replayHostStoreDeleteTarget(
 			plannedArtifactsPath,
 			plannedTranscriptPath,
 			...(cleanup.artifactsRemoved === true ? { artifactsRemoved: true } : {}),
+			...(cleanup.artifactsRemoved !== true && cleanup.artifactsAbsentAtAuthorization === true
+				? { artifactsAbsentAtAuthorization: true as const }
+				: {}),
 			...(cleanup.artifactsRemoved !== true && artifactsIdentity
 				? { expectedArtifactsIdentity: artifactsIdentity }
 				: {}),
@@ -7382,6 +7403,11 @@ async function validateHostStoreDelete(
 			canonicalExistingPath(replay.metadataRoot) !== canonicalRequestedRoot
 		)
 			return fail("invalid_input", "Cleanup receipt does not match the requested saved-session locator.");
+		if (replay.target.detachedArtifactsPath === replay.target.plannedArtifactsPath)
+			replay.target.plannedArtifactsPath = path.join(
+				path.dirname(replay.target.transcriptPath),
+				`.gjc-delete-${randomUUID()}-artifacts`,
+			);
 		return { storage, target: replay.target, metadataRoot: canonicalRequestedRoot };
 	}
 	const validated = await validateHostStoredTranscript(
@@ -7396,6 +7422,22 @@ async function validateHostStoreDelete(
 	if ("ok" in validated) return validated;
 	const nlink = validated.storageIdentity?.nlink ?? "1";
 	if (!/^[0-9]+$/.test(nlink)) return fail("invalid_input", "Saved session transcript link identity is invalid.");
+	if (typeof storage.captureVerifiedDeleteArtifactsSync !== "function")
+		return fail(
+			"invalid_input",
+			"The configured host session store does not support verified artifact deletion authority.",
+		);
+	let artifactsAuthority: SessionArtifactsDeletionAuthority;
+	try {
+		artifactsAuthority = storage.captureVerifiedDeleteArtifactsSync(validated.path);
+	} catch (error) {
+		if (error instanceof SessionDeleteVerificationError)
+			return fail("invalid_input", `Saved session deletion verification failed (${error.kind}): ${error.message}`);
+		return fail(
+			"unavailable",
+			`Unable to inspect saved session artifacts: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
 	const target: VerifiedSessionDeleteTarget = {
 		sessionsRoot: path.resolve(broker.settings.agentDir, "sessions"),
 		transcriptPath: validated.path,
@@ -7409,6 +7451,9 @@ async function validateHostStoreDelete(
 			mtimeNs: BigInt(validated.identity.mtimeNs),
 			sha256: validated.identity.sha256,
 		},
+		...(artifactsAuthority.kind === "present"
+			? { expectedArtifactsIdentity: artifactsAuthority.identity, expectedArtifactsTree: artifactsAuthority.tree }
+			: { artifactsAbsentAtAuthorization: true as const }),
 		plannedArtifactsPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-artifacts`),
 		plannedTranscriptPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-transcript`),
 	};
@@ -7433,6 +7478,13 @@ async function executeHostStoreDelete(
 		metadataRoot: validated.metadataRoot,
 		phase: target.artifactsRemoved === true ? "transcript" : "artifacts",
 		artifactsRemoved: target.artifactsRemoved === true ? true : undefined,
+		artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
+		artifactsIdentity: target.expectedArtifactsIdentity,
+		artifactTree: target.expectedArtifactsTree,
+		detachedArtifactsPath: target.detachedArtifactsPath,
+		retainedArtifactsSuccessorPath: target.retainedArtifactsSuccessorPath,
+		retainedArtifactsPlaceholderPath: target.retainedArtifactsPlaceholderPath,
+		retainedArtifactsUnknownPath: target.retainedArtifactsUnknownPath,
 	});
 	await broker.ledger.transition(identity, "effect_started", {
 		intendedSessionId: id,
@@ -7447,15 +7499,62 @@ async function executeHostStoreDelete(
 		try {
 			result = await validated.storage.deleteSessionVerified!(target);
 		} catch (error) {
-			if (error instanceof SessionDeleteVerificationError)
+			if (error instanceof SessionDeleteVerificationError) {
+				if (target.artifactsRemoved !== true) {
+					const receipt = hostStoreDeleteReceipt({
+						target,
+						metadataRoot: validated.metadataRoot,
+						phase: "artifacts",
+						artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
+						artifactsIdentity: target.expectedArtifactsIdentity,
+						artifactTree: target.expectedArtifactsTree,
+						detachedArtifactsPath: target.detachedArtifactsPath,
+						retainedArtifactsSuccessorPath: target.retainedArtifactsSuccessorPath,
+						retainedArtifactsPlaceholderPath: target.retainedArtifactsPlaceholderPath,
+						retainedArtifactsUnknownPath: target.retainedArtifactsUnknownPath,
+					});
+					const pending = fail(
+						"cleanup_pending",
+						`Saved session host-store cleanup remains pending in artifacts: ${error.message}`,
+						receipt,
+					);
+					await broker.ledger.transition(identity, "effect_started", {
+						intendedSessionId: id,
+						response: pending,
+					});
+					return pending;
+				}
 				return fail(
 					"invalid_input",
 					`Saved session deletion verification failed (${error.kind}): ${error.message}`,
 				);
+			}
 			return fail(
 				"unavailable",
 				`Unable to delete saved session transcript: ${error instanceof Error ? error.message : String(error)}`,
 			);
+		}
+		if (
+			result.kind === "cleanup_pending" &&
+			result.phase === "artifacts" &&
+			result.artifactsPayloadDurable === true &&
+			result.retainedSuccessorPath === undefined &&
+			result.retainedPlaceholderPath === undefined &&
+			result.retainedUnknownPath === undefined &&
+			target.plannedArtifactsPath !== undefined &&
+			target.expectedArtifactsIdentity !== undefined &&
+			validated.storage.verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?.(
+				target.plannedArtifactsPath,
+				target.expectedArtifactsIdentity,
+			) === true
+		) {
+			// The host store durably removed the artifact payload and retained only its
+			// deterministic payload-free `.removing` namespace; continue to transcript cleanup.
+			result = {
+				kind: "artifacts_removed",
+				phase: "artifacts",
+				transcriptIdentity: result.transcriptIdentity,
+			};
 		}
 		if (result.kind === "deleted") {
 			const completion = { ok: true, result: { sessionId: id } } as const;
@@ -7493,6 +7592,7 @@ async function executeHostStoreDelete(
 				...target,
 				transcriptIdentity: result.transcriptIdentity,
 				artifactsRemoved: true,
+				artifactsAbsentAtAuthorization: undefined,
 				expectedArtifactsIdentity: undefined,
 				expectedArtifactsTree: undefined,
 				detachedArtifactsPath: undefined,

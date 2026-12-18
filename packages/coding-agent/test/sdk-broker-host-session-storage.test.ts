@@ -179,9 +179,16 @@ describe("broker session.resume with a host-supplied session store", () => {
 		);
 		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
 		expect((await broker.handleRequest("session.close", { sessionId }, "launch-env-close")).ok).toBe(true);
-		const tail = await runTail(root, agentDir, sessionId, {});
-		expect(tail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
-		expect(JSON.stringify(tail)).toContain("launch env only");
+		const tailPrevious = process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT;
+		process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT = "1";
+		try {
+			const tail = await runTail(root, agentDir, sessionId, {});
+			expect(tail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
+			expect(JSON.stringify(tail)).toContain("launch env only");
+		} finally {
+			if (tailPrevious === undefined) delete process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT;
+			else process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT = tailPrevious;
+		}
 	}, 120_000);
 
 	it("deletes a host-store transcript through session.delete with durable cleanup replay", async () => {
@@ -219,6 +226,87 @@ describe("broker session.resume with a host-supplied session store", () => {
 			.map(file => file.replaceAll("\\", "/"))
 			.filter(file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"));
 		expect(onDisk).toEqual([]);
+	});
+
+	it("deletes a host-store artifact tree with its transcript", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "delete artifacts");
+		const logicalRoot = path.join(agentDir, "sessions");
+		const physicalTranscript = path.join(vault, path.relative(logicalRoot, sessionPath));
+		const physicalArtifacts = physicalTranscript.slice(0, -6);
+		await fs.mkdir(physicalArtifacts, { recursive: true });
+		await fs.writeFile(path.join(physicalArtifacts, "artifact.txt"), "vault artifact payload");
+		const key = "vault-delete-artifacts";
+		let completed = false;
+		let lastResponse: unknown;
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const response = await broker.handleRequest(
+				"session.delete",
+				attempt === 0 ? { sessionId, sessionPath, cwd: root, target: { path: root } } : { sessionId },
+				key,
+			);
+			lastResponse = response;
+			if (response.ok) {
+				completed = true;
+				break;
+			}
+			expect(response).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+			});
+		}
+		if (!completed) throw new Error(`did not converge: ${JSON.stringify(lastResponse)}`);
+		expect(storage.existsSync(sessionPath)).toBe(false);
+		expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+		expect(await fs.stat(physicalArtifacts).catch(() => null)).toBeNull();
+		expect(await fs.stat(`${physicalArtifacts}.removing`).catch(() => null)).toBeNull();
+	});
+
+	it("replays host-store artifact-tree authority after a detach-before-removal crash", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "crash detach artifacts");
+		const logicalRoot = path.join(agentDir, "sessions");
+		const physicalTranscript = path.join(vault, path.relative(logicalRoot, sessionPath));
+		const physicalArtifacts = physicalTranscript.slice(0, -6);
+		await fs.mkdir(physicalArtifacts, { recursive: true });
+		await fs.writeFile(path.join(physicalArtifacts, "artifact.txt"), "vault crash payload");
+		const marker = path.join(root, "fail-after-artifact-detach");
+		await fs.writeFile(marker, "1");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER;
+		process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER = marker;
+		const key = "vault-delete-artifact-detach-crash";
+		try {
+			const crashed = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				key,
+			);
+			expect(crashed).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+			});
+			expect(storage.existsSync(sessionPath)).toBe(true);
+			expect(await fs.stat(physicalArtifacts).catch(() => null)).toBeNull();
+			let completed = false;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				const response = await broker.handleRequest("session.delete", { sessionId }, key);
+				if (response.ok) {
+					completed = true;
+					break;
+				}
+				expect(response).toMatchObject({
+					ok: false,
+					error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+				});
+			}
+			expect(completed).toBe(true);
+			expect(storage.existsSync(sessionPath)).toBe(false);
+			expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+			expect(await fs.stat(`${physicalArtifacts}.removing`).catch(() => null)).toBeNull();
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER = previousMarker;
+		}
 	});
 
 	it("replays an exchange-crash quarantine under durable host-store transcript identity", async () => {

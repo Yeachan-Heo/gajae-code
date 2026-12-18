@@ -3,6 +3,7 @@ import * as fsSync from "node:fs";
 import * as path from "node:path";
 import {
 	FileSessionStorage,
+	SessionDeleteVerificationError,
 	type SessionStorage,
 	type VerifiedSessionDeleteResult,
 	type VerifiedSessionDeleteTarget,
@@ -86,6 +87,16 @@ export function createSessionStorage(): SessionStorage {
 		return result;
 	};
 	const verifiedDelete = async (target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult> => {
+		const detachCrashMarker = process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER;
+		if (detachCrashMarker && fsSync.existsSync(detachCrashMarker)) {
+			fsSync.rmSync(detachCrashMarker, { force: true });
+			const mapped = mapTarget(target);
+			const artifactsDir = mapped.transcriptPath.slice(0, -6);
+			if (!mapped.plannedArtifactsPath || !fsSync.existsSync(artifactsDir))
+				throw new Error("simulated detach crash needs a planned path and artifact directory");
+			fsSync.renameSync(artifactsDir, mapped.plannedArtifactsPath);
+			throw new SessionDeleteVerificationError("artifacts", "simulated crash after artifact detach");
+		}
 		const faultMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
 		if (faultMarker && fsSync.existsSync(faultMarker)) {
 			fsSync.rmSync(faultMarker, { force: true });
@@ -119,6 +130,12 @@ export function createSessionStorage(): SessionStorage {
 			const member = Reflect.get(target, property, target) as unknown;
 			if (typeof member !== "function") return member;
 			return (...args: unknown[]) => {
+				if (
+					property === "readSnapshotSync" &&
+					process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT === "1" &&
+					new Error().stack?.includes("readRetainedTranscriptTail")
+				)
+					throw new Error("full transcript snapshot read denied in retained tail");
 				const mapped = args.map((arg, index) =>
 					typeof arg === "string" && (index === 0 || /rename|copy|link|move/i.test(String(property)))
 						? toPhysical(arg)

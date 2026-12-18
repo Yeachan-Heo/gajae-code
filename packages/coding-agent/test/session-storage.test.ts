@@ -5238,6 +5238,62 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		expect(result).toEqual({ kind: "deleted" });
 		expect(await fsp.stat(transcriptPath).catch(() => null)).toBeNull();
 	});
+
+	it("replays persisted artifact-tree authority after a detach-before-removal crash", async () => {
+		const transcriptPath = await createTranscript("crash-after-artifact-detach");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "sealed payload");
+		const authority = storage.captureVerifiedDeleteArtifactsSync(transcriptPath);
+		if (authority.kind !== "present") throw new Error("Expected captured artifact authority");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-crash-artifacts");
+		await fsp.rename(artifactsDir, plannedArtifactsPath);
+		const remove = vi.spyOn(native, "exactRemoveDirectoryTree").mockReturnValueOnce({ ok: false, code: "io_error" });
+
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			expectedArtifactsIdentity: authority.identity,
+			expectedArtifactsTree: authority.tree,
+			plannedArtifactsPath,
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-crash-transcript"),
+		});
+		expect(remove).toHaveBeenCalledWith(plannedArtifactsPath, authority.tree, expect.anything());
+		expect(result.kind).toBe("cleanup_pending");
+		if (result.kind !== "cleanup_pending" || result.phase !== "artifacts") throw new Error("unreachable");
+		expect(result.detachedArtifactsPath).toBe(plannedArtifactsPath);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		expect(fs.existsSync(plannedArtifactsPath)).toBe(true);
+	});
+
+	it("fails closed when a detached artifact root lacks persisted tree authority", async () => {
+		const transcriptPath = await createTranscript("missing-tree-authority");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "sealed payload");
+		const authority = storage.captureVerifiedDeleteArtifactsSync(transcriptPath);
+		if (authority.kind !== "present") throw new Error("Expected captured artifact authority");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-missing-tree-artifacts");
+		await fsp.rename(artifactsDir, plannedArtifactsPath);
+
+		await expect(
+			storage.deleteSessionVerified({
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity: verifiedIdentity(transcriptPath),
+				expectedArtifactsIdentity: authority.identity,
+				plannedArtifactsPath,
+				plannedTranscriptPath: path.join(tempDir, ".gjc-delete-missing-tree-transcript"),
+			}),
+		).rejects.toMatchObject({ kind: "artifacts" });
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		expect(fs.existsSync(plannedArtifactsPath)).toBe(true);
+	});
 });
 
 describe("MemorySessionStorage.deleteSessionVerified parity", () => {
