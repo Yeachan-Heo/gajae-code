@@ -1845,6 +1845,8 @@ export interface LoadExtensionsResult {
 	extensions: Extension[];
 	errors: Array<{ path: string; error: string }>;
 	runtime: ExtensionRuntime;
+	/** Release resources retained by loaded extension modules when their owning session can no longer run them. */
+	release?: () => Promise<void>;
 }
 
 // ============================================================================

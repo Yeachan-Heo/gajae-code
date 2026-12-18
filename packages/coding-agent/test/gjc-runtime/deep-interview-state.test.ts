@@ -163,6 +163,25 @@ describe("deep-interview-state: mergeDeepInterviewEnvelope", () => {
 		);
 		expect(inner(merged).rounds).toEqual([]);
 		expect(merged.active).toBe(false);
+		expect(merged.interview_generation).toBe(1);
+	});
+
+	it("replace advances the runtime-owned interview generation and ignores caller input", () => {
+		const merged = mergeDeepInterviewEnvelope(
+			{ interview_generation: 4, state: { rounds: [{ round_key: "k1" }] } },
+			{ active: false, interview_generation: 99 },
+			{ replace: true },
+		);
+		expect(merged.interview_generation).toBe(5);
+	});
+
+	it("incremental merge preserves the runtime-owned interview generation and ignores caller input", () => {
+		const merged = mergeDeepInterviewEnvelope(
+			{ interview_generation: 4, state: { rounds: [{ round_key: "k1" }] } },
+			{ interview_generation: 99, state: { current_ambiguity: 0.3 } },
+		);
+		expect(merged.interview_generation).toBe(4);
+		expect(inner(merged).current_ambiguity).toBe(0.3);
 	});
 });
 

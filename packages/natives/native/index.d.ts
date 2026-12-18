@@ -681,7 +681,10 @@ export declare function __gjcInstallTokioRuntime(): void
  */
 export declare function __piNativesPublishOutcomeV1(): void
 
-/** Distinguishes mark-before-remove pruning from the same-signature one-pass API. */
+/**
+ * Distinguishes mark-before-remove pruning from the same-signature one-pass
+ * API.
+ */
 export declare function __piNativesTwoPassPruneV1(): void
 
 /**
@@ -1524,6 +1527,13 @@ export declare enum FileType {
   /** Symbolic link. */
   Symlink = 3
 }
+
+/**
+ * Flush a directory entry change (creation, rename, or unlink) to durable
+ * storage. On Windows this calls `FlushFileBuffers` on a directory handle,
+ * which Node's `FileHandle.sync` cannot provide for directories.
+ */
+export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
 
 /** Fuzzy file path search for autocomplete. */
 export declare function fuzzyFind(options: FuzzyFindOptions): Promise<FuzzyFindResult>
@@ -2392,6 +2402,8 @@ export interface NativeExactFileIdentity {
    * surplus alias while preserving the live transcript link.
    */
   requireHardLink?: boolean
+  /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
+  reclaimLock?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
