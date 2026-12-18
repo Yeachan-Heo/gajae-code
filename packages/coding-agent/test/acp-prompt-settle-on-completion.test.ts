@@ -278,6 +278,7 @@ async function createFixture(
 		packageGeneration: packageJson.version,
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
