@@ -602,12 +602,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const value = text.slice(start, end);
 			const lineEnd = text.indexOf("\n", end);
 			const afterQuote = text.slice(end + 1, lineEnd === -1 ? text.length : lineEnd);
-			if (
-				closed &&
-				end < text.length &&
-				value.includes("\n") &&
-				/^\s*(?:[,;)\]}]*)(?:\s+#.*)?$/.test(afterQuote)
-			) {
+			if (closed && end < text.length && value.includes("\n") && /^\s*(?:[,;)\]}]*)(?:\s+#.*)?$/.test(afterQuote)) {
 				output +=
 					text.slice(copied, start) +
 					value
