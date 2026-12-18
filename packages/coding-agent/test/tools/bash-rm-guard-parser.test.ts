@@ -1468,4 +1468,71 @@ describe("recursive deletion preflight (parser only)", () => {
 		}
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"resolves command -p targets through the default standard-utility search",
+		async () => {
+			const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-command-p-"));
+			try {
+				const realHome = path.join(root, "home");
+				const shadow = path.join(root, "shadow");
+				await fs.promises.mkdir(realHome);
+				await fs.promises.mkdir(shadow);
+				const innocent = ["/bin/true", "/usr/bin/true"].find(file => fs.existsSync(file));
+				if (!innocent) return;
+				await fs.promises.symlink(innocent, path.join(shadow, "rm"));
+				const local = {
+					home: realHome,
+					cwd: root,
+					env: { HOME: realHome, PATH: `${shadow}:/usr/bin:/bin` },
+				};
+				// Ordinary PATH lookup follows the benign shadow; command -p ignores PATH.
+				expect(checkRecursiveDeletion('rm -rf "$HOME"', local).block).toBe(false);
+				expect(checkRecursiveDeletion('command -p rm -rf "$HOME"', local).block).toBe(true);
+				expect(checkRecursiveDeletion(`PATH=${shadow}:/usr/bin:/bin command -p rm -rf "$HOME"`, local).block).toBe(
+					true,
+				);
+				expect(checkRecursiveDeletion("command -p rm -rf /tmp/build-output", local).block).toBe(false);
+				// Default-path resolution that cannot be verified fails closed.
+				const windows = {
+					platform: "win32" as const,
+					home: "C:/Users/Alice",
+					cwd: "C:/work",
+					env: { HOME: "C:/Users/Alice", PATH: "C:\\Windows\\System32" },
+				};
+				expect(checkRecursiveDeletion("command -p rm -rf /tmp/build-output", windows).block).toBe(true);
+			} finally {
+				await fs.promises.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("synchronizes PWD after modeled cd with explicit PWD assignments", () => {
+		const local = { ...options, cwd: "/tmp" };
+		expect(checkRecursiveDeletion(`PWD=/tmp; cd ${sessionRoot} && rm -rf "$PWD"`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`PWD=/tmp; cd ${sessionRoot}; rm -rf "$PWD"`, local).block).toBe(true);
+		expect(checkRecursiveDeletion(`PWD=${sessionRoot}; cd /tmp && rm -rf "$PWD"`, local).block).toBe(false);
+		expect(checkRecursiveDeletion(`PWD=/tmp; cd ${sessionRoot} && true; rm -rf "$PWD"`, local).block).toBe(true);
+	});
+
+	it("validates Brush POSIX-rooted deletes with the selected runtime mapping", () => {
+		const windows = {
+			platform: "win32" as const,
+			shell: "C:\\Program Files\\Git\\bin\\bash.exe",
+			brushBash: true,
+			home: "C:/Users/Alice",
+			cwd: "C:/work",
+			sessionRoot: "C:/work/repo",
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\msys64\\usr\\bin" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", windows).block).toBe(false);
+		expect(checkRecursiveDeletion("rm -rf /c/Users/Alice", windows).block).toBe(true);
+		expect(checkRecursiveDeletion("rm -rf /", windows).block).toBe(true);
+		// The selected runtime still must be verifiable.
+		const unknownRuntime = {
+			...windows,
+			env: { HOME: "C:/Users/Alice", PATH: "C:\\Windows\\System32" },
+		};
+		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", unknownRuntime).block).toBe(true);
+	});
 });

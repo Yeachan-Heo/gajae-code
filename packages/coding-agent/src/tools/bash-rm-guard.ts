@@ -109,6 +109,8 @@ interface State {
 	cwds: string[];
 	/** Directories to merge back into `cwds` once a `cd ... &&` chain ends. */
 	pendingCwds: string[];
+	/** Previous PWD values to merge back once a `cd ... &&` chain ends. */
+	pendingPwds: Expansion[];
 	cwdUnknown: boolean;
 	/** Pathname-expansion options that change how protected roots match operands. */
 	globOptions: {
@@ -322,10 +324,14 @@ const SUDO_LONG_WITH_ARGUMENT = new Set([
 ]);
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=/u;
 
+type ExecutableSearch = "path" | "default";
+
 interface UnwrappedWords {
 	words: Word[];
 	chdirs: (string | undefined)[];
 	child: State;
+	/** How the remaining command word is resolved after unwrapping wrappers. */
+	executableSearch?: ExecutableSearch;
 	error?: string;
 	splitString?: { script: string; rest: Word[] };
 	unmodeledScope?: string;
@@ -2164,12 +2170,22 @@ function executablePathQualified(program: string, ctx: Context): boolean {
 	return /[\\/]/u.test(program) || (ctx.windows && /^[A-Za-z]:/u.test(program));
 }
 
-function executableCandidates(program: string, state: State, ctx: Context): string[] | undefined {
+function executableCandidates(
+	program: string,
+	state: State,
+	ctx: Context,
+	search: ExecutableSearch = "path",
+): string[] | undefined {
 	const { pathApi } = ctx;
 	if (executablePathQualified(program, ctx)) {
 		if (pathApi.isAbsolute(program)) return [program];
 		if (state.cwdUnknown || state.cwds.length === 0) return undefined;
 		return state.cwds.map(cwd => pathApi.resolve(cwd, program));
+	}
+	if (search === "default") {
+		const directories = defaultStandardUtilityDirectories(ctx);
+		if (!directories) return undefined;
+		return directories.map(directory => pathApi.join(directory, program));
 	}
 	const pathValue = pathVariableValue(state);
 	if (!pathValue.known || pathValue.text === undefined) return undefined;
@@ -2200,12 +2216,31 @@ function executableCandidates(program: string, state: State, ctx: Context): stri
 	return candidates;
 }
 
+/** Match Brush's `command -p` standard-utility search (confstr(_CS_PATH) or platform defaults). */
+function defaultStandardUtilityDirectories(ctx: Context): string[] | undefined {
+	if (ctx.windows) return undefined;
+	if (ctx.linux) return ["/bin", "/usr/bin"];
+	if (ctx.darwin) return ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+	return undefined;
+}
+
 /** Resolve an executable's symlink identity before destructive dispatch. */
-function resolveExecutableIdentity(program: string, state: State, ctx: Context): ExecutableIdentity {
+function resolveExecutableIdentity(
+	program: string,
+	state: State,
+	ctx: Context,
+	search: ExecutableSearch = "path",
+): ExecutableIdentity {
 	const lexical = executable(program, ctx);
 	const pathQualified = executablePathQualified(program, ctx);
+	if (!pathQualified && SHELL_BUILTINS.has(lexical)) {
+		return { base: lexical, pathQualified, unresolved: false, uncertain: false };
+	}
+	if (search === "default" && !pathQualified && defaultStandardUtilityDirectories(ctx) === undefined) {
+		return { base: lexical, pathQualified, unresolved: true, uncertain: true };
+	}
 	if (!ctx.realpath) return { base: lexical, pathQualified, unresolved: false, uncertain: false };
-	const candidates = executableCandidates(program, state, ctx);
+	const candidates = executableCandidates(program, state, ctx, search);
 	if (!candidates) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 	for (const candidate of candidates) {
 		try {
@@ -2911,6 +2946,7 @@ function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords 
 	let child = state;
 	let wrapped = false;
 	let unmodeledScope: string | undefined;
+	let executableSearch: ExecutableSearch = "path";
 	let index = 0;
 	while (index < words.length) {
 		const word = words[index]!;
@@ -2936,8 +2972,12 @@ function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords 
 			index += 1;
 			continue;
 		}
-		const name = text === undefined ? undefined : resolveExecutableIdentity(text, state, ctx).base;
-		if (name === undefined || !WRAPPERS.has(name)) break;
+		const identity = text === undefined ? undefined : resolveExecutableIdentity(text, state, ctx, executableSearch);
+		if (!identity) break;
+		const name = identity.base;
+		if (!WRAPPERS.has(name)) break;
+		// Without a verified wrapper identity, do not trust its option parsing.
+		if (executableSearch === "default" && identity.unresolved && identity.uncertain) break;
 		// sudo -H, login mode or site policy can replace HOME for the child.
 		// The invoking shell still expands sudo's own argv against its original HOME.
 		if (name === "sudo") {
@@ -2950,11 +2990,27 @@ function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords 
 		wrapped = true;
 		index += 1;
 		const withArgument = OPTIONS_WITH_ARGUMENT[name];
+		let commandUseDefaultPath = false;
+		let commandQueryOnly = false;
 		while (index < words.length) {
 			const option = textOf(words[index], state, ctx);
 			if (option === undefined || !option.startsWith("-") || option === "-") break;
 			index += 1;
 			if (option === "--") break;
+			if (name === "command") {
+				if (option.startsWith("--")) {
+					if (option === "--help") commandQueryOnly = true;
+					else return { words: [], chdirs, child, error: "command options cannot be checked" };
+					continue;
+				}
+				for (let pos = 1; pos < option.length; pos += 1) {
+					const flag = option[pos]!;
+					if (flag === "p") commandUseDefaultPath = true;
+					else if (flag === "v" || flag === "V") commandQueryOnly = true;
+					else return { words: [], chdirs, child, error: "command options cannot be checked" };
+				}
+				continue;
+			}
 			if (name === "sudo") {
 				const invalid = () => ({ words: [], chdirs, child, error: "sudo options cannot be checked" });
 				const operand = (): string | undefined => {
@@ -3166,10 +3222,16 @@ function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords 
 			chdirs.push(home);
 			unmodeledScope ??= "sudo login shell startup files can redefine deletion commands";
 		}
+		// `command -v`/`-V` only report the resolved path and run no command.
+		if (name === "command" && commandQueryOnly) {
+			return { words: [], chdirs, child, unmodeledScope, executableSearch: "path" };
+		}
+		// `command -p` resolves its target through the default standard-utility search.
+		executableSearch = name === "command" && commandUseDefaultPath ? "default" : "path";
 		// `timeout DURATION command ...`
 		if (name === "timeout") index += 1;
 	}
-	return { words: words.slice(index), chdirs, child, unmodeledScope };
+	return { words: words.slice(index), chdirs, child, unmodeledScope, executableSearch };
 }
 
 const ENV_SPLIT_ESCAPES: Record<string, string> = {
@@ -3500,6 +3562,7 @@ function cloneState(state: State): State {
 		env: state.env,
 		cwds: [...state.cwds],
 		pendingCwds: [...state.pendingCwds],
+		pendingPwds: [...state.pendingPwds],
 		cwdUnknown: state.cwdUnknown,
 		globOptions: { ...state.globOptions },
 		xtrace: state.xtrace,
@@ -4118,8 +4181,16 @@ function checkUnwrappedSimple(
 	if (commandWordGlobbed(name, state, ctx)) {
 		return refusal("the command name uses a pathname expansion that cannot be checked before the command runs");
 	}
-	const identity = resolveExecutableIdentity(program, unwrapped.child, ctx);
+	const identity = resolveExecutableIdentity(program, unwrapped.child, ctx, unwrapped.executableSearch ?? "path");
 	const base = identity.base;
+	if (
+		unwrapped.executableSearch === "default" &&
+		identity.unresolved &&
+		identity.uncertain &&
+		argumentsMayRequestRecursiveDeletion(args, state, ctx)
+	) {
+		return refusal("the command -p executable cannot be determined before the command runs");
+	}
 	const knownDispatch =
 		["rm", "find", "xargs", "eval", "trap", "su", "unshare", "nsenter"].includes(base) ||
 		SHELLS.has(base) ||
@@ -4313,8 +4384,19 @@ function checkUnwrappedSimple(
 		const [innerName, ...innerArgs] = innerCommand.words;
 		const inner = textOf(innerName, state, ctx);
 		const runtimeState = overlayStateDelta(unwrapped.child, innerCommand.child, state);
-		const innerIdentity = inner === undefined ? undefined : resolveExecutableIdentity(inner, runtimeState, ctx);
+		const innerIdentity =
+			inner === undefined
+				? undefined
+				: resolveExecutableIdentity(inner, runtimeState, ctx, innerCommand.executableSearch ?? "path");
 		const innerBase = innerIdentity?.base;
+		if (
+			innerCommand.executableSearch === "default" &&
+			innerIdentity?.unresolved &&
+			innerIdentity.uncertain &&
+			argumentsMayRequestRecursiveDeletion(innerArgs, state, ctx)
+		) {
+			return refusal("the command -p executable cannot be determined before the command runs");
+		}
 		if (
 			innerCommand.splitString ||
 			commandWordGlobbed(innerName, state, ctx) ||
@@ -4529,34 +4611,70 @@ function resolvePhysicalDirectory(base: string, target: string, ctx: Context): s
  * change the shell sets OLDPWD to the previous PWD; when the change may have
  * failed the previous OLDPWD remains possible, so keep both possibilities.
  */
-function updateOldPwdAfterDirectoryChange(state: State, priorCwds: readonly string[], uncertain: boolean) {
+function capExpansions(values: readonly Expansion[]): Expansion[] {
+	return values.length === 0 ? [unknown()] : values.length > MAX_EXPANSIONS ? [unknown()] : [...values];
+}
+
+function mergeExpansions(values: readonly Expansion[]): Expansion[] {
+	const merged: Expansion[] = [];
+	const seen = new Set<string>();
+	for (const option of values) {
+		const key = option.text === undefined ? UNKNOWN : option.text;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		merged.push(option);
+	}
+	return capExpansions(merged);
+}
+
+/**
+ * Update OLDPWD after a modeled `cd`/`pushd`/`popd`. On a successful directory
+ * change the shell sets OLDPWD to the previous PWD; when the change may have
+ * failed the previous OLDPWD remains possible, so keep both possibilities.
+ */
+function updateOldPwdAfterDirectoryChange(state: State, priorPwd: readonly Expansion[], uncertain: boolean) {
 	if (uncertain || state.cwdUnknown) {
 		state.vars.set("OLDPWD", [unknown()]);
 		return;
 	}
 	const values: Expansion[] = [];
-	const seen = new Set<string>();
-	const push = (option: Expansion) => {
-		const key = option.text === undefined ? UNKNOWN : option.text;
-		if (seen.has(key)) return;
-		seen.add(key);
-		values.push(option);
-	};
-	if (isSet("OLDPWD", state)) {
-		for (const option of lookupVariable("OLDPWD", state)) push(option);
-	} else {
-		push(literal(""));
+	if (isSet("OLDPWD", state)) values.push(...lookupVariable("OLDPWD", state));
+	else values.push(literal(""));
+	values.push(...priorPwd);
+	state.vars.set("OLDPWD", mergeExpansions(values));
+}
+
+function updatePwdAfterDirectoryChange(
+	state: State,
+	priorPwd: readonly Expansion[],
+	next: Iterable<string>,
+	chained: boolean,
+) {
+	const success = [...next].map(literal);
+	if (chained) {
+		state.pendingPwds.push(...priorPwd);
+		state.vars.set("PWD", mergeExpansions(success));
+		return;
 	}
-	for (const cwd of priorCwds) push(literal(cwd));
-	state.vars.set("OLDPWD", values.length > MAX_EXPANSIONS ? [unknown()] : values);
+	state.vars.set("PWD", mergeExpansions([...priorPwd, ...success]));
+}
+
+function updatePwdAfterChainedCommand(state: State) {
+	if (state.pendingPwds.length === 0) return;
+	const current = state.vars.has("PWD") ? lookupVariable("PWD", state) : state.cwds.map(literal);
+	state.vars.set("PWD", mergeExpansions([...current, ...state.pendingPwds]));
+	state.pendingPwds = [];
 }
 
 function changeDirectory(simple: Simple, program: string, args: Word[], state: State, child: State, ctx: Context) {
 	let index = 0;
 	let physical: boolean | undefined;
-	const priorCwds = [...state.cwds];
 	const priorCwdUnknown = state.cwdUnknown;
-	const invalidateOldPwd = () => state.vars.set("OLDPWD", [unknown()]);
+	const priorPwd = lookupVariable("PWD", state);
+	const invalidateDirectoryVariables = () => {
+		state.vars.set("OLDPWD", [unknown()]);
+		state.vars.set("PWD", [unknown()]);
+	};
 	if (program === "cd") {
 		while (index < args.length) {
 			const option = textOf(args[index], state, ctx);
@@ -4580,13 +4698,13 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 		: (child.vars.get("HOME") ?? [literal(homeText(child, ctx))]);
 	if (program === "popd" || args.length > index + 1 || (!operand && program === "pushd")) {
 		state.cwdUnknown = true;
-		invalidateOldPwd();
+		invalidateDirectoryVariables();
 		return;
 	}
 	const effectivePhysical = physical ?? state.physicalDirectory;
 	if (effectivePhysical === undefined) {
 		state.cwdUnknown = true;
-		invalidateOldPwd();
+		invalidateDirectoryVariables();
 		return;
 	}
 	// CDPATH search depends on which directories exist at execution time.
@@ -4595,37 +4713,42 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 	for (const target of targets) {
 		if (!target.text || target.text === "-" || target.globbed) {
 			state.cwdUnknown = true;
-			invalidateOldPwd();
+			invalidateDirectoryVariables();
 			return;
 		}
 		const resolvedTarget = resolveWindowsPosixTarget(target.text, ctx);
 		if ("problem" in resolvedTarget) {
 			state.cwdUnknown = true;
-			invalidateOldPwd();
+			invalidateDirectoryVariables();
 			return;
 		}
 		const dir = resolvedTarget.host;
 		if (ctx.windows && /^\/(?!\/)/u.test(dir)) {
 			state.cwdUnknown = true;
-			invalidateOldPwd();
+			invalidateDirectoryVariables();
 			return;
 		}
 		if (search && !ctx.pathApi.isAbsolute(dir) && !/^\.\.?(?:\/|$)/u.test(target.text)) {
 			state.cwdUnknown = true;
-			invalidateOldPwd();
+			invalidateDirectoryVariables();
 			return;
 		}
 		for (const cwd of state.cwds) {
 			const resolved = effectivePhysical ? resolvePhysicalDirectory(cwd, dir, ctx) : ctx.pathApi.resolve(cwd, dir);
 			if (resolved === undefined) {
 				state.cwdUnknown = true;
-				invalidateOldPwd();
+				invalidateDirectoryVariables();
 				return;
 			}
 			next.add(resolved);
 		}
 	}
-	updateOldPwdAfterDirectoryChange(state, priorCwds, priorCwdUnknown);
+	updateOldPwdAfterDirectoryChange(state, priorPwd, priorCwdUnknown);
+	if (priorCwdUnknown) {
+		state.vars.set("PWD", [unknown()]);
+	} else {
+		updatePwdAfterDirectoryChange(state, priorPwd, next, simple.command.next === "&&");
+	}
 	// Inside `cd dir && ...` the shell is in `dir`; after that chain `cd` may have failed.
 	if (simple.command.next === "&&") {
 		state.pendingCwds.push(...state.cwds);
@@ -4960,9 +5083,16 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		}
 		const trapProblem = checkActiveTraps(state, ctx, depth);
 		if (trapProblem) return trapProblem;
-		if (command.next !== "&&" && command.next !== "|" && state.pendingCwds.length > 0) {
-			state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
-			state.pendingCwds = [];
+		if (
+			command.next !== "&&" &&
+			command.next !== "|" &&
+			(state.pendingCwds.length > 0 || state.pendingPwds.length > 0)
+		) {
+			if (state.pendingCwds.length > 0) {
+				state.cwds = [...new Set([...state.cwds, ...state.pendingCwds])];
+				state.pendingCwds = [];
+			}
+			updatePwdAfterChainedCommand(state);
 		}
 		if (command.next === "&" && listStartState) {
 			// Background list effects stay in the child; subsequent commands see
@@ -4970,6 +5100,7 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 			state.vars = new Map(listStartState.vars);
 			state.cwds = [...listStartState.cwds];
 			state.pendingCwds = [...listStartState.pendingCwds];
+			state.pendingPwds = [...listStartState.pendingPwds];
 			state.cwdUnknown = listStartState.cwdUnknown;
 			state.globOptions = { ...listStartState.globOptions };
 			state.xtrace = listStartState.xtrace;
@@ -5010,7 +5141,9 @@ export function checkRecursiveDeletion(
 		requiresFreshShell: false,
 	};
 	if (windows) {
-		const posixRoot = windowsPosixRoot(options.shell);
+		// Brush mode does not launch the configured shell; validate POSIX operands
+		// against the runtime of the executable that PATH will actually select.
+		const posixRoot = options.brushBash ? undefined : windowsPosixRoot(options.shell);
 		if (posixRoot) {
 			ctx.posixRoot = canonical(pathApi.resolve(posixRoot), ctx).at(-1) ?? pathApi.resolve(posixRoot);
 			ctx.posixMounts =
@@ -5050,6 +5183,7 @@ export function checkRecursiveDeletion(
 		env,
 		cwds: canonical(cwd, ctx),
 		pendingCwds: [],
+		pendingPwds: [],
 		cwdUnknown: false,
 		globOptions: {
 			nocaseglob: bashopts.has("nocaseglob"),
