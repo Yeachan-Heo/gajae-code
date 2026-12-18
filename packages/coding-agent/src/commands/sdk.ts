@@ -2502,6 +2502,7 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 			pid: process.pid,
 			...(startupFailureIncarnation === undefined ? {} : { incarnation: startupFailureIncarnation }),
 			...(error instanceof BrokerLockRefusedError ? { lockRefusalCode: error.code } : {}),
+			...(error instanceof FileLockAcquireError ? { lockTargetPath: error.filePath } : {}),
 			...(spawnAttemptNonce === undefined ? {} : { spawnAttemptNonce }),
 		});
 		logger.error("sdk broker: startup failed", {

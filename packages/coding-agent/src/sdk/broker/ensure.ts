@@ -11,6 +11,7 @@ import { gjcChildInheritedEnv, withAbsoluteAgentDir } from "@gajae-code/utils/sh
 import packageJson from "../../../package.json" with { type: "json" };
 import {
 	acquireFileLock,
+	FILE_LOCK_CLOUD_SYNC_HINT,
 	FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS,
 	type FileLockOptions,
 	isFileLockAcquireFailureMessageForPath,
@@ -623,9 +624,31 @@ function brokerStartupFailureIndicatesStartupFence(
 	startupLockPath: string,
 ): boolean {
 	return (
+		(marker !== undefined && marker.lockTargetPath === startupLockPath) ||
 		(marker !== undefined && isFileLockAcquireFailureMessageForPath(marker.reason, startupLockPath)) ||
 		brokerStartupFailureCleanupTargetsLock(marker, `${startupLockPath}.lock`)
 	);
+}
+
+function brokerStartupFailureReasons(
+	trustedStartupExitRecord: BrokerStartupExitRecord | undefined,
+	trustedMarker: BrokerStartupFailureMarker | undefined,
+): { reason: string; detailedReason: string } {
+	const recordReason = brokerStartupExitReason(trustedStartupExitRecord);
+	if (trustedStartupExitRecord !== undefined && recordReason !== undefined) {
+		const keepCloudSyncHint =
+			trustedStartupExitRecord.reason === "startup-lock-unavailable" &&
+			trustedMarker?.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) === true;
+		const hint = keepCloudSyncHint ? FILE_LOCK_CLOUD_SYNC_HINT : "";
+		return {
+			reason: `${hint}${brokerStartupExitReasonForApi(trustedStartupExitRecord) ?? recordReason}`,
+			detailedReason: `${hint}${recordReason}`,
+		};
+	}
+	return {
+		reason: brokerStartupFailureReasonForApi(trustedMarker),
+		detailedReason: brokerStartupFailureReason(trustedMarker),
+	};
 }
 
 /** Returns a path-free version of the startup failure reason for API contexts. */
@@ -1925,6 +1948,7 @@ async function ensureBrokerOnce(
 			startupExitRecord.writtenAt >= childSpawnedAt
 				? startupExitRecord
 				: undefined;
+		const startupFailureReasons = brokerStartupFailureReasons(trustedStartupExitRecord, trustedMarker);
 		const startupLockPath = path.join(settings.agentDir, "sdk", STARTUP_LOCK_TARGET_NAME);
 		let startupFenceContention =
 			exitedBeforeDiscovery && brokerStartupFailureIndicatesStartupFence(trustedMarker, startupLockPath);
@@ -1996,11 +2020,8 @@ async function ensureBrokerOnce(
 			: exitedBeforeDiscovery
 				? new BrokerStartupError({
 						...brokerStartupExitStatus(child.exitCode, child.signalCode, trustedStartupExitRecord, trustedMarker),
-						reason:
-							brokerStartupExitReasonForApi(trustedStartupExitRecord) ??
-							brokerStartupFailureReasonForApi(trustedMarker),
-						detailedReason:
-							brokerStartupExitReason(trustedStartupExitRecord) ?? brokerStartupFailureReason(trustedMarker),
+						reason: startupFailureReasons.reason,
+						detailedReason: startupFailureReasons.detailedReason,
 						stderrExcerpt: spawnLogTail.length > 0 ? spawnLogTail : undefined,
 						detailedStderr: isLockRefusal && spawnLogTail.length > 0 ? spawnLogTail : undefined,
 						lockRefused: isLockRefusal,
@@ -2228,6 +2249,13 @@ export function brokerStartupFailureIndicatesStartupFenceForTest(
 	startupLockPath: string,
 ): boolean {
 	return brokerStartupFailureIndicatesStartupFence(marker, startupLockPath);
+}
+/** Test hook: resolves API and detailed reasons from trusted startup evidence. */
+export function brokerStartupFailureReasonsForTest(
+	startupExitRecord: BrokerStartupExitRecord | undefined,
+	marker: BrokerStartupFailureMarker | undefined,
+): { reason: string; detailedReason: string } {
+	return brokerStartupFailureReasons(startupExitRecord, marker);
 }
 /** Test hook: verifies typed hop errors survive ensureBroker's spawn-failure mapping. */
 export function brokerSpawnFailureErrorForTest(spawnError: Error): Error {

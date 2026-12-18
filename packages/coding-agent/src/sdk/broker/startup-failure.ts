@@ -12,6 +12,11 @@ export interface BrokerStartupFailureMarker {
 	/** Validated manual lock cleanup command, stored separately when it cannot fit in `reason`. */
 	cleanupCommand?: string;
 	/**
+	 * Exact lock-acquire target path for a `FileLockAcquireError`, stored separately so
+	 * the 512-character `reason` bound does not erase the startup-fence identity.
+	 */
+	lockTargetPath?: string;
+	/**
 	 * Set only when startup failed with a `BrokerLockRefusedError`. It carries the refusal
 	 * when the typed startup-exit record could not be published.
 	 */
@@ -43,6 +48,7 @@ const MAX_BROKER_STARTUP_FAILURE_REASON = 512;
 // Windows extended paths can be 32,767 UTF-16 code units and PowerShell quoting
 // can double every apostrophe; this also comfortably covers POSIX PATH_MAX paths.
 const MAX_BROKER_STARTUP_FAILURE_CLEANUP_COMMAND = 66_000;
+const MAX_BROKER_STARTUP_FAILURE_LOCK_TARGET = 66_000;
 const FILE_LOCK_CLEANUP_GUIDANCE =
 	"; manual cleanup is appropriate only after independently verifying this exact directory still belongs to the dead owner and no successor has taken it: ";
 const FILE_LOCK_OWNER_GUIDANCE =
@@ -129,14 +135,21 @@ export type BrokerStartupFailure = {
 	incarnation?: string;
 	lockRefusalCode?: BrokerLockRefusalCode;
 	spawnAttemptNonce?: string;
+	/** Exact lock-acquire target path for a `FileLockAcquireError`. */
+	lockTargetPath?: string;
 };
 
 function boundedMarker(failure: BrokerStartupFailure, incarnation: string): BrokerStartupFailureMarker {
-	const { reason, exitCode, signal, pid, lockRefusalCode, spawnAttemptNonce } = failure;
+	const { reason, exitCode, signal, pid, lockRefusalCode, spawnAttemptNonce, lockTargetPath } = failure;
 	return {
 		version: 2,
 		...boundedFailureDetails(reason),
 		...(lockRefusalCode === undefined ? {} : { lockRefusalCode }),
+		...(lockTargetPath !== undefined &&
+		lockTargetPath.length > 0 &&
+		lockTargetPath.length <= MAX_BROKER_STARTUP_FAILURE_LOCK_TARGET
+			? { lockTargetPath }
+			: {}),
 		exitCode,
 		signal,
 		writtenAt: Date.now(),
@@ -203,6 +216,10 @@ export async function readBrokerStartupFailureMarker(
 				(typeof marker.cleanupCommand !== "string" ||
 					marker.reason !== COMPACT_FILE_LOCK_CLEANUP_GUIDANCE ||
 					decodeFileLockCleanupCommand(marker.cleanupCommand) === undefined)) ||
+			(marker.lockTargetPath !== undefined &&
+				(typeof marker.lockTargetPath !== "string" ||
+					marker.lockTargetPath.length === 0 ||
+					marker.lockTargetPath.length > MAX_BROKER_STARTUP_FAILURE_LOCK_TARGET)) ||
 			(marker.lockRefusalCode !== undefined && !BROKER_LOCK_REFUSAL_CODES.includes(marker.lockRefusalCode)) ||
 			(marker.exitCode !== null && typeof marker.exitCode !== "number") ||
 			(marker.signal !== null && typeof marker.signal !== "string") ||
