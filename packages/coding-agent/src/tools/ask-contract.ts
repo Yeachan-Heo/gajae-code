@@ -525,6 +525,19 @@ function normalizeRoundZeroOptionalNulls(arguments_: Record<string, unknown>): R
 			changed = true;
 		}
 	}
+	if (Array.isArray(normalizedQuestion.options)) {
+		normalizedQuestion.options = normalizedQuestion.options.map(option => {
+			if (
+				!isPlainRecord(option) ||
+				!Object.hasOwn(option, "is_approval_option") ||
+				option.is_approval_option !== null
+			)
+				return option;
+			const { is_approval_option: _isApprovalOption, ...rest } = option;
+			changed = true;
+			return rest;
+		});
+	}
 	const normalizedDeepInterview = { ...question.deepInterview };
 	for (const key of ["round_id", "confused_terms", "references"] as const) {
 		if (Object.hasOwn(normalizedDeepInterview, key) && normalizedDeepInterview[key] === null) {
@@ -713,7 +726,11 @@ export function recoverRoundZeroIntentContract(
 
 	if (
 		!question.options.every(
-			option => isPlainRecord(option) && hasExactOwnKeys(option, ["label"]) && typeof option.label === "string",
+			option =>
+				isPlainRecord(option) &&
+				hasExactOwnKeys(option, ["label", "is_approval_option"], ["label"]) &&
+				typeof option.label === "string" &&
+				(!Object.hasOwn(option, "is_approval_option") || typeof option.is_approval_option === "boolean"),
 		)
 	)
 		return { outcome: "reject" };
