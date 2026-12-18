@@ -3173,6 +3173,29 @@ describe("Broker spawn flow driver", () => {
 		}
 	});
 
+	it("preserves the pre-seeded .gjc backup when recovery finds a foreign branch", async () => {
+		const f = await preparedWorktreeCase("task-foreign-branch", { preseeded: true });
+		ensureLaunchWorktree(f.plan);
+		const stash = preWorktreeGjcStashPath(f.worktreePath);
+		const stashedConfig = path.join(stash, "config.json");
+		expect(await Bun.file(stashedConfig).text()).toBe('{"session":"demo"}\n');
+		// Model an interruption before the stash was restored into the worktree, then a
+		// user branch change while the Broker was stopped. The stash is the only copy.
+		await fs.rm(path.join(f.worktreePath, ".gjc"), { recursive: true, force: true });
+		f.git("-C", f.worktreePath, "checkout", "-q", "-b", "user-foreign-branch");
+		const broker = f.makeBroker();
+		await broker.start();
+		try {
+			const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+			await recovered.open();
+			expect(recovered.claim("task-foreign-branch")?.state).toBe("prepared");
+			expect(await Bun.file(stashedConfig).text()).toBe('{"session":"demo"}\n');
+			expect(f.git("-C", f.worktreePath, "branch", "--show-current")).toBe("user-foreign-branch");
+		} finally {
+			await broker.stop();
+		}
+	});
+
 	it("retains interrupted worktrees with user edits or commits and keeps claims unresolved", async () => {
 		const edited = await preparedWorktreeCase("task-edited");
 		ensureLaunchWorktree(edited.plan);
