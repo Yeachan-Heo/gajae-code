@@ -718,6 +718,8 @@ describe("SDK secure-local provider setup controls", () => {
 	it.each([
 		"https://Gateway.AI.Cloudflare.com/V1/Acct_1/Gw-1/anthropic",
 		"https://Gateway.AI.Cloudflare.com/v1/Acct_1/Gw-1/Anthropic",
+		"https://Gateway.AI.Cloudflare.com/./v1/Acct_1/Gw-1/anthropic",
+		"https://Gateway.AI.Cloudflare.com/v1/Acct_1/Gw-1/x/../anthropic",
 	])("keeps the Cloudflare gateway path case-sensitive: %s", async baseUrl => {
 		await Bun.write(modelsPath, YAML.stringify({ providers: { "cloudflare-ai-gateway": { baseUrl } } }));
 		expect(await controls.execute("provider.endpoint.get", { provider: "cloudflare-ai-gateway" })).toMatchObject({

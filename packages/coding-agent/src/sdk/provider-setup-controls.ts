@@ -311,24 +311,13 @@ const ENDPOINTS: Readonly<Record<string, EndpointSpec>> = {
 			return `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/anthropic`;
 		},
 		decompose: baseUrl => {
-			let url: URL;
-			try {
-				url = new URL(baseUrl);
-			} catch {
-				return undefined;
-			}
-			// Hostnames are case-insensitive, the path is not; URL lowercases the host for us.
-			if (
-				url.protocol !== "https:" ||
-				url.hostname !== CLOUDFLARE_HOST ||
-				url.port !== "" ||
-				url.username !== "" ||
-				url.password !== "" ||
-				url.search !== "" ||
-				url.hash !== ""
-			)
-				return undefined;
-			const match = CLOUDFLARE_PATH.exec(url.pathname);
+			// Match the original path text: URL parsing removes dot segments, which would turn
+			// an unaccepted gateway URL into field values. Fold case only in the hostname.
+			const raw = /^https:\/\/([^/?#]+)(\/[^?#]*)$/i.exec(baseUrl);
+			if (!raw) return undefined;
+			const authority = /^([A-Za-z0-9.-]+)(?::443)?$/i.exec(raw[1]!);
+			if (!authority || authority[1]!.toLowerCase() !== CLOUDFLARE_HOST) return undefined;
+			const match = CLOUDFLARE_PATH.exec(raw[2]!);
 			return match ? { accountId: match[1]!, gatewayId: match[2]! } : undefined;
 		},
 	},
