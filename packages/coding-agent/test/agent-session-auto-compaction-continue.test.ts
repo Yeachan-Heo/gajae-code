@@ -563,7 +563,8 @@ describe("AgentSession auto-compaction continuation", () => {
 		// terminal overflow-no-op branch with a resumable non-assistant tail.
 		await createSession({ "compaction.keepRecentTokens": 100_000 });
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages");
+		session.agent.streamFn = createMockModel({ responses: [{ content: ["queued answer"] }] }).stream;
 		const events: Array<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>> = [];
 		session.subscribe(event => {
 			if (event.type === "auto_compaction_end") events.push(event);
@@ -590,6 +591,7 @@ describe("AgentSession auto-compaction continuation", () => {
 		// The explicit queued_continue drain must consume the queued message
 		// instead of replaying the oversized non-assistant tail.
 		expect(continueQueuedMessagesSpy).toHaveBeenCalledTimes(1);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
 		expect(continueSpy).not.toHaveBeenCalled();
 		expect(events).toEqual([
 			expect.objectContaining({
@@ -606,7 +608,8 @@ describe("AgentSession auto-compaction continuation", () => {
 		tempDir.removeSync();
 		await createSession({ "compaction.keepRecentTokens": 100_000 });
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages");
+		session.agent.streamFn = createMockModel({ responses: [{ content: ["queued answer"] }] }).stream;
 
 		sessionManager.appendMessage({ role: "user", content: "resumable boundary", timestamp: Date.now() - 1 });
 		session.agent.appendMessage({ role: "user", content: "resumable boundary", timestamp: Date.now() - 1 });
@@ -629,6 +632,7 @@ describe("AgentSession auto-compaction continuation", () => {
 		await session.waitForIdle();
 
 		expect(continueQueuedMessagesSpy).toHaveBeenCalledTimes(1);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
 		expect(continueSpy).not.toHaveBeenCalled();
 	});
 
