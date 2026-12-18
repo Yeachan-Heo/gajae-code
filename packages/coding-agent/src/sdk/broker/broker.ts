@@ -152,6 +152,7 @@ import { sdkInternalRuntimeImage } from "./runtime";
 import {
 	type IndexedSession,
 	isSessionAuthorityEligible,
+	SessionExitReceiptAmbiguousError,
 	type SessionExitReceiptFilter,
 	SessionIndex,
 	type SessionList,
@@ -5596,15 +5597,32 @@ export class Broker {
 					return false;
 				return observeProcess(session.pid, incarnation, pid => processIncarnationForBroker(this, pid)) === "exited";
 			});
-			for (const session of dead) await this.index.unregisterIfCurrent(session, "process_exited");
-			if (dead.length > 0) receipts = await this.index.listExitReceipts(filter);
+			let proved = false;
+			for (const session of dead) {
+				if (await this.index.unregisterIfCurrent(session, "process_exited")) {
+					proved = true;
+					continue;
+				}
+				// A dead superseded generation cannot be unregistered without changing
+				// current authority, but its process-proven exit still deserves a receipt.
+				if (await this.index.recordDeadHistoricalIdentityReceipt(session)) proved = true;
+			}
+			if (proved) receipts = await this.index.listExitReceipts(filter);
 		}
 		return { ok: true, result: { receipt: receipts[0] ?? null } };
 	}
 	async #acknowledgeExitReceipt(input: Record<string, unknown>): Promise<BrokerResponse> {
 		const filter = parseSessionExitReceiptFilter(input, true);
 		if (isBrokerResponse(filter)) return filter;
-		return { ok: true, result: { acknowledged: await this.index.acknowledgeExitReceipt(filter) } };
+		try {
+			return {
+				ok: true,
+				result: { acknowledged: await this.index.acknowledgeExitReceipt(filter, { rejectAmbiguous: true }) },
+			};
+		} catch (failure) {
+			if (failure instanceof SessionExitReceiptAmbiguousError) return error("invalid_input", failure.message);
+			throw failure;
+		}
 	}
 	async #endpoint(input: Record<string, unknown>): Promise<BrokerResponse> {
 		const sessionId = input.sessionId;

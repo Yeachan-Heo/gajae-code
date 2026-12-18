@@ -491,7 +491,11 @@ export class SdkClient {
 		return this.global("session.exit_receipt", filter, options);
 	}
 
-	/** Acknowledge a durable exit receipt by its exact identity. */
+	/**
+	 * Acknowledge one durable exit receipt by its exact identity. Provide
+	 * `receiptId` or a filter that matches exactly one receipt; a filter matching
+	 * multiple receipts is rejected so unrelated incarnations are not cleared.
+	 */
 	async acknowledgeExitReceipt(
 		filter: {
 			sessionId: string;

@@ -10064,7 +10064,12 @@ export async function reapDeadSessionRegistrations(
 		.slice(0, Math.max(0, limit));
 	const reaped: ReapedSessionRegistration[] = [];
 	for (const session of dead) {
-		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) continue;
+		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) {
+			// A process-proven dead superseded generation stays fenced from current
+			// authority, but its exact exit receipt must still be recorded.
+			await broker.index.recordDeadHistoricalIdentityReceipt(session);
+			continue;
+		}
 		const record = {
 			sessionId: session.sessionId,
 			pid: session.pid,
