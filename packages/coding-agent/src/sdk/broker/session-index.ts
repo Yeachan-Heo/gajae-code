@@ -1436,9 +1436,7 @@ export class SessionIndex {
 			group.promise = SessionIndex.#enqueue(indexPath, () => this.#prepareOpenGroup(indexPath, group!));
 		}
 		await group.promise;
-		await SessionIndex.#enqueue(indexPath, () =>
-			withSessionIndexLock("replay", this.#agentDir, () => this.#replayUnderLock(), options),
-		);
+		await SessionIndex.#enqueue(indexPath, () => this.#replayPrepared(options));
 		return this;
 	}
 	async #prepareOpenGroup(indexPath: string, group: SessionIndexOpenGroup): Promise<void> {
@@ -1452,8 +1450,32 @@ export class SessionIndex {
 	}
 	async replay(): Promise<void> {
 		const indexPath = path.resolve(logFor(this.#agentDir));
-		await SessionIndex.#enqueue(indexPath, () =>
-			withSessionIndexLock("replay", this.#agentDir, () => this.#replayUnderLock()),
+		await SessionIndex.#enqueue(indexPath, () => this.#replayPrepared());
+	}
+	/**
+	 * Cold replay for readers, with the history parsed and checksummed before the
+	 * machine-global lock is taken, as append already does (#5438). Every short-lived
+	 * reader (a `gjc sdk serve` relay, a CLI read) starts with this replay, so a scan
+	 * under the lock made each of them hold it for the whole parse of the snapshot:
+	 * on an install whose snapshot had grown to 15 MB that was 0.3-0.5 s per process,
+	 * and the lock was held 73% of the time. Under the lock only the byte comparison
+	 * of the prepared prefix and the rows appended since remain; a replaced or corrupt
+	 * index still takes the authoritative locked replay.
+	 */
+	async #replayPrepared(options: FileLockOptions = SESSION_INDEX_LOCK_OPTIONS): Promise<void> {
+		const preparedStamp = await readIndexChangeStamp(this.#agentDir);
+		const preparedScan = await this.#scan();
+		await withSessionIndexLock(
+			"replay",
+			this.#agentDir,
+			async () => {
+				await this.#replayPreparedAppendUnderLock(preparedScan, preparedStamp);
+				// The fallback replay inside already did both; they are repeated only on
+				// the adopted path, where neither has run for this pass.
+				await this.#writeAuditUnderLock();
+				this.#changeStamp = await readIndexChangeStamp(this.#agentDir);
+			},
+			options,
 		);
 	}
 	/**
