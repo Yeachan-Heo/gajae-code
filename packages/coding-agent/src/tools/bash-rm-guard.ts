@@ -847,6 +847,11 @@ function readAnsiC(src: string, start: number): [string, number] {
 
 const GLOB_CHARS = /[*?[\]\\]/gu;
 
+/** Pathname expansion requires a complete bracket expression; a lone `[` is literal. */
+function hasGlobPattern(text: string): boolean {
+	return text.includes("*") || text.includes("?") || /\[[^\]]*\]/u.test(text);
+}
+
 function literal(text: string): Expansion {
 	return { text, glob: text.replace(GLOB_CHARS, "\\$&"), globbed: false, script: text };
 }
@@ -924,7 +929,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			if (part.text.includes("^")) return [unknown()];
 			const variants = expandBraces(part.text);
 			if (variants === undefined) return [unknown()];
-			return variants.map(text => ({ text, glob: text, globbed: /[*?[]/u.test(text), script: text }));
+			return variants.map(text => ({ text, glob: text, globbed: hasGlobPattern(text), script: text }));
 		}
 		case "tilde":
 			if (state.vars.get("HOME")) return lookupVariable("HOME", state);
@@ -949,7 +954,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 						separators.some(({ text: ifs }) => ifs === undefined || [...ifs].some(char => text.includes(char))))
 				)
 					return unknown();
-				return /[*?[]/u.test(text) ? { ...option, glob: text, globbed: true } : option;
+				return hasGlobPattern(text) ? { ...option, glob: text, globbed: true } : option;
 			});
 		}
 		default:
