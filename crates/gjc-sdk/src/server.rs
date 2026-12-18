@@ -2946,6 +2946,10 @@ fn valid_sealed_runtime_auth(value: &serde_json::Value) -> bool {
 }
 
 fn valid_inherited_context(value: &serde_json::Value) -> bool {
+	let Some(object) = value.as_object() else {
+		return false;
+	};
+	let auth = value.get("auth").and_then(serde_json::Value::as_str);
 	only_keys(value, &[
 		"version",
 		"agentDir",
@@ -2962,8 +2966,9 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 		"rootSessionId",
 		"depth",
 	]) && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
-		&& match value.get("auth").and_then(serde_json::Value::as_str) {
-			Some("persisted") => value.get("runtimeAuth").is_none(),
+		&& matches!(auth, Some("persisted" | "runtime"))
+		&& match auth {
+			Some("persisted") => !object.contains_key("runtimeAuth"),
 			Some("runtime") => value
 				.get("runtimeAuth")
 				.is_some_and(valid_sealed_runtime_auth),
@@ -4209,10 +4214,15 @@ mod tests {
 				"/context/runtimeAuth",
 				serde_json::json!({"algorithm": "aes-256-gcm", "iv": "a".repeat(16), "tag": "b".repeat(16), "ciphertext": "c".repeat(8), "extra": true}),
 			),
+			(
+				"/context/runtimeAuth",
+				serde_json::json!({"algorithm": "aes-256-gcm", "iv": "a".repeat(16), "tag": "b".repeat(16), "ciphertext": "bad+char"}),
+			),
 			("/context/rootSessionId", serde_json::json!("")),
 			("/context/rootSessionId", serde_json::json!("x".repeat(257))),
 			("/context/depth", serde_json::json!(-1)),
 			("/context/depth", serde_json::json!(65)),
+			("/context/clientOnlyCapabilities", serde_json::json!(null)),
 			("/context/clientOnlyCapabilities", serde_json::json!("terminal")),
 			("/context/clientOnlyCapabilities", serde_json::json!(["x".repeat(129)])),
 			("/context/clientOnlyCapabilities", serde_json::json!(vec!["x"; 33])),
