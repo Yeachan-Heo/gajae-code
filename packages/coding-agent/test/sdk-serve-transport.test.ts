@@ -1031,6 +1031,9 @@ describe("SDK serve CLI and discovery", () => {
 		});
 		expect(parseSdkInternalArgv(["session-host-internal"])).toEqual({ action: "session-host-internal" });
 		expect(() => parseSdkInternalArgv(["broker-internal"])).toThrow(CliParseError);
+		expect(() =>
+			parseSdkInternalArgv(["broker-internal", "--agent-dir", "/tmp/a", "--launch-env-provenance=bad"]),
+		).toThrow(CliParseError);
 		const output: string[] = [];
 		for (const command of [["sdk"], ["sdk", "serve"]]) {
 			let rendered = renderPublicCommandHelp(command);
