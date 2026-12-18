@@ -216,12 +216,7 @@ export function projectEnvLaunchProvenance(
 				})
 			: startupProjectEnvSnapshot();
 	const declarations = projectEnvDeclarationsFromSnapshot(snapshot);
-	if (
-		source === "startup" &&
-		!snapshot.incomplete &&
-		dirs.some(dir => capturedFiles.changedAfterStart?.has(dir)) &&
-		!startupSnapshotIsAccountedFor(env, snapshot)
-	) {
+	if (source === "startup" && !snapshot.incomplete && !startupSnapshotIsAccountedFor(env, snapshot)) {
 		declarations.incomplete = true;
 	}
 	return {

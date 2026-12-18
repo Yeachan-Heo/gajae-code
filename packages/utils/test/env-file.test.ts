@@ -815,6 +815,17 @@ describe("startup project dotenv capture", () => {
 		});
 	});
 
+	test("prioritizes active layers when an inactive file would exhaust the capture bytes", async () => {
+		const cwd = tempDir("gjc-env-capture-priority-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAFE=1\n");
+		fs.writeFileSync(path.join(cwd, ".env.backup"), "x".repeat(PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES));
+
+		expect((await capturedEntries(cwd)).entries).toEqual({
+			".env": { incomplete: false, hasContent: true, length: 7 },
+			".env.backup": { incomplete: true, hasContent: false, length: 0 },
+		});
+	});
+
 	test("caps aggregate capture bytes across many layers", async () => {
 		const cwd = tempDir("gjc-env-capture-total-");
 		const layerCount = 5;
@@ -828,15 +839,28 @@ describe("startup project dotenv capture", () => {
 		expect(entries.some(entry => entry.incomplete)).toBe(true);
 	});
 
-	test("bounds candidate enumeration even when every file is empty", async () => {
+	test("bounds candidate reads while prioritizing active layers", async () => {
 		const cwd = tempDir("gjc-env-capture-count-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAFE=1\n");
 		for (let index = 0; index <= PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES; index++) {
 			fs.writeFileSync(path.join(cwd, `.env.candidate${index}`), "");
 		}
 
 		const probe = await capturedEntries(cwd);
 		expect(Object.keys(probe.entries)).toHaveLength(PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES);
-		expect(probe.unlistedDirs).toContain(fs.realpathSync(cwd));
+		expect(probe.entries[".env"]).toEqual({ incomplete: false, hasContent: true, length: 7 });
+		expect(probe.unlistedDirs).toEqual([]);
+	});
+
+	test("keeps an oversized active layer incomplete", async () => {
+		const cwd = tempDir("gjc-env-capture-active-oversized-");
+		fs.writeFileSync(path.join(cwd, ".env"), "x".repeat(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES + 1));
+		fs.writeFileSync(path.join(cwd, ".env.backup"), "SAFE=1\n");
+
+		expect((await capturedEntries(cwd)).entries).toEqual({
+			".env": { incomplete: true, hasContent: false, length: 0 },
+			".env.backup": { incomplete: false, hasContent: true, length: 7 },
+		});
 	});
 
 	test("marks an unlistable startup directory incomplete and refuses its saved startup filter", async () => {

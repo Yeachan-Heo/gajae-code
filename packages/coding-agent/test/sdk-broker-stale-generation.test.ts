@@ -165,7 +165,11 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 				await fs.writeFile(brokerDiscoveryPath(agentDir), JSON.stringify(record));
 				expect((await readBrokerDiscovery(agentDir))?.filtersEmbeddedLaunchEnv).toBeUndefined();
 
-				setBrokerLaunchEnvironment({ ...process.env });
+				// Bun's test runner sets NODE_ENV after process launch, so it is not an exported
+				// startup value and cannot be accounted for as one.
+				const snapshot = { ...process.env };
+				delete snapshot.NODE_ENV;
+				setBrokerLaunchEnvironment(snapshot);
 				const fresh = await ensureBroker({ agentDir });
 				expect(fresh.packageGeneration).toBe(old.packageGeneration);
 				expect(fresh.ownerId).not.toBe(old.ownerId);

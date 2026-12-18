@@ -164,7 +164,7 @@ test("a head source broker rejects a provenance marker that does not match its a
 test("a head source broker refuses a launcher snapshot whose dotenv source changed before the SDK loaded", async () => {
 	if (process.platform === "win32") return;
 	const shellConfig = path.resolve(import.meta.dir, "../../utils/src/shell-config.ts");
-	for (const mutation of ["remove", "change"] as const) {
+	for (const mutation of ["remove", "change", "pinned"] as const) {
 		const root = await tempRoot(`gjc-broker-late-import-${mutation}-`);
 		const project = path.join(root, "project");
 		const other = path.join(root, "other");
@@ -182,7 +182,13 @@ test("a head source broker refuses a launcher snapshot whose dotenv source chang
 			${
 				mutation === "remove"
 					? `fs.rmSync(${JSON.stringify(envFile)});`
-					: `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");`
+					: mutation === "pinned"
+						? `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");
+							const old = new Date(0);
+							fs.utimesSync(${JSON.stringify(envFile)}, old, old);
+							fs.utimesSync(${JSON.stringify(project)}, old, old);
+							Object.defineProperty(performance, "timeOrigin", { value: Date.now() + 60_000, configurable: true });`
+						: `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");`
 			}
 			const { projectEnvLaunchProvenance, withoutProjectEnv } = await import(${JSON.stringify(shellConfig)});
 			const provenance = projectEnvLaunchProvenance(snapshot, "startup");

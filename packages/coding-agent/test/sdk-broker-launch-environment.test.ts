@@ -198,28 +198,66 @@ test("an embedding application's startup snapshot excludes Bun-loaded project va
 	}
 });
 
-test("a broker launched without an explicit environment starts from the one the process names, scrubbed as usual", () => {
+test("a broker launched without an explicit environment starts from the one the process names, scrubbed as usual", async () => {
 	expect(brokerSpawnEnvironmentForTest(command)).toEqual({ OWN_PROCESS_ONLY: "1" });
-	setBrokerLaunchEnvironment({ PROVIDER_API_KEY: "user-key", BUN_OPTIONS: "--inspect", GJC_SESSION_ID: "starter" });
-	const launched = brokerSpawnEnvironmentForTest(command);
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-named-env-"));
+	try {
+		const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+		const script = `
+			const { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+			setBrokerLaunchEnvironment({ ...process.env });
+			const launched = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+			process.stdout.write(JSON.stringify({ key: launched.PROVIDER_API_KEY ?? null, own: Object.hasOwn(launched, "OWN_PROCESS_ONLY") }));
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd,
+			env: { HOME: cwd, PATH: process.env.PATH ?? "/usr/bin:/bin", PROVIDER_API_KEY: "user-key" },
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(JSON.parse(result.stdout.toString())).toEqual({ key: "user-key", own: false });
+	} finally {
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
 	// The user's environment reaches the broker; the session that started it and Bun flags do not.
-	expect(launched.PROVIDER_API_KEY).toBe("user-key");
-	expect(launched).not.toHaveProperty("OWN_PROCESS_ONLY");
-	expect(launched).not.toHaveProperty("BUN_OPTIONS");
-	expect(launched).not.toHaveProperty("GJC_SESSION_ID");
+	const named = { PROVIDER_API_KEY: "user-key", BUN_OPTIONS: "--inspect", GJC_SESSION_ID: "starter" };
+	expect(brokerSpawnEnvironmentForTest(command, named)).toEqual({ PROVIDER_API_KEY: "user-key" });
 	// An explicit environment still wins.
 	expect(brokerSpawnEnvironmentForTest(command, { EXPLICIT: "1" })).toEqual({ EXPLICIT: "1" });
 });
 
-test("a relative agent directory in a named environment keeps its meaning, since the broker runs elsewhere", () => {
+test("a relative agent directory in a named environment keeps its meaning, since the broker runs elsewhere", async () => {
 	const absolute = path.resolve("absolute");
 	const expected = { GJC_CODING_AGENT_DIR: path.resolve("profile"), PI_CODING_AGENT_DIR: absolute };
 	const named = { GJC_CODING_AGENT_DIR: "./profile", PI_CODING_AGENT_DIR: absolute };
 	expect(brokerSpawnEnvironmentForTest(command, named)).toEqual(expected);
-	setBrokerLaunchEnvironment(named);
-	expect(brokerSpawnEnvironmentForTest(command)).toEqual(expected);
 	// The caller's object is left as it was.
 	expect(named.GJC_CODING_AGENT_DIR).toBe("./profile");
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-relative-agent-dir-"));
+	try {
+		const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+		const script = `
+			const { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+			setBrokerLaunchEnvironment({ ...process.env });
+			const launched = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+			process.stdout.write(JSON.stringify({ gjc: launched.GJC_CODING_AGENT_DIR ?? null, pi: launched.PI_CODING_AGENT_DIR ?? null }));
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd,
+			env: {
+				HOME: cwd,
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				GJC_CODING_AGENT_DIR: "./profile",
+				PI_CODING_AGENT_DIR: absolute,
+			},
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(JSON.parse(result.stdout.toString())).toEqual({
+			gjc: path.resolve(cwd, "profile"),
+			pi: absolute,
+		});
+	} finally {
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
 });
 
 /** Runs `body` as if on `platform`, restoring the real one after. */
@@ -255,10 +293,11 @@ test("on Windows, a relative agent directory is made absolute whatever the case 
 });
 
 test("on Windows, Bun flags and compiled markers are scrubbed whatever their case", () => {
-	setBrokerLaunchEnvironment(mixedCase);
-	expect(onPlatform("win32", () => brokerSpawnEnvironmentForTest(sourceCommand))).toEqual({ PROVIDER_API_KEY: "k" });
+	expect(onPlatform("win32", () => brokerSpawnEnvironmentForTest(sourceCommand, mixedCase))).toEqual({
+		PROVIDER_API_KEY: "k",
+	});
 	// A compiled broker keeps the compiled markers; Bun flags are scrubbed for every kind.
-	expect(onPlatform("win32", () => brokerSpawnEnvironmentForTest(command))).toEqual({
+	expect(onPlatform("win32", () => brokerSpawnEnvironmentForTest(command, mixedCase))).toEqual({
 		PROVIDER_API_KEY: "k",
 		Gjc_Compiled: "1",
 		pi_compiled: "1",
@@ -266,8 +305,11 @@ test("on Windows, Bun flags and compiled markers are scrubbed whatever their cas
 });
 
 test("on POSIX, where names are case-sensitive, only the exact names are Bun's flags and markers", () => {
-	setBrokerLaunchEnvironment({ ...mixedCase, BUN_OPTIONS: "--inspect", GJC_COMPILED: "1" });
-	expect(onPlatform("linux", () => brokerSpawnEnvironmentForTest(sourceCommand))).toEqual(mixedCase);
+	expect(
+		onPlatform("linux", () =>
+			brokerSpawnEnvironmentForTest(sourceCommand, { ...mixedCase, BUN_OPTIONS: "--inspect", GJC_COMPILED: "1" }),
+		),
+	).toEqual(mixedCase);
 });
 
 test("the launch environment of an SDK child follows the same rule", () => {
@@ -290,7 +332,7 @@ test("the launch environment of an SDK child follows the same rule", () => {
 test("a saved startup snapshot is not verified when its dotenv source changes before the module loads", async () => {
 	if (process.platform === "win32") return;
 	const shellConfig = path.resolve(import.meta.dir, "../../utils/src/shell-config.ts");
-	for (const mutation of ["remove", "change"]) {
+	for (const mutation of ["remove", "change", "pinned"] as const) {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), `broker-late-import-${mutation}-`));
 		try {
 			const hook = path.join(cwd, "project-hook.sh");
@@ -304,7 +346,13 @@ test("a saved startup snapshot is not verified when its dotenv source changes be
 				${
 					mutation === "remove"
 						? `fs.rmSync(${JSON.stringify(envFile)});`
-						: `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");`
+						: mutation === "pinned"
+							? `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");
+								const old = new Date(0);
+								fs.utimesSync(${JSON.stringify(envFile)}, old, old);
+								fs.utimesSync(process.cwd(), old, old);
+								Object.defineProperty(performance, "timeOrigin", { value: Date.now() + 60_000, configurable: true });`
+							: `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");`
 				}
 				const { projectEnvLaunchProvenance, projectEnvLaunchProvenanceMatches, withoutProjectEnv } = await import(${JSON.stringify(shellConfig)});
 				const provenance = projectEnvLaunchProvenance(saved, "startup");
