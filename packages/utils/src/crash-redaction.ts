@@ -590,9 +590,12 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				if (text[end] === quote) break;
 			}
 			const value = text.slice(start, end);
-			const lineEnd = text.indexOf("\n", end);
-			const afterQuote = text.slice(end + 1, lineEnd === -1 ? text.length : lineEnd);
-			if (end < text.length && value.includes("\n") && /^\s*(?:[,;)\]}]*)(?:\s+#.*)?$/.test(afterQuote)) {
+			const closed = end < text.length;
+			const lineEnd = closed ? text.indexOf("\n", end) : -1;
+			const afterQuote = closed ? text.slice(end + 1, lineEnd === -1 ? text.length : lineEnd) : "";
+			// An unterminated quote has no safe scalar boundary; redact its value through the
+			// end of the text rather than leaving multiline continuation bytes behind.
+			if (value.includes("\n") && (!closed || /^\s*(?:[,;)\]}]*)(?:\s+#.*)?$/.test(afterQuote))) {
 				output +=
 					text.slice(copied, start) +
 					value
