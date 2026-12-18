@@ -60,6 +60,9 @@ pub struct ReplyEvent {
 	pub idempotency_key:  Option<String>,
 	/// One-shot receipt binding this callback to the atomically claimed reply.
 	pub reply_receipt_id: String,
+	/// Capabilities negotiated by the authenticated connection that claimed
+	/// this reply, captured at claim time.
+	pub capabilities:     Vec<String>,
 }
 
 /// Opaque in-process presentation capability.
@@ -344,6 +347,7 @@ impl NotificationServer {
 							.unwrap_or_else(|_| "null".to_owned()),
 						idempotency_key:  reply.reply.idempotency_key,
 						reply_receipt_id: reply.reply_receipt_id,
+						capabilities:     reply.connection_capabilities,
 					};
 					if tsfn.call(Ok(event), ThreadsafeFunctionCallMode::Blocking) != napi::Status::Ok {
 						break;

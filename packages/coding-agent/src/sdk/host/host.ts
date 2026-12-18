@@ -152,6 +152,12 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+/**
+ * Negotiated only by notification adapters that verified an authorized human
+ * actor with the provider before forwarding a reply. Human-blocked workflow
+ * asks require this capability on the connection claiming the reply.
+ */
+export const PROVIDER_HUMAN_REPLY_CAPABILITY = "provider_human_reply_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],

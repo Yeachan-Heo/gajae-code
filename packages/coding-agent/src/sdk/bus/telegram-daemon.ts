@@ -72,7 +72,7 @@ export {
 	TELEGRAM_TRANSPORT_GENERATION,
 } from "./telegram-daemon-contract";
 
-import { POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY } from "../host/host";
+import { POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY, PROVIDER_HUMAN_REPLY_CAPABILITY } from "../host/host";
 import {
 	type AgentDirSessionLifecycleService,
 	createSessionLifecycleService,
@@ -5403,6 +5403,7 @@ export class TelegramNotificationDaemon {
 		this.#attachmentRouter = new SessionRouter({
 			agentDir: opts.settings.getAgentDir(),
 			observer: true,
+			capabilities: [PROVIDER_HUMAN_REPLY_CAPABILITY],
 			deps: {
 				...opts.routerDeps,
 				onNotificationSubscription: subscription => this.#onAttachment(subscription),
@@ -5569,6 +5570,7 @@ export class TelegramNotificationDaemon {
 					AWAITING_INPUT_CAPABILITY,
 					LEGACY_TOOL_ACTIVITY_CAPABILITY,
 					POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
+					PROVIDER_HUMAN_REPLY_CAPABILITY,
 					"ephemeral_turn_v1",
 				],
 			});

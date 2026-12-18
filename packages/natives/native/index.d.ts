@@ -3110,6 +3110,11 @@ export interface ReplyEvent {
   idempotencyKey?: string
   /** One-shot receipt binding this callback to the atomically claimed reply. */
   replyReceiptId: string
+  /**
+   * Capabilities negotiated by the authenticated connection that claimed
+   * this reply, captured at claim time.
+   */
+  capabilities: Array<string>
 }
 
 /**

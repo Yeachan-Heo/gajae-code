@@ -2802,7 +2802,14 @@ where
 			resolver,
 		);
 		return match classification {
-			ClaimOutcome::Forward(claim) => {
+			ClaimOutcome::Forward(mut claim) => {
+				claim.connection_capabilities = state
+					.connections
+					.lock()
+					.get(connection_id)
+					.filter(|connection| connection.generation == generation)
+					.map(|connection| connection.capabilities.clone())
+					.unwrap_or_default();
 				let receipt_id = claim.reply_receipt_id.clone();
 				if reply_tx.send(claim).is_err() {
 					let resolved = state.registry.lock().cancel_claim(&receipt_id);

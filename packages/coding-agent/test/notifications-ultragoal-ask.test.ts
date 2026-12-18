@@ -10,6 +10,7 @@ import {
 	recordUltragoalCriticVerdict,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { createNotificationsExtension } from "../src/sdk/bus/index";
+import { PROVIDER_HUMAN_REPLY_CAPABILITY } from "../src/sdk/host/host";
 import { AskTool } from "../src/tools/ask";
 import { getAskAnswerSource } from "../src/tools/ask-answer-registry";
 import { listPendingAsks } from "../src/tools/pending-asks";
@@ -36,6 +37,22 @@ afterEach(async () => {
 	for (const ws of openSockets.splice(0)) ws.close();
 	await cleanupFixtureRoots(cleanupRoots);
 });
+
+async function connectSocket(url: string, token: string, capabilities?: readonly string[]) {
+	const frames: Record<string, unknown>[] = [];
+	const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+	openSockets.push(ws);
+	ws.addEventListener("message", ev => frames.push(JSON.parse(String((ev as MessageEvent).data))));
+	await new Promise<void>((resolve, reject) => {
+		ws.addEventListener("open", () => resolve());
+		ws.addEventListener("error", () => reject(new Error("ws error")));
+	});
+	if (capabilities !== undefined) {
+		ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities }));
+	}
+	await sleep(150);
+	return { frames, ws };
+}
 
 async function setup() {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
@@ -72,16 +89,7 @@ async function setup() {
 	const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sid}.json`);
 	await waitFor(() => fs.existsSync(endpointFile), 4000, "endpoint file");
 	const { url, token } = JSON.parse(fs.readFileSync(endpointFile, "utf8")) as { url: string; token: string };
-	const frames: Record<string, unknown>[] = [];
-	const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
-	openSockets.push(ws);
-	ws.addEventListener("message", ev => frames.push(JSON.parse(String((ev as MessageEvent).data))));
-	await new Promise<void>((resolve, reject) => {
-		ws.addEventListener("open", () => resolve());
-		ws.addEventListener("error", () => reject(new Error("ws error")));
-	});
-	await sleep(250);
-	return { cwd, sid, token, frames, ws };
+	return { cwd, sid, token, url };
 }
 
 test("human-blocked ultragoal ask is delivered to the interactive notification source", async () => {
@@ -89,7 +97,9 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 	const prevSession = process.env.GJC_SESSION_ID;
 	process.env.GJC_NOTIFICATIONS = "1";
 	try {
-		const { cwd, sid, token, frames, ws } = await setup();
+		const { cwd, sid, token, url } = await setup();
+		const generic = await connectSocket(url, token);
+		const provider = await connectSocket(url, token, [PROVIDER_HUMAN_REPLY_CAPABILITY]);
 		process.env.GJC_SESSION_ID = sid;
 		await createUltragoalPlan({ cwd, brief: "Implement the story" });
 		const classification = await recordUltragoalBlockerClassification({
@@ -137,17 +147,23 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 			context,
 		);
 
-		await waitFor(
-			() => frames.some(frame => frame.type === "action_needed" && frame.kind === "ask"),
-			4000,
-			"human-blocked ask action",
+		let settled = false;
+		void execution.then(
+			() => {
+				settled = true;
+			},
+			() => {
+				settled = true;
+			},
 		);
-		const action = frames.find(frame => frame.type === "action_needed" && frame.kind === "ask")!;
+		const isAsk = (frame: Record<string, unknown>) => frame.type === "action_needed" && frame.kind === "ask";
+		await waitFor(() => generic.frames.some(isAsk) && provider.frames.some(isAsk), 4000, "human-blocked ask action");
+		const action = generic.frames.find(isAsk)!;
 		expect(action.question).toBe("Which credentials?");
 		expect(action.options).toContain("Vault");
 		expect(listPendingAsks(sid)).toHaveLength(0);
 
-		ws.send(
+		generic.ws.send(
 			JSON.stringify({
 				type: "control_request",
 				id: "c06-human-blocked-answer",
@@ -156,15 +172,29 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 			}),
 		);
 		await waitFor(
-			() => frames.some(frame => frame.type === "control_response" && frame.id === "c06-human-blocked-answer"),
+			() =>
+				generic.frames.some(frame => frame.type === "control_response" && frame.id === "c06-human-blocked-answer"),
 			4000,
 			"C06 ask.answer rejection",
 		);
 		expect(
-			frames.find(frame => frame.type === "control_response" && frame.id === "c06-human-blocked-answer"),
+			generic.frames.find(frame => frame.type === "control_response" && frame.id === "c06-human-blocked-answer"),
 		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
 
-		ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		// A generic SDK connection holding only the session token cannot settle a
+		// human-blocked ask, even through the generic reply frame.
+		generic.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		await waitFor(
+			() => provider.frames.some(frame => isAsk(frame) && frame.id !== action.id),
+			4000,
+			"reissued human-blocked ask",
+		);
+		expect(settled).toBe(false);
+		const replacement = provider.frames.findLast(isAsk)!;
+		expect(replacement.id).not.toBe(action.id);
+
+		// The verified provider connection may answer using its provider capability.
+		provider.ws.send(JSON.stringify({ type: "reply", id: replacement.id, answer: 0, token }));
 		const result = await execution;
 		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
 	} finally {

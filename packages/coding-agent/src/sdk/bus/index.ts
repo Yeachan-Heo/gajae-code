@@ -120,6 +120,7 @@ import {
 	createSdkSurfaceFactory,
 	masterAttestationForEffectiveHost,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
+	PROVIDER_HUMAN_REPLY_CAPABILITY,
 	reattestMasterSessionIdentity,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	type SessionSdkHost,
@@ -9483,6 +9484,18 @@ export function createNotificationsExtension(
 				};
 				const pending = pendingInteractive.get(reply.id);
 				if (pending) {
+					if (pending.humanBlocked && !reply.capabilities?.includes(PROVIDER_HUMAN_REPLY_CAPABILITY)) {
+						// Generic SDK replies hold only the session token; only a provider
+						// connection that ran the adapter's actor check may settle a
+						// human-blocked ask. Terminalize the claim and reissue the action so
+						// the ask stays answerable by the verified provider.
+						if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
+						try {
+							native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");
+						} catch {}
+						if (!pending.reissue()) pending.resolve(undefined);
+						return;
+					}
 					if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
 					let interaction: AskRemoteInteraction | undefined;
 					try {
