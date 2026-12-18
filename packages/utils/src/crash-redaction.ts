@@ -572,12 +572,6 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
-function isQuotedValueBoundary(text: string, index: number): boolean {
-	const next = text[index];
-	if (next === undefined || /[\s,;)}:.\]]/.test(next)) return true;
-	return next === ">" || (next === "/" && text[index + 1] === ">");
-}
-
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
@@ -588,26 +582,20 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const start = pattern.lastIndex;
 			const quote = match[2];
 			let end = start;
-			let closed = false;
 			for (; end < text.length; end++) {
 				if (text[end] === "\\") {
 					end++;
 					continue;
 				}
-				if (text[end] === quote) {
-					if (isQuotedValueBoundary(text, end + 1)) closed = true;
-					break;
-				}
+				if (text[end] === quote) break;
 			}
 			const value = text.slice(start, end);
-			const lineEnd = text.indexOf("\n", end);
-			const afterQuote = text.slice(end + 1, lineEnd === -1 ? text.length : lineEnd);
-			if (
-				closed &&
-				end < text.length &&
-				value.includes("\n") &&
-				/^\s*(?:[,;)\]}]*)(?:\s+#.*)?$/.test(afterQuote)
-			) {
+			const closed = end < text.length;
+			const lineEnd = closed ? text.indexOf("\n", end) : -1;
+			const afterQuote = closed ? text.slice(end + 1, lineEnd === -1 ? text.length : lineEnd) : "";
+			// An unterminated quote has no safe scalar boundary; redact its value through the
+			// end of the text rather than leaving multiline continuation bytes behind.
+			if (value.includes("\n") && (!closed || /^\s*(?:[,;)\]}]*)(?:\s+#.*)?$/.test(afterQuote))) {
 				output +=
 					text.slice(copied, start) +
 					value

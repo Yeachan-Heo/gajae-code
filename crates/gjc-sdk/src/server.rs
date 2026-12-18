@@ -2915,6 +2915,13 @@ fn hex_locator(value: &serde_json::Value) -> bool {
 	})
 }
 
+fn valid_tool_name(tool: &str) -> bool {
+	(1..=256).contains(&tool.len())
+		&& tool
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
 fn valid_inherited_context(value: &serde_json::Value) -> bool {
 	only_keys(value, &[
 		"version",
@@ -2924,6 +2931,7 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 		"enableMcpAutoload",
 		"modelId",
 		"tools",
+		"mcpTools",
 		"readOnly",
 		"plan",
 	]) && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
@@ -2949,15 +2957,18 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 			.and_then(serde_json::Value::as_array)
 			.is_some_and(|tools| {
 				tools.len() <= 1024
-					&& tools.iter().all(|tool| {
-						tool.as_str().is_some_and(|tool| {
-							(1..=256).contains(&tool.len())
-								&& tool.bytes().all(|b| {
-									b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
-								})
-						})
-					})
-			})
+					&& tools
+						.iter()
+						.all(|tool| tool.as_str().is_some_and(valid_tool_name))
+			}) && value
+		.get("mcpTools")
+		.and_then(serde_json::Value::as_object)
+		.is_some_and(|mcp_tools| {
+			mcp_tools.len() <= 1024
+				&& mcp_tools
+					.iter()
+					.all(|(name, identity)| valid_tool_name(name) && hex_locator(identity))
+		})
 }
 
 fn valid_context_install(value: &serde_json::Value) -> bool {
@@ -4025,7 +4036,7 @@ mod tests {
 		serde_json::json!({
 			"type": "inherited_context_install", "id": "child-01234567890",
 			"binding": { "childId": "child-01234567890", "leaseId": "lease-01234567890", "grantEpoch": "epoch-01234567890" },
-			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "enableMcpAutoload": false, "modelId": "provider/model", "tools": ["read", "custom:tool-name"], "readOnly": true, "plan": false },
+			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "enableMcpAutoload": false, "modelId": "provider/model", "tools": ["read", "custom:tool-name", "mcp__remote_read"], "mcpTools": { "mcp__remote_read": "c".repeat(64) }, "readOnly": true, "plan": false },
 			"signature": "b".repeat(64)
 		})
 	}
@@ -4056,6 +4067,7 @@ mod tests {
 			"/context/authStore",
 			"/context/modelId",
 			"/context/tools",
+			"/context/mcpTools",
 			"/binding/childId",
 			"/signature",
 		] {
@@ -4083,6 +4095,9 @@ mod tests {
 			("/context/plan", serde_json::json!(null)),
 			("/context/tools", serde_json::json!(["read", {"token": "secret"}])),
 			("/context/tools", serde_json::json!(["read tool"])),
+			("/context/mcpTools", serde_json::json!([])),
+			("/context/mcpTools", serde_json::json!({"mcp__remote_read": "secret"})),
+			("/context/mcpTools", serde_json::json!({"mcp__remote read": "c".repeat(64)})),
 			("/binding/leaseId", serde_json::json!("short")),
 			("/signature", serde_json::json!("not-a-signature")),
 		] {

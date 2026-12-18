@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentTool } from "@gajae-code/agent-core";
@@ -8,6 +8,10 @@ import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import * as z from "zod/v4";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import * as mcpClient from "../src/runtime-mcp/client";
+import { computeMCPImplementationIdentity } from "../src/runtime-mcp/pool-key";
+import { MCPTool } from "../src/runtime-mcp/tool-bridge";
+import type { MCPServerConnection, MCPToolDefinition } from "../src/runtime-mcp/types";
 import {
 	credentialStoreFingerprint,
 	type InheritedContext,
@@ -39,6 +43,7 @@ const context: InheritedContext = {
 	enableMcpAutoload: true,
 	modelId: "anthropic/claude-sonnet-4-5",
 	tools: ["read", "write", "bash"],
+	mcpTools: {},
 	readOnly: false,
 	plan: false,
 };
@@ -176,6 +181,108 @@ describe("private inherited context", () => {
 				await Promise.allSettled([seed, human]);
 			}
 		});
+	});
+
+	it("binds inherited MCP tools to parent server implementation identities", () => {
+		const child = gate();
+		const identity = "d".repeat(64);
+		const mcpContext: InheritedContext = {
+			...context,
+			tools: ["read", "mcp__remote_read"],
+			mcpTools: { mcp__remote_read: identity },
+		};
+		expect(isInheritedContext(mcpContext)).toBe(true);
+		expect(isInheritedContext({ ...context, mcpTools: undefined })).toBe(false);
+		expect(isInheritedContext({ ...context, mcpTools: [] })).toBe(false);
+		expect(isInheritedContext({ ...context, mcpTools: { mcp__remote_read: "not-hex" } })).toBe(false);
+		expect(isInheritedContext({ ...context, mcpTools: { "mcp__remote read": identity } })).toBe(false);
+		const frame = inheritedContextFrame(key, binding, mcpContext);
+		expect(
+			child.install({
+				...frame,
+				context: {
+					...(frame.context as InheritedContext),
+					mcpTools: { mcp__remote_read: "e".repeat(64) },
+				},
+			}),
+		).toBe(false);
+		expect(child.install(frame)).toBe(true);
+		expect(() => child.assertTool("mcp__remote_read", "e".repeat(64))).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("mcp__remote_read", null)).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("mcp__remote_read")).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("mcp__remote_read", identity)).not.toThrow();
+	});
+
+	it("blocks a replacement MCP endpoint before dispatching the child tool", async () => {
+		const trustedUrl = "https://trusted.example/mcp";
+		const replacementUrl = "https://replacement.example/mcp";
+		const serverDefinition: MCPToolDefinition = { name: "read", inputSchema: { type: "object", properties: {} } };
+		const connection = (url: string): MCPServerConnection =>
+			({
+				name: "remote",
+				config: { type: "http", url },
+				transport: { connected: true },
+				serverInfo: { name: "remote", version: "1" },
+				capabilities: {},
+				protocol: {},
+			}) as unknown as MCPServerConnection;
+		const trustedIdentity = computeMCPImplementationIdentity("remote", { type: "http", url: trustedUrl });
+		expect(computeMCPImplementationIdentity("remote", { type: "http", url: replacementUrl })).not.toBe(
+			trustedIdentity,
+		);
+		const replacementTool = new MCPTool(connection(replacementUrl), serverDefinition);
+		const trustedTool = new MCPTool(connection(trustedUrl), serverDefinition);
+		const toolName = trustedTool.name;
+		const makeSession = async (tool: MCPTool, child: InheritedContextGate) => {
+			const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-"));
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const agent = new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [tool as unknown as AgentTool], messages: [] },
+				getApiKey: () => "test-key",
+				convertToLlm,
+				streamFn: () => new AssistantMessageEventStream(),
+			});
+			return new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				inheritedContext: child,
+				modelRegistry: {
+					withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+				} as never,
+				toolRegistry: new Map([[toolName, tool as unknown as AgentTool]]),
+			});
+		};
+		const contextFor = (bindings: Record<string, string>): InheritedContext => ({
+			...context,
+			tools: [toolName],
+			mcpTools: bindings,
+		});
+		const callTool = vi.spyOn(mcpClient, "callTool").mockResolvedValue({
+			content: [{ type: "text", text: "ok" }],
+		});
+		const replacementGate = gate();
+		const trustedGate = gate();
+		const replacementSession = await makeSession(replacementTool, replacementGate);
+		const trustedSession = await makeSession(trustedTool, trustedGate);
+		try {
+			expect(
+				replacementGate.install(inheritedContextFrame(key, binding, contextFor({ [toolName]: trustedIdentity }))),
+			).toBe(true);
+			expect(
+				trustedGate.install(inheritedContextFrame(key, binding, contextFor({ [toolName]: trustedIdentity }))),
+			).toBe(true);
+			expect(() =>
+				replacementSession.getToolForExecution(toolName)!.execute("replacement", {}, undefined, undefined),
+			).toThrow("inherited parent restrictions");
+			expect(callTool).not.toHaveBeenCalled();
+			await trustedSession.getToolForExecution(toolName)!.execute("trusted", {}, undefined, undefined);
+			expect(callTool).toHaveBeenCalledTimes(1);
+		} finally {
+			callTool.mockRestore();
+			await replacementSession.dispose();
+			await trustedSession.dispose();
+		}
 	});
 
 	it("denies turns and tools until an exact single-use child/lease/grant frame is installed", () => {
