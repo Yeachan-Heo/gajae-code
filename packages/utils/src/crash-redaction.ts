@@ -651,7 +651,10 @@ function findMultilineQuotedValueEnd(
 				const quoteIndex = runEnd + 1;
 				// A delimiter closed on the opening line leaves any adjacent suffix to
 				// the line-bounded scalar redactor instead of consuming later lines.
-				if (onOpeningLine || CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.charAt(quoteIndex + 1))) {
+				if (
+					onOpeningLine ||
+					CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(quoteIndex + 1, quoteIndex + 3))
+				) {
 					return { end: index, terminated: true, resume: quoteIndex + 1 };
 				}
 				index = quoteIndex + 1;
@@ -667,7 +670,7 @@ function findMultilineQuotedValueEnd(
 				if (onOpeningLine) return { end: index, terminated: true, resume: index + 1 };
 				// A closed value can itself contain assignment-shaped lines. Only use
 				// the close when the quote belongs to the next field.
-				if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.charAt(index + 1))) {
+				if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1, index + 3))) {
 					return { end: index, terminated: true, resume: index + 1 };
 				}
 			}

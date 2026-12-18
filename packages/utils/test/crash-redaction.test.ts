@@ -200,6 +200,19 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("preserves following diagnostics after closed multiline credentials before />", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				expect(redact(['password="first', 'second"/>', "after=diagnostic-keep"].join(newline))).toBe(
+					['password="«redacted»', '«redacted»"/>', "after=diagnostic-keep"].join(newline),
+				);
+				expect(redact(['password=\\"first', 'second\\"/>', "after=diagnostic-keep"].join(newline))).toBe(
+					['password=\\"«redacted»', '«redacted»\\"/>', "after=diagnostic-keep"].join(newline),
+				);
+			}
+		}
+	});
+
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
 		// Global minimum 4-char labeled assignments and containers
 		expect(redactCrashSecrets("")).toBe("");
