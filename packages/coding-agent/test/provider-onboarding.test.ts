@@ -3,7 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clampThinkingLevelForModel, Effort, getSupportedEfforts } from "@gajae-code/ai";
+import { clampThinkingLevelForModel, closeModelCache, Effort, getSupportedEfforts } from "@gajae-code/ai";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
@@ -46,6 +46,7 @@ async function tempModelsPath(): Promise<string> {
 afterEach(async () => {
 	setAgentDir(originalAgentDir);
 	if (tempRoot) {
+		closeModelCache(path.join(tempRoot, "models.db"));
 		await fs.rm(tempRoot, { recursive: true, force: true });
 		tempRoot = undefined;
 	}
