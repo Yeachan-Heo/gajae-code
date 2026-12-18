@@ -7117,7 +7117,6 @@ export class ModelRegistry {
 			// check, so IDs that appear only between requests cannot enter
 			// the live catalog or cache unsanitized.
 			if (!isRecord(item) || !isSafeCatalogModelId(item.id)) continue;
-			if (!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)) continue;
 			const metadata = kunavo && isRecord(item.kunavo) ? item.kunavo : undefined;
 			if (kunavo && metadata?.endpoint !== "chat") {
 				if (
@@ -7128,6 +7127,7 @@ export class ModelRegistry {
 				}
 				continue;
 			}
+			if (!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)) continue;
 			// vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same
 			// loopback ports Rapid-MLX uses, so an unidentified response must not be
 			// republished as Rapid-MLX models. The implicit probe therefore requires

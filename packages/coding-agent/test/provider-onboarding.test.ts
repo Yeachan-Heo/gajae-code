@@ -796,6 +796,33 @@ describe("provider onboarding setup core", () => {
 		});
 	});
 
+	it("keeps a Kunavo media-only catalog authoritative when discovery modality filters exclude it", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "media-gateway";
+		await addApiCompatibleProvider({ preset: "kunavo", providerId: provider, modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, { discovery: Record<string, unknown> }>;
+		};
+		parsed.providers[provider]!.discovery.outputModalities = ["text"];
+		await Bun.write(modelsPath, JSON.stringify(parsed));
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		using _hook = hookFetch(() =>
+			Response.json({
+				data: [{ id: "video", output_modalities: ["video"], kunavo: { endpoint: "video" } }],
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider(provider, "online");
+			expect(registry.getAll().filter(model => model.provider === provider)).toEqual([]);
+			expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it.each(["kunavo", "my-gateway"])("only publishes Kunavo chat rows under %s", async providerId => {
 		const modelsPath = await tempModelsPath();
 		await addApiCompatibleProvider({ preset: "kunavo", providerId, modelsPath });
