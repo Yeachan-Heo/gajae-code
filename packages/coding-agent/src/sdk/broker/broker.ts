@@ -185,6 +185,7 @@ import {
 	type SpawnAuthorityV1,
 	type SpawnClaimDecision,
 	type SpawnClaimV2,
+	type SpawnLaunchRecovery,
 	type SpawnLifecycleOwner,
 	type SpawnOwnerRecord,
 	type SpawnSubstrateFailure,
@@ -3431,7 +3432,9 @@ export class Broker {
 
 	#spawnSubstrateProvider(): SpawnSubstrateProvider {
 		if (this.settings.spawnSubstrateProvider) return this.settings.spawnSubstrateProvider;
-		this.settings.spawnSubstrateProvider = createSpawnSubstrateProvider();
+		this.settings.spawnSubstrateProvider = createSpawnSubstrateProvider({
+			launchStateRoot: this.settings.agentDir,
+		});
 		return this.settings.spawnSubstrateProvider;
 	}
 
@@ -3493,6 +3496,7 @@ export class Broker {
 											from: "prepared",
 											to: "substrate_starting",
 											childId: prep.childId,
+											launchCwd: prep.cwd,
 										},
 										admission.parent
 											? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
@@ -3515,6 +3519,7 @@ export class Broker {
 								from: "prepared",
 								to: "substrate_starting",
 								childId: prep.childId,
+								launchCwd: prep.cwd,
 							},
 							admission.parent
 								? () => admission.parent!.lease.assertCurrent(admission.parent!.connection)
@@ -4211,6 +4216,98 @@ export class Broker {
 	}
 
 	/**
+	 * Exact crash recovery for a parent-backed claim interrupted after the
+	 * durable substrate_starting transition but before a substrate proof was
+	 * persisted. Releases the slot only when the provider proves no launch for
+	 * the exact child/cwd exists, or after closing the exact launched substrate;
+	 * every ambiguous outcome stays durably uncertain.
+	 */
+	async #recoverNoProofParentLaunch(claim: SpawnClaimV2): Promise<"closed" | "uncertain" | "retained"> {
+		const store = this.#spawnAuthority;
+		if (!store) return "retained";
+		if (this.#spawnInFlight.has(claim.lifecycleIdentity)) return "retained";
+		if (
+			claim.parentRootSessionId === undefined ||
+			claim.authorityRef !== undefined ||
+			claim.substrateProof !== undefined ||
+			!claim.childId ||
+			!claim.launchCwd ||
+			(claim.state !== "substrate_starting" && claim.state !== "uncertain")
+		)
+			return "retained";
+		const provider = this.#spawnSubstrateProvider();
+		const recover = provider.recoverLaunch;
+		if (!recover) return "retained";
+		let outcome: SpawnLaunchRecovery;
+		try {
+			outcome = await recover.call(provider, { childSessionId: claim.childId, cwd: claim.launchCwd });
+		} catch {
+			outcome = { kind: "uncertain" };
+		}
+		const persistUncertain = async (substrateKind: SpawnSubstrateProof["substrateKind"]): Promise<void> => {
+			const current = store.claim(claim.lifecycleIdentity);
+			if (!current || current.state === "uncertain") return;
+			if (current.state !== "substrate_starting") return;
+			try {
+				await store.persistTransition(current.lifecycleIdentity, {
+					claimId: current.claimId,
+					from: "substrate_starting",
+					to: "uncertain",
+					failure: {
+						substrateKind,
+						code: "child_launch_recovery_unproven",
+						message: "session.spawn launch could not be proven absent or closed",
+					},
+				});
+			} catch {
+				// Retain the durable pre-proof state when uncertainty cannot be appended.
+			}
+		};
+		const persistClosed = async (): Promise<boolean> => {
+			const current = store.claim(claim.lifecycleIdentity);
+			if (!current) return false;
+			if (current.state === "closed") return true;
+			if (current.authorityRef !== undefined || current.substrateProof !== undefined) return false;
+			if (current.state !== "substrate_starting" && current.state !== "uncertain") return false;
+			try {
+				await store.persistTransition(current.lifecycleIdentity, {
+					claimId: current.claimId,
+					from: current.state,
+					to: "closed",
+				});
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		if (outcome.kind === "absent") return (await persistClosed()) ? "closed" : "uncertain";
+		if (outcome.kind === "uncertain") {
+			await persistUncertain("headless");
+			return "uncertain";
+		}
+		const proof = outcome.proof;
+		let verdict: "verified" | "mismatch" | "gone";
+		try {
+			verdict = await provider.verify(proof);
+		} catch {
+			verdict = "mismatch";
+		}
+		if (verdict === "gone") return (await persistClosed()) ? "closed" : "uncertain";
+		if (verdict !== "verified") {
+			await persistUncertain(proof.substrateKind);
+			return "uncertain";
+		}
+		try {
+			await provider.close(proof);
+			if ((await provider.verify(proof)) === "gone") return (await persistClosed()) ? "closed" : "uncertain";
+		} catch {
+			// Retain uncertainty below.
+		}
+		await persistUncertain(proof.substrateKind);
+		return "uncertain";
+	}
+
+	/**
 	 * Closes a substrate that was launched but never got a durable authority row.
 	 * The orphan reaper iterates authorities, so such a substrate has no durable
 	 * owner and would leak forever. `verify` and `close` are each contained: a
@@ -4358,11 +4455,24 @@ export class Broker {
 						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
 						continue;
 					}
+					if (claim.parentRootSessionId !== undefined) {
+						const recovered = await this.#recoverNoProofParentLaunch(claim);
+						if (recovered !== "retained") continue;
+					}
 					await store.persistTransition(claim.lifecycleIdentity, {
 						claimId: claim.claimId,
 						from: "substrate_starting",
 						to: "uncertain",
 					});
+					continue;
+				}
+				if (
+					claim.state === "uncertain" &&
+					claim.parentRootSessionId !== undefined &&
+					claim.authorityRef === undefined &&
+					claim.substrateProof === undefined
+				) {
+					await this.#recoverNoProofParentLaunch(claim);
 					continue;
 				}
 				if (claim.state === "authority_active") {
@@ -4809,7 +4919,15 @@ export class Broker {
 			if (!claim) return "retained";
 			if (claim.state === "closed" && (!authority || authority.closeState === "closed")) return "closed";
 			if (!authority) {
-				if (!claim.substrateProof || !claim.childId) return "retained";
+				if (!claim.substrateProof || !claim.childId) {
+					const recovered = await this.#recoverNoProofParentLaunch(claim);
+					if (recovered === "closed") {
+						this.#closingSpawnAuthorities.delete(lifecycleIdentity);
+						this.#parentSeedAbortListeners.get(lifecycleIdentity)?.();
+						this.#parentSeedAbortListeners.delete(lifecycleIdentity);
+					}
+					return recovered;
+				}
 				const provider = this.#spawnSubstrateProvider();
 				const proof = claim.substrateProof;
 				let verdict: "verified" | "mismatch" | "gone";
@@ -5048,6 +5166,16 @@ export class Broker {
 			let rows: readonly IndexedSession[] | undefined;
 			for (const claim of store.claims()) {
 				const authority = store.authority(claim.lifecycleIdentity);
+				if (
+					!authority &&
+					claim.parentRootSessionId !== undefined &&
+					claim.authorityRef === undefined &&
+					claim.substrateProof === undefined &&
+					(claim.state === "substrate_starting" || claim.state === "uncertain")
+				) {
+					await this.#recoverNoProofParentLaunch(claim);
+					continue;
+				}
 				// The durable rejection itself requests cleanup, even if verification
 				// failed before close_requested or recorded an uncertain identity.
 				if (claim.state === "pre_send_rejected" && authority && authority.closeState !== "closed") {

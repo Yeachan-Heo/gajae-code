@@ -778,6 +778,42 @@ describe("Broker spawn substrate provider", () => {
 		expect(terminated).toBeFalse();
 	});
 
+	it("proves an unproved launch absent and returns the exact persisted launch proof", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-cwd-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-launch-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		const provider = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "none",
+			startHeadless: () => ({ pid: 995, terminate() {} }),
+			processIncarnation: () => "darwin:995",
+			launchStateRoot,
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "absent-child", cwd })).toEqual({ kind: "absent" });
+		const launched = await provider.launch({ ...launchSpec(cwd), childSessionId: "launched-child" });
+		expect(launched.ok).toBeTrue();
+		if (!launched.ok) throw new Error("headless substrate did not launch");
+		expect(await provider.recoverLaunch!({ childSessionId: "launched-child", cwd })).toEqual({
+			kind: "found",
+			proof: launched.proof,
+		});
+
+		const interrupted = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "none",
+			startHeadless: () => {
+				throw new Error("launch interrupted before process start");
+			},
+			processIncarnation: () => "darwin:996",
+			launchStateRoot,
+		});
+		const failed = await interrupted.launch({ ...launchSpec(cwd), childSessionId: "pending-child" });
+		expect(failed.ok).toBeFalse();
+		expect(await interrupted.recoverLaunch!({ childSessionId: "pending-child", cwd })).toEqual({
+			kind: "uncertain",
+		});
+	});
+
 	it("returns gone only after the durable headless proof matches an absent process", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-"));
 		temporaryDirectories.push(cwd);

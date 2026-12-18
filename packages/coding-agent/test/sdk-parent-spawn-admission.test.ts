@@ -12,7 +12,11 @@ import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
-import { HOSTED_CHILDREN_PER_ROOT, SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
+import {
+	HOSTED_CHILDREN_PER_ROOT,
+	SpawnAuthorityStore,
+	type SpawnLaunchRecovery,
+} from "../src/sdk/broker/spawn-authority";
 import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
@@ -35,6 +39,7 @@ async function fixture(
 	persistent: boolean | "bootstrap" = false,
 	existingRoot?: string,
 	recoveredChildAlive = false,
+	recovery: SpawnLaunchRecovery = { kind: "uncertain" },
 ) {
 	const root = existingRoot ?? (await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-")));
 	const cwd = path.join(root, "workspace");
@@ -84,6 +89,8 @@ async function fixture(
 	let seedCount = 0;
 	let closeCount = 0;
 	let childAlive = recoveredChildAlive;
+	let recoverLaunchResult: SpawnLaunchRecovery = recovery;
+	let recoverLaunchLocator: { childSessionId: string; cwd: string } | undefined;
 	let rejectSeed = false;
 	let closeReleases = true;
 	let beforeClose: (() => Promise<void>) | undefined;
@@ -262,6 +269,10 @@ async function fixture(
 				if (closeReleases) childAlive = false;
 				return { ok: true };
 			},
+			recoverLaunch: async locator => {
+				recoverLaunchLocator = locator;
+				return recoverLaunchResult;
+			},
 		},
 		spawnPromptLayer: {
 			close: async () => "unavailable",
@@ -351,6 +362,12 @@ async function fixture(
 		seedAborted: seedAborted.promise,
 		setRouterResult(value: SpawnQ26Reconciliation) {
 			routerResult = value;
+		},
+		setRecoverLaunchResult(value: SpawnLaunchRecovery) {
+			recoverLaunchResult = value;
+		},
+		get recoverLocator() {
+			return recoverLaunchLocator;
 		},
 		setSeedUncertain() {
 			seedUncertain = true;
@@ -1164,6 +1181,63 @@ describe("connection-owned parent spawn admission", () => {
 			expect(claims.filter(c => c.state === "closed")).toHaveLength(HOSTED_CHILDREN_PER_ROOT - 1);
 			for (let i = 1; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`replacement-${i}`);
 			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("releases a no-proof parent launch only after the provider proves it absent", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-absent-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "a".repeat(64);
+		await store.claimOrJoin("master", mac, mac);
+		for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++)
+			await store.claimOrJoin(`slot-${i}`, mac, mac, "parent-session");
+		await store.persistTransition("slot-0", {
+			claimId: store.claim("slot-0")!.claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "unproved-child",
+			launchCwd: root,
+		});
+		const f = await fixture("supported", false, root, false, { kind: "absent" });
+		try {
+			const claims = (await f.store()).claims();
+			expect(claims.find(c => c.lifecycleIdentity === "slot-0")?.state).toBe("closed");
+			expect(f.recoverLocator).toEqual({ childSessionId: "unproved-child", cwd: root });
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`replacement-${i}`);
+			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("closes the exact recovered substrate for a no-proof parent launch before admitting replacements", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-found-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "a".repeat(64);
+		await store.claimOrJoin("slot-0", mac, mac, "parent-session");
+		await store.persistTransition("slot-0", {
+			claimId: store.claim("slot-0")!.claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "recovered-child",
+			launchCwd: root,
+		});
+		const proof = {
+			substrateKind: "headless" as const,
+			providerIdentity: "fixture-recovered-child",
+			pid: process.pid,
+			processIncarnation: processIncarnation(process.pid)!,
+		};
+		const f = await fixture("supported", false, root, true, { kind: "found", proof });
+		try {
+			expect((await f.store()).claims().find(c => c.lifecycleIdentity === "slot-0")?.state).toBe("closed");
+			expect(f.recoverLocator).toEqual({ childSessionId: "recovered-child", cwd: root });
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 1 });
+			await f.spawn("replacement");
 		} finally {
 			await f.dispose();
 		}
