@@ -584,7 +584,7 @@ function isFoldedMultilineQuotedValue(text: string, value: string, closingQuote:
 	if (closingQuote < text.length && CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(afterClosingQuote)) {
 		return true;
 	}
-	const continuationLines = value.split("\n").slice(1);
+	const continuationLines = value.split(/\r?\n/).slice(1);
 	const closingQuoteEndsLine = /^(?:\r?\n|$)/.test(afterClosingQuote);
 	let hasIndentedContinuation = false;
 	for (let i = 0; i < continuationLines.length; i++) {

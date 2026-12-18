@@ -1123,6 +1123,16 @@ describe("recordFatalCrash", () => {
 		}
 	});
 
+	it("masks a folded credential after a blank CRLF line before persisting a fatal error", async () => {
+		const target = tempCrashLog();
+		const error = new Error('password: "synthetic-first\r\n\r\n  synthetic-continuation');
+		recordFatalCrash("Uncaught Exception", error, { path: target });
+		const contents = await Bun.file(target).text();
+		expect(contents).toContain("«redacted»");
+		expect(contents).not.toContain("synthetic-first");
+		expect(contents).not.toContain("synthetic-continuation");
+	});
+
 	it("preserves later diagnostics when quoted credentials are unterminated", () => {
 		const rawDouble = `password="secret
 stack "frame"

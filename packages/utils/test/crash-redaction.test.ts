@@ -33,6 +33,15 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks folded values after blank lines for both LF and CRLF", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = ['password: "unterminated', "", "  continuation-secret"].join(newline);
+				expect(redact(input).split(/\r?\n/)).toEqual(['password: "«redacted»', "«redacted»", "«redacted»"]);
+			}
+		}
+	});
+
 	it("masks closed multiline quoted values with unindented continuations in both redactors", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			expect(redact('password="first\nsecond"\nafter=keep')).toBe('password="«redacted»\n«redacted»"\nafter=keep');
