@@ -12,6 +12,7 @@ import { prompt } from "@gajae-code/utils";
 import Handlebars from "handlebars";
 import * as z from "zod/v4";
 import { getBundledAgent } from "../src/task/agents";
+import { renderTaskDescription } from "../src/tools/session-descriptions";
 
 const systemPromptsDir = path.resolve(import.meta.dir, "../src/prompts/system");
 
@@ -167,6 +168,35 @@ describe("system Handlebars prompt templates", () => {
 		expect(subagentUser).not.toContain("Shared task background");
 	});
 
+	test("delegated work carries the user's language to what the task card shows", async () => {
+		const settings = (simple: string) => ({
+			get: (key: string) =>
+				key === "task.simple"
+					? simple
+					: key === "task.isolation.mode"
+						? "none"
+						: key === "task.maxConcurrency"
+							? 4
+							: [],
+			getEffectiveAutorouting: () => ({ active: false }),
+		});
+		const withContext = renderTaskDescription({ settings: settings("default") });
+		const withoutContext = renderTaskDescription({ settings: settings("independent") });
+
+		expect(withContext).toContain("label the user reads on the task card, in the user's reply language");
+		// A language the user asked for outranks the one they write in, as in the top-level rule.
+		expect(withContext).toContain(
+			"the language the user asked to be answered in, or else the one they write in. When that is not English, name it in `context`",
+		);
+		expect(withoutContext).toContain("name it in each `assignment` so the subagent writes its notes in it.");
+
+		const systemTemplate = await Bun.file(path.join(systemPromptsDir, "subagent-system-prompt.md")).text();
+		const subagentSystem = prompt.render(systemTemplate, { ...baseRenderContext, agent: "You are a task agent." });
+		expect(subagentSystem).toContain(
+			"If your assignment or context names the user's reply language, write that text in it;",
+		);
+	});
+
 	test("system-prompt trims workflow/soul blocks for subagents while retaining safety contracts", async () => {
 		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
 		const template = await Bun.file(templatePath).text();
@@ -213,6 +243,70 @@ describe("system Handlebars prompt templates", () => {
 
 		const disabled = prompt.render(template, { ...baseRenderContext, reasoningLanguageEnglish: false });
 		expect(disabled).not.toContain("<reasoning-language>");
+	});
+
+	// The response-language rule used to exist only inside the opt-in
+	// <reasoning-language> block, so a default session had none and replies
+	// drifted into English once a turn filled with English tool output.
+	test("buildSystemPrompt gives the top-level agent a standing response-language rule", async () => {
+		const options = {
+			cwd: os.tmpdir(),
+			contextFiles: [],
+			skills: [],
+			rules: [],
+			toolNames: ["read"],
+			workspaceTree: {
+				rootPath: os.tmpdir(),
+				rendered: "",
+				truncated: false,
+				totalLines: 0,
+				agentsMdFiles: [],
+			},
+		};
+
+		for (const reasoningLanguage of ["off", "english"] as const) {
+			const { systemPrompt } = await buildSystemPrompt({ ...options, reasoningLanguage });
+			const base = systemPrompt[0] ?? "";
+			expect(countOccurrences(base, "<response-language>")).toBe(1);
+			expect(base).toContain("You MUST write everything the user reads in the language the user writes in.");
+			// Progress notes are user-facing too, and they are where the drift starts.
+			expect(base).toContain(
+				"notes before or between tool calls, questions, and `ask` options are in their language too",
+			);
+			expect(base).toContain("NEVER switch to English for a note because your reasoning, these instructions");
+			// English tool output and harness text must not count as the user's language.
+			expect(base).toContain("Only the user's own messages set this language.");
+			expect(base).toContain("compaction summaries, and other harness-injected messages NEVER change it");
+			// After compaction no user message may be left in view.
+			expect(base).toContain("use the user language the summary records");
+			// Summaries written before the language line existed still need a cue on bare resume.
+			expect(base).toContain(
+				"A summary that records none comes from an older session: use the language of the user's words it quotes, or else of your earlier replies to the user in view.",
+			);
+		}
+
+		// A subagent answers its parent agent, not the user.
+		const { systemPrompt: subagentPrompt } = await buildSystemPrompt({ ...options, subagent: true });
+		expect(subagentPrompt.join("\n")).not.toContain("<response-language>");
+	});
+
+	// `_i` is written on every tool call and shown to the user as the working
+	// message. Requiring an English phrase there put English into the model's own
+	// output on every call of a long turn, whatever language the user wrote in.
+	test("system-prompt asks for tool intents in the user's language", async () => {
+		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
+		const template = await Bun.file(templatePath).text();
+
+		const traced = prompt.render(template, { ...baseRenderContext, intentTracing: true });
+		expect(traced).toContain(
+			`Most tools have a \`${INTENT_FIELD}\` parameter. Fill it with a concise intent in the user's language, 2-6 words, no period.`,
+		);
+		// The English form survives only as the convention for English-speaking users.
+		expect(traced).toContain("In English, use a capitalized present participle.");
+		expect(traced).not.toContain("concise intent in present participle form");
+
+		const untraced = prompt.render(template, { ...baseRenderContext, intentTracing: false });
+		expect(untraced).not.toContain(`\`${INTENT_FIELD}\` parameter`);
 	});
 	test("system-prompt omits obsolete MCP discovery plumbing", async () => {
 		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
@@ -282,6 +376,17 @@ describe("system Handlebars prompt templates", () => {
 		expect(rendered).toContain("Evidence used");
 		expect(rendered).toContain("Limitations");
 		expect(rendered).toContain("Never spend an extended turn repeatedly trying to ingest the same blocked video");
+	});
+
+	test("system-prompt directs reusable files to persistent storage", async () => {
+		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
+		const template = await Bun.file(templatePath).text();
+		const rendered = prompt.render(template, baseRenderContext);
+
+		expect(rendered).toContain("<persistence>");
+		expect(rendered).toContain("prefer the project tree for project files or `local://` for session-scoped work");
+		expect(rendered).toContain("Do not keep the only copy of reusable scripts or data in `/tmp`");
+		expect(rendered).toContain("Use `/tmp` only for disposable scratch files");
 	});
 
 	test("system-prompt distinguishes informational questions from explicit implementation requests", async () => {
@@ -571,8 +676,8 @@ describe("system Handlebars prompt templates", () => {
 		expect(promptText).not.toContain("Edit: `edit`");
 	}, 30_000);
 
-	test("buildSystemPrompt omits CPU info when os.cpus fails", async () => {
-		vi.spyOn(os, "cpus").mockImplementation(() => {
+	test("buildSystemPrompt keeps OS facts without probing CPU identity", async () => {
+		const cpus = vi.spyOn(os, "cpus").mockImplementation(() => {
 			throw new Error("os.cpus() failed");
 		});
 
@@ -595,6 +700,11 @@ describe("system Handlebars prompt templates", () => {
 
 		const workstation = /<workstation>\n(?<content>[\s\S]*?)\n<\/workstation>/u.exec(projectPrompt)?.groups?.content;
 		expect(workstation).toContain("OS:");
+		expect(workstation).toContain("Distro:");
+		expect(workstation).toContain("Kernel:");
+		expect(workstation).toContain("Arch:");
+		expect(cpus).not.toHaveBeenCalled();
 		expect(workstation).not.toContain("CPU:");
+		expect(workstation).not.toContain("GPU:");
 	}, 30_000);
 });

@@ -409,6 +409,48 @@ const { session } = await createAgentSession({
 });
 ```
 
+### Restoring a dynamically discovered model
+
+When you inject `modelRegistry`, the SDK does not refresh it for saved models by default.
+If you own a dedicated registry for the session, pass `refreshSavedModelProviders: true`
+to allow discovery for missing provider-qualified entries in the saved default chain
+(or its scalar equivalent). Discovery uses the session's credential scope after pin
+replay and the normal `online-if-uncached` policy. It may contact a provider and
+mutate that registry; it does not transfer disposal ownership or enable general
+background refresh. With a pinned or AUTO account, the SDK first resolves that account in
+the session scope, then waits for registry refreshes already in flight and discards
+unverified dynamic entries for the saved provider before the lookup; matching disk cache
+entries remain usable. From that cleanup until the saved model is selected, `refresh()` and
+`refreshProvider()` calls for other credential contexts on the same registry wait before
+queueing. Only online provider discovery for the session's own scope proceeds. Full,
+static and offline reloads wait because they can reuse another account's last-known rows.
+Custom profile saves, renames and deletes in that window still write `models.yml` and
+update the registry's profile list immediately, but do not rebuild the model catalog; the
+next catalog reload picks up the write. The last release, including on startup failure,
+applies deferred `setScopedSettings()` swaps and queues accepted preset updates before
+admitting waiting refreshes. Outside that window settings swaps and profile writes reload
+synchronously and preset updates use the normal catalog queue. Late recovery after startup
+extensions repeats validation and refreshes displaced provider catalogs.
+A provider-setup commit on the same registry (a models.yml write and its offline reload)
+keeps its queue slot during this window and runs once the restore releases. A restore
+that sees such a commit releases, waits for the reload, and repeats cleanup and
+discovery against the committed config. If the latest commit's reload failed or left a
+models.yml config error, the restore fails startup instead of using the previous configuration,
+until a later commit or full reload succeeds without one. If any commit was pending when the
+restore started, was queued after the model was selected, or interrupted its
+selection (including a settings fallback or a late recovery after extensions load), the SDK rebinds the exact
+selected provider/model to the committed catalog before building the agent. It never
+reselects another model there. A discovered model must also be listed by the provider's
+current endpoint; if it was not, the SDK fetches that provider's catalog once. Startup
+fails if the model is missing, has no current-endpoint listing, is no longer
+authenticated, or changed API.
+Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
+same-scope refresh queued after a commit while they hold it: the commit waits for the
+holder and the refresh waits for the commit.
+Concurrent opt-in resumes for different scopes take turns.
+Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
+skip this lookup. Qualify the credential selector to discover models through that account.
+
 ### Selection order when `model` is omitted
 
 When no explicit `model`/`modelPattern` is provided:
@@ -448,7 +490,9 @@ auth catalog (`getProviderAuthDescriptor`): `displayName`, `category`
 `methods` and `desktopHidden?`. `methods` says how the provider registers:
 
 - `signIn` (`browser`, `device`, `key-page`, `email-code`; `manualCodeFallback`
-  when a pasted code can replace the browser callback);
+  when a pasted code can replace the browser callback, `manualCodeOnly` when
+  the sign-in has no callback and finishes only with the pasted code, as for
+  `glm-zcode`);
 - `apiKey` (`required`, `validates`, `envVars`, and `replacesSignIn` when the
   provider also signs in). It is absent where a stored key is never used:
   `openai-codex`, `openai-codex-device`,
@@ -474,7 +518,7 @@ paths, endpoint replies and exception text are not included.
 
 | Operation | Input | Result |
 | --- | --- | --- |
-| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured }]` |
+| `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured, configuredBaseUrl }]` |
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
@@ -500,6 +544,9 @@ paths, endpoint replies and exception text are not included.
   while `needsKey` is true. `credential`
   reports `stored` when a stored key is used, and `unverified` when the store
   could not be read to tell. `baseUrl` is accepted only for presets with `requiresBaseUrl`.
+  `configuredBaseUrl` is the address models.yml holds for a configured preset
+  (without userinfo, query or fragment, as `endpoint.get` returns it), so a
+  client can prefill it after a reload; null otherwise.
 - Custom ids cannot be built-in, preset or catalog ids; a custom id that only
   `models.yml` declares can be replaced. No add or endpoint write touches an id
   an active extension provides (with or without models, even if `models.yml`
@@ -523,8 +570,17 @@ paths, endpoint replies and exception text are not included.
   `gjc setup provider` accepts). Most providers get only `baseUrl`. Ollama, llama.cpp,
   vLLM and SGLang also get the `api` and `discovery` entry their discovery
   needs, and `auth: none` while no key resolves. vLLM and SGLang get it only on
-  a loopback endpoint; a remote one without a key is refused with
-  `credential_required`. A key counts only when it resolves: a non-empty
+  a loopback endpoint. A remote one without a key is saved without it, so it
+  needs a key: nothing is requested there until a key resolves for it, and one
+  saved with `auth.apiKey.store` binds to that address. A key is stored for the
+  address in effect, so the address is saved first. An entry that lists its own
+  `models` is the exception: it is refused with `credential_required`, because
+  it cannot load without a credential source.
+  `auth.start` and `auth.apiKey.store` return `credential_origin_required`
+  when there is no single known destination. Local servers can use their
+  advertised default. After an origin change, a key bound to the old origin
+  still counts as `stored`, but not `configured`, in `auth.status`.
+  A key counts only when it resolves: a non-empty
   `apiKey` (the runtime reads it as an env var name if one is set, otherwise as
   the literal key; a `!command` is not run at save time), an
   `apiKeyEnv` variable that is set, a stored key that yields one (a `!command`
@@ -547,6 +603,8 @@ paths, endpoint replies and exception text are not included.
   `busy` and can be retried. An uncoordinated editor that writes between that
   final re-read and the rename can still be overwritten. A write that waits for
   the `models.yml` lock while the session retires writes nothing.
+- Ordinary `models.yml` lock contention returns `busy`. A persistent lock
+  returns `settings_locked`; retrying won't help until the lock is cleared.
 - `fields` are the provider auth catalog's `methods.endpoint.fields`
   (`getProviderAuthDescriptor` in `@gajae-code/ai`). `values` do not include
   URL credentials or query strings, and a value read back can be written as
@@ -559,11 +617,14 @@ paths, endpoint replies and exception text are not included.
   provider's catalog from its (new) address, so a cached row from its previous
   address or an earlier failed attempt cannot stand in for it; the fetch also
   rewrites the shared model cache other sessions and the terminal read.
-  `catalogRefreshed` is true only when that fetch succeeded (or, for a provider
-  without discovery state, the provider lists models); otherwise the save still
-  stands and `catalogStatus` says why: `unreachable` (no answer), `unauthenticated`
-  (no accepted key), `empty` (no models), `stale` (fetch failed, an earlier list
-  remains) or `config_error`. Refusal messages are written for people and name
+  `catalogRefreshed` is true only when that fetch succeeded and listed models.
+  A provider discovered through its bundled descriptor keeps no discovery state:
+  only a fetch from its configured address counts, never its bundled entries or
+  a cached list (a provider with no discovery at all counts its listed models).
+  Otherwise the save still stands and `catalogStatus` says why: `unreachable`
+  (no answer), `unauthenticated` (no usable key, including a remote vLLM or
+  SGLang address saved without a key and not contacted), `empty` (it answered with no
+  models), `stale` (fetch failed, an earlier list remains) or `config_error`. Refusal messages are written for people and name
   no request fields.
 - `preset.add`, `custom.add` and `endpoint.set` share one rule: saving a
   provider at another origin than its current one, while anything would send

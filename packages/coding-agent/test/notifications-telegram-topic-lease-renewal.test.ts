@@ -11,7 +11,7 @@ import {
 	HEARTBEAT_TTL_MS,
 	TelegramNotificationDaemon,
 } from "../src/sdk/bus/telegram-daemon";
-import type { TopicRegistryState } from "../src/sdk/bus/topic-registry";
+import type { TopicRegistry, TopicRegistryState } from "../src/sdk/bus/topic-registry";
 import type { NotificationSubscription } from "../src/sdk/router";
 
 const BOT_TOKEN = "1234567890:ABCDEFghijkLmnOpQrsTuvWxYz012345678";
@@ -74,13 +74,18 @@ function notificationSubscription(sessionId: string, generation = 1): Notificati
 	};
 }
 
-/** Bot that creates topic 555 once and records every Bot API call. */
-function fakeBot(): { bot: BotApi; calls: RecordedCall[] } {
+/**
+ * Bot that records every Bot API call and creates topic 555, or, given
+ * `firstThreadId`, gives each created topic its own id counting up from it.
+ */
+function fakeBot(firstThreadId?: number): { bot: BotApi; calls: RecordedCall[] } {
 	const calls: RecordedCall[] = [];
+	let nextThreadId = firstThreadId;
 	const bot: BotApi = {
 		call: async (method, body) => {
 			calls.push({ method, body: (body ?? {}) as Record<string, unknown> });
-			if (method === "createForumTopic") return { ok: true, result: { message_thread_id: 555 } };
+			if (method === "createForumTopic")
+				return { ok: true, result: { message_thread_id: nextThreadId === undefined ? 555 : nextThreadId++ } };
 			if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
 			if (method === "sendMessage") return { ok: true, result: { message_id: calls.length } };
 			return { ok: true, result: true };
@@ -480,6 +485,133 @@ describe("Telegram trusted attachment topic-host lease renewal (#4647)", () => {
 			expect(persisted.leaseExpiresAt).toBe(nowRef.now + HEARTBEAT_TTL_MS);
 		} finally {
 			harness.daemon.requestStop();
+		}
+	});
+
+	/**
+	 * Three trusted attachments on one daemon behind a shared CAS authority that
+	 * counts publications and can be made to fail.
+	 */
+	async function multiAttachmentHarness(agentDir: string, nowRef: { now: number }) {
+		const file = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const authority = new FilesystemTopicRegistryCasAuthority(file, { installationHostId: HOST_ID });
+		const counter = { publications: 0, failNext: false };
+		const daemon = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: HOST_ID,
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: fakeBot(600).bot,
+			now: () => nowRef.now,
+			installationHostId: HOST_ID,
+			topicRegistryAuthority: {
+				read: () => authority.read(),
+				compareAndSet: async (generation: number, next: TopicRegistryState) => {
+					counter.publications++;
+					if (counter.failNext) {
+						counter.failNext = false;
+						throw new Error("authority offline");
+					}
+					return authority.compareAndSet(generation, next);
+				},
+			},
+		});
+		const sessionIds = ["lease-a", "lease-b", "lease-c"];
+		await daemon.loadTopics();
+		const routing = daemon.attachmentRoutingHarnessForTest();
+		for (const sessionId of sessionIds) {
+			routing.attach(notificationSubscription(sessionId));
+			const session = daemon.sessions.get(sessionId);
+			if (!session) throw new Error(`Expected a routed Telegram attachment for ${sessionId}.`);
+			await daemon.handleSessionMessage(session, {
+				type: "event_replay_result",
+				id: session.replayId,
+				ok: true,
+				generation: 1,
+				lastSeq: 0,
+				events: [{ payload: { type: "identity_header", sessionId, telegramTopicsEnabled: true } }],
+			});
+		}
+		return { authority, counter, daemon, sessionIds };
+	}
+
+	test("ownership heartbeat renews every attached lease in one registry publication", async () => {
+		const agentDir = tempAgentDir();
+		agentDirs.push(agentDir);
+		const nowRef = { now: 1_000 };
+		const { authority, counter, daemon, sessionIds } = await multiAttachmentHarness(agentDir, nowRef);
+		try {
+			nowRef.now += HEARTBEAT_TTL_MS + 1_000;
+			counter.publications = 0;
+
+			await daemon.refreshOwnershipHeartbeat(sessionIds[0]!);
+
+			expect(counter.publications).toBe(1);
+			const persisted = await authority.read();
+			for (const sessionId of sessionIds)
+				expect(persisted.topics[sessionId]?.leaseExpiresAt).toBe(nowRef.now + HEARTBEAT_TTL_MS);
+		} finally {
+			daemon.requestStop();
+		}
+	});
+
+	test("a batched renewal leaves a foreign-held lease untouched", async () => {
+		const agentDir = tempAgentDir();
+		agentDirs.push(agentDir);
+		const nowRef = { now: 1_000 };
+		const { authority, counter, daemon, sessionIds } = await multiAttachmentHarness(agentDir, nowRef);
+		try {
+			const [foreign, ...owned] = sessionIds;
+			const current = await authority.read();
+			const foreignExpiry = nowRef.now + 10 * HEARTBEAT_TTL_MS;
+			current.topics[foreign!] = {
+				...current.topics[foreign!]!,
+				leaseOwner: "foreign",
+				leaseExpiresAt: foreignExpiry,
+			};
+			const generation = current.registryGeneration ?? 0;
+			current.registryGeneration = generation + 1;
+			expect(await authority.compareAndSet(generation, current)).toBe(true);
+			await daemon.loadTopics();
+			nowRef.now += HEARTBEAT_TTL_MS + 1_000;
+			counter.publications = 0;
+
+			await daemon.refreshOwnershipHeartbeat(foreign!);
+
+			expect(counter.publications).toBe(1);
+			const persisted = await authority.read();
+			expect(persisted.topics[foreign!]?.leaseOwner).toBe("foreign");
+			expect(persisted.topics[foreign!]?.leaseExpiresAt).toBe(foreignExpiry);
+			for (const sessionId of owned)
+				expect(persisted.topics[sessionId]?.leaseExpiresAt).toBe(nowRef.now + HEARTBEAT_TTL_MS);
+		} finally {
+			daemon.requestStop();
+		}
+	});
+
+	test("a failed batched publication rolls every renewed lease back", async () => {
+		const agentDir = tempAgentDir();
+		agentDirs.push(agentDir);
+		const nowRef = { now: 1_000 };
+		const { authority, counter, daemon, sessionIds } = await multiAttachmentHarness(agentDir, nowRef);
+		try {
+			const topics = (daemon as unknown as { topics: TopicRegistry }).topics;
+			const before = new Map(sessionIds.map(sessionId => [sessionId, topics.get(sessionId)?.leaseExpiresAt]));
+			nowRef.now += HEARTBEAT_TTL_MS + 1_000;
+			counter.failNext = true;
+
+			await expect(daemon.refreshOwnershipHeartbeat(sessionIds[0]!)).rejects.toThrow(
+				"shared topic authority unavailable",
+			);
+
+			const persisted = await authority.read();
+			for (const sessionId of sessionIds) {
+				expect(topics.get(sessionId)?.leaseExpiresAt).toBe(before.get(sessionId));
+				expect(persisted.topics[sessionId]?.leaseExpiresAt).toBe(before.get(sessionId));
+			}
+		} finally {
+			daemon.requestStop();
 		}
 	});
 

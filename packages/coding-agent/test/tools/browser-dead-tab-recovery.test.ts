@@ -15,6 +15,7 @@ import {
 	buildInitPayloadForTest,
 	clearTabsForTest,
 	closeOrphanTargetForTest,
+	expireBrowserReleaseForOwner,
 	getTab,
 	recoveryPromiseForOwnerForTest,
 	setTabForTest,
@@ -154,4 +155,80 @@ describe("dead tab recovery descriptors (#2437)", () => {
 		expect(getTab("tab")).toBe(replacement);
 		expect(browser.refCount).toBe(1);
 	});
+
+	for (const scenario of ["foreign first tab", "owned first tab", "owned replacement"] as const) {
+		it(`accounts for the acquisition lease at owner expiry: ${scenario}`, async () => {
+			const initializing = Promise.withResolvers<void>();
+			const initialized = Promise.withResolvers<void>();
+			const closed = Promise.withResolvers<void>();
+			const close = vi.fn(() => closed.promise);
+			const terminate = vi.fn(async () => {});
+			const worker = {
+				send: () => {},
+				onMessage: () => () => {},
+				onError: () => () => {},
+				onClose: () => () => {},
+				terminate,
+			};
+			const browser = {
+				refCount: scenario === "owned first tab" ? 0 : 1,
+				kind: { kind: "headless", headless: true },
+				browser: {
+					wsEndpoint: () => "ws://browser",
+					connected: true,
+					process: () => null,
+					targets: () => [],
+					close,
+				},
+			} as unknown as BrowserHandle;
+			if (scenario !== "owned first tab") {
+				setTabForTest({
+					name: scenario === "owned replacement" ? "opening" : "disposing",
+					ownerId: "disposing-owner",
+					browser,
+					state: "dead",
+					kindTag: "headless",
+					pending: new Map(),
+					worker,
+				} as unknown as TabSession);
+			}
+			__setAcquireTabWorkerDepsForTest(
+				async () => worker,
+				async () => {
+					initializing.resolve();
+					await initialized.promise;
+					return { targetId: "new-target", url: "", viewport: { width: 1, height: 1 } };
+				},
+			);
+			const acquiring = acquireTab("opening", browser, {
+				timeoutMs: 100,
+				ownerId: scenario === "foreign first tab" ? "other-owner" : "disposing-owner",
+			});
+			void acquiring.catch(() => {});
+			await initializing.promise;
+			try {
+				expireBrowserReleaseForOwner("disposing-owner");
+				expireBrowserReleaseForOwner("disposing-owner");
+				expect(browser.refCount).toBe(scenario === "foreign first tab" ? 1 : 0);
+				expect(close).toHaveBeenCalledTimes(scenario === "foreign first tab" ? 0 : 1);
+			} finally {
+				initialized.resolve();
+				closed.resolve();
+			}
+			if (scenario === "foreign first tab") {
+				const result = await acquiring;
+				expect(getTab("opening")).toBe(result.tab);
+				expect(browser.refCount).toBe(1);
+				expect(close).not.toHaveBeenCalled();
+				// Once installed, expiry must claim the transferred reference only once.
+				expireBrowserReleaseForOwner("other-owner");
+			} else {
+				await expect(acquiring).rejects.toThrow("Browser owner disposal deadline exceeded");
+				expect(getTab("opening")).toBeUndefined();
+				expect(terminate).toHaveBeenCalledTimes(scenario === "owned replacement" ? 2 : 1);
+			}
+			expect(browser.refCount).toBe(0);
+			expect(close).toHaveBeenCalledTimes(1);
+		});
+	}
 });

@@ -53,10 +53,12 @@ export class RenderMermaidTool implements AgentTool<typeof renderMermaidSchema, 
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<RenderMermaidToolDetails>> {
 		const ascii = renderMermaidAscii(params.mermaid, sanitizeRenderConfig(params.config));
-		const { path: artifactPath, id: artifactId } =
-			(await this.session.allocateOutputArtifact?.("render_mermaid")) ?? {};
-		if (artifactPath) {
+		const { path: artifactPath, id } = (await this.session.allocateOutputArtifact?.("render_mermaid")) ?? {};
+		// Cite only an artifact this call wrote.
+		let artifactId: string | undefined;
+		if (artifactPath && id) {
 			await Bun.write(artifactPath, ascii);
+			artifactId = id;
 		}
 
 		const artifactLine = artifactId ? `\n\nSaved artifact: artifact://${artifactId}` : "";

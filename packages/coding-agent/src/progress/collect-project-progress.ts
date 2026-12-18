@@ -1,11 +1,15 @@
 import type { SubagentLifecycle } from "../async/job-manager";
-import { readUltragoalPlan } from "../gjc-runtime/ultragoal-runtime";
+import {
+	isRetiredUltragoalProjection,
+	readProjectedUltragoalPlan,
+	type UltragoalPlan,
+} from "../gjc-runtime/ultragoal-runtime";
 import type { Goal, GoalModeState } from "../goals/state";
 import type { SessionManager } from "../session/session-manager";
 import {
 	normalizeWorkflowHudSummary,
 	readVisibleSkillActiveStateWithStatus,
-	type VisibleSkillActiveStateReadStatus,
+	type SkillActiveState,
 } from "../skill-state/active-state";
 import { findLatestTodoPhasesFromEntries, type TodoPhase } from "../tools/todo-write";
 import type { ProgressDurableSource } from "./progress-contract";
@@ -27,16 +31,9 @@ export interface ProjectProgressSessionView {
 	subagents: readonly SubagentLifecycle[];
 }
 
-async function readWorkflows(
-	cwd: string,
-	sessionId: string,
-): Promise<{ status: VisibleSkillActiveStateReadStatus; workflows: ProgressWorkflowInput[] }> {
-	// The tolerant HUD reader maps an unreadable session snapshot to "nothing
-	// active" and lets snapshot-only rows survive; this projection must report
-	// unreadable state as unreadable, and never report a row without authority.
-	const { status, state } = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
-	const workflows = (state?.active_skills ?? [])
-		.filter(entry => entry.active !== false)
+function projectWorkflows(state: SkillActiveState | null, retiredPlan?: UltragoalPlan): ProgressWorkflowInput[] {
+	return (state?.active_skills ?? [])
+		.filter(entry => entry.active !== false && !(retiredPlan && isRetiredUltragoalProjection(retiredPlan, entry)))
 		.map(entry => {
 			const hud = normalizeWorkflowHudSummary(entry.hud);
 			return {
@@ -50,12 +47,10 @@ async function readWorkflows(
 				})),
 			};
 		});
-	return { status, workflows };
 }
 
-async function readUltragoal(cwd: string, sessionId: string): Promise<ProgressUltragoalInput | undefined> {
-	const plan = await readUltragoalPlan(cwd, sessionId);
-	if (!plan || plan.goals.length === 0) return undefined;
+function projectUltragoal(plan: UltragoalPlan): ProgressUltragoalInput | undefined {
+	if (plan.goals.length === 0) return undefined;
 	return {
 		objective: plan.gjcObjective,
 		stories: plan.goals.map(goal => ({
@@ -84,20 +79,25 @@ export async function collectProjectProgressInput(view: ProjectProgressSessionVi
 	let workflows: ProgressWorkflowInput[] = [];
 	let ultragoal: ProgressUltragoalInput | undefined;
 	if (sessionId) {
+		// The strict reader distinguishes missing state from an unreadable snapshot
+		// and does not let rows from a derived snapshot stand in for their source.
 		const [workflowResult, ultragoalResult] = await Promise.allSettled([
-			readWorkflows(view.cwd, sessionId),
-			readUltragoal(view.cwd, sessionId),
+			readVisibleSkillActiveStateWithStatus(view.cwd, sessionId),
+			readProjectedUltragoalPlan(view.cwd, sessionId),
 		]);
+		const plan = ultragoalResult.status === "fulfilled" ? ultragoalResult.value : undefined;
+		// The marker may be durable before the retiring entry is removed.
+		const retiredPlan = plan?.supersededPlanSha256 ? plan : undefined;
 		if (workflowResult.status === "rejected" || workflowResult.value.status === "failed") {
 			unreadable.push("workflow-state");
 		} else {
-			workflows = workflowResult.value.workflows;
+			workflows = projectWorkflows(workflowResult.value.state, retiredPlan);
 			if (workflowResult.value.status === "recovered") recovered.push("workflow-state");
 			else if (workflowResult.value.status === "discarded") discarded.push("workflow-state");
 			else if (workflowResult.value.status === "unresolved") unresolved.push("workflow-state");
 		}
-		if (ultragoalResult.status === "fulfilled") ultragoal = ultragoalResult.value;
-		else unreadable.push("ultragoal-plan");
+		if (ultragoalResult.status === "rejected") unreadable.push("ultragoal-plan");
+		else if (plan && !retiredPlan) ultragoal = projectUltragoal(plan);
 	}
 	return {
 		...(view.goal

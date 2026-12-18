@@ -90,6 +90,57 @@ export interface AgentWireCompactMessageUpdatePayload {
 
 export type AgentWireEventFramePayload = AgentWireEventPayload | AgentWireCompactMessageUpdatePayload;
 
+/** Minimal message shell carried on `turn_stream_compact_v1` `message_update` frames. */
+export interface AgentWireTurnStreamCompactMessageShell {
+	content: [];
+	role?: unknown;
+	id?: string;
+	messageId?: string;
+	timestamp?: number;
+}
+
+/**
+ * Provider streaming event carried on `turn_stream_compact_v1` `message_update` frames.
+ * Strips only the duplicate `partial` snapshot while preserving terminal `done.message`,
+ * `error.error`, and `reasoning_summary_end.content`.
+ */
+export type AgentWireTurnStreamCompactAssistantMessageEvent = AssistantMessageEvent extends infer TEvent
+	? TEvent extends { type: string }
+		? Omit<TEvent, "partial">
+		: never
+	: never;
+
+/** Compact `message_update` event shape delivered to `turn_stream_compact_v1` connections. */
+export interface AgentWireTurnStreamCompactMessageUpdateEvent {
+	type: "message_update";
+	message: AgentWireTurnStreamCompactMessageShell | null | undefined;
+	assistantMessageEvent: AgentWireTurnStreamCompactAssistantMessageEvent;
+}
+
+/**
+ * Opt-in `turn_stream_compact_v1` `message_update` payload. Kept distinct from rich
+ * `AgentWireEventPayload` so TypeScript consumers cannot assume omitted `message.content`
+ * or `assistantMessageEvent.partial` fields exist.
+ */
+export interface AgentWireTurnStreamCompactMessageUpdatePayload {
+	event_type: "message_update";
+	event: AgentWireTurnStreamCompactMessageUpdateEvent;
+}
+
+/** Non-`message_update` rich wire event payload. */
+export type AgentWireNonMessageUpdateEventPayload = {
+	event_type: Exclude<AgentWireEventType, "message_update">;
+	event: Exclude<AgentSessionEvent, { type: "message_update" }>;
+};
+
+/** Any wire payload emitted on a `turn_stream_compact_v1` connection. */
+export type AgentWireTurnStreamCompactEventPayload =
+	| AgentWireTurnStreamCompactMessageUpdatePayload
+	| AgentWireNonMessageUpdateEventPayload;
+
+/** Any event payload accepted by delta-capable wire mappers (such as ACP). */
+export type AgentWireMappableEventPayload = AgentWireEventPayload | AgentWireTurnStreamCompactEventPayload;
+
 /**
  * Bounded observed-signal vocabulary surfaced to owner control planes. Mirrors
  * the Harness `ObservedSignal` set; the Harness type aliases this in a later

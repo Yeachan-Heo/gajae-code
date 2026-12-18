@@ -28,9 +28,10 @@ function markManagedAttemptValidated<T extends object>(options: T): T {
 }
 
 import { CustomApiRegistry, resolveCustomApi } from "./api-registry";
-import type { Effort } from "./model-thinking";
 import {
+	Effort,
 	getMiniMaxThinkingMode,
+	isMiniMaxM4AnthropicModel,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	requireSupportedEffort,
@@ -48,6 +49,7 @@ import type { CursorOptions } from "./providers/cursor";
 import type { DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
 import { getVertexCredentialSource, isValidVertexLocation } from "./providers/google-auth";
+import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -101,6 +103,7 @@ function isBuiltInApi(api: Api): boolean {
 		case "anthropic-messages":
 		case "bedrock-converse-stream":
 		case "google-generative-ai":
+		case "google-interactions":
 		case "google-vertex":
 		case "ollama-chat":
 		case "cursor-agent":
@@ -164,6 +167,8 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 	parallel: "PARALLEL_API_KEY",
 	kagi: "KAGI_API_KEY",
 	keenable: "KEENABLE_API_KEY",
+	specstream: "SPECSTREAM_API_KEY",
+	sofya: "SOFYA_API_KEY",
 	// Kiro API keys use the ksk_ prefix; preserve the AWS bearer fallback for OAuth.
 	kiro: () => {
 		const apiKey = $credentialEnv("KIRO_API_KEY");
@@ -673,6 +678,20 @@ export function stream<TApi extends Api>(
 
 		case "google-generative-ai":
 			return streamGoogle(model as Model<"google-generative-ai">, context, adapterProviderOptions, onStreamCreated);
+
+		case "google-interactions":
+			return streamFromLazyImport(
+				async () => {
+					const { streamGoogleInteractions } = await import("./providers/google-interactions");
+					return streamGoogleInteractions(
+						model as Model<"google-interactions">,
+						context,
+						adapterProviderOptions as GoogleInteractionsOptions,
+					);
+				},
+				options?.signal,
+				onStreamCreated,
+			);
 
 		case "ollama-chat":
 			return streamOllama(
@@ -1319,6 +1338,7 @@ function mapOptionsForApi<TApi extends Api>(
 	switch (model.api) {
 		case "anthropic-messages": {
 			const miniMaxMode = getMiniMaxThinkingMode(model);
+			const miniMaxM4 = isMiniMaxM4AnthropicModel(model);
 			if (miniMaxMode) {
 				return castApi<"anthropic-messages">({
 					...base,
@@ -1329,7 +1349,13 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 			// Explicitly disable thinking when reasoning is not specified or model doesn't support it
-			const reasoning = options?.disableReasoning ? undefined : options?.reasoning;
+			const reasoning = miniMaxM4
+				? options?.disableReasoning
+					? model.thinking?.minLevel
+					: (options?.reasoning ?? model.thinking?.defaultLevel ?? Effort.Max)
+				: options?.disableReasoning
+					? undefined
+					: options?.reasoning;
 			if (!reasoning || !model.reasoning) {
 				return castApi<"anthropic-messages">({
 					...base,
@@ -1538,6 +1564,20 @@ function mapOptionsForApi<TApi extends Api>(
 					budgetTokens: getGoogleBudget(googleModel, effort, options?.thinkingBudgets),
 				},
 				toolChoice: mapGoogleToolChoice(options?.toolChoice),
+			});
+		}
+
+		case "google-interactions": {
+			// The Interactions API takes the effort name itself as `thinking_level`; omitting it keeps the
+			// model's default level.
+			const reasoning = options?.reasoning;
+			return castApi<"google-interactions">({
+				...base,
+				...(reasoning &&
+					model.reasoning && {
+						thinkingLevel: requireSupportedEffort(model, reasoning) as GoogleInteractionsOptions["thinkingLevel"],
+					}),
+				toolChoice: mapGoogleToolChoice(options?.toolChoice) as GoogleInteractionsOptions["toolChoice"],
 			});
 		}
 

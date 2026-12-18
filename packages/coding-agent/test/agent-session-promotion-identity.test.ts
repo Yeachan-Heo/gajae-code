@@ -10,6 +10,12 @@ import type { QueuedInputSubmission } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	registerOwnedRegistration,
+	registerTerminalTurnScope,
+	resetTerminalAbortRegistriesForTests,
+	type TurnRegistrationKey,
+} from "@gajae-code/coding-agent/session/terminal-abort";
 import { TempDir, withTimeout } from "@gajae-code/utils";
 import { z } from "zod";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
@@ -316,6 +322,49 @@ describe("queued promotion run identity (#4668)", () => {
 		expect(session.agent.snapshotFollowUp().some(m => JSON.stringify(m).includes("live sibling"))).toBe(true);
 		gate.resolve();
 		await promptDone;
+	});
+
+	it("rolls back owned deferred input without losing unrelated work or duplicating a retry", async () => {
+		const fixture = buildAbortableTrackedTransitionFixture();
+		session = fixture.session;
+		const promptDone = session.prompt("first task");
+		await fixture.firstToolStarted.promise;
+		try {
+			await session.sendUserMessage("older deferred input", {
+				deliverAs: "followUp",
+				sdkRunCapability: createSdkRunCapability("rollback-older"),
+			} as never);
+			const owned = new Set<AgentMessage>();
+			const removals: boolean[] = [];
+			await session.collectQueuedMessages(owned, () =>
+				fixture.session.sendUserMessage("restored batch", {
+					deliverAs: "followUp",
+					onQueuedPromoted: (promotion: { removed?: boolean }) => removals.push(promotion.removed === true),
+				} as never),
+			);
+			expect(session.agent.snapshotFollowUp()).toHaveLength(0);
+			session.dropQueuedUserInput(owned);
+			expect(session.getQueuedMessages().followUp).toEqual(["older deferred input"]);
+			expect(removals).toEqual([true]);
+			fixture.firstGate.resolve();
+			fixture.secondGate.resolve();
+			await promptDone;
+			await session.waitForIdle();
+			await session.prompt("restored batch");
+			const userTexts = session.agent.state.messages
+				.filter(message => message.role === "user")
+				.flatMap(message =>
+					typeof message.content === "string"
+						? [message.content]
+						: message.content.filter(part => part.type === "text").map(part => part.text),
+				);
+			expect(userTexts.filter(text => text === "restored batch")).toHaveLength(1);
+			expect(userTexts.filter(text => text === "older deferred input")).toHaveLength(1);
+		} finally {
+			fixture.firstGate.resolve();
+			fixture.secondGate.resolve();
+			await promptDone;
+		}
 	});
 
 	it("clearQueue fires removal dispositions for deferred SDK follow-ups (#4668)", async () => {
@@ -971,6 +1020,177 @@ describe("queued promotion run identity (#4668)", () => {
 			disposition: "completed",
 		});
 		await session.waitForIdle();
+	});
+
+	it("releases a deferred SDK follow-up when the consumption hook filters the whole queued batch (#8601)", async () => {
+		resetTerminalAbortRegistriesForTests();
+		const lineageIdHash = "xlumr-8601-lineage";
+		const promptAttemptEpoch = 9;
+		registerTerminalTurnScope({
+			lineageIdHash,
+			promptAttemptEpoch,
+			ownedCompletionPolicy: "disabled",
+		});
+		const registration: TurnRegistrationKey = {
+			endpointId: "ep-8601",
+			endpointGeneration: 0,
+			lineageIdHash,
+			promptAttemptEpoch,
+			jobId: "xlumr-8601-job",
+			jobGeneration: "job:1",
+		};
+		registerOwnedRegistration(registration, { isJobTerminal: () => true });
+
+		session = buildSession([{ content: ["seed answer"] }, { content: ["deferred follow-up answer"] }], {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: echoSchema,
+			async execute() {
+				return { content: [{ type: "text", text: "done" }] };
+			},
+		});
+		try {
+			await session.prompt("seed");
+			await session.waitForIdle();
+
+			const admissionEntered = Promise.withResolvers<void>();
+			const releaseAdmission = Promise.withResolvers<void>();
+			const heldAdmission = session.runWithPromptAdmissionForTests(async () => {
+				admissionEntered.resolve();
+				await releaseAdmission.promise;
+			});
+			await admissionEntered.promise;
+
+			await session.sendCustomMessage(
+				{
+					customType: "async-result",
+					content: "denied owned completion",
+					display: false,
+					details: {
+						ownedCompletions: [{ lineageIdHash, promptAttemptEpoch, registration }],
+					},
+				},
+				{ deliverAs: "followUp" },
+			);
+			const submission = await session.submitUserMessage("deferred sdk follow-up", {
+				deliverAs: "followUp",
+				trackSubmission: true,
+				sdkRunCapability: createSdkRunCapability("deferred-8601-token"),
+			} as never);
+			expect(session.agent.snapshotFollowUp()).toHaveLength(1);
+
+			releaseAdmission.resolve();
+			await heldAdmission;
+			await expect(
+				withTimeout(submission.execution, 5_000, "deferred execution after filtered batch"),
+			).resolves.toMatchObject({
+				submissionId: submission.submissionId,
+				disposition: "promoted-to-run",
+			});
+			await expect(
+				withTimeout(submission.terminal, 5_000, "deferred terminal after filtered batch"),
+			).resolves.toMatchObject({
+				submissionId: submission.submissionId,
+				disposition: "completed",
+			});
+			expect(session.getQueuedMessageEntries()).toEqual([]);
+		} finally {
+			resetTerminalAbortRegistriesForTests();
+		}
+	});
+
+	it("delivers a remaining queued batch after the consumption hook filters the head batch (#8601)", async () => {
+		resetTerminalAbortRegistriesForTests();
+		const lineageIdHash = "xlumr-8601-queue-lineage";
+		const promptAttemptEpoch = 11;
+		registerTerminalTurnScope({
+			lineageIdHash,
+			promptAttemptEpoch,
+			ownedCompletionPolicy: "disabled",
+		});
+		const registration: TurnRegistrationKey = {
+			endpointId: "ep-8601-queue",
+			endpointGeneration: 0,
+			lineageIdHash,
+			promptAttemptEpoch,
+			jobId: "xlumr-8601-queue-job",
+			jobGeneration: "job:2",
+		};
+		registerOwnedRegistration(registration, { isJobTerminal: () => true });
+
+		session = buildSession([{ content: ["second batch answer"] }], {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: echoSchema,
+			async execute() {
+				return { content: [{ type: "text", text: "done" }] };
+			},
+		});
+		try {
+			// A tool-result tail suppresses the idle follow-up auto-continue
+			// schedules, leaving only the dispatch-time queued delivery as the
+			// continuation that consumes the filtered head batch.
+			session.agent.replaceMessages([
+				{
+					role: "toolResult",
+					toolCallId: "tail-call-8601",
+					toolName: "echo",
+					content: [{ type: "text", text: "tail result" }],
+					isError: false,
+					timestamp: 1,
+				},
+			] satisfies AgentMessage[]);
+
+			const admissionEntered = Promise.withResolvers<void>();
+			const releaseAdmission = Promise.withResolvers<void>();
+			const heldAdmission = session.runWithPromptAdmissionForTests(async () => {
+				admissionEntered.resolve();
+				await releaseAdmission.promise;
+			});
+			await admissionEntered.promise;
+
+			await session.sendCustomMessage(
+				{
+					customType: "async-result",
+					content: "denied owned completion",
+					display: false,
+					details: {
+						ownedCompletions: [{ lineageIdHash, promptAttemptEpoch, registration }],
+					},
+				},
+				{ deliverAs: "followUp", followUpQueuePolicy: "sequential" },
+			);
+			await session.followUp("second batch");
+			expect(session.agent.snapshotFollowUp()).toHaveLength(2);
+
+			releaseAdmission.resolve();
+			await heldAdmission;
+			const live = session;
+			await withTimeout(
+				(async () => {
+					while (
+						!live.agent.state.messages.some(
+							message => message.role === "user" && JSON.stringify(message.content).includes("second batch"),
+						)
+					) {
+						await Bun.sleep(10);
+					}
+				})(),
+				5_000,
+				"remaining queued batch delivery after filtered head",
+			);
+			expect(session.getQueuedMessageEntries()).toEqual([]);
+			expect(
+				session.agent.state.messages.some(
+					message =>
+						message.role === "custom" && JSON.stringify(message.content).includes("denied owned completion"),
+				),
+			).toBe(false);
+		} finally {
+			resetTerminalAbortRegistriesForTests();
+		}
 	});
 
 	it("delivers a released deferred follow-up from a tool-result tail", async () => {

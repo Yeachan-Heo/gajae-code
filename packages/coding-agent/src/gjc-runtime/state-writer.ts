@@ -4,7 +4,10 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { flushDirectoryEntryPath } from "@gajae-code/natives";
+import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
+import { captureManagedFileNoFollowBounded } from "../sdk/session-readonly/inspection";
 import type { ActiveSubskillEntry, SkillActiveEntry, SkillActiveState } from "../skill-state/active-state";
 import {
 	type AuditEntry,
@@ -97,6 +100,13 @@ export type StateWritePolicy = "source" | "cache";
 
 export interface GuardedStateWriterOptions extends StateWriterOptions {
 	policy: StateWritePolicy;
+	/**
+	 * Sync a 0600 source file before rename and barrier its directory chain through
+	 * cwd (POSIX directory fsync; Windows `FlushFileBuffers` barrier).
+	 */
+	durableSource?: true;
+	/** Ordinary JSON revision reads with this bound reject corrupt or oversized existing records. */
+	revisionReadLimit?: number;
 	expectedRevision?: number;
 	sourceRevision?: number;
 }
@@ -129,6 +139,14 @@ export interface StateWriterOptions {
 	/** Advance a cache source revision under the target lock when the value carries none. */
 	advanceSourceRevision?: boolean;
 	/**
+	 * Authoritative reset: delete an active entry under the target lock even when
+	 * its persisted source revision is newer than a reset (rolled-back) source
+	 * revision. Callers must only use this for explicit forced resets or an
+	 * authoritative clear that already retired the mode state under its lock; the
+	 * entry lock still serializes the read/delete against active-entry writers.
+	 */
+	resetSourceRevision?: boolean;
+	/**
 	 * Cross-process lock tuning for read-modify-write paths that route through
 	 * `withWorkflowStateLock` / `updateJsonAtomic`. Omit for the hardened
 	 * `withFileLock` defaults.
@@ -158,6 +176,10 @@ export interface DeleteIfOwnedOptions extends StateWriterOptions {
 	predicate?: (current: unknown) => boolean | Promise<boolean>;
 }
 
+export const StateWriterTestHooks: {
+	flushWindowsPublicationDirectory?: (directory: string) => void | Promise<void>;
+} = {};
+
 export class StatePublicationUncertainError extends Error {
 	constructor(
 		public readonly path: string,
@@ -171,6 +193,7 @@ export class StatePublicationUncertainError extends Error {
 export interface DeleteResult {
 	path: string;
 	deleted: boolean;
+	reason?: "absent" | "stale-source";
 }
 
 export interface ActiveSessionScope {
@@ -505,8 +528,12 @@ async function atomicRemove(filePath: string): Promise<boolean> {
 	return true;
 }
 
-async function readJsonIfPresent(filePath: string): Promise<unknown | undefined> {
+async function readJsonIfPresent(filePath: string, limit?: number): Promise<unknown | undefined> {
 	try {
+		if (limit !== undefined) {
+			const { bytes } = captureManagedFileNoFollowBounded(filePath, limit);
+			return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+		}
 		return JSON.parse(await fs.readFile(filePath, "utf-8"));
 	} catch (error) {
 		if (isErrno(error, "ENOENT")) return undefined;
@@ -615,7 +642,335 @@ async function maybeAudit(mutatedPath: string, options?: StateWriterOptions): Pr
 	});
 }
 
-async function atomicWrite(filePath: string, content: string): Promise<string> {
+/** Claim the leaf atomically. Only a real directory may be reused by its current owner. */
+export async function reserveWorkflowRunDirectory(runDir: string, allowExisting: boolean): Promise<boolean> {
+	await fs.mkdir(path.dirname(runDir), { recursive: true, mode: 0o700 });
+	try {
+		await fs.mkdir(runDir, { mode: 0o700 });
+		return true;
+	} catch (error) {
+		if (!isErrno(error, "EEXIST")) throw error;
+		return allowExisting && (await fs.lstat(runDir)).isDirectory();
+	}
+}
+
+interface AnchoredPublicationDirectory {
+	handle: FileHandle;
+	parent?: AnchoredPublicationDirectory;
+	name?: string;
+	canonicalPath: string;
+	dev: number;
+	ino: number;
+}
+
+interface AnchoredPublicationContext {
+	root: string;
+	directories: AnchoredPublicationDirectory[];
+	targetParent: AnchoredPublicationDirectory;
+	anchoredTarget: string;
+}
+
+function anchoredPublicationEntryPath(
+	directory: AnchoredPublicationDirectory,
+	name: string,
+	anchored: boolean,
+): string {
+	return anchored ? path.join(procPath(directory.handle), name) : path.join(directory.canonicalPath, name);
+}
+
+function assertWorkspaceRelativePublicationPath(filePath: string, cwd: string): { root: string; relative: string } {
+	const root = path.resolve(cwd);
+	const lexicalFile = path.resolve(filePath);
+	const relative = path.relative(root, lexicalFile);
+	if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+		throw new Error("Source publication escaped the workspace");
+	}
+	return { root, relative };
+}
+
+async function assertAnchoredPublicationDirectories(
+	context: AnchoredPublicationContext,
+	anchored: boolean,
+): Promise<void> {
+	for (const expected of context.directories) {
+		const current = await expected.handle.stat();
+		if (!current.isDirectory() || current.dev !== expected.dev || current.ino !== expected.ino) {
+			throw new Error("durable publication directory changed during publication");
+		}
+		const namedPath = expected.parent
+			? anchoredPublicationEntryPath(expected.parent, expected.name ?? "", anchored)
+			: context.root;
+		const named = await fs.lstat(namedPath);
+		if (!named.isDirectory() || named.isSymbolicLink() || named.dev !== expected.dev || named.ino !== expected.ino) {
+			throw new Error("durable publication directory changed during publication");
+		}
+	}
+}
+
+async function closeAnchoredPublicationContext(context: AnchoredPublicationContext): Promise<void> {
+	await Promise.all(
+		context.directories
+			.splice(0)
+			.reverse()
+			.map(directory => directory.handle.close()),
+	);
+}
+
+async function prepareAnchoredPublication(filePath: string, cwd: string): Promise<AnchoredPublicationContext> {
+	const { root, relative } = assertWorkspaceRelativePublicationPath(filePath, cwd);
+	const canonicalRoot = await fs.realpath(root);
+	const canonicalRootStat = await fs.lstat(canonicalRoot);
+	if (!canonicalRootStat.isDirectory() || canonicalRootStat.isSymbolicLink()) {
+		throw new Error("durable publication workspace root is not a real directory");
+	}
+	const anchored = process.platform === "linux";
+	const directories: AnchoredPublicationDirectory[] = [];
+	const openFlags =
+		fsConstants.O_RDONLY |
+		(fsConstants.O_DIRECTORY ?? 0) |
+		(process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+	try {
+		const rootHandle = await fs.open(canonicalRoot, openFlags);
+		let rootStat: Stats;
+		try {
+			rootStat = await rootHandle.stat();
+		} catch (error) {
+			await rootHandle.close();
+			throw error;
+		}
+		if (!rootStat.isDirectory()) {
+			await rootHandle.close();
+			throw new Error("durable publication workspace root is not a directory");
+		}
+		const namedRoot = await fs.lstat(canonicalRoot);
+		if (namedRoot.isSymbolicLink() || namedRoot.dev !== rootStat.dev || namedRoot.ino !== rootStat.ino) {
+			await rootHandle.close();
+			throw new Error("durable publication workspace root changed during publication");
+		}
+		const rootDirectory: AnchoredPublicationDirectory = {
+			handle: rootHandle,
+			canonicalPath: canonicalRoot,
+			dev: rootStat.dev,
+			ino: rootStat.ino,
+		};
+		directories.push(rootDirectory);
+		const parentRelative = path.dirname(relative);
+		const segments = parentRelative === "." ? [] : parentRelative.split(path.sep);
+		let firstMissing = segments.length;
+		let canonical = canonicalRoot;
+		// Open every existing directory first so a symlinked ancestor rejects the
+		// publication before this call creates any directory or file.
+		for (let index = 0; index < segments.length; index++) {
+			const segment = segments[index];
+			if (!segment || segment === "." || segment === "..") {
+				throw new Error("Source publication escaped the workspace");
+			}
+			const parent = directories[directories.length - 1];
+			if (!parent) throw new Error("durable publication parent was not opened");
+			const childPath = anchoredPublicationEntryPath(parent, segment, anchored);
+			let childHandle: FileHandle;
+			let childStat: Stats;
+			try {
+				childHandle = await fs.open(childPath, openFlags);
+				try {
+					childStat = await childHandle.stat();
+				} catch (error) {
+					await childHandle.close();
+					throw error;
+				}
+			} catch (error) {
+				if (isErrno(error, "ELOOP") || isErrno(error, "ENOTDIR")) {
+					throw new Error("durable publication directory is not a real directory", { cause: error });
+				}
+				if (!isErrno(error, "ENOENT")) throw error;
+				firstMissing = index;
+				break;
+			}
+			const namedChild = await fs.lstat(childPath);
+			if (
+				!childStat.isDirectory() ||
+				namedChild.isSymbolicLink() ||
+				!namedChild.isDirectory() ||
+				namedChild.dev !== childStat.dev ||
+				namedChild.ino !== childStat.ino
+			) {
+				await childHandle.close();
+				throw new Error("durable publication directory is not a real directory");
+			}
+			canonical = path.join(canonical, segment);
+			directories.push({
+				handle: childHandle,
+				parent,
+				name: segment,
+				canonicalPath: canonical,
+				dev: childStat.dev,
+				ino: childStat.ino,
+			});
+		}
+		if (firstMissing < segments.length) {
+			for (let index = firstMissing; index < segments.length; index++) {
+				const segment = segments[index];
+				if (!segment || segment === "." || segment === "..") {
+					throw new Error("Source publication escaped the workspace");
+				}
+				const parent = directories[directories.length - 1];
+				if (!parent) throw new Error("durable publication parent was not opened");
+				const childPath = anchoredPublicationEntryPath(parent, segment, anchored);
+				try {
+					await fs.mkdir(childPath, { mode: 0o700 });
+				} catch (error) {
+					if (!isErrno(error, "EEXIST")) throw error;
+				}
+				const childHandle = await fs.open(childPath, openFlags);
+				let childStat: Stats;
+				try {
+					childStat = await childHandle.stat();
+				} catch (error) {
+					await childHandle.close();
+					throw error;
+				}
+				const namedChild = await fs.lstat(childPath);
+				if (
+					!childStat.isDirectory() ||
+					namedChild.isSymbolicLink() ||
+					!namedChild.isDirectory() ||
+					namedChild.dev !== childStat.dev ||
+					namedChild.ino !== childStat.ino
+				) {
+					await childHandle.close();
+					throw new Error("durable publication directory is not a real directory");
+				}
+				canonical = path.join(canonical, segment);
+				directories.push({
+					handle: childHandle,
+					parent,
+					name: segment,
+					canonicalPath: canonical,
+					dev: childStat.dev,
+					ino: childStat.ino,
+				});
+			}
+		}
+		const targetParent = directories[directories.length - 1];
+		if (!targetParent) throw new Error("durable publication target parent was not opened");
+		const context: AnchoredPublicationContext = {
+			root: canonicalRoot,
+			directories,
+			targetParent,
+			anchoredTarget: anchoredPublicationEntryPath(targetParent, path.basename(filePath), anchored),
+		};
+		await assertAnchoredPublicationDirectories(context, anchored);
+		return context;
+	} catch (error) {
+		await Promise.all(directories.reverse().map(directory => directory.handle.close().catch(() => undefined)));
+		throw error;
+	}
+}
+
+async function atomicWriteDurable(filePath: string, content: string, cwd: string): Promise<string> {
+	if (process.platform === "win32") {
+		await writeDurableSourceOnWindows(filePath, content, cwd);
+		return filePath;
+	}
+	const context = await prepareAnchoredPublication(filePath, cwd);
+	const anchored = process.platform === "linux";
+	try {
+		await assertAnchoredPublicationDirectories(context, anchored);
+		const anchoredTemporary = anchoredPublicationEntryPath(
+			context.targetParent,
+			path.basename(tempPathFor(filePath)),
+			anchored,
+		);
+		let renameAttempted = false;
+		try {
+			const handle = await fs.open(anchoredTemporary, "wx", 0o600);
+			try {
+				await handle.writeFile(content, "utf-8");
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			await assertAnchoredPublicationDirectories(context, anchored);
+			renameAttempted = true;
+			await fs.rename(anchoredTemporary, context.anchoredTarget);
+			// The renamed directory entry is durable only after every ancestor link is synced.
+			for (let index = context.directories.length - 1; index >= 0; index--) {
+				await context.directories[index].handle.sync();
+			}
+			await assertAnchoredPublicationDirectories(context, anchored);
+		} catch (error) {
+			if (renameAttempted) throw error;
+			await fs.rm(anchoredTemporary, { force: true }).catch(() => undefined);
+			throw error;
+		}
+		return filePath;
+	} finally {
+		await closeAnchoredPublicationContext(context);
+	}
+}
+
+async function flushWindowsPublicationDirectory(directoryPath: string): Promise<void> {
+	const hook = StateWriterTestHooks.flushWindowsPublicationDirectory;
+	if (hook) {
+		await hook(directoryPath);
+		return;
+	}
+	const result = flushDirectoryEntryPath(directoryPath);
+	if (!result.ok) {
+		throw new Error(`durable publication directory barrier failed: ${result.code ?? "io_error"}`);
+	}
+}
+
+async function writeDurableSourceOnWindows(filePath: string, content: string, cwd: string): Promise<void> {
+	const { relative } = assertWorkspaceRelativePublicationPath(filePath, cwd);
+	const canonicalRoot = await fs.realpath(path.resolve(cwd));
+	const directories = [canonicalRoot];
+	let directory = canonicalRoot;
+	const parentRelative = path.dirname(relative);
+	for (const segment of parentRelative === "." ? [] : parentRelative.split(path.sep)) {
+		if (!segment || segment === "." || segment === "..") {
+			throw new Error("Source publication escaped the workspace");
+		}
+		const child = path.join(directory, segment);
+		let stat: Stats;
+		try {
+			stat = await fs.lstat(child);
+		} catch (error) {
+			if (!isErrno(error, "ENOENT")) throw error;
+			await fs.mkdir(child, { mode: 0o700 });
+			stat = await fs.lstat(child);
+		}
+		if (stat.isSymbolicLink() || !stat.isDirectory()) {
+			throw new Error("durable publication directory is not a real directory");
+		}
+		directory = child;
+		directories.push(directory);
+	}
+	const target = path.join(directory, path.basename(filePath));
+	const temporary = tempPathFor(target);
+	try {
+		const handle = await fs.open(temporary, "wx", 0o600);
+		try {
+			await handle.writeFile(content, "utf-8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.rename(temporary, target);
+		// Flush every directory link from the target parent through the workspace
+		// root: Node cannot fsync directory handles on Windows, and a synced
+		// temporary file does not commit the renamed entry's namespace change.
+		for (let index = directories.length - 1; index >= 0; index--) {
+			await flushWindowsPublicationDirectory(directories[index]);
+		}
+	} catch (error) {
+		await fs.rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
+
+async function atomicWrite(filePath: string, content: string, durableCwd?: string): Promise<string> {
+	if (durableCwd) return atomicWriteDurable(filePath, content, durableCwd);
 	await fs.mkdir(path.dirname(filePath), { recursive: true });
 	const tmpPath = tempPathFor(filePath);
 	try {
@@ -914,7 +1269,9 @@ async function writeGuardedResolvedJsonAtomic(
 			? strict.kind === "valid"
 				? strict.value
 				: undefined
-			: await readJsonIfPresentTolerant(filePath);
+			: options.revisionReadLimit !== undefined
+				? await readJsonIfPresent(filePath, options.revisionReadLimit)
+				: await readJsonIfPresentTolerant(filePath);
 		const currentRevision = persistedStateRevision(current);
 
 		if (options.policy === "source") {
@@ -926,7 +1283,7 @@ async function writeGuardedResolvedJsonAtomic(
 				if (!privateContext) throw new Error("private publication directories were not prepared");
 				await privateAtomicWrite(filePath, jsonText(next), options, privateContext);
 			} else {
-				await atomicWrite(filePath, jsonText(next));
+				await atomicWrite(filePath, jsonText(next), options.durableSource ? cwdForOptions(options) : undefined);
 				await maybeAudit(filePath, options);
 			}
 			return { path: filePath, written: true, revision: currentRevision + 1, stamped: next };
@@ -1538,18 +1895,19 @@ export async function removeActiveEntry(
 		filePath,
 		async () => {
 			const current = await readJsonIfPresent(filePath);
+			if (current === undefined) return { path: filePath, deleted: false, reason: "absent" };
 			const incomingSourceRevision = options?.sourceRevision;
 			if (
-				current !== undefined &&
+				!options?.resetSourceRevision &&
 				incomingSourceRevision !== undefined &&
 				incomingSourceRevision < persistedSourceRevision(current)
 			) {
-				return { path: filePath, deleted: false };
+				return { path: filePath, deleted: false, reason: "stale-source" };
 			}
 			const deleted = await atomicRemove(filePath);
 			if (deleted) await maybeAudit(filePath, options);
 			if (deleted) invalidateActiveStateCacheForScope(cwd, sessionScope);
-			return { path: filePath, deleted };
+			return deleted ? { path: filePath, deleted: true } : { path: filePath, deleted: false, reason: "absent" };
 		},
 		options?.lock,
 	);
@@ -1582,7 +1940,7 @@ async function readActiveEntriesFromDir(
 		if (raw === undefined) continue;
 		const skill = isPlainObject(raw) ? safeString(raw.skill).trim() : "";
 		if (!skill) {
-			if (strict) throw new Error(`active entry at ${filePath} is not a skill entry record`);
+			if (strict) throw new Error(`active entry at ${sanitizeDisplayLine(filePath)} is not a skill entry record`);
 			continue;
 		}
 		entries.push(raw as SkillActiveEntry);

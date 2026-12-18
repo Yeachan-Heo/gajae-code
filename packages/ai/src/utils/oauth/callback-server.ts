@@ -54,6 +54,8 @@ export interface OAuthCallbackFlowOptions {
 	 * When true, a response WITHOUT `iss` is rejected.
 	 */
 	issuerResponseIssSupported?: boolean;
+	/** How long to wait for the browser callback or pasted code; defaults to 5 minutes. */
+	timeoutMs?: number;
 }
 
 /**
@@ -68,6 +70,7 @@ export abstract class OAuthCallbackFlow {
 	redirectUri?: string;
 	expectedIssuer?: string;
 	issuerResponseIssSupported?: boolean;
+	timeoutMs = DEFAULT_TIMEOUT;
 	readonly #skipCallbackServer: boolean;
 	#callbackResolve?: (result: CallbackResult) => void;
 	#callbackReject?: (error: string) => void;
@@ -95,6 +98,7 @@ export abstract class OAuthCallbackFlow {
 		this.expectedIssuer = preferredPortOrOptions.expectedIssuer;
 		this.issuerResponseIssSupported = preferredPortOrOptions.issuerResponseIssSupported;
 		this.#skipCallbackServer = preferredPortOrOptions.skipCallbackServer === true;
+		this.timeoutMs = preferredPortOrOptions.timeoutMs ?? DEFAULT_TIMEOUT;
 	}
 
 	/**
@@ -182,7 +186,7 @@ export abstract class OAuthCallbackFlow {
 			if (this.redirectUri) {
 				return { server, redirectUri: this.redirectUri };
 			}
-			const redirectUri = `http://${this.callbackHostname}:${this.preferredPort}${this.callbackPath}`;
+			const redirectUri = `http://${this.callbackHostname}:${server.port}${this.callbackPath}`;
 			return { server, redirectUri };
 		} catch {
 			if (this.redirectUri) {
@@ -290,7 +294,7 @@ export abstract class OAuthCallbackFlow {
 	 * Wait for OAuth callback or manual input (whichever comes first).
 	 */
 	#waitForCallback(expectedState: string): Promise<CallbackResult> {
-		const timeoutSignal = AbortSignal.timeout(DEFAULT_TIMEOUT);
+		const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
 		const signal = this.ctrl.signal ? AbortSignal.any([this.ctrl.signal, timeoutSignal]) : timeoutSignal;
 
 		const callbackPromise = new Promise<CallbackResult>((resolve, reject) => {

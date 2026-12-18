@@ -13,6 +13,56 @@ import { logger } from "@gajae-code/utils";
 import { createAssistantMessage } from "./helpers";
 
 describe("Agent", () => {
+	it("publishes committed updates without cloning the callback pair for an empty interceptor", async () => {
+		const mock = createMockModel({ responses: [{ content: ["visible"] }] });
+		const agent = new Agent({ initialState: { model: mock }, streamFn: mock.stream });
+		const updates: string[] = [];
+		agent.subscribe(event => {
+			if (event.type === "message_update") updates.push(event.assistantMessageEvent.type);
+		});
+		const clone = spyOn(globalThis, "structuredClone");
+		try {
+			let deltaPair: unknown[] = [];
+			let firstCall = 0;
+			let pairClones: number | undefined;
+			agent.setProvisionalAssistantMessageEventInterceptor((message, event) => {
+				if (event.type === "text_delta") {
+					deltaPair = [message, event];
+					firstCall = clone.mock.calls.length;
+				} else if (event.type === "text_end") {
+					pairClones = clone.mock.calls.slice(firstCall).filter(([value]) => deltaPair.includes(value)).length;
+				}
+				return true;
+			});
+			await agent.prompt("hello");
+			expect(updates).toEqual(["text_start", "text_delta", "text_end"]);
+			expect(pairClones).toBe(0);
+		} finally {
+			clone.mockRestore();
+		}
+	});
+
+	it("honors live interceptor installation and removal after the first update commits", async () => {
+		const mock = createMockModel({ responses: [{ content: ["visible"] }] });
+		const agent = new Agent({ initialState: { model: mock }, streamFn: mock.stream });
+		const callbacks: string[] = [];
+		let detachedPair = false;
+		agent.setProvisionalAssistantMessageEventInterceptor((live, update) => {
+			if (update.type === "text_delta") {
+				agent.setAssistantMessageEventInterceptor((message, event) => {
+					callbacks.push(event.type);
+					detachedPair =
+						event.type === "text_delta" && event.partial === message && message !== live && event !== update;
+					agent.setAssistantMessageEventInterceptor(undefined);
+				});
+			}
+			return true;
+		});
+		await agent.prompt("hello");
+		expect(callbacks).toEqual(["text_delta"]);
+		expect(detachedPair).toBe(true);
+	});
+
 	it("preserves a real missing-model refusal when the start-decision observer throws", async () => {
 		const observerError = new Error("start observer failed");
 		const decisions: AgentQueuedRunStartDecision[] = [];
@@ -617,6 +667,82 @@ describe("Agent", () => {
 
 		const reasoningPerCall: Array<SimpleStreamOptions["reasoning"]> = mock.calls.map(call => call.options?.reasoning);
 		expect(reasoningPerCall).toEqual([ThinkingLevel.Low, ThinkingLevel.High]);
+	});
+
+	it("acknowledges synchronous canonical publication even when the processor unsubscribes", async () => {
+		const agent = new Agent();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+		const published: AgentMessage[] = [];
+		const unsubscribe = agent.subscribeCanonicalEvents(received => {
+			if (received.type === "message_end") published.push(received.message);
+			unsubscribe();
+			return undefined;
+		});
+
+		await expect(agent.emitExternalEvent(event, { awaitCanonical: true })).resolves.toBeUndefined();
+		expect(published).toEqual([event.message]);
+		expect(agent.state.messages).toEqual([event.message]);
+	});
+
+	it("rejects canonical acknowledgment when no processor is installed", async () => {
+		const agent = new Agent();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+
+		await expect(agent.emitExternalEvent(event, { awaitCanonical: true })).rejects.toThrow(
+			"The session transcript processor is unavailable",
+		);
+	});
+
+	it("does not acknowledge a processor installed by an observer after emission", async () => {
+		const agent = new Agent();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+		let publications = 0;
+		agent.subscribe(() => {
+			agent.subscribeCanonicalEvents(() => {
+				publications += 1;
+				return undefined;
+			});
+		});
+
+		await expect(agent.emitExternalEvent(event, { awaitCanonical: true })).rejects.toThrow(
+			"The session transcript processor is unavailable",
+		);
+		expect(publications).toBe(0);
+	});
+
+	it("preserves synchronous canonical processor errors in the acknowledgment", async () => {
+		const agent = new Agent();
+		const failure = new Error("canonical publication failed synchronously");
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			agent.subscribeCanonicalEvents(() => {
+				throw failure;
+			});
+			await expect(
+				agent.emitExternalEvent(
+					{ type: "message_end", message: createAssistantMessage([]) },
+					{ awaitCanonical: true },
+				),
+			).rejects.toBe(failure);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it("keeps ordinary external emission synchronous with a pending canonical processor", async () => {
+		const agent = new Agent();
+		const completion = Promise.withResolvers<void>();
+		const event = { type: "message_end", message: createAssistantMessage([]) } as const;
+		const observed: AgentMessage[] = [];
+		agent.subscribeCanonicalEvents(() => completion.promise);
+		agent.subscribe(received => {
+			if (received.type === "message_end") observed.push(received.message);
+		});
+
+		expect(agent.emitExternalEvent(event)).toBeUndefined();
+		expect(observed).toEqual([event.message]);
+		completion.resolve();
+		await completion.promise;
 	});
 
 	it("waits for each canonical emission but not an asynchronous observer before dispatch", async () => {
