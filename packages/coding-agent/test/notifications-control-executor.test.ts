@@ -126,7 +126,7 @@ function fakeApi(initial: ThinkingLevel | undefined = ThinkingLevel.Off) {
 }
 
 const REASONING_USAGE =
-	"Usage: /reasoning [cycle|inherit|reset|off|none|minimal|low|medium|high|xhigh|max|show|hide] [--global for set/reset/show/hide]";
+	"Usage: /reasoning [cycle|inherit|reset|off|none|minimal|low|medium|high|xhigh|max|persistent|show|hide] [--global for set/reset/show/hide]";
 
 function reasoningSettings(level: ThinkingLevel, scope: "session" | "global config", display: "on" | "off"): string {
 	return ["🧠 Reasoning Settings", `Effort: ${level}`, `Scope: ${scope}`, `Display: ${display}`, REASONING_USAGE].join(

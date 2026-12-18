@@ -1340,6 +1340,18 @@ export function applyResponsesReasoningParams<P extends OpenAI.Responses.Respons
 	params.include = ["reasoning.encrypted_content"];
 	if (!modelSupportsReasoningControl(model)) return;
 
+	if (options?.reasoning === "persistent") {
+		type ReasoningParam = NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming["reasoning"]>;
+		const reasoningParams: Record<string, unknown> = {
+			experimental: { persistent: { deadline: "24h" } },
+		};
+		if (options?.reasoningSummary !== null) {
+			reasoningParams.summary = options?.reasoningSummary || "auto";
+		}
+		params.reasoning = reasoningParams as ReasoningParam as P["reasoning"];
+		return;
+	}
+
 	if (options?.reasoning || options?.reasoningSummary !== undefined) {
 		const requested = options?.reasoning || "medium";
 		type ReasoningParam = NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming["reasoning"]>;

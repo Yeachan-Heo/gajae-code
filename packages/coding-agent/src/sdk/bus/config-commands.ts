@@ -42,7 +42,17 @@ const TELEGRAM_CONTROL_COMMANDS = new Set<TelegramControlCommandName>([
 	"compact",
 	"model",
 ]);
-const TELEGRAM_REASONING_LEVELS = new Set(["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const TELEGRAM_REASONING_LEVELS = new Set([
+	"inherit",
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"persistent",
+]);
 
 function splitTelegramBotSuffix(rawCommand: string): { name: string; suffix?: string } {
 	const [name, suffix] = rawCommand.toLowerCase().split("@", 2);
@@ -52,7 +62,7 @@ function splitTelegramBotSuffix(rawCommand: string): { name: string; suffix?: st
 export function telegramControlCommandUsage(commandName: TelegramControlCommandName): string {
 	switch (commandName) {
 		case "reasoning":
-			return "Usage: /reasoning [cycle|inherit|reset|off|none|minimal|low|medium|high|xhigh|max|show|hide] [--global for set/reset/show/hide]";
+			return "Usage: /reasoning [cycle|inherit|reset|off|none|minimal|low|medium|high|xhigh|max|persistent|show|hide] [--global for set/reset/show/hide]";
 		case "usage":
 			return "Usage: /usage";
 		case "context":

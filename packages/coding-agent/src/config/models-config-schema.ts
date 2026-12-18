@@ -18,6 +18,7 @@ const ReasoningEffortMapSchema = z.object({
 	high: z.string().optional(),
 	xhigh: z.string().optional(),
 	max: z.string().optional(),
+	persistent: z.string().optional(),
 });
 
 export const ModelCompatSchema = z.object({
@@ -58,7 +59,7 @@ export const ModelCompatSchema = z.object({
 // Backward-compatible export for callers that imported the original schema name.
 export const OpenAICompatSchema = ModelCompatSchema;
 
-export const GJC_MODEL_EFFORT_IDS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const GJC_MODEL_EFFORT_IDS = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
 export const GJC_MODEL_ASSIGNMENT_TARGET_IDS = [
 	"default",
 	"executor",

@@ -1,4 +1,13 @@
-export type ThinkingLevelValue = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevelValue =
+	| "inherit"
+	| "off"
+	| "minimal"
+	| "low"
+	| "medium"
+	| "high"
+	| "xhigh"
+	| "max"
+	| "persistent";
 
 /**
  * Metadata used to render thinking selector values in the coding-agent UI.
@@ -41,6 +50,11 @@ const THINKING_LEVEL_METADATA: Record<ThinkingLevelValue, ThinkingLevelMetadata>
 		label: "max",
 		// Provider-neutral: max is not Anthropic/Opus-specific (OpenAI, Luna, etc.).
 		description: "Absolute maximum reasoning",
+	},
+	persistent: {
+		value: "persistent",
+		label: "persistent",
+		description: "Long-running mode with a renewable 24h task deadline (supported Codex models only)",
 	},
 };
 

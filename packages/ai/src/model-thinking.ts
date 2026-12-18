@@ -23,9 +23,24 @@ export const enum Effort {
 	High = "high",
 	XHigh = "xhigh",
 	Max = "max",
+	/** Opt-in long-running mode; not a reasoning depth. */
+	Persistent = "persistent",
 }
 
+export type StandardEffort = Exclude<Effort, Effort.Persistent>;
+
 export const THINKING_EFFORTS: readonly Effort[] = [
+	Effort.Minimal,
+	Effort.Low,
+	Effort.Medium,
+	Effort.High,
+	Effort.XHigh,
+	Effort.Max,
+	Effort.Persistent,
+];
+
+/** Ordered reasoning depths; excludes opt-in modes such as Persistent. */
+export const STANDARD_THINKING_EFFORTS: readonly StandardEffort[] = [
 	Effort.Minimal,
 	Effort.Low,
 	Effort.Medium,
@@ -539,6 +554,11 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return requested;
 	}
 
+	if (requested === Effort.Persistent) {
+		const fallback = model.thinking.defaultLevel;
+		return fallback !== undefined && levels.includes(fallback) ? fallback : undefined;
+	}
+
 	const requestedIndex = THINKING_EFFORTS.indexOf(requested);
 	if (requestedIndex === -1) {
 		return undefined;
@@ -584,6 +604,8 @@ export function mapEffortToGoogleThinkingLevel<TApi extends Api>(
 		case Effort.XHigh:
 		case Effort.Max:
 			return "HIGH";
+		case Effort.Persistent:
+			throw new Error("Google thinking levels do not support persistent mode");
 	}
 }
 
@@ -603,6 +625,8 @@ export function mapEffortToAnthropicAdaptiveEffort<TApi extends Api>(
 		case Effort.XHigh:
 		case Effort.Max:
 			return effort === Effort.XHigh ? "xhigh" : "max";
+		case Effort.Persistent:
+			throw new Error("Anthropic adaptive thinking does not support persistent mode");
 	}
 }
 
@@ -1087,8 +1111,9 @@ function inferModelThinking<TApi extends Api>(
 	}
 	const parsedModel = precomputedParsedModel ?? parseKnownModel(model.id);
 	const efforts = inferSupportedEfforts(parsedModel, model, precomputedOpenAIReasoningControl);
-	const minLevel = efforts[0];
-	const maxLevel = efforts.at(-1);
+	const depths = efforts.filter(effort => effort !== Effort.Persistent);
+	const minLevel = depths[0];
+	const maxLevel = depths.at(-1);
 	if (!minLevel || !maxLevel) {
 		throw new Error(`Model ${model.provider}/${model.id} resolved to an empty thinking range`);
 	}
@@ -1104,7 +1129,7 @@ function inferModelThinking<TApi extends Api>(
 	// Encode explicit levels only when the inferred set has gaps the min..max range cannot represent.
 	const minIndex = THINKING_EFFORTS.indexOf(minLevel);
 	const maxIndex = THINKING_EFFORTS.indexOf(maxLevel);
-	if (maxIndex - minIndex + 1 !== efforts.length) {
+	if (efforts.includes(Effort.Persistent) || maxIndex - minIndex + 1 !== efforts.length) {
 		config.levels = efforts;
 	}
 	return config;
@@ -1179,16 +1204,34 @@ function inferSupportedEfforts<TApi extends Api>(
 		// the budget (verified 2026-10-02), so expose the full ladder including max.
 		return DEFAULT_REASONING_EFFORTS_WITH_XHIGH_AND_MAX;
 	}
+	let efforts: readonly Effort[];
 	switch (parsedModel.family) {
 		case "openai":
-			return inferOpenAISupportedEfforts(parsedModel);
+			efforts = inferOpenAISupportedEfforts(parsedModel);
+			break;
 		case "gemini":
-			return inferGeminiSupportedEfforts(parsedModel);
+			efforts = inferGeminiSupportedEfforts(parsedModel);
+			break;
 		case "anthropic":
-			return inferAnthropicSupportedEfforts(parsedModel, model, precomputedOpenAIReasoningControl);
+			efforts = inferAnthropicSupportedEfforts(parsedModel, model, precomputedOpenAIReasoningControl);
+			break;
 		case "unknown":
-			return inferFallbackEfforts(model, precomputedOpenAIReasoningControl);
+			efforts = inferFallbackEfforts(model, precomputedOpenAIReasoningControl);
+			break;
 	}
+	if (modelSupportsPersistentReasoning(model) && !efforts.includes(Effort.Persistent)) {
+		return [...efforts, Effort.Persistent];
+	}
+	return efforts;
+}
+
+/** Whether this model accepts the opt-in `persistent` reasoning mode. */
+export function modelSupportsPersistentReasoning<TApi extends Api>(model: ApiModel<TApi>): boolean {
+	if (getCanonicalModelId(model.id) !== "gpt-6.3-astra") return false;
+	return (
+		(model.provider === "openai" && model.api === "openai-responses") ||
+		(model.provider === "openai-codex" && model.api === "openai-codex-responses")
+	);
 }
 
 function inferOpenAISupportedEfforts(model: OpenAIModel): readonly Effort[] {

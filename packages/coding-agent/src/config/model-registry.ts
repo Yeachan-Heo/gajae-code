@@ -6926,7 +6926,15 @@ export class ModelRegistry {
 		if (efforts.length === 0) return undefined;
 
 		// Map endpoint values to internal Effort enum values while preserving original aliases
-		const effortOrder = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+		const effortOrder = [
+			Effort.Minimal,
+			Effort.Low,
+			Effort.Medium,
+			Effort.High,
+			Effort.XHigh,
+			Effort.Max,
+			Effort.Persistent,
+		];
 		const reasoningEffortMap: Record<string, string> = {};
 		const mappedEfforts: Array<{ mapped: Effort; original: string; default?: boolean }> = [];
 
@@ -6958,6 +6966,9 @@ export class ModelRegistry {
 				case "max-think":
 					mapped = Effort.Max;
 					break;
+				case "persistent":
+					mapped = Effort.Persistent;
+					break;
 				default:
 					// Check if the value matches any known Effort value
 					if (
@@ -6966,7 +6977,8 @@ export class ModelRegistry {
 						e.value === "medium" ||
 						e.value === "high" ||
 						e.value === "xhigh" ||
-						e.value === "max"
+						e.value === "max" ||
+						e.value === "persistent"
 					) {
 						mapped = e.value as Effort;
 					}
@@ -7554,7 +7566,15 @@ export class ModelRegistry {
 				const reasoningEffortMap = (restored.compat as { reasoningEffortMap?: Record<string, string> } | undefined)
 					?.reasoningEffortMap;
 				if (reasoningEffortMap) {
-					const effortOrder = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+					const effortOrder = [
+						Effort.Minimal,
+						Effort.Low,
+						Effort.Medium,
+						Effort.High,
+						Effort.XHigh,
+						Effort.Max,
+						Effort.Persistent,
+					];
 					const supportedEfforts = Object.keys(reasoningEffortMap)
 						.filter(effort => effort !== "undefined" && effort !== "null")
 						.sort((a, b) => effortOrder.indexOf(a as Effort) - effortOrder.indexOf(b as Effort));

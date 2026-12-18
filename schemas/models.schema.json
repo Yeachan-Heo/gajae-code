@@ -103,6 +103,9 @@
 									},
 									"max": {
 										"type": "string"
+									},
+									"persistent": {
+										"type": "string"
 									}
 								},
 								"additionalProperties": false
@@ -415,7 +418,8 @@
 												"medium",
 												"high",
 												"xhigh",
-												"max"
+												"max",
+												"persistent"
 											]
 										},
 										"maxLevel": {
@@ -426,7 +430,8 @@
 												"medium",
 												"high",
 												"xhigh",
-												"max"
+												"max",
+												"persistent"
 											]
 										},
 										"mode": {
@@ -447,7 +452,8 @@
 												"medium",
 												"high",
 												"xhigh",
-												"max"
+												"max",
+												"persistent"
 											]
 										},
 										"levels": {
@@ -460,7 +466,8 @@
 													"medium",
 													"high",
 													"xhigh",
-													"max"
+													"max",
+													"persistent"
 												]
 											}
 										}
@@ -582,6 +589,9 @@
 													"type": "string"
 												},
 												"max": {
+													"type": "string"
+												},
+												"persistent": {
 													"type": "string"
 												}
 											},
@@ -820,7 +830,8 @@
 												"medium",
 												"high",
 												"xhigh",
-												"max"
+												"max",
+												"persistent"
 											]
 										},
 										"maxLevel": {
@@ -831,7 +842,8 @@
 												"medium",
 												"high",
 												"xhigh",
-												"max"
+												"max",
+												"persistent"
 											]
 										},
 										"mode": {
@@ -852,7 +864,8 @@
 												"medium",
 												"high",
 												"xhigh",
-												"max"
+												"max",
+												"persistent"
 											]
 										},
 										"levels": {
@@ -865,7 +878,8 @@
 													"medium",
 													"high",
 													"xhigh",
-													"max"
+													"max",
+													"persistent"
 												]
 											}
 										}
@@ -981,6 +995,9 @@
 													"type": "string"
 												},
 												"max": {
+													"type": "string"
+												},
+												"persistent": {
 													"type": "string"
 												}
 											},

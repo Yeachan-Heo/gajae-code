@@ -115,7 +115,7 @@ import { transformMessages } from "./transform-messages";
 export { codexToolCanonicalName, codexToolWireName } from "../codex-tools";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
-	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 	reasoningSummary?: "auto" | "concise" | "detailed" | null;
 	textVerbosity?: "low" | "medium" | "high";
 	include?: string[];
@@ -744,12 +744,13 @@ function getCodexWebSocketRetryDelayMs(retry: number): number {
 	return baseDelay * Math.max(1, retry);
 }
 
-function getCodexWebSocketIdleTimeoutMs(overrideMs?: number): number {
+function getCodexWebSocketIdleTimeoutMs(overrideMs?: number, persistentReasoning = false): number {
 	return (
 		overrideMs ??
 		parseCodexPositiveInteger(
 			$env.GJC_OPENAI_CODE_WEBSOCKET_IDLE_TIMEOUT_MS ?? $env.PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS,
-			getOpenAIStreamIdleTimeoutMs() ?? CODEX_WEBSOCKET_IDLE_TIMEOUT_MS,
+			getOpenAIStreamIdleTimeoutMs(undefined, undefined, undefined, persistentReasoning) ??
+				CODEX_WEBSOCKET_IDLE_TIMEOUT_MS,
 		)
 	);
 }
@@ -1023,7 +1024,10 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	const requestSignal = options?.signal
 		? AbortSignal.any([options.signal, requestAbortController.signal])
 		: requestAbortController.signal;
-	const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
+	const persistentReasoning = options?.reasoning === "persistent";
+	const idleTimeoutMs =
+		options?.streamIdleTimeoutMs ??
+		getOpenAIStreamIdleTimeoutMs(undefined, undefined, undefined, persistentReasoning);
 	const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
@@ -1312,7 +1316,7 @@ async function openCodexWebSocketTransport(
 		websocketRequest,
 		requestSetup.requestSignal,
 		requestSetup.firstEventTimeoutMs,
-		getCodexWebSocketIdleTimeoutMs(options?.streamIdleTimeoutMs),
+		getCodexWebSocketIdleTimeoutMs(options?.streamIdleTimeoutMs, options?.reasoning === "persistent"),
 		options?.onStreamCreated,
 	);
 	return { eventStream, requestBodyForState, transport: "websocket", sentPreviousResponseId };
@@ -3934,7 +3938,7 @@ async function getOrCreateCodexWebSocketConnection(
 	url: string,
 	headers: Headers,
 	signal?: AbortSignal,
-	options?: Pick<OpenAICodexResponsesOptions, "streamFirstEventTimeoutMs" | "streamIdleTimeoutMs">,
+	options?: Pick<OpenAICodexResponsesOptions, "streamFirstEventTimeoutMs" | "streamIdleTimeoutMs" | "reasoning">,
 ): Promise<CodexWebSocketConnection> {
 	const headerRecord = headersToRecord(headers);
 	if (state.connection?.isOpen()) {
@@ -3955,7 +3959,10 @@ async function getOrCreateCodexWebSocketConnection(
 	state.connection?.close("reconnect");
 	resetCodexWebSocketAppendState(state);
 	logger.time("codexWs:newSocket");
-	const idleTimeoutMs = getCodexWebSocketIdleTimeoutMs(options?.streamIdleTimeoutMs);
+	const idleTimeoutMs = getCodexWebSocketIdleTimeoutMs(
+		options?.streamIdleTimeoutMs,
+		options?.reasoning === "persistent",
+	);
 	state.connection = new CodexWebSocketConnection(url, headerRecord, {
 		idleTimeoutMs,
 		onHandshakeHeaders: handshakeHeaders => {

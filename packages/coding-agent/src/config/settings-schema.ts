@@ -21,7 +21,7 @@ import { type DurableModelProfileOwnership, validateDurableModelProfileOwnership
 import type { ModelSelectorValue } from "./model-selector-value";
 import { UPDATE_CHANNELS } from "./update-channel";
 
-const THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as readonly Effort[];
+const THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as readonly Effort[];
 const DEFAULT_THINKING_LEVELS = ["off", ...THINKING_EFFORTS] as const;
 
 import {
