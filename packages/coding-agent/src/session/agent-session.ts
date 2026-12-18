@@ -3658,6 +3658,7 @@ interface HumanGoalStopRecord extends GoalStopIdentity {
 	eventId: string;
 	cancelledAt: string;
 	audited: boolean;
+	turnHandle?: string;
 }
 
 function goalStopRecordMatches(record: HumanGoalStopRecord, cwd: string, identity: GoalStopIdentity): boolean {
@@ -18705,10 +18706,16 @@ export class AgentSession {
 		cwd: string,
 		identity: GoalStopIdentity,
 	): HumanGoalStopRecord | undefined {
+		// A cleanup retry reuses the stop that already published its hold. A stop
+		// confirmed while a different turn is active is a fresh confirmation and must
+		// dispatch its own scoped abort with a new idempotency key.
+		const activeTurn = this.activePromptHandle;
+		const resumesSameTurn = (record: HumanGoalStopRecord) =>
+			activeTurn === undefined || record.turnHandle === activeTurn;
 		const retry = this.#humanGoalStopRetries.get(sessionId);
-		if (retry && goalStopRecordMatches(retry, cwd, identity)) return retry;
+		if (retry && goalStopRecordMatches(retry, cwd, identity) && resumesSameTurn(retry)) return retry;
 		const hold = this.#humanStoppedGoalSessions.get(sessionId);
-		if (hold && goalStopRecordMatches(hold, cwd, identity)) return hold;
+		if (hold && goalStopRecordMatches(hold, cwd, identity) && resumesSameTurn(hold)) return hold;
 		return undefined;
 	}
 
@@ -18732,6 +18739,7 @@ export class AgentSession {
 			eventId: crypto.randomUUID(),
 			cancelledAt: new Date().toISOString(),
 			audited: false,
+			turnHandle: this.activePromptHandle,
 		};
 		this.#humanGoalStopGeneration++;
 		this.#deferredAutoContinueDuringTransition = undefined;
@@ -35764,9 +35772,10 @@ export class AgentSession {
 		// A handoff transition owns the session; retrying would mutate the tail and
 		// schedule a continuation against the session being handed off.
 		if (this.isGeneratingHandoff || this.#handoffTransitionActive) return false;
-		// A reopened session has no live abort lineage. Check the durable hold
-		// before rewriting history or scheduling either kind of interrupted tail.
-		if (this.#goalContinuationHeld()) return false;
+		// A reopened session has no live abort lineage. Check the durable session hold
+		// independently of the current goal's provenance so a fresh user goal cannot
+		// replay a stopped transcript tail.
+		if (this.#goalSessionHeld() || this.#goalContinuationHeld()) return false;
 
 		const messages = this.agent.state.messages;
 		let tailIndex = messages.length - 1;

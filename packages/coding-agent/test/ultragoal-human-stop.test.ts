@@ -130,8 +130,10 @@ async function harness(
 	// Production registers this same terminal-abort seam from the owning SDK host.
 	// The focused test exercises the real AgentSession terminal settlement without a network host.
 	let aborts = 0;
-	const abortHosted = async () => {
+	const abortKeys: string[] = [];
+	const abortHosted = async (key: string) => {
 		aborts++;
+		abortKeys.push(key);
 		const handle = session.activePromptHandle;
 		if (!handle) return { turn: "no_active_turn" };
 		const proof = await session.abortPromptAndWait(handle, {
@@ -219,6 +221,7 @@ async function harness(
 		nextStarted,
 		requests: () => requests,
 		aborts: () => aborts,
+		abortKeys: () => abortKeys,
 		confirmations: () => confirmations,
 		stop: () =>
 			confirmInteractiveGoalStop(
@@ -826,11 +829,12 @@ describe("human-authoritative Ultragoal stop", () => {
 		try {
 			await expect(h.stop()).resolves.toMatchObject({
 				cancelled: true,
-				execution: { reason: "already_cancelled" },
+				execution: { turn: "stopped", ownedWork: "stopped" },
 			});
 			expect(await Bun.file(statePath).json()).toMatchObject({ active: false, current_phase: "cancelled" });
-			expect(h.aborts()).toBe(1);
-			expect(h.session.isStreaming).toBe(true);
+			expect(h.aborts()).toBe(2);
+			await unrelated;
+			expect(h.session.isStreaming).toBe(false);
 		} finally {
 			await h.session.abort();
 			await unrelated;
@@ -955,6 +959,24 @@ describe("human-authoritative Ultragoal stop", () => {
 		await prompt;
 		expect(h.session.isStreaming).toBe(false);
 		expect(h.session.getGoalModeState()).toBeUndefined();
+	});
+
+	test("a no-goal force drop after a durable stop aborts a new active turn with a fresh key", async () => {
+		const h = await harness();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const before = h.aborts();
+		const prompt = h.session.prompt("Explain an unrelated topic");
+		await h.started.promise;
+		expect(h.session.isStreaming).toBe(true);
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect(h.aborts()).toBe(before + 1);
+		const keys = h.abortKeys();
+		expect(keys).toHaveLength(2);
+		expect(new Set(keys).size).toBe(2);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
 	});
 
 	test("force drop of an unfinished Ultragoal permits a fresh ordinary goal in the same session", async () => {
@@ -1112,6 +1134,37 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(await reloaded.retry()).toBe(false);
 			expect(agent.state.messages).toEqual([user]);
 		} finally {
+			await reloaded.dispose();
+		}
+	});
+
+	test("retry preserves a stopped tail after restart even when a fresh user goal is active", async () => {
+		const h = await harness();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		await h.session.goalRuntime.createGoal({ objective: "Fresh ordinary goal" });
+		const user = { role: "user", content: "Continue the fresh objective", timestamp: Date.now() } as const;
+		const aborted = { ...createAssistantMessage("cancelled"), stopReason: "aborted" } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user, aborted] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await Bun.sleep(50);
+			expect(reloaded.getGoalModeState()).toMatchObject({
+				enabled: true,
+				goal: { objective: "Fresh ordinary goal", provenance: { source: "user" } },
+			});
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user, aborted]);
+			agent.replaceMessages([user]);
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await h.session.goalRuntime.dropGoal();
 			await reloaded.dispose();
 		}
 	});
