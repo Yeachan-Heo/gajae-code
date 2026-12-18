@@ -847,6 +847,16 @@ function readAnsiC(src: string, start: number): [string, number] {
 
 const GLOB_CHARS = /[*?[\]\\]/gu;
 
+/** Unquoted text contains a shell pathname-expansion operator; an unmatched `[` is literal. */
+function hasGlobSyntax(text: string): boolean {
+	for (let index = 0; index < text.length; index += 1) {
+		const char = text[index];
+		if (char === "*" || char === "?") return true;
+		if (char === "[" && text.indexOf("]", index + 2) !== -1) return true;
+	}
+	return false;
+}
+
 function literal(text: string): Expansion {
 	return { text, glob: text.replace(GLOB_CHARS, "\\$&"), globbed: false, script: text };
 }
@@ -924,7 +934,10 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			if (part.text.includes("^")) return [unknown()];
 			const variants = expandBraces(part.text);
 			if (variants === undefined) return [unknown()];
-			return variants.map(text => ({ text, glob: text, globbed: /[*?[]/u.test(text), script: text }));
+			return variants.map(text => {
+				const globbed = hasGlobSyntax(text);
+				return { text, glob: globbed ? text : text.replace(GLOB_CHARS, "\\$&"), globbed, script: text };
+			});
 		}
 		case "tilde":
 			if (state.vars.get("HOME")) return lookupVariable("HOME", state);
@@ -949,7 +962,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 						separators.some(({ text: ifs }) => ifs === undefined || [...ifs].some(char => text.includes(char))))
 				)
 					return unknown();
-				return /[*?[]/u.test(text) ? { ...option, glob: text, globbed: true } : option;
+				return hasGlobSyntax(text) ? { ...option, glob: text, globbed: true } : option;
 			});
 		}
 		default:
