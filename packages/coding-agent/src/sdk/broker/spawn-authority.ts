@@ -634,12 +634,22 @@ function sameAuthorityBinding(left: SpawnAuthorityV1, right: SpawnAuthorityV1): 
 	return authorityBinding(left) === authorityBinding(right);
 }
 
+function hasParentOwnershipEvidence(authority: SpawnAuthorityV1, claim: SpawnClaimV2 | undefined): boolean {
+	return (
+		authority.ownerKind === "parent" ||
+		(claim?.parentRootSessionId !== undefined && claim.parentRootSessionId === authority.ownerSessionId)
+	);
+}
+
 function legacyRelationForAuthority(
 	authority: SpawnAuthorityV1,
 	claim: SpawnClaimV2 | undefined,
 	fallbackCwd?: string,
 ): SpawnRelationV1 | undefined {
 	if (authority.relation) return authority.relation;
+	// Ordinary session.spawn authorities can carry the same owner/cwd fields; only
+	// persisted parent ownership evidence may project them as hosted children.
+	if (!hasParentOwnershipEvidence(authority, claim)) return undefined;
 	const cwd = authority.endpointCwd ?? authority.ownerCwd ?? fallbackCwd;
 	if (!cwd || !isPersistedAbsolutePath(cwd)) return undefined;
 	return {
@@ -902,7 +912,11 @@ export class SpawnAuthorityStore {
 		const relations = new Map<string, SpawnRelationV1>();
 		const conflicted = new Set<string>();
 		for (const authority of this.#authorities.values()) {
-			const relation = authority.relation;
+			const relation = legacyRelationForAuthority(
+				authority,
+				this.#latest.get(authority.lifecycleIdentity),
+				undefined,
+			);
 			if (!relation) continue;
 			const prior = relations.get(relation.childSessionId);
 			if (prior !== undefined && prior.relationId !== relation.relationId) {

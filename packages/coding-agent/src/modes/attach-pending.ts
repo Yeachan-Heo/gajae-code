@@ -1,5 +1,5 @@
 import { Input, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@gajae-code/tui";
-import { sanitizeText } from "@gajae-code/utils";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import {
 	type AttachedGateInteraction,
 	type AttachedInteraction,
@@ -12,7 +12,7 @@ import { DynamicBorder } from "./components/dynamic-border";
 import { theme } from "./theme/theme";
 
 function clean(text: string): string {
-	return sanitizeText(text).replace(/[\r\n\t]/g, " ");
+	return sanitizeDisplayLine(text).replace(/\t/g, " ");
 }
 
 function wrap(text: string, width: number): string[] {
@@ -75,6 +75,11 @@ export class AttachPendingComponent {
 	setNotice(text: string): void {
 		this.#notice = text;
 		this.#requestRender();
+	}
+
+	/** True while the selected pending interaction is accepting free-text input. */
+	get acceptsTextInput(): boolean {
+		return this.#answering && this.#inputActive;
 	}
 
 	#syncSelection(): void {
@@ -331,7 +336,7 @@ export class AttachPendingComponent {
 			...new DynamicBorder().render(width),
 		];
 		const footer: string[] = [];
-		if (this.#notice) footer.push(line(theme.fg("warning", ` ${this.#notice}`)));
+		if (this.#notice) footer.push(line(theme.fg("warning", ` ${clean(this.#notice)}`)));
 		const hint = this.#answering
 			? this.#inputActive
 				? "Enter:submit  Esc:back to list"
@@ -386,7 +391,7 @@ export class AttachPendingComponent {
 						truncateToWidth(
 							theme.fg(
 								this.#answering && index === this.#choiceIndex ? "accent" : "text",
-								`${indent}${cursor} ${marker} ${choice}`,
+								`${indent}${cursor} ${marker} ${clean(choice)}`,
 							),
 							width,
 						),
@@ -413,7 +418,7 @@ export class AttachPendingComponent {
 					truncateToWidth(
 						theme.fg(
 							this.#answering && index === this.#choiceIndex ? "accent" : "text",
-							`${indent}${cursor} ${option.name}`,
+							`${indent}${cursor} ${clean(option.name)}`,
 						),
 						width,
 					),
@@ -432,7 +437,7 @@ export class AttachPendingComponent {
 						truncateToWidth(
 							theme.fg(
 								this.#answering && index === this.#choiceIndex ? "accent" : "text",
-								`${indent}${cursor} ${choice.label}${choice.description ? ` — ${clean(choice.description)}` : ""}`,
+								`${indent}${cursor} ${clean(choice.label)}${choice.description ? ` — ${clean(choice.description)}` : ""}`,
 							),
 							width,
 						),

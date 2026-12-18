@@ -17,7 +17,8 @@ import {
 	type GjcLaunchWorktreePlan,
 	inspectLaunchWorktreeOwnership,
 	planLaunchWorktree,
-	removeInterruptedLaunchWorktree,
+	reconcileInterruptedLaunchWorktree,
+	releasePreparedWorktreeBackup,
 } from "../../gjc-runtime/launch-worktree";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
 import { SessionManager } from "../../session/session-manager";
@@ -728,14 +729,19 @@ function worktreePlanFromIntent(intent: SpawnWorktreeIntentV1): GjcLaunchWorktre
 	};
 }
 
-/** Clean up the exact worktree effect an interrupted prepared claim could own. */
-function reconcilePreparedWorktree(claim: SpawnClaimV2): void {
+/**
+ * Clean up the exact worktree effect an interrupted prepared claim could own.
+ * Returns false when cleanup is blocked or the worktree still holds user work;
+ * the prepared claim must stay unresolved in that case.
+ */
+function reconcilePreparedWorktree(claim: SpawnClaimV2): boolean {
 	const intent = claim.worktree;
-	if (!intent) return;
-	removeInterruptedLaunchWorktree(worktreePlanFromIntent(intent), {
+	if (!intent) return true;
+	const result = reconcileInterruptedLaunchWorktree(worktreePlanFromIntent(intent), {
 		existedBefore: intent.existedBefore,
 		branchExistedBefore: intent.branchExistedBefore,
 	});
+	return result === "absent" || result === "removed" || result === "foreign";
 }
 
 function parseSpawnInput(
@@ -3593,6 +3599,31 @@ export class Broker {
 		const provider = this.#spawnSubstrateProvider();
 		let current = claim;
 		let handedOff = false;
+		const settlePreparedRejection = async (response: BrokerResponse): Promise<BrokerResponse> => {
+			if (current.state !== "prepared") return response;
+			let settled = false;
+			try {
+				settled = reconcilePreparedWorktree(current);
+			} catch {
+				settled = false;
+			}
+			if (!settled)
+				return error(
+					"terminal_uncertain",
+					"Parent spawn worktree cleanup could not be verified; the reserved slot remains unresolved.",
+				);
+			try {
+				await store.persistTransition(lifecycleIdentity, {
+					claimId: current.claimId,
+					from: "prepared",
+					to: "closed",
+				});
+				if (current.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree));
+			} catch {
+				return error("terminal_uncertain", "Parent spawn pre-launch rejection could not be durably recorded.");
+			}
+			return response;
+		};
 		// Set the moment a substrate exists. After this point a failure is
 		// ambiguous, never an ordinary pre-effect failure.
 		let launchedProof: SpawnSubstrateProof | undefined;
@@ -3606,9 +3637,11 @@ export class Broker {
 						admission.worktreePlan.worktreePath,
 					);
 					if (occupant)
-						return error(
-							"worktree_in_use",
-							`The requested worktree is already held by session ${occupant}. Choose another worktree name or stop that session.`,
+						return await settlePreparedRejection(
+							error(
+								"worktree_in_use",
+								`The requested worktree is already held by session ${occupant}. Choose another worktree name or stop that session.`,
+							),
 						);
 					try {
 						const prepared = await prepareBrokerLaunchWorktree(admission.worktreePlan, {
@@ -3627,13 +3660,17 @@ export class Broker {
 						};
 					} catch (caught) {
 						if ((caught as { code?: string }).code === "worktree_preparation_timeout")
-							return error(
-								"worktree_preparation_timeout",
-								"Worktree preparation exceeded its deadline before the child was launched.",
+							return await settlePreparedRejection(
+								error(
+									"worktree_preparation_timeout",
+									"Worktree preparation exceeded its deadline before the child was launched.",
+								),
 							);
-						return error(
-							"spawn_failed",
-							`Unable to prepare lifecycle worktree: ${caught instanceof Error ? caught.message : String(caught)}`,
+						return await settlePreparedRejection(
+							error(
+								"spawn_failed",
+								`Unable to prepare lifecycle worktree: ${caught instanceof Error ? caught.message : String(caught)}`,
+							),
 						);
 					}
 					admission.parent?.lease.assertCurrent(admission.parent.connection);
@@ -3720,9 +3757,8 @@ export class Broker {
 								).claim,
 						);
 					} catch (caught) {
-						return error(
-							"spawn_failed",
-							caught instanceof Error ? caught.message : "managed native fence denied",
+						return await settlePreparedRejection(
+							error("spawn_failed", caught instanceof Error ? caught.message : "managed native fence denied"),
 						);
 					}
 				} else {
@@ -3742,6 +3778,8 @@ export class Broker {
 					).claim;
 				}
 				inFlight.phase = current.state;
+				if (current.state === "substrate_starting" && current.worktree)
+					releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree));
 				admission.parent?.lease.assertCurrent(admission.parent.connection);
 				const launched = await provider.launch({
 					childSessionId: prep.childId,
@@ -4341,17 +4379,9 @@ export class Broker {
 		} catch {
 			// Once a substrate exists the outcome is ambiguous even before handoff:
 			if (admission.parent && current.state === "prepared") {
-				try {
-					reconcilePreparedWorktree(current);
-				} catch {
-					// Keep the original pre-launch failure; startup recovery retries cleanup.
-				}
-				await store.persistTransition(lifecycleIdentity, {
-					claimId: current.claimId,
-					from: "prepared",
-					to: "closed",
-				});
-				return error("spawn_failed", "Parent spawn was rejected before launch; its reserved slot was released.");
+				return await settlePreparedRejection(
+					error("spawn_failed", "Parent spawn was rejected before launch; its reserved slot was released."),
+				);
 			}
 			if (admission.parent && !handedOff && store.authority(lifecycleIdentity)) {
 				const closed = await this.#closeSpawnAuthority(lifecycleIdentity);
@@ -4578,12 +4608,13 @@ export class Broker {
 				if (claim.state === "prepared" && claim.parentRootSessionId !== undefined) {
 					// Preparation runs while the claim is still prepared; reconcile its exact
 					// worktree effect before closing the claim as having had no launch.
-					reconcilePreparedWorktree(claim);
+					if (!reconcilePreparedWorktree(claim)) continue;
 					await store.persistTransition(claim.lifecycleIdentity, {
 						claimId: claim.claimId,
 						from: "prepared",
 						to: "closed",
 					});
+					if (claim.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree));
 					continue;
 				}
 				if (claim.state === "substrate_starting") {

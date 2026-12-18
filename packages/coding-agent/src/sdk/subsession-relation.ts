@@ -36,6 +36,10 @@ function opaque(value: unknown, max = 512): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= max;
 }
 
+function identifier(value: unknown, max = 512): value is string {
+	return opaque(value, max) && !/[\x00-\x1f\x7f]/.test(value);
+}
+
 function timestamp(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -102,10 +106,10 @@ export function isSpawnRelationV1(value: unknown): value is SpawnRelationV1 {
 				key === "workspace",
 		) ||
 		relation.version !== SPAWN_RELATION_VERSION ||
-		!opaque(relation.relationId) ||
-		!opaque(relation.parentSessionId) ||
-		!opaque(relation.rootSessionId) ||
-		!opaque(relation.childSessionId) ||
+		!identifier(relation.relationId) ||
+		!identifier(relation.parentSessionId) ||
+		!identifier(relation.rootSessionId) ||
+		!identifier(relation.childSessionId) ||
 		(relation.label !== undefined && !opaque(relation.label, 256)) ||
 		(relation.spawningToolCallId !== undefined && !opaque(relation.spawningToolCallId, 256)) ||
 		!timestamp(relation.createdAt) ||

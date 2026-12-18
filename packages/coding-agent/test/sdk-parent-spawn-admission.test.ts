@@ -1898,6 +1898,32 @@ describe("connection-owned parent spawn admission", () => {
 		});
 	}
 
+	it("releases durable child capacity after failed model-triggered worktree preparation", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		setEnsureLaunchWorktreeForTest(undefined, async () => {
+			throw new Error("worktree_path_conflict:test");
+		});
+		try {
+			for (let index = 0; index < HOSTED_CHILDREN_PER_ROOT; index += 1) {
+				await expect(
+					f.owner.global(
+						"subsession.spawn",
+						{ task: `failed worktree ${index}`, cwd: f.cwd, worktree: { name: `failed-${index}` } },
+						{ idempotencyKey: `worktree-failed-${index}` },
+					),
+				).rejects.toMatchObject({ code: "spawn_failed" });
+			}
+			const store = await f.store();
+			expect(store.claims()).toHaveLength(HOSTED_CHILDREN_PER_ROOT);
+			expect(store.claims().every(claim => claim.state === "closed")).toBe(true);
+			expect(await f.spawn("after-failed-worktree-preparations")).toMatchObject({ ok: true });
+			expect(f.counts.launches).toBe(1);
+		} finally {
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"does not run a configured post-checkout hook during model-triggered worktree preparation",
 		async () => {

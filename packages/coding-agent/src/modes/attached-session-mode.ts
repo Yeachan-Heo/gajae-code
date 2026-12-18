@@ -1,5 +1,5 @@
 import { type Component, type KeyId, matchesKey, ProcessTerminal, TUI } from "@gajae-code/tui";
-import { sanitizeText } from "@gajae-code/utils";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import { type AttachedSession, describeAttachedError } from "../sdk/attached-session";
 import { AttachPendingComponent } from "./attach-pending";
 import { SessionHub } from "./components/session-hub";
@@ -12,7 +12,7 @@ const ATTACH_HUB_TABS = ["Sessions"] as const;
 const ATTACH_OBSERVE_KEYS: KeyId[] = ["ctrl+s"];
 
 function clean(text: string): string {
-	return sanitizeText(text).replace(/[\r\n\t]/g, " ");
+	return sanitizeDisplayLine(text).replace(/\t/g, " ");
 }
 
 function connectionLabel(state: AttachedSession["connectionState"]): string {
@@ -154,17 +154,19 @@ export class AttachTerminalComponent implements Component {
 			return;
 		}
 		if (this.#pending) {
-			if (data === "c" && !matchesKey(data, "ctrl+c")) {
-				this.#attached.setControlMode(!this.#attached.controlMode);
-				this.#pending.setNotice(
-					this.#attached.controlMode ? "Control mode enabled." : "Read-only attach · controls disabled.",
-				);
-				this.#requestRender();
-				return;
-			}
-			if (data === "p") {
-				this.#closePending();
-				return;
+			if (!this.#pending.acceptsTextInput) {
+				if (data === "c" && !matchesKey(data, "ctrl+c")) {
+					this.#attached.setControlMode(!this.#attached.controlMode);
+					this.#pending.setNotice(
+						this.#attached.controlMode ? "Control mode enabled." : "Read-only attach · controls disabled.",
+					);
+					this.#requestRender();
+					return;
+				}
+				if (data === "p") {
+					this.#closePending();
+					return;
+				}
 			}
 			this.#pending.handleInput(data);
 			return;
