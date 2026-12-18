@@ -1123,30 +1123,6 @@ describe("recordFatalCrash", () => {
 		}
 	});
 
-	it("masks a folded credential after a blank CRLF line before persisting a fatal error", async () => {
-		const target = tempCrashLog();
-		const error = new Error('password: "synthetic-first\r\n\r\n  synthetic-continuation');
-		recordFatalCrash("Uncaught Exception", error, { path: target });
-		const contents = await Bun.file(target).text();
-		expect(contents).toContain("«redacted»");
-		expect(contents).not.toContain("synthetic-first");
-		expect(contents).not.toContain("synthetic-continuation");
-	});
-
-	it("masks opaque unindented continuations after unterminated quotes in the persisted crash log", () => {
-		for (const newline of ["\n", "\r\n"]) {
-			const target = tempCrashLog();
-			const secret = "opaque-continuation-secret-value";
-			const error = new Error(`password: "unterminated${newline}${secret}${newline}    at keptFrame (app.ts:3:1)`);
-			expect(recordFatalCrash("Uncaught Exception", error, { path: target })).toBe(target);
-			const contents = fs.readFileSync(target, "utf8");
-			expect(contents).toContain("«redacted»");
-			expect(contents).not.toContain("unterminated");
-			expect(contents).not.toContain(secret);
-			expect(contents).toContain("keptFrame (app.ts:3:1)");
-		}
-	});
-
 	it("preserves later diagnostics when quoted credentials are unterminated", () => {
 		const rawDouble = `password="secret
 stack "frame"

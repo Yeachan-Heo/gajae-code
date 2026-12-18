@@ -337,8 +337,6 @@ Can:
 - cancel compaction (`{ cancel: true }`)
 - provide full custom compaction payload (`{ compaction: CompactionResult }`)
 
-A full custom payload skips the built-in summary request, so a manual compaction that uses it is not refused when the active model is no longer available after a provider configuration change; it still waits for a provider setup save that is reloading. The built-in summary is admitted like a prompt, and its cut is prepared for the admitted model's context window.
-
 ### `session.compacting`
 
 Prompt/context customization hook for default compaction.

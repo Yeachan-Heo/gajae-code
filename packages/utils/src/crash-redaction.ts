@@ -32,7 +32,6 @@ const AUTHORIZATION_HEADER_PREFIX = String.raw`(?<![A-Za-z0-9_-])((?:\\*["'\x60]
 const CREDENTIAL_COMPOUND_FIELD_PREFIX =
 	"(?:api|account|access|refresh|id|session|client|aws|secret|private|encryption|signing|key)";
 const CREDENTIAL_VALUE_QUOTED_BOUNDARY = String.raw`(?=$|[\s,;}):.\]]|/?>)`;
-const CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN = new RegExp(`^${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`);
 const CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN = String.raw`[^\s,;}\]]*`;
 const CREDENTIAL_AUTHORIZATION_VALUE_PATTERN = new RegExp(
 	String.raw`${AUTHORIZATION_HEADER_PREFIX}(?!\s*(?:["'«\x60]|\\+["'\x60]))(?:(?!\\+n|\\+r\\+n)[^\r\n])+`,
@@ -372,9 +371,8 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && redacted.includes("\n")) {
-		redacted = redactMultilineQuotedCredentials(redacted, rules);
-		if (hasColon) redacted = redactFoldedHeaders(redacted, rules);
+	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
+		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
@@ -574,59 +572,6 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
-const MULTILINE_QUOTED_ASSIGNMENT_BOUNDARY_PATTERN =
-	/^[+-]?(?:[A-Za-z_][A-Za-z0-9_.-]*|"[A-Za-z_][A-Za-z0-9_.-]*"|'[A-Za-z_][A-Za-z0-9_.-]*')\s*[=:]\s*\S/;
-const MULTILINE_QUOTED_STACK_FRAME_PATTERN = /^[+-]?\s*at\s+/;
-const MULTILINE_QUOTED_STACK_QUOTED_FRAME_PATTERN = /^[+-]?[A-Za-z][A-Za-z0-9_.-]*\s+["'`][^"'`\r\n]*["'`]\s*$/;
-
-/** Whether a continuation line is a recognized subsequent diagnostic boundary. */
-function isMultilineQuotedContinuationBoundary(line: string): boolean {
-	return (
-		MULTILINE_QUOTED_ASSIGNMENT_BOUNDARY_PATTERN.test(line) ||
-		MULTILINE_QUOTED_STACK_FRAME_PATTERN.test(line) ||
-		MULTILINE_QUOTED_STACK_QUOTED_FRAME_PATTERN.test(line)
-	);
-}
-
-/**
- * Find where a quoted credential value ends. A closed quote followed by a value
- * boundary ends the value; otherwise every continuation line is treated as part
- * of the ambiguous value until a recognized diagnostic boundary, including
- * opaque unindented lines after an unterminated quote.
- */
-function findMultilineQuotedValueEnd(text: string, start: number, quote: string): number {
-	let diagnosticStart: number | undefined;
-	for (let index = start; index < text.length; index++) {
-		if (text[index] === "\\") {
-			index++;
-			continue;
-		}
-		if (text[index] === quote) {
-			// A closed value can itself contain assignment-shaped lines. Only use
-			// the diagnostic boundary when the quote belongs to the next field.
-			if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1))) return index;
-			if (diagnosticStart !== undefined) return diagnosticStart;
-		}
-		if (text[index] !== "\n" || diagnosticStart !== undefined) continue;
-		const next = text.indexOf("\n", index + 1);
-		if (isMultilineQuotedContinuationBoundary(text.slice(index + 1, next < 0 ? text.length : next))) {
-			diagnosticStart = text[index - 1] === "\r" ? index - 1 : index;
-		}
-	}
-	return diagnosticStart ?? text.length;
-}
-
-/** Mask each logical line of an ambiguous multiline value, preserving LF/CRLF endings. */
-function redactMultilineQuotedValueLines(value: string): string {
-	const lines = value.split("\n");
-	let output = "";
-	for (let index = 0; index < lines.length; index++) {
-		if (index > 0) output += "\n";
-		output += lines[index]!.endsWith("\r") ? "«redacted»\r" : "«redacted»";
-	}
-	return output;
-}
-
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
@@ -635,11 +580,23 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 		let copied = 0;
 		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 			const start = pattern.lastIndex;
-			const quote = match[2]!;
-			const end = findMultilineQuotedValueEnd(text, start, quote);
+			const quote = match[2];
+			let end = start;
+			for (; end < text.length; end++) {
+				if (text[end] === "\\") {
+					end++;
+					continue;
+				}
+				if (text[end] === quote) break;
+			}
 			const value = text.slice(start, end);
 			if (value.includes("\n")) {
-				output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
+				output +=
+					text.slice(copied, start) +
+					value
+						.split("\n")
+						.map(() => "«redacted»")
+						.join("\n");
 				copied = end;
 			}
 			pattern.lastIndex = Math.min(end + 1, text.length);

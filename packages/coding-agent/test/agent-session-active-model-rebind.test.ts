@@ -349,6 +349,100 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(requests).toHaveLength(1);
 	});
 
+	it("refreshes discovery online and rebinds to the row it publishes when a replaced row lacks evidence", async () => {
+		const refreshedEndpoint = "http://127.0.0.1:18003/v1";
+		const { session, registry, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		const refreshes: Array<[string, string | undefined, string | undefined]> = [];
+		registry.hasCurrentModelEvidence = async model => model.baseUrl === refreshedEndpoint;
+		registry.refreshProvider = async (providerId, strategy, scope) => {
+			refreshes.push([providerId, strategy, scope]);
+			await reconfigure([{ id: provider, baseUrl: refreshedEndpoint }]);
+		};
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(refreshes).toEqual([[provider, "online", session.credentialSessionId]]);
+		expect(requests.map(model => model.baseUrl)).toEqual([refreshedEndpoint]);
+		expect(session.model?.baseUrl).toBe(refreshedEndpoint);
+	});
+
+	it("refuses without a request when online discovery fails to prove a replaced row current", async () => {
+		const { session, registry, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		registry.hasCurrentModelEvidence = async () => false;
+		registry.refreshProvider = async () => {
+			throw new Error("discovery unavailable");
+		};
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+
+		expect(requests).toEqual([]);
+	});
+
+	it("refuses a branch summary after its active model is removed, without a request", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		const rootId = session.sessionManager.appendMessage({
+			role: "user",
+			content: "root",
+			timestamp: Date.now() - 2,
+		});
+		session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+		const entriesBefore = session.sessionManager.getEntries().length;
+		const leafBefore = session.sessionManager.getLeafId();
+
+		await expect(session.navigateTree(rootId, { summarize: true })).rejects.toThrow(unavailableMessage);
+
+		expect(requests).toEqual([]);
+		expect(session.sessionManager.getEntries()).toHaveLength(entriesBefore);
+		expect(session.sessionManager.getLeafId()).toBe(leafBefore);
+	});
+
+	it("leaves an in-flight prompt running when a branch summary is refused at admission", async () => {
+		const gate = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			stream: (model, request, context, streamOptions) => {
+				if (request !== 1) return undefined;
+				const mock = createMockModel({
+					responses: [
+						async () => {
+							started.resolve();
+							await gate.promise;
+							return { content: ["finished"] };
+						},
+					],
+				});
+				return mock.stream(model, context, streamOptions);
+			},
+		});
+		const rootId = session.sessionManager.appendMessage({
+			role: "user",
+			content: "root",
+			timestamp: Date.now() - 3,
+		});
+		session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 2 });
+		const prompting = session.prompt("running");
+		await started.promise;
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		await expect(session.navigateTree(rootId, { summarize: true })).rejects.toThrow(unavailableMessage);
+		expect(session.isStreaming).toBe(true);
+
+		gate.resolve();
+		await prompting;
+		await session.waitForIdle();
+
+		expect(requests.map(model => model.baseUrl)).toEqual([endpointA]);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: "finished" }],
+		});
+	});
+
 	describe("at admission against the settled catalog (SDK session, loopback endpoints)", () => {
 		const servers: { stop(force?: boolean): void }[] = [];
 		afterEach(() => {

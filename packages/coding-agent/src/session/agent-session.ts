@@ -27047,6 +27047,9 @@ export class AgentSession {
 					row = undefined;
 			} catch {
 				throwIfCancelled();
+				// Discovery or credential failure cannot prove this replaced row current: refuse it as an
+				// unproven endpoint or lost credential, not through the fallbackResolves path that lets a
+				// user-turn default chain reselect a listed row.
 				row = undefined;
 			}
 			throwIfCancelled();
@@ -39011,15 +39014,10 @@ export class AgentSession {
 				}
 			}
 
-			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
-			this.#disconnectFromAgent();
-			await this.#settleActivePromptForHistoryTransition();
-
-			// Run default summarizer if needed
-			let summaryText: string | undefined;
-			let summaryDetails: unknown;
-			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
-				// A branch summary is a new request on the active model: admitted like a prompt.
+			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
+			if (needsBuiltInSummary) {
+				// A branch summary is a new request on the active model: admitted before any teardown,
+				// so a refusal leaves an in-flight prompt untouched, and like a prompt otherwise.
 				const summarySignal = this.#branchSummaryAbortController.signal;
 				try {
 					await this.#revalidateActiveModelBinding(summarySignal);
@@ -39027,6 +39025,16 @@ export class AgentSession {
 					if (summarySignal.aborted) return { cancelled: true, aborted: true };
 					throw error;
 				}
+			}
+
+			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
+			this.#disconnectFromAgent();
+			await this.#settleActivePromptForHistoryTransition();
+
+			// Run default summarizer if needed
+			let summaryText: string | undefined;
+			let summaryDetails: unknown;
+			if (needsBuiltInSummary) {
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
 				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
