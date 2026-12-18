@@ -4566,6 +4566,11 @@ async function runLoopBody(
 	let lastAttemptAcceptedFinalAssistantMessage = false;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	// A persisted tool-result tail resumes at the same boundary as a live tool
+	// step. Give steering the same precedence as in the in-run poll below.
+	if (!pendingMessages.length && currentContext.messages.at(-1)?.role === "toolResult" && !loopSignal.aborted) {
+		pendingMessages = config.getStepBoundaryMessages?.() ?? [];
+	}
 	let harmonyRetryAttempt = 0;
 	// Whether at least one assistant response has been produced in THIS run. The
 	// mid-run maintenance checkpoint only fires between tool iterations (after a
