@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
-import type { AssistantMessage, Model, Tool, ToolCall } from "../src/types";
+import type { AssistantMessage, AssistantMessageEvent, Model, Tool, ToolCall } from "../src/types";
+import { repairIntentPseudoToolCallList } from "../src/utils/intent-pseudo-call";
 
 const originalFetch = global.fetch;
 afterEach(() => {
@@ -64,10 +65,12 @@ const tools: Tool[] = [
 
 async function response(
 	deltas: Delta[],
-	options: { tools?: Tool[]; apiKey?: string; provider?: string } = {},
+	options: { tools?: Tool[]; apiKey?: string; provider?: string; finishReason?: string } = {},
 	observeToolEnd?: (name: string, index: number) => void,
+	observeEvent?: (event: AssistantMessageEvent) => void,
 ): Promise<AssistantMessage> {
 	const targetModel = options.provider ? { ...model, provider: options.provider } : model;
+	const finishReason = options.finishReason ?? (deltas.some(d => d.tool_calls) ? "tool_calls" : "stop");
 	const events = [...deltas, {}].map((delta, index) => ({
 		id: "chatcmpl-intent",
 		object: "chat.completion.chunk",
@@ -77,7 +80,7 @@ async function response(
 			{
 				index: 0,
 				delta,
-				finish_reason: index === deltas.length ? (deltas.some(d => d.tool_calls) ? "tool_calls" : "stop") : null,
+				finish_reason: index === deltas.length ? finishReason : null,
 			},
 		],
 	}));
@@ -91,9 +94,10 @@ async function response(
 		{ messages: [{ role: "user", content: "continue", timestamp: 0 }], tools: options.tools ?? tools },
 		{ apiKey: options.apiKey ?? "test" },
 	);
-	if (observeToolEnd) {
+	if (observeToolEnd || observeEvent) {
 		for await (const event of stream) {
-			if (event.type === "toolcall_end") observeToolEnd(event.toolCall.name, event.contentIndex);
+			observeEvent?.(event);
+			if (observeToolEnd && event.type === "toolcall_end") observeToolEnd(event.toolCall.name, event.contentIndex);
 		}
 	}
 	return stream.result();
@@ -260,5 +264,92 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		expect(calls(result)).toHaveLength(1);
 		expect(calls(result)[0].name).toBe("job");
 		expect(calls(result)[0].arguments).toEqual({ _i: "Check job", action: "poll", id: "bg_58" });
+	});
+
+	it("emits no tool-call events for an intent-only _i call dropped by repair", async () => {
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_intent_only",
+							function: { name: "_i", arguments: '{"_i":"Thinking about the next step"}' },
+						},
+					],
+				},
+			],
+			{},
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(0);
+		expect(events.filter(event => event.type.startsWith("toolcall_"))).toEqual([]);
+	});
+
+	it("emits only retained tool-call events with final content indices after repair", async () => {
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_real",
+							function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+						},
+						{
+							index: 1,
+							id: "call_intent",
+							function: { name: "_i", arguments: '{"_i":"Polling background job"}' },
+						},
+					],
+				},
+			],
+			{},
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		const toolEvents = events.filter(event => event.type.startsWith("toolcall_"));
+		expect(toolEvents.map(event => event.type)).toEqual(["toolcall_start", "toolcall_delta", "toolcall_end"]);
+		expect(toolEvents.every(event => event.contentIndex === 0)).toBe(true);
+	});
+
+	it("preserves incomplete-argument provenance when merging a truncated pseudo-call", async () => {
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_real",
+							function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+						},
+						{
+							index: 1,
+							id: "call_intent",
+							function: { name: "_i", arguments: '{"_i":"Polling background job' },
+						},
+					],
+				},
+			],
+			{ finishReason: "length" },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].incompleteArguments).toBe(true);
+		expect(calls(result)[0].incompleteArgumentsReason).toBe("truncated");
+	});
+
+	it("preserves an exact configured functions.* tool identity", () => {
+		const repaired = repairIntentPseudoToolCallList([{ name: "functions.echo", arguments: { value: "x" } }], [], {
+			offeredNames: new Set(["functions.echo", "echo"]),
+		});
+		expect(repaired.calls[0].name).toBe("functions.echo");
 	});
 });

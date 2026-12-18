@@ -980,6 +980,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			let deferredBlockEvents: Array<{ event: BlockEvent; block: AssistantMessage["content"][number] }> | undefined;
 			const publishBlockEvent = (event: BlockEvent): void => {
 				const block = output.content[event.contentIndex];
+				// Tool-call events are buffered until end-of-stream repair decides each
+				// call's disposition, so dropped pseudo-calls never leak phantom events
+				// and retained calls carry their final content index.
+				if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
+					deferredBlockEvents ??= [];
+				}
 				if (deferredBlockEvents && block) deferredBlockEvents.push({ event, block });
 				else stream.push(event);
 			};
@@ -1731,7 +1737,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 							: {};
 					return {
 						entry,
-						call: { name: entry.call.name, arguments: args },
+						call: {
+							name: entry.call.name,
+							arguments: args,
+							incompleteArguments: entry.call.incomplete,
+							incompleteArgumentsReason: entry.call.incomplete ? ("malformed" as const) : undefined,
+						},
 					};
 				});
 				const repairedRecovered = repairIntentPseudoToolCallList(
@@ -1747,6 +1758,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 							...entry.call,
 							name: call.name,
 							arguments: JSON.stringify(call.arguments),
+							...(call.incompleteArguments ? { incomplete: true } : {}),
 						} satisfies HealedToolCall,
 						structuredBefore: entry.structuredBefore,
 					}))

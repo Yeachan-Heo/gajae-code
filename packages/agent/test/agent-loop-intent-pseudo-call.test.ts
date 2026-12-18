@@ -8,6 +8,9 @@ import { createUserMessage, identityConverter } from "./helpers";
 type EchoSchema = z.ZodObject<{ value: z.ZodString }>;
 type EchoTool = AgentTool<EchoSchema, { value: string }>;
 
+type InputSchema = z.ZodObject<{ input: z.ZodString }>;
+type InputTool = AgentTool<InputSchema, { input: string }>;
+
 function makeEchoTool(executions: string[]): EchoTool {
 	return {
 		name: "echo",
@@ -17,6 +20,32 @@ function makeEchoTool(executions: string[]): EchoTool {
 		async execute(_toolCallId, params) {
 			executions.push(params.value);
 			return { content: [{ type: "text", text: `echoed: ${params.value}` }], details: { value: params.value } };
+		},
+	};
+}
+
+function makeLabelledEchoTool(name: string, executions: string[]): EchoTool {
+	return {
+		name,
+		label: name,
+		description: `Run ${name}`,
+		parameters: z.object({ value: z.string() }),
+		async execute(_toolCallId, params) {
+			executions.push(name);
+			return { content: [{ type: "text", text: `${name}: ${params.value}` }], details: { value: params.value } };
+		},
+	};
+}
+
+function makeInputTool(name: string, executions: string[]): InputTool {
+	return {
+		name,
+		label: name,
+		description: `Run ${name}`,
+		parameters: z.object({ input: z.string() }),
+		async execute(_toolCallId, params) {
+			executions.push(`${name}:${params.input}`);
+			return { content: [{ type: "text", text: params.input }], details: { input: params.input } };
 		},
 	};
 }
@@ -88,5 +117,79 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 		expect(results[0].isError).toBe(true);
 		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
 		expect(results[0].text).not.toContain("Tool _i not found");
+	});
+
+	it("preserves an exact configured functions.* tool identity instead of rewriting it to another tool", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeLabelledEchoTool("echo", executions), makeLabelledEchoTool("functions.echo", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-prefixed",
+							name: "functions.echo",
+							arguments: { value: "hello" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter };
+		const stream = agentLoop([createUserMessage("do the thing")], context, config, undefined, mock.stream);
+		await Array.fromAsync(stream);
+
+		expect(executions).toEqual(["functions.echo"]);
+	});
+
+	it("recovers the detected Harmony call after pseudo-call repair shifts content indices", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeInputTool("edit", executions), makeInputTool("eval", executions)],
+		};
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-intent",
+							name: "_i",
+							arguments: { _i: "Edit the file" },
+						},
+						{
+							type: "toolCall",
+							id: "tc-edit",
+							name: "edit",
+							arguments: {
+								input: '@src/a.ts\nanalysis to=functions.edit code {\n  "path": "src/a.ts"\n}',
+							},
+						},
+						{
+							type: "toolCall",
+							id: "tc-eval",
+							name: "eval",
+							arguments: { input: "1 + 1" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter };
+		const stream = agentLoop([createUserMessage("do the thing")], context, config, undefined, mock.stream);
+		await Array.fromAsync(stream);
+
+		expect(executions).toHaveLength(1);
+		expect(executions[0].startsWith("edit:")).toBe(true);
 	});
 });

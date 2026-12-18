@@ -13,6 +13,8 @@ const TOOL_NAMESPACE_PREFIX = "functions.";
 export interface ToolCallLike {
 	name: string;
 	arguments: Record<string, unknown>;
+	incompleteArguments?: boolean;
+	incompleteArgumentsReason?: "truncated" | "malformed" | "conflicting" | "ambiguous";
 }
 
 export interface IntentPseudoCallRepairOptions {
@@ -146,16 +148,30 @@ function normalizeCallNameForRepair(
 	const stripped = stripToolNamespace(original);
 	if (stripped === original) return false;
 	if (stripped.length === 0) return false;
-	// Strip the namespace for `_i` unconditionally, and for any real tool when it
-	// is offered (or the namespaced form itself is not).
-	if (stripped === intentField || !offeredNames || offeredNames.has(stripped) || !offeredNames.has(original)) {
+	// `_i` is always the intent parameter pseudo-call, even when namespaced.
+	if (stripped === intentField) {
 		call.name = stripped;
 		return true;
 	}
-	return false;
+	// Never rewrite an exact configured identity. A `functions.<name>` tool is a
+	// valid tool name of its own, and dispatch matches exact names.
+	if (offeredNames?.has(original)) return false;
+	// Without an offered-name set there is no safe way to know whether stripping
+	// the namespace would retarget the call; leave the exact name alone.
+	if (!offeredNames?.has(stripped)) return false;
+	call.name = stripped;
+	return true;
 }
 
 function mergePseudoIntoReal(pseudo: ToolCallLike, real: ToolCallLike, intentField: string): void {
+	// The source call's truncation provenance must survive onto the call that
+	// inherits its parsed arguments; schema validation cannot reconstruct it.
+	if (pseudo.incompleteArguments) {
+		real.incompleteArguments = true;
+		if (!real.incompleteArgumentsReason) {
+			real.incompleteArgumentsReason = pseudo.incompleteArgumentsReason;
+		}
+	}
 	const source = asRecord(pseudo.arguments);
 	const target = asRecord(real.arguments);
 	if (!source || !target) return;

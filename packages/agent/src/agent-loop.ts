@@ -4830,11 +4830,22 @@ async function runLoopBody(
 						: { value: getLogicalTurnToolChoice() },
 					attemptTransaction,
 				);
-				const detection = detectHarmonyLeakInAssistantMessage(message);
 				// Repair `_i` pseudo-calls from any provider before dispatch. Provider
 				// adapters repair their own streamed calls, but custom/alternate
-				// providers can still hand the loop a standalone intent call.
-				repairAssistantMessageIntentPseudoToolCalls(message, currentContext.tools);
+				// providers can still hand the loop a standalone intent call. Pass the
+				// offered names so an exact `functions.<name>` tool identity is never
+				// rewritten to a different configured tool.
+				const offeredNames = currentContext.tools
+					? new Set(currentContext.tools.map(tool => tool.name))
+					: undefined;
+				repairAssistantMessageIntentPseudoToolCalls(
+					message,
+					currentContext.tools,
+					offeredNames ? { offeredNames } : {},
+				);
+				// Detect Harmony leaks after repair so content indices reflect the
+				// message that recovery and dispatch will actually use.
+				const detection = detectHarmonyLeakInAssistantMessage(message);
 				if (detection && shouldMitigateHarmonyLeak(config.model, detection)) {
 					const rec = recoverHarmonyToolCall(message, detection);
 					const removed = rec ? rec.removed : extractHarmonyRemoved(message, detection);
