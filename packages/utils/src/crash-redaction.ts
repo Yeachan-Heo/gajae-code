@@ -572,6 +572,12 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
+function isQuotedValueBoundary(text: string, index: number): boolean {
+	const next = text[index];
+	if (next === undefined || /[\s,;)}:.\]]/.test(next)) return true;
+	return next === ">" || (next === "/" && text[index + 1] === ">");
+}
+
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
@@ -582,15 +588,19 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const start = pattern.lastIndex;
 			const quote = match[2];
 			let end = start;
+			let closed = false;
 			for (; end < text.length; end++) {
 				if (text[end] === "\\") {
 					end++;
 					continue;
 				}
-				if (text[end] === quote) break;
+				if (text[end] === quote) {
+					if (isQuotedValueBoundary(text, end + 1)) closed = true;
+					break;
+				}
 			}
 			const value = text.slice(start, end);
-			if (value.includes("\n")) {
+			if (closed && value.includes("\n")) {
 				output +=
 					text.slice(copied, start) +
 					value
