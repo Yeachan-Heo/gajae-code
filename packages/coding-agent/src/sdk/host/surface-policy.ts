@@ -71,6 +71,7 @@ const CONTROL_BINDINGS: Readonly<Record<string, string | undefined>> = {
 	"bash.background": "sdkControl",
 	"btw.ask": "sdkControl",
 	"model.role.set": "sdkControl",
+	"model.defaults.write": "sdkControl",
 	"model.select": "sdkControl",
 	"model.profile.select": "sdkControl",
 	"config.write": "sdkControl",

@@ -428,7 +428,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Returning true ends the current loop with `agent_end.stopReason === "paused"`
 	 * without aborting any in-flight model or tool work.
 	 */
-	shouldPause?: () => boolean;
+	shouldPause?: () => boolean | "awaited_jobs";
+	/** Optional host-owned wait. Returned messages resume this run; undefined keeps the ordinary pause. */
+	holdAwaitedJobs?: (signal: AbortSignal) => Promise<AgentMessage[] | undefined>;
 	/**
 	 * Hook fired right before the loop would exit.
 	 *
@@ -524,6 +526,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Callers may abort synchronously to stop consuming buffered provider events.
 	 */
 	onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void;
+	/**
+	 * Reports whether `onAssistantMessageEvent` currently forwards to a consumer. Hosts that keep a
+	 * run-scoped dispatcher so an interceptor installed mid-run still sees later events use it to let
+	 * the loop skip consumer snapshots while nothing is installed. Omitted means the callback is a consumer.
+	 */
+	isAssistantMessageEventConsumerActive?: () => boolean;
 	/** Observe unmanaged provisional assistant deltas before public publication. Return false to reject the turn. */
 	onProvisionalAssistantMessageEvent?: (
 		message: AssistantMessage,
@@ -881,6 +889,8 @@ export type AgentEvent =
 			messages: AgentMessage[];
 			/** Indicates whether the loop ended normally, suspended, cancelled, or entered maintenance. */
 			stopReason?: "completed" | "paused" | "cancelled" | "maintenance";
+			/** Runtime dependency suspension, distinct from a manually paused child. */
+			pauseReason?: "awaited_jobs";
 			/** Present iff `stopReason === "maintenance"`; the maintenance outcome. */
 			maintenanceOutcome?: MidRunMaintenanceOutcome;
 			/**

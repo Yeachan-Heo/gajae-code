@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ClientCapabilities } from "@agentclientprotocol/sdk";
+import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import { acpProviderRegistrations } from "../src/modes/acp/acp-agent";
 
 function fsDefinitions(capabilities: ClientCapabilities | undefined): string[] {

@@ -412,52 +412,55 @@ test.serial("preserves follow-up delivery options when an inline skill reroutes 
 	expect(resetFallbackBudget).toHaveBeenCalled();
 });
 
-test.serial("enforces plan-mode decisions after an inline skill turn", async () => {
-	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-	authStorage.setRuntimeApiKey("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-	const askTool = makeTool("ask");
-	const resolveTool = makeTool("resolve");
-	const mock = createMockModel({
-		responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
-	});
-	const agent = new Agent({
-		getApiKey: () => "test-key",
-		initialState: { model, systemPrompt: ["Test"], tools: [askTool, resolveTool], messages: [] },
-		streamFn: mock.stream,
-	});
-	session = new AgentSession({
-		agent,
-		sessionManager: createLifecycleIndependentSessionManager(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry,
-		toolRegistry: new Map([
-			[askTool.name, askTool],
-			[resolveTool.name, resolveTool],
-		]),
-		skills: [
-			{
-				name: "fixture-skill",
-				description: "Fixture skill",
-				filePath: "/tmp/fixture-skill/SKILL.md",
-				baseDir: "/tmp/fixture-skill",
-				source: "test",
-				content: "Fixture skill body",
-			},
-		],
-	});
-	session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
-	const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
-	const prompt = vi.spyOn(session, "prompt");
-	await session.prompt("Review /skill:fixture-skill and choose the next step");
+test.serial.each([undefined, "followUp"] as const)(
+	"enforces plan-mode decisions after an idle inline skill turn (%p)",
+	async streamingBehavior => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		const askTool = makeTool("ask");
+		const resolveTool = makeTool("resolve");
+		const mock = createMockModel({
+			responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [askTool, resolveTool], messages: [] },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: createLifecycleIndependentSessionManager(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map([
+				[askTool.name, askTool],
+				[resolveTool.name, resolveTool],
+			]),
+			skills: [
+				{
+					name: "fixture-skill",
+					description: "Fixture skill",
+					filePath: "/tmp/fixture-skill/SKILL.md",
+					baseDir: "/tmp/fixture-skill",
+					source: "test",
+					content: "Fixture skill body",
+				},
+			],
+		});
+		session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
+		const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
+		const prompt = vi.spyOn(session, "prompt");
+		await session.prompt("Review /skill:fixture-skill and choose the next step", { streamingBehavior });
 
-	expect(resetFallbackBudget).toHaveBeenCalled();
-	expect(prompt).toHaveBeenCalledTimes(2);
-	expect(prompt.mock.calls[1]?.[0]).toContain("ask");
-	expect(prompt.mock.calls[1]?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
-});
+		expect(resetFallbackBudget).toHaveBeenCalled();
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(prompt.mock.calls[1]?.[0]).toContain("ask");
+		expect(prompt.mock.calls[1]?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
+	},
+);
 
 test.serial("retains the eager-todo prelude for an idle inline skill prompt", async () => {
 	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-eager-todo-"));
@@ -1032,10 +1035,11 @@ test.serial(
 	},
 );
 
-for (const cancel of [false, true]) {
+for (const scenario of ["before streaming", "during streaming", "cancelled"] as const) {
 	test.serial(
-		`inline skill preparation survives predecessor admission but respects cancellation: ${cancel}`,
+		`inline skill follow-up survives predecessor admission unless explicitly cancelled: ${scenario}`,
 		async () => {
+			const cancel = scenario === "cancelled";
 			tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-contention-"));
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 			authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
@@ -1094,8 +1098,12 @@ for (const cancel of [false, true]) {
 			);
 			try {
 				await loadEntered.promise;
-				refreshRelease.resolve();
-				await turnEntered.promise;
+				if (scenario === "before streaming") {
+					expect(session.isStreaming).toBe(false);
+				} else {
+					refreshRelease.resolve();
+					await turnEntered.promise;
+				}
 				if (cancel) session.cancelPendingPreflightForTerminalAbort();
 				loadRelease.resolve();
 				if (cancel) {
@@ -1136,10 +1144,11 @@ test.serial("refusing a busy skill leaves no pending display", async () => {
 	}
 });
 
-for (const externalSignal of [true, false]) {
+for (const scenario of ["external", "terminal", "terminal before streaming"]) {
 	test.serial(
-		`cancellation during an earlier reservation rejects the queued skill without acceptance (external=${externalSignal})`,
+		`cancellation during an earlier reservation rejects the queued skill without acceptance: ${scenario}`,
 		async () => {
+			const externalSignal = scenario === "external";
 			const active = await startActiveTurnWithFixtureSkill({ planMode: false });
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
@@ -1159,6 +1168,13 @@ for (const externalSignal of [true, false]) {
 				(error: unknown) => error,
 			);
 			await entered.promise;
+			if (scenario === "terminal before streaming") {
+				// Keep the real reservation held while presenting the pre-stream admission state.
+				Object.defineProperties(active.session, {
+					isStreaming: { configurable: true, value: false },
+					hasPromptAdmission: { configurable: true, value: true },
+				});
+			}
 			const dispatchEntered = Promise.withResolvers<void>();
 			const original = active.session.promptCustomMessage.bind(active.session);
 			vi.spyOn(active.session, "promptCustomMessage").mockImplementation(async (...args) => {
@@ -1179,13 +1195,17 @@ for (const externalSignal of [true, false]) {
 				await dispatchEntered.promise;
 				if (externalSignal) controller.abort();
 				else active.session.cancelPendingPreflightForTerminalAbort();
+				expect(await Promise.race([outcome, Bun.sleep(1000)])).toMatchObject({ code: "busy" });
 				release.resolve();
 				if (externalSignal) expect(await earlierOutcome).toBe("accepted");
 				else expect(await earlierOutcome).toMatchObject({ code: "busy" });
-				expect(await outcome).toMatchObject({ code: "busy" });
 				expect(accepted).not.toHaveBeenCalled();
 				expect(active.session.getQueuedMessages().followUp).not.toContain("/skill:fixture-skill Please continue");
 			} finally {
+				if (scenario === "terminal before streaming") {
+					Reflect.deleteProperty(active.session, "isStreaming");
+					Reflect.deleteProperty(active.session, "hasPromptAdmission");
+				}
 				release.resolve();
 				await earlierOutcome;
 				await outcome;
