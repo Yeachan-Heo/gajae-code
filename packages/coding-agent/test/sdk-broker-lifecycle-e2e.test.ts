@@ -9605,7 +9605,19 @@ test("production broker session.create authenticates a source-workspace v3 nativ
 	}
 }, 30_000);
 
-test("broker-owned ephemeral hosts keep their startup identity and never publish a saved transcript", async () => {
+test(
+	"broker-owned ephemeral hosts keep their startup identity and never publish a saved transcript",
+	() => exerciseProviderPersistence("ephemeral"),
+	90_000,
+);
+
+test.skipIf(process.env.GJC_SDK_IDLE_RELEASE_E2E !== "1")(
+	"idle release twice reopens the same durable checkpoint without repeating a provider effect",
+	() => exerciseProviderPersistence("idle-release"),
+	120_000,
+);
+
+async function exerciseProviderPersistence(scenario: "ephemeral" | "idle-release") {
 	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-sdk-ephemeral-host-"));
 	const agentDir = path.join(root, "agent");
 	const answer = "isolated ephemeral provider response";
@@ -9686,7 +9698,7 @@ test("broker-owned ephemeral hosts keep their startup identity and never publish
 			reconnectAttempts: 0,
 		});
 		// Establish the ordinary-host control before testing the ephemeral variant.
-		for (const ephemeral of [false, true]) {
+		for (const ephemeral of scenario === "ephemeral" ? [false, true] : [false]) {
 			const callsBeforeTurn = providerCalls;
 			const requestsBeforeTurn = providerRequests.length;
 			stage = `ephemeral=${ephemeral}: session.create`;
@@ -9704,18 +9716,24 @@ test("broker-owned ephemeral hosts keep their startup identity and never publish
 			openSessions.add(sessionId);
 			stage = `ephemeral=${ephemeral}: registration`;
 			const index = await new SessionIndex(agentDir).open();
-			const registration = index
+			let registration = index
 				.listSessionIdentities()
 				.find(row => row.sessionId === sessionId && row.endpointGeneration > 0);
 			expect(registration).toMatchObject({ sessionId, live: true });
 			if (!registration?.processIncarnation) throw new Error("Host registration lacks its process identity.");
 			expect(registration?.ephemeral === true).toBe(ephemeral);
 			stage = `ephemeral=${ephemeral}: endpoint connect`;
+			let receipt: unknown;
 			const client = await SdkClient.connect(endpoint.url, endpoint.token, {
 				timeoutMs: 10_000,
 				reconnectAttempts: 0,
 			});
 			try {
+				expect(client.supportsIdleRelease).toBe(!ephemeral);
+				// Negotiating the protocol does not confer the broker's release authority.
+				await expect(client.control("session.release_idle", { sessionId })).rejects.toMatchObject({
+					code: "operation_prohibited",
+				});
 				// Both the runtime metadata and its actual readiness event must use the
 				// broker-preallocated ID, including the in-memory SessionManager path.
 				stage = `ephemeral=${ephemeral}: session.metadata`;
@@ -9758,6 +9776,7 @@ test("broker-owned ephemeral hosts keep their startup identity and never publish
 						: undefined;
 				}, "real provider turn completion");
 				expect(settled).toMatchObject({ result: { status: "terminal_ok" } });
+				receipt = settled.result;
 				expect(JSON.stringify(settled)).toContain(answer);
 				expect(providerCalls).toBeGreaterThan(callsBeforeTurn);
 				const completions = providerRequests
@@ -9774,6 +9793,86 @@ test("broker-owned ephemeral hosts keep their startup identity and never publish
 				result: { sessions: Array<{ sessionId: string }> };
 			};
 			expect(listed.result.sessions.some(row => row.sessionId === sessionId)).toBe(!ephemeral);
+			if (scenario === "idle-release") {
+				const scope = await resolveManagedSessionScope({ cwd: root, agentDir });
+				if (scope.kind !== "resolved") throw new Error("Fixture session scope did not resolve.");
+				const checkpoint = async () => {
+					const inventory = await listManagedSessionCandidates({ scope: scope.scope });
+					if (inventory.kind !== "complete") throw new Error(inventory.message);
+					const candidates = inventory.owned.filter(candidate => candidate.sessionId === sessionId);
+					expect(candidates).toHaveLength(1);
+					const sessionPath = candidates[0]!.path;
+					const messages = (await fs.readFile(sessionPath, "utf8"))
+						.trim()
+						.split("\n")
+						.map(line => JSON.parse(line))
+						.filter(entry => entry.type === "message");
+					expect(JSON.stringify(messages)).toContain(answer);
+					return { sessionPath, messages };
+				};
+				const original = await checkpoint();
+				for (const cycle of [1, 2]) {
+					stage = `idle release ${cycle}`;
+					const prior = registration;
+					const incarnation = endpointIncarnation(prior, sessionId);
+					if (!incarnation) throw new Error("Missing release authority");
+					const target = {
+						sessionId,
+						endpointGeneration: prior.endpointGeneration,
+						endpointIncarnation: incarnation,
+					};
+					await waitFor(async () => {
+						await index.refresh();
+						const row = index.listSessions().sessions.find(row => row.sessionId === sessionId);
+						return row?.activity?.state === "idle" ? true : undefined;
+					}, "broker idle heartbeat");
+					const options = { idempotencyKey: `idle-release-${cycle}` };
+					const released = await brokerClient.releaseIdleHost(target, options);
+					expect(released).toMatchObject({
+						ok: true,
+						result: { ...target, outcome: "released", operationId: expect.any(String) },
+					});
+					expect(processIncarnation(prior.pid)).not.toBe(prior.processIncarnation);
+					expect(await checkpoint()).toEqual(original);
+					stage = `cold resume ${cycle}`;
+					const resumed = (await brokerClient.global(
+						"session.resume",
+						{ sessionId, sessionPath: original.sessionPath, cwd: root, readinessTimeoutMs: 20_000 },
+						{ idempotencyKey: `idle-resume-${cycle}` },
+					)) as typeof created;
+					expect(resumed.result.sessionId).toBe(sessionId);
+					await index.refresh();
+					registration = index.listSessions().sessions.find(row => row.sessionId === sessionId && row.live);
+					if (!registration?.processIncarnation) throw new Error("Missing resumed process identity");
+					const successor = endpointIncarnation(registration, sessionId);
+					expect(successor).toBeDefined();
+					expect(successor).not.toBe(incarnation);
+					// Losing the first response must not let a retry unload the successor.
+					expect(await brokerClient.releaseIdleHost(target, options)).toMatchObject({
+						result: (released as { result: unknown }).result,
+					});
+					const reopened = await SdkClient.connect(resumed.result.endpoint.url, resumed.result.endpoint.token, {
+						reconnectAttempts: 0,
+					});
+					try {
+						expect(reopened.supportsIdleRelease).toBe(true);
+						expect(await reopened.query("session.metadata")).toMatchObject({
+							page: { items: [expect.objectContaining({ sessionId })] },
+						});
+						const clientRef = "persistence-probe";
+						const recovered = (await reopened.query("turn.result", { kind: "prompt", clientRef })) as {
+							result: unknown;
+						};
+						expect(recovered.result).toEqual(receipt);
+						await expect(
+							reopened.control("turn.prompt", { text: "ephemeral persistence probe", clientRef }),
+						).rejects.toMatchObject({ code: "client_ref_conflict" });
+					} finally {
+						await reopened.close();
+					}
+					expect(await checkpoint()).toEqual(original);
+				}
+			}
 			if (ephemeral) {
 				stage = `ephemeral=${ephemeral}: session.resume rejection`;
 				await expect(
@@ -9791,8 +9890,9 @@ test("broker-owned ephemeral hosts keep their startup identity and never publish
 				await brokerClient.global("session.close", { sessionId }, { idempotencyKey: `close-${sessionId}` }),
 			).toMatchObject({ ok: true, result: { sessionId } });
 			stage = `ephemeral=${ephemeral}: host exit`;
+			const closing = registration;
 			await waitFor(
-				async () => (processIncarnation(registration.pid) !== registration.processIncarnation ? true : undefined),
+				async () => (processIncarnation(closing.pid) !== closing.processIncarnation ? true : undefined),
 				"broker-owned host process exit",
 			);
 			openSessions.delete(sessionId);
@@ -9827,7 +9927,8 @@ test("broker-owned ephemeral hosts keep their startup identity and never publish
 			}
 		}
 		stage = "provider call count";
-		expect(providerCalls).toBeGreaterThanOrEqual(2);
+		if (scenario === "idle-release") expect(providerCalls).toBe(1);
+		else expect(providerCalls).toBeGreaterThanOrEqual(2);
 	} catch (cause) {
 		let logs: unknown;
 		try {
@@ -9862,7 +9963,7 @@ test("broker-owned ephemeral hosts keep their startup identity and never publish
 		throw failure;
 	}
 	if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Ephemeral host fixture cleanup failed");
-}, 90_000);
+}
 
 test("broker agentDir profile validates, activates, and is discoverable through session Q27", async () => {
 	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-sdk-profile-agent-dir-"));

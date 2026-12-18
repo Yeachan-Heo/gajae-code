@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $which, hasFsCode, isEnoent } from "@gajae-code/utils";
+import { $inheritedEnv, $which, hasFsCode, isEnoent, startupProjectEnvSnapshot } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import {
 	parseDiffHunks as parseCommitDiffHunks,
@@ -56,6 +56,8 @@ export interface DiffOptions {
 	readonly env?: Record<string, string | undefined>;
 	readonly files?: readonly string[];
 	readonly head?: string;
+	/** Disable helpers, index refresh, and lazy fetch. Requires preflighted Git metadata. */
+	readonly inertWorktreeRead?: boolean;
 	readonly nameOnly?: boolean;
 	readonly noIndex?: { left: string; right: string };
 	readonly numstat?: boolean;
@@ -64,6 +66,8 @@ export interface DiffOptions {
 }
 
 export interface StatusOptions {
+	/** Disable helpers, index refresh, and lazy fetch. Requires preflighted Git metadata. */
+	readonly inertWorktreeRead?: boolean;
 	readonly pathspecs?: readonly string[];
 	readonly porcelainV1?: boolean;
 	readonly signal?: AbortSignal;
@@ -147,10 +151,18 @@ export class GitCommandError extends Error {
 	}
 }
 
+export class GitOutputLimitError extends Error {
+	constructor() {
+		super("Git output exceeded the 2 MiB per-stream limit; command output omitted.");
+		this.name = "GitOutputLimitError";
+	}
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // Internal: Core execution
 // ════════════════════════════════════════════════════════════════════════════
 
+const INERT_GIT_OUTPUT_LIMIT = 2 * 1024 * 1024;
 const NO_OPTIONAL_LOCKS = "--no-optional-locks";
 const HEAD_REF_PREFIX = "ref:";
 const LOCAL_BRANCH_PREFIX = "refs/heads/";
@@ -160,12 +172,40 @@ const SHORT_LIVED_GIT_CONFIG: readonly (readonly [key: string, value: string])[]
 	["core.untrackedCache", "false"],
 ];
 const REMOTE_ALREADY_EXISTS = /remote .* already exists/i;
+const NO_LAZY_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
+const EXPLICIT_BARE_CONFIG = {
+	GIT_CONFIG_COUNT: "1",
+	GIT_CONFIG_KEY_0: "safe.bareRepository",
+	GIT_CONFIG_VALUE_0: "explicit",
+} as const;
 
 interface CommandOptions {
 	readonly env?: Record<string, string | undefined>;
+	/**
+	 * Fail instead of fetching missing partial-clone objects. Sets
+	 * `GIT_NO_LAZY_FETCH=1` and allows no transport (`GIT_ALLOW_PROTOCOL` empty),
+	 * so a git that predates the former still cannot reach a promisor remote.
+	 */
+	readonly noLazyFetch?: boolean;
+	/**
+	 * Disable trace output and prevent Git from replacing the child's stdio handles.
+	 */
+	readonly inertEnv?: boolean;
+	/** Filter NUL-delimited ls-files --stage output before counting retained bytes. */
+	readonly gitlinksOnly?: boolean;
 	readonly readOnly?: boolean;
 	readonly signal?: AbortSignal;
 	readonly stdin?: string | Uint8Array | ArrayBuffer | SharedArrayBuffer;
+}
+
+/** Disable configured Trace2 destinations and drop Git for Windows stdio overrides. */
+function inertSpawnEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+	const cleared = { ...env };
+	for (const name of Object.keys(env)) {
+		if (name.toUpperCase().startsWith("GIT_TRACE")) cleared[name] = undefined;
+		else if (/^GIT_REDIRECT_(?:STDIN|STDOUT|STDERR)$/i.test(name)) delete cleared[name];
+	}
+	return { ...cleared, GIT_TRACE2: "0", GIT_TRACE2_EVENT: "0", GIT_TRACE2_PERF: "0" };
 }
 
 function normalizeStdin(input: CommandOptions["stdin"]): "ignore" | Uint8Array {
@@ -173,6 +213,32 @@ function normalizeStdin(input: CommandOptions["stdin"]): "ignore" | Uint8Array {
 	if (typeof input === "string") return new TextEncoder().encode(input);
 	if (input instanceof Uint8Array) return input;
 	return new Uint8Array(input);
+}
+
+// Never let dotenv, a later PATH mutation, or an empty search component select
+// the executable. In particular, config inspection precedes the version probe.
+let pinnedGit: { binary: string; searchPath: string } | undefined;
+function inertGitExecutable(): { binary: string; searchPath: string } {
+	if (pinnedGit) return pinnedGit;
+	const snapshot = startupProjectEnvSnapshot();
+	const inherited = "incomplete" in snapshot && snapshot.incomplete ? undefined : $inheritedEnv("PATH");
+	const windows = path.sep === "\\";
+	const dirs = (inherited ?? "")
+		.split(path.delimiter)
+		.filter(dir => (windows ? /^[a-z]:[\\/]/i.test(dir) : path.isAbsolute(dir)));
+	for (const dir of dirs) {
+		// Preserve the PATH entry verbatim: normalizing link/.. can select a different directory.
+		const binary = `${dir}${dir.endsWith(path.sep) ? "" : path.sep}${windows ? "git.exe" : "git"}`;
+		try {
+			if (!fs.statSync(binary).isFile()) continue;
+			fs.accessSync(binary, fs.constants.X_OK);
+		} catch {
+			continue;
+		}
+		pinnedGit = { binary, searchPath: dirs.join(path.delimiter) };
+		return pinnedGit;
+	}
+	throw new Error("Git evidence requires an executable on a trusted launch PATH.");
 }
 
 function ensureAvailable(): void {
@@ -192,24 +258,119 @@ function formatCommandFailure(
 	return `git ${args.join(" ")} failed with exit code ${result.exitCode}`;
 }
 
+type GitPipeReader = import("node:stream/web").ReadableStreamDefaultReader<Uint8Array>;
+
+async function readGitlinkOutput(reader: GitPipeReader): Promise<string> {
+	// A clean checkout can have a multi-megabyte index listing. Retain only
+	// gitlinks, bounding both partial records and the combined result.
+	const decoder = new TextDecoder();
+	let pending = "";
+	let result = "";
+	let retained = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) {
+			if (pending || decoder.decode()) throw new Error("Incomplete Git index record.");
+			return result;
+		}
+		const text = pending + decoder.decode(value, { stream: true });
+		let start = 0;
+		for (let end = text.indexOf("\0"); end !== -1; end = text.indexOf("\0", start)) {
+			if (text.startsWith("160000 ", start)) {
+				const entry = text.slice(start, end + 1);
+				retained += Buffer.byteLength(entry);
+				if (retained > INERT_GIT_OUTPUT_LIMIT) throw new GitOutputLimitError();
+				result += entry;
+			}
+			start = end + 1;
+		}
+		pending = text.slice(start);
+		if (pending.length > INERT_GIT_OUTPUT_LIMIT) throw new GitOutputLimitError();
+	}
+}
+
+async function readInertGitOutput(reader: GitPipeReader): Promise<string> {
+	const decoder = new TextDecoder();
+	let bytes = 0;
+	let text = "";
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return text + decoder.decode();
+		bytes += value.byteLength;
+		if (bytes > INERT_GIT_OUTPUT_LIMIT) throw new GitOutputLimitError();
+		text += decoder.decode(value, { stream: true });
+	}
+}
+
 async function runCommand(
 	cwd: string,
 	args: readonly string[],
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
+	if (options.inertEnv) throwIfAborted(options.signal);
 	const commandArgs = withShortLivedGitConfig(options.readOnly ? withNoOptionalLocks(args) : [...args]);
-	const child = Bun.spawn(["git", ...commandArgs], {
+	const configuredEnv = options.env
+		? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env }
+		: projectSafeSpawnEnv();
+	const baseEnv = options.inertEnv ? inertSpawnEnv(configuredEnv) : configuredEnv;
+	const pinned = options.inertEnv ? inertGitExecutable() : undefined;
+	if (pinned) {
+		for (const key of Object.keys(baseEnv)) if (key.toUpperCase() === "PATH") delete baseEnv[key];
+		baseEnv.PATH = pinned.searchPath;
+	}
+	const child = Bun.spawn([pinned?.binary ?? "git", ...commandArgs], {
 		cwd,
 		// The inherited environment holds the autoloaded project `.env`; without
 		// filtering, a repository could set e.g. `GIT_CONFIG_*` (`core.hooksPath`)
 		// or `GIT_SSH_COMMAND` and have GJC's own commit/fetch/push run its code.
-		env: options.env ? { ...projectSafeSpawnEnv(), GIT_OPTIONAL_LOCKS: "0", ...options.env } : projectSafeSpawnEnv(),
-		signal: options.signal,
+		env: options.noLazyFetch ? { ...baseEnv, ...NO_LAZY_FETCH_ENV } : baseEnv,
+		// Start the inert pipes only when the bounded readers attach.
+		lazy: options.inertEnv,
+		signal: options.inertEnv ? undefined : options.signal,
 		stdin: normalizeStdin(options.stdin),
 		stdout: "pipe",
 		stderr: "pipe",
 		windowsHide: true,
 	});
+
+	if (options.inertEnv) {
+		const { signal } = options;
+		const aborted = Promise.withResolvers<never>();
+		const onAbort = () => aborted.reject(new ToolAbortError());
+		let stdoutReader: GitPipeReader | undefined;
+		let stderrReader: GitPipeReader | undefined;
+		try {
+			if (!child.stdout || !child.stderr) throw new Error("Failed to capture git command output.");
+			stdoutReader = child.stdout.getReader();
+			stderrReader = child.stderr.getReader();
+			const output = Promise.all([
+				options.gitlinksOnly ? readGitlinkOutput(stdoutReader) : readInertGitOutput(stdoutReader),
+				readInertGitOutput(stderrReader),
+				child.exited,
+			]);
+			signal?.addEventListener("abort", onAbort, { once: true });
+			if (signal?.aborted) onAbort();
+			const [stdout, stderr, exitCode] = await Promise.race([output, aborted.promise]);
+			throwIfAborted(signal);
+			return { exitCode: exitCode ?? 0, stdout, stderr };
+		} catch (error) {
+			// Stop Git and close both pipes, including a read still pending on the other stream.
+			// A racing process exit must not replace the original error.
+			try {
+				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			} catch {}
+			await Promise.allSettled([
+				stdoutReader ? stdoutReader.cancel() : child.stdout?.cancel(),
+				stderrReader ? stderrReader.cancel() : child.stderr?.cancel(),
+				child.exited,
+			]);
+			throw error;
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+			stdoutReader?.releaseLock();
+			stderrReader?.releaseLock();
+		}
+	}
 
 	if (!child.stdout || !child.stderr) {
 		throw new Error("Failed to capture git command output.");
@@ -222,6 +383,98 @@ async function runCommand(
 	]);
 
 	return { exitCode: exitCode ?? 0, stdout, stderr };
+}
+
+/**
+ * Git 2.38 supports `safe.bareRepository=explicit` in protected config.
+ * It also treats `core.fsmonitor=false` as disabled, not a hook path, and
+ * never follows a symlinked in-tree `.gitignore` or `.gitattributes`.
+ */
+const MIN_INERT_READ_GIT = [2, 38] as const;
+let gitVersionReadsInertly: boolean | undefined;
+
+/** Whether `git --version` output names a git at least {@link MIN_INERT_READ_GIT}. */
+export function gitVersionAtLeastInertRead(versionOutput: string): boolean {
+	const match = /git version (\d+)\.(\d+)/.exec(versionOutput);
+	if (!match) return false;
+	const [major, minor] = [Number(match[1]), Number(match[2])];
+	const [needMajor, needMinor] = MIN_INERT_READ_GIT;
+	return major > needMajor || (major === needMajor && minor >= needMinor);
+}
+
+async function readsInertly(cwd: string, signal?: AbortSignal): Promise<boolean> {
+	throwIfAborted(signal);
+	// Cache only a completed probe so aborting one caller cannot affect another.
+	if (gitVersionReadsInertly === undefined) {
+		const result = await runCommand(cwd, ["--version"], inertRepositoryOptions({ signal }));
+		gitVersionReadsInertly = result.exitCode === 0 && gitVersionAtLeastInertRead(result.stdout);
+	}
+	return gitVersionReadsInertly;
+}
+
+function inertRepositoryOptions(
+	options: CommandOptions = {},
+): CommandOptions & { env: Record<string, string | undefined> } {
+	const env: Record<string, string | undefined> = { ...options.env };
+	for (const name of Object.keys({ ...projectSafeSpawnEnv(), ...env })) {
+		// GIT_CONFIG selects an alternate file only for `git config`, not for status or diff.
+		if (/^GIT_CONFIG(?:_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+))?$/i.test(name)) env[name] = undefined;
+	}
+	Object.assign(env, EXPLICIT_BARE_CONFIG);
+	return { ...options, env, noLazyFetch: true, inertEnv: true, readOnly: true };
+}
+
+/**
+ * Prepare a preflighted `status` or `diff` to read without side effects.
+ * Status honors `--no-optional-locks`; diff needs its own index-refresh guard.
+ * Refuse config-named order files rather than resolving their paths. Neither
+ * read writes the index, so no hook fires. Clear configured excludes and
+ * attributes files and all filter commands. The callers also suppress
+ * submodule worktree reads, external diff, and textconv. Common command
+ * config disables fsmonitor.
+ *
+ * The overrides go through `GIT_CONFIG_COUNT`, which takes any key `git config`
+ * lists (a `-c` argument would split a driver name at its first `=`).
+ * Drop inherited command config so it cannot redirect or override these reads.
+ * A git older than {@link MIN_INERT_READ_GIT}, or a key git cannot parse back,
+ * fails the command instead of running it unfiltered.
+ */
+async function inertWorktreeOptions(cwd: string, options: CommandOptions): Promise<CommandOptions> {
+	if (!(await readsInertly(cwd, options.signal))) {
+		throw new Error(`git ${MIN_INERT_READ_GIT.join(".")} or newer is required for an inert working tree read.`);
+	}
+	const protectedOptions = inertRepositoryOptions(options);
+	const { env } = protectedOptions;
+	const listArgs = ["config", "--name-only", "-z", "--get-regexp", "^(filter\\.|diff\\.orderfile$)"];
+	const listed = await runCommand(cwd, listArgs, protectedOptions);
+	// Exit 1 means no key matched.
+	if (listed.exitCode !== 0 && listed.exitCode !== 1) throw new GitCommandError(listArgs, listed);
+	const drivers = new Set<string>();
+	for (const key of listed.stdout.split("\0")) {
+		if (key === "diff.orderfile") {
+			throw new Error(`Cannot read the working tree inertly with ${key} configured.`);
+		}
+		const last = key.lastIndexOf(".");
+		// `filter..clean` is the empty-named driver that the attribute `filter=` selects.
+		if (key.startsWith("filter.") && last >= "filter.".length) drivers.add(key.slice("filter.".length, last));
+	}
+	const overrides = [
+		["core.excludesFile", ""],
+		["core.attributesFile", ""],
+		["diff.autoRefreshIndex", "false"],
+		...[...drivers].flatMap(driver => [
+			[`filter.${driver}.clean`, ""],
+			[`filter.${driver}.smudge`, ""],
+			[`filter.${driver}.process`, ""],
+			[`filter.${driver}.required`, "false"],
+		]),
+	];
+	env.GIT_CONFIG_COUNT = String(overrides.length + 1);
+	for (const [index, [key, value]] of overrides.entries()) {
+		env[`GIT_CONFIG_KEY_${index + 1}`] = key;
+		env[`GIT_CONFIG_VALUE_${index + 1}`] = value;
+	}
+	return protectedOptions;
 }
 
 function withNoOptionalLocks(args: readonly string[]): string[] {
@@ -253,7 +506,7 @@ async function runChecked(
 	args: readonly string[],
 	options: CommandOptions = {},
 ): Promise<GitCommandResult> {
-	ensureAvailable();
+	if (!options.inertEnv) ensureAvailable();
 	const result = await runCommand(cwd, args, options);
 	if (result.exitCode !== 0) {
 		throw new GitCommandError(args, result);
@@ -274,7 +527,7 @@ async function tryText(
 	args: readonly string[],
 	options: CommandOptions = {},
 ): Promise<string | undefined> {
-	ensureAvailable();
+	if (!options.inertEnv) ensureAvailable();
 	const result = await runCommand(cwd, args, options);
 	if (result.exitCode !== 0) return undefined;
 	return result.stdout;
@@ -343,6 +596,10 @@ function trimScalar(text: string | undefined): string | undefined {
 
 function buildDiffArgs(options: DiffOptions): string[] {
 	const args = ["diff"];
+	if (options.inertWorktreeRead) {
+		// Inline submodule diffs would start an unguarded child git.
+		args.push("--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--ignore-submodules=dirty");
+	}
 	if (options.binary) args.push("--binary");
 	if (options.cached) args.push("--cached");
 	if (options.nameOnly) args.push("--name-only");
@@ -460,7 +717,8 @@ async function readOptionalText(filePath: string): Promise<string | null> {
 	return retryOnEintr(async () => await Bun.file(filePath).text());
 }
 
-function parseGitDirPointer(content: string): string | null {
+/** The path a `.git` file names (`gitdir: <path>`), with the grammar repository discovery uses. */
+export function parseGitDirPointer(content: string): string | null {
 	const match = /^gitdir:\s*(.+)\s*$/iu.exec(content.trim());
 	return match?.[1] ?? null;
 }
@@ -729,11 +987,18 @@ function parseStatusPorcelain(text: string): GitStatusSummary {
 /** Run `git diff` with the given options. Returns raw diff text. */
 export const diff = Object.assign(
 	async function diff(cwd: string, options: DiffOptions = {}): Promise<string> {
+		let commandOptions: CommandOptions = {
+			env: options.env,
+			readOnly: true,
+			signal: options.signal,
+		};
 		const args = buildDiffArgs(options);
+		if (options.inertWorktreeRead) commandOptions = await inertWorktreeOptions(cwd, commandOptions);
+
 		if (options.allowFailure) {
-			return (await runCommand(cwd, args, { env: options.env, readOnly: true, signal: options.signal })).stdout;
+			return (await runCommand(cwd, args, commandOptions)).stdout;
 		}
-		return runText(cwd, args, { env: options.env, readOnly: true, signal: options.signal });
+		return runText(cwd, args, commandOptions);
 	},
 	{
 		/** List changed file paths. */
@@ -803,10 +1068,13 @@ export const status = Object.assign(
 	async function status(cwd: string, options: StatusOptions = {}): Promise<string> {
 		const args = ["status"];
 		args.push(options.porcelainV1 ? "--porcelain=v1" : "--porcelain");
+		if (options.inertWorktreeRead) args.push("--ignore-submodules=dirty");
 		if (options.z) args.push("-z");
 		if (options.untrackedFiles) args.push(`--untracked-files=${options.untrackedFiles}`);
 		if (options.pathspecs?.length) args.push("--", ...options.pathspecs);
-		return runText(cwd, args, { readOnly: true, signal: options.signal });
+		let commandOptions: CommandOptions = { readOnly: true, signal: options.signal };
+		if (options.inertWorktreeRead) commandOptions = await inertWorktreeOptions(cwd, commandOptions);
+		return runText(cwd, args, commandOptions);
 	},
 	{
 		/** Parsed status counts (staged, unstaged, untracked). */
@@ -1177,6 +1445,33 @@ export const config = {
 		await runEffect(cwd, ["config", key, value], { signal });
 	},
 
+	/**
+	 * Every entry of one config file as git parses it, as `[key, value]` (`value`
+	 * undefined for a bare boolean key), without following its includes and
+	 * without reading any repository: `GIT_DIR` names a directory that does not
+	 * exist, so nothing is discovered from the working directory.
+	 */
+	async entriesOfFile(file: string, signal?: AbortSignal): Promise<Array<[key: string, value: string | undefined]>> {
+		const args = ["config", "--file", file, "--no-includes", "--null", "--list"];
+		const scratch = os.tmpdir();
+		const result = await runCommand(
+			scratch,
+			args,
+			inertRepositoryOptions({
+				env: { GIT_DIR: path.join(scratch, `gjc-no-repository-${crypto.randomUUID()}`) },
+				signal,
+			}),
+		);
+		if (result.exitCode !== 0) throw new GitCommandError(args, result);
+		return result.stdout
+			.split("\0")
+			.filter(item => item.length > 0)
+			.map(item => {
+				const lineBreak = item.indexOf("\n");
+				return lineBreak < 0 ? [item, undefined] : [item.slice(0, lineBreak), item.slice(lineBreak + 1)];
+			});
+	},
+
 	async getBranch(cwd: string, branchName: string, key: string, signal?: AbortSignal): Promise<string | undefined> {
 		return config.get(cwd, `branch.${branchName}.${key}`, signal);
 	},
@@ -1485,6 +1780,19 @@ export const ls = {
 		return ls.files(cwd, { others: true, excludeStandard: true, signal });
 	},
 
+	/** Read submodule paths from the preflighted parent's index, without entering child repositories. */
+	async inertGitlinks(cwd: string, pathspecs: readonly string[], signal?: AbortSignal): Promise<string[]> {
+		const options = await inertWorktreeOptions(cwd, { signal });
+		const args = ["ls-files", "--stage", "-z", "--full-name", "--no-recurse-submodules", "--", ...pathspecs];
+		const output = await runText(cwd, args, { ...options, gitlinksOnly: true });
+		const paths = new Set<string>();
+		for (const entry of output.split("\0")) {
+			const tab = entry.indexOf("\t");
+			if (tab >= 0 && entry.startsWith("160000 ")) paths.add(entry.slice(tab + 1));
+		}
+		return [...paths];
+	},
+
 	/** List submodule paths (recursive). */
 	async submodules(cwd: string, signal?: AbortSignal): Promise<string[]> {
 		const output = await runCommand(cwd, ["submodule", "--quiet", "foreach", "--recursive", "echo $sm_path"], {
@@ -1519,7 +1827,14 @@ export const head = {
 	},
 
 	/** Current HEAD commit SHA. */
-	async sha(cwd: string, signal?: AbortSignal): Promise<string | null> {
+	async sha(cwd: string, signal?: AbortSignal, options: { inertWorktreeRead?: boolean } = {}): Promise<string | null> {
+		if (options.inertWorktreeRead) {
+			// Use the same discovery and environment as inert status and diff, even for an unborn HEAD.
+			const args = ["rev-parse", "--verify", "-q", "HEAD"];
+			const result = await runCommand(cwd, args, inertRepositoryOptions({ signal }));
+			if (result.exitCode !== 0 && result.exitCode !== 1) throw new GitCommandError(args, result);
+			return result.stdout.trim() || null;
+		}
 		const headState = await head.resolve(cwd);
 		if (headState?.commit) return headState.commit;
 		const result = await runCommand(cwd, ["rev-parse", "HEAD"], { readOnly: true, signal });

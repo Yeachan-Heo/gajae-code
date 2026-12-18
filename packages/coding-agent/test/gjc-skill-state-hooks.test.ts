@@ -1,10 +1,16 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as activeStateModule from "@gajae-code/coding-agent/skill-state/active-state";
 import { logger } from "@gajae-code/utils";
 import { DEFAULT_DISABLED_EXTENSIONS, DEFAULT_SKILL_DISCOVERY_SETTINGS } from "../src/config/skill-settings-defaults";
+import {
+	captureRestartTargets,
+	completeRestartCleanup,
+	prepareRestartCleanup,
+} from "../src/fresh-audit/restart-cleanup";
 import { runNativeRalplanCommand } from "../src/gjc-runtime/ralplan-runtime";
 import {
 	activeEntryPath,
@@ -13,11 +19,13 @@ import {
 	sessionSpecsDir,
 	sessionStateDir,
 } from "../src/gjc-runtime/session-layout";
-import { reconcileWorkflowSkillState } from "../src/gjc-runtime/state-runtime";
+import { reconcileWorkflowSkillState, runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import { RequiredOnWriteEnvelopeSchema } from "../src/gjc-runtime/state-schema";
 import {
 	detectWorkflowEnvelopeIntegrityMismatch,
+	persistedStateRevision,
 	readActiveEntries,
+	removeActiveEntry,
 	writeActiveEntry,
 	writeGuardedJsonAtomic,
 	writeGuardedWorkflowEnvelopeAtomic,
@@ -26,6 +34,7 @@ import {
 	addUltragoalSubgoal,
 	checkpointUltragoalGoal,
 	createUltragoalPlan,
+	runNativeUltragoalCommand,
 	startNextUltragoalGoal,
 } from "../src/gjc-runtime/ultragoal-runtime";
 import {
@@ -2275,6 +2284,310 @@ disabledExtensions:
 		expect(fs.stat(modeStatePath(root, sessionId, "ralplan"))).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
+	for (const restamp of [false, true]) {
+		it(`handles Ultragoal rollback over retirement with ${restamp ? "a restamped entry" : "an unchanged entry"}`, async () => {
+			const root = await fs.realpath(await cwd());
+			const sessionId = "test-session";
+			const started = await runNativeUltragoalCommand(["create-goals", "--brief", "Verify the export"], root);
+			expect(started.status, started.stderr).toBe(0);
+			const runs = await captureRestartTargets(root, sessionId);
+			if (!Array.isArray(runs) || runs.length !== 1) throw new Error("expected one captured plan");
+			const intent = await prepareRestartCleanup({
+				cwd: root,
+				sourceSessionId: sessionId,
+				sourceArtifact: "audit",
+				successorSessionId: "successor",
+				seedId: randomUUID(),
+				runs,
+			});
+			const retired = await completeRestartCleanup(root, intent, intent.successorSessionId, {
+				agentDir: path.join(root, "profile"),
+			});
+			expect(retired.settled).toBe(true);
+			expect(retired.outcome).toMatchObject({ superseded: [{ skill: "ultragoal" }], failed: [] });
+			const modePath = modeStatePath(root, sessionId, "ultragoal");
+			const entryPath = activeEntryPath(root, sessionId, "ultragoal");
+			const predecessor = await fs.readFile(modePath, "utf8");
+			const seed = await ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill: "ultragoal" });
+			expect(seed.seeded).toBe(true);
+			const mode = await fs.readFile(modePath, "utf8");
+			const entry = await fs.readFile(entryPath, "utf8");
+			if (restamp) {
+				const updated = await activeStateModule.syncSkillActiveState({
+					cwd: root,
+					sessionId,
+					skill: "ultragoal",
+					active: true,
+					phase: "goal-planning",
+					active_subskills: [],
+				});
+				expect(updated?.written).toBe(true);
+				const restamped = await fs.readFile(entryPath, "utf8");
+				expect(restamped).not.toBe(entry);
+				expect(await seed.rollback()).toBe(false);
+				expect(await fs.readFile(modePath, "utf8")).toBe(mode);
+				expect(await fs.readFile(entryPath, "utf8")).toBe(restamped);
+			} else {
+				expect(await seed.rollback()).toBe(true);
+				expect(await fs.readFile(modePath, "utf8")).toBe(predecessor);
+				expect(await Bun.file(entryPath).exists()).toBe(false);
+			}
+		});
+	}
+
+	for (const exit of ["cancelled", "failed"] as const) {
+		for (const scenario of [
+			"unchanged",
+			"retired",
+			"legacy unchanged",
+			"legacy changed",
+			"legacy replaced",
+			"restamped",
+			"absent then created",
+			"already removed",
+		] as const) {
+			it(`handles ${exit} Ultragoal activation with upstream Ralplan ${scenario}`, async () => {
+				const root = await fs.realpath(await cwd());
+				const sessionId = "ultragoal-hook-rollback";
+				const modePath = modeStatePath(root, sessionId, "ralplan");
+				const entryPath = activeEntryPath(root, sessionId, "ralplan");
+				const legacy = scenario.startsWith("legacy");
+				if (legacy) {
+					await Bun.write(
+						modePath,
+						JSON.stringify({ skill: "ralplan", active: true, current_phase: "planner", session_id: sessionId }),
+					);
+					await writeActiveEntry(root, { sessionId }, "ralplan", {
+						skill: "ralplan",
+						active: true,
+						phase: "planner",
+						session_id: sessionId,
+						activated_at: "2026-01-01T00:00:00.000Z",
+					});
+				} else if (scenario !== "absent then created") {
+					const started = await runNativeRalplanCommand(["--session-id", sessionId, "Plan the export"], root);
+					expect(started.status, started.stderr).toBe(0);
+				}
+				const upstreamBytes = scenario === "absent then created" ? undefined : await fs.readFile(entryPath, "utf8");
+				const upstream =
+					upstreamBytes === undefined
+						? undefined
+						: (JSON.parse(upstreamBytes) as activeStateModule.SkillActiveEntry);
+				let expectedMode = upstream ? await fs.readFile(modePath, "utf8") : undefined;
+				let preservedEntry: string | undefined;
+				const runs = scenario === "retired" ? await captureRestartTargets(root, sessionId) : undefined;
+				if (scenario === "retired" && (!Array.isArray(runs) || runs.length !== 1))
+					throw new Error("expected one captured run");
+				const intent = Array.isArray(runs)
+					? await prepareRestartCleanup({
+							cwd: root,
+							sourceSessionId: sessionId,
+							sourceArtifact: "audit",
+							successorSessionId: "successor",
+							seedId: randomUUID(),
+							runs,
+						})
+					: undefined;
+				const ultragoalEntry = activeEntryPath(root, sessionId, "ultragoal");
+				const sync = activeStateModule.syncSkillActiveState;
+				const cut = vi.spyOn(activeStateModule, "syncSkillActiveState").mockImplementationOnce(async options => {
+					if (intent) {
+						const result = await completeRestartCleanup(root, intent, intent.successorSessionId, {
+							agentDir: path.join(root, "profile"),
+						});
+						expect(result.settled).toBe(true);
+						expect(result.outcome).toMatchObject({ superseded: [{ skill: "ralplan" }], failed: [] });
+						expectedMode = await fs.readFile(modePath, "utf8");
+					} else if (scenario === "legacy replaced" || scenario === "absent then created") {
+						const replacement = await runNativeRalplanCommand(["--session-id", sessionId, "Replacement"], root);
+						expect(replacement.status, replacement.stderr).toBe(0);
+						expectedMode = await fs.readFile(modePath, "utf8");
+						preservedEntry = await fs.readFile(entryPath, "utf8");
+					} else if (scenario === "legacy changed") {
+						expectedMode = JSON.stringify({
+							...JSON.parse(await fs.readFile(modePath, "utf8")),
+							task: "Another legacy task",
+						});
+						await Bun.write(modePath, expectedMode);
+					} else if (scenario === "restamped") {
+						if (!upstream) throw new Error("Expected an upstream entry to restamp");
+						const restamp = await writeActiveEntry(root, { sessionId }, "ralplan", upstream, {
+							sourceRevision: (upstream.source_state_revision ?? persistedStateRevision(upstream)) + 1,
+						});
+						expect(restamp.written).toBe(true);
+						preservedEntry = await fs.readFile(entryPath, "utf8");
+					} else if (scenario === "already removed") {
+						const removed = await removeActiveEntry(root, { sessionId }, "ralplan");
+						expect(removed.deleted).toBe(true);
+					}
+					if (exit === "cancelled") return sync(options);
+
+					// Interrupt publishing Ultragoal before it can remove the upstream entry.
+					const rename = fs.rename;
+					const publication = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+						if (to === ultragoalEntry) throw new Error("interrupted Ultragoal entry publication");
+						await rename(from, to);
+					});
+					try {
+						return await sync(options);
+					} finally {
+						publication.mockRestore();
+					}
+				});
+				try {
+					const activate = ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill: "ultragoal" });
+					if (exit === "failed") {
+						await expect(activate).rejects.toThrow("interrupted Ultragoal entry publication");
+					} else {
+						const activation = await activate;
+						expect(activation.seeded).toBe(true);
+						if (preservedEntry !== undefined) expect(await fs.readFile(entryPath, "utf8")).toBe(preservedEntry);
+						else expect(await Bun.file(entryPath).exists()).toBe(false);
+						expect(await activation.rollback()).toBe(true);
+					}
+				} finally {
+					cut.mockRestore();
+				}
+				if (expectedMode === undefined) throw new Error("Activation did not reach the mode capture boundary");
+				expect(await fs.readFile(modePath, "utf8")).toBe(expectedMode);
+				expect(await Bun.file(ultragoalEntry).exists()).toBe(false);
+				expect(await Bun.file(modeStatePath(root, sessionId, "ultragoal")).exists()).toBe(false);
+				const visible = await readVisibleSkillActiveState(root, sessionId);
+				const visibleRalplan = visible?.active_skills?.some(row => row.skill === "ralplan") ?? false;
+				if (exit === "failed" && scenario !== "already removed" && scenario !== "retired") {
+					const expectedEntry = preservedEntry ?? upstreamBytes;
+					if (expectedEntry === undefined) throw new Error("Expected the untouched upstream entry");
+					expect(await fs.readFile(entryPath, "utf8")).toBe(expectedEntry);
+					expect(visibleRalplan).toBe(true);
+				} else if (
+					scenario === "legacy replaced" ||
+					scenario === "restamped" ||
+					scenario === "absent then created"
+				) {
+					if (preservedEntry === undefined) throw new Error("Replacement entry was not published");
+					expect(await fs.readFile(entryPath, "utf8")).toBe(preservedEntry);
+					expect(visibleRalplan).toBe(true);
+				} else if (scenario === "retired" || scenario === "legacy changed" || scenario === "already removed") {
+					expect(await Bun.file(entryPath).exists()).toBe(false);
+					expect(visibleRalplan).toBe(false);
+				} else {
+					expect(JSON.parse(await fs.readFile(entryPath, "utf8"))).toMatchObject({
+						active: true,
+						activated_at: upstream?.activated_at,
+						...(legacy ? {} : { ralplan_generation: upstream?.ralplan_generation }),
+					});
+					expect(visibleRalplan).toBe(true);
+				}
+			});
+		}
+	}
+
+	for (const skill of ["ralplan", "ultragoal"] as const) {
+		for (const predecessor of ["unchanged", "restamped", "removed"] as const) {
+			it(`handles failed ${skill} entry publication after handoff with ${predecessor} inactive entry`, async () => {
+				const root = await fs.realpath(await cwd());
+				const sessionId = "post-handoff-seed";
+				const callee = skill === "ralplan" ? "ultragoal" : "ralplan";
+				const modePath = modeStatePath(root, sessionId, skill);
+				const entryPath = activeEntryPath(root, sessionId, skill);
+				const handoffAt = "2026-01-01T00:00:00.000Z";
+				await writeGuardedWorkflowEnvelopeAtomic(
+					modePath,
+					{
+						version: WORKFLOW_STATE_VERSION,
+						active: false,
+						skill,
+						current_phase: "handoff",
+						session_id: sessionId,
+						updated_at: handoffAt,
+						handoff_to: callee,
+						handoff_at: handoffAt,
+					},
+					{
+						cwd: root,
+						policy: "source",
+						expectedRevision: 0,
+						receipt: { cwd: root, skill, owner: "gjc-runtime", command: "handoff", sessionId },
+					},
+				);
+				await activeStateModule.applyHandoffToActiveState({
+					cwd: root,
+					nowIso: handoffAt,
+					caller: {
+						cwd: root,
+						skill,
+						sessionId,
+						active: false,
+						phase: "handoff",
+						handoff_to: callee,
+						handoff_at: handoffAt,
+					},
+					callee: {
+						cwd: root,
+						skill: callee,
+						sessionId,
+						active: true,
+						phase: callee === "ralplan" ? "planner" : "goal-planning",
+						handoff_from: skill,
+						handoff_at: handoffAt,
+					},
+				});
+				const priorMode = await fs.readFile(modePath, "utf8");
+				const priorEntry = await fs.readFile(entryPath, "utf8");
+				const retired = JSON.parse(priorEntry) as activeStateModule.SkillActiveEntry;
+				expect(retired).toMatchObject({ active: false, phase: "handoff", handoff_to: callee });
+
+				let committedMode: string | undefined;
+				let expectedEntry: string | undefined = priorEntry;
+				const sync = activeStateModule.syncSkillActiveState;
+				const cut = vi.spyOn(activeStateModule, "syncSkillActiveState").mockImplementationOnce(async options => {
+					committedMode = await fs.readFile(modePath, "utf8");
+					expect(JSON.parse(committedMode)).toMatchObject({ active: true, state_revision: 2 });
+					if (predecessor === "restamped") {
+						// Restamp a still-inactive projection after the mode commit. A broad
+						// `active: false` check cannot distinguish it from the predecessor.
+						const replacement = await writeActiveEntry(root, { sessionId }, skill, retired, {
+							sourceRevision: (retired.source_state_revision ?? persistedStateRevision(retired)) + 1,
+						});
+						expect(replacement.written).toBe(true);
+						expectedEntry = await fs.readFile(entryPath, "utf8");
+					} else if (predecessor === "removed") {
+						const removal = await removeActiveEntry(root, { sessionId }, skill);
+						expect(removal.deleted).toBe(true);
+						expectedEntry = undefined;
+					}
+					const rename = fs.rename;
+					const publication = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+						if (to === entryPath) throw new Error("interrupted post-handoff entry publication");
+						await rename(from, to);
+					});
+					try {
+						return await sync(options);
+					} finally {
+						publication.mockRestore();
+					}
+				});
+				try {
+					await expect(ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill })).rejects.toThrow(
+						"interrupted post-handoff entry publication",
+					);
+				} finally {
+					cut.mockRestore();
+				}
+
+				if (expectedEntry === undefined) await expect(fs.stat(entryPath)).rejects.toMatchObject({ code: "ENOENT" });
+				else expect(await fs.readFile(entryPath, "utf8")).toBe(expectedEntry);
+				if (committedMode === undefined) throw new Error("Activation did not reach entry publication");
+				expect(await fs.readFile(modePath, "utf8")).toBe(predecessor === "unchanged" ? priorMode : committedMode);
+				if (predecessor === "unchanged") {
+					const retried = await ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill });
+					expect(retried.seeded).toBe(true);
+					expect(JSON.parse(await fs.readFile(entryPath, "utf8"))).toMatchObject({ active: true, skill });
+				}
+			});
+		}
+	}
+
 	it("cleans up the owned mode receipt when the seed's active-entry write fails", async () => {
 		const root = await cwd();
 		const sessionId = "session-mode-cleanup";
@@ -2325,6 +2638,30 @@ disabledExtensions:
 		const entries = await readActiveEntries(root, { sessionId });
 		expect(entries.some(entry => entry.skill === "deep-interview")).toBe(true);
 		await expect(fs.stat(modeStatePath(root, sessionId, "ralplan"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("rollback does not restore a Deep Interview projection cleared before cancellation", async () => {
+		const root = await cwd();
+		const sessionId = "session-supersede-deep-interview-clear";
+
+		const upstream = await ensureWorkflowSkillActivationSeed({ cwd: root, skill: "deep-interview", sessionId });
+		expect(upstream.seeded).toBe(true);
+		const successor = await ensureWorkflowSkillActivationSeed({ cwd: root, skill: "ralplan", sessionId });
+		expect(successor.seeded).toBe(true);
+		const cleared = await runNativeStateCommand(
+			["clear", "--mode", "deep-interview", "--session-id", sessionId],
+			root,
+		);
+		expect(cleared.status, cleared.stderr).toBe(0);
+
+		await expect(successor.rollback()).resolves.toBe(true);
+		const entryPath = activeEntryPath(root, sessionId, "deep-interview");
+		expect(await Bun.file(entryPath).exists()).toBe(false);
+		expect(JSON.parse(await fs.readFile(modeStatePath(root, sessionId, "deep-interview"), "utf8"))).toMatchObject({
+			active: false,
+		});
+		const visible = await readVisibleSkillActiveState(root, sessionId);
+		expect(visible?.active_skills?.some(row => row.skill === "deep-interview")).toBeFalsy();
 	});
 
 	it("rollback skips restoring an upstream skill that was re-seeded in the meantime", async () => {

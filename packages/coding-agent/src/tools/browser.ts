@@ -345,8 +345,10 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 			);
 		}
 
+		const ownerId = this.session.getSessionId?.() ?? undefined;
 		const browser = await untilAborted(signal, () =>
 			acquireBrowser(kind, {
+				ownerId,
 				cwd: this.session.cwd,
 				viewport: params.viewport
 					? {
@@ -368,7 +370,7 @@ export class BrowserTool implements AgentTool<typeof browserSchema, BrowserToolD
 
 		const result = await untilAborted(signal, () =>
 			acquireTab(name, browser, {
-				ownerId: this.session.getSessionId?.() ?? undefined,
+				ownerId,
 				url: params.url,
 				waitUntil: params.wait_until,
 				viewport: params.viewport

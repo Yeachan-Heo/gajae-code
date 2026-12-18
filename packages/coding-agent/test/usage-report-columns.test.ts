@@ -379,4 +379,63 @@ describe("usage report sibling-window gaps", () => {
 		expect(output).not.toContain("Claude 5 Hour");
 		expect(output).not.toContain("not reported");
 	});
+
+	test("disabled limits render as disabled instead of 100% remaining", () => {
+		const disabledLimit: UsageLimit = {
+			id: "agy:3p-5h",
+			label: "Claude and GPT models",
+			scope: { provider: "agy", shared: true, windowId: "5h", tier: "Claude and GPT models" },
+			window: { id: "5h", label: "5 Hour" },
+			amount: { unit: "percent" },
+			status: "unknown",
+			disabled: true,
+		};
+		expect(formatLimitDetail(disabledLimit, NOW)).toBe("disabled");
+
+		const agyReport: UsageReport = {
+			provider: "agy",
+			fetchedAt: NOW,
+			limits: [
+				{
+					id: "agy:gemini-weekly",
+					label: "Gemini Models",
+					scope: { provider: "agy", shared: true, windowId: "7d", tier: "Gemini Models" },
+					window: { id: "7d", label: "7 Day", resetsAt: NOW + 6 * 86_400_000 },
+					amount: {
+						unit: "percent",
+						used: 2,
+						limit: 100,
+						remaining: 98,
+						usedFraction: 0.02,
+						remainingFraction: 0.98,
+					},
+					status: "ok",
+				},
+				{
+					id: "agy:3p-weekly",
+					label: "Claude and GPT models",
+					scope: { provider: "agy", shared: true, windowId: "7d", tier: "Claude and GPT models" },
+					window: { id: "7d", label: "7 Day", resetsAt: NOW + 86_400_000 },
+					amount: { unit: "percent", used: 100, limit: 100, remaining: 0, usedFraction: 1, remainingFraction: 0 },
+					status: "exhausted",
+				},
+				disabledLimit,
+			],
+		};
+
+		const output = stripAnsi(renderUsageReports([agyReport], theme, NOW, 120));
+		const lines = output.split("\n");
+		expect(output).toContain("Antigravity (agy)");
+
+		const claude5h = rows(lines, "Claude and GPT models (5 Hour)");
+		expect(claude5h.bars).toContain("·");
+		expect(claude5h.bars).toContain("disabled");
+		expect(claude5h.bars).not.toContain("100% free");
+
+		const claude7d = rows(lines, "Claude and GPT models (7 Day)");
+		expect(claude7d.bars).toContain("0% free");
+
+		const gemini7d = rows(lines, "Gemini Models (7 Day)");
+		expect(gemini7d.bars).toContain("98% free");
+	});
 });

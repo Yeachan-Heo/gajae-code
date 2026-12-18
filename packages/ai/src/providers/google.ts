@@ -7,6 +7,7 @@ import {
 	type GoogleSharedStreamOptions,
 	streamGoogleGenAI,
 } from "./google-shared";
+import { applyOpenCodeGoSessionHeader, resolveOpenCodeGoSessionId } from "./opencode-go-session";
 
 export type GoogleOptions = GoogleSharedStreamOptions;
 
@@ -31,11 +32,14 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 			// `apiVersion: ""` reset that the SDK relied on for custom base URLs).
 			const base = model.baseUrl?.trim() || DEFAULT_GENERATIVE_LANGUAGE_BASE;
 			const url = `${base}/models/${model.id}:streamGenerateContent?alt=sse`;
-			const headers: Record<string, string> = {
+			let headers: Record<string, string> = {
 				"x-goog-api-key": apiKey,
 				...(model.headers ?? {}),
 				...(options?.headers ?? {}),
 			};
+			// Apply OpenCode Go session header when using the OpenCode Go endpoint.
+			const openCodeGoSessionId = resolveOpenCodeGoSessionId(model, base, options?.providerSessionId, "google");
+			headers = applyOpenCodeGoSessionHeader(headers, openCodeGoSessionId);
 			return { params, url, headers, fetch: options?.fetch };
 		},
 	});

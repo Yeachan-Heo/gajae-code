@@ -6632,6 +6632,14 @@ export const TIER_MAP_SKIP_LIST = {
 	"zenmux/openai/gpt-6-astra": { rationale: "models.dev refresh addition; not yet curated" },
 	"zenmux/openai/gpt-6-sol": { rationale: "models.dev refresh addition; not yet curated" },
 	"zenmux/xiaomi/mimo-v2.6-pro": { rationale: "models.dev refresh addition; not yet curated" },
+	// GPT-6.3 Astra catalog additions (official release: 2026-12-11).
+	"cloudflare-ai-gateway/openai/gpt-6.3-astra": { rationale: "GPT-6.3 catalog addition; not yet curated" },
+	"kilo/openai/gpt-6.3-astra": { rationale: "GPT-6.3 catalog addition; not yet curated" },
+	"openai-codex/gpt-6.3-astra": { rationale: "GPT-6.3 catalog addition; not yet curated" },
+	"openai/gpt-6.3-astra": { rationale: "GPT-6.3 catalog addition; not yet curated" },
+	"opencode-zen/gpt-6.3-astra": { rationale: "GPT-6.3 catalog addition; not yet curated" },
+	"openrouter/openai/gpt-6.3-astra": { rationale: "GPT-6.3 catalog addition; not yet curated" },
+	"vercel-ai-gateway/openai/gpt-6.3-astra": { rationale: "GPT-6.3 catalog addition; not yet curated" },
 	// GPT-6.2 Astra and Sol catalog additions
 	"kilo/openai/gpt-6.2-astra": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
 	"kilo/openai/gpt-6.2-astra-fast": { rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated" },
@@ -6677,6 +6685,36 @@ export const TIER_MAP_SKIP_LIST = {
 	},
 	"vercel-ai-gateway/openai/gpt-6.2-sol-fast": {
 		rationale: "GPT-6.2 catalog addition (2026-11-17 release); not yet curated",
+	},
+	"alibaba-token-plan/deepseek-v4.1-flash-1017": {
+		rationale: "deepseek-v4.1-flash-1017 in alibaba-token-plan; not yet curated",
+	},
+	"alibaba-token-plan/qwen4-max": {
+		rationale: "qwen4-max in alibaba-token-plan; not yet curated",
+	},
+	"opencode-go/gemini-4-argon": {
+		rationale: "gemini-4-argon in opencode-go; not yet curated",
+	},
+	"opencode-go/hy4": {
+		rationale: "hy4 in opencode-go; not yet curated",
+	},
+	"opencode-go/hy4-flash": {
+		rationale: "hy4-flash in opencode-go; not yet curated",
+	},
+	"opencode-go/kimi-k3.1-pro": {
+		rationale: "kimi-k3.1-pro in opencode-go; not yet curated",
+	},
+	"opencode-go/longcat-2.5": {
+		rationale: "longcat-2.5 in opencode-go; not yet curated",
+	},
+	"opencode-go/minimax-m3.1-flash": {
+		rationale: "minimax-m3.1-flash in opencode-go; not yet curated",
+	},
+	"opencode-go/qwen4-max": {
+		rationale: "qwen4-max in opencode-go; not yet curated",
+	},
+	"opencode-go/step-5": {
+		rationale: "step-5 in opencode-go; not yet curated",
 	},
 } as const satisfies TierMapSkipList;
 

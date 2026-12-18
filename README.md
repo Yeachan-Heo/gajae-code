@@ -22,6 +22,12 @@
 </p>
 
 <p align="center">
+ <a href="https://www.star-history.com/yeachan-heo/gajae-code">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /></picture>
+ </a>
+</p>
+
+<p align="center">
   <a href="https://github.com/devswha/gajae-code-app"><kbd><strong>🖥️ Gajae-Code App (deprecated)</strong></kbd></a>
   <br/>
   <sub>Deprecated: this community-built third-party app is no longer maintained (last release v2.0.0-beta.20, 2026-09-25). Its in-app updater and bundled SDK are out of date; do not install it for new setups.</sub>
@@ -168,7 +174,7 @@ API-key providers, local runtimes (Ollama, LM Studio, vLLM), and gateways (Cloud
 
 After you configure notifications (off by default), the agent can ping you on Telegram when it needs a decision — and you answer from anywhere:
 
-- **Coordinator/lifecycle session forum topics** with live/finalized output, context updates, image attachments, inline buttons, free-text replies, and typing indicators.
+- **Per-session forum topics** with live/finalized output, context updates, image attachments, inline buttons, free-text replies, and typing indicators.
 - **Configure once** from `/settings` → Notifications in a running session, or headless via `gjc notify setup|status|health|test|recovery`. Tokens are masked on entry and never displayed again.
 - **`gjc daemon`** lets sessions sharing a local agent directory and bot/chat configuration reuse a long-poll owner. Other GJC profiles, hosts, or applications polling the same token can still cause Telegram 409 conflicts.
 - Discord and Slack delivery ship alongside; the generic `action_needed`/`reply` protocol lets any bot or mobile app route answers back without terminal scraping.

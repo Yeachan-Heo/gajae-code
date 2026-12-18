@@ -3,8 +3,14 @@
  * environment a broker it launches starts from.
  */
 import { afterEach, expect, test } from "bun:test";
+import * as path from "node:path";
+import { getAgentDir } from "@gajae-code/utils";
 import { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
-import type { SdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
+import {
+	resolveSdkInternalSpawnCommandForTest,
+	type SdkInternalRuntimeDescriptorTestOptions,
+	type SdkInternalSpawnCommand,
+} from "../src/sdk/broker/runtime";
 
 const command: SdkInternalSpawnCommand = {
 	kind: "compiled",
@@ -30,6 +36,17 @@ test("a broker launched without an explicit environment starts from the one the 
 	expect(brokerSpawnEnvironmentForTest(command, { EXPLICIT: "1" })).toEqual({ EXPLICIT: "1" });
 });
 
+test("a relative agent directory in a named environment keeps its meaning, since the broker runs elsewhere", () => {
+	const absolute = path.resolve("absolute");
+	const expected = { GJC_CODING_AGENT_DIR: path.resolve("profile"), PI_CODING_AGENT_DIR: absolute };
+	const named = { GJC_CODING_AGENT_DIR: "./profile", PI_CODING_AGENT_DIR: absolute };
+	expect(brokerSpawnEnvironmentForTest(command, named)).toEqual(expected);
+	setBrokerLaunchEnvironment(named);
+	expect(brokerSpawnEnvironmentForTest(command)).toEqual(expected);
+	// The caller's object is left as it was.
+	expect(named.GJC_CODING_AGENT_DIR).toBe("./profile");
+});
+
 /** Runs `body` as if on `platform`, restoring the real one after. */
 function onPlatform<T>(platform: NodeJS.Platform, body: () => T): T {
 	const original = process.platform;
@@ -45,10 +62,22 @@ const sourceCommand: SdkInternalSpawnCommand = { kind: "bun-source", file: "bun"
 const mixedCase = {
 	PROVIDER_API_KEY: "k",
 	bun_options: "--inspect",
+	Bun_Inspect_Preload: "inert",
 	Bun_Options: "--inspect",
 	Gjc_Compiled: "1",
 	pi_compiled: "1",
 };
+
+test("on Windows, a relative agent directory is made absolute whatever the case of its name", () => {
+	const env = { Gjc_Coding_Agent_Dir: "./profile", pi_coding_agent_dir: "profile" };
+	const launched = (override?: NodeJS.ProcessEnv) =>
+		onPlatform("win32", () => brokerSpawnEnvironmentForTest({ ...command, env }, override));
+	// Inherited: what this process resolved the name to. Named by the caller: from this directory.
+	const own = path.resolve(getAgentDir());
+	expect(launched()).toEqual({ Gjc_Coding_Agent_Dir: own, pi_coding_agent_dir: own });
+	const profile = path.resolve("profile");
+	expect(launched(env)).toEqual({ Gjc_Coding_Agent_Dir: profile, pi_coding_agent_dir: profile });
+});
 
 test("on Windows, Bun flags and compiled markers are scrubbed whatever their case", () => {
 	setBrokerLaunchEnvironment(mixedCase);
@@ -64,4 +93,21 @@ test("on Windows, Bun flags and compiled markers are scrubbed whatever their cas
 test("on POSIX, where names are case-sensitive, only the exact names are Bun's flags and markers", () => {
 	setBrokerLaunchEnvironment({ ...mixedCase, BUN_OPTIONS: "--inspect", GJC_COMPILED: "1" });
 	expect(onPlatform("linux", () => brokerSpawnEnvironmentForTest(sourceCommand))).toEqual(mixedCase);
+});
+
+test("the launch environment of an SDK child follows the same rule", () => {
+	const markerPath = "/$bunfs/root/internal-source-marker-2178-abcd.txt";
+	const compiled: SdkInternalRuntimeDescriptorTestOptions = {
+		markerPath,
+		embeddedFiles: [{ name: path.basename(markerPath) }],
+	};
+	const launchEnvironment = (platform: NodeJS.Platform, options: SdkInternalRuntimeDescriptorTestOptions = {}) =>
+		onPlatform(
+			platform,
+			() =>
+				resolveSdkInternalSpawnCommandForTest("session-host-internal", { ...options, environment: mixedCase }).env,
+		);
+	expect(launchEnvironment("win32")).toEqual({ PROVIDER_API_KEY: "k" });
+	expect(launchEnvironment("win32", compiled)).toEqual({ PROVIDER_API_KEY: "k", Gjc_Compiled: "1", pi_compiled: "1" });
+	expect(launchEnvironment("linux")).toEqual(mixedCase);
 });
