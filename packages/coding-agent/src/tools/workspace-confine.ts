@@ -362,9 +362,9 @@ export function hostGitRefusal(directory: string): string | undefined {
  * pathname, so a directory the model can write would let it plant a symlink that
  * redirects those host reads and writes to any host file. A directory outside the root
  * (as written and as resolved) is fine, and so is one beneath the root's top-level
- * `.gjc`, which the model can neither write beneath nor rename, unless
- * `allowControlDirectory` is false: the model can still read there, so storage holding
- * secrets may not lie there either.
+ * `.gjc`, which the model can neither write, rename, nor read beneath, unless
+ * `allowControlDirectory` is false: storage holding secrets or code gjc loads stays
+ * outside the root altogether rather than relying on those name-based rules alone.
  */
 export function confinedStorageRefusal(
 	root: string,
@@ -390,7 +390,7 @@ export function confinedStorageRefusal(
 			if (allowControlDirectory && first === GJC_DIR) continue;
 			return allowControlDirectory
 				? `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could change or redirect what gjc reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`
-				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could read it or change what gjc reads and writes there. Keep it outside ${root}.`;
+				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}. Keep it outside ${root}, \`.gjc\` included.`;
 		}
 	}
 	return undefined;
@@ -400,7 +400,7 @@ export function confinedStorageRefusal(
  * Shared storage-placement admission for confined managers and SDK sessions: the
  * transcript directory and the transcript file's directory must stay outside the
  * model-writable root (or beneath its top-level `.gjc`), and the agent directory, which
- * holds credentials the model could read there, outside the root altogether.
+ * holds credentials, outside the root altogether.
  */
 export function confinedStoragePlacementRefusal(
 	root: string,

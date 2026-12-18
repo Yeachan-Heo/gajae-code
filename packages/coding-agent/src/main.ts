@@ -1050,9 +1050,10 @@ export function confineStorageLaunchRefusal(
 ): string | undefined {
 	const root = sessionManager.getCwd();
 	const sessionFile = sessionManager.getSessionFile();
-	// The model may read the root's `.gjc`, so the agent directory (credentials, every
-	// project's transcripts, the SDK broker's token) and gjc's user-wide storage
-	// (plugins and natives it loads, its databases and logs) may not lie there either.
+	// The agent directory (credentials, every project's transcripts, the SDK broker's
+	// token) and gjc's user-wide storage (plugins and natives it loads, its databases and
+	// logs) stay outside the root, `.gjc` included, rather than relying on the name-based
+	// rules that close `.gjc` to the model alone.
 	const unreadable = { allowControlDirectory: false };
 	let refusal =
 		(sessionDir ? confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
