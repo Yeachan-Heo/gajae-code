@@ -70,6 +70,7 @@ import {
 	generateSessionTitle,
 	titleInputObfuscator,
 	titlePersistedHistoryAllowed,
+	titleSummaryFallbackAllowed,
 } from "../utils/title-generator";
 import { handleAsideAcp } from "./helpers/aside";
 import { buildAutoroutingStatusReport } from "./helpers/autorouting-status";
@@ -177,7 +178,10 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 			runtime.session.messages,
 			runtime.sessionManager,
 			obfuscateText,
-			{ allowPersistedUserText: titlePersistedHistoryAllowed(runtime.settings) },
+			{
+				allowPersistedUserText: titlePersistedHistoryAllowed(runtime.settings),
+				allowSummaryFallback: titleSummaryFallbackAllowed(runtime.settings, runtime.sessionManager),
+			},
 		);
 		if (!input) {
 			return usage("Nothing to summarize yet — pass a title: /rename <title>", runtime);

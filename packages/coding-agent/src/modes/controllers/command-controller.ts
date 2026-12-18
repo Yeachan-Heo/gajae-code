@@ -70,6 +70,7 @@ import {
 	setSessionTerminalTitle,
 	titleInputObfuscator,
 	titlePersistedHistoryAllowed,
+	titleSummaryFallbackAllowed,
 } from "../../utils/title-generator";
 import { addChatChild, prepareTranscriptRebuild, syncPendingExecutionComponents } from "../utils/ui-helpers";
 
@@ -1428,7 +1429,10 @@ export class CommandController {
 					this.ctx.session.messages,
 					this.ctx.sessionManager,
 					obfuscateText,
-					{ allowPersistedUserText: titlePersistedHistoryAllowed(this.ctx.settings) },
+					{
+						allowPersistedUserText: titlePersistedHistoryAllowed(this.ctx.settings),
+						allowSummaryFallback: titleSummaryFallbackAllowed(this.ctx.settings, this.ctx.sessionManager),
+					},
 				);
 				if (!input) {
 					this.ctx.showError("Nothing to summarize yet — pass a title: /rename <title>");

@@ -4,7 +4,11 @@ import type { AgentMessage } from "@gajae-code/agent-core";
 import { MemoryBlobStore } from "../src/session/blob-store";
 import { SessionManager } from "../src/session/session-manager";
 import { MemorySessionStorage } from "../src/session/session-storage";
-import { buildConversationTitleInput, buildConversationTitleInputWithFallback } from "../src/utils/title-generator";
+import {
+	buildConversationTitleInput,
+	buildConversationTitleInputWithFallback,
+	titleSummaryFallbackAllowed,
+} from "../src/utils/title-generator";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 function user(content: unknown): AgentMessage {
@@ -81,6 +85,26 @@ describe("buildConversationTitleInputWithFallback", () => {
 		expect(buildConversationTitleInputWithFallback([], undefined)).toBeUndefined();
 	});
 
+	it("gates summary fallback on the current secret-policy scope when secrets are enabled", () => {
+		const settings = (enabled: boolean) =>
+			({
+				get: (key: string) => (key === "secrets.enabled" ? enabled : undefined),
+			}) as Parameters<typeof titleSummaryFallbackAllowed>[0];
+
+		expect(titleSummaryFallbackAllowed(settings(false), undefined)).toBe(true);
+		expect(titleSummaryFallbackAllowed(settings(true), { isTitleHistoryPolicyCurrent: () => true })).toBe(true);
+		expect(titleSummaryFallbackAllowed(settings(true), { isTitleHistoryPolicyCurrent: () => false })).toBe(false);
+		expect(titleSummaryFallbackAllowed(settings(true), undefined)).toBe(false);
+
+		const policy = persisted();
+		expect(policy.isTitleHistoryPolicyCurrent()).toBe(true);
+		expect(
+			buildConversationTitleInputWithFallback([summary("Hidden")], policy, undefined, {
+				allowSummaryFallback: false,
+			}),
+		).toBeUndefined();
+	});
+
 	it("prefers live user messages, then persisted user text, then the summary", () => {
 		const session = persisted("persisted message");
 		expect(buildConversationTitleInputWithFallback([user("live message")], session)).toBe("live message");
@@ -124,6 +148,7 @@ describe("buildConversationTitleInputWithFallback", () => {
 				const after = resumed.getObservabilityStatsForTests();
 				expect(after.residentImageReadCount).toBe(before.residentImageReadCount);
 				expect(after.coldSpillReadCount).toBe(before.coldSpillReadCount);
+				expect(resumed.isTitleHistoryPolicyCurrent()).toBe(false);
 			} finally {
 				await resumed.close();
 			}

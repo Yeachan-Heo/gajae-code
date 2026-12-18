@@ -9,8 +9,10 @@ import { CommandController } from "../src/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 import type { AgentSession } from "../src/session/agent-session";
 import type { SessionManager } from "../src/session/session-manager";
+import { SessionManager as RealSessionManager } from "../src/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../src/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "../src/slash-commands/types";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 const model = {
 	provider: "test-provider",
@@ -78,10 +80,10 @@ function createTitleSession(messages: AgentMessage[], secretsEnabled?: boolean):
 }
 
 /** Production renames go through AgentSession, which owns the session manager. */
-function bindSessionManager(session: AgentSession, manager: ReturnType<typeof createManager>): void {
+function bindSessionManager(session: AgentSession, manager: SessionManager): void {
 	Object.assign(session, {
 		sessionManager: manager,
-		setSessionName: (name: string, source: string) => manager.setSessionName(name, source),
+		setSessionName: (name: string, source: string) => manager.setSessionName(name, source as "auto" | "user"),
 	});
 }
 
@@ -97,22 +99,29 @@ function createManager(persistedUserTexts: string[] = []): SessionManager & {
 	_cwd: string;
 	_persistedUserTexts: string[];
 	_persistedUserTextReads: number;
+	_titleHistoryPolicyCurrent: boolean;
 	moveTo: (cwd: string) => Promise<void>;
 	setSessionName: (name: string, source: string) => Promise<boolean>;
+	isTitleHistoryPolicyCurrent: () => boolean;
 } {
 	const manager = {
 		_sessionName: "Original",
 		_cwd: "/tmp/project",
 		_persistedUserTexts: persistedUserTexts,
 		_persistedUserTextReads: 0,
+		_titleHistoryPolicyCurrent: true,
 		getCwd() {
 			return this._cwd;
 		},
 		async moveTo(cwd: string) {
 			this._cwd = cwd;
+			this._titleHistoryPolicyCurrent = false;
 		},
 		getSessionName() {
 			return this._sessionName;
+		},
+		isTitleHistoryPolicyCurrent() {
+			return this._titleHistoryPolicyCurrent;
 		},
 		async setSessionName(name: string) {
 			this._sessionName = name;
@@ -128,19 +137,26 @@ function createManager(persistedUserTexts: string[] = []): SessionManager & {
 		_cwd: string;
 		_persistedUserTexts: string[];
 		_persistedUserTextReads: number;
+		_titleHistoryPolicyCurrent: boolean;
 		moveTo: (cwd: string) => Promise<void>;
 		setSessionName: (name: string, source: string) => Promise<boolean>;
+		isTitleHistoryPolicyCurrent: () => boolean;
 	};
 }
 
-function createTuiContext(session: AgentSession, sessionManager: SessionManager, showStatus: ReturnType<typeof vi.fn>) {
+function createTuiContext(
+	session: AgentSession,
+	sessionManager: SessionManager,
+	showStatus: ReturnType<typeof vi.fn>,
+	showError: ReturnType<typeof vi.fn> = vi.fn(),
+) {
 	const ctx = {
 		session,
 		sessionManager,
 		settings: session.settings,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorBorderColor: vi.fn(),
-		showError: vi.fn(),
+		showError,
 		showStatus,
 	} as unknown as InteractiveModeContext;
 	return ctx;
@@ -169,14 +185,21 @@ interface RenameOutboundOptions {
 	onManager?: (manager: ReturnType<typeof createManager>) => void;
 }
 
-async function renameOutbound(
+interface RenameOutboundAttempt {
+	sent: string | undefined;
+	manager: ReturnType<typeof createManager>;
+	completeSimpleCalls: number;
+	notices: string[];
+}
+
+async function attemptRenameOutbound(
 	entry: "tui" | "acp",
 	secretsEnabled: boolean,
 	text: string,
 	token = STRADDLE_SECRET,
 	movedCwd?: string,
 	options?: RenameOutboundOptions,
-): Promise<string> {
+): Promise<RenameOutboundAttempt> {
 	const saved: Record<string, string | undefined> = {};
 	for (const key of Object.keys(process.env)) {
 		if (!SECRET_ENV_NAME.test(key)) continue;
@@ -193,22 +216,31 @@ async function renameOutbound(
 		options?.onManager?.(manager);
 		bindSessionManager(session, manager);
 		if (movedCwd) await manager.moveTo(movedCwd);
+		const notices: string[] = [];
 		if (entry === "tui") {
-			const controller = new CommandController(createTuiContext(session, manager, vi.fn()));
+			const showError = vi.fn();
+			const showStatus = vi.fn();
+			const controller = new CommandController(createTuiContext(session, manager, showStatus, showError));
 			await controller.handleRenameCommand();
+			for (const call of [...showError.mock.calls, ...showStatus.mock.calls]) notices.push(String(call[0]));
 		} else {
 			const runtime = {
 				session,
 				sessionManager: manager,
 				settings: session.settings,
 				cwd: DIGEST_EMPTY_DIR,
-				output: () => {},
+				output: (text: string) => notices.push(text),
 				refreshCommands: () => {},
 				reloadPlugins: async () => {},
 			} as unknown as SlashCommandRuntime;
 			await executeAcpBuiltinSlashCommand("/rename", runtime);
 		}
-		return outboundTitle(completeSimple);
+		return {
+			sent: completeSimple.mock.calls.length > 0 ? outboundTitle(completeSimple) : undefined,
+			manager,
+			completeSimpleCalls: completeSimple.mock.calls.length,
+			notices,
+		};
 	} finally {
 		delete process.env.TITLE_TOKEN;
 		for (const [key, value] of Object.entries(saved)) {
@@ -216,6 +248,19 @@ async function renameOutbound(
 			else process.env[key] = value;
 		}
 	}
+}
+
+async function renameOutbound(
+	entry: "tui" | "acp",
+	secretsEnabled: boolean,
+	text: string,
+	token = STRADDLE_SECRET,
+	movedCwd?: string,
+	options?: RenameOutboundOptions,
+): Promise<string> {
+	const result = await attemptRenameOutbound(entry, secretsEnabled, text, token, movedCwd, options);
+	if (result.sent === undefined) throw new Error("title request had no user text");
+	return result.sent;
 }
 
 describe("session title regeneration ordering", () => {
@@ -278,6 +323,45 @@ describe("session title regeneration ordering", () => {
 
 		expect(manager._sessionName).toBe("Manual");
 		expect(output).toEqual(["Session renamed to Manual."]);
+	});
+
+	it("commits a pending TUI title regeneration across assistant and tool-result appends", async () => {
+		const completion = Promise.withResolvers<unknown>();
+		const completeSimpleCalled = Promise.withResolvers<void>();
+		const completeSimple = vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			completeSimpleCalled.resolve();
+			return completion.promise as never;
+		});
+
+		const manager = RealSessionManager.inMemory("/tmp/project");
+		manager.appendMessage(user("Investigate the original task") as Parameters<typeof manager.appendMessage>[0]);
+		const session = createTitleSession([]);
+		(session as unknown as { messages: AgentMessage[] }).messages = manager.buildSessionContext().messages;
+		bindSessionManager(session, manager);
+		const showStatus = vi.fn();
+		const showError = vi.fn();
+		const controller = new CommandController(createTuiContext(session, manager, showStatus, showError));
+
+		const pending = controller.handleRenameCommand();
+		await completeSimpleCalled.promise;
+		manager.appendMessage(makeAssistantMessage());
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "tool output" }],
+			isError: false,
+			timestamp: Date.now(),
+		} as Parameters<typeof manager.appendMessage>[0]);
+		(session as unknown as { messages: AgentMessage[] }).messages = manager.buildSessionContext().messages;
+
+		completion.resolve(titleResponse("Generated during turn"));
+		await pending;
+
+		expect(completeSimple).toHaveBeenCalledTimes(1);
+		expect(showError).not.toHaveBeenCalled();
+		expect(manager.getSessionName()).toBe("Generated during turn");
+		expect(showStatus).toHaveBeenCalledWith('Session renamed to "Generated during turn".');
 	});
 });
 
@@ -345,16 +429,37 @@ describe("rename digest secret boundary", () => {
 			const summaryText = "Compacted source work";
 			let manager: ReturnType<typeof createManager> | undefined;
 
-			const sent = await renameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, destinationCwd, {
+			const result = await attemptRenameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, destinationCwd, {
 				messages: [summaryMessage(summaryText)],
 				persistedUserTexts: [`deploy with ${sourceSecret}`],
 				onManager: value => {
 					manager = value;
 				},
 			});
-			expect(sent).not.toContain(sourceSecret);
-			expect(sent).toBe(`<user-message>\n${summaryText}\n</user-message>`);
+			expect(result.sent).toBeUndefined();
+			expect(result.completeSimpleCalls).toBe(0);
+			expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
 			expect(manager?._persistedUserTextReads).toBe(0);
+		});
+
+		it(`refuses a secret-bearing summary after moving cwd with secrets enabled for ${entry} /rename`, async () => {
+			const destinationCwd = await fs.mkdtemp(join(tmpdir(), "title-regen-source-summary-"));
+			tempDirs.push(destinationCwd);
+			const sourceSecret = "source-project-summary-secret-7970";
+
+			const result = await attemptRenameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, destinationCwd, {
+				messages: [summaryMessage(`Compacted source work with ${sourceSecret}`)],
+			});
+			expect(result.sent).toBeUndefined();
+			expect(result.completeSimpleCalls).toBe(0);
+			expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
+		});
+
+		it(`still uses summary fallback with secrets enabled while the session policy is current for ${entry} /rename`, async () => {
+			const result = await attemptRenameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, undefined, {
+				messages: [summaryMessage("Safe compacted summary")],
+			});
+			expect(result.sent).toBe("<user-message>\nSafe compacted summary\n</user-message>");
 		});
 
 		it(`reads persisted title text once for ${entry} /rename freshness validation`, async () => {

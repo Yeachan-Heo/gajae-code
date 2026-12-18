@@ -100,11 +100,26 @@ export function buildConversationTitleInput(
 /**
  * Whether persisted history can be used as title input under current settings. When secret
  * obfuscation is enabled, the source project's secret policy for old persisted entries cannot
- * be recovered after a session move, so only sanitized live summaries are eligible.
+ * be recovered after a session move, so only live user messages are eligible.
  */
 export function titlePersistedHistoryAllowed(settings: Settings): boolean {
 	const reader = settings as Partial<Pick<Settings, "get">>;
 	return typeof reader.get !== "function" || reader.get("secrets.enabled") !== true;
+}
+
+/**
+ * Whether a compaction or branch summary can be used as title input. When secret obfuscation is
+ * enabled, the summary's source-project secret policy is only trustworthy while the session still
+ * belongs to the scope it was created in; a moved or reopened session must not send it.
+ */
+export function titleSummaryFallbackAllowed(
+	settings: Settings,
+	sessionManager: { isTitleHistoryPolicyCurrent?: () => boolean } | undefined,
+): boolean {
+	if (titlePersistedHistoryAllowed(settings)) return true;
+	return (
+		typeof sessionManager?.isTitleHistoryPolicyCurrent === "function" && sessionManager.isTitleHistoryPolicyCurrent()
+	);
 }
 
 /**
@@ -117,7 +132,7 @@ export function buildConversationTitleInputWithFallback(
 	messages: readonly AgentMessage[],
 	sessionManager: Pick<SessionManager, "getActiveBranchUserTexts"> | undefined,
 	obfuscateText?: (text: string) => string,
-	options: { allowPersistedUserText?: boolean } = {},
+	options: { allowPersistedUserText?: boolean; allowSummaryFallback?: boolean } = {},
 ): string | undefined {
 	const live = buildConversationTitleInput(messages, obfuscateText);
 	if (live) return live;
@@ -129,6 +144,7 @@ export function buildConversationTitleInputWithFallback(
 			? formatUserMessagesForTitle(sessionManager.getActiveBranchUserTexts(), obfuscateText)
 			: undefined;
 	if (persisted) return persisted;
+	if (options.allowSummaryFallback === false) return undefined;
 
 	// Select the latest eligible active-path summary so the generated title reflects
 	// the current context. Active-path summaries are oldest first, so iterate backwards

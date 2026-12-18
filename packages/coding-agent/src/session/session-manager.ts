@@ -8701,6 +8701,8 @@ export class SessionManager {
 	#preparedNewSessions = new Set<PreparedNewSessionState>();
 	#sessionName: string | undefined;
 	#titleSource: "auto" | "user" | undefined;
+	/** False once the transcript is reopened or moved away from its summary-origin secret scope. */
+	#titleHistoryPolicyTrusted = true;
 	#sessionFileValue: string | undefined;
 	/**
 	 * The transcript path. Every change re-records it in the claimed session's sidecar (design §2.8),
@@ -9366,7 +9368,6 @@ export class SessionManager {
 
 	#bumpEntryRevision(): void {
 		this.#entryRevision++;
-		invalidateSessionTitleGeneration(this);
 		this.#resetMaterializedCaches();
 	}
 
@@ -9903,6 +9904,7 @@ export class SessionManager {
 				: undefined;
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
+			this.#titleHistoryPolicyTrusted = candidate.#titleHistoryPolicyTrusted;
 			this.#lazyReopenAttempted = candidate.#lazyReopenAttempted;
 			this.#lazyReopenSucceeded = candidate.#lazyReopenSucceeded;
 			this.#lazyReopenFallbackReason = candidate.#lazyReopenFallbackReason;
@@ -10098,6 +10100,7 @@ export class SessionManager {
 		this.#bindSessionId(state.sessionId);
 		this.#sessionName = state.header.title;
 		this.#titleSource = state.header.titleSource;
+		this.#titleHistoryPolicyTrusted = true;
 		this.#sessionFile = state.sessionFile;
 		this.#managedRangeExpectedDescriptor = undefined;
 		this.#managedPersistExpectedIdentity = undefined;
@@ -11435,6 +11438,7 @@ export class SessionManager {
 		this.#bindSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
 		this.#flushed = true;
@@ -13423,6 +13427,7 @@ export class SessionManager {
 		const previousSessionFile = this.#sessionFile;
 		const previousDestination = this.destination;
 		const previousPersistIdentity = this.#managedPersistExpectedIdentity;
+		const previousTitleHistoryPolicyTrusted = this.#titleHistoryPolicyTrusted;
 		// The native move remains uncommitted across callback returns and awaits.
 		// Reject nested non-noops before validation, including deferred invocation.
 		if (owner !== undefined && this.#uncommittedCwdMoveOwner === owner && path.resolve(newCwd) !== this.cwd)
@@ -13848,6 +13853,8 @@ export class SessionManager {
 		this.cwd = resolvedCwd;
 		this.sessionDir = newSessionDir;
 		this.destination = nextDestination;
+		this.#titleHistoryPolicyTrusted = false;
+		invalidateSessionTitleGeneration(this);
 		this.#managedTranscriptStoreCache =
 			managedMove && managedDestinationStore
 				? { directory: path.resolve(newSessionDir), store: managedDestinationStore }
@@ -13893,6 +13900,7 @@ export class SessionManager {
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
 				this.destination = previousDestination;
+				this.#titleHistoryPolicyTrusted = previousTitleHistoryPolicyTrusted;
 				this.#managedTranscriptStoreCache =
 					managedMove && managedSourceStore
 						? { directory: path.resolve(previousSessionDir), store: managedSourceStore }
@@ -19752,6 +19760,11 @@ export class SessionManager {
 		return this.cwd;
 	}
 
+	/** Whether persisted summaries stay in this manager's current secret-policy scope. */
+	isTitleHistoryPolicyCurrent(): boolean {
+		return this.#titleHistoryPolicyTrusted;
+	}
+
 	/** Get usage statistics across all assistant messages in the session. */
 	getUsageStatistics(): UsageStatistics {
 		return this.#usageStatistics;
@@ -22394,6 +22407,8 @@ export class SessionManager {
 			if (!(error instanceof SessionNearLimitAppendError) || !error.entryRetained) throw error;
 			if (!this.evictCompactedContent(entry.firstKeptEntryId, id).evictedEntries) throw error;
 			this.#rewriteFileSync();
+		} finally {
+			if (this.#byId.has(entry.id)) invalidateSessionTitleGeneration(this);
 		}
 		return entry.id;
 	}
@@ -22533,9 +22548,11 @@ export class SessionManager {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 		this.#deactivateColdForBranchMutation();
+		let titleInputChanged = false;
 		for (const updated of entries) {
 			const canonical = this.#byId.get(updated.id);
 			if (canonical?.type !== "message") continue;
+			if (canonical.message.role === "user") titleInputChanged = true;
 			const residentEntry = this.#prepareEntryForCurrentResidentStore({
 				...canonical,
 				message: updated.message,
@@ -22546,6 +22563,7 @@ export class SessionManager {
 		this.#hasResidentSentinel = undefined;
 		this.#bumpEntryRevision();
 		this.#replayMetadataRevision++;
+		if (titleInputChanged) invalidateSessionTitleGeneration(this);
 	}
 
 	/** Write mutated custom-message entries back into the canonical entry store by id. */
@@ -23020,6 +23038,7 @@ export class SessionManager {
 		let payloadRefs = 0;
 		let alreadyEvictedEntries = 0;
 		let mutated = false;
+		let titleInputChanged = false;
 		try {
 			for (const id of ids) {
 				if (id === firstKeptEntryId) break;
@@ -23063,6 +23082,7 @@ export class SessionManager {
 				}
 				originals?.push(entry);
 				this.#replaceCanonicalEntry(nextEntry);
+				if (entry.type === "message" && entry.message.role === "user") titleInputChanged = true;
 				mutated = true;
 				evictedEntries++;
 				payloadRefs += writes.length;
@@ -23073,6 +23093,7 @@ export class SessionManager {
 				this.#needsFullRewriteOnNextPersist = true;
 				this.#bumpEntryRevision();
 				this.#replayMetadataRevision++;
+				if (titleInputChanged) invalidateSessionTitleGeneration(this);
 				this.#materializedEntriesCache = undefined;
 				this.#materializedEntriesRevision = -1;
 				this.#sessionContextCache = undefined;
@@ -24202,7 +24223,11 @@ export class SessionManager {
 			details,
 			fromExtension,
 		};
-		this.#appendEntry(entry);
+		try {
+			this.#appendEntry(entry);
+		} finally {
+			if (this.#byId.has(entry.id)) invalidateSessionTitleGeneration(this);
+		}
 		return entry.id;
 	}
 
