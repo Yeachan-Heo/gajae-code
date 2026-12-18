@@ -172,6 +172,7 @@ import {
 	MCPManager,
 	type MCPToolCache,
 	resolveMCPToolCache,
+	resolveMCPToolImplementationIdentity,
 } from "../runtime-mcp";
 import { createMCPFormInputHandler } from "../runtime-mcp/elicitation";
 import { type MCPLoadResult, omitUnapprovedProjectStdio } from "../runtime-mcp/manager";
@@ -4614,6 +4615,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						session.credentialSessionId,
 						modelRegistry.getAuthStorageOwner(),
 					);
+					const activeToolNames = session
+						.getActiveToolNames()
+						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
+					const mcpToolEntries: Array<[string, string]> = [];
+					for (const name of activeToolNames) {
+						const tool = session.getToolByName(name);
+						if (!tool || !isMCPBridgeTool(tool)) continue;
+						const identity = resolveMCPToolImplementationIdentity(
+							tool as typeof tool & { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+							serverName => mcpManager?.getServerImplementationIdentity(serverName),
+						);
+						if (typeof identity !== "string")
+							throw new Error("Hosted children require MCP server implementation identity.");
+						mcpToolEntries.push([name, identity]);
+					}
 					return {
 						version: 1,
 						agentDir,
@@ -4621,9 +4637,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
 						enableMcpAutoload,
 						modelId: `${session.model.provider}/${session.model.id}`,
-						tools: session
-							.getActiveToolNames()
-							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+						tools: activeToolNames,
+						mcpTools: Object.fromEntries(mcpToolEntries),
 						readOnly: Boolean(
 							options.bashRestrictionProfile ||
 								options.bashAllowedPrefixes?.length ||
@@ -6523,6 +6538,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			rebuildSystemPrompt,
 			getMcpServerInstructions:
 				explicitMcpConfigPath === undefined ? () => mcpManager?.getServerInstructions() : undefined,
+			resolveMcpServerIdentity: serverName => mcpManager?.getServerImplementationIdentity(serverName),
 			workspaceTree:
 				options.workspaceTree ??
 				(workspaceTreeMode === "eager" || noWorkspaceScan ? resolvedWorkspaceTree : undefined),
