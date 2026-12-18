@@ -32,6 +32,7 @@ const AUTHORIZATION_HEADER_PREFIX = String.raw`(?<![A-Za-z0-9_-])((?:\\*["'\x60]
 const CREDENTIAL_COMPOUND_FIELD_PREFIX =
 	"(?:api|account|access|refresh|id|session|client|aws|secret|private|encryption|signing|key)";
 const CREDENTIAL_VALUE_QUOTED_BOUNDARY = String.raw`(?=$|[\s,;}):.\]]|/?>)`;
+const CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN = new RegExp(`^${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`);
 const CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN = String.raw`[^\s,;}\]]*`;
 const CREDENTIAL_AUTHORIZATION_VALUE_PATTERN = new RegExp(
 	String.raw`${AUTHORIZATION_HEADER_PREFIX}(?!\s*(?:["'«\x60]|\\+["'\x60]))(?:(?!\\+n|\\+r\\+n)[^\r\n])+`,
@@ -573,13 +574,17 @@ function redactSourceCredentials(content: string): string {
 }
 
 /**
- * Whether a quoted value spanning lines is a folded header/continuation value. A quoted
- * scalar that is unterminated on its opening line stays line-bounded unless the
+ * Whether a quoted value spanning lines is masked. A closed quote followed by a value
+ * boundary masks the whole value; an unterminated quote stays line-bounded unless the
  * continuation is indented (or closes the quote at end of line after an indented line).
  */
 function isFoldedMultilineQuotedValue(text: string, value: string, closingQuote: number): boolean {
+	const afterClosingQuote = text.slice(closingQuote + 1);
+	if (closingQuote < text.length && CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(afterClosingQuote)) {
+		return true;
+	}
 	const continuationLines = value.split("\n").slice(1);
-	const closingQuoteEndsLine = /^(?:\r?\n|$)/.test(text.slice(closingQuote + 1));
+	const closingQuoteEndsLine = /^(?:\r?\n|$)/.test(afterClosingQuote);
 	let hasIndentedContinuation = false;
 	for (let i = 0; i < continuationLines.length; i++) {
 		const line = continuationLines[i]!;

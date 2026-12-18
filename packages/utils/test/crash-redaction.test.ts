@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { redactCrashSecrets, redactCrashSecretsV1 } from "../src/crash-redaction";
+import { redactCrashSecrets, redactCrashSecretsPreservingLines, redactCrashSecretsV1 } from "../src/crash-redaction";
 
 const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
@@ -23,12 +23,31 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 
 	it("keeps unterminated quoted values line-bounded alongside colon fields", () => {
 		const input = 'database: postgresql+asyncpg://host/db\npassword="secret\nstack "frame"\nafter=keep';
-		expect(redactCrashSecrets(input)).toBe(
-			'database: postgresql+asyncpg://host/db\npassword="«redacted»\nstack "frame"\nafter=keep',
-		);
-		expect(redactCrashSecrets('token: "prefix\n  continuation-secret\nend"')).toBe(
-			'token: "«redacted»\n«redacted»\n«redacted»"',
-		);
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact(input)).toBe(
+				'database: postgresql+asyncpg://host/db\npassword="«redacted»\nstack "frame"\nafter=keep',
+			);
+			expect(redact('token: "prefix\n  continuation-secret\nend"')).toBe(
+				'token: "«redacted»\n«redacted»\n«redacted»"',
+			);
+		}
+	});
+
+	it("masks closed multiline quoted values with unindented continuations in both redactors", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact('url=https://example.invalid\npassword="first\nsecond"\nafter=keep')).toBe(
+				'url=https://example.invalid\npassword="«redacted»\n«redacted»"\nafter=keep',
+			);
+			expect(redact('token: "prefix\ncontinuation-secret\nend" note=keep')).toBe(
+				'token: "«redacted»\n«redacted»\n«redacted»" note=keep',
+			);
+			expect(redact("token: 'prefix\ncontinuation-secret\nend'\nsafe=keep")).toBe(
+				"token: '«redacted»\n«redacted»\n«redacted»'\nsafe=keep",
+			);
+			expect(redact("token: `prefix\ncontinuation-secret\nend`\nsafe=keep")).toBe(
+				"token: `«redacted»\n«redacted»\n«redacted»`\nsafe=keep",
+			);
+		}
 	});
 
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
