@@ -118,6 +118,86 @@ describe("SDK session index lock contention (#4544)", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("parses shared history outside the lock on a cold reader open, including concurrent prefix growth", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(os.tmpdir(), "gjc-cold-open-prepared-"));
+		const sessionsDir = path.join(dir, "sdk", "sessions");
+		const log = path.join(sessionsDir, "index.jsonl");
+		const signed = (indexSeq: number, sessionId: string): SessionIndexEvent => {
+			const unsigned: Omit<SessionIndexEvent, "checksum"> = {
+				...event(sessionId),
+				version: SESSION_INDEX_EVENT_VERSION,
+				indexSeq,
+				ts: Date.now(),
+			};
+			return { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
+		};
+		const history = Array.from({ length: 1024 }, (_, i) => signed(i + 1, `cold-open-history-${i}`));
+		await fs.mkdir(sessionsDir, { recursive: true });
+		await Bun.write(
+			path.join(sessionsDir, "index.snapshot.json"),
+			JSON.stringify({ version: SESSION_INDEX_EVENT_VERSION, indexSeq: 512, events: history.slice(0, 512) }),
+		);
+		await Bun.write(
+			log,
+			`${history
+				.slice(512)
+				.map(row => JSON.stringify(row))
+				.join("\n")}\n`,
+		);
+		const realWithFileLock = lockModule.withFileLock;
+		const parse = JSON.parse;
+		let locked = false;
+		let lockedHistoryParses = 0;
+		let unlockedHistoryParses = 0;
+		let acquisitions = 0;
+		const locking = vi.spyOn(lockModule, "withFileLock").mockImplementation(async (file, fn, options) => {
+			acquisitions++;
+			// A host registers after the reader prepared its scan but before the
+			// reader acquires the lock. The prepared prefix is unchanged, so only
+			// this row is parsed and checksummed while the lock is held.
+			await realWithFileLock(
+				file,
+				async () => {
+					await fs.appendFile(log, `${JSON.stringify(signed(1025, "racing-registration"))}\n`);
+				},
+				options,
+			);
+			return await realWithFileLock(
+				file,
+				async () => {
+					locked = true;
+					try {
+						return await fn();
+					} finally {
+						locked = false;
+					}
+				},
+				options,
+			);
+		});
+		const parsing = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+			if (String(text).includes("cold-open-history-")) {
+				if (locked) lockedHistoryParses++;
+				else unlockedHistoryParses++;
+			}
+			return parse(text, reviver);
+		});
+		try {
+			const reader = await new SessionIndex(dir).open();
+			expect(acquisitions).toBe(1);
+			// One snapshot document and 512 log rows, all before the lock.
+			expect(unlockedHistoryParses).toBe(513);
+			expect(lockedHistoryParses).toBe(0);
+			// The row committed between preparation and acquisition is not lost.
+			expect(reader.indexSeq).toBe(1025);
+			expect(reader.listSessions().sessions).toHaveLength(1025);
+			expect(await reader.refreshIfChanged()).toBe(false);
+		} finally {
+			parsing.mockRestore();
+			locking.mockRestore();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 	it("reports the live lock owner when a launch exhausts the lock budget", async () => {
 		const dir = await trackedTemp.mkdtemp(path.join(os.tmpdir(), "gjc-4544-owner-"));
 		const sessionsDir = path.join(dir, "sdk", "sessions");
