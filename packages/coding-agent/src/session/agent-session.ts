@@ -26315,7 +26315,7 @@ export class AgentSession {
 	): Promise<PreparedModelProfileActivation | undefined> {
 		const activeProfile = this.getActiveModelProfile();
 		if (!activeProfile) return undefined;
-		const projectSourcedDefault = this.#isProjectSourcedModelProfileDefault(activeProfile, settingsCandidate);
+		const projectSourcedDefault = this.#activatedModelProfileProjectSourced;
 		try {
 			return await prepareModelProfileActivation({
 				session: this,
@@ -37700,7 +37700,7 @@ export class AgentSession {
 				this.setActiveModelProfile(
 					targetActiveModelProfile,
 					targetProfileWasActivated,
-					targetProfileWasActivated && this.#isProjectSourcedModelProfileDefault(targetActiveModelProfile),
+					targetProfileWasActivated && this.#activatedModelProfileProjectSourced,
 				);
 				this.#defaultFallbackController = undefined;
 				if (defaultEntries.length > 0) {

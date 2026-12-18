@@ -622,24 +622,29 @@ function concretizeMaterializedAssignmentValues(
 			// Unrelated durable roles stay verbatim so a stale selector in another
 			// role cannot block materializing the profile-owned or selected roles.
 			if (!rolesToConcretize.has(role)) return [role, selectorValue];
-			const concrete = normalizeModelSelectorValue(selectorValue)
-				.map(selector => {
-					if (splitSelectorThinkingSuffix(selector).selector.includes("/")) return selector;
-					const resolved = resolveModelRoleValue(selector, authenticatedModels, {
-						settings: options.settings as Settings,
-						modelRegistry,
-						sessionId,
-						credentialSessionId,
-						aliasIntent: "preset-equivalent",
-					});
-					if (!resolved.model) return undefined;
-					const concreteSelector = `${resolved.model.provider}/${resolved.model.id}`;
-					return resolved.explicitThinkingLevel && resolved.thinkingLevel
-						? formatModelSelectorValue(concreteSelector, resolved.thinkingLevel)
-						: concreteSelector;
-				})
-				.filter((selector): selector is string => selector !== undefined);
-			if (concrete.length === 0) {
+			let hasConcreteSelector = false;
+			const concrete = normalizeModelSelectorValue(selectorValue).map(selector => {
+				if (splitSelectorThinkingSuffix(selector).selector.includes("/")) {
+					hasConcreteSelector = true;
+					return selector;
+				}
+				const resolved = resolveModelRoleValue(selector, authenticatedModels, {
+					settings: options.settings as Settings,
+					modelRegistry,
+					sessionId,
+					credentialSessionId,
+					aliasIntent: "preset-equivalent",
+				});
+				// Preserve unavailable fallback members so a later credential change can
+				// still resolve them instead of permanently truncating the chain.
+				if (!resolved.model) return selector;
+				hasConcreteSelector = true;
+				const concreteSelector = `${resolved.model.provider}/${resolved.model.id}`;
+				return resolved.explicitThinkingLevel && resolved.thinkingLevel
+					? formatModelSelectorValue(concreteSelector, resolved.thinkingLevel)
+					: concreteSelector;
+			});
+			if (!hasConcreteSelector) {
 				throw new Error(
 					`Active model profile assignment ${role} could not be concretized: ${normalizeModelSelectorValue(selectorValue).join(", ")}`,
 				);

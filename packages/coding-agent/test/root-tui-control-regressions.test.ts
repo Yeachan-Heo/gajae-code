@@ -74,7 +74,10 @@ afterEach(async () => {
 });
 
 /** The fixture catalog; `profileDefault` is the preset's DEFAULT chain. */
-function modelsConfig(profileDefault: readonly string[]): string {
+function modelsConfig(
+	profileDefault: readonly string[],
+	profileExecutor: string | readonly string[] = fallbackSelector,
+): string {
 	return JSON.stringify({
 		providers: {
 			[provider]: {
@@ -95,7 +98,7 @@ function modelsConfig(profileDefault: readonly string[]): string {
 		profiles: {
 			[profileName]: {
 				required_providers: [provider],
-				model_mapping: { default: profileDefault, executor: fallbackSelector },
+				model_mapping: { default: profileDefault, executor: profileExecutor },
 			},
 			[staleProfileName]: {
 				required_providers: [provider],
@@ -110,6 +113,7 @@ async function fixture(options?: {
 	projectSettings?: Record<string, unknown>;
 	globalModelRoles?: Record<string, unknown>;
 	globalAgentModelOverrides?: Record<string, unknown>;
+	profileExecutor?: string | readonly string[];
 }): Promise<Fixture> {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-root-control-"));
 	roots.push(root);
@@ -135,7 +139,7 @@ async function fixture(options?: {
 			...(options?.durableDefaultProfile ? { modelProfile: { default: options.durableDefaultProfile } } : {}),
 		}),
 	);
-	await Bun.write(path.join(agentDir, "models.yml"), modelsConfig(defaultChain));
+	await Bun.write(path.join(agentDir, "models.yml"), modelsConfig(defaultChain, options?.profileExecutor));
 	const settings = await Settings.loadForScope({ cwd, agentDir });
 	settingsStores.push(settings);
 	const auth = await AuthStorage.create(path.join(root, "auth.db"));
@@ -521,6 +525,27 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		});
 	});
 
+	it("preserves unavailable bare fallback members when default selection materializes profile roles", async () => {
+		const unavailableAlias = "retired-shared-root-alias";
+		const f = await fixture({ profileExecutor: [unavailableAlias, fallbackSelector] });
+		await activatePreset(f);
+		expect(f.settings.get("task.agentModelOverrides").executor).toEqual([unavailableAlias, fallbackSelector]);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({
+			executor: [unavailableAlias, fallbackSelector],
+		});
+	});
+
 	it("preserves unrelated runtime role overrides on role-only materialization", async () => {
 		const f = await fixture();
 		await activatePreset(f);
@@ -663,6 +688,37 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("modelProfile.ownership")).toBeUndefined();
 		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+	});
+
+	it("preserves explicit activation provenance across session switch when a project default names the same profile", async () => {
+		const f = await fixture({
+			projectSettings: { modelProfile: { default: profileName } },
+		});
+		await activatePreset(f);
+		const targetManager = SessionManager.create(f.cwd, SessionManager.managedDestination(f.cwd, f.agentDir));
+		targetManager.appendMessage(user("target session"));
+		await targetManager.ensureOnDisk();
+		await targetManager.flush();
+		const targetFile = targetManager.getSessionFile();
+		await targetManager.closeStrict();
+		if (!targetFile) throw new Error("Missing target session file");
+		f.settings.set("session.resumeModelBehavior", "useCurrentDefault");
+
+		expect(await f.session.switchSession(targetFile)).toBe(true);
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: fallbackSelector });
 	});
 
 	it("keeps a concurrent role-only update committed while default selection is staging", async () => {
@@ -811,6 +867,32 @@ describe("#7824 configuration reload that changes the active profile in a root T
 			}
 		});
 	}
+
+	it("preserves explicit activation provenance across configuration reload when a project default names the same profile", async () => {
+		const f = await fixture({
+			projectSettings: { modelProfile: { default: profileName } },
+		});
+		await activatePreset(f);
+		const candidate = await reloadCandidate(f, 1);
+		await expect(f.session.reloadConfiguration(candidate, new AbortController().signal)).resolves.toMatchObject({
+			applied: true,
+			modelsChanged: true,
+		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: fallbackSelector });
+	});
 });
 
 describe("#7823/#7824 interactive TUI command path after a canonical message", () => {
