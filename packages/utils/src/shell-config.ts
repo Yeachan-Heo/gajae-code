@@ -16,14 +16,17 @@ import {
 	currentSkippedAutoloadMode,
 	type ProjectDotenvMode,
 	type ProjectEnvDeclarations,
+	type ProjectEnvSnapshot,
 	projectEnvDeclarationsFromSnapshot,
 	projectEnvDirs,
 	projectEnvSnapshot,
 	projectEnvSnapshotFromDeclarations,
 	savedEnvValue,
+	startupProcessEnvironmentSnapshot,
 	startupProjectEnvCapturedFiles,
 	startupProjectEnvModes,
 } from "./env-file";
+import { exportedEnvValue } from "./exported-env";
 import { $which } from "./which";
 
 export type { ProjectDotenvMode } from "./env-file";
@@ -168,6 +171,29 @@ function savedProjectEnvModes(env: Record<string, string | undefined>): { BUN_EN
 }
 
 /**
+ * Whether every value in a saved startup snapshot is accounted for by the dotenv
+ * declarations captured at module load or by the launching shell's export. A directory
+ * changed after process start can hide a dotenv layer that was deleted before a late
+ * SDK import; its value matches no captured declaration and was never exported by the
+ * launching shell. Values assigned after this module loaded remain live in
+ * `process.env` and are not project dotenv values.
+ */
+function startupSnapshotIsAccountedFor(env: Record<string, string | undefined>, snapshot: ProjectEnvSnapshot): boolean {
+	const startupProcessEnv = startupProcessEnvironmentSnapshot();
+	for (const [name, value] of Object.entries(env)) {
+		if (value === undefined) continue;
+		const key = canonicalEnvKey(name);
+		if (key === "PATH" || snapshot.dynamic.has(key)) continue;
+		if (savedEnvValue(snapshot.values, name) === value) continue;
+		if (exportedEnvValue(name) === value) continue;
+		if (savedEnvValue(startupProcessEnv, name) === value) return false;
+		if (savedEnvValue(process.env, name) === value) continue;
+		return false;
+	}
+	return true;
+}
+
+/**
  * Captures the project directories and mode values that a filter of `env` uses. A saved
  * startup snapshot keeps the mode it was captured with; a live filter uses the process's
  * own startup mode.
@@ -179,21 +205,31 @@ export function projectEnvLaunchProvenance(
 	const modes = source === "startup" ? savedProjectEnvModes(env) : startupProjectEnvModes();
 	const skippedAutoloadMode = currentSkippedAutoloadMode();
 	const dirs = projectEnvDirs(process.cwd());
+	const capturedFiles = startupProjectEnvCapturedFiles();
 	const snapshot =
 		source === "startup"
 			? projectEnvSnapshot(process.cwd(), {
 					startupEnv: env,
 					dirs,
 					skippedAutoloadMode: skippedAutoloadMode ?? null,
-					capturedFiles: startupProjectEnvCapturedFiles(),
+					capturedFiles,
 				})
 			: startupProjectEnvSnapshot();
+	const declarations = projectEnvDeclarationsFromSnapshot(snapshot);
+	if (
+		source === "startup" &&
+		!snapshot.incomplete &&
+		dirs.some(dir => capturedFiles.changedAfterStart?.has(dir)) &&
+		!startupSnapshotIsAccountedFor(env, snapshot)
+	) {
+		declarations.incomplete = true;
+	}
 	return {
 		kind: "filtered",
 		dirs,
 		modes,
 		...(skippedAutoloadMode === undefined ? {} : { skippedAutoloadMode }),
-		declarations: projectEnvDeclarationsFromSnapshot(snapshot),
+		declarations,
 	};
 }
 

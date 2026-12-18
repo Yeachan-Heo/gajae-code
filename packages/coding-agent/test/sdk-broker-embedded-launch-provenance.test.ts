@@ -161,6 +161,59 @@ test("a head source broker rejects a provenance marker that does not match its a
 	await expectHostLaunchRefused(discovery, other);
 }, 60_000);
 
+test("a head source broker refuses a launcher snapshot whose dotenv source changed before the SDK loaded", async () => {
+	if (process.platform === "win32") return;
+	const shellConfig = path.resolve(import.meta.dir, "../../utils/src/shell-config.ts");
+	for (const mutation of ["remove", "change"] as const) {
+		const root = await tempRoot(`gjc-broker-late-import-${mutation}-`);
+		const project = path.join(root, "project");
+		const other = path.join(root, "other");
+		const agentDir = path.join(root, "agent");
+		const home = path.join(root, "home");
+		await Promise.all([project, other, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+		const hook = path.join(project, "hook.sh");
+		await Bun.write(hook, "exit 0\n");
+		const envFile = path.join(project, ".env.production");
+		await Bun.write(envFile, `BASH_ENV=${hook}\nPROBE_LAUNCH_ENV=project\n`);
+		const script = `
+			import * as fs from "node:fs";
+			const snapshot = { ...process.env };
+			delete process.env.NODE_ENV;
+			${
+				mutation === "remove"
+					? `fs.rmSync(${JSON.stringify(envFile)});`
+					: `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");`
+			}
+			const { projectEnvLaunchProvenance, withoutProjectEnv } = await import(${JSON.stringify(shellConfig)});
+			const provenance = projectEnvLaunchProvenance(snapshot, "startup");
+			const filtered = provenance.kind === "filtered"
+				? withoutProjectEnv(snapshot, process.platform, "startup", snapshot, {
+						dirs: provenance.dirs,
+						skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+						declarations: provenance.declarations,
+					})
+				: snapshot;
+			process.stdout.write(JSON.stringify({ env: filtered, provenance }));
+		`;
+		const childEnv = cleanCommandEnv(home, { NODE_ENV: "production" });
+		const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: project, env: childEnv });
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		const output = JSON.parse(result.stdout.toString()) as {
+			env: Record<string, string | undefined>;
+			provenance: ProjectEnvLaunchProvenance;
+		};
+		expect(output.env.BASH_ENV, mutation).toBeUndefined();
+		expect(output.env.PROBE_LAUNCH_ENV, mutation).toBeUndefined();
+		const env = Object.fromEntries(
+			Object.entries(output.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+		);
+		const { discovery } = await startSourceBroker({ agentDir, env, provenance: output.provenance });
+		expect(discovery.filtersSessionEnv).toBe(1);
+		expect(discovery.filtersEmbeddedLaunchEnv).toBeUndefined();
+		await expectHostLaunchRefused(discovery, other);
+	}
+}, 60_000);
+
 test("a head source launcher verifies the saved snapshot against captured declarations after its source disappears", async () => {
 	if (process.platform === "win32") return;
 	const root = await tempRoot("gjc-broker-stale-source-");

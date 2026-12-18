@@ -233,6 +233,8 @@ export interface CapturedProjectEnvFiles {
 	readonly unlistedDirs: ReadonlySet<string>;
 	/** Directories whose filesystem resolves names case-insensitively. */
 	readonly caseInsensitiveDirs: ReadonlySet<string>;
+	/** Directories modified after this process started, before their capture ran. */
+	readonly changedAfterStart?: ReadonlySet<string>;
 }
 
 /** Per-file, aggregate, and candidate-count bounds for the startup dotenv capture. */
@@ -659,16 +661,31 @@ function isCaseInsensitiveDirectory(dir: string, sampleName: string): boolean {
 	}
 }
 
+/** When this process started, the point before which the startup capture must observe files. */
+function processStartTimeMs(): number {
+	const origin = typeof performance !== "undefined" ? performance.timeOrigin : undefined;
+	if (typeof origin === "number" && Number.isFinite(origin) && origin > 0) return origin;
+	return Date.now() - process.uptime() * 1000;
+}
+
+function changedAfterProcessStart(stat: fs.Stats, processStartMs: number): boolean {
+	const changedAt = Math.max(stat.mtimeMs, stat.ctimeMs);
+	return Number.isFinite(changedAt) && changedAt > processStartMs;
+}
+
 function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFiles {
 	const files = new Map<string, CapturedProjectEnvFile>();
 	const unlistedDirs = new Set<string>();
 	const caseInsensitiveDirs = new Set<string>();
+	const changedAfterStart = new Set<string>();
+	const processStartMs = processStartTimeMs();
 	let remainingBytes = PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES;
 	let candidates = 0;
 	let scannedEntries = 0;
 	for (const dir of dirs) {
 		let directory: fs.Dir;
 		try {
+			if (changedAfterProcessStart(fs.statSync(dir), processStartMs)) changedAfterStart.add(dir);
 			directory = fs.opendirSync(dir);
 		} catch (error) {
 			if (!isMissingDirectoryError(error)) unlistedDirs.add(dir);
@@ -699,9 +716,15 @@ function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFile
 				const limit = Math.min(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES, Math.max(0, remainingBytes));
 				const read = readEnvFile(filePath, limit);
 				remainingBytes -= read.bytesRead ?? 0;
+				let fileChangedAfterStart = true;
+				try {
+					fileChangedAfterStart = changedAfterProcessStart(fs.statSync(filePath), processStartMs);
+				} catch {
+					// A listed layer that vanished before its metadata could be read is not complete.
+				}
 				files.set(filePath, {
 					...(read.content === undefined ? {} : { content: read.content }),
-					incomplete: read.incomplete,
+					incomplete: read.incomplete || fileChangedAfterStart,
 				});
 			}
 		} catch {
@@ -713,8 +736,13 @@ function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFile
 				// Closing a directory handle whose read already failed is best-effort.
 			}
 		}
+		try {
+			if (changedAfterProcessStart(fs.statSync(dir), processStartMs)) changedAfterStart.add(dir);
+		} catch {
+			unlistedDirs.add(dir);
+		}
 	}
-	return { files, unlistedDirs, caseInsensitiveDirs };
+	return { files, unlistedDirs, caseInsensitiveDirs, changedAfterStart };
 }
 
 function capturedDotenvFile(
@@ -739,6 +767,16 @@ function capturedDotenvFile(
 const capturedStartupProjectEnvFiles = captureProjectEnvFiles(projectEnvDirs(process.cwd()));
 export function startupProjectEnvCapturedFiles(): CapturedProjectEnvFiles {
 	return capturedStartupProjectEnvFiles;
+}
+
+/**
+ * This process's environment when this module loaded, before `env.ts` installs dotenv values.
+ * A saved startup snapshot whose value was already present here came from process startup or
+ * before it, not from an assignment that happened later during initialization.
+ */
+const capturedStartupProcessEnvironment: Record<string, string | undefined> = { ...process.env };
+export function startupProcessEnvironmentSnapshot(): Record<string, string | undefined> {
+	return capturedStartupProcessEnvironment;
 }
 
 /** The sources of every directory that applies to `cwd`. What `env.ts` installs comes first, as it decides a tie. */

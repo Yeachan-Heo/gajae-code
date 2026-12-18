@@ -287,6 +287,58 @@ test("the launch environment of an SDK child follows the same rule", () => {
 	expect(launchEnvironment("linux")).toEqual(mixedCase);
 });
 
+test("a saved startup snapshot is not verified when its dotenv source changes before the module loads", async () => {
+	if (process.platform === "win32") return;
+	const shellConfig = path.resolve(import.meta.dir, "../../utils/src/shell-config.ts");
+	for (const mutation of ["remove", "change"]) {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), `broker-late-import-${mutation}-`));
+		try {
+			const hook = path.join(cwd, "project-hook.sh");
+			await Bun.write(hook, "exit 0\n");
+			const envFile = path.join(cwd, ".env.production");
+			await Bun.write(envFile, `BASH_ENV=${hook}\nPROBE_LAUNCH_ENV=project\n`);
+			const script = `
+				import * as fs from "node:fs";
+				const saved = { ...process.env };
+				delete process.env.NODE_ENV;
+				${
+					mutation === "remove"
+						? `fs.rmSync(${JSON.stringify(envFile)});`
+						: `fs.writeFileSync(${JSON.stringify(envFile)}, "BASH_ENV=changed-hook.sh\\nPROBE_LAUNCH_ENV=changed\\n");`
+				}
+				const { projectEnvLaunchProvenance, projectEnvLaunchProvenanceMatches, withoutProjectEnv } = await import(${JSON.stringify(shellConfig)});
+				const provenance = projectEnvLaunchProvenance(saved, "startup");
+				const filtered = provenance.kind === "filtered"
+					? withoutProjectEnv(saved, process.platform, "startup", saved, {
+							dirs: provenance.dirs,
+							skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+							declarations: provenance.declarations,
+						})
+					: saved;
+				process.stdout.write(JSON.stringify({
+					incomplete: provenance.kind === "filtered" && provenance.declarations?.incomplete === true,
+					keptBashEnv: filtered.BASH_ENV ?? null,
+					keptProject: filtered.PROBE_LAUNCH_ENV ?? null,
+					matches: projectEnvLaunchProvenanceMatches(filtered, provenance),
+				}));
+			`;
+			const result = Bun.spawnSync([process.execPath, "-e", script], {
+				cwd,
+				env: { HOME: cwd, PATH: process.env.PATH, NODE_ENV: "production" },
+			});
+			expect(result.exitCode, result.stderr.toString()).toBe(0);
+			expect(JSON.parse(result.stdout.toString()), mutation).toEqual({
+				incomplete: true,
+				keptBashEnv: null,
+				keptProject: null,
+				matches: false,
+			});
+		} finally {
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
+	}
+});
+
 test("an incomplete launch capture never verifies filtering and fails closed", () => {
 	const declarations = { values: {}, dynamic: [], incomplete: true };
 	expect(
