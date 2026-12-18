@@ -174,12 +174,16 @@ export class WorkspaceConfinement {
 	/**
 	 * Open an existing regular file for reading through the pinned walk. A file with
 	 * more than one hard link is refused: another of its names may lie outside the root.
+	 * So is anything under `.gjc` (see {@link isGjcControlPath}): gjc keeps there the
+	 * transcripts, tool artifacts, and workflow state of sessions run in the directory,
+	 * which an unconfined session may have filled with files from outside the root, and
+	 * the endpoints and tokens that drive sessions outside the sandbox.
 	 */
 	async openFile(candidate: string): Promise<fs.FileHandle> {
 		const target = await this.#require(candidate, true);
-		if (isSdkEndpointPath(target.relative)) {
+		if (isGjcControlPath(target.relative)) {
 			throw new Error(
-				`A confined session cannot read ${SDK_ENDPOINT_DIR}, where gjc sessions publish their control endpoints and tokens: ${candidate}`,
+				`A confined session cannot read ${GJC_DIR}, where gjc keeps session transcripts, tool artifacts, workflow state, and control endpoints, which may hold content from outside the root: ${candidate}`,
 			);
 		}
 		const fd = this.#native(candidate, () => confinedOpenRead(target.root.realPath, target.root.id, target.relative));
@@ -336,23 +340,6 @@ export const BUN_CONFIG_FILE = "bunfig.toml";
 /** True when a root-relative path has a component the volume resolves to `bunfig.toml`, folded as {@link isGjcControlPath}. */
 export function isBunConfigPath(relative: string): boolean {
 	return foldedComponents(relative).includes(BUN_CONFIG_FILE);
-}
-
-/** Where a gjc session in a directory publishes its SDK control endpoint and token. */
-const SDK_ENDPOINT_DIR = path.join(GJC_DIR, "state", "sdk");
-
-/**
- * True when a root-relative path lies in a `.gjc/state/sdk` directory at any depth. Any
- * gjc session started in a directory beneath the root, unconfined ones included,
- * publishes there the token that lets a client drive it, and a confined model that read
- * one could run commands through that session outside the sandbox.
- */
-export function isSdkEndpointPath(relative: string): boolean {
-	const components = foldedComponents(relative);
-	return components.some(
-		(component, index) =>
-			component === GJC_DIR && components[index + 1] === "state" && components[index + 2] === "sdk",
-	);
 }
 
 /**

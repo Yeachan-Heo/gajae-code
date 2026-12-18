@@ -26,7 +26,7 @@ async function tempRoot(): Promise<{ root: string }> {
 }
 
 describe("--confine .gjc control directory", () => {
-	it("lets file tools read .gjc but not write, delete, or create beneath it", async () => {
+	it("keeps file tools from writing, deleting, or creating beneath .gjc", async () => {
 		const { root } = await tempRoot();
 		const state = path.join(root, ".gjc", "_session-x", "runtime-state.json");
 		await fs.mkdir(path.dirname(state), { recursive: true });
@@ -34,7 +34,6 @@ describe("--confine .gjc control directory", () => {
 		await fs.symlink(path.join(root, ".gjc", "_session-x"), path.join(root, "state-link"));
 		const confinement = WorkspaceConfinement.forRoot(root);
 
-		expect((await confinement.readFile(state)).toString()).toBe("{}");
 		const refused = [
 			confinement.writeFile(state, "forged"),
 			confinement.writeFile(path.join(root, "sub", ".GJC", "config.yml"), "x"),
@@ -53,28 +52,35 @@ describe("--confine .gjc control directory", () => {
 		expect(await fs.readFile(path.join(root, ".gjcx", "ok.txt"), "utf8")).toBe("ok");
 	});
 
-	it("keeps SDK endpoint tokens under .gjc/state/sdk from the file tools at any depth", async () => {
+	it("keeps everything under .gjc from the file tools at any depth and in any case", async () => {
 		const { root } = await tempRoot();
-		const endpoints = [
+		const stored = [
 			path.join(root, ".gjc", "state", "sdk", "s.json"),
 			path.join(root, "pkg", ".gjc", "state", "sdk", "s.json"),
+			path.join(root, ".gjc", "sessions", "old.jsonl"),
+			path.join(root, ".gjc", "_session-x", "ledger.jsonl"),
+			path.join(root, "pkg", ".GJC", "state.json"),
 		];
-		for (const endpoint of endpoints) {
-			await fs.mkdir(path.dirname(endpoint), { recursive: true });
-			await fs.writeFile(endpoint, '{"token":"t"}');
+		for (const file of stored) {
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			await fs.writeFile(file, "stored by the host");
 		}
 		await fs.symlink(path.join(root, ".gjc", "state"), path.join(root, "state-link"));
-		await fs.writeFile(path.join(root, ".gjc", "state", "other.json"), "{}");
+		await fs.writeFile(path.join(root, ".gjcx.txt"), "ok");
 		const confinement = WorkspaceConfinement.forRoot(root);
 
-		for (const candidate of [...endpoints, path.join(root, "state-link", "sdk", "s.json")]) {
-			await expect(confinement.readFile(candidate)).rejects.toThrow("cannot read .gjc/state/sdk");
+		for (const candidate of [
+			...stored,
+			path.join(root, ".GJC", "sessions", "old.jsonl"),
+			path.join(root, "state-link", "sdk", "s.json"),
+		]) {
+			await expect(confinement.readFile(candidate)).rejects.toThrow("cannot read .gjc");
 		}
-		expect((await confinement.readFile(path.join(root, ".gjc", "state", "other.json"))).toString()).toBe("{}");
+		expect((await confinement.readFile(path.join(root, ".gjcx.txt"))).toString()).toBe("ok");
 	});
 
 	it.skipIf(process.platform !== "darwin")(
-		"denies the sandboxed shell any change to .gjc at any depth while it can still read it",
+		"denies the sandboxed shell any change to .gjc, or any read beneath it, at any depth",
 		async () => {
 			const { root } = await tempRoot();
 			await fs.mkdir(path.join(root, "pkg", ".gjc"), { recursive: true });
@@ -93,7 +99,7 @@ describe("--confine .gjc control directory", () => {
 			];
 			const script = [
 				...attempts.map(command => `(${command}) 2>/dev/null && echo "allowed: ${command}"`),
-				"cat pkg/.gjc/state.json",
+				"cat pkg/.gjc/state.json 2>/dev/null || echo read-denied",
 				"echo ok > plain.txt && mkdir .gjcfoo && echo writes-ok",
 			].join("; ");
 			const proc = Bun.spawn(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", script], {
@@ -103,7 +109,8 @@ describe("--confine .gjc control directory", () => {
 			});
 			const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 			expect(stdout).not.toContain("allowed:");
-			expect(stdout).toContain("{}");
+			expect(stdout).toContain("read-denied");
+			expect(stdout).not.toContain("{}");
 			expect(stdout).toContain("writes-ok");
 			expect(await fs.readFile(path.join(root, "pkg", ".gjc", "state.json"), "utf8")).toBe("{}");
 			expect((await fs.readdir(root)).sort()).toEqual([".gjcfoo", "pkg", "plain.txt", "sub"]);

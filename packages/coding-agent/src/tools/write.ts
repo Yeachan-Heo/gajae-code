@@ -34,6 +34,7 @@ import { invalidateFsScanAfterWrite } from "./fs-cache-invalidation";
 import { type OutputMeta, outputMeta } from "./output-meta";
 import {
 	assertRealpathInsideActiveWorkspace,
+	assertWritableInsideActiveWorkspace,
 	existsInsideActiveWorkspace,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
@@ -778,6 +779,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			enforcePlanModeWrite(this.session, path, { op: "create" });
 			const absolutePath = resolvePlanPath(this.session, path);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
+			// A confined write the root forbids (under `.gjc`, a `bunfig.toml`) is refused as a
+			// write before the generated-file check below reads the existing file.
+			await assertWritableInsideActiveWorkspace(absolutePath, true);
 			const batchRequest = getLspBatchRequest(context?.toolCall);
 
 			// Check if file exists and is auto-generated before overwriting

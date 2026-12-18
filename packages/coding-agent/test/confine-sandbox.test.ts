@@ -744,7 +744,7 @@ describe("--confine shell sandbox", () => {
 		},
 	);
 	it.skipIf(process.platform !== "darwin")(
-		"hides every SDK endpoint under the root from the shell and the walk worker",
+		"hides everything under .gjc, SDK endpoints and stored transcripts included, from the shell and the walk worker",
 		async () => {
 			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-endpoint-")));
 			try {
@@ -755,7 +755,11 @@ describe("--confine shell sandbox", () => {
 					await fs.mkdir(dir, { recursive: true });
 					await fs.writeFile(path.join(dir, "s.json"), "endpoint-token");
 				}
-				await fs.writeFile(path.join(root, ".gjc", "state", "other.json"), "endpoint-free");
+				await fs.mkdir(path.join(root, ".gjc", "sessions"));
+				await fs.writeFile(path.join(root, ".gjc", "sessions", "old.jsonl"), "endpoint-transcript");
+				await fs.mkdir(path.join(root, "pkg", ".GJC"), { recursive: true });
+				await fs.writeFile(path.join(root, "pkg", ".GJC", "state.json"), "endpoint-workflow");
+				await fs.writeFile(path.join(root, "plain.txt"), "endpoint-free");
 				const proc = Bun.spawn(
 					[
 						"/bin/sh",
@@ -764,8 +768,11 @@ describe("--confine shell sandbox", () => {
 							[
 								"cat .gjc/state/sdk/s.json 2>/dev/null || echo root-endpoint-denied",
 								"cat sub/.gjc/state/sdk/s.json 2>/dev/null || echo nested-endpoint-denied",
-								"ls .gjc/state/sdk >/dev/null 2>&1 || echo listing-denied",
-								"cat .gjc/state/other.json",
+								"cat .GJC/sessions/old.jsonl 2>/dev/null || echo transcript-denied",
+								"cat pkg/.GJC/state.json 2>/dev/null || echo workflow-denied",
+								"ls .gjc >/dev/null 2>&1 || echo listing-denied",
+								"test -d .gjc && echo entry-visible",
+								"cat plain.txt",
 							].join("; "),
 							root,
 						),
@@ -773,18 +780,25 @@ describe("--confine shell sandbox", () => {
 					{ cwd: root, stdout: "pipe", stderr: "pipe" },
 				);
 				const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-				expect(stdout).not.toContain("endpoint-token");
+				for (const secret of ["endpoint-token", "endpoint-transcript", "endpoint-workflow"]) {
+					expect(stdout).not.toContain(secret);
+				}
 				for (const marker of [
 					"root-endpoint-denied",
 					"nested-endpoint-denied",
+					"transcript-denied",
+					"workflow-denied",
 					"listing-denied",
+					"entry-visible",
 					"endpoint-free",
 				]) {
 					expect(stdout).toContain(marker);
 				}
 				const found = await confinedGrep(root)({ pattern: "endpoint", path: root, hidden: true, gitignore: false });
 				expect(JSON.stringify(found)).toContain("endpoint-free");
-				expect(JSON.stringify(found)).not.toContain("endpoint-token");
+				for (const secret of ["endpoint-token", "endpoint-transcript", "endpoint-workflow"]) {
+					expect(JSON.stringify(found)).not.toContain(secret);
+				}
 			} finally {
 				await fs.rm(root, { recursive: true, force: true });
 			}
