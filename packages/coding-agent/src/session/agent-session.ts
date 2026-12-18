@@ -11984,6 +11984,7 @@ export class AgentSession {
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);
+									let continuationRunAccepted = false;
 									try {
 										await continueQueued({
 											...(options?.disableManagedFallback
@@ -11994,6 +11995,7 @@ export class AgentSession {
 											// continuations retain predecessor accounting, and resetAttemptBudget keeps
 											// the sticky fallback cursor unchanged.
 											onRunAccepted: (handle: AttemptRunHandle, acceptance) => {
+												continuationRunAccepted = true;
 												// Maintenance continuations continue the logical run without a new
 												// agent_start (review P1); their queued messages are in-run
 												// consumptions, not own-run promotions.
@@ -12061,7 +12063,17 @@ export class AgentSession {
 												}
 											},
 										});
+										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
+										if (!acceptedRun) {
+											// The consumption hook filtered the whole queued batch, so no
+											// run started and no agent_end will fire. Hand off queued work
+											// (release a deferred SDK follow-up first so it becomes the
+											// sole first message, or otherwise deliver the remaining queue).
+											if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages()) {
+												this.#scheduleQueuedDelivery();
+											}
+										}
 									} catch (error) {
 										if (
 											options?.rescheduleOnBusy &&
