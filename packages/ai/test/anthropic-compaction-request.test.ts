@@ -294,6 +294,79 @@ describe("Anthropic on-demand compaction request", () => {
 		expect(message.content).toEqual([{ type: "text", text: "## Goal\nFind the retry policy." }]);
 	});
 
+	it("maps billed compaction iteration usage into usage and cost", async () => {
+		const costedModel: Model<"anthropic-messages"> = {
+			...model,
+			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		};
+		const { fetch } = capturingFetch(() =>
+			sse([
+				messageStart,
+				{
+					type: "content_block_start",
+					index: 0,
+					content_block: {
+						type: "compaction",
+						content: "## Goal\nFind the retry policy.",
+						signature: "sig",
+					},
+				},
+				{ type: "content_block_stop", index: 0 },
+				{
+					type: "message_delta",
+					delta: { stop_reason: "compaction" },
+					usage: {
+						input_tokens: 0,
+						output_tokens: 0,
+						cache_read_input_tokens: 0,
+						cache_creation_input_tokens: 0,
+						iterations: [
+							{
+								type: "compaction",
+								input_tokens: 144,
+								output_tokens: 276,
+								cache_read_input_tokens: 1_000,
+								cache_creation_input_tokens: 200,
+								cache_creation: { ephemeral_5m_input_tokens: 150, ephemeral_1h_input_tokens: 50 },
+							},
+							{
+								type: "compaction",
+								input_tokens: 56,
+								output_tokens: 24,
+								cache_read_input_tokens: 0,
+								cache_creation_input_tokens: 0,
+								cache_creation: null,
+							},
+						],
+					},
+				},
+				{ type: "message_stop" },
+			]),
+		);
+
+		const message = await streamAnthropic(costedModel, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+
+		expect(message.compaction).toBe(true);
+		expect(message.usage.input).toBe(200);
+		expect(message.usage.output).toBe(300);
+		expect(message.usage.cacheRead).toBe(1_000);
+		expect(message.usage.cacheWrite).toBe(200);
+		expect(message.usage.totalTokens).toBe(1_700);
+		expect(message.usage.cttl).toEqual({ ephemeral5m: 150, ephemeral1h: 50 });
+		expect(message.usage.cost.input).toBeCloseTo((3 / 1_000_000) * 200, 12);
+		expect(message.usage.cost.output).toBeCloseTo((15 / 1_000_000) * 300, 12);
+		expect(message.usage.cost.cacheRead).toBeCloseTo((0.3 / 1_000_000) * 1_000, 12);
+		expect(message.usage.cost.cacheWrite).toBeCloseTo((3.75 / 1_000_000) * 200, 12);
+		expect(message.usage.cost.total).toBeCloseTo(
+			(3 / 1_000_000) * 200 + (15 / 1_000_000) * 300 + (0.3 / 1_000_000) * 1_000 + (3.75 / 1_000_000) * 200,
+			12,
+		);
+	});
+
 	it("routes anthropicCompaction from completeSimple to the Anthropic request", async () => {
 		const { fetch, calls } = capturingFetch(() => compactionResponse("Routed summary."));
 

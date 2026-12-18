@@ -2295,9 +2295,22 @@ function createEmptyUsage(premiumRequests?: number): Usage {
 	};
 }
 
+export type AnthropicUsageIterationLike = {
+	input_tokens?: number | null;
+	output_tokens?: number | null;
+	cache_read_input_tokens?: number | null;
+	cache_creation_input_tokens?: number | null;
+	cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null;
+};
+
 export type AnthropicUsageLike = {
+	input_tokens?: number | null;
+	output_tokens?: number | null;
+	cache_read_input_tokens?: number | null;
+	cache_creation_input_tokens?: number | null;
 	cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null;
 	server_tool_use?: { web_search_requests?: number | null; web_fetch_requests?: number | null } | null;
+	iterations?: readonly AnthropicUsageIterationLike[] | null;
 };
 
 /**
@@ -2329,6 +2342,76 @@ export function applyAnthropicUsageExtras(usage: Usage, source: AnthropicUsageLi
 			};
 		}
 	}
+}
+
+interface AnthropicIterationUsageTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	ephemeral5m: number;
+	ephemeral1h: number;
+}
+
+/**
+ * Sum Anthropic's per-iteration usage breakdown. On-demand compaction reports
+ * the summarization call's billed totals only here: the top-level input and
+ * output counters are zero because no reply was generated.
+ */
+function sumAnthropicIterationUsage(source: AnthropicUsageLike): AnthropicIterationUsageTotals | undefined {
+	const iterations = source.iterations;
+	if (!Array.isArray(iterations) || iterations.length === 0) return undefined;
+	const totals: AnthropicIterationUsageTotals = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		ephemeral5m: 0,
+		ephemeral1h: 0,
+	};
+	for (const iteration of iterations) {
+		if (!isRecord(iteration)) continue;
+		if (typeof iteration.input_tokens === "number") totals.input += iteration.input_tokens;
+		if (typeof iteration.output_tokens === "number") totals.output += iteration.output_tokens;
+		if (typeof iteration.cache_read_input_tokens === "number") {
+			totals.cacheRead += iteration.cache_read_input_tokens;
+		}
+		if (typeof iteration.cache_creation_input_tokens === "number") {
+			totals.cacheWrite += iteration.cache_creation_input_tokens;
+		}
+		const cacheCreation = iteration.cache_creation;
+		if (isRecord(cacheCreation)) {
+			if (typeof cacheCreation.ephemeral_5m_input_tokens === "number") {
+				totals.ephemeral5m += cacheCreation.ephemeral_5m_input_tokens;
+			}
+			if (typeof cacheCreation.ephemeral_1h_input_tokens === "number") {
+				totals.ephemeral1h += cacheCreation.ephemeral_1h_input_tokens;
+			}
+		}
+	}
+	return totals;
+}
+
+function applyAnthropicIterationUsage(usage: Usage, totals: AnthropicIterationUsageTotals): void {
+	usage.input = totals.input;
+	usage.output = totals.output;
+	usage.cacheRead = totals.cacheRead;
+	usage.cacheWrite = totals.cacheWrite;
+	if (totals.ephemeral5m > 0 || totals.ephemeral1h > 0) {
+		usage.cttl = {
+			...(totals.ephemeral5m > 0 ? { ephemeral5m: totals.ephemeral5m } : {}),
+			...(totals.ephemeral1h > 0 ? { ephemeral1h: totals.ephemeral1h } : {}),
+		};
+	}
+}
+
+function anthropicUsageHasNoTopLevelCounters(source: AnthropicUsageLike): boolean {
+	return (
+		(source.input_tokens ?? 0) === 0 &&
+		(source.output_tokens ?? 0) === 0 &&
+		(source.cache_read_input_tokens ?? 0) === 0 &&
+		(source.cache_creation_input_tokens ?? 0) === 0
+	);
 }
 
 /**
@@ -2806,6 +2889,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;
 					let sawMessageStop = false;
+					let anthropicIterationUsage: AnthropicIterationUsageTotals | undefined;
 					const isProgressEvent = createAnthropicStreamProgressPredicate({
 						silentThinking: !summarizedThinking,
 						idleTimeoutMs,
@@ -2856,10 +2940,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 							sawMessageStart = true;
 							applyAnthropicUsageExtras(output.usage, event.message.usage);
 							output.responseId = event.message.id;
-							output.usage.input = event.message.usage.input_tokens || 0;
-							output.usage.output = event.message.usage.output_tokens || 0;
-							output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
-							output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
+							const startIterations = sumAnthropicIterationUsage(event.message.usage);
+							if (startIterations) anthropicIterationUsage = startIterations;
+							if (
+								anthropicIterationUsage &&
+								(options?.compaction || anthropicUsageHasNoTopLevelCounters(event.message.usage))
+							) {
+								applyAnthropicIterationUsage(output.usage, anthropicIterationUsage);
+							} else {
+								output.usage.input = event.message.usage.input_tokens || 0;
+								output.usage.output = event.message.usage.output_tokens || 0;
+								output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
+								output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
+							}
 							output.usage.totalTokens =
 								output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
 							calculateCost(model, output.usage);
@@ -3188,6 +3281,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								output.usage.cacheWrite = event.usage.cache_creation_input_tokens;
 							}
 							applyAnthropicUsageExtras(output.usage, event.usage);
+							const deltaIterations = sumAnthropicIterationUsage(event.usage);
+							if (deltaIterations) anthropicIterationUsage = deltaIterations;
+							if (
+								anthropicIterationUsage &&
+								(options?.compaction || anthropicUsageHasNoTopLevelCounters(event.usage))
+							) {
+								applyAnthropicIterationUsage(output.usage, anthropicIterationUsage);
+							}
 							output.usage.totalTokens =
 								output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
 							calculateCost(model, output.usage);

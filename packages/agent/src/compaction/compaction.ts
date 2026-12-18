@@ -871,6 +871,7 @@ const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
 const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
 
 const ADDITIONAL_FOCUS_SLOT = "\uE000";
+const ADDITIONAL_CONTEXT_SLOT = "\uE001";
 
 const ADDITIONAL_FOCUS_CLAUSE = prompt.render(compactionAdditionalFocusPrompt, {
 	customInstructions: ADDITIONAL_FOCUS_SLOT,
@@ -900,9 +901,15 @@ const HANDOFF_DOCUMENT_PROMPT = prompt.render(handoffDocumentPrompt);
 
 export const AUTO_HANDOFF_THRESHOLD_FOCUS = prompt.render(autoHandoffThresholdFocusPrompt);
 
+function escapeAdditionalContextLine(line: string): string {
+	// Neutralize the fence's own tags so external context cannot close the block
+	// and continue as if it were trusted instructions.
+	return line.replace(/<\/?\s*additional-context(?=[\s>/]|$)/gi, tag => `&lt;${tag.slice(1)}`);
+}
+
 function formatAdditionalContext(context: string[] | undefined): string {
 	if (!context || context.length === 0) return "";
-	const lines = context.map(line => `- ${line}`).join("\n");
+	const lines = context.map(line => `- ${escapeAdditionalContextLine(line)}`).join("\n");
 	return `<additional-context>\n${lines}\n</additional-context>\n\n`;
 }
 
@@ -2337,20 +2344,43 @@ async function tryAnthropicNativeSummary(
 	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
 
 	const basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions);
+	const hasAdditionalContext = Boolean(options.extraContext?.length);
 	const wrapper = prompt.render(compactionNativeInstructionsPrompt, {
 		system: SUMMARIZATION_SYSTEM_PROMPT,
 		splitTurn: isSplitTurn && turnPrefixMessages.length > 0,
 		previousSummary: Boolean(previousSummary),
-		additionalContext: formatAdditionalContext(options.extraContext),
+		additionalContext: hasAdditionalContext ? ADDITIONAL_CONTEXT_SLOT : "",
 	});
-	// Format only the wrapper so caller overrides and focus retain hard breaks and table spacing.
-	const instructions = `${wrapper}\n\n${basePrompt}`;
+	// Keep caller overrides, focus and external context verbatim: template rendering
+	// normalizes whitespace and table rows.
+	const renderedWrapper = hasAdditionalContext
+		? wrapper.replace(ADDITIONAL_CONTEXT_SLOT, () => formatAdditionalContext(options.extraContext).trimEnd())
+		: wrapper;
+	const instructions = `${renderedWrapper}\n\n${basePrompt}`;
 
 	try {
 		// An update prompt without the summary it updates would let the reply overwrite it.
 		if (previousSummary && !previousSummaryMessage) {
 			throw new Error("Native compaction needs the previous summary message and the preparation has none");
 		}
+		const normalizedTools = normalizeTools(options.tools, options.intentTracing === true);
+		const minimumPromptTokens = estimateTextTokensHeuristic([
+			...options.systemPrompt,
+			instructions,
+			...(normalizedTools ?? []).map(
+				tool => `${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters ?? {})}`,
+			),
+		]);
+		// The native request is an ordinary provider call: a zero or missing output cap
+		// would resolve to the model default, so derive a positive, model-bounded budget
+		// like the local path and leave compaction to it when none can fit.
+		const budgets = summaryRequestBudgets(model, Math.floor(0.8 * settings.reserveTokens), minimumPromptTokens);
+		if (budgets === undefined) {
+			throw new Error(
+				`Native compaction failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
+			);
+		}
+		const { maxTokens } = budgets;
 		const summary = await requestAnthropicNativeCompaction(
 			model,
 			{
@@ -2359,11 +2389,11 @@ async function tryAnthropicNativeSummary(
 					await (options.requestConvertToLlm ?? options.convertToLlm ?? convertToLlm)(nativeMessages, signal),
 					model,
 				),
-				tools: normalizeTools(options.tools, options.intentTracing === true),
+				tools: normalizedTools,
 			},
 			instructions,
 			{
-				maxTokens: Math.floor(0.8 * settings.reserveTokens),
+				maxTokens,
 				signal,
 				apiKey,
 				reasoning: options.turnReasoning ? options.turnReasoning.level : maintenanceReasoning(model),
@@ -2380,12 +2410,17 @@ async function tryAnthropicNativeSummary(
 			},
 			options.telemetry,
 		);
+		const boundedSummary = boundSummaryToOutputBudgetToTokens(
+			preserveRecordedUserLanguage(summary, previousSummary),
+			maxTokens,
+			"the native summary",
+		);
 		options.remoteCompactionFallbackHealth?.recordRemoteCompactionFallback({
 			kind: "success",
 			model: model.id,
 			provider: model.provider,
 		});
-		return summary;
+		return boundedSummary;
 	} catch (err) {
 		if (signal?.aborted || isAbortError(err)) throw err;
 		const error = err instanceof Error ? err.message : String(err);
