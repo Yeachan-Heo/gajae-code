@@ -32676,6 +32676,28 @@ export class AgentSession {
 				}
 			}
 
+			// A standalone idle compaction's built-in summary is a new request on the active model:
+			// admit it before candidate selection so a replaced endpoint row is rebound, or refuse
+			// the stale row. A refusal is held back while a `session_before_compact` hook may still
+			// supply a complete compaction, which sends nothing.
+			let admissionRefusal: ModelUnavailableError | undefined;
+			if (reason === "idle") {
+				try {
+					await this.#revalidateActiveModelBinding(autoCompactionSignal);
+				} catch (error) {
+					if (autoCompactionSignal.aborted) return await emitAborted();
+					if (
+						error instanceof ModelUnavailableError &&
+						this.#extensionRunner?.hasHandlers("session_before_compact")
+					) {
+						admissionRefusal = error;
+					} else {
+						throw error;
+					}
+				}
+				if (autoCompactionSignal.aborted) return await emitAborted();
+			}
+
 			if (!this.model) {
 				await compactionStateSnapshotPromise;
 				throw new Error("No model selected");
@@ -32847,6 +32869,10 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
+				if (admissionRefusal) {
+					if (autoCompactionSignal.aborted) return await emitAborted();
+					throw admissionRefusal;
+				}
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight

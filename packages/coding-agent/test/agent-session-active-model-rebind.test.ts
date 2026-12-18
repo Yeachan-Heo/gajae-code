@@ -791,6 +791,138 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect(session.sessionManager.getEntries()).toHaveLength(entries);
 		});
 
+		it("admits a standalone idle compaction after an endpoint save on the saved endpoint", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			save.release();
+			await save.committing;
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			await session.runIdleCompaction();
+
+			// The one-token cut splits a turn: both history and turn-prefix summaries go to B.
+			expect([a.hits.count, b.hits.count]).toEqual([2, 2]);
+			expect(session.model?.baseUrl).toBe(b.url);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({ action: "context-full", aborted: false });
+			expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+		});
+
+		it("refuses a standalone idle compaction after its active model is removed, without a request", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(
+				registry,
+				modelsPath,
+				modelsText([{ id: provider, baseUrl: b.url, models: ["other-model"] }]),
+			);
+			save.release();
+			await save.committing;
+			const entries = session.sessionManager.getEntries().length;
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			await session.runIdleCompaction();
+
+			expect([a.hits.count, b.hits.count]).toEqual([2, 0]);
+			expect(session.model?.baseUrl).toBe(a.url);
+			expect(session.sessionManager.getEntries()).toHaveLength(entries);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({
+				action: "context-full",
+				aborted: false,
+				errorMessage: `Auto-compaction failed: ${unavailableMessage}`,
+			});
+		});
+
+		it("runs a standalone idle compaction a session_before_compact hook completes with no usable active row", async () => {
+			const a = endpoint();
+			const hook: ExtensionFactory = api => {
+				api.on("session_before_compact", async event => ({
+					compaction: {
+						summary: "hook summary",
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				}));
+			};
+			const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [hook] });
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(
+				registry,
+				modelsPath,
+				modelsText([{ id: provider, baseUrl: a.url, models: ["other-model"] }]),
+			);
+			save.release();
+			await save.committing;
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			await session.runIdleCompaction();
+
+			expect(a.hits.count).toBe(2);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({
+				action: "context-full",
+				aborted: false,
+				result: { summary: expect.stringContaining("hook summary") },
+			});
+			expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+		});
+
+		it("lets abort end a standalone idle compaction waiting on a reloading save, without a request", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			let settled = false;
+			const running = session.runIdleCompaction().finally(() => {
+				settled = true;
+			});
+			await Bun.sleep(50);
+			expect(settled).toBe(false);
+			session.abortCompaction();
+			const outcome = await Promise.race([running.then(() => "settled"), Bun.sleep(1_000).then(() => "held")]);
+			save.release();
+			await save.committing;
+
+			expect(outcome).toBe("settled");
+			expect([a.hits.count, b.hits.count]).toEqual([2, 0]);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({ action: "context-full", aborted: true });
+		});
+
 		it("settles a prompt waiting on a pending save when the registry is disposed, without a request", async () => {
 			const a = endpoint();
 			const b = endpoint();
