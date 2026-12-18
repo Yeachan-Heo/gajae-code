@@ -8669,6 +8669,15 @@ interface SessionCwdMoveOptions {
 	sourceHandle?: { stat: (opts: { bigint: true }) => Promise<fs.BigIntStats> };
 }
 
+export interface ContinueRecentScopePolicy {
+	readonly migrationPolicy: SessionDirectoryMigrationPolicy;
+	readonly sessionMemoryMode: SessionMemoryMode;
+}
+
+export type ResolveContinueRecentScopePolicy = (
+	cwd: string,
+) => Promise<ContinueRecentScopePolicy | undefined> | ContinueRecentScopePolicy | undefined;
+
 export class SessionManager {
 	readonly #stateSnapshots = new WeakMap<
 		SessionManagerStateSnapshot,
@@ -27434,29 +27443,31 @@ export class SessionManager {
 		ownership?: SessionOwnershipDecision,
 		explicitProfileAgentDir?: string,
 		legacyCwds: readonly string[] = [],
+		resolveLegacyScopePolicy?: ResolveContinueRecentScopePolicy,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);
 		const dir = destination.directory;
 		const restartSeedAgentDir =
 			destination.kind === "managed" ? destination.securityContext.profileAgentDir : explicitProfileAgentDir;
-		const boundedCandidate = (selectedSize: number | undefined): boolean =>
+		const boundedCandidate = (selectedSize: number | undefined, memoryMode: SessionMemoryMode): boolean =>
 			selectedSize !== undefined &&
 			selectedSize > eagerHydrationMaxBytes() &&
 			selectedSize <= BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES &&
-			(sessionMemoryMode === "enabled" ||
-				(sessionMemoryMode === "auto" &&
-					process.platform !== "win32" &&
-					selectedSize >= autoModeMinTranscriptBytes()));
+			(memoryMode === "enabled" ||
+				(memoryMode === "auto" && process.platform !== "win32" && selectedSize >= autoModeMinTranscriptBytes()));
 		// Whether a candidate enforce refused as held would have been chosen, decided without a
 		// writable open and by today's rules: a bounded candidate must be continuable; any other one
 		// is chosen once its read-only inspection passes, or ends the search with its size error.
-		const heldCandidateWouldBeChosen = async (selectedPath: string): Promise<boolean> => {
+		const heldCandidateWouldBeChosen = async (
+			selectedPath: string,
+			memoryMode: SessionMemoryMode = sessionMemoryMode,
+		): Promise<boolean> => {
 			let selectedSize: number | undefined;
 			try {
 				selectedSize = storage.statSync(selectedPath).size;
 			} catch {}
-			if (boundedCandidate(selectedSize)) {
+			if (boundedCandidate(selectedSize, memoryMode)) {
 				let snapshot: SessionManager | undefined;
 				try {
 					snapshot = await SessionManager.openReadOnlySnapshot(selectedPath, storage);
@@ -27480,23 +27491,32 @@ export class SessionManager {
 		// Per candidate, in today's order (design §1 row 4): enforce refuses a held candidate inside its
 		// open, before any write. A held candidate that would have been chosen ends the search with that
 		// refusal, for the caller to start fresh or refuse; one that is not continuable is skipped.
+		const isLegacyCwd = (candidateCwd: string | undefined): candidateCwd is string =>
+			candidateCwd !== undefined &&
+			legacyCwds.some(legacy => normalizePathForComparison(legacy) === normalizePathForComparison(candidateCwd));
 		const destinationForManagedCandidate = (candidateCwd: string | undefined): SessionDestination => {
-			if (destination.kind !== "managed" || !candidateCwd) return destination;
-			if (
-				!legacyCwds.some(legacy => normalizePathForComparison(legacy) === normalizePathForComparison(candidateCwd))
-			) {
-				return destination;
-			}
+			if (destination.kind !== "managed" || !candidateCwd || !isLegacyCwd(candidateCwd)) return destination;
 			return managedDestination(candidateCwd, storage, destination.securityContext.profileAgentDir);
+		};
+		const scopePolicyForCandidate = async (
+			candidateCwd: string | undefined,
+		): Promise<ContinueRecentScopePolicy | undefined> => {
+			if (!isLegacyCwd(candidateCwd) || !resolveLegacyScopePolicy) return undefined;
+			return await resolveLegacyScopePolicy(candidateCwd);
 		};
 		const openSelectedStrictly = async (
 			selectedPath: string,
-			targetDestination: SessionDestination = destination,
+			candidateCwd?: string,
 		): Promise<SessionManager | undefined> => {
+			const targetDestination = destinationForManagedCandidate(candidateCwd);
+			const scopePolicy = await scopePolicyForCandidate(candidateCwd);
 			try {
-				return await openCandidate(selectedPath, targetDestination);
+				return await openCandidate(selectedPath, targetDestination, scopePolicy);
 			} catch (error) {
-				if (error instanceof SessionHeldError && !(await heldCandidateWouldBeChosen(selectedPath)))
+				if (
+					error instanceof SessionHeldError &&
+					!(await heldCandidateWouldBeChosen(selectedPath, scopePolicy?.sessionMemoryMode))
+				)
 					return undefined;
 				throw error;
 			}
@@ -27504,7 +27524,10 @@ export class SessionManager {
 		const openCandidate = async (
 			selectedPath: string,
 			targetDestination: SessionDestination = destination,
+			scopePolicy?: ContinueRecentScopePolicy,
 		): Promise<SessionManager | undefined> => {
+			const candidateMigrationPolicy = scopePolicy?.migrationPolicy ?? migrationPolicy;
+			const candidateSessionMemoryMode = scopePolicy?.sessionMemoryMode ?? sessionMemoryMode;
 			let selectedSize: number | undefined;
 			try {
 				selectedSize = storage.statSync(selectedPath).size;
@@ -27522,19 +27545,19 @@ export class SessionManager {
 			) {
 				openPath = await SessionManager.prepareManagedCandidateForWrite(
 					selectedPath,
-					migrationPolicy,
+					candidateMigrationPolicy,
 					targetDestination,
 					undefined,
 					{ ownership: owner },
 				);
 			}
-			if (boundedCandidate(selectedSize)) {
+			if (boundedCandidate(selectedSize, candidateSessionMemoryMode)) {
 				const manager = await SessionManager.open(
 					openPath,
 					targetDestination,
 					storage,
-					migrationPolicy,
-					sessionMemoryMode,
+					candidateMigrationPolicy,
+					candidateSessionMemoryMode,
 					owner,
 				);
 				if (restartSeedAgentDir !== undefined) manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
@@ -27561,8 +27584,8 @@ export class SessionManager {
 				inspected.identity,
 				targetDestination,
 				storage,
-				migrationPolicy,
-				sessionMemoryMode,
+				candidateMigrationPolicy,
+				candidateSessionMemoryMode,
 				owner,
 			);
 			if (opened.kind === "error") {
@@ -27605,14 +27628,11 @@ export class SessionManager {
 			const terminalCandidate = managedCandidates.find(
 				candidate => path.resolve(candidate.path) === path.resolve(terminalSession),
 			);
-			const opened = await openSelectedStrictly(
-				terminalSession,
-				destinationForManagedCandidate(terminalCandidate?.cwd),
-			);
+			const opened = await openSelectedStrictly(terminalSession, terminalCandidate?.cwd);
 			if (opened) return opened;
 		}
 		for (const candidate of managedCandidates) {
-			const opened = await openSelectedStrictly(candidate.path, destinationForManagedCandidate(candidate.cwd));
+			const opened = await openSelectedStrictly(candidate.path, candidate.cwd);
 			if (opened) return opened;
 		}
 		const mostRecent = await findMostRecentSession(dir, storage);

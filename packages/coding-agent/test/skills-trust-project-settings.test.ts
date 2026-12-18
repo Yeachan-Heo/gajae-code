@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -195,6 +195,27 @@ describe("project skill trust stays on the user config", () => {
 			expect(userOnly.skills.map(skill => skill.name)).toContain("legacy-user-skill");
 		} finally {
 			await settings.close();
+		}
+	});
+
+	it("does not load project skills from a foreign-owned project .gjc", async () => {
+		if (process.platform === "win32") return;
+		const uid = process.getuid?.();
+		if (uid === undefined) return;
+		const getuid = vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+		try {
+			const { settings, names } = await loadProjectSkill({
+				globalSkills: { enabled: true, trustProjectSkills: true },
+				surface: "gjc-settings",
+				projectSkills: { trustProjectSkills: true },
+			});
+			try {
+				expect(names).not.toContain(SKILL_NAME);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			getuid.mockRestore();
 		}
 	});
 });

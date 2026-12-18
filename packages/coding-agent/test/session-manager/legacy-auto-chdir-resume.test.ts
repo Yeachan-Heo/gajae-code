@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { YAML } from "bun";
+import { parseArgs } from "../../src/cli/args";
+import { Settings } from "../../src/config/settings";
+import { createSessionManager } from "../../src/main";
 import { SessionManager } from "../../src/session/session-manager";
 
 const roots: string[] = [];
@@ -66,6 +70,54 @@ describe("legacy auto-chdir workspace resume discovery", () => {
 			expect(resumed.getCwd()).toBe(legacyWorkspace);
 		} finally {
 			await resumed.close();
+		}
+	});
+
+	it("continues a legacy workspace with that workspace's migration and memory policy", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-legacy-policy-"));
+		roots.push(root);
+		const home = path.join(root, "home");
+		const legacyWorkspace = path.join(home, "tmp");
+		const workspace = path.join(home, ".gjc", "workspace");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(path.join(legacyWorkspace, ".gjc"), { recursive: true });
+		await fs.mkdir(path.join(workspace, ".gjc"), { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(
+			path.join(legacyWorkspace, ".gjc", "config.yml"),
+			YAML.stringify({ session: { directoryMigration: "disabled" }, sessionMemory: { mode: "off" } }),
+		);
+		await Bun.write(
+			path.join(workspace, ".gjc", "config.yml"),
+			YAML.stringify({ session: { directoryMigration: "copy-retain" }, sessionMemory: { mode: "enabled" } }),
+		);
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		process.env.TMUX = "/tmp/gjc-legacy-policy,1,0";
+		process.env.TMUX_PANE = `%gjc-legacy-policy-${Date.now()}-${Math.random()}`;
+
+		const legacyDestination = SessionManager.managedDestination(legacyWorkspace, agentDir);
+		const legacy = SessionManager.create(legacyWorkspace, legacyDestination);
+		legacy.appendMessage({ role: "user", content: "legacy session", timestamp: Date.now() });
+		await legacy.ensureOnDisk();
+		await legacy.flush();
+		const legacyFile = legacy.getSessionFile();
+		await legacy.close();
+		if (!legacyFile) throw new Error("Expected managed session file");
+
+		const activeSettings = await Settings.loadReadonly({ cwd: workspace, agentDir });
+		const openSpy = vi.spyOn(SessionManager, "openExistingStrict");
+		try {
+			const resumed = await createSessionManager(parseArgs(["--continue"]), workspace, activeSettings);
+			try {
+				expect(resumed?.getSessionFile()).toBe(legacyFile);
+			} finally {
+				await resumed?.close();
+			}
+			const call = openSpy.mock.calls.find(args => args[3] !== "copy-retain" || args[4] !== "enabled");
+			expect(call?.[3]).toBe("disabled");
+			expect(call?.[4]).toBe("off");
+		} finally {
+			await activeSettings.close();
 		}
 	});
 });

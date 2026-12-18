@@ -928,6 +928,17 @@ export class Settings implements NotificationSettingsReader {
 		const instance = new Settings(options, true);
 		return instance.#load();
 	}
+	/** Rebind the global settings singleton to another workspace's project settings. */
+	static async switchGlobalToCwd(cwd: string): Promise<Settings> {
+		if (!globalInstance) {
+			throw new Error("Settings not initialized. Call Settings.init() first.");
+		}
+		const next = await globalInstance.cloneForCwd(cwd);
+		globalInstance = next;
+		globalInstancePromise = Promise.resolve(next);
+		if (globalInitOptions) globalInitOptions = { ...globalInitOptions, cwd };
+		return next;
+	}
 	/**
 	 * Load settings for read-only inspection without any persistence side-effects:
 	 * no DB open, no legacy/config-root/project migrations, no file writes,

@@ -357,16 +357,20 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 		({ dir }) => normalizePathForComparison(dir) !== normalizedHome,
 	);
 	const projectScans = ancestors.flatMap(({ dir }) =>
-		getProjectConfigDirs().map(projectConfigDir =>
-			scanSkillsFromDir(ctx, {
+		getProjectConfigDirs().map(async projectConfigDir => {
+			const configDir = await canonicalBuiltinPath(ctx, path.join(dir, projectConfigDir), "project");
+			if (!configDir || !(await projectDirBelongsToCurrentUser(configDir))) {
+				return { items: [], warnings: [] } as LoadResult<Skill>;
+			}
+			return await scanSkillsFromDir(ctx, {
 				dir: path.join(dir, projectConfigDir, "skills"),
 				linkContainmentRoot: ctx.repoRoot ?? undefined,
 				providerId: PROVIDER_ID,
 				level: "project",
 				scope: "project",
 				requireDescription: true,
-			}),
-		),
+			});
+		}),
 	);
 
 	// User-level scan from the selected agent-directory profile plus documented

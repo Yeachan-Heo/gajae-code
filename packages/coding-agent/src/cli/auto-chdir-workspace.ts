@@ -17,7 +17,11 @@ function isPrivateOwnedDirectory(stat: Stats): boolean {
 
 async function existingPrivateDirectory(directory: string): Promise<boolean> {
 	try {
-		return isPrivateOwnedDirectory(await fs.lstat(directory));
+		if (!isPrivateOwnedDirectory(await fs.lstat(directory))) return false;
+		// Ownership and mode do not establish that this process can enter the
+		// directory (for example a 0600 `~/tmp` owned by the current uid).
+		if (process.platform !== "win32") await fs.access(directory, fs.constants.X_OK);
+		return true;
 	} catch {
 		return false;
 	}
@@ -42,12 +46,18 @@ async function ensurePrivateDirectory(directory: string): Promise<boolean> {
  * under the user's home, falling back to a uid-scoped directory under the
  * configured temporary root.
  */
-export async function resolveAutoChdirWorkspace(home: string): Promise<string | null> {
+export async function resolveAutoChdirWorkspace(
+	home: string,
+	excluded: readonly string[] = [],
+): Promise<string | null> {
+	const excludedNormalized = new Set(excluded.map(directory => normalizePathForComparison(directory)));
+	const isExcluded = (directory: string) => excludedNormalized.has(normalizePathForComparison(directory));
+
 	const homeScratch = path.join(home, "tmp");
-	if (await existingPrivateDirectory(homeScratch)) return homeScratch;
+	if (!isExcluded(homeScratch) && (await existingPrivateDirectory(homeScratch))) return homeScratch;
 
 	const privateWorkspace = path.join(home, ".gjc", "workspace");
-	if (await ensurePrivateDirectory(privateWorkspace)) return privateWorkspace;
+	if (!isExcluded(privateWorkspace) && (await ensurePrivateDirectory(privateWorkspace))) return privateWorkspace;
 
 	let temporaryRoot: string;
 	try {
@@ -57,7 +67,9 @@ export async function resolveAutoChdirWorkspace(home: string): Promise<string | 
 	}
 	const uid = process.getuid?.() ?? "user";
 	const temporaryWorkspace = path.join(temporaryRoot, `gjc-workspace-${uid}`);
-	if (await ensurePrivateDirectory(temporaryWorkspace)) return temporaryWorkspace;
+	if (!isExcluded(temporaryWorkspace) && (await ensurePrivateDirectory(temporaryWorkspace))) {
+		return temporaryWorkspace;
+	}
 
 	return null;
 }
@@ -77,23 +89,25 @@ async function existingDirectory(directory: string): Promise<boolean> {
  * but managed sessions remain scoped by cwd. Resume lookup consults this
  * former default so existing sessions stay discoverable after the upgrade.
  */
-export async function resolveLegacyAutoChdirWorkspace(home: string): Promise<string | null> {
-	for (const candidate of [path.join(home, "tmp"), "/tmp", "/var/tmp"]) {
-		if (await existingDirectory(candidate)) return candidate;
-	}
+export async function resolveLegacyAutoChdirWorkspaces(home: string): Promise<string[]> {
+	const candidates = [path.join(home, "tmp"), "/tmp", "/var/tmp"];
 	try {
 		const fallback = os.tmpdir();
-		if (
-			fallback &&
-			normalizePathForComparison(fallback) !== normalizePathForComparison(home) &&
-			(await existingDirectory(fallback))
-		) {
-			return fallback;
+		if (fallback && normalizePathForComparison(fallback) !== normalizePathForComparison(home)) {
+			candidates.push(fallback);
 		}
 	} catch {
 		// Ignore fallback errors.
 	}
-	return null;
+	const seen = new Set<string>();
+	const workspaces: string[] = [];
+	for (const candidate of candidates) {
+		const normalized = normalizePathForComparison(candidate);
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+		if (await existingDirectory(candidate)) workspaces.push(candidate);
+	}
+	return workspaces;
 }
 
 /**
@@ -113,7 +127,6 @@ export async function resolveLegacyAutoChdirResumeCwds(home: string, cwd: string
 	if (!privateWorkspaces.some(workspace => normalizePathForComparison(workspace) === normalizedCwd)) {
 		return [];
 	}
-	const legacy = await resolveLegacyAutoChdirWorkspace(home);
-	if (!legacy || normalizePathForComparison(legacy) === normalizedCwd) return [];
-	return [legacy];
+	const legacy = await resolveLegacyAutoChdirWorkspaces(home);
+	return legacy.filter(workspace => normalizePathForComparison(workspace) !== normalizedCwd);
 }

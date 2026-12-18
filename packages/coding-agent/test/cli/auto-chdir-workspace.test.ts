@@ -2,11 +2,13 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getProjectDir, setProjectDir } from "@gajae-code/utils";
 import {
 	resolveAutoChdirWorkspace,
 	resolveLegacyAutoChdirResumeCwds,
-	resolveLegacyAutoChdirWorkspace,
+	resolveLegacyAutoChdirWorkspaces,
 } from "../../src/cli/auto-chdir-workspace";
+import { maybeAutoChdir } from "../../src/main";
 
 async function withSandbox<T>(fn: (sandbox: string) => Promise<T>): Promise<T> {
 	const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-auto-chdir-"));
@@ -71,7 +73,58 @@ describe("resolveAutoChdirWorkspace", () => {
 		});
 	});
 
-	it("identifies the former default workspace and includes it only for the private workspace", async () => {
+	it("skips an excluded workspace candidate and falls back to the next safe workspace", async () => {
+		await withSandbox(async sandbox => {
+			const home = path.join(sandbox, "home");
+			const homeTmp = path.join(home, "tmp");
+			await fs.mkdir(homeTmp, { recursive: true, mode: 0o700 });
+			await fs.chmod(homeTmp, 0o700);
+
+			expect(await resolveAutoChdirWorkspace(home)).toBe(homeTmp);
+			expect(await resolveAutoChdirWorkspace(home, [homeTmp])).toBe(path.join(home, ".gjc", "workspace"));
+		});
+	});
+
+	it("skips a non-traversable ~/tmp and falls back to the private home workspace", async () => {
+		if (process.platform === "win32" || process.getuid?.() === 0) return;
+		await withSandbox(async sandbox => {
+			const home = path.join(sandbox, "home");
+			const homeTmp = path.join(home, "tmp");
+			await fs.mkdir(homeTmp, { recursive: true });
+			await fs.chmod(homeTmp, 0o600);
+			try {
+				expect(await resolveAutoChdirWorkspace(home)).toBe(path.join(home, ".gjc", "workspace"));
+			} finally {
+				await fs.chmod(homeTmp, 0o700);
+			}
+		});
+	});
+
+	it("startup auto-chdir skips a non-traversable ~/tmp and enters the private workspace", async () => {
+		if (process.platform === "win32" || process.getuid?.() === 0) return;
+		await withSandbox(async sandbox => {
+			const home = path.join(sandbox, "home");
+			const homeTmp = path.join(home, "tmp");
+			await fs.mkdir(homeTmp, { recursive: true });
+			await fs.chmod(homeTmp, 0o600);
+			const originalCwd = process.cwd();
+			const originalProjectDir = getProjectDir();
+			const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+			try {
+				process.chdir(home);
+				setProjectDir(home);
+				await maybeAutoChdir({});
+				expect(getProjectDir()).toBe(path.join(home, ".gjc", "workspace"));
+			} finally {
+				homedir.mockRestore();
+				process.chdir(originalCwd);
+				setProjectDir(originalProjectDir);
+				await fs.chmod(homeTmp, 0o700);
+			}
+		});
+	});
+
+	it("identifies the former default workspace and includes every admissible prior scope", async () => {
 		await withSandbox(async sandbox => {
 			const home = path.join(sandbox, "home");
 			const homeTmp = path.join(home, "tmp");
@@ -79,8 +132,13 @@ describe("resolveAutoChdirWorkspace", () => {
 			await fs.mkdir(homeTmp, { recursive: true });
 			await fs.mkdir(workspace, { recursive: true });
 
-			expect(await resolveLegacyAutoChdirWorkspace(home)).toBe(homeTmp);
-			expect(await resolveLegacyAutoChdirResumeCwds(home, workspace)).toEqual([homeTmp]);
+			const legacyWorkspaces = await resolveLegacyAutoChdirWorkspaces(home);
+			expect(legacyWorkspaces).toContain(homeTmp);
+			if (process.platform !== "win32") expect(legacyWorkspaces).toContain("/tmp");
+
+			const resumeCwds = await resolveLegacyAutoChdirResumeCwds(home, workspace);
+			expect(resumeCwds).toContain(homeTmp);
+			if (process.platform !== "win32") expect(resumeCwds).toContain("/tmp");
 			expect(await resolveLegacyAutoChdirResumeCwds(home, homeTmp)).toEqual([]);
 			expect(await resolveLegacyAutoChdirResumeCwds(home, path.join(sandbox, "project"))).toEqual([]);
 		});

@@ -51,7 +51,7 @@ import {
 	type ScopedModel,
 } from "./config/model-resolver";
 import { selectorHead } from "./config/model-selector-value";
-import { getDefault, type SettingPath, Settings, settings } from "./config/settings";
+import { getDefault, isSettingsInitialized, type SettingPath, Settings, settings } from "./config/settings";
 import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/update-channel";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
@@ -1526,6 +1526,7 @@ export async function createSessionManager(
 	activeSettings: Settings = settings,
 	surface: SessionOwnerSurface = sessionOwnerSurface(),
 	startup: SessionStartupNotices = STDERR_STARTUP_NOTICES,
+	loadSettingsForScope: typeof Settings.loadForScope = Settings.loadForScope,
 ): Promise<SessionManager | undefined> {
 	// `gjc acp` never builds an agent here: its sessions run in broker-launched hosts, or in the
 	// process that owns them. A persisting manager would open, and claim, a session it never uses.
@@ -1716,6 +1717,23 @@ export async function createSessionManager(
 	// gjc then starts fresh with a notice, except `-p --continue`, which asked for that session and
 	// refuses (row 10).
 	const legacyResumeCwds = parsed.sessionDir ? [] : await resolveLegacyAutoChdirResumeCwds(os.homedir(), cwd);
+	const resolveLegacyScopePolicy = async (candidateCwd: string) => {
+		const scopedSettings = await loadSettingsForScope({
+			cwd: candidateCwd,
+			agentDir: activeSettings.getAgentDir(),
+		});
+		try {
+			return {
+				migrationPolicy:
+					scopedSettings.get("session.directoryMigration") === "disabled"
+						? ("disabled" as const)
+						: ("copy-retain" as const),
+				sessionMemoryMode: scopedSettings.get("sessionMemory.mode"),
+			};
+		} finally {
+			await scopedSettings.close?.();
+		}
+	};
 	const continueOrStartFresh = async (refuseWhenHeld: boolean): Promise<SessionManager> => {
 		try {
 			return await SessionManager.continueRecent(
@@ -1727,6 +1745,7 @@ export async function createSessionManager(
 				ownership,
 				activeSettings.getAgentDir(),
 				legacyResumeCwds,
+				resolveLegacyScopePolicy,
 			);
 		} catch (error) {
 			if (!(error instanceof SessionHeldError) || refuseWhenHeld) throw error;
@@ -1786,9 +1805,18 @@ export async function maybeAutoChdir(parsed: Pick<Args, "allowHome" | "cwd">): P
 		return;
 	}
 
-	const workspace = await resolveAutoChdirWorkspace(home);
-	if (workspace && normalizePathForComparison(workspace) !== cwd) {
-		setProjectDir(workspace);
+	const attempted: string[] = [];
+	for (;;) {
+		const workspace = await resolveAutoChdirWorkspace(home, attempted);
+		if (!workspace) return;
+		if (normalizePathForComparison(workspace) === cwd) return;
+		try {
+			setProjectDir(workspace);
+			return;
+		} catch {
+			// The workspace disappeared or became unenterable after selection; try the next safe candidate.
+			attempted.push(workspace);
+		}
 	}
 }
 
@@ -2562,7 +2590,7 @@ export async function runRootCommand(
 	}
 
 	const cwd = getProjectDir();
-	const settingsInstance =
+	let settingsInstance =
 		deps.settings ?? (await logger.time("settings:init", deps.initializeSettings ?? Settings.init, { cwd }));
 	if (parsedArgs.mode === "acp") {
 		applyAcpDefaultSettingOverrides(settingsInstance);
@@ -2784,6 +2812,7 @@ export async function runRootCommand(
 								: {}),
 						}
 					: STDERR_STARTUP_NOTICES,
+				deps.loadSettingsForScope ?? Settings.loadForScope,
 			);
 		} catch (error) {
 			// Cancel in the held-session warning exits 0, through the same cleanup, printing nothing.
@@ -2808,16 +2837,29 @@ export async function runRootCommand(
 	// created. A `--worktree` session lives in a linked worktree whose path
 	// differs from where `--continue`/`--resume` is invoked, which would
 	// otherwise leave the HUD pinned to the main checkout's branch.
+	let restoredLegacySessionCwd: string | undefined;
 	if (sessionManager && !parsedArgs.cwd) {
 		const sessionCwd = sessionManager.getCwd();
 		if (sessionCwd && normalizePathForComparison(sessionCwd) !== normalizePathForComparison(getProjectDir())) {
 			try {
 				if ((await fs.stat(sessionCwd)).isDirectory()) {
 					setProjectDir(sessionCwd);
+					restoredLegacySessionCwd = sessionCwd;
 				}
 			} catch {
 				// Session cwd no longer exists (e.g. worktree removed); keep current dir.
 			}
+		}
+	}
+	if (restoredLegacySessionCwd && !deps.settings && isSettingsInitialized()) {
+		const legacyScopes = await resolveLegacyAutoChdirResumeCwds(os.homedir(), cwd);
+		if (
+			legacyScopes.some(
+				scope => normalizePathForComparison(scope) === normalizePathForComparison(restoredLegacySessionCwd!),
+			)
+		) {
+			settingsInstance = await Settings.switchGlobalToCwd(restoredLegacySessionCwd);
+			initializeWithSettings(settingsInstance);
 		}
 	}
 	const masterModeContext =
