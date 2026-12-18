@@ -320,21 +320,26 @@ export function copyExtendedAttributes(source: string, target: string): void {
 	}
 	const ops = xattrOps();
 
+	let names: string[] = [];
 	let listSize = ops.listXattr(source, null, 0);
 	if (listSize < 0) {
 		const err = ops.errno();
-		if (NO_XATTR_ERRNOS.has(err)) return;
-		throw new Error(`failed to read destination extended attributes: errno ${err}`);
+		if (!NO_XATTR_ERRNOS.has(err)) {
+			throw new Error(`failed to read destination extended attributes: errno ${err}`);
+		}
+	} else if (listSize > 0) {
+		const listBuffer = Buffer.alloc(listSize);
+		listSize = ops.listXattr(source, listBuffer, listSize);
+		if (listSize < 0) {
+			const err = ops.errno();
+			if (!NO_XATTR_ERRNOS.has(err)) {
+				throw new Error(`failed to read destination extended attributes: errno ${err}`);
+			}
+		} else {
+			names = listBuffer.subarray(0, listSize).toString("utf8").split("\0");
+		}
 	}
-	if (listSize === 0) return;
-	const listBuffer = Buffer.alloc(listSize);
-	listSize = ops.listXattr(source, listBuffer, listSize);
-	if (listSize < 0) {
-		const err = ops.errno();
-		if (NO_XATTR_ERRNOS.has(err)) return;
-		throw new Error(`failed to read destination extended attributes: errno ${err}`);
-	}
-	for (const name of listBuffer.subarray(0, listSize).toString("utf8").split("\0")) {
+	for (const name of names) {
 		if (!name) continue;
 		let valueSize = ops.getXattr(source, name, null, 0);
 		if (valueSize < 0) {
