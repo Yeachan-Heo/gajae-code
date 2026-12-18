@@ -92,14 +92,12 @@ describe("direct CLI session-index registration", () => {
 	});
 
 	test("confined direct session with explicit transcript directory persists filesystem scope", async () => {
-		const parent = await makeTempRoot("gjc-direct-confined-explicit-");
+		const root = await makeTempRoot("gjc-direct-confined-explicit-");
 		try {
-			const root = path.join(parent, "root");
-			const agentDir = path.join(parent, "agent");
-			await fs.mkdir(root);
+			const agentDir = path.join(root, "agent");
 			const manager = SessionManager.create(
 				root,
-				SessionManager.explicitDestination(path.join(parent, "explicit-sessions")),
+				SessionManager.explicitDestination(path.join(root, ".gjc", "explicit-sessions")),
 			);
 			manager.confineToCwd();
 			manager.appendMessage({ role: "user", content: "confined", timestamp: Date.now() });
@@ -118,7 +116,7 @@ describe("direct CLI session-index registration", () => {
 			]);
 			await manager.close();
 		} finally {
-			await removeTempRoot(parent);
+			await removeTempRoot(root);
 		}
 	});
 

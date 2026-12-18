@@ -10,7 +10,6 @@ import { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
 import { executeBash } from "../src/exec/bash-executor";
 import {
-	ConfinedRootMismatchError,
 	confineBunConfigRefusal,
 	confineStorageLaunchRefusal,
 	createSessionManager,
@@ -205,7 +204,7 @@ describe("--confine CLI launch", () => {
 	);
 
 	it.skipIf(process.platform === "win32")(
-		"keeps gjc's own storage outside the root, .gjc included, by name and by target",
+		"keeps gjc's own storage outside the root or, for session storage, under its top-level .gjc, by name and by target",
 		async () => {
 			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-storage-")));
 			const root = path.join(parent, "root");
@@ -217,8 +216,8 @@ describe("--confine CLI launch", () => {
 			try {
 				const refusal = (directory: string) => confinedStorageRefusal(root, directory, "session directory");
 				expect(refusal(path.join(parent, "sessions"))).toBeUndefined();
-				expect(refusal(path.join(root, ".gjc", "sessions", "x"))).toContain("is inside the confined directory");
-				expect(refusal(path.join(root, ".GJC", "sessions"))).toContain("is inside the confined directory");
+				expect(refusal(path.join(root, ".gjc", "sessions", "x"))).toBeUndefined();
+				expect(refusal(path.join(root, ".GJC", "sessions"))).toBeUndefined();
 				expect(refusal(root)).toContain("is inside the confined directory");
 				expect(refusal(path.join(root, "sessions", "missing"))).toContain("session directory");
 				// Written beneath the root, so the model can re-point the link.
@@ -321,11 +320,9 @@ describe("--confine session format version", () => {
 	it.skipIf(process.platform === "win32")(
 		"writes confined transcripts as v6, beyond what a v5-only reader accepts, and ordinary ones as v5",
 		async () => {
-			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
-			const dir = path.join(parent, "root");
-			const sessions = path.join(parent, "sessions");
-			await fs.mkdir(dir);
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-version-"));
 			try {
+				const sessions = path.join(dir, ".gjc", "sessions");
 				const confined = SessionManager.create(
 					dir,
 					SessionManager.explicitDestination(sessions),
@@ -354,17 +351,15 @@ describe("--confine session format version", () => {
 				expect(confinedHeader.version as number).toBeGreaterThan(5);
 				expect(isSupportedSessionVersion(confinedHeader.version)).toBe(true);
 			} finally {
-				await fs.rm(parent, { recursive: true, force: true });
+				await fs.rm(dir, { recursive: true, force: true });
 			}
 		},
 	);
 	it.skipIf(process.platform === "win32")(
 		"persists the confined header when a created manager is confined before publication",
 		async () => {
-			const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-late-header-"));
-			const dir = path.join(parent, "root");
-			const sessions = path.join(parent, "sessions");
-			await fs.mkdir(dir);
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-late-header-"));
+			const sessions = path.join(dir, ".gjc", "sessions");
 			const manager = SessionManager.create(dir, SessionManager.explicitDestination(sessions));
 			try {
 				expect(manager.getHeader()?.filesystemScope).toBeUndefined();
@@ -399,7 +394,7 @@ describe("--confine session format version", () => {
 				}
 			} finally {
 				await manager.close();
-				await fs.rm(parent, { recursive: true, force: true });
+				await fs.rm(dir, { recursive: true, force: true });
 			}
 		},
 	);
@@ -484,49 +479,9 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
-	it("rejects a wrong-root confined ID resume without opening or recovering its directory", async () => {
-		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-resume-wrong-root-"));
-		const root = path.join(parent, "root");
-		const elsewhere = path.join(parent, "elsewhere");
-		const store = path.join(parent, "store");
-		await Promise.all([fs.mkdir(root), fs.mkdir(elsewhere), fs.mkdir(store)]);
-		const id = "wrong-root-confined";
-		const transcript = path.join(store, `${id}.jsonl`);
-		writeTranscript(transcript, id, elsewhere, true);
-		const orphanBackup = path.join(store, "orphan.jsonl.123.bak");
-		const orphanPrimary = path.join(store, "orphan.jsonl");
-		await fs.writeFile(orphanBackup, "orphan-backup");
-		const before = await fs.readFile(transcript);
-		const settings = {
-			get: (key: SettingPath) => (key === "sessionMemory.mode" ? "off" : "copy-retain"),
-			getGlobal: (key: SettingPath) => (key === "session.ownership.mode" ? "off" : undefined),
-			getAgentDir: () => path.join(parent, "agent"),
-		} as unknown as Settings;
-		const open = vi.spyOn(SessionManager, "open");
-		try {
-			const error = await createSessionManager(
-				parseArgs(["--confine", "--resume", id, "--session-dir", store]),
-				root,
-				settings,
-			).catch((caught: unknown) => caught);
-			expect(error).toBeInstanceOf(ConfinedRootMismatchError);
-			expect((error as Error).message).toContain(
-				`the session is confined to ${elsewhere}, not to this directory (${root})`,
-			);
-			expect(open).not.toHaveBeenCalled();
-			expect(await fs.readFile(transcript)).toEqual(before);
-			expect(await fs.readFile(orphanBackup, "utf8")).toBe("orphan-backup");
-			expect(await fs.stat(orphanPrimary).catch(() => undefined)).toBeUndefined();
-		} finally {
-			open.mockRestore();
-			await fs.rm(parent, { recursive: true, force: true });
-		}
-	});
 	it("keeps confinement when a confined transcript is resumed by id", async () => {
-		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-resume-id-"));
-		const dir = path.join(parent, "root");
-		const sessions = path.join(parent, "sessions");
-		await fs.mkdir(dir);
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-resume-id-"));
+		const sessions = path.join(dir, ".gjc", "sessions");
 		const created = SessionManager.create(
 			dir,
 			SessionManager.explicitDestination(sessions),
@@ -553,15 +508,13 @@ describe("--confine session selection", () => {
 			expect(resumed.getSessionId()).toBe(sessionId);
 			await resumed.close();
 		} finally {
-			await fs.rm(parent, { recursive: true, force: true });
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
 	for (const mode of ["enabled", "auto"] as const) {
 		it(`keeps confinement across bounded and sidecar reopens by id with session memory ${mode}`, async () => {
-			const parent = await fs.mkdtemp(path.join(os.tmpdir(), `confine-resume-${mode}-`));
-			const dir = path.join(parent, "root");
-			const sessions = path.join(parent, "sessions");
-			await fs.mkdir(dir);
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), `confine-resume-${mode}-`));
+			const sessions = path.join(dir, ".gjc", "sessions");
 			const created = SessionManager.create(
 				dir,
 				SessionManager.explicitDestination(sessions),
@@ -599,7 +552,7 @@ describe("--confine session selection", () => {
 				}
 			} finally {
 				SessionManagerTestHooks.autoModeMinTranscriptBytesOverride = undefined;
-				await fs.rm(parent, { recursive: true, force: true });
+				await fs.rm(dir, { recursive: true, force: true });
 			}
 		});
 	}
@@ -1174,32 +1127,19 @@ describe("--confine scope adoption guard", () => {
 });
 
 describe("--confine storage placement admission", () => {
-	it("refuses a confined factory destination inside the root, .gjc included, and allows one outside", async () => {
-		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-create-placement-"));
-		const root = path.join(parent, "root");
-		await fs.mkdir(root);
+	it("refuses a confined factory destination inside the root and allows one under .gjc", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-create-placement-"));
 		const sessions = path.join(root, "sessions");
-		const controlSessions = path.join(root, ".gjc", "sessions");
-		const outside = path.join(parent, "outside-sessions");
+		const allowed = path.join(root, ".gjc", "sessions");
 		try {
 			expect(() =>
 				SessionManager.create(root, SessionManager.explicitDestination(sessions), undefined, undefined, true),
 			).toThrow(/--confine refused: the session directory/);
-			expect(() =>
-				SessionManager.create(
-					root,
-					SessionManager.explicitDestination(controlSessions),
-					undefined,
-					undefined,
-					true,
-				),
-			).toThrow(/--confine refused: the session directory/);
 			expect(fsSync.existsSync(sessions)).toBe(false);
-			expect(fsSync.existsSync(controlSessions)).toBe(false);
 
 			const allowedManager = SessionManager.create(
 				root,
-				SessionManager.explicitDestination(outside),
+				SessionManager.explicitDestination(allowed),
 				undefined,
 				undefined,
 				true,
@@ -1210,7 +1150,7 @@ describe("--confine storage placement admission", () => {
 				await allowedManager.close();
 			}
 		} finally {
-			await fs.rm(parent, { recursive: true, force: true });
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 
@@ -1272,10 +1212,9 @@ describe("--confine session lifecycle", () => {
 		const sourceDir = path.join(dir, "source");
 		const forkDir = path.join(dir, "fork");
 		await fs.mkdir(sourceDir);
-		const sourceSessions = path.join(dir, "source-sessions");
 		const created = SessionManager.create(
 			sourceDir,
-			SessionManager.explicitDestination(sourceSessions),
+			SessionManager.explicitDestination(path.join(sourceDir, ".gjc", "sessions")),
 			undefined,
 			undefined,
 			true,

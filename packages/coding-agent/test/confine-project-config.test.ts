@@ -7,7 +7,13 @@ import * as utilsEnv from "@gajae-code/utils/env";
 import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { parseArgs } from "../src/cli/args";
 import { resetSettingsForTest, Settings, type SettingsOptions } from "../src/config/settings";
-import { CONFINE_PROJECT_ENV_INCOMPLETE_ERROR, dropProjectSuppliedDotenvEnv, runRootCommand } from "../src/main";
+import {
+	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
+	ConfinedResumeRootError,
+	createSessionManager,
+	dropProjectSuppliedDotenvEnv,
+	runRootCommand,
+} from "../src/main";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 
@@ -226,6 +232,52 @@ describe("confined resume root", () => {
 			);
 			expect(exitCode).toBe(1);
 			expect(await fs.readFile(file, "utf8")).toBe(before);
+		},
+	);
+	it.skipIf(process.platform === "win32")(
+		"refuses, before opening or forking it, a confined session id recorded for another directory",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-resume-id-root-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const source = SessionManager.create(
+				elsewhere,
+				SessionManager.explicitDestination(store),
+				undefined,
+				undefined,
+				true,
+			);
+			await source.ensureOnDisk();
+			const file = source.getSessionFile()!;
+			const id = source.getSessionId();
+			await source.close();
+			const orphanBackup = path.join(store, "orphan.jsonl.123.bak");
+			const orphanPrimary = path.join(store, "orphan.jsonl");
+			await fs.writeFile(orphanBackup, "orphan-backup");
+			const before = await fs.readFile(file, "utf8");
+			const open = vi.spyOn(SessionManager, "open");
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+			try {
+				const attempt = createSessionManager(
+					parseArgs(["--confine", "--resume", id, "--session-dir", store]),
+					root,
+					Settings.isolated(),
+				);
+				await expect(attempt).rejects.toBeInstanceOf(ConfinedResumeRootError);
+				await expect(attempt).rejects.toThrow(
+					`--confine refused: the session is confined to ${elsewhere}, not to this directory (${root}).`,
+				);
+				expect(open).not.toHaveBeenCalled();
+				expect(forkFrom).not.toHaveBeenCalled();
+			} finally {
+				open.mockRestore();
+				forkFrom.mockRestore();
+			}
+			expect(await fs.readFile(file, "utf8")).toBe(before);
+			expect(await fs.readFile(orphanBackup, "utf8")).toBe("orphan-backup");
+			expect(await fs.stat(orphanPrimary).catch(() => undefined)).toBeUndefined();
 		},
 	);
 });

@@ -174,17 +174,16 @@ export class WorkspaceConfinement {
 	/**
 	 * Open an existing regular file for reading through the pinned walk. A file with
 	 * more than one hard link is refused: another of its names may lie outside the root.
+	 * So is anything under `.gjc` (see {@link isGjcControlPath}): gjc keeps there the
+	 * transcripts, tool artifacts, and workflow state of sessions run in the directory,
+	 * which an unconfined session may have filled with files from outside the root, and
+	 * the endpoints and tokens that drive sessions outside the sandbox.
 	 */
 	async openFile(candidate: string): Promise<fs.FileHandle> {
 		const target = await this.#require(candidate, true);
-		if (isSdkEndpointPath(target.relative)) {
+		if (isGjcControlPath(target.relative)) {
 			throw new Error(
-				`A confined session cannot read ${SDK_ENDPOINT_DIR}, where gjc sessions publish their control endpoints and tokens: ${candidate}`,
-			);
-		}
-		if (isGjcSessionTranscriptPath(target.relative)) {
-			throw new Error(
-				`A confined session cannot read a persisted session transcript under ${GJC_DIR}: ${candidate}`,
+				`A confined session cannot read ${GJC_DIR}, where gjc keeps session transcripts, tool artifacts, workflow state, and control endpoints, which may hold content from outside the root: ${candidate}`,
 			);
 		}
 		const fd = this.#native(candidate, () => confinedOpenRead(target.root.realPath, target.root.id, target.relative));
@@ -276,10 +275,9 @@ export class WorkspaceConfinement {
 
 	/**
 	 * gjc keeps per-session state and project configuration in `.gjc` and writes there
-	 * from the host by pathname, so the model may read `.gjc` (except persisted session
-	 * transcripts) but not change it. Bun loads `bunfig.toml` (and any code it preloads)
-	 * from the directory a source-run gjc starts in, so the model may not create or
-	 * change that either.
+	 * from the host by pathname, so the model may read `.gjc` but not change it. Bun
+	 * loads `bunfig.toml` (and any code it preloads) from the directory a source-run gjc
+	 * starts in, so the model may not create or change that either.
 	 */
 	async #requireWritable(candidate: string, followFinal: boolean): Promise<ConfinedTarget> {
 		const target = await this.#require(candidate, followFinal);
@@ -344,36 +342,6 @@ export function isBunConfigPath(relative: string): boolean {
 	return foldedComponents(relative).includes(BUN_CONFIG_FILE);
 }
 
-/** Where a gjc session in a directory publishes its SDK control endpoint and token. */
-const SDK_ENDPOINT_DIR = path.join(GJC_DIR, "state", "sdk");
-
-/**
- * True when a root-relative path lies in a `.gjc/state/sdk` directory at any depth. Any
- * gjc session started in a directory beneath the root, unconfined ones included,
- * publishes there the token that lets a client drive it, and a confined model that read
- * one could run commands through that session outside the sandbox.
- */
-export function isSdkEndpointPath(relative: string): boolean {
-	const components = foldedComponents(relative);
-	return components.some(
-		(component, index) =>
-			component === GJC_DIR && components[index + 1] === "state" && components[index + 2] === "sdk",
-	);
-}
-
-/**
- * True when a root-relative path names a persisted session transcript (or its backup)
- * beneath a `.gjc` directory at any depth. An ordinary session's transcript can hold
- * output read outside the root; a confined session must not read one from inside its
- * model-readable root.
- */
-export function isGjcSessionTranscriptPath(relative: string): boolean {
-	const components = foldedComponents(relative);
-	if (!components.includes(GJC_DIR)) return false;
-	const name = components[components.length - 1] ?? "";
-	return name.endsWith(".jsonl") || (name.includes(".jsonl.") && name.endsWith(".bak"));
-}
-
 /**
  * Why the host must not run git in `directory`, or `undefined` when it may. A model in a
  * confined session can rewrite `.git/config` under its root (clean filters, fsmonitor,
@@ -392,17 +360,17 @@ export function hostGitRefusal(directory: string): string | undefined {
  * `undefined` when it may.
  * gjc appends transcripts and writes and reads artifacts from the unsandboxed host by
  * pathname, so a directory the model can write would let it plant a symlink that
- * redirects those host reads and writes to any host file. A directory inside the root,
- * `.gjc` included, is also readable by the model: transcripts can hold output read
- * outside the root, and the agent directory holds credentials, so storage may not lie
- * beneath the root. `allowControlDirectory` is only for a file (such as an MCP config)
- * that the model cannot change and whose exposure is not itself a leak.
+ * redirects those host reads and writes to any host file. A directory outside the root
+ * (as written and as resolved) is fine, and so is one beneath the root's top-level
+ * `.gjc`, which the model can neither write beneath nor rename, unless
+ * `allowControlDirectory` is false: the model can still read there, so storage holding
+ * secrets may not lie there either.
  */
 export function confinedStorageRefusal(
 	root: string,
 	directory: string,
 	label: string,
-	{ allowControlDirectory = false }: { allowControlDirectory?: boolean } = {},
+	{ allowControlDirectory = true }: { allowControlDirectory?: boolean } = {},
 ): string | undefined {
 	const spellings = rootSpellings(root);
 	const candidates = [path.resolve(directory)];
@@ -430,8 +398,9 @@ export function confinedStorageRefusal(
 
 /**
  * Shared storage-placement admission for confined managers and SDK sessions: the
- * transcript directory, the transcript file's directory, and the agent directory must
- * all stay outside the model-readable root.
+ * transcript directory and the transcript file's directory must stay outside the
+ * model-writable root (or beneath its top-level `.gjc`), and the agent directory, which
+ * holds credentials the model could read there, outside the root altogether.
  */
 export function confinedStoragePlacementRefusal(
 	root: string,
@@ -441,16 +410,13 @@ export function confinedStoragePlacementRefusal(
 		readonly agentDir?: string | undefined;
 	},
 ): string | undefined {
-	const transcriptStorage = { allowControlDirectory: false };
 	return (
-		(placement.sessionDir
-			? confinedStorageRefusal(root, placement.sessionDir, "session directory", transcriptStorage)
-			: undefined) ??
+		(placement.sessionDir ? confinedStorageRefusal(root, placement.sessionDir, "session directory") : undefined) ??
 		(placement.sessionFile
-			? confinedStorageRefusal(root, path.dirname(placement.sessionFile), "session directory", transcriptStorage)
+			? confinedStorageRefusal(root, path.dirname(placement.sessionFile), "session directory")
 			: undefined) ??
 		(placement.agentDir
-			? confinedStorageRefusal(root, placement.agentDir, "agent directory", transcriptStorage)
+			? confinedStorageRefusal(root, placement.agentDir, "agent directory", { allowControlDirectory: false })
 			: undefined)
 	);
 }

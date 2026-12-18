@@ -1055,14 +1055,10 @@ export function confineStorageLaunchRefusal(
 	// (plugins and natives it loads, its databases and logs) may not lie there either.
 	const unreadable = { allowControlDirectory: false };
 	let refusal =
-		(sessionDir ? confinedStorageRefusal(root, sessionDir, "session directory", unreadable) : undefined) ??
-		(sessionFile
-			? confinedStorageRefusal(root, path.dirname(sessionFile), "session directory", unreadable)
-			: undefined) ??
+		(sessionDir ? confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
+		(sessionFile ? confinedStorageRefusal(root, path.dirname(sessionFile), "session directory") : undefined) ??
 		confinedStorageRefusal(root, agentDir, "agent directory", unreadable) ??
-		(mcpConfig
-			? confinedStorageRefusal(root, mcpConfig, "MCP config file", { allowControlDirectory: true })
-			: undefined);
+		(mcpConfig ? confinedStorageRefusal(root, mcpConfig, "MCP config file") : undefined);
 	for (const directory of userStorage) {
 		refusal ??= confinedStorageRefusal(root, directory, "gjc data directory", unreadable);
 	}
@@ -1160,13 +1156,13 @@ export class SessionNotFoundError extends Error {
 	}
 }
 
-/** A confined launch selected a transcript confined to another root; rejected before opening it. */
-export class ConfinedRootMismatchError extends Error {
+/** `--confine --resume <id>` matched a confined session recorded for another root; nothing was opened. */
+export class ConfinedResumeRootError extends Error {
 	readonly code = "confined_root_mismatch" as const;
 
 	constructor(message: string) {
 		super(message);
-		this.name = "ConfinedRootMismatchError";
+		this.name = "ConfinedResumeRootError";
 	}
 }
 
@@ -1222,7 +1218,7 @@ export function operatorFacingSessionOpenMessage(
 	if (value instanceof SessionHeldError)
 		return sessionHeldCliMessage(value, options.print === true, options.fork ?? {});
 	if (value instanceof SessionOwnershipError) return value.operatorMessage;
-	if (value instanceof ConfinedRootMismatchError) return value.message;
+	if (value instanceof ConfinedResumeRootError) return value.message;
 	const code =
 		value instanceof SessionForkDeclinedError
 			? value.code
@@ -1870,10 +1866,10 @@ export async function createSessionManager(
 		if (!match) {
 			throw new SessionNotFoundError(sessionArg);
 		}
-		if (parsed.confine === true) {
-			const rootRefusal = confinedRootMismatch(match.session.cwd, cwd);
-			if (rootRefusal) throw new ConfinedRootMismatchError(rootRefusal);
-		}
+		// A confined session resumes only in its own root, and is never forked into another: refused
+		// from its header before the open below hydrates, sanitizes, or forks the transcript.
+		const rootRefusal = parsed.confine === true ? confinedResumeRootRefusal(match.session.path, cwd) : undefined;
+		if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
 		// A session from another folder is only ever forked here, so the held warning offers Fork
 		// (which answers this question too), not Continue here.
 		const otherFolder =

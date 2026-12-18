@@ -298,8 +298,7 @@ export function confineSandboxProfile(
 		pinnedEntryDeny(writable),
 		GJC_CONTROL_WRITE_DENY,
 		BUN_CONFIG_WRITE_DENY,
-		SDK_ENDPOINT_READ_DENY,
-		GJC_SESSION_TRANSCRIPT_READ_DENY,
+		...GJC_CONTROL_READ_DENY,
 		// git and realpath(3) stat every ancestor of the working directory. Metadata
 		// only: listing or reading an ancestor stays denied.
 		...[...new Set(writable.flatMap(ancestorsOf))].map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
@@ -330,11 +329,10 @@ function pinnedEntryDeny(dirs: readonly string[]): string {
 
 /**
  * gjc keeps its session state and reads project configuration under `.gjc` from the
- * unsandboxed host by pathname, so sandboxed code may read `.gjc` at any depth except
- * persisted session transcripts, but not create, change, or replace it (a symlink there
- * would redirect the host's writes).
- * Matched without case: the default macOS volume resolves `.GJC` to the same directory.
- * Later rules win, so this follows the rules that open the root for writing.
+ * unsandboxed host by pathname, so sandboxed code may not create, change, or replace
+ * `.gjc` at any depth (a symlink there would redirect the host's writes). Matched without
+ * case: the default macOS volume resolves `.GJC` to the same directory. Later rules win,
+ * so this follows the rules that open the root for writing.
  */
 const GJC_CONTROL_WRITE_DENY = '(deny file-write* (regex #"/[.][Gg][Jj][Cc](/|$)"))';
 
@@ -349,19 +347,18 @@ const BUN_CONFIG_WRITE_DENY =
 	'(deny file-write* (regex #"/[Bb][Uu][Nn]([Ff]([Ii]|\u0131)|\uFB01)[Gg][.][Tt][Oo][Mm][Ll](/|$)"))';
 
 /**
- * Any gjc session started in a directory beneath the root, unconfined ones included,
- * publishes its SDK control endpoint and token under `.gjc/state/sdk`, and that endpoint
- * drives the session outside the sandbox. Sandboxed code may not read it at any depth.
+ * Nothing under `.gjc` is the model's to read: the unsandboxed host keeps there the
+ * transcripts, tool artifacts, and workflow state of gjc sessions run in the directory,
+ * and an unconfined one may have recorded files from outside the root; any gjc session
+ * also publishes there (`.gjc/state/sdk`) the endpoint and token that drive it outside
+ * the sandbox. Sandboxed code may not list `.gjc` or read anything beneath it, at any
+ * depth, matched without case. Its own entry stays visible to `stat`, so `git status`
+ * and `ls -la` still see that it exists.
  */
-const SDK_ENDPOINT_READ_DENY = '(deny file-read* (regex #"/[.][Gg][Jj][Cc]/[Ss][Tt][Aa][Tt][Ee]/[Ss][Dd][Kk](/|$)"))';
-
-/**
- * A persisted session transcript under `.gjc` at any depth can contain output an
- * ordinary session obtained outside the root. The file tools and the walk worker use
- * the matching root-relative check, so sandboxed and host-side reads agree.
- */
-const GJC_SESSION_TRANSCRIPT_READ_DENY =
-	'(deny file-read* (regex #"/[.][Gg][Jj][Cc](/[^/]*)*/[^/]*[.][Jj][Ss][Oo][Nn][Ll]($|[.][^/]*[.][Bb][Aa][Kk]$)"))';
+const GJC_CONTROL_READ_DENY = [
+	'(deny file-read* (regex #"/[.][Gg][Jj][Cc]/"))',
+	'(deny file-read-data (regex #"/[.][Gg][Jj][Cc]$"))',
+] as const;
 
 /**
  * Every terminal device: the pseudo-terminal master, its `ttys` replicas (each a
@@ -413,8 +410,7 @@ export function confineWalkProfile(root: string, writable = false): string {
 					BUN_CONFIG_WRITE_DENY,
 				]
 			: []),
-		SDK_ENDPOINT_READ_DENY,
-		GJC_SESSION_TRANSCRIPT_READ_DENY,
+		...GJC_CONTROL_READ_DENY,
 	].join("\n");
 }
 
