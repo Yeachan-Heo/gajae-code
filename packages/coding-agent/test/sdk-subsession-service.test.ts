@@ -92,7 +92,7 @@ const seed = { requestKey: "tool-call-1", prompt: "Investigate." };
 class SubsessionService extends Service {
 	constructor(
 		authority: SubsessionParentAuthority,
-		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren"> = {
+		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren" | "agentDir"> = {
 			allowPersistedChildren: true,
 		},
 	) {
@@ -812,6 +812,25 @@ describe("hosted tool registration and control", () => {
 		expect(error.details?.error).toMatchObject({ code: "unavailable" });
 		expect(JSON.stringify(error)).not.toContain("private-endpoint-token");
 		await service.dispose();
+	});
+
+	test("spawn attach command carries the parent agent-directory scope", async () => {
+		const fixture = childFixture("scoped");
+		const service = new SubsessionService(
+			{ spawn: async () => fixture.child },
+			{ allowPersistedChildren: true, agentDir: "/tmp/custom agent dir" },
+		);
+		const tool = new SubsessionTool(() => service);
+		const result = await tool.execute("seed", { action: "spawn", prompt: "start" });
+		expect(result.details?.attachCommand).toBe("gjc attach scoped --agent-dir '/tmp/custom agent dir'");
+		await service.dispose();
+
+		const unscopedFixture = childFixture("unscoped");
+		const unscoped = new SubsessionService({ spawn: async () => unscopedFixture.child });
+		const unscopedTool = new SubsessionTool(() => unscoped);
+		const unscopedResult = await unscopedTool.execute("seed", { action: "spawn", prompt: "start" });
+		expect(unscopedResult.details?.attachCommand).toBe("gjc attach unscoped");
+		await unscoped.dispose();
 	});
 });
 

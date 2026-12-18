@@ -283,10 +283,11 @@ output while diagnostics stay on stderr.
 
 The discoverable `subsession` tool is available to eligible interactive CLI,
 print and hosted ACP parent sessions using the SDK WebSocket host and the CLI's
-own store and identity-registration extension. Hosted children can delegate
-through `subsession` within the signed root/depth budget (depth cap 2, shared
-four-child root capacity). No service is offered through the notification
-adapter or outside the parent's tool selection.
+own store and identity-registration extension. Hosted children cannot delegate
+through `subsession` or `task`. No service is offered through the notification
+adapter, to nested sessions, or outside the parent's tool selection. The signed
+root/depth budget (depth cap 2, shared four-child root capacity) therefore
+bounds top-level parent hosts only.
 The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch
@@ -295,8 +296,8 @@ off in the child. The signed context also binds each active MCP tool name to its
 server implementation identity (canonical transport config plus endpoint or
 command identity); the child refuses to dispatch any MCP tool whose live
 connection does not match the parent-authorized identity. Hosted children cannot
-delegate through `task` or bypass parent policy. Runtime-only keys and credential
-selectors travel only as the sealed inherited-context handoff; command-backed
+delegate through `subsession` or `task`, or bypass parent policy. Runtime-only
+keys and credential selectors travel only as the sealed inherited-context handoff; command-backed
 keys, custom tool registrations and unsupported authority overrides remain
 non-transferable. Client-only permission/fs/terminal capabilities are reported
 as unavailable to children.

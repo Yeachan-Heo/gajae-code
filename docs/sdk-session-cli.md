@@ -11,9 +11,11 @@ The session CLI is advisory tooling over the SDK: every semantic verb resolves
 sessions through the SDK broker, and output is rendered through a versioned,
 credential-free DTO. Endpoint credentials are never printed.
 
-For hosted child sessions owned by an ordinary interactive, print or ACP parent,
+for hosted child sessions owned by an ordinary interactive, print or ACP parent,
 use the `subsession` tool inside that parent and observe the child from another
-terminal with `gjc attach <sessionId>`. `gjc attach` is observer-only by default
+terminal with `gjc attach <sessionId>`. Generated attach commands include
+`--agent-dir <dir>` when the parent uses a custom agent directory so attach
+selects the same broker. `gjc attach` is observer-only by default
 and never takes or transfers the owner's writer claim; `gjc sdk session send`
 and the master-only `gjc sdk spawn` control plane remain separate SDK operations.
 

@@ -145,7 +145,7 @@ const OPERATION_FLAGS: Record<string, string[]> = {
 	"daemon stop": ["all", "force", "graceful-timeout-ms", "kill-timeout-ms"],
 	"daemon restart": ["all", "force", "graceful-timeout-ms", "kill-timeout-ms", "spawn-if-stopped"],
 	"daemon reload": ["all", "force", "graceful-timeout-ms", "kill-timeout-ms", "spawn-if-stopped"],
-	attach: ["session", "read-only"],
+	attach: ["session", "read-only", "agent-dir"],
 };
 function command(path: string) {
 	const descriptor = getPublicCommand(path.split(" "));

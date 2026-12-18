@@ -422,6 +422,12 @@ describe("system Handlebars prompt templates", () => {
 		expect(rendered).not.toContain("delegate implementation through `task` with `isolated: true`");
 	});
 
+	test("documents that hosted children cannot delegate through subsession", async () => {
+		const sdkDocs = await Bun.file(path.resolve(import.meta.dir, "../../../docs/sdk.md")).text();
+		expect(sdkDocs).toContain("Hosted children cannot delegate\nthrough `subsession` or `task`");
+		expect(sdkDocs).not.toContain("Hosted children can delegate");
+	});
+
 	test("switches default delegation guidance to subsession when the tool is available", async () => {
 		const systemTemplate = await Bun.file(path.join(systemPromptsDir, "system-prompt.md")).text();
 		const toolTemplates = path.resolve(import.meta.dir, "../src/prompts/tools");
