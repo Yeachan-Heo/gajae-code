@@ -21,6 +21,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 	});
 
+	it("keeps unterminated quoted values line-bounded alongside colon fields", () => {
+		const input = 'database: postgresql+asyncpg://host/db\npassword="secret\nstack "frame"\nafter=keep';
+		expect(redactCrashSecrets(input)).toBe(
+			'database: postgresql+asyncpg://host/db\npassword="«redacted»\nstack "frame"\nafter=keep',
+		);
+		expect(redactCrashSecrets('token: "prefix\n  continuation-secret\nend"')).toBe(
+			'token: "«redacted»\n«redacted»\n«redacted»"',
+		);
+	});
+
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
 		// Global minimum 4-char labeled assignments and containers
 		expect(redactCrashSecrets("")).toBe("");

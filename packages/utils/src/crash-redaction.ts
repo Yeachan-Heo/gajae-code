@@ -572,6 +572,28 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
+/**
+ * Whether a quoted value spanning lines is a folded header/continuation value. A quoted
+ * scalar that is unterminated on its opening line stays line-bounded unless the
+ * continuation is indented (or closes the quote at end of line after an indented line).
+ */
+function isFoldedMultilineQuotedValue(text: string, value: string, closingQuote: number): boolean {
+	const continuationLines = value.split("\n").slice(1);
+	const closingQuoteEndsLine = /^(?:\r?\n|$)/.test(text.slice(closingQuote + 1));
+	let hasIndentedContinuation = false;
+	for (let i = 0; i < continuationLines.length; i++) {
+		const line = continuationLines[i]!;
+		if (line.length === 0) continue;
+		if (line[0] === " " || line[0] === "\t") {
+			hasIndentedContinuation = true;
+			continue;
+		}
+		if (i === continuationLines.length - 1 && closingQuoteEndsLine) continue;
+		return false;
+	}
+	return hasIndentedContinuation;
+}
+
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
@@ -590,7 +612,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				if (text[end] === quote) break;
 			}
 			const value = text.slice(start, end);
-			if (value.includes("\n")) {
+			if (value.includes("\n") && isFoldedMultilineQuotedValue(text, value, end)) {
 				output +=
 					text.slice(copied, start) +
 					value
