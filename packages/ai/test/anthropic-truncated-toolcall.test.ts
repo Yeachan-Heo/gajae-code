@@ -246,7 +246,7 @@ describe("Anthropic truncated tool calls", () => {
 		expect(toolCalls(result)[0]?.incompleteArguments).toBeFalsy();
 	});
 
-	it("flags incomplete JSON when the turn ends for tool use", async () => {
+	it("types closed invalid JSON as malformed when the turn ends for tool use", async () => {
 		const result = await run([
 			messageStart("msg_tool_use"),
 			toolStart(0, "tool_use"),
@@ -258,8 +258,42 @@ describe("Anthropic truncated tool calls", () => {
 		expect(result.stopReason).toBe("toolUse");
 		expect(toolCalls(result)[0]).toMatchObject({
 			incompleteArguments: true,
+			incompleteArgumentsReason: "malformed",
+		});
+	});
+
+	it("types the same closed invalid JSON as truncated when the turn ends for max_tokens", async () => {
+		const result = await run([
+			messageStart("msg_max_tokens"),
+			toolStart(0, "tool_max_tokens"),
+			toolDelta(0, '{"path":"a.ts","content":"line1'),
+			{ type: "content_block_stop", index: 0 },
+			...terminal("max_tokens"),
+		]);
+
+		expect(result.stopReason).toBe("length");
+		expect(toolCalls(result)[0]).toMatchObject({
+			incompleteArguments: true,
 			incompleteArgumentsReason: "truncated",
 		});
+	});
+
+	it("types a closed block the stop reason never explains as malformed, not truncated", async () => {
+		const result = await run([
+			messageStart("msg_invalid_then_complete"),
+			toolStart(0, "tool_invalid"),
+			toolDelta(0, '{"path":"a.ts","content":"x"'),
+			toolDelta(0, ",,}"),
+			{ type: "content_block_stop", index: 0 },
+			toolStart(1, "tool_ok"),
+			toolDelta(1, '{"path":"b.ts"}'),
+			{ type: "content_block_stop", index: 1 },
+			...terminal("tool_use"),
+		]);
+
+		const tools = toolCalls(result);
+		expect(tools[0]).toMatchObject({ incompleteArguments: true, incompleteArgumentsReason: "malformed" });
+		expect(tools[1].incompleteArguments).toBeFalsy();
 	});
 
 	it("keeps complete JSON executable and blocks an open buffer when the turn ends for tool use", async () => {

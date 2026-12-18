@@ -8,7 +8,12 @@ import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { InternalUrlRouter } from "../internal-urls";
 import { parseInternalUrl } from "../internal-urls/parse";
-import { createLspWritethrough, type FileDiagnosticsResult, type WritethroughCallback, writethroughNoop } from "../lsp";
+import {
+	createLspWritethrough,
+	createNoopWritethrough,
+	type FileDiagnosticsResult,
+	type WritethroughCallback,
+} from "../lsp";
 import { getLanguageFromPath, highlightCode, type Theme } from "../modes/theme/theme";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -26,7 +31,7 @@ import {
 } from "./conflict-detect";
 import { invalidateFsScanAfterWrite } from "./fs-cache-invalidation";
 import { type OutputMeta, outputMeta } from "./output-meta";
-import { formatPathRelativeToCwd } from "./path-utils";
+import { formatPathRelativeToCwd, specialFileKind } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import {
 	formatDiagnostics,
@@ -214,9 +219,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const enableLsp = session.enableLsp ?? true;
 		const enableFormat = enableLsp && session.settings.get("lsp.formatOnWrite");
 		const enableDiagnostics = enableLsp && session.settings.get("lsp.diagnosticsOnWrite");
+		const localProtocolOptions = session.getLocalProtocolOptions?.();
 		this.#writethrough = enableLsp
-			? createLspWritethrough(session.cwd, { enableFormat, enableDiagnostics })
-			: writethroughNoop;
+			? createLspWritethrough(session.cwd, { enableFormat, enableDiagnostics, localProtocolOptions })
+			: createNoopWritethrough(localProtocolOptions);
 		this.description = prompt.render(writeDescription);
 	}
 
@@ -240,6 +246,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				const stat = await Bun.file(absolutePath).stat();
 				if (stat.isDirectory()) {
 					continue;
+				}
+				const kind = specialFileKind(stat);
+				if (kind) {
+					throw new ToolError(
+						`Cannot open '${candidate.archivePath}': it is a ${kind}, not a regular file or directory.`,
+					);
 				}
 
 				return {
@@ -285,7 +297,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const { zipSync } = await loadFflate();
 				const zipBuffer = zipSync(zipEntries);
-				await writeFileAtomically(resolvedArchivePath.absolutePath, zipBuffer);
+				await writeFileAtomically(resolvedArchivePath.absolutePath, zipBuffer, {
+					localProtocolOptions: this.session.getLocalProtocolOptions?.(),
+				});
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
@@ -316,7 +330,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			try {
 				const archive = new Bun.Archive(archiveEntries);
 				const archiveBytes = await archive.bytes();
-				await writeFileAtomically(resolvedArchivePath.absolutePath, archiveBytes);
+				await writeFileAtomically(resolvedArchivePath.absolutePath, archiveBytes, {
+					localProtocolOptions: this.session.getLocalProtocolOptions?.(),
+				});
 			} catch (error) {
 				throw new ToolError(formatFileWriteError(error, resolvedArchivePath.absolutePath, { destUnchanged: true }));
 			}
@@ -356,6 +372,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				const stat = await Bun.file(absolutePath).stat();
 				if (stat.isDirectory()) {
 					continue;
+				}
+				const kind = specialFileKind(stat);
+				if (kind) {
+					throw new ToolError(
+						`Cannot open '${candidate.sqlitePath}': it is a ${kind}, not a regular file or directory.`,
+					);
 				}
 				if (!(await isSqliteFile(absolutePath))) {
 					sawExistingNonSqlite = true;

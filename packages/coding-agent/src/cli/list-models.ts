@@ -199,5 +199,9 @@ export async function runListModelsCommand(options: RunListModelsOptions): Promi
 	}
 	extensionsResult.runtime.pendingProviderRegistrations = [];
 
-	await listModels(modelRegistry, searchPattern);
+	try {
+		await listModels(modelRegistry, searchPattern);
+	} finally {
+		await extensionsResult.release?.();
+	}
 }

@@ -22,6 +22,12 @@
 </p>
 
 <p align="center">
+ <a href="https://www.star-history.com/yeachan-heo/gajae-code">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /></picture>
+ </a>
+</p>
+
+<p align="center">
   <a href="https://github.com/devswha/gajae-code-app"><kbd><strong>🖥️ Gajae-Code App (지원 중단)</strong></kbd></a>
   <br/>
   <sub>지원 중단: 이 커뮤니티 서드파티 앱은 더 이상 관리되지 않습니다(마지막 릴리스 v2.0.0-beta.20, 2026-09-25). 앱 내 업데이터와 번들 SDK가 오래되었으므로 새로 설치하지 마세요.</sub>
@@ -182,9 +188,9 @@ API 키 프로바이더, 로컬 런타임(Ollama, LM Studio, vLLM), 게이트웨
   <img src="assets/telegram-mobile-hero.png" alt="Gajae Code 모바일 응답 히어로 일러스트" width="100%" />
 </p>
 
-알림은 기본적으로 꺼져 있습니다. 텔레그램 알림을 설정하고 활성화하면 에이전트 질문을 받을 수 있습니다. Coordinator/lifecycle 세션은 Threaded Mode를 사용할 수 있고 토픽 생성에 성공하면 포럼 토픽을 사용합니다. 런타임이 토픽 생성 거절이나 토픽 사용 불가로 판별한 경우에만 페어링된 비공개 채팅으로 알림과 질문 카드가 대체 전달되며, 인라인 버튼이나 질문 카드에 대한 직접 답장으로 응답할 수 있습니다. 토픽 생성 성공 응답에 유효한 `message_thread_id`가 없으면 오류로 처리하고 대체 전달하지 않습니다(fail closed). 일반 자유 텍스트와 세션 명령 라우팅에는 토픽이 필요합니다. 일반 세션은 기본 채팅으로 전달됩니다:
+알림은 기본적으로 꺼져 있습니다. 텔레그램 알림을 설정하고 활성화하면 에이전트 질문을 받을 수 있습니다. 알림 대상 세션은 Threaded Mode를 사용할 수 있고 토픽 생성에 성공하면 세션별 포럼 토픽을 사용합니다. 런타임이 토픽 생성 거절이나 토픽 사용 불가로 판별한 경우에만 페어링된 비공개 채팅으로 알림과 질문 카드가 대체 전달되며, 인라인 버튼이나 질문 카드에 대한 직접 답장으로 응답할 수 있습니다. 토픽 생성 성공 응답에 유효한 `message_thread_id`가 없으면 오류로 처리하고 대체 전달하지 않습니다(fail closed). `/session_*` 같은 채팅 단위 명령은 토픽 없이도 동작하고, 일반 자유 텍스트와 `/verbose` 같은 세션별 명령에는 토픽이 필요합니다:
 
-- **Coordinator/lifecycle 세션용 포럼 토픽** — 실시간/최종 출력, 컨텍스트 업데이트, 이미지 첨부, 인라인 버튼, 자유 텍스트 답장, 타이핑 표시.
+- **세션별 포럼 토픽** — 실시간/최종 출력, 컨텍스트 업데이트, 이미지 첨부, 인라인 버튼, 자유 텍스트 답장, 타이핑 표시.
 - **한 번만 설정** — 실행 중인 세션의 `/settings` → Notifications에서, 또는 헤드리스로 `gjc notify setup|status|health|test|recovery`. 토큰은 입력 시 마스킹되고 이후 절대 표시되지 않습니다.
 - **`gjc daemon`** — 같은 로컬 agent 디렉터리와 봇/채팅 설정을 공유하는 세션은 기존 long-poll 소유자를 재사용합니다. 같은 토큰을 쓰는 다른 GJC 프로필·호스트나 외부 폴러와는 Telegram 409 충돌이 여전히 발생할 수 있습니다.
 - Discord와 Slack 전달도 함께 제공됩니다. 범용 `action_needed`/`reply` 프로토콜로 어떤 봇/모바일 앱이든 터미널 스크래핑 없이 답을 되돌릴 수 있습니다.

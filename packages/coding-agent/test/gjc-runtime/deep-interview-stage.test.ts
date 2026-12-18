@@ -2,12 +2,19 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { appendOrMergeDeepInterviewRound } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
-import { runNativeDeepInterviewCommand } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-runtime";
+import {
+	type DeepInterviewCommandResult,
+	runNativeDeepInterviewCommand,
+} from "@gajae-code/coding-agent/gjc-runtime/deep-interview-runtime";
 import { deepInterviewDraftPath } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-stage";
 import { ENVELOPE_RESERVED_STATE_KEYS } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
 import { modeStatePath, sessionSpecsDir } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 
 const TEST_SESSION_ID = "stage-test-session";
+// These tests spawn the full CLI once per envelope-reserved key; under CI CPU
+// contention the 12-key loops can exceed Bun's 5s default per-test timeout.
+const STAGE_SPAWN_TEST_TIMEOUT_MS = 30_000;
+const INITIAL_IDEA = "clarify the staged transition surface";
 const tempRoots: string[] = [];
 const originalSessionId = process.env.GJC_SESSION_ID;
 
@@ -40,11 +47,11 @@ async function readState(root: string): Promise<Record<string, unknown>> {
 }
 
 async function seed(root: string): Promise<void> {
-	const result = await runNativeDeepInterviewCommand(["--json", "clarify the staged transition surface"], root);
+	const result = await runNativeDeepInterviewCommand(["--json", INITIAL_IDEA], root);
 	expect(result.status).toBe(0);
 }
 
-async function run(root: string, args: string[]): Promise<{ status: number; stdout?: string; stderr?: string }> {
+async function run(root: string, args: string[]): Promise<DeepInterviewCommandResult> {
 	return runNativeDeepInterviewCommand(args, root);
 }
 
@@ -638,10 +645,11 @@ describe("deep-interview staged transitions", () => {
 		expect(f2?.statement).toBe("disputed fact");
 	});
 
-	it("serializes a sanctioned envelope writer against an in-flight apply", async () => {
+	async function stageNote() {
 		const root = await tempDir();
 		await seed(root);
-		await run(root, [
+		const before = await readState(root);
+		const staged = await run(root, [
 			"stage",
 			"--for",
 			"merge-state",
@@ -649,30 +657,73 @@ describe("deep-interview staged transitions", () => {
 			JSON.stringify({ state: { note: "apply under contention" } }),
 			"--json",
 		]);
-		// Fire a sanctioned revision-preserving writer (re-seed) CONCURRENTLY with
-		// apply. With the writer-wide path lock, both serialize: whichever writes
-		// second sees the other's write. Legal outcomes: apply succeeds (seed ran
-		// first or second under the lock) or apply reports a typed conflict —
-		// never a silent overwrite of the later write or a torn state file.
+		expect(staged.status, staged.stderr).toBe(0);
+		const draftId = parse(staged.stdout).draft_id;
+		expect(draftId).toBeString();
+		return { root, before, draftId };
+	}
+
+	it.each([
+		"seed-first",
+		"apply-first",
+		"concurrent",
+	])("serializes an identical seed against apply: %s", async order => {
+		const { root, before, draftId } = await stageNote();
+		// Even an identical seed refreshes updated_at, changing the draft's content anchor.
+		if (new Date().toISOString() === before.updated_at) await Bun.sleep(2);
+		const apply = () => run(root, ["apply", "--json"]);
+		const reseed = () => run(root, ["--json", INITIAL_IDEA]);
+		let applied: DeepInterviewCommandResult;
+		let reseeded: DeepInterviewCommandResult;
+		if (order === "seed-first") {
+			reseeded = await reseed();
+			applied = await apply();
+		} else if (order === "apply-first") {
+			applied = await apply();
+			reseeded = await reseed();
+		} else {
+			[applied, reseeded] = await Promise.all([apply(), reseed()]);
+		}
+		const after = await readState(root);
+		expect(after).toMatchObject({ skill: "deep-interview", active: true, session_id: TEST_SESSION_ID });
+		if (order === "seed-first" || (order === "concurrent" && reseeded.status === 0)) {
+			expect(reseeded.status).toBe(0);
+			expect(applied.status).toBe(2);
+			expect(parse(applied.stderr)).toMatchObject({ ok: false, code: "DI_STAGE_REVISION_CONFLICT" });
+			expect(after.state).toEqual(before.state);
+			expect(after.updated_at).not.toBe(before.updated_at);
+			expect(after.last_applied_draft_id).toBeUndefined();
+		} else {
+			expect(applied.status).toBe(0);
+			expect(reseeded.status).toBe(2);
+			expect(reseeded.stderr).toContain("cannot replace interview progress");
+			expect(after.last_applied_draft_id).toBe(draftId);
+			expect(after.state).toMatchObject({ initial_idea: INITIAL_IDEA, note: "apply under contention" });
+		}
+		const checked = await run(root, ["check", "--json"]);
+		expect(parse(checked.stderr)).toMatchObject({ ok: false, code: "DI_STAGE_NO_DRAFT" });
+	});
+
+	it("rejects a different idea racing apply without invalidating the draft or erasing its note", async () => {
+		const { root, draftId } = await stageNote();
+		// Prove the idea mismatch alone is sufficient, before apply has written any progress.
+		const original = await readState(root);
+		const rejected = await run(root, ["--json", "concurrent reseed"]);
+		expect(rejected.status).toBe(2);
+		expect(await readState(root)).toEqual(original);
 		const [applied, reseeded] = await Promise.all([
 			run(root, ["apply", "--json"]),
-			runNativeDeepInterviewCommand(["--json", "concurrent reseed"], root),
+			run(root, ["--json", "concurrent reseed"]),
 		]);
-		expect(reseeded.status).toBe(0);
-		expect([0, 2]).toContain(applied.status);
-		if (applied.status === 2) {
-			expect(parse(applied.stderr)).toMatchObject({ ok: false, code: "DI_STAGE_REVISION_CONFLICT" });
-		}
-		// State file is intact and canonical afterwards regardless of ordering.
-		const after = await readState(root);
-		expect(after.skill).toBe("deep-interview");
-		expect(after.active).toBe(true);
-		const checked = await run(root, ["check", "--json"]);
-		// Any remaining draft is either consumed (NO_DRAFT) or stale-detected.
-		if (checked.status !== 0) {
-			const body = parse(checked.stderr ?? checked.stdout);
-			expect(["DI_STAGE_NO_DRAFT", "DI_STAGE_REVISION_CONFLICT"]).toContain(body.code as string);
-		}
+		expect(reseeded.status).toBe(2);
+		expect(reseeded.stderr).toContain("cannot replace interview progress");
+		expect(applied.status, applied.stderr).toBe(0);
+		expect(parse(applied.stdout)).toMatchObject({ ok: true, draft_id: draftId });
+		expect(await readState(root)).toMatchObject({
+			last_applied_draft_id: draftId,
+			state: { initial_idea: INITIAL_IDEA, note: "apply under contention" },
+		});
+		expect(await Bun.file(deepInterviewDraftPath(root, TEST_SESSION_ID)).exists()).toBe(false);
 	});
 
 	it("read returns the envelope, revision, sha, and pending draft", async () => {
@@ -994,83 +1045,96 @@ describe("deep-interview staged transitions", () => {
 		expect(state.note).toBe("payload with fabricated contract");
 	});
 
-	it("reports nested envelope-reserved keys instead of dropping them silently", async () => {
-		for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
+	it(
+		"reports nested envelope-reserved keys instead of dropping them silently",
+		async () => {
+			for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
+				const root = await tempDir();
+				await seed(root);
+				const before = await readState(root);
+				const staged = parse(
+					(
+						await run(root, [
+							"write",
+							"--input",
+							JSON.stringify({ state: { [key]: "discarded", note: "survives" } }),
+							"--json",
+						])
+					).stdout,
+				);
+				expect(staged.ok).toBe(true);
+				// The discard must be named: an unqualified success would misreport the write.
+				expect(staged.ignored_runtime_owned_keys).toEqual(expect.arrayContaining([`state.${key}`]));
+				const after = await readState(root);
+				// Envelope lifecycle is unchanged, and unreserved payload keys still land.
+				expect(after.current_phase).toBe(before.current_phase);
+				expect(after.active).toBe(true);
+				expect((after.state as Record<string, unknown>)[key]).toBeUndefined();
+				expect((after.state as Record<string, unknown>).note).toBe("survives");
+			}
+		},
+		STAGE_SPAWN_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"still rejects an oversized nested reserved value instead of reporting it away",
+		async () => {
+			for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
+				const root = await tempDir();
+				await seed(root);
+				const before = await readState(root);
+				// Naming a discarded key must not strip it before the structured-size check:
+				// an oversized value has to keep failing rather than turn into a quiet ignore.
+				const result = await run(root, [
+					"write",
+					"--input",
+					JSON.stringify({ state: { [key]: "x".repeat(200_000) } }),
+					"--json",
+				]);
+				expect(result.status).not.toBe(0);
+				const failure = parse(result.stderr && result.stderr.trim() !== "" ? result.stderr : (result.stdout ?? ""));
+				expect(failure.ok).toBe(false);
+				expect(failure.code).toBe("DI_STAGE_INPUT_INVALID");
+				const after = await readState(root);
+				expect(after.state_revision).toBe(before.state_revision);
+			}
+		},
+		STAGE_SPAWN_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"self-heals a poisoned intent contract in persisted state instead of bricking",
+		async () => {
 			const root = await tempDir();
 			await seed(root);
-			const before = await readState(root);
-			const staged = parse(
-				(
-					await run(root, [
-						"write",
-						"--input",
-						JSON.stringify({ state: { [key]: "discarded", note: "survives" } }),
-						"--json",
-					])
-				).stdout,
+			// Simulate the pre-guard poisoned write: an unverifiable contract already
+			// persisted (as happened in the dogfood run before the sanitizer existed).
+			// The contract was from before the intent_contract_required guard was added,
+			// so it would not have this flag set to true.
+			const statePath = modeStatePath(root, TEST_SESSION_ID, "deep-interview");
+			const current = await readState(root);
+			(current.state as Record<string, unknown>).intent_contract = {
+				version: 1,
+				status: "confirmed",
+				items: [{ id: "artifact:roadmap", category: "artifact", statement: "roadmap" }],
+			};
+			// Remove the guard flag to simulate the pre-guard state
+			delete (current.state as Record<string, unknown>).intent_contract_required;
+			await fs.writeFile(statePath, `${JSON.stringify(current, null, 2)}\n`, "utf-8");
+			// Any later delta write must succeed, not fail with `invalid intent contract`.
+			const written = parse(
+				(await run(root, ["write", "--input", JSON.stringify({ state: { note: "after poison" } }), "--json"]))
+					.stdout,
 			);
-			expect(staged.ok).toBe(true);
-			// The discard must be named: an unqualified success would misreport the write.
-			expect(staged.ignored_runtime_owned_keys).toEqual(expect.arrayContaining([`state.${key}`]));
+			expect(written.ok).toBe(true);
 			const after = await readState(root);
-			// Envelope lifecycle is unchanged, and unreserved payload keys still land.
-			expect(after.current_phase).toBe(before.current_phase);
-			expect(after.active).toBe(true);
-			expect((after.state as Record<string, unknown>)[key]).toBeUndefined();
-			expect((after.state as Record<string, unknown>).note).toBe("survives");
-		}
-	});
-
-	it("still rejects an oversized nested reserved value instead of reporting it away", async () => {
-		for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
-			const root = await tempDir();
-			await seed(root);
-			const before = await readState(root);
-			// Naming a discarded key must not strip it before the structured-size check:
-			// an oversized value has to keep failing rather than turn into a quiet ignore.
-			const result = await run(root, [
-				"write",
-				"--input",
-				JSON.stringify({ state: { [key]: "x".repeat(200_000) } }),
-				"--json",
-			]);
-			expect(result.status).not.toBe(0);
-			const failure = parse(result.stderr && result.stderr.trim() !== "" ? result.stderr : (result.stdout ?? ""));
-			expect(failure.ok).toBe(false);
-			expect(failure.code).toBe("DI_STAGE_INPUT_INVALID");
-			const after = await readState(root);
-			expect(after.state_revision).toBe(before.state_revision);
-		}
-	});
-
-	it("self-heals a poisoned intent contract in persisted state instead of bricking", async () => {
-		const root = await tempDir();
-		await seed(root);
-		// Simulate the pre-guard poisoned write: an unverifiable contract already
-		// persisted (as happened in the dogfood run before the sanitizer existed).
-		// The contract was from before the intent_contract_required guard was added,
-		// so it would not have this flag set to true.
-		const statePath = modeStatePath(root, TEST_SESSION_ID, "deep-interview");
-		const current = await readState(root);
-		(current.state as Record<string, unknown>).intent_contract = {
-			version: 1,
-			status: "confirmed",
-			items: [{ id: "artifact:roadmap", category: "artifact", statement: "roadmap" }],
-		};
-		// Remove the guard flag to simulate the pre-guard state
-		delete (current.state as Record<string, unknown>).intent_contract_required;
-		await fs.writeFile(statePath, `${JSON.stringify(current, null, 2)}\n`, "utf-8");
-		// Any later delta write must succeed, not fail with `invalid intent contract`.
-		const written = parse(
-			(await run(root, ["write", "--input", JSON.stringify({ state: { note: "after poison" } }), "--json"])).stdout,
-		);
-		expect(written.ok).toBe(true);
-		const after = await readState(root);
-		const state = after.state as Record<string, unknown>;
-		expect(state.intent_contract).toBeUndefined();
-		expect(state.note).toBe("after poison");
-		expect(typeof after.intent_contract_healed_at).toBe("string");
-	});
+			const state = after.state as Record<string, unknown>;
+			expect(state.intent_contract).toBeUndefined();
+			expect(state.note).toBe("after poison");
+			expect(typeof after.intent_contract_healed_at).toBe("string");
+		},
+		STAGE_SPAWN_TEST_TIMEOUT_MS,
+	);
 
 	it("accepts the documented initialize payload with null prose markers first try", async () => {
 		const root = await tempDir();

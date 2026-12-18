@@ -15,15 +15,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	type Client,
-	ClientSideConnection,
 	ndJsonStream,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import { buildChildEnv } from "./helpers/acp-child-env";
+import { type AcpTestClient, type AcpTestConnection, connectAcpClient } from "./helpers/acp-client";
 import {
 	cleanupFixtureRoots,
 	createFixtureRootCleanup,
@@ -39,7 +38,7 @@ const cleanupRoots: FixtureRootCleanup[] = [];
 const servers: Array<{ stop(closeActiveConnections?: boolean): void }> = [];
 const STDERR_CAP = 64 * 1024;
 
-class RecordingClient implements Client {
+class RecordingClient implements AcpTestClient {
 	readonly updates: SessionNotification[] = [];
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		return { outcome: { outcome: "selected", optionId: "allow_once" } };
@@ -191,7 +190,7 @@ describe("ACP turn.abort_and_prompt replacement wire oracle (real subprocess std
 			}
 		})();
 		const sessionIds: string[] = [];
-		let connection: ClientSideConnection | undefined;
+		let connection: AcpTestConnection | undefined;
 		registerFixtureRuntime(cleanup, {
 			key: "acp-abort-and-prompt-subprocess",
 			requiredOwner: "runtime-and-broker",
@@ -211,7 +210,7 @@ describe("ACP turn.abort_and_prompt replacement wire oracle (real subprocess std
 		});
 
 		const client = new RecordingClient();
-		const acp = new ClientSideConnection(() => client, ndJsonStream(subprocessInput(proc), proc.stdout));
+		const acp = connectAcpClient(client, ndJsonStream(subprocessInput(proc), proc.stdout));
 		connection = acp;
 
 		try {

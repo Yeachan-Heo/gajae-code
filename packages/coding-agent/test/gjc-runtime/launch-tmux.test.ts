@@ -572,6 +572,30 @@ describe("default GJC tmux launch", () => {
 		expect(listSessionsCalls).toHaveLength(0);
 	});
 
+	it.each([
+		"linux",
+		"darwin",
+	] as const)("names the launching checkout to the gjc in a worktree pane on %s", platform => {
+		const plan = (launchProjectDir?: string) =>
+			buildDefaultTmuxLaunchPlan({
+				parsed: args({ tmux: true }),
+				rawArgs: ["--tmux"],
+				cwd: "/repo/.worktrees/feat",
+				launchProjectDir,
+				env: { GJC_PSMUX_DETECTION: "off" },
+				argv: ["/bin/bun", "/gjc/cli.ts"],
+				platform,
+				tty: interactiveTty,
+				tmuxAvailable: true,
+				currentBranch: "feat",
+				existingBranchSessionName: null,
+			})?.innerCommand;
+		expect(plan("/repo")).toContain(`GJC_TMUX_LAUNCH_PROJECT='["/repo/.worktrees/feat","/repo"]'`);
+		// Bun would load the worktree's `.env` first, and it would win over the checkout's.
+		expect(plan("/repo")).toContain("'/bin/bun' '--no-env-file' '/gjc/cli.ts'");
+		expect(plan()).not.toContain("GJC_TMUX_LAUNCH_PROJECT");
+	});
+
 	it("plans an interactive --tmux root launch inside a new GJC tmux session", () => {
 		const plan = buildDefaultTmuxLaunchPlan({
 			parsed: args({ messages: ["hello world"], tmux: true }),
@@ -3304,7 +3328,6 @@ describe("tmux owner isolation launch gate", () => {
 		spyOn(Bun, "spawnSync").mockImplementation(options => {
 			const command = "cmd" in options ? [...options.cmd] : [...options];
 			calls.push(command);
-			if (command[0]?.endsWith("tmux.exe")) return spawnResult(1, "", "no server running on /tmp/tmux");
 			if (command[0] === "systemd-run") return spawnResult(1, "", "scoped bootstrap intentionally stopped");
 			return spawnResult(1, "", "unexpected command");
 		});
@@ -3343,7 +3366,7 @@ describe("tmux owner isolation launch gate", () => {
 		try {
 			spyOn(Bun, "spawnSync").mockImplementation(options => {
 				const command = "cmd" in options ? [...options.cmd] : [...options];
-				return command[0] === "tmux"
+				return path.basename(command[0] ?? "") === "tmux" || command[0]?.endsWith("tmux.exe")
 					? spawnResult(1, "", "no server running")
 					: spawnResult(1, "", "scoped bootstrap intentionally stopped");
 			});
