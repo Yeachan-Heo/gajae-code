@@ -78,7 +78,7 @@ import type {
 } from ".";
 import {
 	GJC_ASK_TIMEOUT_CODE,
-	isInteractiveAskAnswerSource,
+	getInteractiveAskAnswerSource,
 	isWorkflowGateBridgingAskSource,
 } from "./ask-answer-registry";
 import {
@@ -1378,12 +1378,14 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		// Human-blocked asks keep protocol/programmatic sources disabled to preserve
 		// human-origin provenance, but an attended interactive session's notifications
 		// source still presents the prompt on chat surfaces (Telegram/Slack/Discord).
+		// Select the interactive source directly so a protocol-priority winner cannot
+		// suppress notification delivery.
 		const answerSource = (): AskAnswerSource | undefined => {
-			const source = this.session.getAskAnswerSource?.();
-			if (!source) return undefined;
-			if (humanBlockedAsk && !isInteractiveAskAnswerSource(this.session.getSessionId?.(), source)) return undefined;
-			return source;
+			if (humanBlockedAsk) return getInteractiveAskAnswerSource(this.session.getSessionId?.());
+			return this.session.getAskAnswerSource?.();
 		};
+		const withAskProvenance = (request: AskAnswerRequest): AskAnswerRequest =>
+			humanBlockedAsk ? { ...request, humanBlocked: true } : request;
 		const initialAnswerSource = answerSource();
 		// Only sources that explicitly bridge workflow gates are answered through the
 		// durable gate instead of their own interactive path. Protocol bridges own
@@ -1469,6 +1471,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			onOpen?: (handle: PendingAskHandle) => void,
 			onShutdown?: () => void,
 		) => {
+			request = withAskProvenance(request);
 			const source = answerSource();
 			if (publicSessionId) {
 				if (!logicalQuestionId) throw new ToolError("Ask interaction has no logical question binding");
@@ -1478,6 +1481,23 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					source,
 					remoteSignal,
 					onShutdown,
+				);
+				onOpen?.(handle);
+				return handle.promise;
+			}
+			if (humanBlockedAsk && source) {
+				if (!logicalQuestionId) throw new ToolError("Ask interaction has no logical question binding");
+				const sessionId = this.session.getSessionId?.();
+				if (!sessionId) throw new ToolError("Ask interaction has no session binding");
+				// Private handle: the attended interactive source races the local UI and
+				// can be replaced on inline editor entry, but no SDK pending ask is published.
+				const handle = openPendingAsk(
+					sessionId,
+					{ ...request, questionId: logicalQuestionId },
+					source,
+					remoteSignal,
+					onShutdown,
+					{ publish: false },
 				);
 				onOpen?.(handle);
 				return handle.promise;
@@ -1642,7 +1662,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 														prefill: "",
 													},
 												};
-									if (pendingAsk && !pendingAsk.update(nextRequest)) return;
+									if (pendingAsk && !pendingAsk.update(withAskProvenance(nextRequest))) return;
 									activeRemoteRequest = nextRequest;
 									inlineMode = mode === "selector" ? undefined : mode;
 								},

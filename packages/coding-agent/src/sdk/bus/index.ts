@@ -602,6 +602,7 @@ interface PendingInteractiveAsk {
 	resolve: (result: AskAnswerSourceResult) => void;
 	options: string[];
 	controls: readonly AskRemoteControl[];
+	humanBlocked: boolean;
 	actionId?: string;
 	retireForDirectControl: () => RetireStatus;
 	reissue: () => boolean;
@@ -2432,6 +2433,7 @@ function registerInteractiveAnswerSource(
 					resolve: settle,
 					options: request.options,
 					controls: request.controls,
+					humanBlocked: request.humanBlocked === true,
 					retireForDirectControl: () => presentationArbiter.retireForDirectControl(presentationId),
 					reissue: () => {
 						if (!pending.actionId) return false;
@@ -3571,6 +3573,10 @@ function sdkControlSurface(
 		answerAsk: (id, answer) => {
 			const pending = pendingInteractive.get(id);
 			if (!pending) throw Object.assign(new Error(`Ask ${id} was not found.`), { code: "resource_gone" });
+			if (pending.humanBlocked)
+				throw Object.assign(new Error("Human-blocked asks can only be answered by a human notification reply."), {
+					code: "operation_prohibited",
+				});
 			const outcome = pending.retireForDirectControl();
 			if (outcome === "claimed")
 				throw Object.assign(new Error("The active action is already being answered."), { code: "action_claimed" });

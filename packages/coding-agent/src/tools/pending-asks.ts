@@ -107,7 +107,9 @@ export function openPendingAsk(
 	source: AskAnswerSource | undefined,
 	signal: AbortSignal,
 	onShutdown?: () => void,
+	options: { publish?: boolean } = {},
 ): PendingAskHandle {
+	const publish = options.publish !== false;
 	const result = Promise.withResolvers<AskAnswerSourceResult>();
 	let sourceController = new AbortController();
 	let claimed = false;
@@ -128,7 +130,9 @@ export function openPendingAsk(
 		},
 	};
 	active.add(owner);
-	const remove = () => pending.delete(entry.request.id);
+	const remove = () => {
+		if (publish) pending.delete(entry.request.id);
+	};
 	const close = () => {
 		if (closed) return;
 		closed = true;
@@ -176,7 +180,7 @@ export function openPendingAsk(
 				return completion.promise;
 			},
 		};
-		pending.set(entry.request.id, entry);
+		if (publish) pending.set(entry.request.id, entry);
 	};
 	install(request);
 	if (signal.aborted) close();

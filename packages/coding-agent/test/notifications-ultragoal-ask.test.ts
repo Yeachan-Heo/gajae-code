@@ -147,6 +147,23 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 		expect(action.options).toContain("Vault");
 		expect(listPendingAsks(sid)).toHaveLength(0);
 
+		ws.send(
+			JSON.stringify({
+				type: "control_request",
+				id: "c06-human-blocked-answer",
+				operation: "ask.answer",
+				input: { id: action.id, answer: 0 },
+			}),
+		);
+		await waitFor(
+			() => frames.some(frame => frame.type === "control_response" && frame.id === "c06-human-blocked-answer"),
+			4000,
+			"C06 ask.answer rejection",
+		);
+		expect(
+			frames.find(frame => frame.type === "control_response" && frame.id === "c06-human-blocked-answer"),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+
 		ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
 		const result = await execution;
 		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);

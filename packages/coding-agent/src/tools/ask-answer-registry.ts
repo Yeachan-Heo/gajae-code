@@ -58,13 +58,12 @@ export function getAskAnswerSource(sessionId: string): AskAnswerSource | undefin
 }
 
 /**
- * Whether `source` is the selected interactive source for `sessionId` (for
- * example, the notifications extension's Telegram/Discord/Slack source).
- * Protocol bridges and unregistered sources return false.
+ * The most recently registered interactive source for `sessionId`, ignoring any
+ * higher-priority protocol source. Used where interaction provenance requires an
+ * interactive surface, such as human-blocked workflow asks.
  */
-export function isInteractiveAskAnswerSource(sessionId: string | null | undefined, source: AskAnswerSource): boolean {
-	const entry = sessionId ? selectedEntry(sessionId) : undefined;
-	return entry?.kind === "interactive" && entry.source === source;
+export function getInteractiveAskAnswerSource(sessionId: string | null | undefined): AskAnswerSource | undefined {
+	return sessionId ? sources.get(sessionId)?.findLast(entry => entry.kind === "interactive")?.source : undefined;
 }
 
 /**
