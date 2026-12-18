@@ -1,6 +1,7 @@
 import {
 	type Api,
 	applyFinalCodexGpt56ContextCap,
+	type CacheEntry,
 	createModelManager,
 	type Model,
 	type ModelRefreshStrategy,
@@ -58,6 +59,12 @@ export interface ProviderDiscoveryCallbacks<TProvider extends DiscoveryProvider>
 	cacheDynamicModelProvenance?: string;
 	/** Use only the verified snapshot offline, even if another writer replaces it during authentication. */
 	strictOfflineProvenance?: boolean;
+	/**
+	 * Cache entry already verified for this offline refresh. When supplied with
+	 * strictOfflineProvenance, discovery uses this snapshot instead of re-reading
+	 * the shared cache, so admission and discovery share one cache read.
+	 */
+	offlineCacheSnapshot?: CacheEntry<Api> | null;
 }
 
 /** Owns configured discovery inputs, status, cache lifecycle, and refresh generations. */
@@ -164,7 +171,10 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		callbacks: ProviderDiscoveryCallbacks<TProvider>,
 	): Promise<DiscoveryMergeInput> {
 		const token = this.beginRefresh(provider.provider);
-		const cached = readModelCache<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, callbacks.cacheDbPath);
+		const cached =
+			strategy === "offline" && callbacks.strictOfflineProvenance && callbacks.offlineCacheSnapshot !== undefined
+				? callbacks.offlineCacheSnapshot
+				: readModelCache<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, callbacks.cacheDbPath);
 		const cacheEligible =
 			cached !== null &&
 			(callbacks.cacheDynamicModelProvenance === undefined ||

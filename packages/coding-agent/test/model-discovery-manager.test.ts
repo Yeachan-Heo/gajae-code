@@ -66,6 +66,35 @@ describe("ModelDiscoveryManager", () => {
 		}
 	});
 
+	test("strict offline discovery reuses the caller-admitted snapshot instead of re-reading the cache", async () => {
+		const cacheDir = mkdtempSync(join(tmpdir(), "gjc-offline-admitted-snapshot-"));
+		const cacheDbPath = join(cacheDir, "cache.db");
+		const provider = { provider: "test" };
+		const manager = new ModelDiscoveryManager<typeof provider>();
+		manager.setProviders([provider]);
+		try {
+			writeModelCache("test", Date.now(), [model("admitted")], true, "", cacheDbPath, ["admitted"], "chat-only");
+			const admitted = readModelCache<Api>("test", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			// Another process replaces the row after the caller admitted its snapshot.
+			writeModelCache("test", Date.now(), [model("replacement")], true, "", cacheDbPath, ["replacement"], "mixed");
+			const result = await manager.discover(provider, "offline", {
+				cacheDbPath,
+				cacheDynamicModelProvenance: "chat-only",
+				strictOfflineProvenance: true,
+				offlineCacheSnapshot: admitted,
+				requiresAuth: () => false,
+				peekApiKey: async () => undefined,
+				isAuthenticated: () => true,
+				fetchModels: async () => [model("unexpected")],
+			});
+			expect(result.models.map(row => row.id)).toEqual(["admitted"]);
+			expect(result.state).toMatchObject({ status: "cached", stale: false, models: ["admitted"] });
+		} finally {
+			closeModelCache(cacheDbPath);
+			rmSync(cacheDir, { recursive: true, force: true });
+		}
+	});
+
 	test("snapshots provider inputs and clears state on reset", () => {
 		const manager = new ModelDiscoveryManager<{ provider: string; headers: Record<string, string> }>();
 		const provider = { provider: "openai", headers: { authorization: "original" } };

@@ -5962,22 +5962,17 @@ export class ModelRegistry {
 			requiresWireAdmission ||
 			usesImpactRelayCatalog(effectiveProviderConfig) ||
 			effectiveProviderConfig.discovery.catalogFormat === "kunavo";
+		// Read the shared cache once; the same verified snapshot seeds both offline
+		// admission and discovery, so a concurrent writer cannot invalidate the
+		// row between those two reads.
+		const offlineCacheSnapshot =
+			requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
+				? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+				: null;
 		const offlineCacheAdmitted =
-			requiresCurrentOfflineProvenance &&
-			cacheDynamicModelProvenance !== undefined &&
-			(() => {
-				const cached = readModelCache<Api>(
-					effectiveProviderConfig.provider,
-					24 * 60 * 60 * 1000,
-					Date.now,
-					this.#cacheDbPath,
-				);
-				return (
-					cached !== null &&
-					cached.dynamicModelIds !== undefined &&
-					cached.dynamicModelProvenance === cacheDynamicModelProvenance
-				);
-			})();
+			offlineCacheSnapshot !== null &&
+			offlineCacheSnapshot.dynamicModelIds !== undefined &&
+			offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
 		if (
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
@@ -6047,6 +6042,7 @@ export class ModelRegistry {
 			getEvidenceGeneration: provider => this.#getProviderEvidenceGeneration(provider.provider, preflightApiKey),
 			cacheDynamicModelProvenance: cacheLookupProvenance,
 			strictOfflineProvenance: effectiveProviderConfig.discovery.catalogFormat === "kunavo",
+			offlineCacheSnapshot,
 			canPublishCache: () => isCurrentAuthConfiguration() && isCurrentEndpoint() && isCurrentProviderRefresh(),
 		});
 		const authGeneration =
@@ -7270,7 +7266,10 @@ export class ModelRegistry {
 					mergeProviderCompat(
 						{
 							supportsStore: false,
-							supportsDeveloperRole: false,
+							// Kunavo follows the published OpenAI Chat Completions contract and
+							// preserves developer-role history; other discovered relays keep the
+							// conservative downgrade unless their compat opts in.
+							...(kunavo ? {} : { supportsDeveloperRole: false }),
 							// An endpoint-advertised effort map is itself the capability signal; do not
 							// synthesize a false opt-out that would suppress it during finalization.
 							...(providerConfig.provider === "omlx" || kunavoGptEffort

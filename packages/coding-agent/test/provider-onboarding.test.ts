@@ -3,11 +3,22 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clampThinkingLevelForModel, closeModelCache, Effort, getSupportedEfforts, type Model } from "@gajae-code/ai";
+import {
+	type Api,
+	clampThinkingLevelForModel,
+	closeModelCache,
+	Effort,
+	getSupportedEfforts,
+	type Model,
+	type ModelRefreshStrategy,
+	readModelCache,
+	writeModelCache,
+} from "@gajae-code/ai";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
+import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/config/model-discovery-manager";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -35,6 +46,21 @@ import { formatUnknownBuiltinSlashCommandDiagnostic } from "../src/slash-command
 
 let tempRoot: string | undefined;
 const originalAgentDir = getAgentDir();
+
+function cachedKunavoModel(id: string): Model<Api> {
+	return {
+		provider: "kunavo",
+		id,
+		name: id,
+		api: "openai-completions",
+		baseUrl: "https://api.kunavo.com/v1",
+		reasoning: false,
+		input: ["text"],
+		contextWindow: 128000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} as Model<Api>;
+}
 
 async function tempModelsPath(): Promise<string> {
 	tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-provider-onboarding-"));
@@ -819,6 +845,73 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
+	it("uses the admitted Kunavo cache snapshot when another writer replaces the row before discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		let calls = 0;
+		using _hook = hookFetch(() => {
+			calls++;
+			return Response.json({ data: [{ id: "old-chat", kunavo: { endpoint: "chat" } }] });
+		});
+		const cacheDbPath = path.join(path.dirname(modelsPath), "models.db");
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		let spy: ReturnType<typeof vi.spyOn> | undefined;
+		try {
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "old-chat")).toBeDefined();
+			const cached = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			if (cached?.dynamicModelProvenance === undefined) throw new Error("Missing cache provenance");
+			const provenance = cached.dynamicModelProvenance;
+			// Same-provenance admitted row that supersedes the previously published ID.
+			writeModelCache(
+				provider,
+				Date.now(),
+				[cachedKunavoModel("admitted-chat")],
+				true,
+				"",
+				cacheDbPath,
+				["admitted-chat"],
+				provenance,
+			);
+			let replaced = false;
+			const originalDiscover = ModelDiscoveryManager.prototype.discover;
+			spy = vi.spyOn(ModelDiscoveryManager.prototype, "discover").mockImplementation(function (
+				this: ModelDiscoveryManager<{ provider: string }>,
+				target: { provider: string },
+				strategy: ModelRefreshStrategy,
+				callbacks: ProviderDiscoveryCallbacks<{ provider: string }>,
+			) {
+				if (!replaced) {
+					replaced = true;
+					// Cross-process replacement after admission but before discovery reads.
+					writeModelCache(
+						provider,
+						Date.now(),
+						[cachedKunavoModel("other-chat")],
+						true,
+						"",
+						cacheDbPath,
+						["other-chat"],
+						`${provenance}-other`,
+					);
+				}
+				return originalDiscover.call(this, target, strategy, callbacks);
+			});
+			await registry.refreshProvider(provider, "offline");
+			expect(calls).toBe(1);
+			expect(registry.find(provider, "old-chat")).toBeUndefined();
+			expect(registry.find(provider, "admitted-chat")).toBeDefined();
+			spy.mockRestore();
+		} finally {
+			spy?.mockRestore();
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
 	it.each([
 		"replacement",
 		"removal",
@@ -874,7 +967,7 @@ describe("provider onboarding setup core", () => {
 			auth: "apiKey",
 			apiKeyEnv: "KUNAVO_API_KEY",
 			discovery: { type: "openai-models-list", catalogFormat: "kunavo" },
-			compat: { supportsStore: false, supportsDeveloperRole: false, maxTokensField: "max_tokens" },
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
 		});
 	});
 
@@ -1057,7 +1150,12 @@ describe("provider onboarding setup core", () => {
 				else expect(getSupportedEfforts(model)).toEqual([]);
 				const response = await streamOpenAICompletions(
 					model as Model<"openai-completions">,
-					{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
+					{
+						messages: [
+							{ role: "developer", content: "Stable policy", timestamp: Date.now() },
+							{ role: "user", content: "Hello", timestamp: Date.now() },
+						],
+					},
 					{ apiKey: "test-key", reasoning: Effort.High },
 				).result();
 				expect(response.stopReason).toBe("stop");
@@ -1065,6 +1163,12 @@ describe("provider onboarding setup core", () => {
 			expect(requests[0]).toMatchObject({ model: ids[0], reasoning_effort: "high" });
 			expect(requests[1]).toMatchObject({ model: ids[1] });
 			expect(requests[1]).not.toHaveProperty("reasoning_effort");
+			for (const request of requests) {
+				expect((request.messages as Array<{ role: string }>).map(message => message.role)).toEqual([
+					"developer",
+					"user",
+				]);
+			}
 		} finally {
 			await registry.dispose();
 			auth.close();
