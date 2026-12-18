@@ -629,7 +629,8 @@ function loadKeybindingsConfig(filePath: string, writeBack: boolean): Keybinding
 		markerPresent = marker.present;
 	} catch (error) {
 		logger.warn("Failed to read keybindings migration marker", { path: markerPath, error: String(error) });
-		return toKeybindingsConfig(rawConfig);
+		// Keep migrated bindings working in memory even when marker lookup fails.
+		return migrateKeybindingNames(rawConfig).config;
 	}
 	const { config: migratedConfig, migrated: didMigrate } = migrateKeybindingNames(rawConfig);
 	const migrated = didMigrate && !markerPresent;
