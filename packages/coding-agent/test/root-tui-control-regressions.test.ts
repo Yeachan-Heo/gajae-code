@@ -30,6 +30,7 @@ const settingsStores: Settings[] = [];
 const authStores: AuthStorage[] = [];
 const provider = "shared-root-control-fixture";
 const profileName = "shared-root-preset";
+const staleProfileName = "shared-root-stale-preset";
 const initialSelector = `${provider}/initial`;
 const selectedSelector = `${provider}/selected`;
 const fallbackSelector = `${provider}/fallback`;
@@ -91,11 +92,15 @@ function modelsConfig(profileDefault: readonly string[]): string {
 				required_providers: [provider],
 				model_mapping: { default: profileDefault, executor: fallbackSelector },
 			},
+			[staleProfileName]: {
+				required_providers: [provider],
+				model_mapping: { default: initialSelector, executor: initialSelector },
+			},
 		},
 	});
 }
 
-async function fixture(): Promise<Fixture> {
+async function fixture(options?: { durableDefaultProfile?: string }): Promise<Fixture> {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-root-control-"));
 	roots.push(root);
 	const cwd = path.join(root, "workspace");
@@ -111,6 +116,7 @@ async function fixture(): Promise<Fixture> {
 			defaultThinkingLevel: ThinkingLevel.Low,
 			modelRoles: { default: initialSelector },
 			task: { agentModelOverrides: { executor: initialSelector } },
+			...(options?.durableDefaultProfile ? { modelProfile: { default: options.durableDefaultProfile } } : {}),
 		}),
 	);
 	await Bun.write(path.join(agentDir, "models.yml"), modelsConfig(defaultChain));
@@ -407,6 +413,29 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(reopened.configuredModelChains.default).toMatchObject({ origin: "modelRoles" });
 		expect(reopened.messages.at(-1)).toMatchObject({ content: "canonical shared user" });
 	});
+
+	for (const durableDefaultProfile of [undefined, staleProfileName]) {
+		it(`keeps session-activated preset roles on a default override${durableDefaultProfile ? " over an older durable profile" : ""}`, async () => {
+			const f = await fixture({ durableDefaultProfile });
+			await activatePreset(f);
+			expect(f.session.getActiveModelProfile()).toBe(profileName);
+			expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+			const initial = f.registry.find(provider, "initial");
+			if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+			await f.session.setModel(initial, "default", {
+				cause: "user-selection",
+				selector: initialSelector,
+				thinkingLevel: ThinkingLevel.Off,
+			});
+
+			expect(f.session.getActiveModelProfile()).toBeUndefined();
+			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Off);
+			expect(f.settings.get("modelRoles").default).toBe(`${initialSelector}:off`);
+			expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+			expect(f.settings.get("modelProfile.default")).toBeUndefined();
+		});
+	}
 });
 
 describe("#7824 configuration reload that changes the active profile in a root TUI session", () => {

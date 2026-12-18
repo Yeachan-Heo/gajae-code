@@ -27010,8 +27010,12 @@ export class AgentSession {
 		preserveRoleConfiguration = false,
 	) {
 		const selector = selectorOverride ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
-		const profile = this.settings.getGlobal("modelProfile.default");
-		if (profile !== undefined && this.#modelProfileNamesMatch(profile, this.getActiveModelProfile())) {
+		const activatedProfile = this.getActivatedModelProfile();
+		const durableProfile = this.settings.getGlobal("modelProfile.default");
+		if (
+			activatedProfile !== undefined ||
+			(durableProfile !== undefined && this.#modelProfileNamesMatch(durableProfile, this.getActiveModelProfile()))
+		) {
 			return getModelProfileAssignmentMaterializationPatches({
 				session: this,
 				settings: this.settings,
@@ -28070,7 +28074,7 @@ export class AgentSession {
 							throw new Error("Default model selection was superseded before publication");
 					};
 					try {
-						if (observedAtRequest.marker.kind === "profile") {
+						if (observedAtRequest.marker.kind === "profile" || materialized) {
 							durableCommit = (
 								await commitDurableModelProfileOwnershipWithResult(
 									this.settings,
