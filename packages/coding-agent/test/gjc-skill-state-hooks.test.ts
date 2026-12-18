@@ -1,10 +1,16 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as activeStateModule from "@gajae-code/coding-agent/skill-state/active-state";
 import { logger } from "@gajae-code/utils";
 import { DEFAULT_DISABLED_EXTENSIONS, DEFAULT_SKILL_DISCOVERY_SETTINGS } from "../src/config/skill-settings-defaults";
+import {
+	captureRestartTargets,
+	completeRestartCleanup,
+	prepareRestartCleanup,
+} from "../src/fresh-audit/restart-cleanup";
 import { runNativeRalplanCommand } from "../src/gjc-runtime/ralplan-runtime";
 import {
 	activeEntryPath,
@@ -28,6 +34,7 @@ import {
 	addUltragoalSubgoal,
 	checkpointUltragoalGoal,
 	createUltragoalPlan,
+	runNativeUltragoalCommand,
 	startNextUltragoalGoal,
 } from "../src/gjc-runtime/ultragoal-runtime";
 import {
@@ -2277,9 +2284,61 @@ disabledExtensions:
 		expect(fs.stat(modeStatePath(root, sessionId, "ralplan"))).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
+	for (const restamp of [false, true]) {
+		it(`handles Ultragoal rollback over retirement with ${restamp ? "a restamped entry" : "an unchanged entry"}`, async () => {
+			const root = await fs.realpath(await cwd());
+			const sessionId = "test-session";
+			const started = await runNativeUltragoalCommand(["create-goals", "--brief", "Verify the export"], root);
+			expect(started.status, started.stderr).toBe(0);
+			const runs = await captureRestartTargets(root, sessionId);
+			if (!Array.isArray(runs) || runs.length !== 1) throw new Error("expected one captured plan");
+			const intent = await prepareRestartCleanup({
+				cwd: root,
+				sourceSessionId: sessionId,
+				sourceArtifact: "audit",
+				successorSessionId: "successor",
+				seedId: randomUUID(),
+				runs,
+			});
+			const retired = await completeRestartCleanup(root, intent, intent.successorSessionId, {
+				agentDir: path.join(root, "profile"),
+			});
+			expect(retired.settled).toBe(true);
+			expect(retired.outcome).toMatchObject({ superseded: [{ skill: "ultragoal" }], failed: [] });
+			const modePath = modeStatePath(root, sessionId, "ultragoal");
+			const entryPath = activeEntryPath(root, sessionId, "ultragoal");
+			const predecessor = await fs.readFile(modePath, "utf8");
+			const seed = await ensureWorkflowSkillActivationSeed({ cwd: root, sessionId, skill: "ultragoal" });
+			expect(seed.seeded).toBe(true);
+			const mode = await fs.readFile(modePath, "utf8");
+			const entry = await fs.readFile(entryPath, "utf8");
+			if (restamp) {
+				const updated = await activeStateModule.syncSkillActiveState({
+					cwd: root,
+					sessionId,
+					skill: "ultragoal",
+					active: true,
+					phase: "goal-planning",
+					active_subskills: [],
+				});
+				expect(updated?.written).toBe(true);
+				const restamped = await fs.readFile(entryPath, "utf8");
+				expect(restamped).not.toBe(entry);
+				expect(await seed.rollback()).toBe(false);
+				expect(await fs.readFile(modePath, "utf8")).toBe(mode);
+				expect(await fs.readFile(entryPath, "utf8")).toBe(restamped);
+			} else {
+				expect(await seed.rollback()).toBe(true);
+				expect(await fs.readFile(modePath, "utf8")).toBe(predecessor);
+				expect(await Bun.file(entryPath).exists()).toBe(false);
+			}
+		});
+	}
+
 	for (const exit of ["cancelled", "failed"] as const) {
 		for (const scenario of [
 			"unchanged",
+			"retired",
 			"legacy unchanged",
 			"legacy changed",
 			"legacy replaced",
@@ -2316,10 +2375,30 @@ disabledExtensions:
 						: (JSON.parse(upstreamBytes) as activeStateModule.SkillActiveEntry);
 				let expectedMode = upstream ? await fs.readFile(modePath, "utf8") : undefined;
 				let preservedEntry: string | undefined;
+				const runs = scenario === "retired" ? await captureRestartTargets(root, sessionId) : undefined;
+				if (scenario === "retired" && (!Array.isArray(runs) || runs.length !== 1))
+					throw new Error("expected one captured run");
+				const intent = Array.isArray(runs)
+					? await prepareRestartCleanup({
+							cwd: root,
+							sourceSessionId: sessionId,
+							sourceArtifact: "audit",
+							successorSessionId: "successor",
+							seedId: randomUUID(),
+							runs,
+						})
+					: undefined;
 				const ultragoalEntry = activeEntryPath(root, sessionId, "ultragoal");
 				const sync = activeStateModule.syncSkillActiveState;
 				const cut = vi.spyOn(activeStateModule, "syncSkillActiveState").mockImplementationOnce(async options => {
-					if (scenario === "legacy replaced" || scenario === "absent then created") {
+					if (intent) {
+						const result = await completeRestartCleanup(root, intent, intent.successorSessionId, {
+							agentDir: path.join(root, "profile"),
+						});
+						expect(result.settled).toBe(true);
+						expect(result.outcome).toMatchObject({ superseded: [{ skill: "ralplan" }], failed: [] });
+						expectedMode = await fs.readFile(modePath, "utf8");
+					} else if (scenario === "legacy replaced" || scenario === "absent then created") {
 						const replacement = await runNativeRalplanCommand(["--session-id", sessionId, "Replacement"], root);
 						expect(replacement.status, replacement.stderr).toBe(0);
 						expectedMode = await fs.readFile(modePath, "utf8");
@@ -2375,7 +2454,7 @@ disabledExtensions:
 				expect(await Bun.file(modeStatePath(root, sessionId, "ultragoal")).exists()).toBe(false);
 				const visible = await readVisibleSkillActiveState(root, sessionId);
 				const visibleRalplan = visible?.active_skills?.some(row => row.skill === "ralplan") ?? false;
-				if (exit === "failed" && scenario !== "already removed") {
+				if (exit === "failed" && scenario !== "already removed" && scenario !== "retired") {
 					const expectedEntry = preservedEntry ?? upstreamBytes;
 					if (expectedEntry === undefined) throw new Error("Expected the untouched upstream entry");
 					expect(await fs.readFile(entryPath, "utf8")).toBe(expectedEntry);
@@ -2388,7 +2467,7 @@ disabledExtensions:
 					if (preservedEntry === undefined) throw new Error("Replacement entry was not published");
 					expect(await fs.readFile(entryPath, "utf8")).toBe(preservedEntry);
 					expect(visibleRalplan).toBe(true);
-				} else if (scenario === "legacy changed" || scenario === "already removed") {
+				} else if (scenario === "retired" || scenario === "legacy changed" || scenario === "already removed") {
 					expect(await Bun.file(entryPath).exists()).toBe(false);
 					expect(visibleRalplan).toBe(false);
 				} else {

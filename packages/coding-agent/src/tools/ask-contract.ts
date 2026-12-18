@@ -527,20 +527,18 @@ function normalizeRoundZeroOptionalNulls(arguments_: Record<string, unknown>): R
 	}
 	if (Array.isArray(normalizedQuestion.options)) {
 		let optionsChanged = false;
-		const options = normalizedQuestion.options.map(option => {
-			if (
-				!isPlainRecord(option) ||
-				!Object.hasOwn(option, "is_approval_option") ||
-				option.is_approval_option !== null
-			)
-				return option;
-			const normalizedOption = { ...option };
-			delete normalizedOption.is_approval_option;
-			optionsChanged = true;
-			return normalizedOption;
+		const normalizedOptions = normalizedQuestion.options.map(option => {
+			if (!isPlainRecord(option)) return option;
+			if (Object.hasOwn(option, "is_approval_option") && option.is_approval_option === null) {
+				const normalizedOption = { ...option };
+				delete normalizedOption.is_approval_option;
+				optionsChanged = true;
+				return normalizedOption;
+			}
+			return option;
 		});
 		if (optionsChanged) {
-			normalizedQuestion.options = options;
+			normalizedQuestion.options = normalizedOptions;
 			changed = true;
 		}
 	}

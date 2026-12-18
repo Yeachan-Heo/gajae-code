@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -160,6 +160,7 @@ describe("owned temp root GC", () => {
 		seedRoot(tmpRoot, rootName("gjc-shell-snapshots-", DEAD_PID, "Aaaaaa"));
 		seedRoot(tmpRoot, rootName("gjc-sdk-snapshots-", DEAD_PID, "Bbbbbb"));
 		seedRoot(tmpRoot, rootName("gjc-python-runner-", DEAD_PID, "Cccccc"));
+		seedRoot(tmpRoot, rootName("gjc-legacy-pi-mirror-", DEAD_PID, "Dddddd"));
 		for (const [kind, prefix] of Object.entries(OWNED_TEMP_ROOT_PREFIXES)) {
 			const adapter = createOwnedTempRootGcAdapter(kind as keyof typeof OWNED_TEMP_ROOT_PREFIXES);
 			const { records } = await adapter.collect(ctxFor(tmpRoot));
@@ -167,8 +168,76 @@ describe("owned temp root GC", () => {
 				{ store: kind as keyof typeof OWNED_TEMP_ROOT_PREFIXES, prefix: true },
 			]);
 			// A dead owner is provable on Linux (host + PID-namespace scope) for every kind; elsewhere only
-			// shell snapshots fall back to PID-only, and SDK/Python roots are kept (see the off-Linux test).
+			// shell snapshots fall back to PID-only, and SDK/Python/legacy-mirror roots are kept (see the off-Linux test).
 			expect(records[0]?.removable).toBe(process.platform === "linux" || kind === "shell_snapshots");
+		}
+	});
+
+	it("reports a base-format legacy pi mirror tree without removing it", async () => {
+		const tmpRoot = makeTmpRoot();
+		const legacyRoot = path.join(tmpRoot, "gjc-legacy-pi-file");
+		const entryDir = path.join(legacyRoot, "entry-abc123");
+		fs.mkdirSync(entryDir, { recursive: true });
+		fs.writeFileSync(path.join(entryDir, "module-probe.ts"), "export const legacy = true;\n");
+		const adapter = createOwnedTempRootGcAdapter("legacy_pi_mirrors");
+
+		const { records, errors } = await adapter.collect(ctxFor(tmpRoot));
+		expect(errors).toEqual([]);
+		expect(records).toHaveLength(1);
+		expect(records[0]).toMatchObject({
+			store: "legacy_pi_mirrors",
+			id: "gjc-legacy-pi-file",
+			status: "legacy_base",
+			stale: false,
+			removable: false,
+			action: "none",
+		});
+
+		// A base-version process can still be using the identity-less directory, so even an
+		// explicitly removable record must fail closed.
+		const outcome = await adapter.prune({ ...records[0]!, removable: true }, ctxFor(tmpRoot));
+		expect(outcome.removed).toBe(false);
+		expect(outcome.skipped).toContain("report-only");
+		expect(fs.existsSync(legacyRoot)).toBe(true);
+	});
+
+	it("never follows a symlink at the base-format legacy pi mirror path", async () => {
+		const tmpRoot = makeTmpRoot();
+		const target = seedRoot(tmpRoot, "precious");
+		fs.symlinkSync(
+			target,
+			path.join(tmpRoot, "gjc-legacy-pi-file"),
+			process.platform === "win32" ? "junction" : undefined,
+		);
+		const adapter = createOwnedTempRootGcAdapter("legacy_pi_mirrors");
+
+		const { records } = await adapter.collect(ctxFor(tmpRoot));
+		expect(records).toHaveLength(1);
+		expect(records[0]).toMatchObject({ status: "not_directory", removable: false, action: "none" });
+		expect(await adapter.prune({ ...records[0]!, removable: true }, ctxFor(tmpRoot))).toMatchObject({
+			removed: false,
+		});
+		expect(fs.existsSync(path.join(target, "snapshot-bash-1.sh"))).toBe(true);
+	});
+
+	it("keeps a base-format legacy pi mirror tree owned by another user", async () => {
+		const uid = process.getuid?.();
+		if (uid === undefined) return;
+		const tmpRoot = makeTmpRoot();
+		const legacyRoot = path.join(tmpRoot, "gjc-legacy-pi-file");
+		fs.mkdirSync(path.join(legacyRoot, "entry-abc123"), { recursive: true });
+		const adapter = createOwnedTempRootGcAdapter("legacy_pi_mirrors");
+		const getuid = spyOn(process, "getuid").mockReturnValue(uid + 1);
+		try {
+			const { records } = await adapter.collect(ctxFor(tmpRoot));
+			expect(records).toHaveLength(1);
+			expect(records[0]).toMatchObject({ status: "foreign_owner", removable: false, action: "none" });
+			expect(await adapter.prune({ ...records[0]!, removable: true }, ctxFor(tmpRoot))).toMatchObject({
+				removed: false,
+			});
+			expect(fs.existsSync(legacyRoot)).toBe(true);
+		} finally {
+			getuid.mockRestore();
 		}
 	});
 
@@ -284,7 +353,7 @@ describe("owned temp root GC", () => {
 		const tmpRoot = makeTmpRoot();
 		const env = { ...process.env, TMPDIR: tmpRoot, TEMP: tmpRoot, TMP: tmpRoot };
 		const ctx: GcContext = { probe, force: false, env, cwd: process.cwd() };
-		for (const kind of ["sdk_snapshots", "python_runners"] as const) {
+		for (const kind of ["sdk_snapshots", "python_runners", "legacy_pi_mirrors"] as const) {
 			const dir = seedRoot(tmpRoot, `${OWNED_TEMP_ROOT_PREFIXES[kind]}${DEAD_PID}-Remote`);
 			const adapter = createOwnedTempRootGcAdapter(kind, platform);
 			const [record] = (await adapter.collect(ctx)).records;
