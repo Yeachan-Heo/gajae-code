@@ -19,7 +19,7 @@ import { constants as nodeFsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { modeStatePath, sessionPlansDir } from "./session-layout";
-import { getUltragoalPaths, readUltragoalLedger, readUltragoalPlan } from "./ultragoal-runtime";
+import { getUltragoalPaths, readProjectedUltragoalPlan, readUltragoalLedger } from "./ultragoal-runtime";
 
 /** Skills whose durable state can produce a structured recovery projection. */
 export type WorkflowRecoverySkill = "ralplan" | "ultragoal";
@@ -400,10 +400,9 @@ function isSafeRunId(value: unknown): value is string {
 }
 
 /**
- * Project the active Ralplan run recorded in durable mode state. When legacy
- * state has no run id, fall back to complete runs ordered by index freshness,
- * skipping unfinished or malformed candidates instead of letting them shadow
- * the newest usable final contract.
+ * Project the active Ralplan run recorded in durable mode state. Only legacy
+ * state without a run id may fall back to historical runs by index freshness.
+ * A generation-bearing activation must never infer its contract from history.
  */
 export async function projectLatestRalplanRun(input: {
 	cwd: string;
@@ -420,7 +419,9 @@ export async function projectLatestRalplanRun(input: {
 	}
 	if (stateText !== undefined) {
 		let state: {
+			active?: unknown;
 			run_id?: unknown;
+			ralplan_generation?: unknown;
 			last_review_verdict?: unknown;
 			last_review_verdict_lane?: unknown;
 		};
@@ -429,6 +430,7 @@ export async function projectLatestRalplanRun(input: {
 		} catch {
 			return undefined;
 		}
+		if (state.active === false) return undefined;
 		if (state.run_id !== undefined && !isSafeRunId(state.run_id)) return undefined;
 		if (isSafeRunId(state.run_id)) {
 			return await projectRalplanRun({
@@ -439,6 +441,7 @@ export async function projectLatestRalplanRun(input: {
 					typeof state.last_review_verdict_lane === "string" ? state.last_review_verdict_lane : undefined,
 			});
 		}
+		if (state.ralplan_generation !== undefined) return undefined;
 	}
 	try {
 		const entries = await fs.readdir(root, { withFileTypes: true });
@@ -471,8 +474,8 @@ export async function projectUltragoalRun(input: {
 	cwd: string;
 	sessionId: string;
 }): Promise<WorkflowRecoveryProjection | undefined> {
-	const plan = await readUltragoalPlan(input.cwd, input.sessionId).catch(() => null);
-	if (!plan?.goals?.length) return undefined;
+	const plan = await readProjectedUltragoalPlan(input.cwd, input.sessionId).catch(() => null);
+	if (!plan?.goals.length || plan.supersededPlanSha256) return undefined;
 	const ledger = await readUltragoalLedger(input.cwd, input.sessionId).catch(() => null);
 	if (!ledger) return undefined;
 	const paths = getUltragoalPaths(input.cwd, input.sessionId);

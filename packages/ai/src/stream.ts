@@ -28,9 +28,10 @@ function markManagedAttemptValidated<T extends object>(options: T): T {
 }
 
 import { CustomApiRegistry, resolveCustomApi } from "./api-registry";
-import type { Effort } from "./model-thinking";
 import {
+	Effort,
 	getMiniMaxThinkingMode,
+	isMiniMaxM4AnthropicModel,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	requireSupportedEffort,
@@ -166,6 +167,8 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 	parallel: "PARALLEL_API_KEY",
 	kagi: "KAGI_API_KEY",
 	keenable: "KEENABLE_API_KEY",
+	specstream: "SPECSTREAM_API_KEY",
+	sofya: "SOFYA_API_KEY",
 	// Kiro API keys use the ksk_ prefix; preserve the AWS bearer fallback for OAuth.
 	kiro: () => {
 		const apiKey = $credentialEnv("KIRO_API_KEY");
@@ -1336,6 +1339,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "anthropic-messages": {
 			const anthropicBase = { ...base, compaction: options?.anthropicCompaction };
 			const miniMaxMode = getMiniMaxThinkingMode(model);
+			const miniMaxM4 = isMiniMaxM4AnthropicModel(model);
 			if (miniMaxMode) {
 				return castApi<"anthropic-messages">({
 					...anthropicBase,
@@ -1346,7 +1350,13 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 			// Explicitly disable thinking when reasoning is not specified or model doesn't support it
-			const reasoning = options?.disableReasoning ? undefined : options?.reasoning;
+			const reasoning = miniMaxM4
+				? options?.disableReasoning
+					? model.thinking?.minLevel
+					: (options?.reasoning ?? model.thinking?.defaultLevel ?? Effort.Max)
+				: options?.disableReasoning
+					? undefined
+					: options?.reasoning;
 			if (!reasoning || !model.reasoning) {
 				return castApi<"anthropic-messages">({
 					...anthropicBase,

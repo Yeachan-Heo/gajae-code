@@ -35,6 +35,7 @@ const methodByOperation: Record<string, string> = {
 
 	"model.set": "setModel",
 	"model.role.set": "preferenceControl",
+	"model.defaults.write": "preferenceControl",
 	"model.select": "preferenceControl",
 	"model.profile.select": "preferenceControl",
 	"config.write": "preferenceControl",

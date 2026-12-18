@@ -64,7 +64,7 @@ afterEach(async () => {
 const MAX_IMAGE_BYTES = 35 * 1024 * 1024;
 
 /** Create a mock Settings that returns the given selector for modelRoles.image */
-function makeMockSettings(imageRoleSelector: string | undefined): Settings {
+function makeMockSettings(imageRoleSelector: string | string[] | undefined): Settings {
 	return {
 		getModelRole: (role: string) => (role === "image" ? imageRoleSelector : undefined),
 		get: (() => undefined) as unknown as Settings["get"],
@@ -1392,6 +1392,32 @@ describe("imageGenTool image transport capability enforcement", () => {
 });
 
 describe("imageGenTool modelRoles.image resolution", () => {
+	it("surfaces HTTP 503 from the first available image role model without trying the second", async () => {
+		const getApiKey = vi.fn(async (_model: Model) => "test-image-key");
+		const getApiKeyForProvider = vi.fn(async () => "test-image-key");
+		const requests: Array<{ url: string; model: string }> = [];
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push({ url: input.toString(), model: JSON.parse(String(init?.body)).model });
+			return new Response(JSON.stringify({ error: { message: "Image provider unavailable" } }), {
+				status: 503,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL, OPENAI_MODEL]);
+		ctx.settings = makeMockSettings(["openrouter/google/gemini-3-pro-image-preview", "openai/gpt-5.5"]);
+
+		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
+			"OpenRouter image request failed (503): Image provider unavailable",
+		);
+		expect(requests).toEqual([{ url: "https://openrouter.ai/api/v1/chat/completions", model: OPENROUTER_MODEL.id }]);
+		expect(getApiKey).toHaveBeenCalledTimes(1);
+		expect(getApiKey.mock.calls[0]?.[0]).toBe(OPENROUTER_MODEL);
+		expect(getApiKeyForProvider).not.toHaveBeenCalled();
+	});
+
 	it("fails closed when the tool context has no session settings", async () => {
 		const ctx: CustomToolContext = {
 			sessionManager: {
@@ -1434,5 +1460,33 @@ describe("imageGenTool modelRoles.image resolution", () => {
 		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
 			/No image model configured/,
 		);
+	});
+});
+
+describe("generate_image input paths", () => {
+	it.skipIf(process.platform === "win32")("refuses a FIFO input path instead of blocking", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "image-gen-special-"));
+		const fifo = path.join(dir, "input.png");
+		try {
+			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+			const work = imageGenTool
+				.execute("call-fifo", { subject: "a cat", input: [{ path: fifo }] }, undefined, makeOpenRouterCtx())
+				.then(
+					() => "OK" as const,
+					(error: unknown) => error,
+				);
+			const outcome = await Promise.race([work, Bun.sleep(1_500).then(() => "HUNG" as const)]);
+			if (outcome === "HUNG") {
+				// Release the blocked reader so the test process can exit.
+				try {
+					nodeFs.closeSync(nodeFs.openSync(fifo, nodeFs.constants.O_WRONLY | nodeFs.constants.O_NONBLOCK));
+				} catch {}
+				await work;
+			}
+			expect(outcome).toBeInstanceOf(Error);
+			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

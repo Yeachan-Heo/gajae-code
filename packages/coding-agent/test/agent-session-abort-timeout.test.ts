@@ -16,6 +16,7 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 
 describe("AgentSession abort timeout", () => {
 	let tempDir: TempDir | undefined;
@@ -365,6 +366,49 @@ describe("AgentSession abort timeout", () => {
 		} finally {
 			harness.releaseWedge();
 			await wedgedPrompt.catch(() => undefined);
+		}
+	});
+
+	it("withholds sealed disposal certification while a force-aborted prompt remains blocked", async () => {
+		tempDir = TempDir.createSync("@gjc-abort-sealed-");
+		const cwd = tempDir.path();
+		authStorage = await AuthStorage.create(path.join(cwd, "testauth.db"));
+		const modelRegistry = new ModelRegistry(authStorage);
+		const harness = wedgedTurnHarness();
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, path.join(cwd, "agent")));
+		const active = new AgentSession({
+			agent: harness.makeAgent(),
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
+		const prompt = active.prompt("Start a turn that ignores abort.");
+		try {
+			const deadline = Date.now() + 2_000;
+			while (!harness.hasWedgeStarted()) {
+				if (Date.now() >= deadline) throw new Error("Turn did not start");
+				await Bun.sleep(1);
+			}
+			await active.abort({ timeoutMs: 25 });
+			expect(active.isStreaming).toBe(false);
+			const refuse = () => {
+				throw new Error("content_too_large");
+			};
+			vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(refuse);
+			vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync").mockImplementation(refuse);
+			await expect(manager.rewriteEntries()).rejects.toMatchObject({ code: "near_limit_rewrite" });
+			const failure = await active.awaitDisposeCompletion().catch(error => error);
+			expect(failure).toBeInstanceOf(AggregateError);
+			const outcome = await manager.closeStrict();
+			if (outcome.kind !== "close_unknown") throw new Error("Expected a refused publication");
+			expect(manager.isReleasedRewriteFailure(outcome.error)).toBe(true);
+			expect(active.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+		} finally {
+			vi.restoreAllMocks();
+			harness.releaseWedge();
+			await prompt.catch(() => undefined);
+			await active.awaitDisposeCompletion().catch(() => undefined);
+			await modelRegistry.dispose();
 		}
 	});
 

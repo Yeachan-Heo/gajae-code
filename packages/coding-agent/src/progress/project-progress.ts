@@ -71,6 +71,7 @@ export interface ProjectProgressInput {
 	goal?: ProgressGoalInput;
 	todos: ProgressTodoInput[];
 	workflows: ProgressWorkflowInput[];
+	/** Current plan only. Run retirement is not the same as superseding an individual story. */
 	ultragoal?: ProgressUltragoalInput;
 	subagents: SubagentLifecycle[];
 	/** Whether session-scoped `.gjc` state (workflows, ultragoal plan) was consulted at all. */
@@ -274,7 +275,7 @@ function selectCompletion(
 	return {
 		completion: { basis: "none", done: 0, total: 0, percent: undefined },
 		explanation:
-			"No ultragoal plan or todo list is recorded, so there is nothing countable to measure. Create a plan (/skill:ultragoal) or a todo list to get a completion estimate.",
+			"No countable work is available from the current Ultragoal plan or session todos. Create a plan (/skill:ultragoal) or a todo list to get a completion estimate.",
 	};
 }
 
