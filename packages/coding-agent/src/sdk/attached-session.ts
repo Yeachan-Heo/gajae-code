@@ -5,7 +5,13 @@ import { ensureBroker } from "./broker/ensure";
 import { readSdkBrokerDiscovery, SdkClient, SdkClientError } from "./client";
 import { createBrokerSessionLifecycleService } from "./lifecycle/broker-client";
 import type { SessionLifecycleService } from "./lifecycle/service";
-import { type SessionAttachment, SessionRouter, SessionRouterError, type SessionRouterFrame } from "./router";
+import {
+	type SessionAttachment,
+	SessionRouter,
+	type SessionRouterDeps,
+	SessionRouterError,
+	type SessionRouterFrame,
+} from "./router";
 import { SESSION_REQUEST_TIMEOUT_MS } from "./session-reconnect";
 import type { HostedFocusTarget, SubsessionTurn } from "./subsession-service";
 import type { TurnResultPage } from "./turn-result";
@@ -42,6 +48,10 @@ export interface AttachedSessionOptions {
 	transport?: AttachedSessionTransport;
 	lifecycle?: SessionLifecycleService;
 	closeAuthority?: { endpointGeneration: number; endpointIncarnation: string };
+	/** Test seam: inject Router dependencies and skip broker autostart. */
+	routerDeps?: SessionRouterDeps;
+	/** Test seam for the bounded attachment readiness wait after Router.start(). */
+	attachmentReadyTimeoutMs?: number;
 }
 
 export interface AttachedAskInteraction {
@@ -106,6 +116,7 @@ interface AnswerAttempt {
 
 const MAX_TRANSCRIPT_PAGES = 64;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
+const DEFAULT_ATTACHMENT_READY_TIMEOUT_MS = 15_000;
 const ATTACH_LIFECYCLE_ACTOR = { id: "gjc-attach", namespace: "gjc:attach" } as const;
 
 function errorFromRecord(
@@ -364,8 +375,11 @@ export class AttachedSession {
 	#transport: AttachedSessionTransport | undefined;
 	#lifecycle: SessionLifecycleService | undefined;
 	#closeAuthority: { endpointGeneration: number; endpointIncarnation: string } | undefined;
+	#routerDeps: SessionRouterDeps | undefined;
+	#attachmentReadyTimeoutMs: number;
 	#router: SessionRouter | undefined;
 	#routerStarted = false;
+	#startInFlight = false;
 
 	#connectionState: AttachedConnectionState = "connecting";
 	#disposed = false;
@@ -410,6 +424,8 @@ export class AttachedSession {
 		this.#transport = options.transport;
 		this.#lifecycle = options.lifecycle;
 		this.#closeAuthority = options.closeAuthority;
+		this.#routerDeps = options.routerDeps;
+		this.#attachmentReadyTimeoutMs = options.attachmentReadyTimeoutMs ?? DEFAULT_ATTACHMENT_READY_TIMEOUT_MS;
 		this.#label = options.sessionId;
 		const self = this;
 		this.target = {
@@ -490,60 +506,110 @@ export class AttachedSession {
 
 	async start(): Promise<void> {
 		if (this.#connectionState !== "connecting") return;
-		if (!this.#transport) {
-			await ensureBroker({ agentDir: this.#agentDir });
-			this.#router = new SessionRouter({
-				agentDir: this.#agentDir,
-				observer: true,
-				sessionIds: [this.sessionId],
-				deps: {
-					onFrame: (attachment, frame) => {
-						try {
-							this.ingestFrame(frame, attachment.generation, attachment.isCurrent());
-						} catch (error) {
-							logger.warn(`Attached session frame handling failed: ${String(error)}`);
-						}
-					},
-					onAttachmentReady: attachment => {
-						this.receiveAttachment(attachment.generation, false);
-					},
-					onSessionRemoved: (_attachment, reason) => {
-						if (reason === "removed") this.markUnavailable();
-						else this.markReconnecting();
-					},
-				},
-			});
-			this.#transport = this.#createRouterTransport();
-		}
+		this.#startInFlight = true;
 		try {
-			if (this.#router) await this.#router.start();
-			this.#routerStarted = this.#router !== undefined;
-			if (this.#router) {
-				const attachment = this.#router.attachment(this.sessionId);
-				if (!attachment) {
-					this.#connectionState = "unavailable";
-					throw new AttachedSessionError(
-						"session_unavailable",
-						`SDK session ${this.sessionId} is unavailable. Start or resume it first, or check the session id.`,
-					);
+			if (!this.#transport) {
+				if (!this.#routerDeps) await ensureBroker({ agentDir: this.#agentDir });
+				this.#router = new SessionRouter({
+					agentDir: this.#agentDir,
+					observer: true,
+					sessionIds: [this.sessionId],
+					deps: {
+						...this.#routerDeps,
+						onFrame: (attachment, frame) => {
+							try {
+								this.ingestFrame(frame, attachment.generation, attachment.isCurrent());
+							} catch (error) {
+								logger.warn(`Attached session frame handling failed: ${String(error)}`);
+							}
+						},
+						onAttachmentReady: attachment => {
+							this.receiveAttachment(attachment.generation, false);
+						},
+						onSessionRemoved: (_attachment, reason) => {
+							if (reason === "removed") this.markUnavailable();
+							else this.markReconnecting();
+						},
+					},
+				});
+				this.#transport = this.#createRouterTransport();
+			}
+			try {
+				if (this.#router) await this.#router.start();
+				this.#routerStarted = this.#router !== undefined;
+				if (this.#router) {
+					let attachment = this.#router.attachment(this.sessionId);
+					if (!attachment) {
+						if (this.#router.attachmentState(this.sessionId) === "absent") {
+							this.#connectionState = "unavailable";
+							throw this.#unavailableError();
+						}
+						const ready = await this.#waitForRouterAttachment(this.#router);
+						if (ready === "absent") {
+							this.#connectionState = "unavailable";
+							throw this.#unavailableError();
+						}
+						if (ready === "timeout") {
+							const late = this.#router.attachment(this.sessionId);
+							if (late) {
+								attachment = late;
+							} else if (this.#router.attachmentState(this.sessionId) === "absent") {
+								this.#connectionState = "unavailable";
+								throw this.#unavailableError();
+							} else {
+								throw new AttachedSessionError(
+									"timeout",
+									`Timed out waiting for SDK session ${this.sessionId} to attach; background retries continue.`,
+								);
+							}
+						} else {
+							attachment = ready;
+						}
+					}
+					this.#attachmentGeneration = attachment.generation;
 				}
-				this.#attachmentGeneration = attachment.generation;
+				this.#connectionState = "attached";
+				await this.#refreshInfo({ throwOnFailure: false });
+				await this.refreshSnapshot({ throwOnFailure: true });
+				await this.refreshPending().catch(error => {
+					logger.warn(`Attached session pending refresh failed: ${String(error)}`);
+				});
+				this.#startPolling();
+				this.#emitChange();
+			} catch (error) {
+				const keepRouter =
+					error instanceof AttachedSessionError &&
+					error.code === "timeout" &&
+					this.#router?.attachmentState(this.sessionId) === "pending";
+				this.#connectionState = this.#connectionState === "unavailable" ? "unavailable" : "connecting";
+				if (this.#routerStarted && !keepRouter) {
+					await this.#router?.stop().catch(() => {});
+					this.#routerStarted = false;
+				}
+				throw error;
 			}
-			this.#connectionState = "attached";
-			await this.#refreshInfo({ throwOnFailure: false });
-			await this.refreshSnapshot({ throwOnFailure: true });
-			await this.refreshPending().catch(error => {
-				logger.warn(`Attached session pending refresh failed: ${String(error)}`);
-			});
-			this.#startPolling();
-			this.#emitChange();
-		} catch (error) {
-			this.#connectionState = this.#connectionState === "unavailable" ? "unavailable" : "connecting";
-			if (this.#routerStarted) {
-				await this.#router?.stop().catch(() => {});
-				this.#routerStarted = false;
-			}
-			throw error;
+		} finally {
+			this.#startInFlight = false;
+		}
+	}
+
+	#unavailableError(): AttachedSessionError {
+		return new AttachedSessionError(
+			"session_unavailable",
+			`SDK session ${this.sessionId} is unavailable. Start or resume it first, or check the session id.`,
+		);
+	}
+
+	async #waitForRouterAttachment(router: SessionRouter): Promise<SessionAttachment | "absent" | "timeout"> {
+		const deadline = Date.now() + this.#attachmentReadyTimeoutMs;
+		for (;;) {
+			if (this.#disposed) return "absent";
+			const attachment = router.attachment(this.sessionId);
+			if (attachment) return attachment;
+			if (router.attachmentState(this.sessionId) === "absent") return "absent";
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return "timeout";
+			await Bun.sleep(Math.min(25, remaining));
 		}
 	}
 
@@ -590,10 +656,18 @@ export class AttachedSession {
 			void this.#refreshAfterReconnect();
 			return;
 		}
-		const wasReconnecting =
-			this.#connectionState === "reconnecting" || this.#connectionState === "unavailable" || reconnected;
+		const stateBefore = this.#connectionState;
+		const wasConnecting = stateBefore === "connecting";
+		const wasReconnecting = stateBefore === "reconnecting" || stateBefore === "unavailable" || reconnected;
 		this.#attachmentGeneration = generation;
 		this.#connectionState = "attached";
+		if (wasConnecting && !this.#startInFlight) {
+			this.#emitChange();
+			this.#emitFocus(undefined);
+			this.#startPolling();
+			void this.#refreshAfterReconnect();
+			return;
+		}
 		if (wasReconnecting) {
 			this.#connectionState = "attached";
 			this.#emitChange();
@@ -1043,7 +1117,7 @@ export class AttachedSession {
 					confirm: true,
 				},
 				{
-					idempotencyKey: `gjc:attach:turn.abort:${this.sessionId}:${scope}:${randomUUID()}`,
+					idempotencyKey: `gjc:attach:turn.abort:${scope}:${randomUUID()}`,
 					timeoutMs: SESSION_REQUEST_TIMEOUT_MS,
 				},
 			);

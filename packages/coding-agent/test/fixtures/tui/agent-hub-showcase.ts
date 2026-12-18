@@ -28,6 +28,16 @@ export const AGENT_HUB_SHOWCASE_VIEWPORTS = [
 	{ id: "120x36", columns: 120, rows: 36 },
 	{ id: "160x48", columns: 160, rows: 48 },
 ] as const;
+/** Production sources whose bytes every retained Agent Hub capture must match. */
+export const AGENT_HUB_SHOWCASE_SOURCE_PATHS = [
+	"packages/coding-agent/src/modes/components/session-hub.ts",
+	"packages/coding-agent/src/modes/components/session-observer-overlay.ts",
+	"packages/coding-agent/src/modes/components/jobs-overlay.ts",
+	"packages/coding-agent/src/modes/hosted-focus.ts",
+	"packages/coding-agent/src/modes/attached-session-mode.ts",
+	"packages/coding-agent/src/modes/attach-pending.ts",
+	"packages/coding-agent/src/sdk/attached-session.ts",
+] as const;
 const NARROW_VIEWPORT = { id: "48x36", columns: 48, rows: 36 } as const;
 export type AgentHubShowcaseRenderMode = "unicode-color" | "ascii-no-color";
 export type AgentHubShowcaseScroll = "top" | "middle" | "bottom";

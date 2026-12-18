@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { getAgentDir } from "@gajae-code/utils";
+import { getAgentDir, sanitizeDisplayLine } from "@gajae-code/utils";
 import { Args, Command, Flags } from "@gajae-code/utils/cli";
 import { runAttachedSessionTerminal } from "../modes/attached-session-mode";
 import { initTheme } from "../modes/theme/theme";
@@ -8,6 +8,10 @@ import { AttachedSession, describeAttachedError } from "../sdk/attached-session"
 export function resolveAttachAgentDir(value: unknown): string {
 	const override = typeof value === "string" ? value.trim() : "";
 	return override ? path.resolve(override) : getAgentDir();
+}
+
+export function formatAttachTerminalError(error: unknown): string {
+	return sanitizeDisplayLine(describeAttachedError(error)).replace(/\t/g, " ");
 }
 
 export default class Attach extends Command {
@@ -70,7 +74,7 @@ export default class Attach extends Command {
 			await initTheme();
 			await runAttachedSessionTerminal(attached);
 		} catch (error) {
-			process.stderr.write(`gjc attach: ${describeAttachedError(error)}\n`);
+			process.stderr.write(`gjc attach: ${formatAttachTerminalError(error)}\n`);
 			process.exitCode = 1;
 		}
 	}
