@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import {
 	Agent,
 	type AgentOptions,
+	type AgentTool,
 	type AgentToolContext,
 	createRunResourceLedger,
 	markNonDispatchedToolEvent,
@@ -5604,6 +5605,7 @@ async function invocationHarness(
 				  ) => Promise<ClientBridgePermissionOutcome>)
 				| undefined,
 		) => void;
+		setSdkHostTools?: (tools: readonly AgentTool[] | undefined) => void | Promise<void>;
 		sdkControl?: (operation: string, input: Record<string, unknown>) => Promise<unknown>;
 		/** The session's compaction, context clear and active-tool selection, as the control surface calls them. */
 		compact?: () => Promise<void>;
@@ -5744,6 +5746,7 @@ async function invocationHarness(
 			...(hooks.sdkControl ? ["sdkControl"] : []),
 		],
 		...(hooks.setSdkPermissionProvider ? { setSdkPermissionProvider: hooks.setSdkPermissionProvider } : {}),
+		...(hooks.setSdkHostTools ? { setSdkHostTools: hooks.setSdkHostTools } : {}),
 		...(hooks.sdkControl ? { sdkControl: hooks.sdkControl } : {}),
 		...(hooks.compact ? { compact: hooks.compact } : {}),
 		...(hooks.clearContext ? { clearContext: hooks.clearContext } : {}),
@@ -5974,6 +5977,72 @@ test("ordinary asks expose a public pending page and a settling session-bound an
 	} finally {
 		controller.abort();
 		closePendingAsks(sessionId);
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("host_tools reverse provider installs and removes tools through the SDK-only host", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-"));
+	let installed: readonly AgentTool[] | undefined;
+	const harness = await invocationHarness("host-tools-session", cwd, {
+		setSdkHostTools: tools => {
+			installed = tools;
+		},
+	});
+	try {
+		const registration = await harness.requestOnSession("host-tools-session", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [
+				{
+					name: "host_board",
+					description: "Read the host board.",
+					parameters: { type: "object", properties: { value: { type: "string" } } },
+				},
+			],
+		});
+		expect(registration).toMatchObject({ type: "register_provider_result" });
+		expect(installed?.map(tool => tool.name)).toEqual(["host_board"]);
+
+		const execution = installed![0]!.execute("call-1", { value: "hello" } as never, undefined, undefined);
+		const invoke = harness
+			.sent("host-tools-session")
+			.find(
+				frame =>
+					frame.type === "reverse_request" &&
+					(frame as { payload?: { method?: string } }).payload?.method === "invoke",
+			) as
+			| {
+					id: string;
+					leaseId: string;
+					payload?: { payload?: unknown };
+			  }
+			| undefined;
+		expect(invoke?.payload?.payload).toMatchObject({
+			toolCallId: "call-1",
+			toolName: "host_board",
+			arguments: { value: "hello" },
+		});
+		harness.sendToSession("host-tools-session", {
+			type: "reverse_response",
+			id: invoke!.id,
+			connectionId: "client",
+			leaseId: invoke!.leaseId,
+			ok: true,
+			result: { content: [{ type: "text", text: "board ok" }] },
+		});
+		await expect(execution).resolves.toEqual({ content: [{ type: "text", text: "board ok" }] });
+
+		harness.sendToSession("host-tools-session", {
+			type: "lease_release",
+			connectionId: "client",
+			leaseId: (registration as unknown as { leaseId: string }).leaseId,
+		});
+		await Promise.resolve();
+		expect(installed).toBeUndefined();
+	} finally {
 		await harness.stop();
 		await fsPromises.rm(cwd, { recursive: true, force: true });
 	}

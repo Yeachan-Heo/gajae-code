@@ -5346,6 +5346,7 @@ export class AgentSession {
 	#discoverableToolAllowedNames: ReadonlySet<string> | undefined;
 	#gjcSubskillToolNames = new Set<string>();
 	#gjcSubskillToolSignature: string | undefined;
+	#hostToolNames = new Set<string>();
 	#defaultSelectedMCPServerNames = new Set<string>();
 	#defaultSelectedMCPToolNames = new Set<string>();
 	#defaultSelectedConventionalMCPToolNames = new Set<string>();
@@ -17852,6 +17853,54 @@ export class AgentSession {
 					? this.#committedExplicitMCPToolSelectionPersistsForContext
 					: hasPersistedMCPToolSelection),
 		});
+	}
+
+	/**
+	 * Replace SDK host-owned tools and refresh the active tool set before the next model call.
+	 */
+	async refreshHostTools(hostTools: readonly AgentTool[]): Promise<void> {
+		const nextToolNames = hostTools.map(tool => tool.name);
+		const uniqueToolNames = new Set(nextToolNames);
+		const invalid = (message: string): never => {
+			throw Object.assign(new Error(message), { code: "invalid_input" });
+		};
+		if (uniqueToolNames.size !== nextToolNames.length) invalid("Host tool names must be unique");
+		if (uniqueToolNames.has("ask")) invalid('Host tool "ask" is reserved and cannot be supplied by the host');
+		for (const name of uniqueToolNames) {
+			if (this.#toolRegistry.has(name) && !this.#hostToolNames.has(name))
+				invalid(`Host tool "${name}" conflicts with an existing tool`);
+		}
+
+		const previousHostToolNames = new Set(this.#hostToolNames);
+		if (previousHostToolNames.size === 0 && hostTools.length === 0) return;
+		const previousActiveToolNames = this.getActiveToolNames();
+		for (const name of previousHostToolNames) {
+			this.#toolRegistry.delete(name);
+		}
+		this.#hostToolNames.clear();
+
+		for (const tool of hostTools) {
+			const finalTool = (
+				this.#extensionRunner ? new ExtensionToolWrapper(tool, this.#extensionRunner) : tool
+			) as AgentTool;
+			this.#toolRegistry.set(finalTool.name, finalTool);
+			this.#hostToolNames.add(finalTool.name);
+		}
+
+		// Registry contents changed — invalidate discovery caches so the next lookup sees
+		// the new host tool set. (#applyActiveToolsByName also invalidates.)
+		this.#invalidateDiscoveryCaches();
+
+		const activeNonHostToolNames = previousActiveToolNames.filter(name => !previousHostToolNames.has(name));
+		const preservedHostToolNames = previousActiveToolNames.filter(
+			name => previousHostToolNames.has(name) && this.#hostToolNames.has(name),
+		);
+		const autoActivatedHostToolNames = hostTools
+			.filter(tool => !tool.hidden && !previousHostToolNames.has(tool.name))
+			.map(tool => tool.name);
+		await this.#applyActiveToolsByName(
+			Array.from(new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames])),
+		);
 	}
 
 	async #hasActiveGjcSubskillTools(parent: string, sessionId: string | undefined): Promise<boolean> {

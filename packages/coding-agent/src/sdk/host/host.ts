@@ -89,7 +89,7 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 		response: SdkFrame,
 		outcome: "written" | "rejected" | "dropped",
 	) => void | Promise<void>;
-	installProviderDefinitions?: (capability: string, definitions: unknown) => void;
+	installProviderDefinitions?: (capability: string, definitions: unknown) => unknown;
 	onProviderDefinitionsRemoved?: (capability: string) => void;
 	onReverseCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	/** Best-effort capabilities mirrored from the native transport for out-of-band consumers. */
@@ -960,7 +960,7 @@ export class SessionSdkHost {
 					requireConnection(connectionId, frame);
 					const capability = requiredString(frame, "capability");
 					if (!has(frame, "definitions")) throw invalidFrame("definitions is required.");
-					const lease = this.reverse.registerProvider(
+					const lease = await this.reverse.registerProvider(
 						connectionId,
 						capability,
 						frame.definitions,

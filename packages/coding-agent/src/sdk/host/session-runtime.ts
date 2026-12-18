@@ -144,6 +144,7 @@ import {
 	TURN_STREAM_CAPABILITY,
 	TURN_STREAM_COMPACT_CAPABILITY,
 } from "./host";
+import { createHostToolAdapters, normalizeHostToolDefinitions } from "./host-tools";
 import { clearAutoroutingInactive, isAutoroutingInactive, markAutoroutingInactive } from "./internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "./query";
@@ -8173,7 +8174,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
 			ctx.ui.notify(message, "warning"),
 		);
-		const installProviderDefinitions = (capability: string, definitions: unknown): void => {
+		const installProviderDefinitions = (capability: string, definitions: unknown): void | Promise<void> => {
+			if (capability === "host_tools") {
+				const hostTools = createHostToolAdapters(normalizeHostToolDefinitions(definitions), (call, signal) =>
+					runtime.host.reverse.request("host_tools", "invoke", call, signal),
+				);
+				return ctx.setSdkHostTools?.(hostTools);
+			}
 			if (capability === "permission") {
 				if (externalPermissions.enabled)
 					throw Object.assign(new Error("External permission polling is enabled."), {
@@ -8239,6 +8246,17 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			ctx.setSdkClientBridge?.(bridge);
 		};
 		const removeProviderDefinitions = (capability: string): void => {
+			if (capability === "host_tools") {
+				const pending = ctx.setSdkHostTools?.(undefined);
+				if (pending) {
+					void Promise.resolve(pending).catch(error => {
+						logger.warn("sdk: host tool removal failed", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					});
+				}
+				return;
+			}
 			if (capability === "permission") ctx.setSdkPermissionProvider?.(undefined);
 			if (capability === "fs") ctx.setSdkClientBridge?.(undefined);
 		};

@@ -58,7 +58,7 @@ export interface ReverseLeaseOptions {
 	now?: () => number;
 	leaseTtlMs?: number;
 	sendFrame: (connectionId: string, frame: SdkFrame) => unknown;
-	installDefinitions?: (capability: string, definitions: unknown) => void;
+	installDefinitions?: (capability: string, definitions: unknown) => unknown;
 	onCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	onDefinitionsRemoved?: (capability: string) => void;
 }
@@ -113,7 +113,14 @@ export class ReverseLeaseRuntime {
 		definitions: unknown,
 		expectedLeaseId?: string,
 		idempotencyKey?: string,
-	): ProviderLease {
+	): ProviderLease;
+	registerProvider(
+		connectionId: string,
+		capability: string,
+		definitions: unknown,
+		expectedLeaseId?: string,
+		idempotencyKey?: string,
+	): ProviderLease | Promise<ProviderLease> {
 		if (this.#disposing) throw new Error("reverse runtime is disposing");
 		const key = `${connectionId}\u0000${idempotencyKey ?? ""}`;
 		const fingerprint = registrationFingerprint(capability, definitions, expectedLeaseId);
@@ -130,18 +137,19 @@ export class ReverseLeaseRuntime {
 		if (pendingHandoff) {
 			if (existing!.connectionId !== connectionId || existing!.leaseId !== expectedLeaseId)
 				throw new ReverseLeaseError("provider_lease_conflict");
-			this.#installDefinitionsFor(capability, definitions);
-			const lease: ProviderLease = {
-				leaseId: existing!.leaseId,
-				connectionId,
-				capability,
-				definitions,
-				expiresAt: now + this.#leaseTtlMs,
-				active: true,
-			};
-			this.#leases.set(capability, lease);
-			if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
-			return { ...lease };
+			return this.#installDefinitionsAndCommit(capability, definitions, () => {
+				const lease: ProviderLease = {
+					leaseId: existing!.leaseId,
+					connectionId,
+					capability,
+					definitions,
+					expiresAt: now + this.#leaseTtlMs,
+					active: true,
+				};
+				this.#leases.set(capability, lease);
+				if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
+				return { ...lease };
+			});
 		}
 		const reclaiming =
 			existing?.leaseId === expectedLeaseId && existing?.graceUntil !== undefined && now <= existing.graceUntil;
@@ -156,18 +164,19 @@ export class ReverseLeaseRuntime {
 			if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease: existing! });
 			return { ...existing! };
 		}
-		this.#installDefinitionsFor(capability, definitions);
-		const lease: ProviderLease = {
-			leaseId: reclaiming || refreshing ? existing!.leaseId : randomUUID(),
-			connectionId,
-			capability,
-			definitions,
-			expiresAt: now + this.#leaseTtlMs,
-			active: true,
-		};
-		this.#leases.set(capability, lease);
-		if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
-		return { ...lease };
+		return this.#installDefinitionsAndCommit(capability, definitions, () => {
+			const lease: ProviderLease = {
+				leaseId: reclaiming || refreshing ? existing!.leaseId : randomUUID(),
+				connectionId,
+				capability,
+				definitions,
+				expiresAt: now + this.#leaseTtlMs,
+				active: true,
+			};
+			this.#leases.set(capability, lease);
+			if (idempotencyKey) this.#idempotency.set(key, { connectionId, fingerprint, lease });
+			return { ...lease };
+		});
 	}
 
 	heartbeat(connectionId: string, leaseId: string): ProviderLease {
@@ -367,8 +376,24 @@ export class ReverseLeaseRuntime {
 		if (request.signal && request.onAbort) request.signal.removeEventListener("abort", request.onAbort);
 		return request;
 	}
-	#installDefinitionsFor(capability: string, definitions: unknown): void {
-		this.#installDefinitions?.(capability, definitions);
+	#installDefinitionsAndCommit(
+		capability: string,
+		definitions: unknown,
+		commit: () => ProviderLease,
+	): ProviderLease | Promise<ProviderLease> {
+		const installed = this.#installDefinitionsFor(capability, definitions);
+		if (installed && typeof (installed as PromiseLike<void>).then === "function") {
+			return Promise.resolve(installed).then(commit);
+		}
+		return commit();
+	}
+	#installDefinitionsFor(capability: string, definitions: unknown): void | Promise<void> {
+		const installed = this.#installDefinitions?.(capability, definitions);
+		if (installed && typeof (installed as PromiseLike<void>).then === "function") {
+			return Promise.resolve(installed).then(() => {
+				this.#installedCapabilities.add(capability);
+			});
+		}
 		this.#installedCapabilities.add(capability);
 	}
 	#removeDefinitions(capability: string): void {

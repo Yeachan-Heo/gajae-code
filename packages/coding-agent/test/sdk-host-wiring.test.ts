@@ -10107,6 +10107,111 @@ test("rejects malformed provider definitions without replacing a valid tools reg
 	expect(tools).toMatchObject({ ok: true, page: { items: [validTool] } });
 });
 
+test("host_tools provider registration installs, invokes, cancels, replaces and removes session tools", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-tools-wiring-"));
+	dirs.push(cwd);
+	const sessionId = `sdk-host-tools-wiring-${Date.now()}`;
+	let installed: readonly AgentTool[] | undefined;
+	const snapshots: Array<readonly AgentTool[] | undefined> = [];
+	process.env.GJC_NOTIFICATIONS = "1";
+	start({
+		...context(cwd, sessionId),
+		setSdkHostTools: async (tools: readonly AgentTool[] | undefined) => {
+			if (tools !== undefined) await Bun.sleep(5);
+			installed = tools;
+			snapshots.push(tools);
+		},
+	});
+	const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+	await waitFor(() => fs.existsSync(endpointFile), "SDK endpoint");
+	const endpoint = JSON.parse(fs.readFileSync(endpointFile, "utf8")) as { url: string; token: string };
+	const frames: Record<string, unknown>[] = [];
+	const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+	sockets.push(socket);
+	socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+	await awaitSocketOpen(socket);
+	await waitFor(() => frames.some(frame => frame.type === "hello"), "SDK hello");
+	const connectionId = String(frames.find(frame => frame.type === "hello")!.connectionId);
+	const sendProvider = (id: string, capability: string, definitions: unknown) =>
+		socket.send(JSON.stringify({ type: "register_provider", id, connectionId, capability, definitions }));
+
+	sendProvider("register-tool", "host_tools", [
+		{
+			name: "host_board",
+			description: "Read the host board.",
+			parameters: { type: "object", properties: { value: { type: "string" } } },
+		},
+	]);
+	await waitFor(() => frames.some(frame => frame.type === "register_provider_result"), "host tool registration");
+	expect(installed?.map(tool => tool.name)).toEqual(["host_board"]);
+	const tool = installed![0]!;
+
+	const pending = tool.execute("call-1", { value: "hello" } as never, undefined, undefined);
+	await waitFor(() => frames.some(frame => frame.type === "reverse_request"), "host tool invoke");
+	const invoke = frames.find(frame => frame.type === "reverse_request")!;
+	expect(invoke).toMatchObject({
+		payload: {
+			method: "invoke",
+			payload: { toolCallId: "call-1", toolName: "host_board", arguments: { value: "hello" } },
+		},
+	});
+	socket.send(
+		JSON.stringify({
+			type: "reverse_response",
+			id: invoke.id,
+			connectionId,
+			leaseId: invoke.leaseId,
+			ok: true,
+			result: { content: [{ type: "text", text: "board ok" }] },
+		}),
+	);
+	await expect(pending).resolves.toEqual({ content: [{ type: "text", text: "board ok" }] });
+
+	const controller = new AbortController();
+	const cancelled = tool
+		.execute("call-2", { value: "stop" } as never, controller.signal, undefined)
+		.catch(error => error);
+	await waitFor(
+		() => frames.filter(frame => frame.type === "reverse_request").length === 2,
+		"second host tool invoke",
+	);
+	const secondInvoke = frames.filter(frame => frame.type === "reverse_request")[1]!;
+	controller.abort();
+	await waitFor(
+		() => frames.some(frame => frame.type === "reverse_cancel" && frame.id === secondInvoke.id),
+		"host tool cancel propagation",
+	);
+	expect(await cancelled).toMatchObject({ message: "request_cancelled" });
+
+	sendProvider("replace-tool", "host_tools", [
+		{ name: "host_tests", description: "Run host tests.", parameters: { type: "object" } },
+	]);
+	await waitFor(
+		() =>
+			frames.filter(frame => frame.type === "register_provider_result").length === 2 &&
+			snapshots.at(-1)?.some(entry => entry.name === "host_tests") === true,
+		"host tool replacement",
+	);
+	expect(snapshots.at(-1)?.map(entry => entry.name)).toEqual(["host_tests"]);
+
+	const leaseId = String(frames.find(frame => frame.type === "register_provider_result")!.leaseId);
+	socket.send(JSON.stringify({ type: "lease_release", connectionId, leaseId }));
+	await waitFor(() => frames.some(frame => frame.type === "lease_state"), "host tools release");
+	expect(installed).toBeUndefined();
+
+	sendProvider("register-again", "host_tools", [
+		{ name: "host_process", description: "Inspect host processes.", parameters: { type: "object" } },
+	]);
+	await waitFor(
+		() =>
+			frames.filter(frame => frame.type === "register_provider_result").length === 3 &&
+			snapshots.at(-1)?.some(entry => entry.name === "host_process") === true,
+		"host tool re-registration",
+	);
+	socket.close();
+	await waitFor(() => installed === undefined, "host disconnect cleanup");
+});
+
 test("SDK host replay gaps are generation-scoped and sequence gaps remain coherent", async () => {
 	let receive!: (connectionId: string, frame: Record<string, unknown>) => void;
 	const sent: Array<Record<string, unknown>> = [];

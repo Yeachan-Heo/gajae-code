@@ -143,6 +143,7 @@ import {
 	createOperatorTerminalAbortAttribution,
 } from "../host/control/runtime-gate";
 import { ExternalPermissionRuntime } from "../host/external-permissions";
+import { createHostToolAdapters, normalizeHostToolDefinitions } from "../host/host-tools";
 import { isAutoroutingInactive, markAutoroutingInactive } from "../host/internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "../host/prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "../host/query";
@@ -2489,7 +2490,11 @@ function safeLifecycleRequestId(value: string | undefined): string | undefined {
 }
 
 function validateProviderDefinitions(capability: string, definitions: unknown): void {
-	if (capability !== "host_tools" && capability !== "host_uri") return;
+	if (capability === "host_tools") {
+		normalizeHostToolDefinitions(definitions);
+		return;
+	}
+	if (capability !== "host_uri") return;
 	const invalid = (message: string): never => {
 		throw Object.assign(new Error(message), { code: "invalid_input" });
 	};
@@ -2498,13 +2503,7 @@ function validateProviderDefinitions(capability: string, definitions: unknown): 
 		if (!definition || typeof definition !== "object" || Array.isArray(definition))
 			invalid(`${capability} definitions must contain objects.`);
 		const entry = definition as Record<string, unknown>;
-		if (capability === "host_tools") {
-			if (typeof entry.name !== "string" || entry.name.trim() === "")
-				invalid("host_tools definitions require a non-empty string name.");
-			if (typeof entry.description !== "string") invalid("host_tools definitions require a string description.");
-			if (!entry.parameters || typeof entry.parameters !== "object" || Array.isArray(entry.parameters))
-				invalid("host_tools definitions require an object parameters.");
-		} else if (
+		if (
 			typeof entry.scheme !== "string" ||
 			!/^[a-z][a-z0-9+.-]*$/.test(entry.scheme) ||
 			["http", "https", "file", "ws", "wss"].includes(entry.scheme)
@@ -5386,8 +5385,14 @@ export function createNotificationsExtension(
 				"protocol",
 			);
 		};
-		const installProviderDefinitions = (capability: string, definitions: unknown) => {
+		const installProviderDefinitions = (capability: string, definitions: unknown): void | Promise<void> => {
 			validateProviderDefinitions(capability, definitions);
+			if (capability === "host_tools") {
+				const hostTools = createHostToolAdapters(normalizeHostToolDefinitions(definitions), (call, signal) =>
+					host!.reverse.request("host_tools", "invoke", call, signal),
+				);
+				return ctx.setSdkHostTools?.(hostTools);
+			}
 			if (capability === "permission") {
 				if (externalPermissions.enabled)
 					throw Object.assign(new Error("External permission polling is enabled."), {
@@ -5472,6 +5477,17 @@ export function createNotificationsExtension(
 			ctx.setSdkClientBridge?.(bridge);
 		};
 		const removeProviderDefinitions = (capability: string) => {
+			if (capability === "host_tools") {
+				const pending = ctx.setSdkHostTools?.(undefined);
+				if (pending) {
+					void Promise.resolve(pending).catch(error => {
+						logger.warn("sdk: host tool removal failed", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					});
+				}
+				return;
+			}
 			if (capability === "permission") {
 				setPermissionProvider(undefined);
 				permissionCapabilityActive = false;
