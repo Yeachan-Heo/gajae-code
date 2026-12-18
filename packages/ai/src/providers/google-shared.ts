@@ -189,9 +189,12 @@ function supportsNativeArgumentStreaming(model: Model<GoogleApiType>): boolean {
 }
 
 function supportsGeminiToolCallIds(model: Model<GoogleApiType>): boolean {
-	// Native Gemini 3+ on generativelanguage documents FunctionCall/FunctionResponse `id`;
-	// Vertex v1 schemas omit the field.
-	return model.api === "google-generative-ai" && (getGeminiMajorVersion(model.id) ?? 0) >= 3;
+	// Gemini 3+ FunctionCall/FunctionResponse accepts and requires matching `id` values
+	// on both native Gemini and Vertex v1.
+	return (
+		(getGeminiMajorVersion(model.id) ?? 0) >= 3 &&
+		(model.api === "google-generative-ai" || model.api === "google-vertex")
+	);
 }
 
 function supportsMultimodalFunctionResponse(modelId: string): boolean {
