@@ -1,7 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { AttachedSession, type AttachedSessionTransport } from "../src/sdk/attached-session";
-import { SessionRouterError, type SessionRouterFrame } from "../src/sdk/router";
+import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
+import type { SessionIndex } from "../src/sdk/broker/session-index";
+import { SdkClient } from "../src/sdk/client";
+import { type SessionRouterClient, SessionRouterError, type SessionRouterFrame } from "../src/sdk/router";
 
 const flush = async (rounds = 8) => {
 	for (let i = 0; i < rounds; i += 1) await Bun.sleep(0);
@@ -178,6 +184,86 @@ function toolStartFrame(generation: number, seq: number): SessionRouterFrame {
 	return frame("tool_execution_start", generation, seq, {
 		event: { type: "tool_execution_start", toolCallId: "tool-1", toolName: "bash", args: { command: "pwd" } },
 	});
+}
+
+function attachRouterIndex(repo: string, sessionId: string | undefined, endpointMtimeMs = 0): SessionIndex {
+	const stateRoot = path.join(repo, ".gjc", "state");
+	return {
+		open: async () => {},
+		refresh: async () => {},
+		refreshIfChanged: async () => true,
+		get indexSeq() {
+			return 1;
+		},
+		listSessions: () => ({
+			indexSeq: 1,
+			sessions:
+				sessionId === undefined
+					? []
+					: [
+							{
+								sessionId,
+								locator: { cwd: repo, worktreeRoot: null, stateRoot },
+								endpointGeneration: 1,
+								pid: process.pid,
+								endpointMtimeMs,
+								live: true,
+								indexSeq: 1,
+								terminalUncertain: undefined,
+								ambiguous: false,
+								terminal: false,
+							},
+						],
+			warnings: [],
+		}),
+	} as unknown as SessionIndex;
+}
+
+async function writeAttachEndpoint(repo: string, sessionId: string): Promise<number> {
+	const directory = path.join(repo, ".gjc", "state", "sdk");
+	await fs.mkdir(directory, { recursive: true });
+	const file = path.join(directory, `${sessionId}.json`);
+	await Bun.write(
+		file,
+		JSON.stringify({ sessionId, url: "ws://attach-fixture.test", token: "secret", pid: process.pid }),
+	);
+	return (await fs.stat(file)).mtimeMs;
+}
+
+function attachRouterClient(sessionId: string, repo: string): SessionRouterClient {
+	return {
+		onFrame: () => () => {},
+		request: async frame => {
+			if (frame.type === "event_replay") return { ok: true, generation: 1, lastSeq: 0, events: [] };
+			if (frame.type === "query_request") {
+				switch (frame.query) {
+					case "session.info":
+						return { ok: true, result: { sessionId, name: sessionId, cwd: repo, streaming: false } };
+					case "session.checkpoint":
+						return {
+							ok: true,
+							result: {
+								checkpointToken: "cp-1",
+								checkpoint: { revision: 1, generation: 1, seq: 0, idle: true },
+							},
+						};
+					case "transcript.list":
+						return { ok: true, page: { items: [], complete: true, revision: "rev-1" } };
+					case "ask.requests.list":
+						return { ok: true, page: { items: [], complete: true, revision: "rev-1" } };
+					case "permission.requests.list":
+						return { ok: true, result: { sessionId, enabled: true, requests: [] } };
+					case "workflow.gates.list":
+						return { ok: true, page: { items: [], complete: true, revision: "rev-1" } };
+					default:
+						return { ok: false, error: { code: "unavailable", message: `Unknown query ${String(frame.query)}` } };
+				}
+			}
+			return { ok: true, result: {} };
+		},
+		close: async () => {},
+		send: () => {},
+	};
 }
 
 describe("attached session model", () => {
@@ -629,5 +715,176 @@ describe("attached session model", () => {
 			code: "stale_request",
 		});
 		await attached.stop();
+	});
+
+	test("keeps router retries alive when a live session connects after the router startup budget", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-slow-connect-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "slow-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		const connectGate = Promise.withResolvers<void>();
+		let connectAttempts = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			attachmentReadyTimeoutMs: 2_000,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					connectAttempts += 1;
+					await connectGate.promise;
+					return attachRouterClient(sessionId, repo);
+				},
+				startupAttachBudgetMs: 25,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			const starting = attached.start();
+			await waitFor(() => connectAttempts === 1, "router never attempted the live session connect");
+			await Bun.sleep(60);
+			expect(attached.connectionState).toBe("connecting");
+			connectGate.resolve();
+			await starting;
+			expect(attached.connectionState).toBe("attached");
+			expect(connectAttempts).toBe(1);
+		} finally {
+			connectGate.resolve();
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("reports a caller timeout separately from absence and keeps retries running", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-timeout-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "timeout-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		const connectGate = Promise.withResolvers<void>();
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			attachmentReadyTimeoutMs: 80,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					await connectGate.promise;
+					return attachRouterClient(sessionId, repo);
+				},
+				startupAttachBudgetMs: 15,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ code: "timeout" });
+			expect(attached.connectionState).toBe("connecting");
+			connectGate.resolve();
+			await waitFor(() => attached.connectionState === "attached", "router retry was stopped after timeout");
+		} finally {
+			connectGate.resolve();
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("reports definitive absence as unavailable without waiting for the readiness timeout", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-absent-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		let connectAttempts = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId: "missing-session",
+			pollIntervalMs: 0,
+			attachmentReadyTimeoutMs: 2_000,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, undefined),
+				createClient: async () => {
+					connectAttempts += 1;
+					throw new Error("missing session must not connect");
+				},
+				startupAttachBudgetMs: 25,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			const startedAt = Date.now();
+			await expect(attached.start()).rejects.toMatchObject({ code: "session_unavailable" });
+			expect(Date.now() - startedAt).toBeLessThan(1_000);
+			expect(attached.connectionState).toBe("unavailable");
+			expect(connectAttempts).toBe(0);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("broker operator abort stays within the control key limit for the longest canonical session id", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-long-id-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "a".repeat(128);
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		await writeBrokerDiscovery(agentDir, {
+			version: 1,
+			protocolVersion: 3,
+			packageGeneration: "test",
+			ownerId: "fixture",
+			pid: process.pid,
+			host: "127.0.0.1",
+			port: 12345,
+			url: "ws://127.0.0.1:12345",
+			token: "broker-token",
+			startedAt: 1,
+			heartbeatAt: Date.now(),
+		});
+		const globalCalls: Array<{
+			operation: string;
+			input: Record<string, unknown>;
+			options?: { idempotencyKey?: string };
+		}> = [];
+		const fakeBrokerClient = {
+			global: async (operation: string, input: Record<string, unknown>, options?: { idempotencyKey?: string }) => {
+				globalCalls.push({ operation, input, ...(options ? { options } : {}) });
+				return { ok: true, result: { aborted: true, turn: "stopped" } };
+			},
+			close: async () => {},
+		} as unknown as SdkClient;
+		const connectSpy = spyOn(SdkClient, "connect").mockResolvedValue(fakeBrokerClient);
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			controlMode: true,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => attachRouterClient(sessionId, repo),
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			await attached.cancelActiveTurn("turn");
+			await attached.cancelActiveTurn("owned");
+			expect(globalCalls).toHaveLength(2);
+			for (const call of globalCalls) {
+				expect(call.operation).toBe("session.control");
+				expect(call.input).toMatchObject({ sessionId, operation: "turn.abort" });
+				const key = call.options?.idempotencyKey;
+				expect(typeof key).toBe("string");
+				expect(new TextEncoder().encode(key ?? "").length).toBeLessThanOrEqual(128);
+				expect(key).not.toContain(sessionId);
+			}
+			expect(globalCalls[0]?.options?.idempotencyKey).not.toBe(globalCalls[1]?.options?.idempotencyKey);
+		} finally {
+			connectSpy.mockRestore();
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
 	});
 });

@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { visibleWidth } from "@gajae-code/tui";
+import { formatAttachTerminalError } from "../src/commands/attach";
 import { AttachTerminalComponent } from "../src/modes/attached-session-mode";
 import { initTheme } from "../src/modes/theme/theme";
 import { AttachedSession, type AttachedSessionTransport } from "../src/sdk/attached-session";
@@ -43,6 +44,11 @@ class FakeTransport implements AttachedSessionTransport {
 		},
 	];
 	turnStatus = "terminal_ok";
+	controlHandler?: (
+		operation: string,
+		input: Record<string, unknown>,
+		options?: Record<string, unknown>,
+	) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>;
 
 	async query(
 		query: string,
@@ -88,6 +94,10 @@ class FakeTransport implements AttachedSessionTransport {
 		options?: Record<string, unknown>,
 	): Promise<Record<string, unknown>> {
 		this.controls.push({ operation, input, ...(options ? { options } : {}) });
+		if (this.controlHandler) {
+			const override = await this.controlHandler(operation, input, options);
+			if (override !== undefined) return override;
+		}
 		switch (operation) {
 			case "ask.answer":
 				this.asks = this.asks.filter(ask => ask.id !== input.id);
@@ -375,6 +385,120 @@ describe("attached session terminal mode", () => {
 		expect(ctx.attached.pendingCount).toBe(0);
 		await waitFor(() => ctx.component.pending === undefined);
 		expect(ctx.view()).toContain("Target: review-child");
+		await ctx.dispose();
+	});
+
+	test("free-text pending answers accept c and p without toggling controls or closing the pending view", async () => {
+		const ctx = await setup({ controlMode: true });
+		ctx.transport.asks = [
+			{
+				id: "ask-free",
+				question: "Describe the plan",
+				interaction: "custom_editor",
+				editor: { title: "Custom answer", prefill: "" },
+				options: [],
+				controls: [],
+			},
+		];
+		ctx.transport.gates = [
+			{
+				gate_id: "gate-free",
+				tag: "pending",
+				stage: "ralplan",
+				kind: "ask",
+				schema: {
+					type: "object",
+					properties: {
+						custom: { type: "string" },
+						other: { type: "boolean" },
+						action: { type: "string" },
+					},
+				},
+				context: { title: "Free-form gate", prompt: "Type the plan" },
+			},
+		];
+		await ctx.attached.refreshPending();
+		ctx.keys("p");
+		expect(ctx.view()).toContain("[ASK] Describe the plan");
+		ctx.keys("\r");
+		expect(ctx.view()).toContain("Enter:submit");
+		const answer = "c p custom plan";
+		for (const char of answer) ctx.keys(char);
+		expect(ctx.attached.controlMode).toBe(true);
+		expect(ctx.component.pending).toBeDefined();
+		expect(ctx.view()).toContain(answer);
+		ctx.keys("\r");
+		await waitFor(() => ctx.transport.controls.some(call => call.operation === "ask.answer"));
+		expect(ctx.transport.controls.find(call => call.operation === "ask.answer")?.input).toMatchObject({
+			id: "ask-free",
+			answer: { kind: "value", value: answer },
+		});
+		expect(ctx.attached.controlMode).toBe(true);
+		await waitFor(() => ctx.view().includes("Answer submitted."));
+
+		await waitFor(() => ctx.view().includes("[WORKFLOW GATE] Free-form gate"));
+		ctx.keys("\r");
+		expect(ctx.view()).toContain("Enter:submit");
+		for (const char of "pc") ctx.keys(char);
+		expect(ctx.attached.controlMode).toBe(true);
+		expect(ctx.component.pending).toBeDefined();
+		expect(ctx.view()).toContain("pc");
+		ctx.keys("\r");
+		await waitFor(() => ctx.transport.controls.some(call => call.operation === "workflow.gate_answer"));
+		expect(ctx.transport.controls.find(call => call.operation === "workflow.gate_answer")?.input).toMatchObject({
+			id: "gate-free",
+			response: { selected: [], other: true, custom: "pc", action: "answer" },
+			expectedSessionId: "child-1",
+		});
+		await ctx.dispose();
+	});
+
+	test("pending notices render host error text as a sanitized single line and CLI errors are terminal-safe", async () => {
+		const ctx = await setup({ controlMode: true });
+		ctx.transport.asks = [
+			{
+				id: "ask-1",
+				question: "Plan?",
+				interaction: "custom_editor",
+				editor: { title: "Answer", prefill: "" },
+				options: [],
+				controls: [],
+			},
+		];
+		ctx.transport.controlHandler = operation => {
+			if (operation === "ask.answer") {
+				return {
+					ok: false,
+					error: {
+						code: "host_failure",
+						message: "Host failed \x1b]0;owned-title\x07\nsecond line",
+					},
+				};
+			}
+			return undefined;
+		};
+		await ctx.attached.refreshPending();
+		ctx.keys("p");
+		ctx.keys("\r");
+		ctx.keys("x");
+		ctx.keys("\r");
+		await waitFor(() => ctx.view().includes("Host failed"));
+		const raw = ctx.component.render(120).join("\n");
+		expect(raw).not.toContain("\x1b]0;");
+		expect(raw).not.toContain("owned-title");
+		const noticeRawLine = raw.split("\n").find(line => line.includes("Host failed"));
+		expect(noticeRawLine).toBeDefined();
+		expect(noticeRawLine).not.toContain("\x07");
+		expect(noticeRawLine).not.toContain("\x1b]");
+		const noticeLine = Bun.stripANSI(noticeRawLine ?? "");
+		expect(noticeLine).toContain("second line");
+
+		const formatted = formatAttachTerminalError(new Error("Host failed \x1b]52;c;ZXZpbA==\x07\nsecond line"));
+		expect(formatted).not.toContain("\x1b");
+		expect(formatted).not.toContain("ZXZpbA==");
+		expect(formatted).not.toContain("\n");
+		expect(formatted).toContain("Host failed");
+		expect(formatted).toContain("second line");
 		await ctx.dispose();
 	});
 

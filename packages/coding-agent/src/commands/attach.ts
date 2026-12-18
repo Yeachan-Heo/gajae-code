@@ -1,8 +1,12 @@
-import { getAgentDir } from "@gajae-code/utils";
+import { getAgentDir, sanitizeDisplayLine } from "@gajae-code/utils";
 import { Args, Command, Flags } from "@gajae-code/utils/cli";
 import { runAttachedSessionTerminal } from "../modes/attached-session-mode";
 import { initTheme } from "../modes/theme/theme";
 import { AttachedSession, describeAttachedError } from "../sdk/attached-session";
+
+export function formatAttachTerminalError(error: unknown): string {
+	return sanitizeDisplayLine(describeAttachedError(error)).replace(/\t/g, " ");
+}
 
 export default class Attach extends Command {
 	static description =
@@ -60,7 +64,7 @@ export default class Attach extends Command {
 			await initTheme();
 			await runAttachedSessionTerminal(attached);
 		} catch (error) {
-			process.stderr.write(`gjc attach: ${describeAttachedError(error)}\n`);
+			process.stderr.write(`gjc attach: ${formatAttachTerminalError(error)}\n`);
 			process.exitCode = 1;
 		}
 	}
