@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,6 +30,17 @@ async function configPathForTest(): Promise<string> {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-atomic-yaml-"));
 	temporaryDirectories.push(directory);
 	return path.join(directory, "config.yml");
+}
+
+/** Whether the temporary volume opens a file stored under one name when asked for the other. */
+function temporaryVolumeOpensAs(stored: string, respelled: string): boolean {
+	const directory = fsSync.mkdtempSync(path.join(os.tmpdir(), "gjc-atomic-yaml-fold-"));
+	try {
+		fsSync.writeFileSync(path.join(directory, stored), "");
+		return fsSync.existsSync(path.join(directory, respelled));
+	} finally {
+		fsSync.rmSync(directory, { recursive: true, force: true });
+	}
 }
 
 async function readYaml(configPath: string): Promise<Record<string, unknown>> {
@@ -1004,6 +1016,35 @@ describe("atomic YAML patches", () => {
 		}
 	}
 
+	// A volume decides which names are one file. Each pair runs where the temporary
+	// volume opens one name as the other.
+	for (const [stored, respelled] of [
+		["config.yml", "CONFIG.YML"],
+		["straße.yml", "STRASSE.YML"],
+		["config.yml", "conf\u0131g.yml"],
+	] as const) {
+		for (const route of ["the path", "a link target"] as const) {
+			test.skipIf(!temporaryVolumeOpensAs(stored, respelled))(
+				`fences receipt ownership when ${route} spells ${stored} as ${respelled}`,
+				async () => {
+					const configPath = path.join(path.dirname(await configPathForTest()), stored);
+					const receipt = await applyAtomicYamlPatches(configPath, [
+						{ path: "feature.enabled", op: "set", value: true },
+					]);
+					let writerPath = path.join(path.dirname(configPath), respelled);
+					if (route === "a link target") {
+						const target = writerPath;
+						writerPath = path.join(path.dirname(configPath), "alias.yml");
+						await fs.symlink(target, writerPath);
+					}
+					await applyAtomicYamlPatches(writerPath, [{ path: "feature", op: "set", value: { enabled: true } }]);
+					expect(await receipt.restore()).toEqual({ status: "conflict", paths: ["feature.enabled"] });
+					expect(await readYaml(configPath)).toEqual({ feature: { enabled: true } });
+				},
+			);
+		}
+	}
+
 	test("ordinary update ownership preserves unrelated receipt restoration", async () => {
 		const configPath = await configPathForTest();
 		const receipt = await applyAtomicYamlPatches(configPath, [{ path: "feature.enabled", op: "set", value: true }]);
@@ -1545,6 +1586,130 @@ describe("atomic YAML patches", () => {
 		expect(await readYaml(realTarget)).toEqual({ durable: { value: "new" } });
 		expect(await readYaml(configPath)).toEqual({ durable: { value: "new" } });
 		expect((await fs.lstat(configPath)).isSymbolicLink()).toBe(true);
+	});
+
+	// realpath answers through the opened file. While another save replaces the file it
+	// can answer one of that save's temporary names: the replaced file's, which holds
+	// another inode, or the replacing file's staging name, which is a second link to it.
+	for (const shape of ["the replaced file's name", "a second link to the file"] as const) {
+		test(`saves while realpath reports ${shape}`, async () => {
+			const lexicalPath = await configPathForTest();
+			const configPath = path.join(await fs.realpath(path.dirname(lexicalPath)), path.basename(lexicalPath));
+			await Bun.write(configPath, "feature: old\n");
+			// Reached through a link, so that the answer is not the name asked.
+			const linkPath = path.join(path.dirname(configPath), "link.yml");
+			await fs.symlink(configPath, linkPath);
+			const temporary = path.join(path.dirname(configPath), ".gjc-exact-replace-source-801-8a4338-ca4");
+			if (shape === "the replaced file's name") await Bun.write(temporary, "feature: replaced\n");
+			else await fs.link(configPath, temporary);
+			const realpathSync = fsSync.realpathSync;
+			let answered = 0;
+			const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((
+				target: fsSync.PathLike,
+				options?: never,
+			) => {
+				if (String(target) !== linkPath) return realpathSync(target, options);
+				// The link is gone before the second ask, as a save's cleanup leaves it.
+				if (answered++ === 0) return temporary;
+				fsSync.rmSync(temporary, { force: true });
+				return configPath;
+			}) as typeof fsSync.realpathSync);
+			try {
+				await bounded(applyAtomicYamlPatches(linkPath, [{ path: "feature", op: "set", value: "new" }]));
+			} finally {
+				spy.mockRestore();
+			}
+			expect(await readYaml(configPath)).toEqual({ feature: "new" });
+			expect(await fs.readdir(path.dirname(configPath))).not.toContain(path.basename(temporary));
+		});
+	}
+
+	test("rejects before enqueue when a replacement outlasts realpath confirmation", async () => {
+		const lexicalPath = await configPathForTest();
+		const configPath = path.join(await fs.realpath(path.dirname(lexicalPath)), path.basename(lexicalPath));
+		await Bun.write(configPath, "feature: old\n");
+		const linkPath = path.join(path.dirname(configPath), "link.yml");
+		await fs.symlink(configPath, linkPath);
+		const temporary = `${configPath}.source-cleanup`;
+		const realpathSync = fsSync.realpathSync;
+		let asked = 0;
+		const operation = vi.fn(async (canonicalPath: string) => canonicalPath);
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (String(target) !== linkPath) return realpathSync(target, options);
+			if (asked++ === 0) fsSync.linkSync(configPath, temporary);
+			// The replacement keeps its staging name as a second link throughout.
+			return temporary;
+		}) as typeof fsSync.realpathSync);
+		try {
+			await expect(enqueueAtomicYamlOperation(linkPath, operation)).rejects.toMatchObject({ code: "EAGAIN" });
+			expect(operation).not.toHaveBeenCalled();
+			expect(asked).toBe(128);
+		} finally {
+			spy.mockRestore();
+			await fs.rm(temporary, { force: true });
+		}
+		expect(await enqueueAtomicYamlOperation(linkPath, operation)).toBe(configPath);
+	});
+
+	test("confirms a stable symlink to a multiply hard-linked target", async () => {
+		const lexicalPath = await configPathForTest();
+		const directory = await fs.realpath(path.dirname(lexicalPath));
+		const configPath = path.join(directory, "real-config.yml");
+		const extraLink = path.join(directory, "alias-config.yml");
+		await Bun.write(configPath, "feature: old\n");
+		await fs.link(configPath, extraLink);
+		const linkPath = path.join(directory, "link.yml");
+		await fs.symlink(configPath, linkPath);
+		const operation = vi.fn(async (canonicalPath: string) => canonicalPath);
+		await expect(enqueueAtomicYamlOperation(linkPath, operation)).resolves.toBe(configPath);
+		expect(operation).toHaveBeenCalledWith(configPath, linkPath);
+	});
+
+	test("resolves a symlinked config with one realpath of it when nothing else is saving", async () => {
+		const lexicalPath = await configPathForTest();
+		const configPath = path.join(await fs.realpath(path.dirname(lexicalPath)), path.basename(lexicalPath));
+		await Bun.write(configPath, "feature: old\n");
+		const linkPath = path.join(path.dirname(configPath), "link.yml");
+		await fs.symlink(configPath, linkPath);
+		const realpathSync = fsSync.realpathSync;
+		let asked = 0;
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (String(target) === linkPath) asked++;
+			return realpathSync(target, options);
+		}) as typeof fsSync.realpathSync);
+		try {
+			expect(await enqueueAtomicYamlOperation(linkPath, async canonicalPath => canonicalPath)).toBe(configPath);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(asked).toBe(1);
+	});
+
+	test("saves while realpath fails for a moment as if the file were absent", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-atomic-yaml-absent-moment-"));
+		temporaryDirectories.push(directory);
+		const root = await fs.realpath(directory);
+		await fs.mkdir(path.join(root, "real"));
+		await fs.symlink("real", path.join(root, "via"));
+		const realTarget = path.join(root, "real", "config.yml");
+		const configPath = path.join(root, "config.yml");
+		await Bun.write(realTarget, "feature: old\n");
+		// The fallback for an absent path reads the link target as written, `via/config.yml`.
+		await fs.symlink(path.join("via", "config.yml"), configPath);
+		const realpathSync = fsSync.realpathSync;
+		let failed = 0;
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (String(target) === configPath && failed++ === 0) {
+				throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+			}
+			return realpathSync(target, options);
+		}) as typeof fsSync.realpathSync);
+		try {
+			await bounded(applyAtomicYamlPatches(configPath, [{ path: "feature", op: "set", value: "new" }]));
+		} finally {
+			spy.mockRestore();
+		}
+		expect(await readYaml(realTarget)).toEqual({ feature: "new" });
 	});
 
 	test("publishes a first write through a dangling config.yml symlink", async () => {

@@ -64,7 +64,7 @@ afterEach(async () => {
 const MAX_IMAGE_BYTES = 35 * 1024 * 1024;
 
 /** Create a mock Settings that returns the given selector for modelRoles.image */
-function makeMockSettings(imageRoleSelector: string | undefined): Settings {
+function makeMockSettings(imageRoleSelector: string | string[] | undefined): Settings {
 	return {
 		getModelRole: (role: string) => (role === "image" ? imageRoleSelector : undefined),
 		get: (() => undefined) as unknown as Settings["get"],
@@ -293,7 +293,13 @@ describe("imageGenTool", () => {
 				getSessionId: () => "test-session",
 			} as unknown as ReadonlySessionManager,
 			modelRegistry: makeMockRegistry(
-				{ getApiKey: async () => `header.${jwtPayload}.signature`, getApiKeyForProvider: async () => undefined },
+				{
+					getApiKey: async target => {
+						expect(target.baseUrl).toBe(baseUrl || "https://chatgpt.com/backend-api");
+						return `header.${jwtPayload}.signature`;
+					},
+					getApiKeyForProvider: async () => undefined,
+				},
 				[model],
 			),
 			model,
@@ -498,10 +504,13 @@ describe("imageGenTool", () => {
 		expect(captured.fetchCalls).toBe(0);
 	});
 
+	// Bun.env alone does not isolate the trusted user .env and shell sources.
+	function mockOpenAIBaseUrl(baseUrl?: string) {
+		vi.spyOn(piUtils, "$credentialEnv").mockImplementation(key => (key === "OPENAI_BASE_URL" ? baseUrl : undefined));
+	}
+
 	it("e2e writes OpenAI Responses image_generation WebP output to a temp file", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
-		// Settings/registry fixtures do not isolate the trusted user .env and shell sources.
-		vi.spyOn(piUtils, "$credentialEnv").mockReturnValue(undefined);
+		mockOpenAIBaseUrl();
 		let requestUrl: string | undefined;
 		let requestBody: unknown;
 
@@ -567,7 +576,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("uses OPENAI_BASE_URL for OpenAI image generation when active model still has the default OpenAI URL", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://openai-proxy.example.com/v1";
+		mockOpenAIBaseUrl("https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
 
 		const fetchMock: typeof fetch = (async (input: string | URL | Request) => {
@@ -614,7 +623,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("keeps OAuth OpenAI image generation on the default API base URL when OPENAI_BASE_URL is set", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://openai-proxy.example.com/v1";
+		mockOpenAIBaseUrl("https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
 
 		const fetchMock: typeof fetch = (async (input: string | URL | Request) => {
@@ -663,7 +672,7 @@ describe("imageGenTool", () => {
 		expect(requestUrl).toBe("https://api.openai.com/v1/responses");
 	});
 	it("posts bundled OpenAI GPT Image 2.6 models to the Images API", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		for (const id of ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"] as const) {
 			let requestUrl: string | undefined;
 			let requestBody: unknown;
@@ -737,7 +746,7 @@ describe("imageGenTool", () => {
 	}
 
 	function setupOpenAIImages(id: string, respond: () => Response) {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		const captured: { requestUrl?: string; requestBody?: unknown } = {};
 		const model = {
 			api: "openai-responses",
@@ -900,7 +909,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("posts bundled OpenAI GPT Image 2.6 edits to /v1/images/edits", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		const first = Buffer.from("image-bytes");
 		const second = Buffer.from("second-image");
 		let fetchCalls = 0;
@@ -969,7 +978,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("preserves query parameters from OPENAI_BASE_URL in image generation routes", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://proxy.example.com/v1?api-version=2024-10-21";
+		mockOpenAIBaseUrl("https://proxy.example.com/v1?api-version=2024-10-21");
 		let requestUrl: string | undefined;
 		const model = {
 			api: "openai-responses",
@@ -1010,7 +1019,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("preserves query parameters from OPENAI_BASE_URL in image edit routes", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://proxy.example.com/v1?api-version=2024-10-21";
+		mockOpenAIBaseUrl("https://proxy.example.com/v1?api-version=2024-10-21");
 		const imageBytes = Buffer.from("image-bytes");
 		let requestUrl: string | undefined;
 		const model = {
@@ -1383,6 +1392,32 @@ describe("imageGenTool image transport capability enforcement", () => {
 });
 
 describe("imageGenTool modelRoles.image resolution", () => {
+	it("surfaces HTTP 503 from the first available image role model without trying the second", async () => {
+		const getApiKey = vi.fn(async (_model: Model) => "test-image-key");
+		const getApiKeyForProvider = vi.fn(async () => "test-image-key");
+		const requests: Array<{ url: string; model: string }> = [];
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push({ url: input.toString(), model: JSON.parse(String(init?.body)).model });
+			return new Response(JSON.stringify({ error: { message: "Image provider unavailable" } }), {
+				status: 503,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL, OPENAI_MODEL]);
+		ctx.settings = makeMockSettings(["openrouter/google/gemini-3-pro-image-preview", "openai/gpt-5.5"]);
+
+		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
+			"OpenRouter image request failed (503): Image provider unavailable",
+		);
+		expect(requests).toEqual([{ url: "https://openrouter.ai/api/v1/chat/completions", model: OPENROUTER_MODEL.id }]);
+		expect(getApiKey).toHaveBeenCalledTimes(1);
+		expect(getApiKey.mock.calls[0]?.[0]).toBe(OPENROUTER_MODEL);
+		expect(getApiKeyForProvider).not.toHaveBeenCalled();
+	});
+
 	it("fails closed when the tool context has no session settings", async () => {
 		const ctx: CustomToolContext = {
 			sessionManager: {
@@ -1425,5 +1460,33 @@ describe("imageGenTool modelRoles.image resolution", () => {
 		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
 			/No image model configured/,
 		);
+	});
+});
+
+describe("generate_image input paths", () => {
+	it.skipIf(process.platform === "win32")("refuses a FIFO input path instead of blocking", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "image-gen-special-"));
+		const fifo = path.join(dir, "input.png");
+		try {
+			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+			const work = imageGenTool
+				.execute("call-fifo", { subject: "a cat", input: [{ path: fifo }] }, undefined, makeOpenRouterCtx())
+				.then(
+					() => "OK" as const,
+					(error: unknown) => error,
+				);
+			const outcome = await Promise.race([work, Bun.sleep(1_500).then(() => "HUNG" as const)]);
+			if (outcome === "HUNG") {
+				// Release the blocked reader so the test process can exit.
+				try {
+					nodeFs.closeSync(nodeFs.openSync(fifo, nodeFs.constants.O_WRONLY | nodeFs.constants.O_NONBLOCK));
+				} catch {}
+				await work;
+			}
+			expect(outcome).toBeInstanceOf(Error);
+			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

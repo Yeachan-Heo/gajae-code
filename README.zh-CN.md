@@ -22,6 +22,12 @@
 </p>
 
 <p align="center">
+ <a href="https://www.star-history.com/yeachan-heo/gajae-code">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /></picture>
+ </a>
+</p>
+
+<p align="center">
   <a href="https://github.com/devswha/gajae-code-app"><kbd><strong>🖥️ Gajae-Code App（已弃用）</strong></kbd></a>
   <br/>
   <sub>已弃用：此社区构建的第三方应用已不再维护（最后版本 v2.0.0-beta.20，2026-09-25）。其应用内更新器和内置 SDK 已过时，请勿用于新安装。</sub>

@@ -189,7 +189,7 @@ describe("openai-codex: truncated tool-call detection", () => {
 		expect(tools[0].incompleteArguments).toBeFalsy();
 	});
 
-	it("retries a timeout after only an incomplete function call", async () => {
+	it("retries a timeout after only a buffered function-call start", async () => {
 		setAgentDir(trackedTempDir("@pi-codex-trunc-").path());
 		const timeout = sse([
 			{
@@ -197,7 +197,6 @@ describe("openai-codex: truncated tool-call detection", () => {
 				output_index: 0,
 				item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" },
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta: '{"path":"' },
 			{
 				type: "error",
 				code: "request_timeout",
@@ -271,7 +270,7 @@ describe("openai-codex: truncated tool-call detection", () => {
 		expect(result.stopReason).toBe("error");
 	});
 
-	it("does not retry a second consecutive timeout", async () => {
+	it("does not retry a second consecutive timeout after buffered function-call starts", async () => {
 		setAgentDir(trackedTempDir("@pi-codex-trunc-").path());
 		const timeout = sse([
 			{
@@ -279,7 +278,6 @@ describe("openai-codex: truncated tool-call detection", () => {
 				output_index: 0,
 				item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" },
 			},
-			{ type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta: '{"path":"' },
 			{
 				type: "error",
 				code: "request_timeout",

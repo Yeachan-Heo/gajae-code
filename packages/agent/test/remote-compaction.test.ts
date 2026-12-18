@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	buildOpenAiNativeHistory,
+	type OpenAiRemoteCompactionResponse,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 } from "@gajae-code/agent-core/compaction/openai";
@@ -351,6 +352,29 @@ describe("remote compaction endpoint", () => {
 		}
 	});
 
+	test("forwards the requested summary output cap and omits it when absent", async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		using _hook = hookFetch(async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			return Response.json({ summary: "ok" });
+		});
+
+		await requestRemoteCompaction("https://compact.example.com/summarize", {
+			systemPrompt: "system",
+			prompt: "prompt",
+			maxTokens: 512,
+		});
+		await requestRemoteCompaction("https://compact.example.com/summarize", {
+			systemPrompt: "system",
+			prompt: "prompt",
+		});
+
+		expect(bodies).toEqual([
+			{ systemPrompt: "system", prompt: "prompt", maxTokens: 512 },
+			{ systemPrompt: "system", prompt: "prompt" },
+		]);
+	});
+
 	test("keeps OAuth OpenAI compaction on the default API base URL when OPENAI_BASE_URL is set", async () => {
 		const restore = setEnvForTest("OPENAI_BASE_URL", "https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
@@ -440,12 +464,31 @@ describe("remote compaction invalid_prompt termination (issue #2282)", () => {
 	});
 });
 
+function codexCompactionStream(events: Array<Record<string, unknown>>, keepOpen = false): Response {
+	const payload = new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(payload);
+			if (!keepOpen) controller.close();
+		},
+	});
+	return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
+const CODEX_COMPACTION_EVENTS = [
+	{ type: "response.created", response: { id: "resp_1" } },
+	{ type: "response.output_item.done", item: { type: "compaction", id: "cmp_1", encrypted_content: "opaque" } },
+	{ type: "response.completed", response: { id: "resp_1" } },
+];
+
 describe("remote compaction base instructions placement", () => {
 	async function captureCompactionBody(provider: "openai" | "openai-codex"): Promise<Record<string, unknown>> {
 		let body: Record<string, unknown> | undefined;
 		using _hook = hookFetch(async (_input, init) => {
 			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-			return Response.json({ output: [{ type: "compaction_summary", summary: "compact" }] });
+			return provider === "openai-codex"
+				? codexCompactionStream(CODEX_COMPACTION_EVENTS)
+				: Response.json({ output: [{ type: "compaction_summary", summary: "compact" }] });
 		});
 		await requestOpenAiRemoteCompaction(
 			makeOpenAiModel({ provider }),
@@ -475,4 +518,192 @@ describe("remote compaction base instructions placement", () => {
 		const input = body.input as Array<Record<string, unknown>>;
 		expect(input.some(item => item.role === "developer")).toBe(false);
 	});
+});
+
+// The ChatGPT Codex backend answers `/codex/responses/compact` with 404; it compacts inline when a
+// streamed `/codex/responses` request ends with a `compaction_trigger` item (codex-rs remote v2).
+describe("Codex inline remote compaction", () => {
+	const userMessage = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+	const assistantMessage = (text: string) => ({
+		type: "message",
+		role: "assistant",
+		content: [{ type: "output_text", text }],
+	});
+
+	async function compactOnCodex(
+		input: Array<Record<string, unknown>>,
+		events: Array<Record<string, unknown>> = CODEX_COMPACTION_EVENTS,
+		keepOpen = false,
+	): Promise<{
+		url: string | undefined;
+		body: Record<string, unknown> | undefined;
+		result: OpenAiRemoteCompactionResponse;
+	}> {
+		let url: string | undefined;
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (request, init) => {
+			url = String(request instanceof Request ? request.url : request);
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(events, keepOpen);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", input, "Base instructions.");
+		return { url, body, result };
+	}
+
+	test("streams the history to /codex/responses with a trailing compaction_trigger", async () => {
+		const { url, body } = await compactOnCodex([userMessage("hi")]);
+		expect(url).toBe("https://api.openai.com/v1/codex/responses");
+		expect(body?.stream).toBe(true);
+		expect(body?.store).toBe(false);
+		const input = body?.input as Array<Record<string, unknown>>;
+		expect(input.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(input.filter(item => item.type === "compaction_trigger")).toHaveLength(1);
+	});
+
+	test("keeps the returned compaction after the user's messages, dropping the rest", async () => {
+		const { result } = await compactOnCodex([
+			userMessage("first ask"),
+			assistantMessage("first answer"),
+			{ type: "function_call", call_id: "c1", name: "read", arguments: "{}" },
+			{ type: "function_call_output", call_id: "c1", output: "file" },
+			userMessage("second ask"),
+		]);
+		expect(result.compactionItem).toMatchObject({ type: "compaction", encrypted_content: "opaque" });
+		expect(result.replacementHistory).toEqual([
+			userMessage("first ask"),
+			userMessage("second ask"),
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+	});
+
+	test("keeps only the newest user messages that fit the retained budget", async () => {
+		const large = "x".repeat(200_000);
+		const { result } = await compactOnCodex([userMessage(`old ${large}`), userMessage(`new ${large}`)]);
+		const kept = result.replacementHistory.filter(item => item.type === "message");
+		expect(kept).toHaveLength(1);
+		expect(JSON.stringify(kept[0])).toContain("new ");
+	});
+
+	test("fails when the stream has no compaction item, so local summarization runs", async () => {
+		let failure: unknown;
+		try {
+			await compactOnCodex(
+				[userMessage("hi")],
+				[
+					{ type: "response.output_item.done", item: assistantMessage("no checkpoint") },
+					{ type: "response.completed", response: {} },
+				],
+			);
+		} catch (error) {
+			failure = error;
+		}
+		expect(String(failure)).toContain("missing compaction item");
+	});
+
+	test("fails on a stream that ends before response.completed", async () => {
+		let failure: unknown;
+		try {
+			await compactOnCodex([userMessage("hi")], [CODEX_COMPACTION_EVENTS[1]]);
+		} catch (error) {
+			failure = error;
+		}
+		expect(String(failure)).toContain("ended before response.completed");
+	});
+
+	test("surfaces a response.failed event", async () => {
+		let failure: unknown;
+		try {
+			await compactOnCodex(
+				[userMessage("hi")],
+				[{ type: "response.failed", response: { error: { code: "server_error", message: "boom" } } }],
+			);
+		} catch (error) {
+			failure = error;
+		}
+		expect(String(failure)).toContain("server_error: boom");
+	});
+
+	test("accepts response.done as the terminal success event", async () => {
+		const { result } = await compactOnCodex(
+			[userMessage("hi")],
+			[CODEX_COMPACTION_EVENTS[1], { type: "response.done", response: { id: "resp_1", status: "completed" } }],
+		);
+		expect(result.compactionItem).toMatchObject({ type: "compaction", encrypted_content: "opaque" });
+	});
+
+	test("returns at the terminal event even when the body stays open", async () => {
+		const pending = compactOnCodex([userMessage("hi")], CODEX_COMPACTION_EVENTS, true);
+		const outcome = await Promise.race([
+			pending.then(({ result }) => result.compactionItem?.type),
+			Bun.sleep(1_000).then(() => "still waiting"),
+		]);
+		expect(outcome).toBe("compaction");
+	});
+
+	async function failureOf(promise: Promise<unknown>): Promise<unknown> {
+		try {
+			await promise;
+		} catch (error) {
+			return error;
+		}
+		return undefined;
+	}
+
+	test("fails a stream that never sends its first event, so local summarization runs", async () => {
+		const restoreIdle = setEnvForTest("GJC_OPENAI_STREAM_IDLE_TIMEOUT_MS", "50");
+		const restoreFirst = setEnvForTest("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "50");
+		try {
+			const failure = await failureOf(compactOnCodex([userMessage("hi")], [], true));
+			expect(String(failure)).toContain("timed out while waiting for the first event");
+		} finally {
+			restoreFirst();
+			restoreIdle();
+		}
+	});
+
+	test("fails a stream that stalls between events", async () => {
+		const restoreIdle = setEnvForTest("GJC_OPENAI_STREAM_IDLE_TIMEOUT_MS", "50");
+		const restoreFirst = setEnvForTest("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "50");
+		try {
+			const failure = await failureOf(compactOnCodex([userMessage("hi")], [CODEX_COMPACTION_EVENTS[0]], true));
+			expect(String(failure)).toContain("stalled while waiting for the next event");
+		} finally {
+			restoreFirst();
+			restoreIdle();
+		}
+	});
+
+	test("reports a cancellation after the headers as the abort, not a failure", async () => {
+		const controller = new AbortController();
+		using _hook = hookFetch(async () => {
+			setTimeout(() => controller.abort(new DOMException("Compaction cancelled", "AbortError")), 20);
+			return codexCompactionStream([CODEX_COMPACTION_EVENTS[0]], true);
+		});
+		const failure = await failureOf(
+			requestOpenAiRemoteCompaction(
+				CODEX_MODEL,
+				"test-key",
+				[userMessage("hi")],
+				"Base instructions.",
+				controller.signal,
+			),
+		);
+		expect((failure as Error).name).toBe("AbortError");
+		expect((failure as Error).message).toBe("Compaction cancelled");
+	});
+
+	for (const status of ["failed", "cancelled", "incomplete"]) {
+		test(`rejects a checkpoint whose terminal event reports status ${status}`, async () => {
+			let failure: unknown;
+			try {
+				await compactOnCodex(
+					[userMessage("hi")],
+					[CODEX_COMPACTION_EVENTS[1], { type: "response.completed", response: { id: "resp_1", status } }],
+				);
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain(`Remote compaction failed (${status}`);
+		});
+	}
 });

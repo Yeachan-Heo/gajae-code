@@ -271,6 +271,55 @@ describe("native gjc state runtime", () => {
 		const replaced = JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"));
 		expect(replaced.active).toBe(false);
 		expect(Object.hasOwn(replaced, "keep_me")).toBe(false);
+		expect(replaced.interview_generation).toBe(1);
+
+		const second = await runNativeStateCommand(
+			[
+				"write",
+				"--input",
+				JSON.stringify({ active: false, interview_generation: 99 }),
+				"--mode",
+				"deep-interview",
+				"--replace",
+			],
+			root,
+		);
+		expect(second.status).toBe(0);
+		const replacedAgain = JSON.parse(
+			await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"),
+		);
+		expect(replacedAgain.interview_generation).toBe(2);
+	});
+
+	it("incremental write cannot alter the runtime-owned interview generation", async () => {
+		const root = await tempDir();
+		await runNativeStateCommand(
+			[
+				"write",
+				"--input",
+				JSON.stringify({ active: true, interview_generation: 7 }),
+				"--mode",
+				"deep-interview",
+				"--replace",
+			],
+			root,
+		);
+
+		const result = await runNativeStateCommand(
+			[
+				"write",
+				"--input",
+				JSON.stringify({ interview_generation: 99, current_phase: "interviewing" }),
+				"--mode",
+				"deep-interview",
+			],
+			root,
+		);
+
+		expect(result.status).toBe(0);
+		const written = JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"));
+		expect(written.interview_generation).toBe(1);
+		expect(written.current_phase).toBe("interviewing");
 	});
 
 	it("--input @file reads JSON payloads from disk", async () => {
