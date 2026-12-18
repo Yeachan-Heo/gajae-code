@@ -318,6 +318,7 @@ import {
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
 	type ScopedModelSelection,
@@ -31740,45 +31741,66 @@ export class AgentSession {
 		// for unpinned sessions.
 		addCandidate(currentModel);
 		for (const role of MODEL_ROLE_IDS) {
-			addCandidate(this.#resolveCompactionRoleModel(role, availableModels, currentModel));
+			for (const model of this.#resolveCompactionRoleModels(role, availableModels, currentModel)) {
+				addCandidate(model);
+			}
 		}
 
 		return candidates;
 	}
 	/**
-	 * A role's compaction candidate. While a profile activated for this session owns the default
-	 * chain, "default" means that profile's default, never the global `modelRoles.default` the
-	 * session did not select (#8215).
+	 * A role's compaction candidates in configured order. While a profile activated for this
+	 * session owns the default chain, "default" means that profile's default, never the global
+	 * `modelRoles.default` the session did not select (#8215). Every eligible selector is a
+	 * candidate so a refusal on the active/head model still walks the rest of the chain (#8215).
 	 */
-	#resolveCompactionRoleModel(role: string, availableModels: Model[], currentModel: Model | undefined) {
-		if (role === "default") {
-			const chain = this.getConfiguredModelChainState("default");
-			if (chain?.origin === "profile-activation") {
-				return chain.entries.length === 0
-					? undefined
-					: resolveModelRoleValue(chain.entries, availableModels, {
-							settings: this.settings,
-							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
-							modelRegistry: this.#modelRegistry,
-							credentialSessionId: this.credentialSessionId,
-							// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
-							// resolves to the same model here as everywhere else.
-							...(this.#persistedModelProfileAliasIntent(role) ?? {}),
-						}).model;
-			}
+	#resolveCompactionRoleModels(role: string, availableModels: Model[], currentModel: Model | undefined): Model[] {
+		const profileChain = role === "default" ? this.getConfiguredModelChainState("default") : undefined;
+		let roleModelValue: ModelSelectorValue | undefined;
+		let aliasIntent: { aliasIntent: "preset-equivalent" } | undefined;
+		if (profileChain?.origin === "profile-activation") {
+			roleModelValue = profileChain.entries;
+			// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
+			// resolves to the same model here as everywhere else.
+			aliasIntent = this.#persistedModelProfileAliasIntent(role);
+		} else {
+			const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
+			roleModelValue =
+				target?.settingsPath === "task.agentModelOverrides"
+					? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+					: role === "default"
+						? (this.settings.getModelRole("default") ??
+							(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
+						: this.settings.getModelRole(role);
+			aliasIntent = this.hasSessionAgentModelOverride(role)
+				? undefined
+				: this.#persistedModelProfileAliasIntent(role);
 		}
-		return this.#resolveRoleModelFull(role, availableModels, currentModel).model;
+		if (!roleModelValue) return [];
+		const patterns = resolveConfiguredModelPatterns(roleModelValue, this.settings);
+		if (patterns.length === 0) return [];
+		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
+		const models: Model[] = [];
+		for (const pattern of patterns) {
+			const resolved = resolveModelRoleValue(pattern, availableModels, {
+				matchPreferences,
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...aliasIntent,
+			});
+			if (!resolved.model) continue;
+			if (role !== "image" && isImageOnlyModel(resolved.model)) continue;
+			models.push(resolved.model);
+		}
+		return models;
 	}
 	#compactionCandidateSource(candidate: Model): string {
 		const currentModel = this.model;
 		if (currentModel && modelsAreEqual(candidate, currentModel)) return "active session model";
+		const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
 		for (const role of MODEL_ROLE_IDS) {
-			const roleModel = this.#resolveCompactionRoleModel(
-				role,
-				this.#modelRegistry.getAvailable(this.credentialSessionId),
-				currentModel,
-			);
-			if (roleModel && modelsAreEqual(candidate, roleModel)) return `modelRoles.${role}`;
+			const roleModels = this.#resolveCompactionRoleModels(role, availableModels, currentModel);
+			if (roleModels.some(roleModel => modelsAreEqual(candidate, roleModel))) return `modelRoles.${role}`;
 		}
 		return "configured compaction fallback";
 	}
@@ -31920,19 +31942,23 @@ export class AgentSession {
 		previousFailure: unknown,
 		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
 		previousCredentials: readonly string[] = [],
+		signal?: AbortSignal,
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
 		| { apiKey: undefined; authError: Error }
 	> {
 		const authStorage = this.#modelRegistry.authStorage;
 		const resolveCurrentSelection = () =>
-			this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId);
+			this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, { signal });
+		signal?.throwIfAborted();
 		let resolved = await resolveCurrentSelection();
+		signal?.throwIfAborted();
 		if (this.#hasManagedFallbackCredentialPin(candidate.provider)) {
 			// A selector can be installed while the initial resolver is awaiting token
 			// refresh. Resolve again without an explicit peer selector so the new pin
 			// owns the credential used for this compaction.
 			resolved = await resolveCurrentSelection();
+			signal?.throwIfAborted();
 		}
 		if (
 			resolved.credentialRowId !== undefined &&
@@ -31956,6 +31982,7 @@ export class AgentSession {
 							this.credentialSessionId,
 							{
 								credentialSelector: { kind: "id", value: String(credential.id) },
+								signal,
 							},
 						);
 					} catch (error) {
@@ -31970,6 +31997,7 @@ export class AgentSession {
 						});
 						continue;
 					}
+					signal?.throwIfAborted();
 					if (this.#hasManagedFallbackCredentialPin(candidate.provider)) {
 						// The explicit selector above would override a session pin installed
 						// during resolution. Discard that result and honor the current pin.
@@ -31999,6 +32027,7 @@ export class AgentSession {
 		}
 		const apiKey = resolved.apiKey;
 		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
+		signal?.throwIfAborted();
 		if (previousCandidate) {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
@@ -32105,11 +32134,13 @@ export class AgentSession {
 		const attemptedCredentials: string[] = [];
 
 		for (const candidate of candidates) {
+			signal.throwIfAborted();
 			const { apiKey, authError } = await this.#resolveCompactionCandidate(
 				candidate,
 				previousCandidate,
 				previousFailure,
 				attemptedCredentials,
+				signal,
 			).catch((error: unknown) => {
 				// A lost hard pin rejects lookup rather than returning a missing key.
 				// Skip this candidate without trying another credential for it.
@@ -32127,6 +32158,7 @@ export class AgentSession {
 				}
 				throw error;
 			});
+			signal.throwIfAborted();
 			if (apiKey === undefined) {
 				previousCandidate = candidate;
 				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
@@ -32154,6 +32186,7 @@ export class AgentSession {
 					// the surfaced failure when the chain is exhausted (issue #8204).
 					previousCandidate = candidate;
 					previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, error);
+					signal.throwIfAborted();
 					continue;
 				}
 				if (!this.#isCompactionAuthFailure(error)) {
@@ -32168,7 +32201,13 @@ export class AgentSession {
 			}
 		}
 
-		throw previousFailure instanceof Error ? previousFailure : this.#buildCompactionAuthError();
+		const finalFailure = previousFailure instanceof Error ? previousFailure : this.#buildCompactionAuthError();
+		if (finalFailure instanceof SummarizationRefusedError) {
+			// Provider-supplied refusal text may echo an attempted credential (including another
+			// candidate's key); withhold every attempted key before surfacing the aggregate.
+			finalFailure.message = sanitizeCompactionCandidateFailureMessage(finalFailure.message, attemptedCredentials);
+		}
+		throw finalFailure;
 	}
 
 	async #prepareCompactionFromHooks(
@@ -32685,6 +32724,7 @@ export class AgentSession {
 						previousFailure,
 						// Every previousFailure assignment in this loop records the same failure here.
 						candidateFailures.at(-1)?.credentials,
+						autoCompactionSignal,
 					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;

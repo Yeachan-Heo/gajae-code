@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import { CompactionCancelledError } from "@gajae-code/agent-core/compaction";
 import type { AssistantMessage, Model, Usage } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai";
@@ -89,7 +90,7 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 			session.sessionManager.appendMessage(assistant);
 		}
 
-		return { currentModel, fallbackModel };
+		return { currentModel, fallbackModel, settings };
 	}
 
 	function makeUsage(): Usage {
@@ -161,6 +162,27 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		expect(substitution?.message).toContain("Refusal (reasoning_extraction)");
 	});
 
+	it("falls back through the ordered default-role chain when the active model refuses", async () => {
+		const { currentModel, fallbackModel, settings } = await createSession();
+		settings.setModelRole("default", [
+			`${currentModel.provider}/${currentModel.id}`,
+			`${fallbackModel.provider}/${fallbackModel.id}`,
+		]);
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model) as never;
+			}
+			return summaryResponse(model, "ordered chain fallback summary") as never;
+		});
+
+		const result = await session.compact();
+
+		expect(result.summary).toContain("ordered chain fallback summary");
+		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+		expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(1);
+		expect(providers.filter(provider => provider === fallbackModel.provider).length).toBeGreaterThan(0);
+	});
+
 	it("redacts the refused candidate's attempted key from the substitution notice", async () => {
 		const { currentModel } = await createSession();
 		const echoedKey = "ABCD-EFGH-IJKL-MNOP";
@@ -223,6 +245,71 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		expect(message.startsWith(`Summarization failed: ${firstRefusal}`)).toBe(true);
 		expect(message).toContain(`Fallback candidate ${fallbackModel.provider}/${fallbackModel.id} also refused: `);
 		expect(message).toContain(laterRefusal);
+	});
+
+	it("redacts attempted credentials from every refusal in the exhausted-chain error", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		const firstKey = "ABCD-EFGH-IJKL-MNOP";
+		const laterKey = "QRST-UVWX-YZ12-3456";
+		authStorage.setRuntimeApiKey(currentModel.provider, firstKey);
+		authStorage.setRuntimeApiKey(fallbackModel.provider, laterKey);
+
+		vi.spyOn(ai, "completeSimple").mockImplementation(
+			async model =>
+				refusalResponse(
+					model,
+					model.provider === currentModel.provider
+						? "Refusal (reasoning_extraction): first candidate refused."
+						: `Refusal (cyber): blocked ${firstKey} and ${laterKey}`,
+				) as never,
+		);
+
+		const error = await session.compact().catch(err => err);
+
+		expect(error).toBeInstanceOf(Error);
+		expect(error.name).toBe("SummarizationRefusedError");
+		const message = (error as Error).message;
+		expect(message).toContain("Refusal (reasoning_extraction)");
+		expect(message).toContain(`Fallback candidate ${fallbackModel.provider}/${fallbackModel.id} also refused:`);
+		expect(message).not.toContain(firstKey);
+		expect(message).not.toContain(laterKey);
+	});
+
+	it("propagates the compaction signal into fallback credential resolution and cancels promptly", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		const lookupStarted = Promise.withResolvers<AbortSignal | undefined>();
+		const originalGetApiKey = modelRegistry.getApiKeyWithCredentialRowId.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getApiKeyWithCredentialRowId").mockImplementation(async (model, sessionId, options) => {
+			if (model.provider !== fallbackModel.provider) return originalGetApiKey(model, sessionId, options);
+			lookupStarted.resolve(options?.signal);
+			const { promise, reject } = Promise.withResolvers<{
+				apiKey: string | undefined;
+				credentialRowId: number | undefined;
+			}>();
+			const abort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+			if (options?.signal?.aborted) {
+				abort();
+			} else {
+				options?.signal?.addEventListener("abort", abort, { once: true });
+			}
+			return promise;
+		});
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model) as never;
+			}
+			throw new Error("cancelled compaction must not call the fallback provider");
+		});
+
+		const compaction = session.compact();
+		const lookupSignal = await lookupStarted.promise;
+		expect(lookupSignal).toBeDefined();
+		expect(lookupSignal?.aborted).toBe(false);
+		session.abortCompaction();
+		const error = await compaction.catch(err => err);
+
+		expect(error).toBeInstanceOf(CompactionCancelledError);
+		expect(completeSpy.mock.calls.map(call => (call[0] as Model).provider)).toEqual([currentModel.provider]);
 	});
 
 	it("waits for the refused candidate's concurrent split-turn summary before trying the next candidate", async () => {
