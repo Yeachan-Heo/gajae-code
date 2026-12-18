@@ -73,7 +73,8 @@ export type GcStore =
 	| "local_roots"
 	| "shell_snapshots"
 	| "sdk_snapshots"
-	| "python_runners";
+	| "python_runners"
+	| "legacy_pi_mirrors";
 
 export const GC_STORES: readonly GcStore[] = [
 	"harness_leases",
@@ -84,6 +85,7 @@ export const GC_STORES: readonly GcStore[] = [
 	"shell_snapshots",
 	"sdk_snapshots",
 	"python_runners",
+	"legacy_pi_mirrors",
 ] as const;
 
 /** Why a probed pid is kept instead of treated as dead. */
@@ -774,6 +776,7 @@ export async function defaultGcAdapters(): Promise<GcStoreAdapter[]> {
 		createOwnedTempRootGcAdapter("shell_snapshots"),
 		createOwnedTempRootGcAdapter("sdk_snapshots"),
 		createOwnedTempRootGcAdapter("python_runners"),
+		createOwnedTempRootGcAdapter("legacy_pi_mirrors"),
 	];
 }
 
