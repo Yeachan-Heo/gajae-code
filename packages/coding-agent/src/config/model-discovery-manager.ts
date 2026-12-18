@@ -56,6 +56,8 @@ export interface ProviderDiscoveryCallbacks<TProvider extends DiscoveryProvider>
 	 * fresh cache instead of treating the ids as provenance-less and re-fetching.
 	 */
 	cacheDynamicModelProvenance?: string;
+	/** Use only the verified snapshot offline, even if another writer replaces it during authentication. */
+	strictOfflineProvenance?: boolean;
 }
 
 /** Owns configured discovery inputs, status, cache lifecycle, and refresh generations. */
@@ -219,7 +221,19 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 				}
 			},
 		});
-		const result = await manager.refresh(strategy);
+		// The general-purpose manager intentionally serves unbound rows offline.
+		// A wire-filtered catalog cannot re-evaluate a replacement row after auth.
+		const result =
+			strategy === "offline" && callbacks.strictOfflineProvenance
+				? {
+						models: cachedModels,
+						fetched: false,
+						stale: eligibleCache !== null,
+						cacheFresh: eligibleCache?.fresh ?? false,
+						cacheAuthoritative: eligibleCache?.authoritative ?? false,
+						dynamicModelIds: eligibleCache?.dynamicModelIds,
+					}
+				: await manager.refresh(strategy);
 		if (
 			!this.isCurrent(token) ||
 			(callbacks.getEvidenceGeneration !== undefined && callbacks.getEvidenceGeneration(provider) !== authGeneration)

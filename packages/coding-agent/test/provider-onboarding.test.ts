@@ -740,6 +740,124 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("hopscotch-labs")?.id).toBe("hopscotch");
 	});
 
+	it("rejects cached mixed rows from a generic models list when switching to Kunavo offline", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "my-gateway";
+		await addApiCompatibleProvider({ preset: "kunavo", providerId: provider, modelsPath });
+		const original = await Bun.file(modelsPath).text();
+		const generic = YAML.parse(original) as { providers: Record<string, { discovery: unknown }> };
+		generic.providers[provider]!.discovery = { type: "openai-models-list" };
+		await Bun.write(modelsPath, JSON.stringify(generic));
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		let requests = 0;
+		using _hook = hookFetch(() => {
+			requests++;
+			return Response.json({ data: [{ id: "video", kunavo: { endpoint: "video" } }] });
+		});
+		const open = () => new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const before = open();
+			try {
+				await before.refreshProvider(provider, "online");
+				expect(before.find(provider, "video")).toBeDefined();
+			} finally {
+				await before.dispose();
+			}
+			await Bun.write(modelsPath, original);
+			const after = open();
+			try {
+				await after.refreshProvider(provider, "offline");
+				expect(after.find(provider, "video")).toBeUndefined();
+				expect(requests).toBe(1);
+			} finally {
+				await after.dispose();
+			}
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("saves Kunavo chat discovery with an environment reference and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "kunavo", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+		expect(result.providerId).toBe("kunavo");
+		expect(result.presetName).toBe("Kunavo");
+		expect(result.modelIds).toEqual([]);
+		expect(parsed.providers?.kunavo).toEqual({
+			baseUrl: "https://api.kunavo.com/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "KUNAVO_API_KEY",
+			discovery: { type: "openai-models-list", catalogFormat: "kunavo" },
+			compat: { supportsStore: false, supportsDeveloperRole: false, maxTokensField: "max_tokens" },
+		});
+	});
+
+	it.each(["kunavo", "my-gateway"])("only publishes Kunavo chat rows under %s", async providerId => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "kunavo", providerId, modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(providerId, "test-key");
+		const chat = {
+			id: "claude-sonnet-4-6",
+			owned_by: "anthropic",
+			context_length: 200000,
+			kunavo: { endpoint: "chat", max_output_tokens: 64000, capabilities: ["vision", "streaming"] },
+		};
+		const media = { id: "video", kunavo: { endpoint: "video" } };
+		let data: unknown[] = [
+			chat,
+			{ id: "gpt-6-2-sol", kunavo: { endpoint: "chat", capabilities: ["thinking"] } },
+			media,
+			{ id: "missing-metadata", output_modalities: ["text"] },
+			{ id: "wrong-type", kunavo: "chat" },
+			{ id: "audio", kunavo: { endpoint: "audio_music" } },
+			{ id: "unsafe\nrow", kunavo: { endpoint: "chat" } },
+		];
+		using _hook = hookFetch(input => {
+			if (String(input) !== "https://api.kunavo.com/v1/models") throw new Error("Unexpected URL");
+			return Response.json({ object: "list", data });
+		});
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const ids = () =>
+				registry
+					.getAll()
+					.filter(model => model.provider === providerId)
+					.map(model => model.id)
+					.sort();
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([chat.id, "gpt-6-2-sol"]);
+			expect(registry.find(providerId, chat.id)).toMatchObject({
+				api: "openai-completions",
+				contextWindow: 200000,
+				maxTokens: 64000,
+			});
+			expect(registry.find(providerId, chat.id)).toMatchObject({ input: ["text", "image"], reasoning: false });
+			expect(registry.find(providerId, "gpt-6-2-sol")).toMatchObject({
+				api: "openai-completions",
+				input: ["text"],
+				reasoning: true,
+				compat: { supportsReasoningEffort: false },
+			});
+			data = [chat, media];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([chat.id]);
+			data = [media];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([]);
+			expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({ status: "empty", stale: false });
+			data = [{ id: "missing-metadata" }];
+			await registry.refreshProvider(providerId, "online");
+			expect(registry.getProviderDiscoveryState(providerId)?.error).toContain("kunavo.endpoint");
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("adds LLMTR with automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "llmtr", modelsPath });
