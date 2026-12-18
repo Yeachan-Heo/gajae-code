@@ -191,6 +191,7 @@ async function fakeIndexBroker(
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
 		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		...(options.hostSessionStorageModule ? { hostSessionStorageModule: options.hostSessionStorageModule } : {}),
 		ownerId: "test-owner",
 		pid: process.pid,
