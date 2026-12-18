@@ -328,11 +328,12 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 243 lets a session host learn when its notification runtime is ready.
  * Generation 244 keeps headless notification asks on durable workflow gates when
  * the interactive source bridges them.
- * Generation 245 fences notification-adapter controls while local opt-out consent
+ * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 246 fences notification-adapter controls while local opt-out consent
  * is revoked and retires opt-out-blind daemons before replacement.
- * Generation 246 keeps router delivery fenced across same-ID transcript switches.
+ * Generation 247 keeps router delivery fenced across same-ID transcript switches.
  */
-export const DAEMON_GENERATION = 246;
+export const DAEMON_GENERATION = 247;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

@@ -3483,6 +3483,10 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 			daemonPaths(input.settings.getAgentDir()).dir,
 			"telegram-daemon.reload-attempt.json",
 		);
+		const reloadCompletionPath = path.join(
+			daemonPaths(input.settings.getAgentDir()).dir,
+			"telegram-daemon.reload-attempt.completed.json",
+		);
 		await ensureDir(fsImpl, daemonPaths(input.settings.getAgentDir()).dir);
 		const reloadWaitStepMs = Math.max(deps.waitStepMs ?? 100, 1);
 		const reloadFreshnessWaitMs = Math.max(deps.readinessTimeoutMs ?? RELOAD_FRESHNESS_WAIT_MS, reloadWaitStepMs);
@@ -3490,14 +3494,77 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 		const reloadResult = await withFileLock(
 			reloadAttemptPath,
 			async () => {
-				const currentState = await readDaemonState(input.settings, fsImpl);
+				const currentSnapshot = await readOwnerFreshnessSnapshot({ settings: input.settings, fs: fsImpl });
+				const currentState = currentSnapshot.state;
+				const reloadNow = now();
+				// A manual restart can publish a compatible replacement after acquisition
+				// requested reload but before this lock capture. Recheck under the lock so
+				// the fresh owner is attached to instead of bound as a predecessor.
+				if (
+					isCurrentCompatibleOwner({
+						state: currentState,
+						now: reloadNow,
+						tokenFingerprint: fp,
+						chatId: cfg.chatId,
+						pidAlive,
+						pidIncarnation,
+						effectiveHeartbeatAt: currentSnapshot.effectiveHeartbeatAt,
+					})
+				)
+					return "attached" as const;
 				const previousAttempt = await readJson<{
+					attemptId?: string;
 					lastReloadAt?: number;
 					ownerId?: string;
 					targetGeneration?: number;
+					requesterPid?: number;
+					requesterIncarnation?: string;
 				}>(fsImpl, reloadAttemptPath).catch(() => undefined);
-				const reloadNow = now();
+				const previousCompletion = await readJson<{ attemptId?: string }>(fsImpl, reloadCompletionPath).catch(
+					() => undefined,
+				);
+				const completionRecorded =
+					typeof previousAttempt?.attemptId === "string" &&
+					previousAttempt.attemptId.length > 0 &&
+					previousCompletion?.attemptId === previousAttempt.attemptId;
+				const previousRequesterPid = previousAttempt?.requesterPid;
+				let requesterAbandoned = false;
+				if (
+					!completionRecorded &&
+					typeof previousRequesterPid === "number" &&
+					Number.isSafeInteger(previousRequesterPid) &&
+					previousRequesterPid > 0
+				) {
+					if (!pidAlive(previousRequesterPid)) {
+						requesterAbandoned = true;
+					} else {
+						const storedIncarnation = previousAttempt?.requesterIncarnation;
+						const currentIncarnation = pidIncarnation(previousRequesterPid);
+						if (
+							isProcessIncarnation(storedIncarnation) &&
+							isProcessIncarnation(currentIncarnation) &&
+							currentIncarnation !== storedIncarnation
+						)
+							requesterAbandoned = true;
+					}
+				}
+				const predecessorUnchanged =
+					currentState !== undefined &&
+					currentState.ownerId === previousAttempt?.ownerId &&
+					pidAlive(currentState.pid) &&
+					(currentState.ownershipPhase === "ready" ||
+						(spawned.legacyReloadRequired === true && isGeneration3ReleaseDaemonState(currentState)));
+				const abandoned = requesterAbandoned && predecessorUnchanged;
+				const predecessor =
+					currentState &&
+					Number.isSafeInteger(currentState.pid) &&
+					currentState.pid > 0 &&
+					typeof currentState.ownerId === "string" &&
+					currentState.ownerId.length > 0
+						? { ownerId: currentState.ownerId, pid: currentState.pid }
+						: undefined;
 				const cooldownApplies =
+					!abandoned &&
 					previousAttempt?.targetGeneration === DAEMON_GENERATION &&
 					typeof previousAttempt.lastReloadAt === "number" &&
 					Number.isFinite(previousAttempt.lastReloadAt) &&
@@ -3536,14 +3603,47 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					// convergence; the next ensure after cooldown expiry retries the reload.
 					return "blocked_identity" as const;
 				}
-				await writeJsonAtomic(fsImpl, reloadAttemptPath, {
+				const attempt = {
+					attemptId: crypto.randomUUID(),
 					lastReloadAt: reloadNow,
 					ownerId: currentState?.ownerId ?? "",
 					targetGeneration: DAEMON_GENERATION,
+				};
+				// Only an interrupted controller leaves a requester PID/incarnation. A
+				// completed failure must still throttle retries after the requesting
+				// session exits. The incarnation prevents a reused PID from looking live.
+				const requesterPid = deps.pid ?? process.pid;
+				const requesterIncarnation = pidIncarnation(requesterPid);
+				await writeJsonAtomic(fsImpl, reloadAttemptPath, {
+					...attempt,
+					requesterPid,
+					...(isProcessIncarnation(requesterIncarnation) ? { requesterIncarnation } : {}),
 				});
 				const controller = new TelegramDaemonController(input.settings, telegramControllerDeps(deps));
-				const upgrade = await controller.reloadForGenerationUpgrade({}, spawned.legacyReloadRequired === true);
-				return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
+				try {
+					const upgrade = await controller.reloadForGenerationUpgrade(
+						{},
+						spawned.legacyReloadRequired === true,
+						predecessor,
+					);
+					if (upgrade.outcome === "attached") return "attached" as const;
+					return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
+				} finally {
+					try {
+						await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt);
+					} catch (error) {
+						logger.warn(`notifications: reload completion write failed: ${sanitizeDiagnostic(String(error))}`);
+						// Leave the in-flight reservation intact: overwriting it directly can
+						// truncate away the attempt ID, which would make a valid completion
+						// marker unrecognizable and bypass the failed-reload cooldown. Record
+						// completion separately with the same attempt ID instead.
+						await writeJsonAtomic(fsImpl, reloadCompletionPath, attempt).catch(markerError => {
+							logger.warn(
+								`notifications: reload completion marker write failed: ${sanitizeDiagnostic(String(markerError))}`,
+							);
+						});
+					}
+				}
 			},
 			reloadReservationLockOptions({
 				freshnessWaitMs: reloadFreshnessWaitMs,

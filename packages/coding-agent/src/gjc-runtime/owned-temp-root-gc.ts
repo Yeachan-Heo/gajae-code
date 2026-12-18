@@ -35,6 +35,9 @@ const PID_ONLY_OFF_LINUX: ReadonlySet<OwnedTempRootKind> = new Set(["shell_snaps
 /** Bound the scan so a pathological temp directory cannot stall `gjc gc`. */
 const MAX_ENTRIES = 50_000;
 
+/** Pre-mirror-root fixed directory that held legacy pi extension copies (`<tmp>/gjc-legacy-pi-file`). */
+const LEGACY_PI_BASE_MIRROR_DIR = "gjc-legacy-pi-file";
+
 function ownedByCurrentUser(stat: Stats): boolean {
 	return typeof process.getuid !== "function" || stat.uid === process.getuid();
 }
@@ -120,6 +123,30 @@ async function classify(
 	};
 }
 
+/** Classify the fixed pre-upgrade mirror directory without following links or claiming foreign trees. */
+async function classifyLegacyPiBaseMirror(dir: string): Promise<Classified | null> {
+	let stat: Stats;
+	try {
+		stat = await fs.lstat(dir);
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw error;
+	}
+	if (!stat.isDirectory() || stat.isSymbolicLink()) {
+		return { status: "not_directory", stale: false, reason: "Not a real directory (symlink or file)" };
+	}
+	if (!ownedByCurrentUser(stat)) {
+		return { status: "foreign_owner", stale: false, reason: "Owned by another user" };
+	}
+	return {
+		status: "legacy_base",
+		stale: false,
+		pid_status: "none",
+		reason:
+			"Pre-mirror-root legacy extension mirror directory; report-only because an older process may still use it",
+	};
+}
+
 /** `platform` selects the temp-root precedence; it defaults to the host and is injectable for tests. */
 export function createOwnedTempRootGcAdapter(
 	kind: OwnedTempRootKind,
@@ -161,11 +188,53 @@ export function createOwnedTempRootGcAdapter(
 					result.errors.push({ store: kind, scope: dir, message: String(error) });
 				}
 			}
+			if (kind === "legacy_pi_mirrors") {
+				const legacyDir = path.join(root, LEGACY_PI_BASE_MIRROR_DIR);
+				try {
+					const classified = await classifyLegacyPiBaseMirror(legacyDir);
+					if (classified) {
+						records.push({
+							store: kind,
+							id: LEGACY_PI_BASE_MIRROR_DIR,
+							path: legacyDir,
+							...classified,
+							removable: classified.stale,
+							action: classified.stale ? "would_remove" : "none",
+						});
+					}
+				} catch (error) {
+					result.errors.push({ store: kind, scope: legacyDir, message: String(error) });
+				}
+			}
 			return result;
 		},
 		async prune(record: GcRecord, ctx: GcContext): Promise<GcPruneOutcome> {
 			const dir = record.path;
 			if (!dir) return { removed: false, error: "Missing temp root path" };
+
+			if (kind === "legacy_pi_mirrors" && record.id === LEGACY_PI_BASE_MIRROR_DIR) {
+				const legacyDir = path.join(resolveTempRoot(ctx.env, platform), LEGACY_PI_BASE_MIRROR_DIR);
+				let classified: Classified | null;
+				try {
+					classified = await classifyLegacyPiBaseMirror(legacyDir);
+				} catch (error) {
+					return { removed: false, error: String(error) };
+				}
+				if (!classified) return { removed: false, skipped: "Legacy mirror disappeared" };
+				if (!classified.stale) {
+					return {
+						removed: false,
+						skipped: "Legacy mirror is report-only; remove it manually after older processes exit",
+					};
+				}
+				try {
+					// lstat re-validated above; recursive rm unlinks symlink children without traversing them.
+					await fs.rm(legacyDir, { recursive: true, force: true });
+					return { removed: true };
+				} catch (error) {
+					return { removed: false, error: String(error) };
+				}
+			}
 
 			// Re-validate immediately before removing: the pid may have been reused,
 			// or the path replaced, between collect and prune.
