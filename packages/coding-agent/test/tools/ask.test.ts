@@ -6342,6 +6342,70 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 		});
 	});
 
+	it("rejects a delayed handoff answer after the mission generation changes", async () => {
+		const sessionId = "ask-autoresearch-stale-generation";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "origin-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["origin mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<string | undefined>();
+		const run = tool.execute(
+			"ask-autoresearch-stale-generation",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+							{ label: "stop", handoff_choice: { target: "stop" as const } },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({
+				select: async () => {
+					opened.resolve();
+					return await answer.promise;
+				},
+			}),
+		);
+		await opened.promise;
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Successor mission",
+			mode: "web",
+			slug: "successor-handoff-mission",
+		});
+		answer.resolve("ralplan");
+
+		await expect(run).rejects.toThrow("mission generation changed");
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.slug).toBe("successor-handoff-mission");
+		expect(state.mission?.handoffChoice).toBeUndefined();
+	});
+
 	it("validates complete handoff metadata and explicit answers", () => {
 		const validQuestion = {
 			id: "verdict-handoff",

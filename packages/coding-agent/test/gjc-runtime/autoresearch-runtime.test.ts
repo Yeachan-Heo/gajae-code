@@ -18,6 +18,8 @@ import {
 	autoresearchRunsStore,
 	autoresearchWrite,
 	getAutoresearchPaths,
+	readAutoresearchHandoffState,
+	recordAutoresearchHandoffChoice,
 	runNativeAutoresearchCommand,
 } from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import {
@@ -868,6 +870,52 @@ describe("autoresearch ledger", () => {
 		expect(successor.mission.slug).toBe("successor-mission");
 	});
 
+	it("rejects a handoff choice captured for a previous mission generation", async () => {
+		const root = await tempDir();
+		const first = await autoresearchWrite(baseMission(root));
+		await autoresearchWrite(baseMission(root, { slug: "successor-mission" }));
+
+		await expect(
+			recordAutoresearchHandoffChoice({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				expectedMissionId: first.mission.missionId!,
+				target: "ralplan",
+				executionBoundary: "plan-only",
+				selectedOption: "ralplan",
+			}),
+		).rejects.toThrow(/mission generation changed/);
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(state.mission?.slug).toBe("successor-mission");
+		expect(state.mission?.handoffChoice).toBeUndefined();
+	});
+
+	it("derives handoff conclusiveness only from the current mission generation", async () => {
+		const root = await tempDir();
+		const first = await autoresearchWrite(baseMission(root));
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["predecessor verdict"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		expect((await readAutoresearchHandoffState(root, TEST_SESSION_ID)).conclusive).toBe(true);
+
+		const successor = await autoresearchWrite(baseMission(root, { slug: "successor-mission" }));
+		const successorState = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(successorState.missionExists).toBe(true);
+		expect(successorState.missionId).toBe(successor.mission.missionId);
+		expect(successorState.missionId).not.toBe(first.mission.missionId);
+		expect(successorState.conclusive).toBe(false);
+
+		await autoresearchWrite(baseMission(root));
+		const recycledState = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(recycledState.missionId).not.toBe(first.mission.missionId);
+		expect(recycledState.conclusive).toBe(false);
+	});
+
 	it("does not retire a recycled slug from a previous mission generation", async () => {
 		const root = await tempDir();
 		await autoresearchWrite(baseMission(root));
@@ -996,6 +1044,114 @@ describe("autoresearch ledger", () => {
 		expect(store.runs).toEqual([]);
 		expect(store.config?.name).toBe("successor-mission");
 		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
+	});
+
+	it("recovers a base-era clear ledger intent before successor intake", async () => {
+		const root = await tempDir();
+		const initial = await autoresearchWrite(baseMission(root));
+		const oldStore = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		await oldStore.saveConfig(oldStore.config!);
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "base-old-run",
+			status: "keep",
+			description: "base old mission run",
+			metric: 7,
+			sessionId: TEST_SESSION_ID,
+		});
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.appendFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "base-clear-intent",
+				event: "mission_cleared",
+				timestamp: new Date(Date.parse(initial.mission.createdAt) + 1000).toISOString(),
+				slug: initial.mission.slug,
+			})}\n`,
+			"utf-8",
+		);
+		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
+		expect(await Bun.file(paths.missionPath).exists()).toBe(true);
+
+		const successor = await autoresearchWrite(baseMission(root, { slug: "successor-mission" }));
+		expect(successor.mission.slug).toBe("successor-mission");
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(state.mission?.slug).toBe("successor-mission");
+		expect(state.ledger.map(event => event.event)).toEqual(["mission_created"]);
+		expect(JSON.stringify(state.ledger)).not.toContain("base old mission run");
+		const store = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		expect(store.runs).toEqual([]);
+		expect(store.config?.name).toBe("successor-mission");
+		const retiredDirs = await fs.readdir(paths.retiredRoot);
+		expect(retiredDirs).toHaveLength(1);
+		expect(await Bun.file(path.join(paths.retiredRoot, retiredDirs[0]!, "mission.json")).exists()).toBe(true);
+	});
+
+	it("recovers a base-era clear ledger intent before run-store reads", async () => {
+		const root = await tempDir();
+		const initial = await autoresearchWrite(baseMission(root));
+		const oldStore = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		await oldStore.saveConfig(oldStore.config!);
+		await autoresearchLogRun({
+			cwd: root,
+			runId: "base-old-run",
+			status: "keep",
+			description: "base old mission run",
+			metric: 7,
+			sessionId: TEST_SESSION_ID,
+		});
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.appendFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "base-clear-intent",
+				event: "mission_cleared",
+				timestamp: new Date(Date.parse(initial.mission.createdAt) + 1000).toISOString(),
+				slug: initial.mission.slug,
+			})}\n`,
+			"utf-8",
+		);
+
+		const store = await autoresearchRunsStore(root, TEST_SESSION_ID);
+		expect(store.runs).toEqual([]);
+		expect(store.config).toBeNull();
+		expect(await Bun.file(paths.missionPath).exists()).toBe(false);
+		expect(await Bun.file(path.join(paths.dir, "runs.jsonl")).exists()).toBe(false);
+		const retiredDirs = await fs.readdir(paths.retiredRoot);
+		expect(retiredDirs).toHaveLength(1);
+		const retiredLedger = (await Bun.file(path.join(paths.retiredRoot, retiredDirs[0]!, "ledger.jsonl")).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { event: string });
+		expect(retiredLedger[retiredLedger.length - 1]?.event).toBe("mission_cleared");
+	});
+
+	it("writes the retirement marker before appending the mission_cleared ledger row", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const originalOpen = fs.open.bind(fs);
+		let markerExistedAtLedgerAppend = false;
+		const probe = vi.spyOn(fs, "open").mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+			if (String(args[0]) === paths.ledgerPath) {
+				markerExistedAtLedgerAppend = await Bun.file(path.join(paths.dir, ".retirement.json")).exists();
+				throw new Error("simulated ledger append failure after retirement intent");
+			}
+			return originalOpen(...args);
+		}) as typeof fs.open);
+		try {
+			await expect(autoresearchClear(root)).rejects.toThrow("simulated ledger append failure");
+		} finally {
+			probe.mockRestore();
+		}
+		expect(markerExistedAtLedgerAppend).toBe(true);
+		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(true);
+		expect(await Bun.file(paths.missionPath).exists()).toBe(true);
+
+		const recovered = await autoresearchClear(root);
+		expect(recovered.cleared).toBe(true);
+		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
+		expect(await Bun.file(paths.missionPath).exists()).toBe(false);
 	});
 
 	it("recovers an interrupted retirement for a slug beginning with two dots", async () => {

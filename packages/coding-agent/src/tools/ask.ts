@@ -37,7 +37,11 @@ import {
 	renderDeepInterviewAskQuestion,
 } from "../deep-interview/render-middleware";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { readAutoresearchHandoffState, recordAutoresearchHandoffChoice } from "../gjc-runtime/autoresearch-runtime";
+import {
+	type AutoresearchHandoffState,
+	readAutoresearchHandoffState,
+	recordAutoresearchHandoffChoice,
+} from "../gjc-runtime/autoresearch-runtime";
 import { appendOrMergeDeepInterviewRound, syncDeepInterviewRecorderHud } from "../gjc-runtime/deep-interview-recorder";
 import {
 	assertDeepInterviewCrystalCoversLiveTranscript,
@@ -1060,6 +1064,30 @@ async function readDeepInterviewGuardScope(
 	}
 }
 
+interface AutoresearchCanonicalHandoffChoice {
+	target: "ralplan" | "deep-interview" | "stop";
+	executionBoundary?: "plan-only" | "approval-required";
+}
+
+const AUTORESEARCH_HANDOFF_CANONICAL_CHOICES = new Map<string, AutoresearchCanonicalHandoffChoice>([
+	["ralplan", { target: "ralplan", executionBoundary: "plan-only" }],
+	["Implementation plan (approval required)", { target: "ralplan", executionBoundary: "approval-required" }],
+	["deep-interview", { target: "deep-interview" }],
+	["stop", { target: "stop" }],
+]);
+
+function autoresearchHandoffQuestionKind(q: {
+	options: ReadonlyArray<{ label: string; handoff_choice?: unknown }>;
+}): "marked" | "canonical" | undefined {
+	if (q.options.some(option => option.handoff_choice !== undefined)) return "marked";
+	if (
+		q.options.length === AUTORESEARCH_HANDOFF_CANONICAL_CHOICES.size &&
+		q.options.every(option => AUTORESEARCH_HANDOFF_CANONICAL_CHOICES.has(option.label))
+	)
+		return "canonical";
+	return undefined;
+}
+
 export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	readonly name = "ask";
 	readonly label = "Ask";
@@ -1154,44 +1182,46 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	 * into trusted mission state. The Ask tool owns this write so model-facing
 	 * answer text is never the only copy of the selected restriction.
 	 */
+	async #captureAutoresearchHandoffState(
+		q: AskParams["questions"][number],
+	): Promise<AutoresearchHandoffState | undefined> {
+		if (!autoresearchHandoffQuestionKind(q)) return undefined;
+		const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
+		if (!sessionId) return undefined;
+		return await readAutoresearchHandoffState(this.session.cwd, sessionId);
+	}
+
 	async #recordAutoresearchHandoffChoice(
 		q: AskParams["questions"][number],
 		selectedOptions: string[],
 		customInput: string | undefined,
-		options: { unanswered?: boolean; clarificationQuestion?: string } = {},
+		options: {
+			unanswered?: boolean;
+			clarificationQuestion?: string;
+			openedState?: AutoresearchHandoffState;
+		} = {},
 	): Promise<void> {
-		const hasMarkedOption = q.options.some(option => option.handoff_choice !== undefined);
-		if (!hasMarkedOption) {
-			if (options.clarificationQuestion !== undefined || options.unanswered === true) return;
+		const kind = autoresearchHandoffQuestionKind(q);
+		if (!kind) return;
+		if (options.clarificationQuestion !== undefined || options.unanswered === true) return;
+		if (kind === "canonical") {
 			if (customInput !== undefined || selectedOptions.length !== 1) return;
-			const canonicalChoices = new Map([
-				["ralplan", { target: "ralplan" as const, executionBoundary: "plan-only" as const }],
-				[
-					"Implementation plan (approval required)",
-					{ target: "ralplan" as const, executionBoundary: "approval-required" as const },
-				],
-				["deep-interview", { target: "deep-interview" as const }],
-				["stop", { target: "stop" as const }],
-			]);
-			if (
-				q.options.length !== canonicalChoices.size ||
-				!q.options.every(option => canonicalChoices.has(option.label))
-			) {
-				return;
-			}
-			const fallback = canonicalChoices.get(selectedOptions[0]!);
+			const fallback = AUTORESEARCH_HANDOFF_CANONICAL_CHOICES.get(selectedOptions[0]!);
 			if (!fallback) return;
-			const fallbackBoundary = "executionBoundary" in fallback ? fallback.executionBoundary : undefined;
+			const openedState = options.openedState;
+			if (!openedState?.missionExists || !openedState.conclusive) return;
 			const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
 			if (!sessionId) return;
-			const state = await readAutoresearchHandoffState(this.session.cwd, sessionId);
-			if (!state.missionExists || !state.conclusive) return;
+			if (!openedState.missionId) {
+				throw new ToolError("autoresearch handoff choice requires a bound mission generation");
+			}
 			try {
 				await recordAutoresearchHandoffChoice({
 					cwd: this.session.cwd,
 					sessionId,
+					expectedMissionId: openedState.missionId,
 					target: fallback.target,
-					...(fallbackBoundary ? { executionBoundary: fallbackBoundary } : {}),
+					...(fallback.executionBoundary ? { executionBoundary: fallback.executionBoundary } : {}),
 					selectedOption: selectedOptions[0],
 				});
 			} catch (error) {
@@ -1201,7 +1231,6 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			}
 			return;
 		}
-		if (options.clarificationQuestion !== undefined || options.unanswered === true) return;
 		let target: "ralplan" | "deep-interview" | "stop" | "custom" = "custom";
 		let executionBoundary: "plan-only" | "approval-required" | undefined;
 		let selectedOption: string | undefined;
@@ -1219,10 +1248,15 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		if (!sessionId) {
 			throw new ToolError("autoresearch handoff choice requires a session id");
 		}
+		const expectedMissionId = options.openedState?.missionId;
+		if (!expectedMissionId) {
+			throw new ToolError("autoresearch handoff choice requires a bound mission generation");
+		}
 		try {
 			await recordAutoresearchHandoffChoice({
 				cwd: this.session.cwd,
 				sessionId,
+				expectedMissionId,
 				target,
 				...(executionBoundary ? { executionBoundary } : {}),
 				...(selectedOption ? { selectedOption } : {}),
@@ -2290,6 +2324,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			}
 			if (interviewKey) this.#interviewAsksInFlight.add(interviewKey);
 			try {
+				const handoffState = await this.#captureAutoresearchHandoffState(q);
 				const {
 					optionLabels,
 					selectedOptions,
@@ -2332,6 +2367,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				await this.#recordAutoresearchHandoffChoice(q, selectedOptions, customInput, {
 					unanswered,
 					clarificationQuestion,
+					openedState: handoffState,
 				});
 				if (interviewKey && customInput?.trim() && !timedOut) {
 					this.#interviewOtherKeys.add(interviewKey);
@@ -2393,6 +2429,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		let questionIndex = 0;
 		while (questionIndex < params.questions.length) {
 			const q = params.questions[questionIndex]!;
+			const handoffState = await this.#captureAutoresearchHandoffState(q);
 			const previous = resultsByIndex[questionIndex];
 			const navigation: NavigationControls = {
 				allowBack: questionIndex > 0,
@@ -2437,6 +2474,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			await this.#recordAutoresearchHandoffChoice(q, selectedOptions, customInput, {
 				unanswered: timedOut,
 				clarificationQuestion,
+				openedState: handoffState,
 			});
 
 			if (navAction === "back") {

@@ -132,22 +132,91 @@ async function moveMissionArtifacts(paths: AutoresearchArtifactPaths, retiredTo:
 export async function retireAutoresearchMissionArtifacts(
 	paths: AutoresearchArtifactPaths,
 	slug: string,
-	options: { cwd: string },
+	options: { cwd: string; beforeMove?: () => Promise<void> },
 ): Promise<string> {
 	const retiredTo = await reserveRetiredDir(paths, slug);
 	await writeRetirementMarker(paths, { version: 1, slug, retiredTo }, options.cwd);
+	await options.beforeMove?.();
 	await moveMissionArtifacts(paths, retiredTo);
 	await clearRetirementMarker(paths, options.cwd);
 	return retiredTo;
 }
 
-/** Finish an interrupted retirement transaction, if one is recorded. */
+interface PendingMissionRecovery {
+	slug: string;
+	missionId?: string;
+	createdAt?: string;
+}
+
+async function readPendingMissionRecovery(
+	paths: AutoresearchArtifactPaths,
+): Promise<PendingMissionRecovery | undefined> {
+	let value: unknown;
+	try {
+		value = await Bun.file(paths.missionPath).json();
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (typeof record.slug !== "string" || record.slug.trim() === "") return undefined;
+	return {
+		slug: record.slug.trim(),
+		...(typeof record.missionId === "string" && record.missionId.trim() !== ""
+			? { missionId: record.missionId.trim() }
+			: {}),
+		...(typeof record.createdAt === "string" && record.createdAt.trim() !== ""
+			? { createdAt: record.createdAt }
+			: {}),
+	};
+}
+
+async function hasDurableLedgerClearIntent(
+	paths: AutoresearchArtifactPaths,
+	mission: PendingMissionRecovery,
+): Promise<boolean> {
+	let raw: string;
+	try {
+		raw = await Bun.file(paths.ledgerPath).text();
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+	const lines = raw
+		.split(/\r?\n/)
+		.map(line => line.trim())
+		.filter(line => line.length > 0);
+	if (lines.length === 0) return false;
+	let value: unknown;
+	try {
+		value = JSON.parse(lines[lines.length - 1]!);
+	} catch {
+		return false;
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const event = value as Record<string, unknown>;
+	if (event.event !== "mission_cleared" || event.slug !== mission.slug) return false;
+	if (mission.missionId !== undefined && event.missionId !== undefined && event.missionId !== mission.missionId)
+		return false;
+	const eventTime = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : Number.NaN;
+	const missionCreatedAt = mission.createdAt ? Date.parse(mission.createdAt) : Number.NaN;
+	if (Number.isFinite(eventTime) && Number.isFinite(missionCreatedAt) && eventTime < missionCreatedAt) return false;
+	return true;
+}
+
+/** Finish an interrupted retirement transaction, if one is recorded or a base-era clear ledger intent remains. */
 export async function recoverInterruptedAutoresearchRetirement(
 	paths: AutoresearchArtifactPaths,
 	options: { cwd: string },
 ): Promise<AutoresearchRetirementRecovery> {
 	const marker = await readRetirementMarker(paths);
-	if (!marker) return { recovered: false };
+	if (!marker) {
+		const mission = await readPendingMissionRecovery(paths);
+		if (!mission || !(await hasDurableLedgerClearIntent(paths, mission))) return { recovered: false };
+		const retiredTo = await retireAutoresearchMissionArtifacts(paths, mission.slug, options);
+		return { recovered: true, retiredTo };
+	}
 	await fs.mkdir(marker.retiredTo, { recursive: true });
 	await moveMissionArtifacts(paths, marker.retiredTo);
 	await clearRetirementMarker(paths, options.cwd);

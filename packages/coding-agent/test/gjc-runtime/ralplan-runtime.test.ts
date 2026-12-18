@@ -375,7 +375,7 @@ describe("native gjc ralplan runtime — consensus handoff", () => {
 			YAML.stringify({ gjc: { ralplan: { autoHandoff: "ultragoal" } } }, null, 2),
 			"utf-8",
 		);
-		await autoresearchWrite({
+		const mission = await autoresearchWrite({
 			cwd: root,
 			sessionId: TEST_SESSION_ID,
 			objective: "Plan the bounded findings",
@@ -393,6 +393,7 @@ describe("native gjc ralplan runtime — consensus handoff", () => {
 		await recordAutoresearchHandoffChoice({
 			cwd: root,
 			sessionId: TEST_SESSION_ID,
+			expectedMissionId: mission.mission.missionId!,
 			target: "ralplan",
 			executionBoundary: "approval-required",
 			selectedOption: "Implementation plan (approval required)",

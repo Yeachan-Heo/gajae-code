@@ -94,6 +94,7 @@ export interface AutoresearchHandoffChoice {
 
 export interface AutoresearchHandoffState {
 	missionExists: boolean;
+	missionId?: string;
 	conclusive: boolean;
 	selection?: AutoresearchHandoffChoice;
 }
@@ -456,10 +457,15 @@ async function persistAutoresearchMission(input: {
 export async function recordAutoresearchHandoffChoice(input: {
 	cwd: string;
 	sessionId?: string | null;
+	expectedMissionId: string;
 	target: AutoresearchHandoffChoiceTarget;
 	executionBoundary?: RalplanExecutionBoundary;
 	selectedOption?: string;
 }): Promise<AutoresearchMission> {
+	const expectedMissionId = input.expectedMissionId.trim();
+	if (!expectedMissionId) {
+		throw new AutoresearchCommandError(1, "autoresearch handoff choice requires the active mission generation");
+	}
 	const resolvedSessionId =
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
@@ -471,6 +477,12 @@ export async function recordAutoresearchHandoffChoice(input: {
 			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
 			if (!existing) {
 				throw new AutoresearchCommandError(1, "autoresearch handoff choice requires an active mission");
+			}
+			if (existing.missionId !== expectedMissionId) {
+				throw new AutoresearchCommandError(
+					1,
+					"autoresearch handoff choice mission generation changed; refusing to record an answer for a different mission",
+				);
 			}
 			const now = new Date().toISOString();
 			const updated: AutoresearchMission = {
@@ -505,9 +517,15 @@ export async function readAutoresearchHandoffState(
 	const mission = await readAutoresearchMission(cwd, resolvedSessionId);
 	if (!mission) return { missionExists: false, conclusive: false };
 	const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
-	const latestVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+	const latestVerdict = [...ledger]
+		.reverse()
+		.find(
+			event =>
+				event.event === "verdict_issued" && event.verdictReceipt && belongsToAutoresearchMission(event, mission),
+		);
 	return {
 		missionExists: true,
+		...(mission.missionId ? { missionId: mission.missionId } : {}),
 		conclusive: verdictEventDisposition(latestVerdict) === "conclusive",
 		...(mission.handoffChoice ? { selection: mission.handoffChoice } : {}),
 	};
@@ -649,8 +667,12 @@ async function retireLegacyOrphanedArtifactsUnderLock(
 ): Promise<void> {
 	if (existing !== null) return;
 	if (!(await hasAutoresearchMissionArtifacts(paths))) return;
-	await appendAutoresearchLedger(cwd, { event: "mission_cleared", slug: "recovered" }, sessionId);
-	await retireAutoresearchMissionArtifacts(paths, "recovered", { cwd });
+	await retireAutoresearchMissionArtifacts(paths, "recovered", {
+		cwd,
+		beforeMove: async () => {
+			await appendAutoresearchLedger(cwd, { event: "mission_cleared", slug: "recovered" }, sessionId);
+		},
+	});
 }
 
 /**
@@ -688,23 +710,36 @@ async function clearAutoresearchMissionUnderLock(input: {
 	let ledgerEvent: AutoresearchLedgerEvent | undefined;
 
 	if (existing) {
-		// Close out the outgoing ledger BEFORE retiring so the retired copy ends with its clear.
-		ledgerEvent = await appendAutoresearchLedger(
-			input.cwd,
-			{ event: "mission_cleared", slug: existing.slug },
-			input.resolvedSessionId,
-		);
-		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, existing.slug, { cwd: input.cwd });
+		// Make the retirement intent durable first, then close out the outgoing ledger
+		// before moving artifacts so the retired copy ends with its own clear row.
+		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, existing.slug, {
+			cwd: input.cwd,
+			beforeMove: async () => {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{
+						event: "mission_cleared",
+						slug: existing.slug,
+						...(existing.missionId ? { missionId: existing.missionId } : {}),
+					},
+					input.resolvedSessionId,
+				);
+			},
+		});
 		deleted = true;
 	} else if (await hasAutoresearchMissionArtifacts(input.paths)) {
 		// If mission.json is missing but other artifacts remain, it means a prior clear
 		// was interrupted mid-move. Retry moving any remaining artifacts to recovery.
-		ledgerEvent = await appendAutoresearchLedger(
-			input.cwd,
-			{ event: "mission_cleared", slug: "recovered" },
-			input.resolvedSessionId,
-		);
-		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, "recovered", { cwd: input.cwd });
+		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, "recovered", {
+			cwd: input.cwd,
+			beforeMove: async () => {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{ event: "mission_cleared", slug: "recovered" },
+					input.resolvedSessionId,
+				);
+			},
+		});
 		deleted = true;
 	} else if (input.recoveredRetirement?.recovered && input.recoveredRetirement.retiredTo) {
 		retiredTo = input.recoveredRetirement.retiredTo;

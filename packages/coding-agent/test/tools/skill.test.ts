@@ -1111,7 +1111,7 @@ describe("SkillTool", () => {
 			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
 			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
 			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
-			await autoresearchWrite({
+			const mission = await autoresearchWrite({
 				cwd,
 				sessionId,
 				objective: "Measure the tokenizer hot path",
@@ -1129,6 +1129,7 @@ describe("SkillTool", () => {
 			await recordAutoresearchHandoffChoice({
 				cwd,
 				sessionId,
+				expectedMissionId: mission.mission.missionId!,
 				target: "ralplan",
 				executionBoundary: "approval-required",
 				selectedOption: "Implementation plan (approval required)",
@@ -1169,7 +1170,7 @@ describe("SkillTool", () => {
 			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
 			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
 			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
-			await autoresearchWrite({
+			const mission = await autoresearchWrite({
 				cwd,
 				sessionId,
 				objective: "Measure the tokenizer hot path",
@@ -1187,6 +1188,7 @@ describe("SkillTool", () => {
 			await recordAutoresearchHandoffChoice({
 				cwd,
 				sessionId,
+				expectedMissionId: mission.mission.missionId!,
 				target: "ralplan",
 				executionBoundary: "plan-only",
 				selectedOption: "ralplan",
@@ -1223,7 +1225,7 @@ describe("SkillTool", () => {
 			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
 			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
 			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
-			await autoresearchWrite({
+			const mission = await autoresearchWrite({
 				cwd,
 				sessionId,
 				objective: "Measure the tokenizer hot path",
@@ -1241,6 +1243,7 @@ describe("SkillTool", () => {
 			await recordAutoresearchHandoffChoice({
 				cwd,
 				sessionId,
+				expectedMissionId: mission.mission.missionId!,
 				target: "deep-interview",
 				selectedOption: "deep-interview",
 			});
@@ -1259,6 +1262,59 @@ describe("SkillTool", () => {
 				}),
 			).rejects.toThrow('the user selected "deep-interview" for this handoff, not "ralplan"');
 			expect(captured).toHaveLength(0);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("allows a pre-verdict ralplan handoff after a distinct-slug successor replaces a conclusive mission", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Measure the tokenizer hot path",
+				mode: "web",
+				slug: "completed-research",
+			});
+			await autoresearchIssueVerdict({
+				cwd,
+				sessionId,
+				status: { disposition: "conclusive" },
+				evidence: ["mission completed"],
+				caveats: [],
+				evaluator: "mission-agent",
+			});
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Investigate the successor question",
+				mode: "web",
+				slug: "successor-research",
+			});
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			const result = await tool.execute("pre-verdict-successor-handoff", { name: "ralplan" });
+
+			expect(result.details?.name).toBe("ralplan");
+			expect(captured).toHaveLength(1);
+			const state = await autoresearchRead(cwd, sessionId);
+			expect(state.exists).toBe(true);
+			expect(state.mission?.slug).toBe("successor-research");
 		} finally {
 			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
 			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
