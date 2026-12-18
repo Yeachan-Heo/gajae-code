@@ -108,6 +108,39 @@ export function buildDurableModelProfileRoleWritePatch(
 	};
 }
 
+/**
+ * Rebuild the shared role-write record during rollback from the current durable
+ * state so generations written by unrelated roles survive. Only the generation
+ * keys selected by the rolled-back write are compared and restored; a change to
+ * any of those keys still vetoes rollback.
+ */
+export function buildDurableModelProfileRoleWriteRestorePatch(
+	current: Readonly<Record<string, unknown>>,
+	selectedGenerations: Readonly<Record<string, number>>,
+	changedGenerations: ReadonlyMap<string, number | undefined>,
+	previousRecordExisted: boolean,
+): SettingsAtomicPatch {
+	const currentGenerations = readDurableModelProfileRoleWritesFromRaw(current);
+	for (const key of changedGenerations.keys()) {
+		if (currentGenerations[key] !== selectedGenerations[key]) {
+			throw new Error("A newer owner or default selection prevented durable recovery");
+		}
+	}
+	const restoredGenerations = { ...currentGenerations };
+	for (const [key, previousGeneration] of changedGenerations) {
+		if (previousGeneration === undefined) delete restoredGenerations[key];
+		else restoredGenerations[key] = previousGeneration;
+	}
+	if (!previousRecordExisted && Object.keys(restoredGenerations).length === 0) {
+		return { path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, op: "unset" };
+	}
+	return {
+		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+		op: "set",
+		value: { schemaVersion: 1, generations: restoredGenerations } satisfies DurableModelProfileRoleWrites,
+	};
+}
+
 export function validateModelProfileOwnershipMarker(value: unknown): ModelProfileOwnershipMarker | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const marker = value as Record<string, unknown>;

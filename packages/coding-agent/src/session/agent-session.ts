@@ -295,13 +295,16 @@ import {
 } from "../config/model-profile-contract";
 import {
 	buildDurableModelProfileRoleWritePatch,
+	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
 	type DurableModelProfileOwnership,
+	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
+	readDurableModelProfileRoleWritesFromRaw,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import {
@@ -3332,6 +3335,18 @@ type SessionAdmissionLease = {
 type ScheduledContinuationAdmission = {
 	entry: SessionAdmissionEntry;
 	capability: symbol;
+};
+
+type DefaultModelSelectionRoleWriteRollback = {
+	selectedGenerations: Readonly<Record<string, number>>;
+	changedGenerations: ReadonlyMap<string, number | undefined>;
+	previousRecordExisted: boolean;
+};
+
+type DefaultModelSelectionRoleRollback = {
+	previous: readonly SettingsAtomicPatch[];
+	selected: readonly SettingsAtomicPatch[];
+	roleWrites?: DefaultModelSelectionRoleWriteRollback;
 };
 
 export interface DefaultFallbackRuntimeState {
@@ -28101,7 +28116,7 @@ export class AgentSession {
 		error: Error,
 		stage: DefaultModelSelectionStage,
 		commit: DurableModelProfileOwnership,
-		roleRollback?: { previous: readonly SettingsAtomicPatch[]; selected: readonly SettingsAtomicPatch[] },
+		roleRollback?: DefaultModelSelectionRoleRollback,
 	): Promise<never> {
 		if (roleRollback) {
 			const rollback = roleRollback;
@@ -28111,16 +28126,32 @@ export class AgentSession {
 			try {
 				await this.settings.commitAtomicBatchWithCurrent(current => {
 					const actual = readDurableModelProfileOwnershipFromRaw(current);
+					if (!util.isDeepStrictEqual(actual, commit)) {
+						throw new Error("A newer owner or default selection prevented durable recovery");
+					}
 					if (
-						!util.isDeepStrictEqual(actual, commit) ||
 						rollback.selected.some(
 							patch =>
+								!(patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH && rollback.roleWrites !== undefined) &&
 								patch.op === "set" &&
 								!util.isDeepStrictEqual(this.#rawModelSelectionPatchValue(current, patch.path), patch.value),
 						)
-					)
+					) {
 						throw new Error("A newer owner or default selection prevented durable recovery");
-					return rollback.previous;
+					}
+					const roleWritesPatch = rollback.roleWrites
+						? buildDurableModelProfileRoleWriteRestorePatch(
+								current,
+								rollback.roleWrites.selectedGenerations,
+								rollback.roleWrites.changedGenerations,
+								rollback.roleWrites.previousRecordExisted,
+							)
+						: undefined;
+					return roleWritesPatch
+						? rollback.previous.map(patch =>
+								patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH ? roleWritesPatch : patch,
+							)
+						: rollback.previous;
 				});
 			} catch {
 				logger.warn("Failed to restore durable default model selection after session promotion failure", {
@@ -28373,9 +28404,7 @@ export class AgentSession {
 						selectionEntries,
 					);
 					let durableCommit = observedAtRequest;
-					let roleRollback:
-						| { previous: readonly SettingsAtomicPatch[]; selected: readonly SettingsAtomicPatch[] }
-						| undefined;
+					let roleRollback: DefaultModelSelectionRoleRollback | undefined;
 					const materialized = materializedRoles !== undefined;
 					const assertCurrent = () => {
 						assertSessionCurrent();
@@ -28422,13 +28451,35 @@ export class AgentSession {
 									);
 								}
 								const selected = getModelAssignmentPatches(current, assignments);
+								const previousRoleWrites = readDurableModelProfileRoleWritesFromRaw(current);
 								const roleWritePatch = buildDurableModelProfileRoleWritePatch(
 									current,
 									[...assignments.keys()].map(
 										role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const,
 									),
 								);
-								if (roleWritePatch) selected.push(roleWritePatch);
+								let roleWrites: DefaultModelSelectionRoleWriteRollback | undefined;
+								if (roleWritePatch) {
+									selected.push(roleWritePatch);
+									if (roleWritePatch.op === "set") {
+										const selectedGenerations = readDurableModelProfileRoleWrites(roleWritePatch.value);
+										const changedGenerations = new Map<string, number | undefined>();
+										for (const [key, generation] of Object.entries(selectedGenerations)) {
+											if (previousRoleWrites[key] !== generation) {
+												changedGenerations.set(key, previousRoleWrites[key]);
+											}
+										}
+										roleWrites = {
+											selectedGenerations,
+											changedGenerations,
+											previousRecordExisted:
+												this.#rawModelSelectionPatchValue(
+													current,
+													MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+												) !== undefined,
+										};
+									}
+								}
 								roleRollback = {
 									previous: selected.map(patch => {
 										const before = this.#rawModelSelectionPatchValue(current, patch.path);
@@ -28437,6 +28488,7 @@ export class AgentSession {
 											: { path: patch.path, op: "set", value: structuredClone(before) };
 									}),
 									selected,
+									...(roleWrites ? { roleWrites } : {}),
 								};
 								return selected;
 							});

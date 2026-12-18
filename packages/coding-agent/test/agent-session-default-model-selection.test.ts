@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Agent, type AgentTool, ThinkingLevel } from "@gajae-code/agent-core";
 import { Effort, type Model } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { commitModelAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import type { CustomTool } from "@gajae-code/coding-agent/extensibility/custom-tools/types";
@@ -1330,6 +1331,93 @@ describe("AgentSession durable default model selection", () => {
 		expect(settings.getGlobal("modelRoles")).toEqual({
 			default: "initial-provider/initial:low",
 			planner: "planner/newer:high",
+		});
+	});
+
+	it("restores the durable default while preserving an unrelated role-write generation after rejected promotion", async () => {
+		// Given: the selection increments modelRoles:default, then a separate role-only
+		// assignment increments modelRoles:image before promotion is rejected.
+		settings.set("modelRoles", {
+			default: "initial-provider/initial:low",
+			image: "image/original:low",
+		});
+		settings.set("modelProfile.roleWrites", {
+			schemaVersion: 1,
+			generations: { "modelRoles:default": 2, "modelRoles:image": 4 },
+		} as never);
+		const promotionError = new Error("session promotion failed");
+		const originalDurableCommit = settings.commitAtomicBatchWithCurrent.bind(settings);
+		let injectedConcurrentRoleWrite = false;
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockImplementation(async build => {
+			const commit = await originalDurableCommit(build);
+			if (!injectedConcurrentRoleWrite) {
+				injectedConcurrentRoleWrite = true;
+				await commitModelAssignments(settings, new Map([["image", "image/newer:high"]]));
+			}
+			return commit;
+		});
+		failDefaultSelectionPromotion(sessionManager, promotionError);
+
+		// When
+		const selection = session.setDefaultModelSelection(targetModel(), Effort.High);
+
+		// Then
+		await expectPostDurableSelectionRecovery(selection, {
+			message: promotionError.message,
+			rollback: { disposition: "restored", failures: [] },
+		});
+		expect(settings.getGlobal("modelRoles")).toEqual({
+			default: "initial-provider/initial:low",
+			image: "image/newer:high",
+		});
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "modelRoles:default": 2, "modelRoles:image": 5 },
+		});
+	});
+
+	it("vetoes rollback when a newer write changes a selected role-write generation", async () => {
+		// Given: after the selection commits, another write picks the same default model
+		// value but advances the selected role's generation.
+		settings.set("modelRoles", {
+			default: "initial-provider/initial:low",
+			planner: "planner/original:medium",
+		});
+		settings.set("modelProfile.roleWrites", {
+			schemaVersion: 1,
+			generations: { "modelRoles:default": 2 },
+		} as never);
+		const promotionError = new Error("session promotion failed");
+		const originalDurableCommit = settings.commitAtomicBatchWithCurrent.bind(settings);
+		let injectedCompetingDefaultWrite = false;
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockImplementation(async build => {
+			const commit = await originalDurableCommit(build);
+			if (!injectedCompetingDefaultWrite) {
+				injectedCompetingDefaultWrite = true;
+				await commitModelAssignments(settings, new Map([["default", "target-provider/reasoning:high"]]));
+			}
+			return commit;
+		});
+		failDefaultSelectionPromotion(sessionManager, promotionError);
+
+		// When
+		const selection = session.setDefaultModelSelection(targetModel(), Effort.High);
+
+		// Then
+		await expectPostDurableSelectionRecovery(selection, {
+			message: promotionError.message,
+			rollback: {
+				disposition: "partial",
+				failures: [{ stage: "durable", message: "Durable default selection recovery could not be completed." }],
+			},
+		});
+		expect(settings.getGlobal("modelRoles")).toEqual({
+			default: "target-provider/reasoning:high",
+			planner: "planner/original:medium",
+		});
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "modelRoles:default": 4 },
 		});
 	});
 
