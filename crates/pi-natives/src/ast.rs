@@ -64,17 +64,8 @@ fn resolve_strictness(value: Option<AstMatchStrictness>) -> MatchStrictness {
 	value.map_or(MatchStrictness::Smart, Into::into)
 }
 
-fn is_multiply_linked(metadata: &std::fs::Metadata) -> bool {
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::MetadataExt;
-		metadata.nlink() > 1
-	}
-	#[cfg(not(unix))]
-	{
-		let _ = metadata;
-		false
-	}
+fn is_multiply_linked(file: &pi_vfs::File) -> std::io::Result<bool> {
+	Ok(file.metadata()?.nlink().is_some_and(|nlink| nlink > 1))
 }
 
 fn multiply_linked_error() -> std::io::Error {
@@ -85,8 +76,8 @@ fn multiply_linked_error() -> std::io::Error {
 }
 
 fn read_source_file(path: &Path, reject_hard_links: bool) -> std::io::Result<String> {
-	let mut file = std::fs::File::open(path)?;
-	if reject_hard_links && is_multiply_linked(&file.metadata()?) {
+	let mut file = pi_vfs::File::from(std::fs::File::open(path)?);
+	if reject_hard_links && is_multiply_linked(&file)? {
 		return Err(multiply_linked_error());
 	}
 	let mut source = String::new();
@@ -98,12 +89,14 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	if !reject_hard_links {
 		return std::fs::write(path, content);
 	}
-	let mut file = std::fs::OpenOptions::new()
-		.create(true)
-		.truncate(false)
-		.write(true)
-		.open(path)?;
-	if is_multiply_linked(&file.metadata()?) {
+	let mut file = pi_vfs::File::from(
+		std::fs::OpenOptions::new()
+			.create(true)
+			.truncate(false)
+			.write(true)
+			.open(path)?,
+	);
+	if is_multiply_linked(&file)? {
 		return Err(multiply_linked_error());
 	}
 	file.set_len(0)?;
@@ -1336,7 +1329,6 @@ mod tests {
 		assert_ne!(temp_tree_root(7), temp_tree_root(7));
 	}
 
-	#[cfg(unix)]
 	#[test]
 	fn rejects_hard_linked_sources_when_confined() {
 		let tree = make_temp_tree();
