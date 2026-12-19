@@ -1448,14 +1448,13 @@ describe("recursive deletion preflight (parser only)", () => {
 	it("keeps glob provenance when a quoted expansion comes from a globbed for-list", () => {
 		for (const command of [
 			'for x in /home/*; do rm -rf "$x"; done',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell syntax under test
 			'for x in /home/*; do rm -rf "${x}"; done',
 			'select x in /home/*; do rm -rf "$x"; done',
 		]) {
 			expect(checkRecursiveDeletion(command, options).block).toBe(true);
 		}
-		expect(checkRecursiveDeletion('for x in /tmp/build-output/*; do rm -rf "$x"; done', options).block).toBe(
-			false,
-		);
+		expect(checkRecursiveDeletion('for x in /tmp/build-output/*; do rm -rf "$x"; done', options).block).toBe(false);
 	});
 
 	it("scans long unmatched-bracket words linearly", () => {
