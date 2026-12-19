@@ -1207,6 +1207,9 @@ describe("workflow mutation guard", () => {
 			"find . -name human-cancellation.json -delete",
 			"find .. -name human-cancellation.json -delete",
 			'find "$GJC_ROOT" -name human-cancellation.json -delete',
+			"find . -maxdepth 0 -exec sh -c 'mkdir -p .gjc/_session-session-a/ultragoal; printf x > .gjc/_session-session-a/ultragoal/human-cancellation.json' \\;",
+			"find . -maxdepth 0 -execdir sh -c 'touch .gjc/_session-session-a/ultragoal/human-cancellation.json' \\;",
+			`find . -maxdepth 0 -exec python3 -c "open('.gjc/_session-session-a/ultragoal/human-cancellation.json', 'w').write('{}')" \\;`,
 			"rm -rf .",
 		]) {
 			const decision = await getWorkflowMutationDecision({
@@ -1226,6 +1229,7 @@ describe("workflow mutation guard", () => {
 			"gjc ultragoal status --json",
 			"find . -name '*.md'",
 			"find src -name '*.ts' -delete",
+			"find . -name '*.md' -exec grep -l x {} +",
 			"ln -sf stage/pwn.txt src/product.ts",
 			"cd .gjc/_session-session-a/ultragoal && cat human-cancellation.json",
 		]) {
@@ -1328,6 +1332,29 @@ describe("workflow mutation guard", () => {
 		});
 		expect(direct.blocked).toBe(true);
 		expect(direct.reason).toBe("gjc-target");
+		for (const code of [
+			'from pathlib import Path\nPath("marker-alias").symlink_to(".gjc/_session-session-a/ultragoal")\nPath("marker-alias/human-cancellation.json").write_text("{}")\n',
+			'from pathlib import Path\nPath("marker-alias").hardlink_to(".gjc/_session-session-a/ultragoal/human-cancellation.json")\n',
+		]) {
+			const linked = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect(linked.blocked, code).toBe(true);
+			expect(linked.reason, code).toBe("gjc-target");
+		}
+		const unresolvedLink = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: {
+				code: 'from pathlib import Path\ntarget = ".gjc/_session-session-a/ultragoal"\nPath("marker-alias").symlink_to(target)\nPath("marker-alias/human-cancellation.json").write_text("{}")\n',
+			},
+		});
+		expect(unresolvedLink.blocked).toBe(true);
+		expect(unresolvedLink.reason).toBe("unknown-target");
 
 		for (const [name, args] of [
 			["python", { code: 'p = "src/product.ts"\nopen(p, "r").read()\n' }],

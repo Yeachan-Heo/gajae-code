@@ -103,7 +103,7 @@ const BASH_IN_PLACE_MUTATION_COMMAND_RE = new RegExp(
 	"gi",
 );
 const BASH_FIND_COMMAND_RE = new RegExp(
-	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?find\\b([^;&|\\n]*)`,
+	`(?:^|[;&|(\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?find\\b((?:'[^']*'|"(?:\\\\.|[^"\\\\])*"|\\\\.|[^'";&|()\\n\\\\])*)`,
 	"gi",
 );
 const BASH_FIND_MUTATING_EXECUTABLES = new Set([
@@ -684,22 +684,69 @@ function addAliasSource(targets: ExtractedTargets, rawPath: string): void {
 	if (!targets.aliasSources.includes(rawPath)) targets.aliasSources.push(rawPath);
 }
 
-function findCommandIsMutating(parts: readonly string[]): boolean {
-	for (let index = 0; index < parts.length; index++) {
-		const token = cleanShellWord(parts[index] ?? "");
-		if (token === "-delete") return true;
-		if (token === "-exec" || token === "-execdir" || token === "-ok" || token === "-okdir") {
-			const executable = cleanShellWord(parts[index + 1] ?? "");
-			const basename = executable.split("/").pop()?.toLowerCase() ?? "";
-			if (BASH_FIND_MUTATING_EXECUTABLES.has(basename)) return true;
-		}
-	}
-	return false;
+function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTargets): void {
+	for (const nestedPath of nested.paths) addPath(targets, nestedPath);
+	if (nested.unknown) targets.unknown = true;
+	if (nested.explicitMutation) targets.explicitMutation = true;
+	if (nested.unresolved) targets.unresolved = true;
+	for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
+	for (const aliasSource of nested.aliasSources ?? []) addAliasSource(targets, aliasSource);
 }
 
-function extractFindMutationTargets(matchArgs: string, targets: ExtractedTargets): void {
+function extractFindMutationTargets(
+	matchArgs: string,
+	targets: ExtractedTargets,
+	depth: number,
+	perlStartupConfigured: boolean,
+): void {
 	const parts = shellWords(matchArgs);
-	if (!findCommandIsMutating(parts)) return;
+	let mutating = false;
+	for (let index = 0; index < parts.length; index++) {
+		const token = cleanShellWord(parts[index] ?? "");
+		if (token === "-delete") {
+			mutating = true;
+			continue;
+		}
+		if (token !== "-exec" && token !== "-execdir" && token !== "-ok" && token !== "-okdir") continue;
+		let actionEnd = index + 1;
+		while (actionEnd < parts.length) {
+			const part = cleanShellWord(parts[actionEnd] ?? "");
+			if (part === ";" || part === "+") break;
+			actionEnd++;
+		}
+		const actionParts = parts.slice(index + 1, actionEnd);
+		const execLine = actionParts.join(" ");
+		const executable = commandPositionWords(execLine)[0] ?? "";
+		if (!executable) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+			mutating = true;
+		} else if (BASH_FIND_MUTATING_EXECUTABLES.has(executable)) {
+			mutating = true;
+		} else if (depth >= 2) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+			mutating = true;
+		} else {
+			// A shell or interpreter payload passed to `-exec` is opaque to the
+			// immediate-executable allowlist. Scan it like a nested command and
+			// fail closed when its write destinations cannot be established.
+			const nested = extractBashTargets({ command: execLine }, depth + 1, perlStartupConfigured);
+			const hasEffect =
+				nested.explicitMutation ||
+				nested.unknown ||
+				nested.unresolved ||
+				nested.paths.length > 0 ||
+				(nested.recursivePaths?.length ?? 0) > 0 ||
+				(nested.aliasSources?.length ?? 0) > 0;
+			if (hasEffect) {
+				mergeExtractedTargets(targets, nested);
+				mutating = true;
+			}
+		}
+		index = actionEnd;
+	}
+	if (!mutating) return;
 	targets.explicitMutation = true;
 	let index = 0;
 	while (index < parts.length) {
@@ -2306,6 +2353,19 @@ function cleanInterpreterCodeWord(word: string): string | undefined {
 	return decoded;
 }
 
+function collectFindMutationWrites(
+	command: string,
+	targets: ExtractedTargets,
+	depth: number,
+	perlStartupConfigured: boolean,
+): void {
+	for (const match of command.matchAll(BASH_FIND_COMMAND_RE)) {
+		const matchIndex = match.index ?? 0;
+		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		extractFindMutationTargets(match[1] ?? "", targets, depth, perlStartupConfigured);
+	}
+}
+
 function collectInterpreterOneLinerWrites(
 	command: string,
 	targets: ExtractedTargets,
@@ -3694,9 +3754,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		// fail closed rather than allowing a targetless mutation through planning.
 		if (!extractedTarget) targets.unknown = true;
 	}
-	for (const match of scanned.dequoted.matchAll(BASH_FIND_COMMAND_RE)) {
-		extractFindMutationTargets(match[1] ?? "", targets);
-	}
+	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured);
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
 	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured);
@@ -4060,6 +4118,14 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 						const destination = readArg(code, callAt + 1);
 						if (!destination) targets.unknown = true;
 						else literalWrite(targets, destination.raw, true);
+					} else if (method[1] === "symlink_to" || method[1] === "hardlink_to") {
+						// The link receiver aliases its target operand; a later write through
+						// the fresh link reaches runtime-owned `.gjc/**` when the target does.
+						const callAt = ctor.after + method[0].indexOf("(");
+						const targetArg = readArg(code, callAt + 1);
+						const literalTarget = targetArg ? simpleLiteral(targetArg.raw) : null;
+						if (literalTarget === null || literalTarget.length === 0) targets.unknown = true;
+						else addAliasSource(targets, literalTarget);
 					}
 				}
 			}
