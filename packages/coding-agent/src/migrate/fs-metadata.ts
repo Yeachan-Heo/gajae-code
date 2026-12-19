@@ -10,6 +10,7 @@ export interface XattrOps {
 
 export const FsMetadataTestHooks: {
 	xattrOps?: XattrOps;
+	windowsAclOps?: WindowsAclOps;
 } = {};
 
 type ErrnoPointer = Parameters<typeof read.i32>[0];
@@ -28,19 +29,19 @@ interface DarwinAclOps {
 	errno(): number;
 }
 
-interface WindowsAclOps {
+export interface WindowsAclOps {
 	getNamedSecurityInfoW(
-		path: ReturnType<typeof ptr>,
+		path: string,
 		objectType: number,
 		securityInfo: number,
-		owner: ReturnType<typeof ptr>,
-		group: ReturnType<typeof ptr>,
-		dacl: ReturnType<typeof ptr>,
-		sacl: ReturnType<typeof ptr>,
-		descriptor: ReturnType<typeof ptr>,
+		owner: BigUint64Array,
+		group: BigUint64Array,
+		dacl: BigUint64Array,
+		sacl: BigUint64Array,
+		descriptor: BigUint64Array,
 	): number;
 	setNamedSecurityInfoW(
-		path: ReturnType<typeof ptr>,
+		path: string,
 		objectType: number,
 		securityInfo: number,
 		owner: number | bigint | null,
@@ -48,11 +49,7 @@ interface WindowsAclOps {
 		dacl: number | bigint | null,
 		sacl: number | bigint | null,
 	): number;
-	getSecurityDescriptorControl(
-		descriptor: number,
-		control: ReturnType<typeof ptr>,
-		revision: ReturnType<typeof ptr>,
-	): number;
+	getSecurityDescriptorControl(descriptor: number, control: Uint16Array, revision: Uint32Array): number;
 	localFree(pointer: number): number | bigint;
 	lastError(): number;
 }
@@ -96,10 +93,16 @@ interface WindowsStreamOps {
 const ACL_TYPE_EXTENDED = 0x00000100;
 const ACL_ERRNO_NO_ACL = 2;
 const SE_FILE_OBJECT = 1;
+const OWNER_SECURITY_INFORMATION = 0x00000001;
+const GROUP_SECURITY_INFORMATION = 0x00000002;
 const DACL_SECURITY_INFORMATION = 0x00000004;
+const SACL_SECURITY_INFORMATION = 0x00000008;
 const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
 const UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000;
+const PROTECTED_SACL_SECURITY_INFORMATION = 0x40000000;
+const UNPROTECTED_SACL_SECURITY_INFORMATION = 0x10000000;
 const SE_DACL_PROTECTED = 0x1000;
+const SE_SACL_PROTECTED = 0x2000;
 
 let xattrOpsCache: XattrOps | undefined;
 let darwinAclOpsCache: DarwinAclOps | undefined;
@@ -164,6 +167,8 @@ function widePath(value: string): Buffer {
 }
 
 function windowsAclOps(): WindowsAclOps {
+	const hook = FsMetadataTestHooks.windowsAclOps;
+	if (hook) return hook;
 	if (windowsAclOpsCache) return windowsAclOpsCache;
 	const advapi32 = dlopen("advapi32.dll", {
 		GetNamedSecurityInfoW: {
@@ -214,12 +219,33 @@ function windowsAclOps(): WindowsAclOps {
 		GetLastError: () => number;
 	};
 	windowsAclOpsCache = {
-		getNamedSecurityInfoW: (path, objectType, securityInfo, owner, group, dacl, sacl, descriptor) =>
-			advapiSymbols.GetNamedSecurityInfoW(path, objectType, securityInfo, owner, group, dacl, sacl, descriptor),
-		setNamedSecurityInfoW: (path, objectType, securityInfo, owner, group, dacl, sacl) =>
-			advapiSymbols.SetNamedSecurityInfoW(path, objectType, securityInfo, owner, group, dacl, sacl),
+		getNamedSecurityInfoW: (path, objectType, securityInfo, owner, group, dacl, sacl, descriptor) => {
+			const sourceWide = widePath(path);
+			return advapiSymbols.GetNamedSecurityInfoW(
+				ptr(sourceWide),
+				objectType,
+				securityInfo,
+				ptr(owner),
+				ptr(group),
+				ptr(dacl),
+				ptr(sacl),
+				ptr(descriptor),
+			);
+		},
+		setNamedSecurityInfoW: (path, objectType, securityInfo, owner, group, dacl, sacl) => {
+			const targetWide = widePath(path);
+			return advapiSymbols.SetNamedSecurityInfoW(
+				ptr(targetWide),
+				objectType,
+				securityInfo,
+				owner,
+				group,
+				dacl,
+				sacl,
+			);
+		},
 		getSecurityDescriptorControl: (descriptor, control, revision) =>
-			advapiSymbols.GetSecurityDescriptorControl(descriptor, control, revision),
+			advapiSymbols.GetSecurityDescriptorControl(descriptor, ptr(control), ptr(revision)),
 		localFree: pointer => kernelSymbols.LocalFree(pointer),
 		lastError: () => kernelSymbols.GetLastError(),
 	};
@@ -427,24 +453,29 @@ function copyWindowsNamedDataStreams(source: string, target: string): void {
 	}
 }
 
-function copyWindowsDacl(source: string, target: string): void {
+/**
+ * Preserve the destination's full security descriptor (owner, group, DACL, and
+ * SACL, including protected states) onto the staged replacement. Fails closed
+ * before publication when any component cannot be read or applied.
+ */
+export function copyWindowsSecurityDescriptor(source: string, target: string): void {
 	const ops = windowsAclOps();
-	const sourceWide = widePath(source);
-	const targetWide = widePath(target);
 	const owner = new BigUint64Array(1);
 	const group = new BigUint64Array(1);
 	const dacl = new BigUint64Array(1);
 	const sacl = new BigUint64Array(1);
 	const descriptor = new BigUint64Array(1);
+	const readSecurityInfo =
+		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION;
 	const status = ops.getNamedSecurityInfoW(
-		ptr(sourceWide),
+		source,
 		SE_FILE_OBJECT,
-		DACL_SECURITY_INFORMATION,
-		ptr(owner),
-		ptr(group),
-		ptr(dacl),
-		ptr(sacl),
-		ptr(descriptor),
+		readSecurityInfo,
+		owner,
+		group,
+		dacl,
+		sacl,
+		descriptor,
 	);
 	if (status !== 0) {
 		throw new Error(`failed to read destination security descriptor: Windows error ${status}`);
@@ -456,25 +487,30 @@ function copyWindowsDacl(source: string, target: string): void {
 	try {
 		const control = new Uint16Array(1);
 		const revision = new Uint32Array(1);
-		if (ops.getSecurityDescriptorControl(Number(descriptorPtr), ptr(control), ptr(revision)) === 0) {
+		if (ops.getSecurityDescriptorControl(Number(descriptorPtr), control, revision) === 0) {
 			throw new Error(`failed to inspect destination security descriptor: Windows error ${ops.lastError()}`);
 		}
 		const protectedDacl = (control[0]! & SE_DACL_PROTECTED) !== 0;
+		const protectedSacl = (control[0]! & SE_SACL_PROTECTED) !== 0;
 		const securityInfo =
-			DACL_SECURITY_INFORMATION |
-			(protectedDacl ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+			readSecurityInfo |
+			(protectedDacl ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION) |
+			(protectedSacl ? PROTECTED_SACL_SECURITY_INFORMATION : UNPROTECTED_SACL_SECURITY_INFORMATION);
+		const ownerPtr = owner[0];
+		const groupPtr = group[0];
 		const daclPtr = dacl[0];
+		const saclPtr = sacl[0];
 		const applied = ops.setNamedSecurityInfoW(
-			ptr(targetWide),
+			target,
 			SE_FILE_OBJECT,
 			securityInfo,
-			null,
-			null,
+			ownerPtr ? Number(ownerPtr) : null,
+			groupPtr ? Number(groupPtr) : null,
 			daclPtr ? Number(daclPtr) : null,
-			null,
+			saclPtr ? Number(saclPtr) : null,
 		);
 		if (applied !== 0) {
-			throw new Error(`failed to preserve destination ACL: Windows error ${applied}`);
+			throw new Error(`failed to preserve destination security descriptor: Windows error ${applied}`);
 		}
 	} finally {
 		ops.localFree(Number(descriptorPtr));
@@ -569,7 +605,7 @@ function xattrOps(): XattrOps {
  */
 export function copyExtendedAttributes(source: string, target: string): void {
 	if (process.platform === "win32") {
-		copyWindowsDacl(source, target);
+		copyWindowsSecurityDescriptor(source, target);
 		copyWindowsNamedDataStreams(source, target);
 		return;
 	}

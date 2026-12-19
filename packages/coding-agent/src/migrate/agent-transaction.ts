@@ -81,6 +81,8 @@ const HARD_LINK_UNAVAILABLE = new Set(["EACCES", "EISDIR", "ENOSYS", "ENOTSUP", 
 const MARKER_PREFIX = ".gjc-migrate-agent-transaction-";
 const LEGACY_PREDECESSOR_PATTERN = /^\.gjc-exact-replace-destination-([0-9a-f]+)-([0-9a-f]+)$/;
 const UINT64_MASK = (1n << 64n) - 1n;
+const MAX_U64_DECIMAL = UINT64_MASK.toString();
+const MAX_AGENT_TRANSACTION_MARKER_BYTES = 4096;
 const AGENT_STAGED_PREFIX = ".gjc-migrate-agent-stage-";
 const STAGED_NAME_PATTERN = /^\.gjc-migrate-agent-stage-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const AGENT_TRANSACTION_LOCK_OPTIONS = { staleMs: 60_000, retries: 600, retryDelayMs: 50 } as const;
@@ -199,7 +201,11 @@ function requireStringField(record: Record<string, unknown>, key: string): strin
 
 function requireDecimalField(record: Record<string, unknown>, key: string): string {
 	const value = requireStringField(record, key);
-	if (!/^(0|[1-9][0-9]*)$/.test(value)) {
+	if (
+		!/^(0|[1-9][0-9]*)$/.test(value) ||
+		value.length > MAX_U64_DECIMAL.length ||
+		(value.length === MAX_U64_DECIMAL.length && value > MAX_U64_DECIMAL)
+	) {
 		throw new MalformedAgentTransactionMarkerError(`retained agent transaction marker has an invalid ${key}`);
 	}
 	return value;
@@ -222,29 +228,48 @@ function requireComponentField(record: Record<string, unknown>, key: string): st
 }
 
 export async function readAgentTransactionMarker(markerPath: string): Promise<AgentTransactionMarker | undefined> {
-	let markerStat: BigIntStats;
+	let handle: FileHandle;
 	try {
-		markerStat = await fs.lstat(markerPath, { bigint: true });
+		handle = await fs.open(markerPath, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW);
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
+		if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+			throw new Error("retained agent transaction marker is not a regular file");
+		}
 		throw error;
-	}
-	if (!markerStat.isFile() || markerStat.isSymbolicLink()) {
-		throw new Error("retained agent transaction marker is not a regular file");
-	}
-	if (
-		process.platform !== "win32" &&
-		typeof process.getuid === "function" &&
-		markerStat.uid !== BigInt(process.getuid())
-	) {
-		throw new Error("retained agent transaction marker is not owned by the current user");
 	}
 	let content: string;
 	try {
-		content = await fs.readFile(markerPath, "utf-8");
+		const markerStat = await handle.stat({ bigint: true });
+		if (!markerStat.isFile()) {
+			throw new Error("retained agent transaction marker is not a regular file");
+		}
+		if (
+			process.platform !== "win32" &&
+			typeof process.getuid === "function" &&
+			markerStat.uid !== BigInt(process.getuid())
+		) {
+			throw new Error("retained agent transaction marker is not owned by the current user");
+		}
+		if (markerStat.size > BigInt(MAX_AGENT_TRANSACTION_MARKER_BYTES)) {
+			throw new MalformedAgentTransactionMarkerError("retained agent transaction marker exceeds the maximum size");
+		}
+		const buffer = Buffer.alloc(MAX_AGENT_TRANSACTION_MARKER_BYTES + 1);
+		let total = 0;
+		while (total < buffer.length) {
+			const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
+			if (bytesRead === 0) break;
+			total += bytesRead;
+		}
+		if (total > MAX_AGENT_TRANSACTION_MARKER_BYTES) {
+			throw new MalformedAgentTransactionMarkerError("retained agent transaction marker exceeds the maximum size");
+		}
+		content = buffer.subarray(0, total).toString("utf-8");
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
 		throw error;
+	} finally {
+		await handle.close();
 	}
 	let parsed: unknown;
 	try {
@@ -391,14 +416,93 @@ function markerDestinationNameMatches(marker: AgentTransactionMarker, destinatio
 		: actual === marker.destination;
 }
 
+type RetainedResidueKind = "source-alias" | "source-cleanup" | "destination-quarantine";
+
+interface RetainedResidueCandidate {
+	path: string;
+	stat: BigIntStats;
+	kind: RetainedResidueKind;
+	pid: string;
+	identity?: ExpectedRetainedIdentity;
+}
+
+async function lstatOptional(file: string): Promise<BigIntStats | undefined> {
+	try {
+		return await fs.lstat(file, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+}
+
+async function retainedFileMatchesIdentity(
+	file: string,
+	stat: BigIntStats,
+	identity: ExpectedRetainedIdentity,
+): Promise<boolean> {
+	if (stat.dev !== identity.dev || stat.ino !== identity.ino) return false;
+	if (identity.size !== undefined && stat.size !== identity.size) return false;
+	return sha256(await fs.readFile(file, "utf-8")) === identity.sha256;
+}
+
+/** Native cleanup placeholders are private empty single-link files created by exact replacement. */
+function isOwnedEmptyRetainedPlaceholder(stat: BigIntStats): boolean {
+	if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== 0n || stat.nlink !== 1n) return false;
+	if (process.platform !== "win32") {
+		if (typeof process.getuid === "function" && stat.uid !== BigInt(process.getuid())) return false;
+		if ((stat.mode & 0o077n) !== 0n) return false;
+	}
+	return true;
+}
+
+function isDistinctRetainedPlaceholder(stat: BigIntStats, identities: readonly ExpectedRetainedIdentity[]): boolean {
+	return isOwnedEmptyRetainedPlaceholder(stat) && identities.every(id => stat.dev !== id.dev || stat.ino !== id.ino);
+}
+
+async function classifyRetainedResidueCandidate(
+	filePath: string,
+	stat: BigIntStats,
+	kind: RetainedResidueKind,
+	pid: string,
+	identities: readonly ExpectedRetainedIdentity[],
+): Promise<RetainedResidueCandidate> {
+	if (!stat.isFile() || stat.isSymbolicLink()) {
+		throw new Error("retained agent transaction residue is not a regular file");
+	}
+	for (const identity of identities) {
+		if (await retainedFileMatchesIdentity(filePath, stat, identity)) {
+			return { path: filePath, stat, kind, pid, identity };
+		}
+	}
+	if (!isDistinctRetainedPlaceholder(stat, identities)) {
+		throw new Error("refusing to remove a retained transaction file with an unexpected identity");
+	}
+	return { path: filePath, stat, kind, pid };
+}
+
+async function removeVerifiedRetainedPlaceholder(file: string, expectedStat: BigIntStats): Promise<void> {
+	const stat = await lstatOptional(file);
+	if (!stat) return;
+	if (stat.dev !== expectedStat.dev || stat.ino !== expectedStat.ino || !isOwnedEmptyRetainedPlaceholder(stat)) {
+		throw new Error("refusing to remove a retained transaction placeholder with an unexpected identity");
+	}
+	await fs.rm(file, { force: true });
+}
+
 /**
  * Reconcile native retained residue that includes a process id in its name.
  * POSIX exact replacement keeps the exchanged predecessor at
  * `.gjc-exact-replace-source-<sourceDev>-<sourceIno>-<pid>` and its
- * exact-unlink cleanup uses process-scoped quarantine names. Each match is
- * identity- and content-verified against the marker before removal.
+ * exact-unlink cleanup uses process-scoped quarantine names. A crash before an
+ * exact-unlink exchange can leave the exchange placeholder there instead of the
+ * expected inode; that intermediate state is only accepted when its same-pid
+ * peer still holds the marker-bound identity that proves the crash state.
  */
-async function cleanupNativePidRetainedResidue(dir: string, marker: AgentTransactionMarker): Promise<void> {
+async function cleanupNativePidRetainedResidue(
+	destination: string,
+	dir: string,
+	marker: AgentTransactionMarker,
+): Promise<void> {
 	const entries = await fs.readdir(dir, { withFileTypes: true });
 	const sourceDev = BigInt(marker.sourceDev);
 	const sourceIno = BigInt(marker.sourceIno);
@@ -427,27 +531,120 @@ async function cleanupNativePidRetainedResidue(dir: string, marker: AgentTransac
 	const sourcePrefix = `.gjc-exact-replace-source-${toHexU64(sourceDev)}-${toHexU64(sourceIno)}-`;
 	const sourceCleanupPrefix = `.gjc-exact-replace-source-cleanup-${toHexU64(sourceIno)}-`;
 	const destinationQuarantinePrefix = `.gjc-exact-replace-destination-${toHexU64(destinationIno)}-`;
+	const candidates: RetainedResidueCandidate[] = [];
 	for (const entry of entries) {
 		const name = entry.name;
 		let prefix: string | undefined;
+		let kind: RetainedResidueKind | undefined;
 		let identities: readonly ExpectedRetainedIdentity[] | undefined;
 		if (name.startsWith(sourcePrefix)) {
 			prefix = sourcePrefix;
+			kind = "source-alias";
 			// Before exchange this alias holds the source; after exchange it holds the
 			// superseded destination that was swapped into the private name.
 			identities = [sourceIdentity, destinationIdentity];
 		} else if (name.startsWith(sourceCleanupPrefix)) {
 			prefix = sourceCleanupPrefix;
+			kind = "source-cleanup";
 			identities = [sourceIdentity];
 		} else if (name.startsWith(destinationQuarantinePrefix)) {
 			prefix = destinationQuarantinePrefix;
+			kind = "destination-quarantine";
 			identities = [destinationIdentity, scrubbedDestinationIdentity];
 		}
-		if (!prefix || !identities) continue;
+		if (!prefix || !kind || !identities) continue;
 		const suffix = name.slice(prefix.length);
 		// Native names use a lowercase hexadecimal process id (`{:x}`).
 		if (!/^[1-9a-f][0-9a-f]*$/.test(suffix)) continue;
-		await removeVerifiedRetainedFileMatching(path.join(dir, name), identities);
+		const filePath = path.join(dir, name);
+		const stat = await lstatOptional(filePath);
+		if (!stat) continue;
+		candidates.push(await classifyRetainedResidueCandidate(filePath, stat, kind, suffix, identities));
+	}
+
+	const stagedPath = path.join(dir, marker.stagedName);
+	const stagedStat = await lstatOptional(stagedPath);
+	let stagedIdentity: ExpectedRetainedIdentity | undefined;
+	let stagedPlaceholder = false;
+	if (stagedStat) {
+		if (!stagedStat.isFile() || stagedStat.isSymbolicLink()) {
+			throw new Error("retained agent transaction residue is not a regular file");
+		}
+		if (await retainedFileMatchesIdentity(stagedPath, stagedStat, sourceIdentity)) {
+			stagedIdentity = sourceIdentity;
+		} else if (isDistinctRetainedPlaceholder(stagedStat, [sourceIdentity, destinationIdentity])) {
+			stagedPlaceholder = true;
+		} else {
+			throw new Error("refusing to remove a retained transaction file with an unexpected identity");
+		}
+	}
+
+	const aliasesByPid = new Map<string, RetainedResidueCandidate[]>();
+	const destinationQuarantinesByPid = new Map<string, RetainedResidueCandidate[]>();
+	for (const candidate of candidates) {
+		const bucket =
+			candidate.kind === "source-alias"
+				? aliasesByPid
+				: candidate.kind === "destination-quarantine"
+					? destinationQuarantinesByPid
+					: undefined;
+		if (!bucket) continue;
+		const list = bucket.get(candidate.pid);
+		if (list) list.push(candidate);
+		else bucket.set(candidate.pid, [candidate]);
+	}
+
+	for (const candidate of candidates) {
+		if (candidate.identity) continue;
+		let provenance = false;
+		if (candidate.kind === "source-cleanup") {
+			provenance =
+				stagedIdentity === sourceIdentity &&
+				Boolean(aliasesByPid.get(candidate.pid)?.some(alias => alias.identity === destinationIdentity));
+		} else if (candidate.kind === "source-alias") {
+			provenance = Boolean(
+				destinationQuarantinesByPid
+					.get(candidate.pid)
+					?.some(
+						entry => entry.identity === destinationIdentity || entry.identity === scrubbedDestinationIdentity,
+					),
+			);
+		} else {
+			provenance = Boolean(aliasesByPid.get(candidate.pid)?.some(alias => alias.identity === destinationIdentity));
+		}
+		if (!provenance) {
+			throw new Error("refusing to remove a retained transaction placeholder without transaction provenance");
+		}
+	}
+	if (stagedPlaceholder) {
+		const hasSourceCleanupIdentity = candidates.some(
+			candidate => candidate.kind === "source-cleanup" && candidate.identity === sourceIdentity,
+		);
+		let destinationHasSourceIdentity = false;
+		if (!hasSourceCleanupIdentity) {
+			const destinationStat = await lstatOptional(destination);
+			if (destinationStat?.isFile() && !destinationStat.isSymbolicLink()) {
+				destinationHasSourceIdentity = await retainedFileMatchesIdentity(
+					destination,
+					destinationStat,
+					sourceIdentity,
+				);
+			}
+		}
+		if (!hasSourceCleanupIdentity && !destinationHasSourceIdentity) {
+			throw new Error("refusing to remove a retained transaction placeholder without transaction provenance");
+		}
+	}
+
+	// Remove placeholders before the identity-bearing peers that authenticate
+	// them, so an interrupted retry cannot strand a placeholder without evidence.
+	for (const candidate of candidates) {
+		if (!candidate.identity) await removeVerifiedRetainedPlaceholder(candidate.path, candidate.stat);
+	}
+	if (stagedPlaceholder && stagedStat) await removeVerifiedRetainedPlaceholder(stagedPath, stagedStat);
+	if (stagedIdentity) await removeVerifiedRetainedFileMatching(stagedPath, [stagedIdentity]);
+	for (const candidate of candidates) {
+		if (candidate.identity) await removeVerifiedRetainedFileMatching(candidate.path, [candidate.identity]);
 	}
 }
 
@@ -466,13 +663,7 @@ async function cleanupMarkerResidue(destination: string, marker: AgentTransactio
 		BigInt(marker.sourceIno),
 		marker.sourceSha256,
 	);
-	await removeVerifiedRetainedFile(
-		path.join(dir, marker.stagedName),
-		BigInt(marker.sourceDev),
-		BigInt(marker.sourceIno),
-		marker.sourceSha256,
-	);
-	await cleanupNativePidRetainedResidue(dir, marker);
+	await cleanupNativePidRetainedResidue(destination, dir, marker);
 }
 
 /**

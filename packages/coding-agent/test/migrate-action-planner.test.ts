@@ -10,10 +10,18 @@ import { planMigration } from "../src/migrate/action-planner";
 import {
 	AgentTransactionTestHooks,
 	agentTransactionMarkerPath,
+	MalformedAgentTransactionMarkerError,
+	readAgentTransactionMarker,
 	writeAgentTransactionMarker,
 } from "../src/migrate/agent-transaction";
 import { executeActions } from "../src/migrate/executor";
-import { copyExtendedAttributes, FsMetadataTestHooks, type XattrOps } from "../src/migrate/fs-metadata";
+import {
+	copyExtendedAttributes,
+	copyWindowsSecurityDescriptor,
+	FsMetadataTestHooks,
+	type WindowsAclOps,
+	type XattrOps,
+} from "../src/migrate/fs-metadata";
 import type {
 	AdapterResult,
 	AgentCandidate,
@@ -1838,6 +1846,142 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
+	test("retry reconciles a pre-exchange source-cleanup placeholder before retiring the marker", async () => {
+		const oldContent = "---\nname: executor\n---\nOld prompt";
+		const newContent = "---\nname: claude-code-executor\n---\nOld prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const oldStat = await fs.lstat(destination, { bigint: true });
+		const stagedName = `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`;
+		const stagedPath = path.join(dest.agentsDir, stagedName);
+		await fs.writeFile(stagedPath, newContent, "utf-8");
+		const sourceStat = await fs.lstat(stagedPath, { bigint: true });
+		const aliasPath = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-source-${hexU64(sourceStat.dev)}-${hexU64(sourceStat.ino)}-${process.pid}`,
+		);
+		await fs.rename(destination, aliasPath);
+		await fs.link(stagedPath, destination);
+		const placeholderPath = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-source-cleanup-${hexU64(sourceStat.ino)}-${process.pid}`,
+		);
+		await fs.writeFile(placeholderPath, "", { mode: 0o600 });
+		await writeAgentTransactionMarker(destination, {
+			version: 1,
+			destination: path.basename(destination),
+			destinationDev: oldStat.dev.toString(),
+			destinationIno: oldStat.ino.toString(),
+			destinationSha256: testSha256(oldContent),
+			sourceDev: sourceStat.dev.toString(),
+			sourceIno: sourceStat.ino.toString(),
+			sourceSha256: testSha256(newContent),
+			stagedName,
+		});
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		expect(
+			await fs.access(agentTransactionMarkerPath(destination)).then(
+				() => true,
+				() => false,
+			),
+		).toBe(false);
+	});
+
+	test("retry reconciles an exchanged source-cleanup placeholder at the staged path", async () => {
+		const oldContent = "---\nname: executor\n---\nOld prompt";
+		const newContent = "---\nname: claude-code-executor\n---\nOld prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const oldStat = await fs.lstat(destination, { bigint: true });
+		const stagedName = `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`;
+		const stagedPath = path.join(dest.agentsDir, stagedName);
+		await fs.writeFile(stagedPath, newContent, "utf-8");
+		const sourceStat = await fs.lstat(stagedPath, { bigint: true });
+		const aliasPath = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-source-${hexU64(sourceStat.dev)}-${hexU64(sourceStat.ino)}-${process.pid}`,
+		);
+		await fs.rename(destination, aliasPath);
+		await fs.link(stagedPath, destination);
+		const quarantinePath = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-source-cleanup-${hexU64(sourceStat.ino)}-${process.pid}`,
+		);
+		await fs.rename(stagedPath, quarantinePath);
+		await fs.writeFile(stagedPath, "", { mode: 0o600 });
+		const generated = await writeAgentTransactionMarker(destination, {
+			version: 1,
+			destination: path.basename(destination),
+			destinationDev: oldStat.dev.toString(),
+			destinationIno: oldStat.ino.toString(),
+			destinationSha256: testSha256(oldContent),
+			sourceDev: sourceStat.dev.toString(),
+			sourceIno: sourceStat.ino.toString(),
+			sourceSha256: testSha256(newContent),
+			stagedName,
+		});
+		expect(generated).toBeTruthy();
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+	});
+
+	test("retry rejects an unauthenticated empty source-cleanup placeholder", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const destinationStat = await fs.lstat(destination, { bigint: true });
+		const placeholderPath = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-source-cleanup-${hexU64(222n)}-${process.pid}`,
+		);
+		await fs.writeFile(placeholderPath, "", { mode: 0o600 });
+		const markerPath = await writeAgentTransactionMarker(destination, {
+			version: 1,
+			destination: path.basename(destination),
+			destinationDev: destinationStat.dev.toString(),
+			destinationIno: destinationStat.ino.toString(),
+			destinationSha256: testSha256(oldContent),
+			sourceDev: "111",
+			sourceIno: "222",
+			sourceSha256: testSha256(oldContent),
+			stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
+		});
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", oldContent)] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+		const [executed] = await executeActions(planned.actions, { project: true });
+		expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+		expect(await fs.readFile(placeholderPath, "utf-8")).toBe("");
+		expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
+		expect(
+			await fs.access(markerPath).then(
+				() => true,
+				() => false,
+			),
+		).toBe(true);
+	});
+
 	test("successful legacy repair removes its replacement quarantine residue", async () => {
 		const candidate = agent("executor");
 		await writeDestAgentContent("claude-code-executor", candidate.content);
@@ -2009,6 +2153,33 @@ describe("legacy agent repair regressions", () => {
 		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("imported");
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
 		expect(await fs.readFile(destination, "utf-8")).toContain("name: custom-agent");
+	});
+
+	test("oversized transaction marker is rejected before parsing", async () => {
+		await fs.mkdir(dest.agentsDir, { recursive: true });
+		const markerPath = agentTransactionMarkerPath(path.join(dest.agentsDir, "custom-agent.md"));
+		await fs.writeFile(markerPath, "x".repeat(4097), "utf-8");
+		await expect(readAgentTransactionMarker(markerPath)).rejects.toBeInstanceOf(MalformedAgentTransactionMarkerError);
+	});
+
+	test("transaction marker identity decimals outside u64 are rejected", async () => {
+		await fs.mkdir(dest.agentsDir, { recursive: true });
+		const markerPath = agentTransactionMarkerPath(path.join(dest.agentsDir, "custom-agent.md"));
+		const marker = {
+			version: 1,
+			destination: "custom-agent.md",
+			destinationDev: "1",
+			destinationIno: "2",
+			destinationSha256: testSha256("old"),
+			sourceDev: "3",
+			sourceIno: "4",
+			sourceSha256: testSha256("new"),
+			stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
+		};
+		await fs.writeFile(markerPath, JSON.stringify({ ...marker, destinationDev: "18446744073709551616" }), "utf-8");
+		await expect(readAgentTransactionMarker(markerPath)).rejects.toThrow(/invalid destinationDev/);
+		await fs.writeFile(markerPath, JSON.stringify({ ...marker, sourceIno: "9".repeat(100) }), "utf-8");
+		await expect(readAgentTransactionMarker(markerPath)).rejects.toThrow(/invalid sourceIno/);
 	});
 
 	test("interrupted markerless restore reconciles a hard-linked retained alias on retry", async () => {
@@ -2429,6 +2600,104 @@ describe("copyExtendedAttributes", () => {
 		} finally {
 			FsMetadataTestHooks.xattrOps = original;
 		}
+	});
+
+	test("preserves Windows owner, group, DACL, and SACL including protected states", () => {
+		const source = "C:\\migrate\\source.md";
+		const target = "C:\\migrate\\target.md";
+		const setCalls: Array<{
+			path: string;
+			objectType: number;
+			securityInfo: number;
+			owner: number | bigint | null;
+			group: number | bigint | null;
+			dacl: number | bigint | null;
+			sacl: number | bigint | null;
+		}> = [];
+		let descriptorControl: number | undefined;
+		let freed: number | undefined;
+		const ops: WindowsAclOps = {
+			getNamedSecurityInfoW(path, objectType, securityInfo, owner, group, dacl, sacl, descriptor) {
+				expect(path).toBe(source);
+				expect(objectType).toBe(1);
+				expect(securityInfo).toBe(0x1 | 0x2 | 0x4 | 0x8);
+				owner[0] = 101n;
+				group[0] = 202n;
+				dacl[0] = 303n;
+				sacl[0] = 404n;
+				descriptor[0] = 505n;
+				return 0;
+			},
+			getSecurityDescriptorControl(descriptor, control, revision) {
+				descriptorControl = descriptor;
+				control[0] = 0x1000 | 0x2000;
+				revision[0] = 1;
+				return 1;
+			},
+			setNamedSecurityInfoW(path, objectType, securityInfo, owner, group, dacl, sacl) {
+				setCalls.push({ path, objectType, securityInfo, owner, group, dacl, sacl });
+				return 0;
+			},
+			localFree(pointer) {
+				freed = pointer;
+				return 0;
+			},
+			lastError: () => 999,
+		};
+		const original = FsMetadataTestHooks.windowsAclOps;
+		FsMetadataTestHooks.windowsAclOps = ops;
+		try {
+			copyWindowsSecurityDescriptor(source, target);
+		} finally {
+			FsMetadataTestHooks.windowsAclOps = original;
+		}
+		expect(descriptorControl).toBe(505);
+		expect(freed).toBe(505);
+		expect(setCalls).toEqual([
+			{
+				path: target,
+				objectType: 1,
+				securityInfo: 0x1 | 0x2 | 0x4 | 0x8 | 0x80000000 | 0x40000000,
+				owner: 101,
+				group: 202,
+				dacl: 303,
+				sacl: 404,
+			},
+		]);
+	});
+
+	test("fails closed when a Windows security descriptor cannot be applied", () => {
+		let freed: number | undefined;
+		const ops: WindowsAclOps = {
+			getNamedSecurityInfoW(_path, _objectType, _securityInfo, owner, group, dacl, sacl, descriptor) {
+				owner[0] = 101n;
+				group[0] = 202n;
+				dacl[0] = 303n;
+				sacl[0] = 404n;
+				descriptor[0] = 505n;
+				return 0;
+			},
+			getSecurityDescriptorControl(_descriptor, control, _revision) {
+				control[0] = 0;
+				return 1;
+			},
+			setNamedSecurityInfoW: () => 5,
+			localFree(pointer) {
+				freed = pointer;
+				return 0;
+			},
+			lastError: () => 0,
+		};
+		const original = FsMetadataTestHooks.windowsAclOps;
+		FsMetadataTestHooks.windowsAclOps = ops;
+		try {
+			expect(() => copyWindowsSecurityDescriptor("C:\\source.md", "C:\\target.md")).toThrow(
+				/failed to preserve destination security descriptor: Windows error 5/,
+			);
+		} finally {
+			FsMetadataTestHooks.windowsAclOps = original;
+		}
+		expect(freed).toBe(505);
 	});
 });
 
