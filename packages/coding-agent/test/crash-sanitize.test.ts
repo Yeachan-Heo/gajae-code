@@ -68,6 +68,35 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("«redacted");
 	});
 
+	it("redacts unterminated multiline credentials before egress", () => {
+		for (const input of [
+			'password="first-secret\nsecret-continuation',
+			'database: sqlite\npassword="first-secret\nsecret-continuation',
+		]) {
+			const verdict = sanitizeExternalCrashV1(input);
+			expect(verdict.ok).toBe(true);
+			if (verdict.ok) {
+				expect(verdict.value).not.toContain("secret-continuation");
+				expect(verdict.value).toContain("«redacted»");
+			}
+		}
+	});
+
+	it("redacts closed multiline credentials followed by concatenation before egress", () => {
+		for (const input of [
+			"database: sqlite\npassword=`first-secret\nsecret-continuation` + suffix",
+			'database: sqlite\npassword="first-secret\nsecret-continuation" + suffix',
+		]) {
+			const verdict = sanitizeExternalCrashV1(input);
+			expect(verdict.ok).toBe(true);
+			if (verdict.ok) {
+				expect(verdict.value).not.toContain("secret-continuation");
+				expect(verdict.value).toContain("«redacted»");
+				expect(verdict.value).toContain("+ suffix");
+			}
+		}
+	});
+
 	it("refuses rather than guessing when an opaque inline payload survives", () => {
 		// A `data:` URI has no origin to reduce to, so no rule can vouch for it and
 		// the scanner refuses instead of shipping an unreviewed base64 blob.

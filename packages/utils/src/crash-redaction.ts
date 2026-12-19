@@ -590,6 +590,9 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				if (text[end] === quote) break;
 			}
 			const value = text.slice(start, end);
+			// Redact every multiline value through its boundary, including an unterminated
+			// quote and a closed value followed by a suffix expression. The closing quote
+			// and any suffix stay untouched because `copied` resumes at `end`.
 			if (value.includes("\n")) {
 				output +=
 					text.slice(copied, start) +
