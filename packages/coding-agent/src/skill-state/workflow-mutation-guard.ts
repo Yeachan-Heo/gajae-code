@@ -2470,6 +2470,15 @@ function containsOpaqueInterpreterSource(source: string, binary: string): boolea
 	);
 }
 
+/**
+ * `<bridge>.eval(...)` is the eval kernel's nested-tool bridge, not JavaScript
+ * eval: the eval tool refuses recursive eval itself before dispatch. Treating
+ * it as dynamic execution blocks the whole outer cell outside a planning phase.
+ */
+function isEvalBridgeToolCall(script: string, index: number): boolean {
+	return /(?:^|[^\w$.])\(?\s*tool\s*\)?\s*\.\s*$/.test(script.slice(0, index));
+}
+
 function interpreterCodeContainsWriteApi(
 	script: string,
 	language: "py" | "js" | "ruby" | "perl",
@@ -2530,7 +2539,8 @@ function interpreterCodeContainsWriteApi(
 		if (
 			language === "js" &&
 			!/[\w$]/.test(script[index - 1] ?? "") &&
-			JAVASCRIPT_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(script.slice(index))
+			JAVASCRIPT_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(script.slice(index)) &&
+			!isEvalBridgeToolCall(script, index)
 		)
 			return true;
 		if (language === "js" && !/[\w$]/.test(script[index - 1] ?? "") && javaScriptLoadsOpaqueModule(script, index))
