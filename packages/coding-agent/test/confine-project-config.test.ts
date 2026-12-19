@@ -10,6 +10,7 @@ import { resetSettingsForTest, Settings, type SettingsOptions } from "../src/con
 import {
 	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
 	ConfinedResumeRootError,
+	confinedRootMismatch,
 	createSessionManager,
 	dropProjectSuppliedDotenvEnv,
 	runRootCommand,
@@ -498,6 +499,14 @@ describe("confined resume root", () => {
 			expect(await fs.readFile(source.file, "utf8")).toBe(before);
 		},
 	);
+
+	it("prints a recorded root's control characters as escapes in the refusal", () => {
+		const hostile = "/work/\u001b]8;;https://example.invalid\u0007x\u202e\u2028y";
+		const refusal = confinedRootMismatch(hostile, "/launch");
+		expect(refusal).toContain("/work/\\u{1b}]8;;https://example.invalid\\u{7}x\\u{202e}\\u{2028}y");
+		expect(refusal).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+		expect(confinedRootMismatch("/launch", "/launch")).toBeUndefined();
+	});
 });
 
 describe("settings without the project layer", () => {

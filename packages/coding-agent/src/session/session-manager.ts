@@ -327,6 +327,7 @@ import {
 	type FilesystemScope,
 	isConfinedScope,
 	parseFilesystemScope,
+	printableRecordedPath,
 	sessionMatchesConfinement,
 } from "./session-confinement";
 import { type SessionManagerReadAccess, sessionManagerReadCapability } from "./session-manager-internal";
@@ -10180,7 +10181,7 @@ export class SessionManager {
 		const root = snapshot.filesystemScope !== undefined ? snapshot.cwd : header?.cwd;
 		if (root === undefined || path.resolve(root) !== path.resolve(this.cwd)) {
 			throw new Error(
-				`Cannot restore a session confined to ${root ?? "an unknown root"} into one confined to ${this.cwd}.`,
+				`Cannot restore a session confined to ${root === undefined ? "an unknown root" : printableRecordedPath(root)} into one confined to ${printableRecordedPath(this.cwd)}.`,
 			);
 		}
 	}
@@ -11615,7 +11616,7 @@ export class SessionManager {
 		const root = this.getCwd();
 		if (target.cwd === undefined || resolveEquivalentPath(target.cwd) !== resolveEquivalentPath(root)) {
 			throw new Error(
-				`Cannot switch a session confined to ${root} to one confined to ${target.cwd ?? "an unknown root"}.`,
+				`Cannot switch a session confined to ${printableRecordedPath(root)} to one confined to ${target.cwd === undefined ? "an unknown root" : printableRecordedPath(target.cwd)}.`,
 			);
 		}
 	}

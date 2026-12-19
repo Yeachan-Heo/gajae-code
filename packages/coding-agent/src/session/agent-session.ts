@@ -665,6 +665,7 @@ import {
 	recordedSummaryLanguage,
 } from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
+import { printableRecordedPath } from "./session-confinement";
 import { formatSessionDumpText } from "./session-dump-format";
 import type {
 	BranchSummaryEntry,
@@ -37415,7 +37416,7 @@ export class AgentSession {
 					(target.cwd === undefined || resolveEquivalentPath(target.cwd) !== resolveEquivalentPath(root))
 				) {
 					throw new Error(
-						`Cannot switch a session confined to ${root} to one confined to ${target.cwd ?? "an unknown root"}.`,
+						`Cannot switch a session confined to ${printableRecordedPath(root)} to one confined to ${target.cwd === undefined ? "an unknown root" : printableRecordedPath(target.cwd)}.`,
 					);
 				}
 			}

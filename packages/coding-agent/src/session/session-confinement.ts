@@ -45,3 +45,12 @@ export function assertConfinementSupported(platform: NodeJS.Platform = process.p
 export function sessionMatchesConfinement(session: ScopeCarrier, confined: boolean): boolean {
 	return isConfinedScope(session) === confined;
 }
+
+/**
+ * A path a transcript header recorded, for a message printed to the terminal: the header is
+ * not trusted, so control, format, and line-separator characters (an escape sequence, say)
+ * are shown as `\u{…}` escapes instead of reaching the terminal. Compare the raw value.
+ */
+export function printableRecordedPath(value: string): string {
+	return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, char => `\\u{${char.codePointAt(0)!.toString(16)}}`);
+}

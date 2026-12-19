@@ -116,7 +116,11 @@ import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/s
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { setPrimaryControlSurface } from "./session/primary-control-surface";
-import { isConfinementSupported, sessionMatchesConfinement } from "./session/session-confinement";
+import {
+	isConfinementSupported,
+	printableRecordedPath,
+	sessionMatchesConfinement,
+} from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
@@ -1097,11 +1101,11 @@ function isSessionPathArgument(sessionArg: string): boolean {
  */
 export function confinedRootMismatch(sessionRoot: string, launchRoot: string): string | undefined {
 	if (resolveEquivalentPath(sessionRoot) === resolveEquivalentPath(launchRoot)) return undefined;
-	return `--confine refused: the session is confined to ${sessionRoot}, not to this directory (${launchRoot}). A confined session resumes only in its own root: run gjc --confine there.`;
+	return `--confine refused: the session is confined to ${printableRecordedPath(sessionRoot)}, not to this directory (${printableRecordedPath(launchRoot)}). A confined session resumes only in its own root: run gjc --confine there.`;
 }
 
 function confinedUnknownRootRefusal(launchRoot: string): string {
-	return `--confine refused: the session does not record the root it is confined to, so it cannot run in this directory (${launchRoot}). A confined session resumes only in its own root: run gjc --confine there.`;
+	return `--confine refused: the session does not record the root it is confined to, so it cannot run in this directory (${printableRecordedPath(launchRoot)}). A confined session resumes only in its own root: run gjc --confine there.`;
 }
 
 /**
