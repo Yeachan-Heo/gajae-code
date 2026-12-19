@@ -170,7 +170,7 @@ describe("SDK broker WebSocket transport", () => {
 		let flagged: SdkClient | undefined;
 		let plain: SdkClient | undefined;
 		let ws: WebSocket | undefined;
-			try {
+		try {
 			const plainWs = await connect(`${discovery.url}/?token=${discovery.token}&acpParentEnrollment=1`);
 			const plainHello = await nextFrame(plainWs);
 			plainWs.close();
