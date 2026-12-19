@@ -2512,7 +2512,8 @@ export class SelectorController {
 			const manager = this.ctx.sessionManager;
 			if (manager.isManagedDestination()) {
 				selector.setAllSessionsLoader(async () => {
-					const all = await manager.listForResumePickerReadOnly("all");
+					// Picker-only visibility rule (#8028) applies to every picker scope.
+					const all = await excludeMetadataOnlySessions(await manager.listForResumePickerReadOnly("all"));
 					const markers = await probeHeldSessions(
 						resolveSessionOwnership(),
 						all.map(session => session.id),

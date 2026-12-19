@@ -44,7 +44,7 @@ function createContext(currentSessionFile: string): {
 	showHookConfirm: (title: string, message: string) => Promise<boolean>;
 	newSession: () => Promise<boolean>;
 	prepareManagedCandidateForStrictAdoption: Mock<(targetPath: string) => Promise<string>>;
-	listForResumePickerReadOnly: Mock<() => Promise<SessionInfo[]>>;
+	listForResumePickerReadOnly: Mock<(scope?: "current" | "all") => Promise<SessionInfo[]>>;
 	switchSession: Mock<(targetPath: string) => Promise<boolean>>;
 } {
 	const calls: string[] = [];
@@ -80,7 +80,7 @@ function createContext(currentSessionFile: string): {
 		return true;
 	});
 	const prepareManagedCandidateForStrictAdoption = vi.fn(async (targetPath: string) => targetPath);
-	const listForResumePickerReadOnly = vi.fn(async () => [] as SessionInfo[]);
+	const listForResumePickerReadOnly = vi.fn(async (_scope?: "current" | "all") => [] as SessionInfo[]);
 	const ctx = {
 		editorContainer,
 		editor: {},
@@ -434,6 +434,59 @@ describe("SelectorController session deletion", () => {
 
 			const sessionList = selector.getSessionList() as unknown as { allSessions: SessionInfo[] };
 			expect(sessionList.allSessions.map(session => session.path)).toEqual([conversation.path]);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves startup-only sessions out of the /resume selector's all-directories scope (#8028)", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-selector-metadata-only-all-"));
+		try {
+			const remoteStartupFile = path.join(dir, "remote-startup-only.jsonl");
+			await Bun.write(
+				remoteStartupFile,
+				`${[
+					{ type: "session", id: "remote-startup-only", version: 5, cwd: "/tmp/other" },
+					{ type: "model_change", id: "e1", parentId: null, model: "test/model", role: "default" },
+				]
+					.map(record => JSON.stringify(record))
+					.join("\n")}\n`,
+			);
+			const remoteStartup: SessionInfo = {
+				...makeSessionInfo(remoteStartupFile),
+				cwd: "/tmp/other",
+				title: undefined,
+				messageCount: 0,
+				size: (await fs.stat(remoteStartupFile)).size,
+				firstMessage: "(no messages)",
+			};
+			const conversation = makeSessionInfo("/tmp/project/sessions/conversation.jsonl");
+			const remoteConversation = {
+				...makeSessionInfo("/tmp/other/sessions/remote-conversation.jsonl"),
+				cwd: "/tmp/other",
+			};
+			const { ctx, listForResumePickerReadOnly, setManagedDestination } = createContext(conversation.path);
+			setManagedDestination(true);
+			listForResumePickerReadOnly.mockImplementation(async (scope?: "current" | "all") =>
+				scope === "all" ? [conversation, remoteStartup, remoteConversation] : [conversation],
+			);
+			const controller = new SelectorController(ctx);
+
+			await controller.showSessionSelector();
+			const selector = ctx.editorContainer.children[0];
+			if (!(selector instanceof SessionSelectorComponent)) {
+				throw new Error("Expected session selector component");
+			}
+
+			selector.handleInput("\u001b[D");
+			const sessionList = selector.getSessionList() as unknown as { allSessions: SessionInfo[] };
+			for (let attempt = 0; attempt < 500 && sessionList.allSessions.length < 2; attempt++) {
+				await Bun.sleep(1);
+			}
+			expect(sessionList.allSessions.map(session => session.path).sort()).toEqual(
+				[conversation.path, remoteConversation.path].sort(),
+			);
+			expect(listForResumePickerReadOnly).toHaveBeenCalledWith("all");
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
