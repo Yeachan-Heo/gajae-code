@@ -2942,8 +2942,15 @@ export async function runRootCommand(
 	sessionOptions.hasUI = isInteractive;
 	sessionOptions.notificationHostModeSupported = isInteractive;
 	// Print parents also need a private SDK host endpoint for authenticated
-	// parent-owner enrollment; ACP itself is broker-backed and builds no local session.
-	sessionOptions.sdkHostModeSupported = isInteractive || mode !== "acp";
+	// parent-owner enrollment; ACP itself is broker-backed and builds no local
+	// session. Keep ordinary one-shot print runs without a possible hostparent
+	// path on the previous no-host behavior.
+	const printParentCandidate =
+		mode !== "acp" &&
+		!parsedArgs.noTools &&
+		(!parsedArgs.noSession || parsedArgs.allowPersistedChildren === true) &&
+		(!parsedArgs.tools || parsedArgs.tools.some(name => name.toLowerCase() === "subsession"));
+	sessionOptions.sdkHostModeSupported = isInteractive || printParentCandidate;
 	setPrimaryControlSurface(sessionOptions, "cli");
 	sessionOptions.settings = settingsInstance;
 	sessionOptions.masterModeContext = masterModeContext;

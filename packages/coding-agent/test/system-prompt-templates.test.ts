@@ -422,6 +422,33 @@ describe("system Handlebars prompt templates", () => {
 		expect(rendered).not.toContain("delegate implementation through `task` with `isolated: true`");
 	});
 
+	test("documents that hosted children cannot delegate through subsession", async () => {
+		const sdkDocs = await Bun.file(path.resolve(import.meta.dir, "../../../docs/sdk.md")).text();
+		expect(sdkDocs).toContain("Hosted children cannot delegate\nthrough `subsession` or `task`");
+		expect(sdkDocs).not.toContain("Hosted children can delegate");
+	});
+
+	test("switches default delegation guidance to subsession when the tool is available", async () => {
+		const systemTemplate = await Bun.file(path.join(systemPromptsDir, "system-prompt.md")).text();
+		const toolTemplates = path.resolve(import.meta.dir, "../src/prompts/tools");
+		const withSubsession = prompt.render(systemTemplate, {
+			...baseRenderContext,
+			tools: [...(baseRenderContext.tools as string[]), "subsession"],
+			toolRefs: { ...(baseRenderContext.toolRefs as Record<string, string>), subsession: "subsession" },
+		});
+		expect(withSubsession).toContain("<subsession-delegation>");
+		expect(withSubsession).toContain("gjc attach <sessionId>");
+		expect(withSubsession).toContain("instead of launching `gjc` or `gjc -p` through bash");
+		const withoutSubsession = prompt.render(systemTemplate, baseRenderContext);
+		expect(withoutSubsession).not.toContain("<subsession-delegation>");
+		const bash = await Bun.file(path.join(toolTemplates, "bash.md")).text();
+		expect(prompt.render(bash, baseRenderContext)).toContain("Do not use bash to launch `gjc` or `gjc -p`");
+		const task = await Bun.file(path.join(toolTemplates, "task.md")).text();
+		expect(prompt.render(task, baseRenderContext)).toContain("use the `subsession` tool when available");
+		const subsession = await Bun.file(path.join(toolTemplates, "subsession.md")).text();
+		expect(subsession).toContain("default for persistent, independently attachable delegated work");
+	});
+
 	test("keeps system and project as separate ordered blocks; volatile facts excluded from stable prefix", async () => {
 		await withTempDir(async dir => {
 			const workspaceTree = {

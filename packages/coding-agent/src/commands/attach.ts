@@ -1,8 +1,13 @@
+import * as path from "node:path";
 import { getAgentDir, sanitizeDisplayLine } from "@gajae-code/utils";
 import { Args, Command, Flags } from "@gajae-code/utils/cli";
 import { runAttachedSessionTerminal } from "../modes/attached-session-mode";
 import { initTheme } from "../modes/theme/theme";
 import { AttachedSession, describeAttachedError } from "../sdk/attached-session";
+
+export function resolveAttachAgentDir(value: unknown): string {
+	return typeof value === "string" && value.length > 0 ? path.resolve(value) : getAgentDir();
+}
 
 export function formatAttachTerminalError(error: unknown): string {
 	return sanitizeDisplayLine(describeAttachedError(error)).replace(/\t/g, " ");
@@ -27,12 +32,16 @@ export default class Attach extends Command {
 		"read-only": Flags.boolean({
 			description: "Start in read-only live view mode (default; press c in the terminal to enable controls)",
 		}),
+		"agent-dir": Flags.string({
+			description: "Agent directory holding the child's SDK broker (default: the configured agent directory)",
+		}),
 	};
 
 	static examples = [
 		`$ gjc attach ses_abc123`,
 		`$ gjc attach --session ses_abc123`,
 		`$ gjc attach ses_abc123 --read-only`,
+		`$ gjc attach ses_abc123 --agent-dir /custom/gjc-agent`,
 	];
 
 	async run(): Promise<void> {
@@ -46,7 +55,7 @@ export default class Attach extends Command {
 		}
 		const sessionId = selected || positional;
 		if (!sessionId) {
-			process.stderr.write("Usage: gjc attach <sessionId> [--read-only]\n");
+			process.stderr.write("Usage: gjc attach <sessionId> [--read-only] [--agent-dir <dir>]\n");
 			process.exitCode = 2;
 			return;
 		}
@@ -56,7 +65,7 @@ export default class Attach extends Command {
 			return;
 		}
 		const attached = new AttachedSession({
-			agentDir: getAgentDir(),
+			agentDir: resolveAttachAgentDir(flags["agent-dir"]),
 			sessionId,
 			controlMode: false,
 		});

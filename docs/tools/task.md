@@ -1,6 +1,6 @@
 # task
 
-> Launch subagents for parallel, optionally isolated work.
+> Launch lightweight in-process subagents for parallel, optionally isolated work. For persistent, independently attachable hosted child sessions, use the `subsession` tool instead.
 
 ## Source
 - Entry: `packages/coding-agent/src/task/index.ts`

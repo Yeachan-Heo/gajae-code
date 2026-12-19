@@ -273,15 +273,21 @@ trusted `CreateAgentSessionOptions.allowPersistedChildren` at construction. An
 in-memory parent cannot spawn a saved child without explicit consent; rejection
 happens before Broker enrollment or admission and explains transcript persistence
 and discoverability. Saved parents need no additional consent. CLI parsing accepts
-the invocation-only `--allow-persisted-children` switch, but it is intentionally
-hidden from help/catalogs until hosted children are usable. Environment,
-settings and spawn payloads cannot grant consent. Consent does not bypass Broker
-ownership, policy, context or capacity checks. Print/ACP consent remains deferred.
+the invocation-only `--allow-persisted-children` consent switch for unsaved
+parents and this contract documents it explicitly. Environment, settings and
+spawn payloads cannot grant consent. Consent does not bypass Broker
+ownership, policy, context or capacity checks. Interactive CLI, print (`-p`) and
+hosted ACP parent sessions use exact runtime bootstrap provenance; an ACP parent
+outlives its editor connection, and print keeps stdout reserved for assistant
+output while diagnostics stay on stderr.
 
-The discoverable `subsession` tool is limited to eligible interactive CLI
-parents using the SDK WebSocket host, persisted credentials and the CLI's own
-store and identity-registration extension. No service is offered through the
-notification adapter, to nested sessions, or outside the parent's tool selection.
+The discoverable `subsession` tool is available to eligible interactive CLI,
+print and hosted ACP parent sessions using the SDK WebSocket host and the CLI's
+own store and identity-registration extension. Hosted children cannot delegate
+through `subsession` or `task`. No service is offered through the notification
+adapter, to nested sessions, or outside the parent's tool selection. The signed
+root/depth budget (depth cap 2, shared four-child root capacity) therefore
+bounds top-level parent hosts only.
 The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch
@@ -290,8 +296,11 @@ off in the child. The signed context also binds each active MCP tool name to its
 server implementation identity (canonical transport config plus endpoint or
 command identity); the child refuses to dispatch any MCP tool whose live
 connection does not match the parent-authorized identity. Hosted children cannot
-delegate through `subsession` or `task`. Runtime keys, credential selectors, custom tool
-registrations and unsupported authority overrides are not transferable.
+delegate through `subsession` or `task`, or bypass parent policy. Runtime-only
+keys and credential selectors travel only as the sealed inherited-context handoff; command-backed
+keys, custom tool registrations and unsupported authority overrides remain
+non-transferable. Client-only permission/fs/terminal capabilities are reported
+as unavailable to children.
 
 `spawn` takes a prompt and optional label. Keep the returned `handle` and
 `initialTurn` together. `prompt` returns a new turn; `steer` targets an exact

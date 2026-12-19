@@ -5727,6 +5727,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				reasoningLanguage: settings.get("reasoningLanguage"),
 				intentField,
 				toolDiscoveryActive: effectiveDiscoveryMode === "all" || mcpDiscoveryEnabled,
+				subsessionDiscoverable:
+					parentCapabilityGrant !== undefined &&
+					toolRegistry.has("subsession") &&
+					!toolNames.includes("subsession"),
 				eagerTasks: resolveEagerTasks(),
 				secretsEnabled,
 				taskIsolationEnabled: settings.get("task.isolation.mode") !== "none",

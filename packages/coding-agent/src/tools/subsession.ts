@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@gajae-code/agent-core";
 import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
@@ -92,6 +93,16 @@ function requestKey(toolCallId: string): string {
 	return createHash("sha256").update(toolCallId).digest("hex");
 }
 
+function shellQuote(value: string): string {
+	if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function attachCommand(sessionId: string, agentDir: string | undefined): string {
+	const scope = agentDir?.trim() ? ` --agent-dir ${shellQuote(path.resolve(agentDir))}` : "";
+	return `gjc attach ${sessionId}${scope}`;
+}
+
 function receipt(details: Receipt, isError = false): AgentToolResult<Receipt> {
 	// Transcript entries and turn content share the text field. Frame only the
 	// model view, leaving exact references, status and SDK details intact.
@@ -169,7 +180,11 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 						}
 						throw new SubsessionError("aborted", errorMessages.aborted);
 					}
-					return receipt({ action: input.action, ...spawned });
+					return receipt({
+						action: input.action,
+						...spawned,
+						attachCommand: attachCommand(spawned.sessionId, service.agentDir),
+					});
 				}
 				case "prompt":
 					return receipt({

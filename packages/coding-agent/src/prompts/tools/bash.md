@@ -42,6 +42,7 @@ Use it only for sanctioned GJC workflow CLI persistence or state read/write/cont
 {{/if}}
 
 <critical>
+- Do not use bash to launch `gjc` or `gjc -p` as an opaque way to delegate work. When the `subsession` tool is available, use it for persistent hosted child sessions and external attach; use `task`/`subagent` for lightweight in-process delegation. Bash `gjc` remains appropriate for explicit CLI smoke tests or when the user asks to run that command.
 {{#when restrictionProfile "==" "read-only"}}
 - Use read-only bash only for approved inspection commands that are materially better than dedicated tools; unsafe shell shapes are blocked.
 {{else}}
