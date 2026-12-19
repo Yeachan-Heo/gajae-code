@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { agentLoop } from "@gajae-code/agent-core/agent-loop";
 import type { AgentContext, AgentLoopConfig, AgentTool } from "@gajae-code/agent-core/types";
-import type { AssistantMessage, Model } from "@gajae-code/ai";
+import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import * as z from "zod/v4";
 import { createUserMessage, identityConverter } from "./helpers";
@@ -315,7 +315,7 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 		};
 		const mock = createMockModel({
 			responses: [
-				async (_context, options) => {
+				async (_context: Context, options?: SimpleStreamOptions) => {
 					await options?.onPayload?.(
 						{ tools: [{ type: "function", function: { name: "echo" } }] },
 						undefined,
@@ -743,7 +743,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		};
 		const mock = createMockModel({
 			responses: [
-				async (_context, options) => {
+				async (_context: Context, options?: SimpleStreamOptions) => {
 					await options?.onPayload?.(
 						{
 							config: {
@@ -789,7 +789,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		};
 		const mock = createMockModel({
 			responses: [
-				async (_context, options) => {
+				async (_context: Context, options?: SimpleStreamOptions) => {
 					await options?.onPayload?.(
 						{ model: "custom", messages: [] },
 						undefined,
@@ -825,7 +825,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		};
 		const mock = createMockModel({
 			responses: [
-				async (_context, options) => {
+				async (_context: Context, options?: SimpleStreamOptions) => {
 					await options?.onPayload?.(
 						{
 							conversationState: {
@@ -881,7 +881,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		};
 		const mock = createMockModel({
 			responses: [
-				async (_context, options) => {
+				async (_context: Context, options?: SimpleStreamOptions) => {
 					await options?.onPayload?.(
 						{ model: "gpt-intent-test", messages: [] },
 						undefined,
@@ -933,7 +933,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		};
 		const mock = createMockModel({
 			responses: [
-				async (_context, options) => {
+				async (_context: Context, options?: SimpleStreamOptions) => {
 					await options?.onPayload?.(bedrockPayload, undefined, options.attemptScope, options.signal);
 					return {
 						content: [
@@ -985,7 +985,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		};
 		const mock = createMockModel({
 			responses: [
-				async (_context, options) => {
+				async (_context: Context, options?: SimpleStreamOptions) => {
 					await options?.onPayload?.(bedrockPayload, undefined, options.attemptScope, options.signal);
 					return {
 						content: [
