@@ -786,8 +786,6 @@ describe("--confine session selection", () => {
 				"shadow",
 				undefined,
 				undefined,
-				[],
-				undefined,
 				true,
 			);
 			try {
@@ -828,8 +826,6 @@ describe("--confine session selection", () => {
 				"enabled",
 				undefined,
 				undefined,
-				[],
-				undefined,
 				true,
 			);
 			expect(resumed.getSessionId()).not.toBe("stale-confined");
@@ -860,8 +856,6 @@ describe("--confine session selection", () => {
 				"copy-retain",
 				"shadow",
 				undefined,
-				undefined,
-				[],
 				undefined,
 				true,
 			);
@@ -902,8 +896,6 @@ describe("--confine session selection", () => {
 					"copy-retain",
 					"shadow",
 					undefined,
-					undefined,
-					[],
 					undefined,
 					launchConfined,
 				);
@@ -986,8 +978,6 @@ describe("--confine session selection", () => {
 				"copy-retain",
 				"off",
 				undefined,
-				undefined,
-				[],
 				undefined,
 				true,
 			);

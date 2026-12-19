@@ -346,6 +346,8 @@ const DEFERRED_WRITERS: Record<string, string> = {
 	commitStagedNestedManaged: "staged child publication; staged sessions claim at commit",
 	discardStagedNestedManaged: "unpublished staged child cleanup; staged sessions claim at commit (4b)",
 	finalizeStagedCommit: "staged child publication; staged sessions claim at commit",
+	appendRestartCleanupWarning:
+		"fresh-audit restart cleanup warning publication only under a committed cleanup proof; fresh-audit tests cover the transcript write",
 };
 
 /** Writers checked by their own case below, because they need more setup than a bound manager. */

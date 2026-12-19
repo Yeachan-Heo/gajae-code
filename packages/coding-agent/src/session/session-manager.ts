@@ -27948,9 +27948,9 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
 		explicitProfileAgentDir?: string,
+		confined = false,
 		legacyCwds: readonly string[] = [],
 		resolveLegacyScopePolicy?: ResolveContinueRecentScopePolicy,
-		confined = false,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);

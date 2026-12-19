@@ -1981,9 +1981,9 @@ export async function createSessionManager(
 				sessionMemoryMode,
 				ownership,
 				activeSettings.getAgentDir(),
+				parsed.confine === true,
 				legacyResumeCwds,
 				resolveLegacyScopePolicy,
-				parsed.confine === true,
 			);
 		} catch (error) {
 			if (!(error instanceof SessionHeldError) || refuseWhenHeld) throw error;
@@ -2762,17 +2762,6 @@ export async function runRootCommand(
 		}
 		// Continue here's claim (design §13 L1) covers the open below until the open's own claim lands.
 		const handoverAdmission = selection.kind === "selected" ? selection.admission : undefined;
-		if (parsedArgs.confine === true) {
-			const rootRefusal = confinedResumeRootRefusal(selection.path, resumeCwd);
-			if (rootRefusal) {
-				handoverAdmission?.release();
-				process.stderr.write(
-					`${operatorFacingSessionOpenMessage(new ConfinedResumeRootError(rootRefusal)) ?? BARE_RESUME_OPEN_ERROR}\n`,
-				);
-				if (!deps.suppressProcessExit) process.exitCode = 1;
-				return;
-			}
-		}
 		const selectedSession =
 			selection.kind === "selected"
 				? sessions.find(session => path.resolve(session.path) === path.resolve(selection.path))
@@ -2785,11 +2774,25 @@ export async function runRootCommand(
 			)
 				? selectedSession.cwd
 				: undefined;
-		const destinationCwd = selection.kind === "fork" ? resumeCwd : (selectedLegacyCwd ?? resumeCwd);
+		// A confined launch opens only a session of its own root, with its own scope: never a
+		// legacy auto-chdir workspace's.
+		const destinationCwd =
+			parsedArgs.confine === true || selection.kind === "fork" ? resumeCwd : (selectedLegacyCwd ?? resumeCwd);
+		if (parsedArgs.confine === true) {
+			const rootRefusal = confinedResumeRootRefusal(selection.path, resumeCwd);
+			if (rootRefusal) {
+				handoverAdmission?.release();
+				process.stderr.write(
+					`${operatorFacingSessionOpenMessage(new ConfinedResumeRootError(rootRefusal)) ?? BARE_RESUME_OPEN_ERROR}\n`,
+				);
+				if (!deps.suppressProcessExit) process.exitCode = 1;
+				return;
+			}
+		}
 		// Released in the `finally` below once loaded; a failed load must release it here. A confined
 		// root is model-writable, so its project settings layer must not configure the host.
 		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)(
-			parsedArgs.confine ? { cwd: destinationCwd, projectSettings: false } : { cwd: destinationCwd },
+			parsedArgs.confine ? { cwd: resumeCwd, projectSettings: false } : { cwd: destinationCwd },
 		).catch((error: unknown) => {
 			handoverAdmission?.release();
 			throw error;
