@@ -532,6 +532,7 @@ export async function openLifecycleSessionManager(
 					lifecycleSettings,
 					ownership.surface,
 					undefined,
+					undefined,
 					request.spawnProvenance === undefined ? undefined : { spawnProvenance: request.spawnProvenance },
 				);
 			}
