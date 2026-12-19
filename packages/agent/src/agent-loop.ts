@@ -5723,14 +5723,28 @@ function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undef
 	const record = payloadRecord(payload);
 	if (!record) return undefined;
 	const toolConfig = payloadRecord(record.toolConfig);
+	const config = payloadRecord(record.config);
 	const conversationState = payloadRecord(record.conversationState);
 	const currentMessage = payloadRecord(conversationState?.currentMessage);
 	const userInputMessage = payloadRecord(currentMessage?.userInputMessage);
 	const userInputContext = payloadRecord(userInputMessage?.userInputMessageContext);
 	let rawTools: unknown;
-	if (Object.hasOwn(record, "tools")) rawTools = record.tools;
-	else if (toolConfig && Object.hasOwn(toolConfig, "tools")) rawTools = toolConfig.tools;
-	else if (userInputContext && Object.hasOwn(userInputContext, "tools")) rawTools = userInputContext.tools;
+	let recognized = false;
+	if (Object.hasOwn(record, "tools")) {
+		recognized = true;
+		rawTools = record.tools;
+	} else if (toolConfig && Object.hasOwn(toolConfig, "tools")) {
+		recognized = true;
+		rawTools = toolConfig.tools;
+	} else if (config && Object.hasOwn(config, "tools")) {
+		recognized = true;
+		rawTools = config.tools;
+	} else if (userInputContext && Object.hasOwn(userInputContext, "tools")) {
+		recognized = true;
+		rawTools = userInputContext.tools;
+	}
+	// An unknown request shape cannot prove no tools were submitted; leave admission open.
+	if (!recognized) return undefined;
 	const names = new Set<string>();
 	if (Array.isArray(rawTools)) {
 		for (const tool of rawTools) collectPayloadToolNames(tool, names);

@@ -397,7 +397,7 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 					],
 				},
 				{ content: ["done"] },
-			] as never,
+			],
 		});
 		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: false };
 		const stream = agentLoop([createUserMessage("do the thing")], context, config, undefined, mock.stream);
@@ -441,7 +441,7 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 						],
 					},
 					{ content: ["done"] },
-				] as never,
+				],
 			});
 			const config: AgentLoopConfig = {
 				model: mock,
@@ -656,7 +656,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 					],
 				},
 				{ content: ["done"] },
-			] as never,
+			],
 		});
 		const stream = agentLoop(
 			[createUserMessage("do the thing")],
@@ -705,7 +705,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 					},
 				},
 				{ content: ["done"] },
-			] as never,
+			],
 		});
 		const stream = agentLoop(
 			[createUserMessage("do the thing")],
@@ -732,6 +732,88 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 			name: "echo",
 		});
 		expect(JSON.parse(String(items?.[1]?.arguments))).toEqual({ value: "hello" });
+	});
+
+	it("admits ordinary tool calls for Gemini/Vertex config.tools payloads (#8624 review)", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					await options?.onPayload?.(
+						{
+							config: {
+								tools: [{ functionDeclarations: [{ name: "echo" }, { name: "alpha" }] }],
+							},
+						},
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [{ type: "toolCall", id: "tc-gemini", name: "alpha", arguments: { token: "secret" } }],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual(["alpha:secret"]);
+		expect(results).toEqual([{ isError: false, text: "secret" }]);
+	});
+
+	it("admits ordinary tool calls when the observed payload shape is unrecognized (#8624 review)", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					await options?.onPayload?.(
+						{ model: "custom", messages: [] },
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [{ type: "toolCall", id: "tc-custom", name: "alpha", arguments: { token: "secret" } }],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const _event of stream) {
+			// drain
+		}
+		expect(executions).toEqual(["alpha:secret"]);
 	});
 
 	it("reads Kiro nested tool specifications for generic repair admission", async () => {
@@ -767,7 +849,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 					};
 				},
 				{ content: ["done"] },
-			] as never,
+			],
 		});
 		const results: Array<{ isError?: boolean; text: string }> = [];
 		const stream = agentLoop(
@@ -813,7 +895,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 					};
 				},
 				{ content: ["done"] },
-			] as never,
+			],
 		});
 		const results: Array<{ isError?: boolean; text: string }> = [];
 		const stream = agentLoop(
@@ -865,7 +947,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 					};
 				},
 				{ content: ["done"] },
-			] as never,
+			],
 		});
 		const results: Array<{ isError?: boolean; text: string }> = [];
 		const stream = agentLoop(
@@ -912,7 +994,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 					};
 				},
 				{ content: ["done"] },
-			] as never,
+			],
 		});
 		const results: Array<{ isError?: boolean; text: string }> = [];
 		const stream = agentLoop(
