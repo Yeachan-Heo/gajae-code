@@ -179,6 +179,23 @@ describe("steer typed during pre-prompt compaction", () => {
 		vi.restoreAllMocks();
 	});
 
+	it("rejects an unsent direct prompt when the session aborts during pre-prompt compaction", async () => {
+		const gate = Promise.withResolvers<void>();
+		(globalThis as GateGlobal)[gateKey] = gate.promise;
+		const started = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") started.resolve();
+		});
+		const outcome = session.prompt("unsent draft").catch(error => error);
+		await withTimeout(started.promise, 2000, "pre-prompt compaction did not start");
+		const abort = session.abort();
+		gate.resolve();
+		await abort;
+		expect(await outcome).toMatchObject({ name: "PromptPreflightCancelledError" });
+		expect(streamedUserTexts).toEqual([]);
+		expect(userTexts(session)).not.toContain("unsent draft");
+	});
+
 	function createUiHelpers(): { helpers: UiHelpers; ctx: InteractiveModeContext } {
 		let editorText = "";
 		const ctx = {

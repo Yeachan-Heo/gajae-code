@@ -12,6 +12,7 @@ import { loadSlashCommands } from "../extensibility/slash-commands";
 import type { AgentSession } from "../session/agent-session";
 import { isSessionDisposalIncompleteError } from "../session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-session-storage";
+import { PromptPreflightCancelledError } from "../session/internal/prompt-ingress-refusal";
 import { isSilentAbort } from "../session/messages";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-hint";
@@ -371,6 +372,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				if (command !== false) text = command.prompt;
 			}
 			submittedPrompt = true;
+			jsonFailureObserved = false;
 			lastPromptLeafId = session.sessionManager.getLeafId();
 			await session.prompt(text, { ...(images ? { images } : {}), holdAwaitedJobs: true });
 		};
@@ -473,7 +475,15 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		await stdout.flush();
 	} catch (error) {
 		runFailed = true;
-		if (error instanceof ManagedAppendIdentityMismatchError) {
+		if (error instanceof PromptPreflightCancelledError) {
+			if (!options.suppressProcessExit) process.exitCode = 1;
+			if (mode === "json" && !jsonFailureObserved) {
+				const failure = { code: "prompt_cancelled", message: error.message };
+				stdout.write(`${JSON.stringify({ type: "agent_failed", error: failure })}\n`);
+			} else if (mode === "text") {
+				await writeStderrAndQuiesce(`${error.message}\n`);
+			}
+		} else if (error instanceof ManagedAppendIdentityMismatchError) {
 			process.exitCode = 1;
 			await writeStderrAndQuiesce(`${operatorErrorMessage(error)}\n`);
 		} else failures.push(error);

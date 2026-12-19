@@ -21236,10 +21236,7 @@ export class AgentSession {
 			// consumed while building context, but no prompt was accepted, so reset them.
 			if (this.#isPromptPreflightCancelled(generation, preflightSignal) || options?.preflightSignal?.aborted) {
 				this.#resetInjectedContextSignatures();
-				// Ack-waiting callers are told the preflight never ran; direct callers
-				// (aborted after setup) resolve gracefully as before f24f46ff5.
-				if (options?.onPreflightAccepted || options?.onPreflightAcceptCommit) throw promptPreflightCancelledError();
-				return;
+				throw promptPreflightCancelledError();
 			}
 
 			const agentPromptOptions = {

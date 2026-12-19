@@ -4,6 +4,7 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@gajae-code/a
 import { CONTEXT_OVERFLOW_EXIT_CODE, runPrintMode } from "../src/modes/print-mode";
 import { type AgentSession, SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
+import { PromptPreflightCancelledError } from "../src/session/internal/prompt-ingress-refusal";
 import { SILENT_ABORT_MARKER } from "../src/session/messages";
 import { SessionManager, transferSessionMessageIdentity } from "../src/session/session-manager";
 
@@ -183,6 +184,7 @@ function createPrintModeTrackingSession(
 	return {
 		session,
 		dispose,
+		emit,
 		prompt,
 		setSlashCommands,
 		lifecycle,
@@ -207,6 +209,43 @@ describe("Print mode", () => {
 		vi.restoreAllMocks();
 		process.exitCode = 0;
 	});
+
+	it("reports JSON preflight cancellation after a previous prompt emitted a failure", async () => {
+		const stdout: string[] = [];
+		installImmediateStdoutMock(stdout);
+		const tracking = createPrintModeTrackingSession();
+		const failure = { type: "agent_failed", error: { code: "provider_error", message: "Provider failed" } };
+		const cancellation = new PromptPreflightCancelledError();
+		tracking.prompt.mockImplementationOnce(async () => tracking.emit(failure)).mockRejectedValueOnce(cancellation);
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "first", messages: ["second", "third"] });
+
+		expect(stdout.map(line => JSON.parse(line))).toEqual([
+			failure,
+			{ type: "agent_failed", error: { code: "prompt_cancelled", message: cancellation.message } },
+		]);
+		expect(tracking.prompt).toHaveBeenCalledTimes(2);
+		expect(process.exitCode).toBe(1);
+	});
+
+	for (const mode of ["text", "json"] as const) {
+		it(`reports preflight cancellation once and stops submitting prompts in ${mode} mode`, async () => {
+			const stdout: string[] = [];
+			const stderr: string[] = [];
+			installImmediateStdoutMock(stdout);
+			installImmediateStderrMock(stderr);
+			const tracking = createPrintModeTrackingSession();
+			const cancellation = new PromptPreflightCancelledError();
+			tracking.prompt.mockRejectedValue(cancellation);
+			await runPrintMode(tracking.session, { mode, initialMessage: "hello", messages: ["later"] });
+			expect(process.exitCode).toBe(1);
+			expect(tracking.prompt).toHaveBeenCalledTimes(1);
+			expect(tracking.dispose).toHaveBeenCalledTimes(1);
+			expect(stderr).toEqual(mode === "text" ? [`${cancellation.message}\n`] : []);
+			const failure = { type: "agent_failed", error: { code: "prompt_cancelled", message: cancellation.message } };
+			expect(stdout).toEqual(mode === "json" ? [`${JSON.stringify(failure)}\n`] : []);
+		});
+	}
 
 	it("reports an append fence rejection once and disposes without throwing", async () => {
 		const output: string[] = [];
