@@ -781,4 +781,278 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			.join("");
 		expect(JSON.parse(deltas)).toEqual(expected);
 	});
+
+	it("resolves a split name ending in _i against the full offered identity even when the prefix is offered", async () => {
+		const splitTools: Tool[] = [
+			{
+				name: "search",
+				description: "Search",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, query: { type: "string" } },
+					required: ["query"],
+					additionalProperties: false,
+				},
+			},
+			{
+				name: "search_i",
+				description: "Search with intent",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, query: { type: "string" } },
+					required: ["query"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_split_i",
+							function: { name: "search", arguments: '{"_i":"Find it",' },
+						},
+					],
+				},
+				{
+					tool_calls: [{ index: 0, function: { name: "_i", arguments: '"query":"x"}' } }],
+				},
+			],
+			{ tools: splitTools },
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("search_i");
+		expect(calls(result)[0].arguments).toEqual({ _i: "Find it", query: "x" });
+		const toolEvents = events.filter(event => event.type.startsWith("toolcall_"));
+		expect(toolEvents.map(event => event.type)).toEqual(["toolcall_start", "toolcall_delta", "toolcall_end"]);
+		const end = toolEvents.find(
+			(event): event is Extract<AssistantMessageEvent, { type: "toolcall_end" }> => event.type === "toolcall_end",
+		);
+		expect(end?.toolCall.name).toBe("search_i");
+	});
+
+	it("fails closed when a split suffix leaves the final tool identity ambiguous", async () => {
+		const searchOnlyTools: Tool[] = [
+			{
+				name: "search",
+				description: "Search",
+				parameters: {
+					type: "object",
+					properties: { query: { type: "string" } },
+					required: ["query"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_ambiguous",
+							function: { name: "search", arguments: '{"query":"x"}' },
+						},
+					],
+				},
+				{ tool_calls: [{ index: 0, function: { name: "_i", arguments: "" } }] },
+			],
+			{ tools: searchOnlyTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+	});
+
+	it("preserves schema-declared __* arguments during adjacent pseudo-call repair", async () => {
+		const modeTools: Tool[] = [
+			{
+				name: "deploy",
+				description: "Deploy",
+				parameters: {
+					type: "object",
+					properties: {
+						_i: { type: "string" },
+						target: { type: "string" },
+						__mode: { type: "string" },
+					},
+					required: ["target", "__mode"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_deploy",
+							function: { name: "deploy", arguments: '{"target":"prod"}' },
+						},
+						{
+							index: 1,
+							id: "call_intent",
+							function: { name: "_i", arguments: '{"_i":"Deploy it","__mode":"fast"}' },
+						},
+					],
+				},
+			],
+			{ tools: modeTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("deploy");
+		expect(calls(result)[0].arguments).toEqual({ target: "prod", __mode: "fast", _i: "Deploy it" });
+	});
+
+	it("streams ordinary text before completion for DeepSeek-compatible models without recovered DSML calls", async () => {
+		const encoder = new TextEncoder();
+		let releaseResponse!: () => void;
+		const responseGate = new Promise<void>(resolve => {
+			releaseResponse = resolve;
+		});
+		let sawDelta!: () => void;
+		const deltaSeen = new Promise<void>(resolve => {
+			sawDelta = resolve;
+		});
+		const targetModel = { ...model, provider: "test-provider" };
+		const chunk = (delta: unknown) =>
+			`data: ${JSON.stringify({
+				id: "chatcmpl-live-text",
+				object: "chat.completion.chunk",
+				created: 0,
+				model: targetModel.id,
+				choices: [{ index: 0, delta, finish_reason: null }],
+			})}\n\n`;
+		const first = chunk({ content: "Hello" });
+		const finish = `data: ${JSON.stringify({
+			id: "chatcmpl-live-text",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: targetModel.id,
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		})}\n\ndata: [DONE]\n\n`;
+		global.fetch = Object.assign(
+			async () => {
+				const body = new ReadableStream({
+					async start(controller) {
+						controller.enqueue(encoder.encode(first));
+						await responseGate;
+						controller.enqueue(encoder.encode(finish));
+						controller.close();
+					},
+				});
+				return new Response(body, { headers: { "content-type": "text/event-stream" } });
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const stream = streamOpenAICompletions(
+			targetModel,
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }], tools },
+			{ apiKey: "test" },
+		);
+		const consuming = (async () => {
+			for await (const event of stream) {
+				if (event.type === "text_delta") sawDelta();
+			}
+		})();
+		try {
+			const liveBeforeCompletion = await Promise.race([
+				deltaSeen.then(() => true),
+				Bun.sleep(100).then(() => false),
+			]);
+			expect(liveBeforeCompletion).toBe(true);
+		} finally {
+			releaseResponse();
+		}
+		await consuming;
+		const result = await stream.result();
+		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
+	});
+
+	it("normalizes an offered functions.* call before publishing live events", async () => {
+		const fooTools: Tool[] = [
+			{
+				name: "foo",
+				description: "Foo",
+				parameters: {
+					type: "object",
+					properties: { value: { type: "string" } },
+					required: ["value"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const observedStartNames: Array<string | undefined> = [];
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_ns",
+							function: { name: "functions.foo", arguments: '{"value":"x"}' },
+						},
+					],
+				},
+			],
+			{ tools: fooTools },
+			undefined,
+			event => {
+				events.push(event);
+				if (event.type === "toolcall_start") {
+					const block = event.partial.content[event.contentIndex];
+					observedStartNames.push(block?.type === "toolCall" ? block.name : undefined);
+				}
+			},
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("foo");
+		expect(observedStartNames).toEqual(["foo"]);
+		const end = events.find(
+			(event): event is Extract<AssistantMessageEvent, { type: "toolcall_end" }> => event.type === "toolcall_end",
+		);
+		expect(end?.toolCall.name).toBe("foo");
+	});
+
+	it("preserves an exact configured functions.* alias on live streamed calls", async () => {
+		const aliasTools: Tool[] = [
+			{
+				name: "functions.echo",
+				description: "Echo with namespace",
+				parameters: {
+					type: "object",
+					properties: { value: { type: "string" } },
+					required: ["value"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_alias",
+							function: { name: "functions.echo", arguments: '{"value":"x"}' },
+						},
+					],
+				},
+			],
+			{ tools: aliasTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("functions.echo");
+	});
 });

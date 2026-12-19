@@ -4818,6 +4818,14 @@ async function runLoopBody(
 							},
 						}
 					: baseAttemptConfig;
+				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
+				const resolveIntentRepairAdmission = (): AttemptToolAdmission =>
+					resolveAttemptToolAdmission({
+						tools: currentContext.tools,
+						logicalChoice: attemptLogicalToolChoice,
+						submittedToolNames: submittedPayloadToolNames,
+						submittedWireChoice: submittedPayloadToolChoice,
+					});
 				if (recoveryAttempt && !recoveryAttempt.inserted) {
 					const recoveryContent =
 						recoveryAttempt.kind === "composer-bash-policy"
@@ -4860,6 +4868,7 @@ async function runLoopBody(
 						? undefined
 						: { value: getLogicalTurnToolChoice() },
 					attemptTransaction,
+					resolveIntentRepairAdmission,
 				);
 				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
 				const admission = resolveAttemptToolAdmission({
@@ -4876,6 +4885,7 @@ async function runLoopBody(
 				// a pseudo-call can never be inferred into a withheld or disallowed tool.
 				repairAssistantMessageIntentPseudoToolCalls(message, admission.repairTools, {
 					offeredNames: admission.repairOfferedNames,
+					intentTracing: !!config.intentTracing,
 				});
 				// Detect Harmony leaks after repair so content indices reflect the
 				// message that recovery and dispatch will actually use.
@@ -5820,6 +5830,7 @@ async function streamAssistantResponse(
 	provisionalToolTransaction?: ManagedAttemptTransaction,
 	toolChoiceOverride?: { value: ToolChoice | undefined },
 	managedAttemptTransaction?: ManagedAttemptTransaction,
+	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
@@ -6139,6 +6150,215 @@ async function streamAssistantResponse(
 				detachAbortListener = () => requestSignal.removeEventListener("abort", onAbort);
 			}
 
+			type ContentUpdateEvent = Extract<
+				AssistantMessageEvent,
+				{
+					type:
+						| "text_start"
+						| "text_delta"
+						| "text_end"
+						| "thinking_start"
+						| "thinking_delta"
+						| "thinking_end"
+						| "reasoning_summary_start"
+						| "reasoning_summary_delta"
+						| "reasoning_summary_end"
+						| "toolcall_start"
+						| "toolcall_delta"
+						| "toolcall_end";
+				}
+			>;
+			type ToolCallUpdateEvent = Extract<
+				ContentUpdateEvent,
+				{ type: "toolcall_start" | "toolcall_delta" | "toolcall_end" }
+			>;
+			let repairDeferralActive = false;
+			let deferredAssistantEvents: ContentUpdateEvent[] | undefined;
+			const publishedToolCallIndices = new Set<number>();
+			const isToolCallEvent = (event: AssistantMessageEvent): event is ToolCallUpdateEvent =>
+				event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end";
+			const toolCallEventName = (event: AssistantMessageEvent): string | undefined => {
+				if (event.type === "toolcall_end") return event.toolCall?.name;
+				if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
+					const block = event.partial?.content?.[event.contentIndex];
+					return block && block.type === "toolCall" ? block.name : undefined;
+				}
+				return undefined;
+			};
+			const toolCallEventNeedsRepair = (event: AssistantMessageEvent): boolean => {
+				const name = toolCallEventName(event);
+				if (name === undefined) return true;
+				if (isMissingToolName(name, INTENT_FIELD)) return true;
+				const trimmed = name.trim();
+				const stripped = stripToolNamespace(trimmed);
+				return stripped !== trimmed && stripped.length > 0;
+			};
+			const publishAssistantContentUpdate = (event: ContentUpdateEvent): void => {
+				if (!partialMessage) return;
+				let updateShellReusable = false;
+				if (config.fallbackManaged) {
+					partialMessage = managedAssistantShell(
+						event.partial,
+						config.model,
+						managedDegradedFieldDiagnostics,
+						false,
+						managedStagedBytesCap,
+					);
+					updateShellReusable = canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
+					if (updateShellReusable) {
+						managedDetachedShellJsonBytes.set(partialMessage, -1);
+						managedDetachedShellCloneBytes.set(partialMessage, -1);
+					}
+				} else {
+					partialMessage = event.partial;
+				}
+				// Normalize through the managed event snapshot instead of a
+				// naive `{ ...event }` spread: spreading copies only own
+				// enumerable properties, so a payload-class event carrying its
+				// fields on prototype getters would lose `type`/`delta` here and
+				// deterministically fail the whole run as `event.unknownType`
+				// downstream. The snapshot repairs benign class/prototype shapes
+				// and keeps the named fail-fast diagnostics for hostile ones.
+				let partialEvent: AssistantMessageEvent;
+				if (config.fallbackManaged) {
+					partialEvent = managedAssistantEventSnapshot(event, partialMessage, managedDegradedFieldDiagnostics);
+					if (updateShellReusable) {
+						managedDetachedPartialEvents.add(partialEvent);
+						managedDetachedPartialEventBytes.set(partialEvent, -1);
+					}
+				} else {
+					partialEvent = event;
+				}
+				context.messages[context.messages.length - 1] = config.fallbackManaged
+					? privatePartialHistory(partialMessage)
+					: partialMessage;
+				let acceptedUpdate = true;
+				if (provisionalToolTransaction) {
+					acceptedUpdate = config.onProvisionalAssistantMessageEvent?.(partialMessage, partialEvent) !== false;
+					if (!acceptedUpdate) provisionalToolTransaction.reject();
+					if (acceptedUpdate) provisionalToolTransaction.stageAssistantMessageEvent(partialMessage, partialEvent);
+				} else {
+					config.onAssistantMessageEvent?.(partialMessage, partialEvent);
+				}
+				if (!acceptedUpdate || signal?.aborted) return;
+				const updateEvent: AgentEvent = {
+					type: "message_update",
+					assistantMessageEvent: partialEvent,
+					message: updateShellReusable ? partialMessage : { ...partialMessage },
+					scope,
+				};
+				if (updateShellReusable && safeForReuseScope) {
+					managedDetachedAgentEvents.add(updateEvent);
+				}
+				stream.push(updateEvent);
+				// Publish unmanaged content as it arrives, including reasoning and
+				// tool arguments. Publication does not accept or execute tools:
+				// terminal validation and the consumer drain still precede dispatch.
+				// A published escaped call is rejected rather than silently resampled.
+				// Venice DeepSeek can reject a text-bearing attempt at EOF. Keep it
+				// staged until that decision; the transaction's size cap still applies.
+				if (!(config.model.provider === "venice" && /deepseek/i.test(config.model.id))) {
+					provisionalToolTransaction?.commitCallbacksAndUpdates();
+				}
+			};
+			const repairFinishedIntentPseudoCalls = (
+				finished: AssistantMessage,
+			): {
+				removedOriginalIndices: Set<number>;
+				finalIndexByOriginalIndex: Map<number, number>;
+			} => {
+				const originalContent = Array.isArray(finished.content) ? finished.content.slice() : [];
+				const publishedBlocks = new Set<unknown>();
+				for (const index of publishedToolCallIndices) {
+					const block = originalContent[index];
+					if (block?.type === "toolCall") publishedBlocks.add(block);
+				}
+				const admission = resolveIntentRepairAdmission?.();
+				const repairTools = admission?.repairTools ?? context.tools;
+				const repairOfferedNames = admission?.repairOfferedNames ?? offeredToolIdentityNames(repairTools);
+				repairAssistantMessageIntentPseudoToolCalls(finished, repairTools, {
+					offeredNames: repairOfferedNames,
+					intentTracing: !!config.intentTracing,
+					isCallMutable: call => !publishedBlocks.has(call),
+				});
+				const retained = new Set(finished.content);
+				const removedOriginalIndices = new Set<number>();
+				const finalIndexByOriginalIndex = new Map<number, number>();
+				let removedBefore = 0;
+				for (let index = 0; index < originalContent.length; index += 1) {
+					const block = originalContent[index];
+					if (!retained.has(block)) {
+						removedOriginalIndices.add(index);
+						removedBefore += 1;
+						continue;
+					}
+					finalIndexByOriginalIndex.set(index, index - removedBefore);
+				}
+				return { removedOriginalIndices, finalIndexByOriginalIndex };
+			};
+			const flushDeferredAssistantEvents = (
+				finalMessage: AssistantMessage,
+				mapping: { removedOriginalIndices: Set<number>; finalIndexByOriginalIndex: Map<number, number> },
+			): void => {
+				const events = deferredAssistantEvents;
+				deferredAssistantEvents = undefined;
+				repairDeferralActive = false;
+				if (!events || events.length === 0) return;
+				const emittedToolCallIndices = new Set<number>();
+				for (const event of events) {
+					if (isToolCallEvent(event)) {
+						const originalIndex = event.contentIndex;
+						if (mapping.removedOriginalIndices.has(originalIndex)) continue;
+						const finalIndex = mapping.finalIndexByOriginalIndex.get(originalIndex);
+						if (finalIndex === undefined) continue;
+						const finalBlock = finalMessage.content[finalIndex];
+						if (publishedToolCallIndices.has(originalIndex)) {
+							if (event.type === "toolcall_end") {
+								publishAssistantContentUpdate({
+									...event,
+									contentIndex: finalIndex,
+									toolCall: finalBlock?.type === "toolCall" ? finalBlock : event.toolCall,
+									partial: finalMessage,
+								});
+							} else {
+								publishAssistantContentUpdate({ ...event, contentIndex: finalIndex, partial: finalMessage });
+							}
+							continue;
+						}
+						if (emittedToolCallIndices.has(originalIndex)) continue;
+						emittedToolCallIndices.add(originalIndex);
+						if (finalBlock?.type !== "toolCall") continue;
+						publishAssistantContentUpdate({
+							type: "toolcall_start",
+							contentIndex: finalIndex,
+							partial: finalMessage,
+						});
+						publishAssistantContentUpdate({
+							type: "toolcall_delta",
+							contentIndex: finalIndex,
+							delta: JSON.stringify(finalBlock.arguments ?? {}),
+							partial: finalMessage,
+						});
+						publishAssistantContentUpdate({
+							type: "toolcall_end",
+							contentIndex: finalIndex,
+							toolCall: finalBlock,
+							partial: finalMessage,
+						});
+						continue;
+					}
+					const originalIndex = event.contentIndex;
+					if (mapping.removedOriginalIndices.has(originalIndex)) continue;
+					const finalIndex = mapping.finalIndexByOriginalIndex.get(originalIndex);
+					if (finalIndex === undefined) continue;
+					publishAssistantContentUpdate({
+						...event,
+						contentIndex: finalIndex,
+						partial: finalMessage,
+					} as ContentUpdateEvent);
+				}
+			};
+
 			try {
 				while (true) {
 					let next: IteratorResult<AssistantMessageEvent>;
@@ -6256,80 +6476,16 @@ async function streamAssistantResponse(
 						case "toolcall_start":
 						case "toolcall_delta":
 						case "toolcall_end":
-							if (partialMessage) {
-								let updateShellReusable = false;
-								if (config.fallbackManaged) {
-									partialMessage = managedAssistantShell(
-										event.partial,
-										config.model,
-										managedDegradedFieldDiagnostics,
-										false,
-										managedStagedBytesCap,
-									);
-									updateShellReusable =
-										canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
-									if (updateShellReusable) {
-										managedDetachedShellJsonBytes.set(partialMessage, -1);
-										managedDetachedShellCloneBytes.set(partialMessage, -1);
-									}
-								} else {
-									partialMessage = event.partial;
-								}
-								// Normalize through the managed event snapshot instead of a
-								// naive `{ ...event }` spread: spreading copies only own
-								// enumerable properties, so a payload-class event carrying its
-								// fields on prototype getters would lose `type`/`delta` here and
-								// deterministically fail the whole run as `event.unknownType`
-								// downstream. The snapshot repairs benign class/prototype shapes
-								// and keeps the named fail-fast diagnostics for hostile ones.
-								let partialEvent: AssistantMessageEvent;
-								if (config.fallbackManaged) {
-									partialEvent = managedAssistantEventSnapshot(
-										event,
-										partialMessage,
-										managedDegradedFieldDiagnostics,
-									);
-									if (updateShellReusable) {
-										managedDetachedPartialEvents.add(partialEvent);
-										managedDetachedPartialEventBytes.set(partialEvent, -1);
-									}
-								} else {
-									partialEvent = event;
-								}
-								context.messages[context.messages.length - 1] = config.fallbackManaged
-									? privatePartialHistory(partialMessage)
-									: partialMessage;
-								let acceptedUpdate = true;
-								if (provisionalToolTransaction) {
-									acceptedUpdate =
-										config.onProvisionalAssistantMessageEvent?.(partialMessage, partialEvent) !== false;
-									if (!acceptedUpdate) provisionalToolTransaction.reject();
-									if (acceptedUpdate)
-										provisionalToolTransaction.stageAssistantMessageEvent(partialMessage, partialEvent);
-								} else {
-									config.onAssistantMessageEvent?.(partialMessage, partialEvent);
-								}
-								if (!acceptedUpdate || signal?.aborted) continue;
-								const updateEvent: AgentEvent = {
-									type: "message_update",
-									assistantMessageEvent: partialEvent,
-									message: updateShellReusable ? partialMessage : { ...partialMessage },
-									scope,
-								};
-								if (updateShellReusable && safeForReuseScope) {
-									managedDetachedAgentEvents.add(updateEvent);
-								}
-								stream.push(updateEvent);
-								// Publish unmanaged content as it arrives, including reasoning and
-								// tool arguments. Publication does not accept or execute tools:
-								// terminal validation and the consumer drain still precede dispatch.
-								// A published escaped call is rejected rather than silently resampled.
-								// Venice DeepSeek can reject a text-bearing attempt at EOF. Keep it
-								// staged until that decision; the transaction's size cap still applies.
-								if (!(config.model.provider === "venice" && /deepseek/i.test(config.model.id))) {
-									provisionalToolTransaction?.commitCallbacksAndUpdates();
-								}
+							if (!repairDeferralActive && isToolCallEvent(event) && toolCallEventNeedsRepair(event)) {
+								repairDeferralActive = true;
 							}
+							if (repairDeferralActive) {
+								if (!deferredAssistantEvents) deferredAssistantEvents = [];
+								deferredAssistantEvents.push(event);
+								break;
+							}
+							if (isToolCallEvent(event)) publishedToolCallIndices.add(event.contentIndex);
+							publishAssistantContentUpdate(event);
 							break;
 
 						case "done":
@@ -6345,6 +6501,7 @@ async function streamAssistantResponse(
 									)
 								: finished;
 							promoteEmptyResponseStop(finalMessage, finished, managedAttemptTransaction);
+							const repairMapping = repairFinishedIntentPseudoCalls(finalMessage);
 							if (promptPrefix) finalMessage.promptPrefix = promptPrefix;
 							if (addedPartial) {
 								context.messages[context.messages.length - 1] = finalMessage;
@@ -6354,6 +6511,7 @@ async function streamAssistantResponse(
 							if (!addedPartial) {
 								stream.push({ type: "message_start", message: { ...finalMessage }, scope });
 							}
+							flushDeferredAssistantEvents(finalMessage, repairMapping);
 							stream.push({ type: "message_end", message: finalMessage, scope });
 							await finishChat(finalMessage);
 							return finalMessage;
@@ -6377,7 +6535,9 @@ async function streamAssistantResponse(
 				? managedAssistantShell(finished, config.model, managedDegradedFieldDiagnostics, true)
 				: finished;
 			promoteEmptyResponseStop(trailing, finished, managedAttemptTransaction);
+			const repairMapping = repairFinishedIntentPseudoCalls(trailing);
 			if (promptPrefix) trailing.promptPrefix = promptPrefix;
+			flushDeferredAssistantEvents(trailing, repairMapping);
 			await finishChat(trailing);
 			return trailing;
 		});

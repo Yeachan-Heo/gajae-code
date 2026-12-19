@@ -87,6 +87,7 @@ import {
 	offeredToolIdentityNames,
 	repairAssistantMessageIntentPseudoToolCalls,
 	repairIntentPseudoToolCallList,
+	stripToolNamespace,
 } from "../utils/intent-pseudo-call";
 import {
 	attachUnicodeEscapeEvidence,
@@ -987,6 +988,54 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			>();
 			const deferredBlocks = new Set<AssistantMessage["content"][number]>();
 			const publishedLiveToolBlocks = new Set<ToolCall>();
+			const submittedExactToolIdentities = (): Set<string> => {
+				const identities = new Set(submittedToolNames);
+				for (const tool of context.tools ?? []) {
+					const submitted =
+						submittedToolNames.has(tool.name) ||
+						(tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName));
+					if (!submitted) continue;
+					if (tool.name) identities.add(tool.name);
+					if (tool.customWireName) identities.add(tool.customWireName);
+				}
+				return identities;
+			};
+			const normalizeLiveToolName = (name: string): string => {
+				const trimmed = name.trim();
+				if (!trimmed) return trimmed;
+				const stripped = stripToolNamespace(trimmed);
+				if (stripped === trimmed || stripped.length === 0) return trimmed;
+				if (isIntentPseudoToolName(trimmed)) return stripped;
+				const exact = submittedExactToolIdentities();
+				if (exact.has(trimmed)) return trimmed;
+				if (exact.has(stripped) || submittedToolNames.has(stripped)) return stripped;
+				return trimmed;
+			};
+			const resolveToolNameFragment = (previous: string, incoming: string): string => {
+				if (!previous) return incoming;
+				if (previous === incoming) return previous;
+				const combined = previous + incoming;
+				if (submittedToolNames.has(combined)) return combined;
+				if (submittedToolNames.has(incoming)) {
+					// Both the current prefix and the incoming fragment are complete
+					// offered names, but concatenating them is not offered. Fail closed
+					// rather than dispatching the old offered prefix.
+					if (submittedToolNames.has(previous)) return "";
+					return incoming;
+				}
+				if (isIntentPseudoToolName(incoming)) {
+					return submittedToolNames.has(previous) ? "" : previous;
+				}
+				return incoming;
+			};
+			const isPotentiallyAmbiguousToolName = (name: string): boolean => {
+				if (!name || isMissingToolName(name)) return true;
+				if (stripToolNamespace(name) !== name) return true;
+				for (const offered of submittedToolNames) {
+					if (offered !== name && offered.startsWith(name)) return true;
+				}
+				return false;
+			};
 			let sawPotentiallyRepairableToolCall = false;
 			let dsmlReconciliationActive = false;
 			// Tool-call events created in one chunk are held until the chunk is
@@ -1334,9 +1383,9 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					? new DsmlToolCallHealer(`dsml_${randomUUID().replace(/-/g, "").slice(0, 24)}`, checkMalformedVenice)
 					: undefined;
 			// DSML reconciliation can insert recovered calls before structured calls,
-			// shifting their content indices; those events must wait for the final
-			// message layout.
-			dsmlReconciliationActive = dsmlHealer !== undefined;
+			// shifting their content indices. Only an actually recovered call needs
+			// deferred prose/tool events; ordinary text from a DeepSeek-compatible
+			// model streams live until recovery exists.
 			// Structured calls can follow leaked markup, so reconcile recovered calls
 			// only after the entire response has arrived.
 			// Each recovered call remembers how many structured calls preceded it, so
@@ -1398,6 +1447,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				for (const call of dsmlHealer?.drainCompleted() ?? []) {
 					// A later structured call may be the same call. Hold only the
 					// unresolved suffix so published content indices never change.
+					dsmlReconciliationActive = true;
 					recoveredCalls.push({ call, structuredBefore });
 				}
 			};
@@ -1601,18 +1651,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 
 									const incomingName = toolCall.function?.name;
 									if (typeof incomingName === "string" && incomingName.length > 0) {
-										if (!block.name) {
-											block.name = incomingName;
-										} else if (block.name !== incomingName) {
-											const combinedName = block.name + incomingName;
-											if (!submittedToolNames.has(block.name) && submittedToolNames.has(combinedName)) {
-												block.name = combinedName;
-											} else if (!isIntentPseudoToolName(incomingName)) {
-												// Prefer a real tool name over a stray `_i` pseudo name; otherwise keep
-												// the latest provider-supplied name for compatibility.
-												block.name = incomingName;
-											}
-										}
+										block.name = normalizeLiveToolName(resolveToolNameFragment(block.name, incomingName));
 									}
 									let delta = "";
 									if (toolCall.function?.arguments) {
@@ -1621,7 +1660,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 										block.arguments = parseStreamingJson(block.partialArgs);
 									}
 									if (created) {
-										if (isMissingToolName(block.name)) {
+										if (isPotentiallyAmbiguousToolName(block.name)) {
 											sawPotentiallyRepairableToolCall = true;
 											deferBlockEvents(block);
 										} else if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) {
