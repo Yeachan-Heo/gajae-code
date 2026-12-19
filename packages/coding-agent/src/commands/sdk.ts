@@ -100,7 +100,11 @@ import {
 } from "../sdk/startup-capability";
 import { runSdkServe, SdkServeError } from "../sdk/transport/serve-cli";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
-import { loadHostSessionStorage } from "../session/host-session-storage";
+import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	loadHostSessionStorage,
+	setBrokerLaunchHostSessionStorageEnvironment,
+} from "../session/host-session-storage";
 import { type CapturedSessionTranscriptSnapshot, SessionManager } from "../session/session-manager";
 import { setSessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -758,6 +762,14 @@ export async function runSessionHost(
 		throw new Error("Lifecycle effect marker does not match the broker-issued request.");
 	if (!request.effectMarker) throw new Error("Lifecycle effect marker is required.");
 	const effectMarker = request.effectMarker;
+	if (request.hostSessionStorageModule !== undefined) {
+		// The broker verified this module for the host launch. In-process readers and broker
+		// reuse checks resolve storage through the launch environment, so carry the verified
+		// module there instead of the sanitized child environment.
+		setBrokerLaunchHostSessionStorageEnvironment({
+			[HOST_SESSION_STORAGE_MODULE_ENV]: request.hostSessionStorageModule,
+		});
+	}
 	const markerPath = path.join(request.stateRoot, "sdk", `${request.sessionId}.lifecycle.json`);
 	let marker: { pid?: unknown; effectMarker?: unknown; incarnation?: unknown } | undefined;
 	do {

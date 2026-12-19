@@ -25,6 +25,7 @@ import {
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
 import {
 	HOST_SESSION_STORAGE_MODULE_ENV,
+	resolveConfiguredHostSessionStorageModule,
 	setBrokerLaunchHostSessionStorageEnvironment,
 } from "../../session/host-session-storage";
 import { SdkClient, SdkClientError } from "../client/client";
@@ -917,6 +918,15 @@ function brokerSpawnBaseEnvironment(command: SdkInternalSpawnCommand, override?:
 }
 
 function hostSessionStorageExpectation(settings: EnsureBrokerSettings): BrokerHostSessionStorageExpectation {
+	if (settings.env === undefined) {
+		// In-process readers resolve the store through `brokerLaunchEnvironment` first, so a
+		// launch environment set by the application demands the same store from a reused broker
+		// even when the broker spawn filter later drops the module.
+		const configured = resolveConfiguredHostSessionStorageModule();
+		if (configured.kind === "trusted") return { specifier: configured.specifier, rejected: false };
+		if (configured.kind === "rejected") return { rejected: true };
+		if (configured.kind === "unset") return { rejected: false };
+	}
 	const command = resolveSdkInternalSpawnCommand("broker-internal");
 	return hostSessionStorageModuleLaunchState(brokerSpawnBaseEnvironment(command, settings.env));
 }
