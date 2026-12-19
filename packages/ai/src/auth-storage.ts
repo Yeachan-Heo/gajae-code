@@ -4320,6 +4320,25 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Bind every stored credential for `provider` that has no recorded origin to `baseUrl`'s
+	 * canonical origin. Existing bindings are left untouched, so a key entered for one endpoint
+	 * never follows a provider move. Returns the number of credentials that gained a binding.
+	 */
+	async bindUnboundCredentialsToOrigin(provider: string, baseUrl: string): Promise<number> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entries = this.#getStoredCredentials(storageProvider);
+		let changed = 0;
+		const bound = entries.map(entry => {
+			if (entry.credential.origin !== undefined) return entry.credential;
+			changed += 1;
+			return bindCredentialToOrigin(entry.credential, baseUrl);
+		});
+		if (changed === 0) return 0;
+		await this.set(storageProvider, bound);
+		return changed;
+	}
+
+	/**
 	 * Store a pasted API key, replacing the provider's API-key rows, unless the provider has an
 	 * active sign-in (non-API-key credential); returns `false` and changes nothing in that case.
 	 * A local store decides and writes in one transaction. A store without that operation (the

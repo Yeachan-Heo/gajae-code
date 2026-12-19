@@ -995,6 +995,12 @@ export class ProviderSetupControls {
 						throw this.#moveRefusal();
 				};
 				refuseMove();
+				// Pin legacy unbound rows to the address they were already sent to before the move,
+				// so neither a kept key nor a crash after the rename can pair them with the new
+				// origin (#8202). Existing bindings are left untouched.
+				if (prior && endpointOrigin(prior) && endpointOrigin(prior) !== endpointOrigin(baseUrl)) {
+					await auth.bindUnboundCredentialsToOrigin(provider, prior);
+				}
 				const next: ProviderConfig = { ...structuredClone(spec.entry ?? {}), ...current, baseUrl };
 				if (spec.keyless) {
 					// A declaration (`credential: store`, `apiKeyEnv`) counts only when a key actually resolves.

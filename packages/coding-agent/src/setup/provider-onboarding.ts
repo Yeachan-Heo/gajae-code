@@ -221,6 +221,7 @@ type ProviderSetupCredentialStore = Pick<
 		Pick<
 			AuthStorage,
 			| "setApiKeyUnlessSignedIn"
+			| "bindUnboundCredentialsToOrigin"
 			| "underCredentialWriteLock"
 			| "listCredentialInventory"
 			| "snapshotBacked"
@@ -559,6 +560,21 @@ async function resolveLiteralApiKeyForProbe(value: string): Promise<string | und
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Before a provider moves to another origin, pin every legacy unbound stored credential to the
+ * origin it was already being sent to. A crash between the models.yml rename and the credential
+ * update then leaves old rows bound to the old origin, so the new endpoint cannot inherit them.
+ * Confirmations never strip or redirect a key; only rows with no binding are fixed here.
+ */
+async function bindUnboundCredentialsToOrigin(
+	store: ProviderSetupCredentialStore,
+	providerId: string,
+	baseUrl: string,
+): Promise<number> {
+	if (!store.bindUnboundCredentialsToOrigin) return 0;
+	return store.bindUnboundCredentialsToOrigin(providerId, baseUrl);
 }
 
 function assertReplacementEnvResolves(providerId: string, envName: string): void {
@@ -955,7 +971,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					(carriesEnv && $rotatingCredentialEnv(validated.apiKey)?.trim())))
 		) {
 			throw new Error(
-				`Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address.`,
+				`Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address, or remove the old credentials first with \`gjc accounts logout ${provider} --all\`.`,
 			);
 		}
 	};
@@ -1131,6 +1147,22 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
+			// The SDK may confirm a move while legacy stored rows have no origin binding. Pin
+			// them to the replaced endpoint before the rename, so a crash or a kept key cannot
+			// pair them with the new origin (#8202). CLI/wizard moves with credentials are refused
+			// by the fence below instead.
+			if (
+				sdkFenced &&
+				replacedEntry &&
+				endpointOrigin(replacedEntry.baseUrl) !== endpointOrigin(validated.baseUrl)
+			) {
+				const replacedBaseUrl = replacedEntry.baseUrl;
+				if (endpointOrigin(replacedBaseUrl) !== undefined) {
+					await withCredentialStore(async store => {
+						await bindUnboundCredentialsToOrigin(store, validated.providerId, replacedBaseUrl!);
+					});
+				}
+			}
 			const publish = async (commit?: ModelsConfigCommit): Promise<void> => {
 				await writeModelsConfig(
 					modelsPath,

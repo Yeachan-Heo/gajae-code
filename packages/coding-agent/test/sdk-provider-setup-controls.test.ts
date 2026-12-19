@@ -2116,6 +2116,25 @@ describe("SDK secure-local provider setup controls", () => {
 		}
 	});
 
+	it("does not move a legacy unbound stored key to a new endpoint origin (#8202)", async () => {
+		const oldUrl = "https://old.litellm.example.test/v1";
+		const newUrl = "https://new.litellm.example.test/v1";
+		await auth.set("litellm", { type: "api_key", key: "sk-legacy" });
+		await controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl: oldUrl } });
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: newUrl },
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ saved: true });
+		expect(await auth.peekApiKey("litellm", { baseUrl: newUrl })).toBeUndefined();
+		expect(await auth.peekApiKey("litellm", { baseUrl: oldUrl })).toBe("sk-legacy");
+		expect(auth.exportSnapshot().credentials.find(row => row.provider === "litellm")?.credential.origin).toBe(
+			"https://old.litellm.example.test",
+		);
+	});
+
 	it("runs stored key commands only before the models.yml lock; a row added inside it counts as no key", async () => {
 		const lockHeld = () =>
 			fs.stat(`${modelsPath}.lock`).then(

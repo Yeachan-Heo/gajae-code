@@ -2611,6 +2611,74 @@ describe("provider onboarding precommit cancellation", () => {
 		}
 	});
 
+	it("pins legacy stored credentials to the old origin before a confirmed move (#8202)", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "legacy-move";
+		const oldBase = "https://old.legacy.example/v1";
+		const newBase = "https://new.legacy.example/v1";
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			await addApiCompatibleProvider({
+				compatibility: "openai",
+				providerId,
+				baseUrl: oldBase,
+				apiKey: "sk-legacy",
+				models: ["old-model"],
+				modelsPath,
+				authStorage,
+			});
+			// Simulate a legacy row saved before origin bindings existed.
+			await authStorage.set(providerId, { type: "api_key", key: "sk-legacy" });
+			// A crash/failed rename after the credential fence must leave the old key bound
+			// to the old endpoint, never usable at the new one.
+			const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+				throw new Error("simulated crash after binding");
+			});
+			try {
+				await expect(
+					addApiCompatibleProvider({
+						compatibility: "openai",
+						providerId,
+						baseUrl: newBase,
+						keepStoredKey: true,
+						models: ["new-model"],
+						modelsPath,
+						force: true,
+						authStorage,
+						refuseOverSignIn: true,
+						beforeCommit: async () => undefined,
+						commit: renameFn => renameFn(),
+					}),
+				).rejects.toThrow("simulated crash");
+			} finally {
+				renameSpy.mockRestore();
+			}
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(
+				authStorage.exportSnapshot().credentials.find(row => row.provider === providerId)?.credential.origin,
+			).toBe("https://old.legacy.example");
+			// A successful move with no new key keeps the binding on the old endpoint only.
+			await addApiCompatibleProvider({
+				compatibility: "openai",
+				providerId,
+				baseUrl: newBase,
+				keepStoredKey: true,
+				models: ["new-model"],
+				modelsPath,
+				force: true,
+				authStorage,
+				refuseOverSignIn: true,
+				beforeCommit: async () => undefined,
+				commit: renameFn => renameFn(),
+			});
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("rechecks credentials inside the write lock immediately before renaming a moved provider", async () => {
 		const modelsPath = await tempModelsPath();
 		const providerId = "late-key";

@@ -149,6 +149,18 @@ describe("stored credentials respect the saved destination", () => {
 		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe("fixture-env");
 	});
 
+	test("binds only legacy unbound rows to the old origin", async () => {
+		const auth = new AuthStorage(store);
+		const boundOther = bindCredentialToOrigin(key, other);
+		await auth.set(provider, [key, boundOther]);
+		expect(await auth.bindUnboundCredentialsToOrigin(provider, baseUrl)).toBe(1);
+		const rows = store.listAuthCredentials(provider).map(row => row.credential);
+		expect(rows).toEqual([{ ...key, origin }, boundOther]);
+		// Already-bound rows are untouched and a second pass is a no-op.
+		expect(await auth.bindUnboundCredentialsToOrigin(provider, other)).toBe(0);
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([{ ...key, origin }, boundOther]);
+	});
+
 	test("legacy reads do not bind; a same-key re-save survives reopening SQLite", async () => {
 		const auth = new AuthStorage(store);
 		await auth.set(provider, key);
