@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-19
+
+## [0.23.1] - 2026-12-19
+
+### Fixed
+
+- Codex remote compaction now targets the canonical `/codex/responses` route when the configured base URL already ends in `/codex/responses/`, instead of keeping the trailing slash.
+
+- Remote compaction now works for `openai-codex` models. The ChatGPT Codex backend answers `/codex/responses/compact` with 404, so every Codex compaction silently fell back to a full local summary at high reasoning effort, which took minutes per compaction. It now streams the history to `/codex/responses` with a trailing `compaction_trigger` item, the way codex-rs compacts, and keeps the returned encrypted `compaction` item after the user's own messages.
+
+- A provider refusal or provider safety stop during the compaction summary is now raised as a typed `SummarizationRefusedError` instead of a generic error, so the manual compaction fallback-model chain can recognize the deterministic refusal and move to the next candidate model (#8204).
+- Refusal and safety-flag message labels are now matched as complete labels only, so an incidental error that merely begins with one of them (for example a truncated transport error starting with `Refusal (`) stays an ordinary failure instead of being classified as a deterministic refusal (#8204).
+- When one of the two concurrent split-turn summaries fails, `compact()` now aborts the other summary request and waits for it to settle before rejecting, so a caller that moves on to another candidate model or retries never overlaps a request from the failed attempt (#8204).
+- Summarization refusal classification now requires the first-party adapter's authenticated provider-safety-stop provenance before either `errorKind` or legacy refusal labels can advance the fallback candidate chain, so unauthenticated custom-provider labels remain ordinary failures.
+
+- Merge a split turn that directly follows a compaction into the previous summary, so its goals and recorded user language survive and the stored summary stays one bounded summary. It used to be replaced by "No prior history."; compacting one long turn repeatedly no longer stacks a `Turn Context` section per compaction.
+- Budget the previous summary together with the conversation in a summary-update request. An oversized stored summary, such as one stacked by earlier split-turn compactions, is cut head and tail to at most half the input budget instead of overflowing the request and failing compaction.
+- Cap a summary request's output reserve at half of what the model window leaves after the prompt overhead. On a small window (for example 16k tokens) the default reserve left no input budget, so a summary update dropped both the previous summary and the conversation it was meant to summarize.
+- Keep the previous summary's `User language:` line when that summary has to be cut to fit a summary-update request. A middle cut could drop it, and when the summarized turn holds no user text the update then lost the only record of the user's language.
+- Preserve a legacy `## User Language` section when an oversized previous summary is cut, normalizing it to the `User language:` line so an assistant-only split-turn update still keeps the recorded language.
+- Never pass a zero summary output cap. When a small model window leaves no room under the conservative prompt overhead, use a measured positive cap that fits the window or fail before dispatch instead of letting zero expand to the model's full output default.
+
 ## [0.23.0] - 2026-12-15
 
 ### Added

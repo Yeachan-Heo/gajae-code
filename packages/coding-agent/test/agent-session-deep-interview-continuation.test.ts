@@ -197,6 +197,7 @@ describe("AgentSession deep-interview continuation", () => {
 		const wake = Promise.withResolvers<void>();
 		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
 			wake.resolve();
+			session.agent.clearFollowUpQueue();
 		});
 		session.agent.appendMessage({ ...createAssistantMessage("assistant tail"), timestamp: 1 });
 		let isStreaming = true;
@@ -814,7 +815,9 @@ describe("AgentSession deep-interview continuation", () => {
 	it("resets the attempt budget on a genuine user prompt", async () => {
 		await activateWorkflow("deep-interview");
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+			session.agent.clearFollowUpQueue();
+		});
 
 		await emitAssistantStop(100);
 		await emitAssistantStop(200);

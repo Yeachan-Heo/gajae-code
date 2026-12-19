@@ -1,7 +1,7 @@
 {
   "schema": "gjc.diagnostic-artifact",
-  "version": "0.23.0",
+  "version": "0.23.2",
   "artifacts": {
-    "pi_natives.darwin-arm64.node": "87c5eb23e736c679346e977a708e04f43785a8e3768e24a0ac62a1957fb5e62b"
+    "pi_natives.darwin-arm64.node": "e747b5b8b34f7351c7ee6dcfc08fce8ecbb00e10b8ee9ef452ac59f9de4aa02e"
   }
 }
