@@ -279,6 +279,74 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(auth.get(provider)).toBeUndefined();
 		});
 
+		it("preserves unrelated live-only model discoveries when storing a key", async () => {
+			const provider = "vllm";
+			await controls.execute("provider.endpoint.set", {
+				provider,
+				values: { baseUrl: "https://vllm-store.example.test/v1" },
+			});
+			const server = modelsServer(["live-only-model"]);
+			try {
+				const document = YAML.parse(await Bun.file(modelsPath).text()) as {
+					providers: Record<string, Record<string, unknown>>;
+				};
+				document.providers["unrelated-live"] = {
+					baseUrl: server.baseUrl,
+					api: "openai-completions",
+					// A secret header makes the discovery cache ineligible, so the model is live-only.
+					headers: { "X-API-KEY": "non-cacheable-secret" },
+					discovery: { type: "openai-models-list" },
+				};
+				await Bun.write(modelsPath, YAML.stringify(document));
+				auth.setRuntimeApiKey("unrelated-live", "sk-unrelated");
+				await registry.refreshStatic({ force: true });
+				await registry.refreshProvider("unrelated-live", "online");
+				expect(registry.find("unrelated-live", "live-only-model")).toBeDefined();
+				expect(registry.getProviderDiscoveryState("unrelated-live")?.status).toBe("ok");
+
+				await authorization.execute("auth.apiKey.store", { provider, key: "sk-vllm-key" });
+
+				expect(registry.find("unrelated-live", "live-only-model")).toBeDefined();
+				expect(registry.getProviderDiscoveryState("unrelated-live")?.status).toBe("ok");
+			} finally {
+				server.server.stop(true);
+			}
+		});
+
+		it("does not persist a key after the authorization control retires before the credential write", async () => {
+			const provider = "vllm";
+			await controls.execute("provider.endpoint.set", {
+				provider,
+				values: { baseUrl: "https://vllm-retire.example.test/v1" },
+			});
+			const original = auth.underCredentialWriteLock.bind(auth);
+			const lock = spyOn(auth, "underCredentialWriteLock").mockImplementation(<T>(fn: () => T): T => {
+				void authorization.close();
+				return original(fn);
+			});
+			restore.push(() => lock.mockRestore());
+			await expect(
+				authorization.execute("auth.apiKey.store", { provider, key: "sk-retired-key" }),
+			).rejects.toThrow();
+			expect(auth.get(provider)).toBeUndefined();
+		});
+
+		it("preserves unrelated selector cooldowns when a key is rejected", async () => {
+			await controls.execute("provider.endpoint.set", {
+				provider: "vllm",
+				values: { baseUrl: "https://vllm-cooldown.example.test/v1" },
+			});
+			const until = Date.now() + 60_000;
+			registry.openSelectorCircuit("vllm/cooled-model", 60_000, 60_000);
+			registry.suppressSelector("vllm/suppressed-model", until);
+			using _fetch = hookFetch(() => new Response("unauthorized", { status: 401 }));
+			await expect(
+				authorization.execute("auth.apiKey.store", { provider: "deepseek", key: "sk-rejected-key" }),
+			).rejects.toMatchObject({ code: "invalid_key" });
+			expect(registry.isSelectorCircuitOpen("vllm/cooled-model")).toBe(true);
+			expect(registry.isSelectorSuppressed("vllm/suppressed-model")).toBe(true);
+		});
+
 		it("requires a destination for key storage", async () => {
 			const provider = "azure-openai";
 			const error = { code: "credential_origin_required" };

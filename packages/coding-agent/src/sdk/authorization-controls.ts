@@ -899,6 +899,7 @@ export class AuthorizationControls {
 				if (!baseUrl) throw new CredentialOriginRequiredError();
 				const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
 				await this.#validateStoredKey(provider, key);
+				this.#assertCurrent();
 				// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
 				// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
 				await authStorage.set(provider, credential);
@@ -909,21 +910,24 @@ export class AuthorizationControls {
 				return { provider, saved: true, catalogRefreshed: await this.#refreshCatalog(provider) };
 			}
 			// Bind the key to the address committed in models.yml, not this process's last load.
-			await registry.refreshStatic({ force: true });
+			await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
 			this.#assertCurrent();
 			let stamp = registry.getLoadedModelsConfigMtime();
 			let baseUrl = registry.getCredentialBaseUrl(provider);
 			if (!baseUrl) throw new CredentialOriginRequiredError();
 			await this.#validateStoredKey(provider, key);
+			this.#assertCurrent();
 			let retried = false;
 			for (;;) {
 				// Decide the origin and write the row in one credential write-lock turn. The endpoint
 				// commit takes models.yml's lock then this one, so only stat models.yml here.
 				const outcome = authStorage.underCredentialWriteLock(() => {
+					this.#assertCurrent();
 					if (!registry.isModelsConfigUnchanged(stamp)) return { kind: "replaced" as const };
 					const lockedBaseUrl = registry.getCredentialBaseUrl(provider);
 					if (!lockedBaseUrl) throw new CredentialOriginRequiredError();
 					if (lockedBaseUrl !== baseUrl) return { kind: "changed" as const };
+					this.#assertCurrent();
 					const credential = bindCredentialToOrigin({ type: "api_key", key }, lockedBaseUrl);
 					return {
 						kind: "written" as const,
@@ -941,7 +945,7 @@ export class AuthorizationControls {
 				}
 				if (outcome.kind === "changed" || retried) throw new AuthorizationBusyError();
 				retried = true;
-				await registry.refreshStatic({ force: true });
+				await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
 				this.#assertCurrent();
 				const reloadedBaseUrl = registry.getCredentialBaseUrl(provider);
 				if (reloadedBaseUrl !== baseUrl) throw new AuthorizationBusyError();
@@ -962,8 +966,10 @@ export class AuthorizationControls {
 				// Anything else (retirement aborting the check) is not a verdict on the key.
 				throw new Error("API key check did not complete");
 			}
-			this.#assertCurrent();
 		}
+		// Non-validating providers still yield through the async helper; a retirement in that
+		// window must abort before any credential write starts.
+		this.#assertCurrent();
 	}
 
 	/** Run one credential mutation in the shared slot; the session must still be current before and after. */
