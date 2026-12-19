@@ -86,6 +86,7 @@ import {
 	readBrokerRestartIntent,
 	redactBrokerDiscovery,
 	rollbackBrokerDiscoveryIfCurrent,
+	writeAcpParentBootstrap,
 } from "./discovery";
 import {
 	endpointIncarnation,
@@ -2186,6 +2187,7 @@ export class Broker {
 	readonly #parentTurns = new Map<string, Map<string, string>>();
 	readonly #parentTurnCancellations = new Map<string, Promise<BrokerResponse>>();
 	readonly #acpParentCapabilityKey = randomBytes(32);
+	readonly #acpParentBootstrap = randomBytes(32).toString("base64url");
 	discovery: BrokerDiscovery | null = null;
 	#lock: string;
 	#owner = randomBytes(12).toString("hex");
@@ -2507,7 +2509,7 @@ export class Broker {
 		if (!store) return error("unavailable", "spawn authority is unavailable");
 		const claim = store.claim(lifecycleIdentity);
 		if (!claim) return { ok: true, result: { status: "closed" } };
-		if (claim.parentRootSessionId !== parent.lease.host.ownerSessionId)
+		if ((claim.parentSessionId ?? claim.parentRootSessionId) !== parent.lease.host.ownerSessionId)
 			return error("not_owned", "Child is not owned by this parent connection.");
 		const authority = store.authority(lifecycleIdentity);
 		if (authority) {
@@ -2868,6 +2870,7 @@ export class Broker {
 		const parentRootSessionId = admission.parent
 			? (admission.parent.context.rootSessionId ?? admission.parent.lease.host.ownerSessionId)
 			: undefined;
+		const parentSessionId = admission.parent?.lease.host.ownerSessionId;
 		const parentDepth = admission.parent ? (admission.parent.context.depth ?? 0) : 0;
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
@@ -2920,6 +2923,7 @@ export class Broker {
 				parentRootSessionId,
 				worktreeIntent,
 				parentDepth,
+				parentSessionId,
 			);
 			if (decision.kind === "owner") {
 				setOwner(true);
@@ -2946,6 +2950,7 @@ export class Broker {
 					parentRootSessionId,
 					worktreeIntent,
 					parentDepth,
+					parentSessionId,
 				);
 				if (decision.kind === "owner") {
 					setOwner(true);
@@ -2965,6 +2970,7 @@ export class Broker {
 					parentRootSessionId,
 					worktreeIntent,
 					parentDepth,
+					parentSessionId,
 				);
 			}
 		}
@@ -5954,6 +5960,7 @@ export class Broker {
 			const incarnation = brokerProcessIncarnation(process.pid);
 			if (!incarnation) throw new Error("Broker process incarnation is unavailable.");
 			const token = newBrokerToken();
+			await writeAcpParentBootstrap(this.settings.agentDir, this.#acpParentBootstrap);
 			this.#transport = new BrokerTransport(this, token, this.settings.port);
 			const port = await this.#transport.start();
 			this.#throwIfStartupAborted();
@@ -6216,6 +6223,15 @@ export class Broker {
 	}
 	status(): RedactedBrokerDiscovery | null {
 		return this.discovery ? redactBrokerDiscovery(this.discovery) : null;
+	}
+
+	/** Verify the private bootstrap credential written for the ACP adapter only. */
+	acceptsAcpParentBootstrap(value: unknown): boolean {
+		return (
+			typeof value === "string" &&
+			value.length === this.#acpParentBootstrap.length &&
+			timingSafeEqual(Buffer.from(value), Buffer.from(this.#acpParentBootstrap))
+		);
 	}
 
 	/** Mint one unforgeable, broker-issued ACP parent-enrollment capability. */

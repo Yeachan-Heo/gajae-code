@@ -22,8 +22,10 @@ export type SpawnClaimV2 = {
 	lifecycleIdentity: string;
 	/** Opaque binding of the raw selector request, retained for catalog-independent replay. */
 	requestBindingMac?: string;
-	/** Persisted before launch, including children without registration/authority yet. */
+	/** Budget owner: the enrolled top-level parent whose capacity and depth cover this child. */
 	parentRootSessionId?: string;
+	/** Immediate hosted parent that owns this claim; distinct from the budget root for nested children. */
+	parentSessionId?: string;
 	bindingMac: string;
 	/** Durable worktree intent and pre-effect ownership, persisted before preparation. */
 	worktree?: SpawnWorktreeIntentV1;
@@ -327,6 +329,7 @@ const CLAIM_KEYS = new Set([
 	"lifecycleIdentity",
 	"requestBindingMac",
 	"parentRootSessionId",
+	"parentSessionId",
 	"bindingMac",
 	"worktree",
 	"state",
@@ -603,6 +606,7 @@ export function isSpawnClaimV2(value: unknown): value is SpawnClaimV2 {
 		isOpaque(claim.claimId) &&
 		isOpaque(claim.lifecycleIdentity) &&
 		(claim.parentRootSessionId === undefined || isOpaque(claim.parentRootSessionId)) &&
+		(claim.parentSessionId === undefined || isOpaque(claim.parentSessionId)) &&
 		(claim.requestBindingMac === undefined ||
 			(typeof claim.requestBindingMac === "string" && /^[0-9a-f]{64}$/i.test(claim.requestBindingMac))) &&
 		/^[0-9a-f]{64}$/i.test(String(claim.bindingMac)) &&
@@ -1075,10 +1079,12 @@ export class SpawnAuthorityStore {
 		parentRootSessionId?: string,
 		worktreeIntent?: SpawnWorktreeIntentV1,
 		parentDepth = 0,
+		parentSessionId = parentRootSessionId,
 	): Promise<SpawnClaimDecision> {
 		if (
 			!isOpaque(lifecycleIdentity) ||
 			(parentRootSessionId !== undefined && !isOpaque(parentRootSessionId)) ||
+			(parentSessionId !== undefined && !isOpaque(parentSessionId)) ||
 			!Number.isInteger(parentDepth) ||
 			parentDepth < 0 ||
 			parentDepth > 64 ||
@@ -1129,6 +1135,7 @@ export class SpawnAuthorityStore {
 					lifecycleIdentity,
 					requestBindingMac,
 					...(parentRootSessionId === undefined ? {} : { parentRootSessionId }),
+					...(parentSessionId === undefined ? {} : { parentSessionId }),
 					...(worktreeIntent === undefined ? {} : { worktree: { ...worktreeIntent } }),
 					bindingMac,
 					state: "prepared",
@@ -1147,6 +1154,7 @@ export class SpawnAuthorityStore {
 			if (
 				!requestMatches ||
 				current.parentRootSessionId !== parentRootSessionId ||
+				(current.parentSessionId ?? current.parentRootSessionId) !== parentSessionId ||
 				(bindingMac !== undefined &&
 					!timingSafeEqual(Buffer.from(current.bindingMac, "hex"), Buffer.from(bindingMac, "hex")))
 			)
@@ -1226,7 +1234,8 @@ export class SpawnAuthorityStore {
 						authority.claimId !== current.claimId ||
 						authority.lifecycleIdentity !== current.lifecycleIdentity ||
 						(current.parentRootSessionId !== undefined &&
-							(authority.ownerKind !== "parent" || authority.ownerSessionId !== current.parentRootSessionId)) ||
+							(authority.ownerKind !== "parent" ||
+								authority.ownerSessionId !== (current.parentSessionId ?? current.parentRootSessionId))) ||
 						authority.childId !== transition.childId ||
 						authority.closeState !== "active" ||
 						current.childId !== transition.childId ||

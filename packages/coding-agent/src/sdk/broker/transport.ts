@@ -108,9 +108,12 @@ export class BrokerTransport {
 					return new Response("Upgrade Required", { status: 426 });
 				if (!tokenMatches(this.#token, url.searchParams.get("token")))
 					return new Response("Unauthorized", { status: 401 });
+				const acpParentEnrollment =
+					url.searchParams.get("acpParentEnrollment") === "1" &&
+					this.#broker.acceptsAcpParentBootstrap(url.searchParams.get("acpBootstrap"));
 				if (
 					!this.#server?.upgrade(request, {
-						data: { acpParentEnrollment: url.searchParams.get("acpParentEnrollment") === "1" },
+						data: { acpParentEnrollment },
 					})
 				)
 					return new Response("WebSocket upgrade failed", { status: 400 });

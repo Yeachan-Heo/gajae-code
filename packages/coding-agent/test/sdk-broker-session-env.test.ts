@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { lcgUnit } from "../../utils/test/helpers/prng";
 import { Broker } from "../src/sdk/broker/broker";
+import { readAcpParentBootstrap } from "../src/sdk/broker/discovery";
 import {
 	lifecycleSessionEnv,
 	lifecycleSessionHostBaseEnv,
@@ -265,10 +266,13 @@ process.exit(1);`,
 			);
 			setLifecycleCommandResolverForTest(broker, () => ({ file: process.execPath, args: ["run", fixture] }));
 			const discovery = await broker.start();
+			const acpBootstrapToken = await readAcpParentBootstrap(agentDir);
+			expect(typeof acpBootstrapToken).toBe("string");
 			plainClient = await SdkClient.connect(discovery.url, discovery.token, { reconnectAttempts: 0 });
 			acpClient = await SdkClient.connect(discovery.url, discovery.token, {
 				reconnectAttempts: 0,
 				acpParentEnrollment: true,
+				acpBootstrapToken: acpBootstrapToken!,
 			});
 			expect(acpClient.acpParentCapability).toEqual(expect.any(String));
 			expect(plainClient.acpParentCapability).toBeUndefined();
