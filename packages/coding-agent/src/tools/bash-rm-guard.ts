@@ -847,9 +847,37 @@ function readAnsiC(src: string, start: number): [string, number] {
 
 const GLOB_CHARS = /[*?[\]\\]/gu;
 
-/** Pathname expansion requires a complete bracket expression; a lone `[` is literal. */
-function hasGlobPattern(text: string): boolean {
-	return text.includes("*") || text.includes("?") || /\[[^\]]*\]/u.test(text);
+/**
+ * A bracket expression only globs when it has a closing `]`; an unmatched `[`
+ * (including the standalone `[` shell test builtin) is literal.
+ */
+function hasGlobMeta(text: string): boolean {
+	return /[*?]/u.test(text) || /\[[^\]]*\]/u.test(text);
+}
+
+/**
+ * Quote-aware glob detection for an assembled expansion pattern. Quoted
+ * characters arrive backslash-escaped, while unquoted variable text stays
+ * active, so a bracket expression can span multiple expansion fragments.
+ */
+function patternHasGlob(pattern: string): boolean {
+	for (let index = 0; index < pattern.length; index += 1) {
+		const char = pattern[index]!;
+		if (char === "\\") {
+			index += 1;
+			continue;
+		}
+		if (char === "*" || char === "?") return true;
+		if (char !== "[") continue;
+		for (let end = index + 2; end < pattern.length; end += 1) {
+			if (pattern[end] === "\\") {
+				end += 1;
+				continue;
+			}
+			if (pattern[end] === "]") return true;
+		}
+	}
+	return false;
 }
 
 function literal(text: string): Expansion {
@@ -929,7 +957,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			if (part.text.includes("^")) return [unknown()];
 			const variants = expandBraces(part.text);
 			if (variants === undefined) return [unknown()];
-			return variants.map(text => ({ text, glob: text, globbed: hasGlobPattern(text), script: text }));
+			return variants.map(text => ({ text, glob: text, globbed: patternHasGlob(text), script: text }));
 		}
 		case "tilde":
 			if (state.vars.get("HOME")) return lookupVariable("HOME", state);
@@ -945,7 +973,8 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			return options.map(option => {
 				if (!whole && option.globbed) return unknown();
 				const { text } = option;
-				if (part.quoted || text === undefined) return option;
+				if (text === undefined) return option;
+				if (part.quoted) return { ...option, glob: text.replace(GLOB_CHARS, "\\$&"), globbed: false };
 				// Field splitting precedes pathname expansion. Do not guess word boundaries.
 				const separators = lookupVariable("IFS", state);
 				if (
@@ -954,7 +983,10 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 						separators.some(({ text: ifs }) => ifs === undefined || [...ifs].some(char => text.includes(char))))
 				)
 					return unknown();
-				return hasGlobPattern(text) ? { ...option, glob: text, globbed: true } : option;
+				// Unquoted variable text is active for pathname expansion; keep
+				// metacharacters unescaped so brackets can span other fragments.
+				const glob = text.replace(/\\/gu, "\\\\");
+				return { ...option, glob, globbed: patternHasGlob(glob) };
 			});
 		}
 		default:
@@ -971,10 +1003,11 @@ function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
 		const combined: Expansion[] = [];
 		for (const base of results) {
 			for (const option of options) {
+				const glob = base.glob + option.glob;
 				combined.push({
 					text: base.text === undefined || option.text === undefined ? undefined : base.text + option.text,
-					glob: base.glob + option.glob,
-					globbed: base.globbed || option.globbed,
+					glob,
+					globbed: patternHasGlob(glob),
 					script: base.script + option.script,
 				});
 			}
@@ -2115,7 +2148,7 @@ function activeCygdrivePrefixProblem(target: string, ctx: Context): string | und
 		const consumed = prefixLength + 1;
 		if (directMountOverridesCygdrivePrefix(parts, ctx, consumed)) continue;
 		const rest = parts.slice(prefixLength + 1);
-		const globIndex = rest.findIndex(part => /[*?[]/u.test(part));
+		const globIndex = rest.findIndex(part => hasGlobMeta(part));
 		if (globIndex !== -1) {
 			const baseParts = rest.slice(0, globIndex);
 			const base = ctx.pathApi.resolve(`${drive.toUpperCase()}:\\${baseParts.join("\\")}`);
@@ -4132,7 +4165,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	if (unwrapped.chdirs.length) {
 		state = cloneState(state);
 		for (const dir of unwrapped.chdirs) {
-			if (!dir || /[*?[]/u.test(dir)) {
+			if (!dir || hasGlobMeta(dir)) {
 				state.cwdUnknown = true;
 				continue;
 			}
