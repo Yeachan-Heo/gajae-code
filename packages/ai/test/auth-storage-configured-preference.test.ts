@@ -109,6 +109,14 @@ afterEach(() => {
 });
 
 describe("ordered credential preferences", () => {
+	test.each([CHEAP, SHARED])("new session preview follows the first usable configured account: %s", async email => {
+		const storage = await createStorage([prefer("missing@example.com"), prefer(email), prefer(PERSONAL)]);
+		const row = storage.listCredentialInventory("anthropic").find(entry => entry.email === email);
+
+		expect(storage.getProspectiveCredentialRowId("anthropic", "preview", {})).toBe(row!.id);
+		expect(await storage.getApiKey("anthropic", "preview")).toBe(token(email));
+	});
+
 	test("balanced ranking picks the least-used account without preferences", async () => {
 		setUsage(PERSONAL, 0.1, 0.1);
 		setUsage(CHEAP, 0.5, 0.5);

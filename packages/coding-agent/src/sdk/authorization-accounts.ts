@@ -22,8 +22,10 @@ export interface AuthorizationAccount {
 	kind: "api_key" | "oauth";
 	/** An email, an organization, or `…last4` of a key; never a secret. */
 	label: string;
-	/** False for a row taken out of use (for example after a failed refresh). */
+	/** Enabled in storage, not necessarily selected. */
 	active: boolean;
+	/** Projected for this session at one or more current provider destinations. */
+	inEffect: boolean;
 }
 
 export interface AuthorizationAccountRemoved {
@@ -85,7 +87,11 @@ function accountLabel(auth: AuthStorage, row: CredentialInventoryRecord, apiKey:
 	return identity ? displayLabel(identity) : "Signed-in account";
 }
 
-export function listAccounts(auth: AuthStorage, provider: string): AuthorizationAccount[] {
+export function listAccounts(
+	auth: AuthStorage,
+	provider: string,
+	selected: ReadonlySet<number>,
+): AuthorizationAccount[] {
 	const storageProvider = resolveOAuthStorageProvider(provider);
 	const apiKeys = new Map<number, string>();
 	for (const entry of auth.exportSnapshot().credentials)
@@ -99,6 +105,7 @@ export function listAccounts(auth: AuthStorage, provider: string): Authorization
 			kind: row.credentialKind,
 			label: accountLabel(auth, row, apiKeys.get(row.id)),
 			active: !row.disabled,
+			inEffect: !row.disabled && selected.has(row.id),
 		}));
 }
 

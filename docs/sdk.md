@@ -1343,7 +1343,9 @@ Status lists every catalog provider, including local servers that are not runnin
 
 Stores and completed sign-ins refresh that provider's models `online-if-uncached`.
 
-`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`. The label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret. `active: false` marks a row taken out of use.
+`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active, inEffect}]`. The label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret.
+
+`active` means enabled in storage. Use `inEffect` for the stored account this session would try at the current provider address. Different model addresses can select different rows; a row is marked if selected at any of them. An environment key can configure the provider without any stored row being in effect. This is a preview, not a record of a request: it doesn't run key commands, refresh tokens or fetch usage. Live ranking, model-specific limits and retries can change the result.
 
 `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`.
 

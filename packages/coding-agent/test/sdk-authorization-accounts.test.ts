@@ -72,10 +72,14 @@ describe("SDK secure-local account and import controls", () => {
 	it("lists accounts by label without credentials and removes exactly one", async () => {
 		const key = "sk-ant-private-key-0001-tail";
 		await auth.set("anthropic", [oauth("person@example.com", "secret-anthropic-access"), { type: "api_key", key }]);
+		auth.setSessionCredentialSelector(session.credentialSessionId, "anthropic", {
+			kind: "email",
+			value: "person@example.com",
+		});
 		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
-		expect(listed.map(({ kind, label, active }) => ({ kind, label, active }))).toEqual([
-			{ kind: "oauth", label: "person@example.com", active: true },
-			{ kind: "api_key", label: "API key …tail", active: true },
+		expect(listed.map(({ kind, label, active, inEffect }) => ({ kind, label, active, inEffect }))).toEqual([
+			{ kind: "oauth", label: "person@example.com", active: true, inEffect: true },
+			{ kind: "api_key", label: "API key …tail", active: true, inEffect: false },
 		]);
 		expect(JSON.stringify(listed)).not.toContain("secret-");
 		expect(JSON.stringify(listed)).not.toContain(key);
@@ -97,6 +101,57 @@ describe("SDK secure-local account and import controls", () => {
 			await expect(controls.execute("auth.accounts.remove", { provider: "anthropic", accountId })).rejects.toThrow(
 				"Authorization operation failed",
 			);
+	});
+
+	it("keeps an origin-mismatched account enabled without marking it in effect", async () => {
+		await auth.set("anthropic", {
+			type: "api_key",
+			key: "sk-ant-origin-key-1234",
+			origin: "https://saved.example",
+		});
+		const baseUrl = spyOn(session.modelRegistry, "getCredentialBaseUrl").mockReturnValue("https://other.example/v1");
+		restore.push(() => baseUrl.mockRestore());
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(listed).toHaveLength(1);
+		expect(listed[0]).toMatchObject({ kind: "api_key", active: true, inEffect: false });
+
+		baseUrl.mockReturnValue("https://saved.example/v2");
+		const matching = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(matching).toHaveLength(1);
+		expect(matching[0]).toMatchObject({ id: listed[0]!.id, active: true, inEffect: true });
+	});
+
+	it("does not mark stored accounts in effect beneath a runtime API-key override", async () => {
+		await auth.set("anthropic", [
+			oauth("person@example.com", "secret-override-access"),
+			{ type: "api_key", key: "sk-ant-stored-key-1234" },
+		]);
+		auth.setRuntimeApiKey("anthropic", "sk-ant-runtime-key-5678");
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(listed.map(({ kind, active, inEffect }) => ({ kind, active, inEffect }))).toEqual([
+			{ kind: "oauth", active: true, inEffect: false },
+			{ kind: "api_key", active: true, inEffect: false },
+		]);
+	});
+
+	it("marks only the projected API-key row in effect and honors the current session pin", async () => {
+		await auth.set("anthropic", [
+			{ type: "api_key", key: "sk-ant-first-key-1234" },
+			{ type: "api_key", key: "sk-ant-second-key-5678" },
+		]);
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(listed).toHaveLength(2);
+		expect(listed.map(account => account.active)).toEqual([true, true]);
+		expect(listed.map(account => account.inEffect).sort()).toEqual([false, true]);
+		const other = listed.find(account => !account.inEffect)!;
+		auth.setSessionCredentialSelector(session.credentialSessionId, "anthropic", {
+			kind: "id",
+			value: other.id,
+		});
+		const pinned = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(pinned.map(({ id, active, inEffect }) => ({ id, active, inEffect }))).toEqual(
+			listed.map(({ id }) => ({ id, active: true, inEffect: id === other.id })),
+		);
 	});
 
 	async function setPins(settings: Settings, pins: Record<string, string>, storeIdentity?: string): Promise<void> {
