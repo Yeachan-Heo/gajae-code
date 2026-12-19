@@ -37,6 +37,11 @@ export function schemaDeclaresIntentField(schema: unknown, field: string = INTEN
 		) {
 			return true;
 		}
+		// A branch may require a domain field without repeating a property schema
+		// (for example an open object with `required: ["intent"]`). Treat that as
+		// tool ownership too, so dispatch never strips the argument before validation.
+		const required = record.required;
+		if (Array.isArray(required) && required.includes(field)) return true;
 		const ref = record.$ref;
 		if (typeof ref === "string") {
 			const resolved = resolveLocalRef(root, ref);

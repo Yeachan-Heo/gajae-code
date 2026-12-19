@@ -63,4 +63,16 @@ describe("intent field policy", () => {
 			}),
 		).toBe(false);
 	});
+
+	it("detects intent required only by a union branch", () => {
+		const schema = {
+			anyOf: [
+				{ type: "object", required: ["action", "intent"] },
+				{ type: "object", properties: { action: { type: "string" } }, required: ["action"] },
+			],
+		};
+		expect(schemaDeclaresIntentField(schema)).toBe(true);
+		expect(toolParametersOwnIntentField(schema)).toBe(true);
+		expect(toolParametersOwnIntentField(schema, LEGACY_INTENT_FIELD)).toBe(false);
+	});
 });

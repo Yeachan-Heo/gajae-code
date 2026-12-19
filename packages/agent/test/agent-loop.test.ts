@@ -1369,6 +1369,49 @@ describe("agentLoop with AgentMessage", () => {
 		expect(executed).toEqual([{ action: "screenshot", intent: "User asked for a screenshot" }]);
 	});
 
+	it("preserves a required intent declared only in one union branch", async () => {
+		const executed: Record<string, unknown>[] = [];
+		const parameters = {
+			oneOf: [
+				{ type: "object", properties: { action: { const: "screenshot" } }, required: ["action", "intent"] },
+				{ type: "object", properties: { action: { const: "click" } }, required: ["action"] },
+			],
+		};
+		const tool: AgentTool = {
+			name: "union-required-intent",
+			label: "Union required intent",
+			description: "Union tool requiring intent in one branch",
+			parameters,
+			execute: async (_toolCallId, params) => {
+				executed.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		expect(normalizeTools([tool], true)?.[0]?.parameters).toEqual(parameters);
+
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-union-required-intent",
+							name: "union-required-intent",
+							arguments: { action: "screenshot", intent: "capture the chart" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		expect(executed).toEqual([{ action: "screenshot", intent: "capture the chart" }]);
+	});
+
 	it("uses the shared PI_NO_INTENT predicate for schema injection and dispatch extraction", async () => {
 		const previousNoIntent = Bun.env.PI_NO_INTENT;
 		try {
