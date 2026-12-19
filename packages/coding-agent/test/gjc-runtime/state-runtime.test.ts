@@ -952,6 +952,75 @@ describe("native gjc state runtime", () => {
 		expect(await Bun.file(modeStatePath(root, TEST_SESSION_ID, "ultragoal")).exists()).toBe(false);
 	});
 
+	it("refuses an inconclusive autoresearch handoff without a recorded choice and propagates the selected boundary", async () => {
+		const root = await tempDir();
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+		await autoresearchWrite({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			objective: "Bound mission",
+			mode: "web",
+			slug: "inconclusive-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "inconclusive" },
+			evidence: ["follow-up remains"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+
+		const missingRalplan = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(missingRalplan.status).toBe(2);
+		expect(missingRalplan.stderr).toContain("requires a selected Ralplan execution boundary");
+		const missingUltragoal = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ultragoal", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(missingUltragoal.status).toBe(2);
+		expect(missingUltragoal.stderr).toContain("requires a recorded post-verdict handoff choice");
+
+		const opened = await prepareAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(opened.verdictIssued).toBe(true);
+		expect(opened.conclusive).toBe(false);
+		await recordAutoresearchHandoffChoice({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			expectedMissionId: opened.missionId!,
+			target: "ralplan",
+			executionBoundary: "approval-required",
+			selectedOption: "Implementation plan (approval required)",
+		});
+		const matched = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--mission-id",
+				opened.missionId!,
+				"--json",
+			],
+			root,
+		);
+		expect(matched.status, matched.stderr).toBe(0);
+		expect(JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "ralplan"), "utf-8"))).toMatchObject({
+			execution_boundary: "approval-required",
+			handoff_from: "autoresearch",
+		});
+	});
+
 	it("fails closed for a stale slugless legacy conclusive handoff", async () => {
 		const root = await tempDir();
 		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);

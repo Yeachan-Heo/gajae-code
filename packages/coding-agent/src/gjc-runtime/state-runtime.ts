@@ -5303,7 +5303,7 @@ async function handleHandoffUnlocked(
 				}
 				ralplanHandoffBoundary = selectedBoundary;
 			}
-		} else if (handoffState.conclusive) {
+		} else if (handoffState.verdictIssued) {
 			if (callee === "ralplan") {
 				throw new StateCommandError(
 					2,
@@ -5312,7 +5312,7 @@ async function handleHandoffUnlocked(
 			}
 			throw new StateCommandError(
 				2,
-				`conclusive autoresearch handoff to ${callee} requires a recorded post-verdict handoff choice`,
+				`post-verdict autoresearch handoff to ${callee} requires a recorded post-verdict handoff choice`,
 			);
 		} else if (callee === "ralplan" && cliExecutionBoundary) {
 			ralplanHandoffBoundary = cliExecutionBoundary;

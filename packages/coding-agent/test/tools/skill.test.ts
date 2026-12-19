@@ -1341,6 +1341,87 @@ describe("SkillTool", () => {
 		}
 	});
 
+	it("refuses an inconclusive autoresearch handoff without a recorded post-verdict choice", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		let ultragoal: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			ultragoal = await makeSkill("ultragoal", "---\nname: ultragoal\n---\nGo");
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Measure the tokenizer hot path",
+				mode: "web",
+				slug: "inconclusive-choice-research",
+			});
+			await autoresearchIssueVerdict({
+				cwd,
+				sessionId,
+				status: { disposition: "inconclusive" },
+				evidence: ["follow-up remains"],
+				caveats: [],
+				evaluator: "mission-agent",
+			});
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan, ultragoal], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(
+				tool.execute("inconclusive-missing-ralplan-choice", {
+					name: "ralplan",
+					args: "--execution-boundary approval-required measure the tokenizer hot path",
+				}),
+			).rejects.toThrow("requires a bound execution boundary");
+			await expect(tool.execute("inconclusive-missing-ultragoal-choice", { name: "ultragoal" })).rejects.toThrow(
+				"requires a recorded post-verdict handoff choice",
+			);
+			expect(captured).toHaveLength(0);
+			expect((await autoresearchRead(cwd, sessionId)).exists).toBe(true);
+
+			const opened = await prepareAutoresearchHandoffState(cwd, sessionId);
+			expect(opened.verdictIssued).toBe(true);
+			expect(opened.conclusive).toBe(false);
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				expectedMissionId: opened.missionId!,
+				target: "ralplan",
+				executionBoundary: "approval-required",
+				selectedOption: "Implementation plan (approval required)",
+			});
+
+			await expect(
+				tool.execute("inconclusive-conflicting-boundary", {
+					name: "ralplan",
+					args: "--execution-boundary plan-only",
+				}),
+			).rejects.toThrow('conflicts with the selected "approval-required" restriction');
+			const result = await tool.execute("inconclusive-bound", { name: "ralplan" });
+			expect(result.details?.name).toBe("ralplan");
+			expect(captured).toHaveLength(1);
+			expect(await readModeState(cwd, "ralplan", sessionId)).toMatchObject({
+				active: true,
+				execution_boundary: "approval-required",
+				handoff_from: "autoresearch",
+			});
+			expect((await autoresearchRead(cwd, sessionId)).exists).toBe(true);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			if (ultragoal) await safeRm(ultragoal.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	it("fails closed for a slugless legacy conclusive mission until a bound choice is recorded", async () => {
 		const cwd = await makeTempCwd();
 		const sessionId = "s1";

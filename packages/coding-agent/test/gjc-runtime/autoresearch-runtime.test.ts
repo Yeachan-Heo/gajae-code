@@ -526,6 +526,23 @@ describe("autoresearch ledger", () => {
 		expect(await Bun.file(current.paths.missionPath).exists()).toBe(true);
 	});
 
+	it("marks an inconclusive verdict as issued for post-verdict handoff enforcement", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		expect((await readAutoresearchHandoffState(root, TEST_SESSION_ID)).verdictIssued).toBe(false);
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "inconclusive" },
+			evidence: ["follow-up remains"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const state = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(state.conclusive).toBe(false);
+		expect(state.verdictIssued).toBe(true);
+	});
+
 	it("clear on a session with no mission is a safe no-op and creates no retired dir", async () => {
 		const root = await tempDir();
 		const clear = await autoresearchClear(root);

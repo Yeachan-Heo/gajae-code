@@ -1064,28 +1064,15 @@ async function readDeepInterviewGuardScope(
 	}
 }
 
-interface AutoresearchCanonicalHandoffChoice {
-	target: "ralplan" | "deep-interview" | "stop";
-	executionBoundary?: "plan-only" | "approval-required";
-}
-
-const AUTORESEARCH_HANDOFF_CANONICAL_CHOICES = new Map<string, AutoresearchCanonicalHandoffChoice>([
-	["ralplan", { target: "ralplan", executionBoundary: "plan-only" }],
-	["Implementation plan (approval required)", { target: "ralplan", executionBoundary: "approval-required" }],
-	["deep-interview", { target: "deep-interview" }],
-	["stop", { target: "stop" }],
-]);
-
-function autoresearchHandoffQuestionKind(q: {
+function isAutoresearchHandoffQuestion(q: {
+	requireExplicitAnswer?: boolean;
 	options: ReadonlyArray<{ label: string; handoff_choice?: unknown }>;
-}): "marked" | "canonical" | undefined {
-	if (q.options.some(option => option.handoff_choice !== undefined)) return "marked";
-	if (
-		q.options.length === AUTORESEARCH_HANDOFF_CANONICAL_CHOICES.size &&
-		q.options.every(option => AUTORESEARCH_HANDOFF_CANONICAL_CHOICES.has(option.label))
-	)
-		return "canonical";
-	return undefined;
+}): boolean {
+	return (
+		q.requireExplicitAnswer === true &&
+		q.options.length > 0 &&
+		q.options.every(option => option.handoff_choice !== undefined)
+	);
 }
 
 export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
@@ -1185,7 +1172,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	async #captureAutoresearchHandoffState(
 		q: AskParams["questions"][number],
 	): Promise<AutoresearchHandoffState | undefined> {
-		if (!autoresearchHandoffQuestionKind(q)) return undefined;
+		if (!isAutoresearchHandoffQuestion(q)) return undefined;
 		const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
 		if (!sessionId) return undefined;
 		return await prepareAutoresearchHandoffState(this.session.cwd, sessionId);
@@ -1196,47 +1183,22 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		selectedOptions: string[],
 		customInput: string | undefined,
 		options: {
-			unanswered?: boolean;
+			timedOut?: boolean;
 			clarificationQuestion?: string;
 			openedState?: AutoresearchHandoffState;
 		} = {},
 	): Promise<void> {
-		const kind = autoresearchHandoffQuestionKind(q);
-		if (!kind) return;
-		if (options.clarificationQuestion !== undefined || options.unanswered === true) return;
-		if (kind === "canonical") {
-			if (customInput !== undefined || selectedOptions.length !== 1) return;
-			const fallback = AUTORESEARCH_HANDOFF_CANONICAL_CHOICES.get(selectedOptions[0]!);
-			if (!fallback) return;
-			const openedState = options.openedState;
-			if (!openedState?.missionExists || !openedState.conclusive) return;
-			const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
-			if (!sessionId) return;
-			if (!openedState.missionId) {
-				throw new ToolError("autoresearch handoff choice requires a bound mission generation");
-			}
-			try {
-				await recordAutoresearchHandoffChoice({
-					cwd: this.session.cwd,
-					sessionId,
-					expectedMissionId: openedState.missionId,
-					target: fallback.target,
-					...(fallback.executionBoundary ? { executionBoundary: fallback.executionBoundary } : {}),
-					selectedOption: selectedOptions[0],
-				});
-			} catch (error) {
-				throw new ToolError(
-					`autoresearch handoff choice could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
-				);
-			}
-			return;
-		}
+		if (!isAutoresearchHandoffQuestion(q)) return;
+		// Only an explicit, non-timed-out answer to a metadata-marked handoff
+		// question can authorize a post-verdict workflow choice. Canonical labels
+		// alone are model-controlled text and never trusted provenance.
+		if (options.clarificationQuestion !== undefined || options.timedOut === true) return;
 		// A fixed-choice handoff answer must map to one declared option target.
 		// Free-text Other input is not persisted as a synthetic "custom" choice:
 		// leaving the mission uncommitted requires an explicit supported target.
 		if (customInput !== undefined || selectedOptions.length !== 1) return;
 		const openedState = options.openedState;
-		if (!openedState?.missionExists || !openedState.conclusive) return;
+		if (!openedState?.missionExists || !openedState.verdictIssued) return;
 		const selectedOption = selectedOptions[0]!;
 		const chosen = q.options.find(option => option.label === selectedOption && option.handoff_choice !== undefined);
 		if (!chosen?.handoff_choice) return;
@@ -2394,7 +2356,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					executionApprovalProvenance,
 				);
 				await this.#recordAutoresearchHandoffChoice(q, selectedOptions, customInput, {
-					unanswered,
+					timedOut,
 					clarificationQuestion,
 					openedState: handoffState,
 				});
@@ -2506,7 +2468,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				await this.#recordDeepInterviewRound(q, selectedOptions, customInput);
 			}
 			await this.#recordAutoresearchHandoffChoice(q, selectedOptions, customInput, {
-				unanswered: timedOut,
+				timedOut,
 				clarificationQuestion,
 				openedState: handoffState,
 			});

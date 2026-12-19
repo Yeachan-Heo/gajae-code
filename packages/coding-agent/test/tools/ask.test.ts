@@ -6320,7 +6320,7 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 		});
 	});
 
-	it("records the canonical verdict-handoff labels for a conclusive mission without explicit metadata", async () => {
+	it("does not treat canonical handoff labels without metadata as trusted handoff evidence", async () => {
 		const sessionId = "ask-autoresearch-fallback";
 		const cwd = askFixture.path(".");
 		await autoresearchWrite({
@@ -6362,14 +6362,10 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 		);
 		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
 		const state = await autoresearchRead(cwd, sessionId);
-		expect(state.mission?.handoffChoice).toMatchObject({
-			target: "ralplan",
-			executionBoundary: "plan-only",
-			selectedOption: "ralplan",
-		});
+		expect(state.mission?.handoffChoice).toBeUndefined();
 	});
 
-	it("establishes a generation and records the legacy canonical handoff choice", async () => {
+	it("establishes a generation and records a marked handoff choice for a legacy mission", async () => {
 		const sessionId = "ask-autoresearch-legacy";
 		const cwd = askFixture.path(".");
 		const paths = getAutoresearchPaths(cwd, sessionId);
@@ -6415,10 +6411,19 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 						question: "Choose the next step",
 						requireExplicitAnswer: true,
 						options: [
-							{ label: "ralplan" },
-							{ label: "deep-interview" },
-							{ label: "Implementation plan (approval required)" },
-							{ label: "stop" },
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+							{ label: "deep-interview", handoff_choice: { target: "deep-interview" as const } },
+							{
+								label: "Implementation plan (approval required)",
+								handoff_choice: {
+									target: "ralplan" as const,
+									execution_boundary: "approval-required" as const,
+								},
+							},
+							{ label: "stop", handoff_choice: { target: "stop" as const } },
 						],
 					},
 				],
@@ -6437,7 +6442,7 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 		});
 	});
 
-	it("records a generation-bound canonical handoff choice for a slugless legacy conclusive verdict", async () => {
+	it("records a generation-bound marked handoff choice for a slugless legacy conclusive verdict", async () => {
 		const sessionId = "ask-autoresearch-legacy-slugless";
 		const cwd = askFixture.path("legacy-slugless");
 		const paths = getAutoresearchPaths(cwd, sessionId);
@@ -6484,10 +6489,19 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 						question: "Choose the next step",
 						requireExplicitAnswer: true,
 						options: [
-							{ label: "ralplan" },
-							{ label: "deep-interview" },
-							{ label: "Implementation plan (approval required)" },
-							{ label: "stop" },
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+							{ label: "deep-interview", handoff_choice: { target: "deep-interview" as const } },
+							{
+								label: "Implementation plan (approval required)",
+								handoff_choice: {
+									target: "ralplan" as const,
+									execution_boundary: "approval-required" as const,
+								},
+							},
+							{ label: "stop", handoff_choice: { target: "stop" as const } },
 						],
 					},
 				],
@@ -6806,7 +6820,114 @@ describe("AskTool execution approval review regressions", () => {
 		expect(gateEmitter.emitGate).not.toHaveBeenCalled();
 	});
 
-	it("does not record a marked verdict-handoff choice before a conclusive verdict", async () => {
+	it("records a marked handoff choice for an inconclusive verdict", async () => {
+		const sessionId = "ask-autoresearch-inconclusive";
+		const cwd = askFixture.path("inconclusive");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "inconclusive-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "inconclusive" },
+			evidence: ["follow-up remains"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const result = await tool.execute(
+			"ask-autoresearch-inconclusive",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+							{ label: "stop", handoff_choice: { target: "stop" as const } },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+	});
+
+	it("does not persist a timed-out canonical-label question as a handoff choice", async () => {
+		const sessionId = "ask-autoresearch-timeout-handoff";
+		const cwd = askFixture.path("timeout-handoff");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "timed-out-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(
+			createSession({
+				cwd,
+				getSessionId: () => sessionId,
+				settings: Settings.isolated({ "ask.timeout": 0.001 }),
+			}),
+		);
+		const result = await tool.execute(
+			"ask-autoresearch-timeout",
+			{
+				questions: [
+					{
+						id: "ordinary-question",
+						question: "Choose the next step",
+						options: [
+							{ label: "ralplan" },
+							{ label: "deep-interview" },
+							{ label: "Implementation plan (approval required)" },
+							{ label: "stop" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({
+				select: async (_prompt, options, dialogOptions) => {
+					await Bun.sleep((dialogOptions?.timeout ?? 1) + 5);
+					dialogOptions?.onTimeout?.();
+					return options[0];
+				},
+			}),
+		);
+		expect(result.details?.timedOut).toBe(true);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toBeUndefined();
+	});
+
+	it("does not record a marked verdict-handoff choice before a verdict", async () => {
 		const sessionId = "ask-autoresearch-pre-verdict";
 		const cwd = askFixture.path(".");
 		await autoresearchWrite({

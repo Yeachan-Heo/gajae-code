@@ -96,6 +96,8 @@ export interface AutoresearchHandoffState {
 	missionExists: boolean;
 	missionId?: string;
 	conclusive: boolean;
+	/** A verdict was issued for this mission generation, conclusive or inconclusive. */
+	verdictIssued: boolean;
 	/** Latest conclusive receipt is an unidentified legacy event whose ownership cannot be proven. */
 	ambiguousLegacyConclusive?: boolean;
 	selection?: AutoresearchHandoffChoice;
@@ -519,7 +521,7 @@ export async function readAutoresearchHandoffState(
 		sessionId?.trim() ||
 		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
 	const mission = await readAutoresearchMission(cwd, resolvedSessionId);
-	if (!mission) return { missionExists: false, conclusive: false };
+	if (!mission) return { missionExists: false, conclusive: false, verdictIssued: false };
 	const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
 	const latestVerdict = [...ledger]
 		.reverse()
@@ -538,6 +540,7 @@ export async function readAutoresearchHandoffState(
 		missionExists: true,
 		...(mission.missionId ? { missionId: mission.missionId } : {}),
 		conclusive: verdictEventDisposition(latestLegacyVerdict) === "conclusive",
+		verdictIssued: latestLegacyVerdict !== undefined,
 		...(ambiguousLegacyConclusive ? { ambiguousLegacyConclusive: true } : {}),
 		...(mission.handoffChoice ? { selection: mission.handoffChoice } : {}),
 	};
