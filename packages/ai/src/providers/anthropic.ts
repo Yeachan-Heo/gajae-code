@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { scheduler } from "node:timers/promises";
 import * as tls from "node:tls";
+import * as util from "node:util";
 import { gzipSync } from "node:zlib";
 import Anthropic, { type ClientOptions as AnthropicSdkClientOptions } from "@anthropic-ai/sdk";
 import type {
@@ -42,12 +43,14 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
+	supportsAnthropicOnDemandCompaction,
 } from "../model-thinking";
 import { calculateCost } from "../models";
 import { readProviderDiagnostic } from "../provider-diagnostic";
 import { isUsageLimitError } from "../rate-limit-utils";
 import { getEnvApiKey, OUTPUT_FALLBACK_BUFFER } from "../stream";
 import type {
+	AnthropicCompactionBlock,
 	Api,
 	AssistantMessage,
 	CacheRetention,
@@ -73,6 +76,10 @@ import type {
 } from "../types";
 import { resolveServiceTier } from "../types";
 import {
+	createAnthropicCompactionPayload,
+	getAnthropicCompactionPayload,
+	getAnthropicEndpointIdentity,
+	isAnthropicCompactionBlock,
 	isAnthropicOAuthToken,
 	isRecord,
 	normalizeSystemPrompts,
@@ -218,6 +225,8 @@ const claudeCodeBetaDefaults = ["claude-code-20250219", "oauth-2025-04-20", ...f
 const fineGrainedToolStreamingBeta = "fine-grained-tool-streaming-2025-05-14";
 const interleavedThinkingBeta = "interleaved-thinking-2025-05-14";
 const fastModeBeta = "fast-mode-2026-02-01";
+/** Beta header for on-demand compaction; sent only on the request that asks for a summary. */
+export const ANTHROPIC_COMPACTION_BETA = "compact-2026-09-04";
 
 function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, headerName: string): string | undefined {
 	if (!headers) return undefined;
@@ -226,6 +235,47 @@ function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, h
 		if (key.toLowerCase() === normalizedName) return value;
 	}
 	return undefined;
+}
+/** Shapes accepted by the SDK for `ClientOptions.defaultHeaders`. */
+type InjectedClientDefaultHeaders = Headers | readonly unknown[][] | Record<string, unknown>;
+
+/**
+ * Reads the injected client's own default `anthropic-beta` value. The SDK has
+ * no public accessor for client defaults; it keeps the constructor options bag
+ * in the protected `_options` field, so the read goes through a cast.
+ * The SDK appends repeated array rows within a source, but replaces same-name
+ * headers between sources (and between object keys).
+ */
+function injectedClientDefaultBetaHeader(client: Anthropic): string | undefined {
+	const defaultHeaders = (client as unknown as { _options?: { defaultHeaders?: InjectedClientDefaultHeaders } })
+		._options?.defaultHeaders;
+	if (!defaultHeaders) return undefined;
+	if (defaultHeaders instanceof Headers) return defaultHeaders.get("anthropic-beta") ?? undefined;
+	const rows = Array.isArray(defaultHeaders);
+	const values: string[] = [];
+	for (const [name, headerValue] of rows ? defaultHeaders : Object.entries(defaultHeaders)) {
+		if (typeof name !== "string" || name.toLowerCase() !== "anthropic-beta") continue;
+		const candidates = Array.isArray(headerValue) ? headerValue : [headerValue];
+		const joined = candidates
+			.filter((candidate): candidate is string => typeof candidate === "string")
+			.map(candidate => candidate.trim())
+			.filter(Boolean)
+			.join(",");
+		if (!joined) continue;
+		if (!rows) values.length = 0;
+		values.push(joined);
+	}
+	return values.length ? values.join(",") : undefined;
+}
+
+/**
+ * The beta header for a compaction request on an injected client. The SDK
+ * merges header sources by replacing same-name values (`defaultHeaders` lose
+ * to the request-level header), so the request-level value must carry the
+ * client's own default betas plus the compaction beta, each once.
+ */
+function injectedClientCompactionBetaHeader(client: Anthropic): string {
+	return buildBetaHeader(normalizeExtraBetas(injectedClientDefaultBetaHeader(client)), [ANTHROPIC_COMPACTION_BETA]);
 }
 
 function isClaudeCodeClientUserAgent(userAgent: string | undefined): userAgent is string {
@@ -916,6 +966,7 @@ function hasStrictAnthropicTools(params: MessageCreateParamsStreaming): boolean 
  * include it. This alias narrows the cast to one place.
  */
 type ParamsWithSpeed = MessageCreateParamsStreaming & { speed?: "fast" };
+type ParamsWithCompaction = MessageCreateParamsStreaming & { compaction?: AnthropicCompactionRequest };
 
 function dropAnthropicFastMode(params: MessageCreateParamsStreaming): void {
 	delete (params as ParamsWithSpeed).speed;
@@ -1215,6 +1266,19 @@ function convertContentBlocks(
 	return blocks;
 }
 
+/**
+ * On-demand compaction request. The API summarizes the whole request (thinking
+ * included) and returns one `compaction` block with `stop_reason: "compaction"`
+ * instead of a reply. `instructions` replaces the server's summarization prompt
+ * (non-blank, at most {@link ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS} characters).
+ */
+export interface AnthropicCompactionRequest {
+	type: "summarize";
+	instructions?: string;
+}
+
+export const ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS = 16_384;
+
 export type AnthropicEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type AnthropicThinkingDisplay = "summarized" | "omitted";
 
@@ -1254,6 +1318,15 @@ export interface AnthropicOptions extends StreamOptions {
 	interleavedThinking?: boolean;
 	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
 	betas?: string[] | string;
+	/**
+	 * Ask for on-demand compaction instead of a reply. Adds the compaction beta
+	 * header (in the client defaults, or per request merged with the injected
+	 * client's own defaults) and drops request fields the API rejects on a compaction request.
+	 * The returned summary arrives as a single text block; `stop_reason`
+	 * `"compaction"` maps to `"stop"`, and the response is flagged `compaction`
+	 * so the caller can tell a real summary from a plain answer.
+	 */
+	compaction?: AnthropicCompactionRequest;
 	/**
 	 * Realization of `serviceTier: "priority"` on Anthropic models. When
 	 * `"priority"`, sets `speed: "fast"` on the request and appends the
@@ -2229,9 +2302,22 @@ function createEmptyUsage(premiumRequests?: number): Usage {
 	};
 }
 
+export type AnthropicUsageIterationLike = {
+	input_tokens?: number | null;
+	output_tokens?: number | null;
+	cache_read_input_tokens?: number | null;
+	cache_creation_input_tokens?: number | null;
+	cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null;
+};
+
 export type AnthropicUsageLike = {
+	input_tokens?: number | null;
+	output_tokens?: number | null;
+	cache_read_input_tokens?: number | null;
+	cache_creation_input_tokens?: number | null;
 	cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null;
 	server_tool_use?: { web_search_requests?: number | null; web_fetch_requests?: number | null } | null;
+	iterations?: readonly AnthropicUsageIterationLike[] | null;
 };
 
 /**
@@ -2263,6 +2349,76 @@ export function applyAnthropicUsageExtras(usage: Usage, source: AnthropicUsageLi
 			};
 		}
 	}
+}
+
+interface AnthropicIterationUsageTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	ephemeral5m: number;
+	ephemeral1h: number;
+}
+
+/**
+ * Sum Anthropic's per-iteration usage breakdown. On-demand compaction reports
+ * the summarization call's billed totals only here: the top-level input and
+ * output counters are zero because no reply was generated.
+ */
+function sumAnthropicIterationUsage(source: AnthropicUsageLike): AnthropicIterationUsageTotals | undefined {
+	const iterations = source.iterations;
+	if (!Array.isArray(iterations) || iterations.length === 0) return undefined;
+	const totals: AnthropicIterationUsageTotals = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		ephemeral5m: 0,
+		ephemeral1h: 0,
+	};
+	for (const iteration of iterations) {
+		if (!isRecord(iteration)) continue;
+		if (typeof iteration.input_tokens === "number") totals.input += iteration.input_tokens;
+		if (typeof iteration.output_tokens === "number") totals.output += iteration.output_tokens;
+		if (typeof iteration.cache_read_input_tokens === "number") {
+			totals.cacheRead += iteration.cache_read_input_tokens;
+		}
+		if (typeof iteration.cache_creation_input_tokens === "number") {
+			totals.cacheWrite += iteration.cache_creation_input_tokens;
+		}
+		const cacheCreation = iteration.cache_creation;
+		if (isRecord(cacheCreation)) {
+			if (typeof cacheCreation.ephemeral_5m_input_tokens === "number") {
+				totals.ephemeral5m += cacheCreation.ephemeral_5m_input_tokens;
+			}
+			if (typeof cacheCreation.ephemeral_1h_input_tokens === "number") {
+				totals.ephemeral1h += cacheCreation.ephemeral_1h_input_tokens;
+			}
+		}
+	}
+	return totals;
+}
+
+function applyAnthropicIterationUsage(usage: Usage, totals: AnthropicIterationUsageTotals): void {
+	usage.input = totals.input;
+	usage.output = totals.output;
+	usage.cacheRead = totals.cacheRead;
+	usage.cacheWrite = totals.cacheWrite;
+	if (totals.ephemeral5m > 0 || totals.ephemeral1h > 0) {
+		usage.cttl = {
+			...(totals.ephemeral5m > 0 ? { ephemeral5m: totals.ephemeral5m } : {}),
+			...(totals.ephemeral1h > 0 ? { ephemeral1h: totals.ephemeral1h } : {}),
+		};
+	}
+}
+
+function anthropicUsageHasNoTopLevelCounters(source: AnthropicUsageLike): boolean {
+	return (
+		(source.input_tokens ?? 0) === 0 &&
+		(source.output_tokens ?? 0) === 0 &&
+		(source.cache_read_input_tokens ?? 0) === 0 &&
+		(source.cache_creation_input_tokens ?? 0) === 0
+	);
 }
 
 /**
@@ -2363,6 +2519,17 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 	(async () => {
 		const startTime = Date.now();
 		let firstTokenTime: number | undefined;
+		const apiKey = options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "";
+		const resolvedBaseUrl =
+			resolveAnthropicBaseUrl(model, apiKey, options?.endpointConfiguration) ?? "https://api.anthropic.com";
+		const effectiveBaseUrl = options?.client?.baseURL ?? resolvedBaseUrl;
+		const carriesAnthropicCompactionBlock =
+			getReplayableAnthropicCompactionBlock(
+				context.messages,
+				model,
+				effectiveBaseUrl,
+				options?.endpointConfiguration,
+			) !== undefined;
 
 		const copilotDynamicHeaders =
 			model.provider === "github-copilot"
@@ -2398,10 +2565,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			let isOAuthToken: boolean;
 
 			if (options?.client) {
+				// Injected clients keep their own defaults; the compaction beta is
+				// merged with them per request at the `messages.create` call below
 				client = options.client;
 				isOAuthToken = false;
 			} else {
-				const apiKey = options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "";
 				expectedCredentialAuthorization = expectedAnthropicCredentialAuthorization(model, apiKey, options);
 				const trackedFetch = wrapFetchForAuthorizationObservation(options?.fetch ?? fetch, authorization => {
 					dispatchedAuthorization = authorization;
@@ -2412,6 +2580,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				const wantsAnthropicPriority = resolveServiceTier(options?.serviceTier, model.provider) === "priority";
 				if (wantsAnthropicPriority && !extraBetas.includes(fastModeBeta)) {
 					extraBetas.push(fastModeBeta);
+				}
+				if (
+					(options?.compaction || carriesAnthropicCompactionBlock) &&
+					!extraBetas.includes(ANTHROPIC_COMPACTION_BETA)
+				) {
+					extraBetas.push(ANTHROPIC_COMPACTION_BETA);
 				}
 
 				const dispatchObserver = options?.onProviderDispatch;
@@ -2452,12 +2626,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				client = created.client;
 				isOAuthToken = created.isOAuthToken;
 			}
-			const baseUrl =
-				resolveAnthropicBaseUrl(
-					model,
-					options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "",
-					options?.endpointConfiguration,
-				) ?? "https://api.anthropic.com";
+			const baseUrl = resolvedBaseUrl;
 			const providerSessionState = getAnthropicProviderSessionState(options?.providerSessionState);
 			let disableStrictTools =
 				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
@@ -2493,10 +2662,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					isOAuthToken,
 					options,
 					disableStrictTools,
-					{
-						repairLatestAssistantThinking: thinkingReplayRepairScope === "latest",
-						repairAllAssistantThinking: thinkingReplayRepairScope === "all",
-					},
+					// A compaction request never inherits the session's thinking replay
+					// repair. The scope exists to keep ordinary turns sendable after a
+					// rejection; applied here it would strip exactly the thinking the
+					// summarizer exists to read, and a then-valid compaction proof would
+					// report a thinking-free summary as success. The compaction guards on
+					// the repair branches below already let a rejection reach the caller,
+					// which falls back to the local summary and names the reason.
+					options?.compaction
+						? undefined
+						: {
+								repairLatestAssistantThinking: thinkingReplayRepairScope === "latest",
+								repairAllAssistantThinking: thinkingReplayRepairScope === "all",
+							},
 					generatedCacheBudget,
 				);
 				let nextParams = builtParams.params;
@@ -2528,6 +2706,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (omittedImageDigests.size > 0) {
 					omitAnthropicImages(nextParams, omittedImageDigests);
 				}
+				const canonicalCompactionMessages = options?.compaction ? structuredClone(nextParams.messages) : undefined;
 				const replacementPayload = await options?.onPayload?.(
 					nextParams,
 					model,
@@ -2536,6 +2715,22 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				);
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
+				}
+				// The compaction request exists to summarize the thinking and persisted
+				// conversation it was sent. A payload hook may shape non-message fields,
+				// but the signed blocks and conversation content must survive unchanged.
+				if (options?.compaction) {
+					assertAnthropicCompactionRetainsSignedThinking(context.messages, nextParams.messages);
+				}
+				assertAnthropicCompactionRetainsSignedCompactionBlock(
+					context.messages,
+					nextParams.messages,
+					model,
+					effectiveBaseUrl,
+					options?.endpointConfiguration,
+				);
+				if (options?.compaction && canonicalCompactionMessages !== undefined) {
+					assertAnthropicCompactionRetainsPersistedConversation(canonicalCompactionMessages, nextParams.messages);
 				}
 				// Managed-mode CPA steering (issue #4338): a previous managed attempt of
 				// this exact turn recorded a corrective tool-name message. Apply it only
@@ -2643,6 +2838,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				output.providerDiagnostic = undefined;
 				output.errorMessage = strictFallbackErrorMessage;
 				output.providerPayload = undefined;
+				output.compaction = undefined;
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
 				output.stopReason = "stop";
 				firstTokenTime = undefined;
@@ -2691,6 +2887,16 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					{
 						signal: requestSignal,
 						...(requestUploadCeilingBound ? { maxRetries: 0 } : {}),
+						// An injected client skipped the client-level beta setup above, so
+						// the compaction beta rides on the request itself, merged with the
+						// client's own default betas: the SDK replaces same-name headers
+						// between header sources, so a bare compaction header would drop
+						// the injected defaults. The built-client path already carries the
+						// beta in the client defaults and must not have a request-level
+						// header.
+						...(options?.client && (options?.compaction || carriesAnthropicCompactionBlock)
+							? { headers: { "anthropic-beta": injectedClientCompactionBetaHeader(options.client) } }
+							: {}),
 					},
 				);
 				let streamedReplayUnsafeContent = false;
@@ -2715,6 +2921,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					let sawMessageStart = false;
 					let sawTerminalEnvelope = false;
 					let sawMessageStop = false;
+					let anthropicIterationUsage: AnthropicIterationUsageTotals | undefined;
 					const isProgressEvent = createAnthropicStreamProgressPredicate({
 						silentThinking: !summarizedThinking,
 						idleTimeoutMs,
@@ -2765,10 +2972,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 							sawMessageStart = true;
 							applyAnthropicUsageExtras(output.usage, event.message.usage);
 							output.responseId = event.message.id;
-							output.usage.input = event.message.usage.input_tokens || 0;
-							output.usage.output = event.message.usage.output_tokens || 0;
-							output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
-							output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
+							const startIterations = sumAnthropicIterationUsage(event.message.usage);
+							if (startIterations) anthropicIterationUsage = startIterations;
+							if (
+								anthropicIterationUsage &&
+								(options?.compaction || anthropicUsageHasNoTopLevelCounters(event.message.usage))
+							) {
+								applyAnthropicIterationUsage(output.usage, anthropicIterationUsage);
+							} else {
+								output.usage.input = event.message.usage.input_tokens || 0;
+								output.usage.output = event.message.usage.output_tokens || 0;
+								output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
+								output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
+							}
 							output.usage.totalTokens =
 								output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
 							calculateCost(model, output.usage);
@@ -2860,6 +3076,31 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 									contentIndex: output.content.length - 1,
 									partial: output,
 								});
+							} else if (options?.compaction && isRecord(event.content_block)) {
+								// On-demand compaction streams its summary as one whole `compaction`
+								// block (no deltas). Its readable summary becomes the response text; the
+								// completed signed block is preserved verbatim on the provider payload so
+								// later compatible requests can replay it unchanged.
+								const compactionBlock: Record<string, unknown> = event.content_block;
+								if (compactionBlock.type === "compaction" && typeof compactionBlock.content === "string") {
+									streamedReplayUnsafeContent = true;
+									// Proof for the caller: this response really compacted, even
+									// if a proxy echoes a plain end_turn stop reason.
+									output.compaction = true;
+									if (isAnthropicCompactionBlock(compactionBlock)) {
+										output.providerPayload = createAnthropicCompactionPayload(
+											model.provider,
+											structuredClone(compactionBlock),
+											normalizeAnthropicBaseUrl(effectiveBaseUrl) ?? effectiveBaseUrl,
+										);
+									}
+									const block: Block = { type: "text", text: compactionBlock.content, index: event.index };
+									output.content.push(block);
+									trackBlockByAnthropicIndex(event.index, block);
+									const contentIndex = output.content.length - 1;
+									stream.push({ type: "text_start", contentIndex, partial: output });
+									stream.push({ type: "text_delta", contentIndex, delta: block.text, partial: output });
+								}
 							}
 						} else if (event.type === "content_block_delta") {
 							if (event.delta.type === "text_delta") {
@@ -3016,6 +3257,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								stopDetails?.type === "refusal" ||
 								stopDetails?.type === "sensitive";
 							if (rawStopReason) {
+								if (rawStopReason === "compaction") {
+									// Proof for the caller when the API reports the stop reason but
+									// no compaction block reached the stream.
+									output.compaction = true;
+								}
 								output.stopReason = isProviderSafetyStop ? "error" : mapStopReason(rawStopReason);
 								sawTerminalEnvelope = true;
 							}
@@ -3075,6 +3321,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								output.usage.cacheWrite = event.usage.cache_creation_input_tokens;
 							}
 							applyAnthropicUsageExtras(output.usage, event.usage);
+							const deltaIterations = sumAnthropicIterationUsage(event.usage);
+							if (deltaIterations) anthropicIterationUsage = deltaIterations;
+							if (
+								anthropicIterationUsage &&
+								(options?.compaction || anthropicUsageHasNoTopLevelCounters(event.usage))
+							) {
+								applyAnthropicIterationUsage(output.usage, anthropicIterationUsage);
+							}
 							output.usage.totalTokens =
 								output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
 							calculateCost(model, output.usage);
@@ -3262,9 +3516,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					const thinkingSignatureInvalid = isAnthropicThinkingSignatureInvalidError(streamFailure);
 					const thinkingBlocksImmutable = isAnthropicThinkingBlockMutationError(streamFailure);
 					const maskedProxyRejection = isAnthropicMaskedProxyRejection(streamFailure);
+					// A compaction request must fail loudly: its thinking replay is the
+					// summarizer's input, so a silent retry without thinking would strip
+					// exactly the content the summary exists to read and report success.
+					// The caller falls back to the local summary instead.
 					if (
 						!options?.fallbackManaged &&
 						!options?.disableProviderRetries &&
+						!options?.compaction &&
 						thinkingReplayRepairScope === "none" &&
 						thinkingReplayRepairAttempts < ANTHROPIC_MAX_THINKING_REPAIRS &&
 						firstTokenTime === undefined &&
@@ -3357,6 +3616,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					// replayed thinking blocks may cost the session its native replay.
 					if (
 						options?.fallbackManaged &&
+						// A compaction rejection must not record the session-wide repair:
+						// that would strip native thinking from every later ordinary turn.
+						!options?.compaction &&
 						providerSessionState &&
 						providerSessionState.thinkingReplayRepairScope !== "all" &&
 						firstTokenTime === undefined &&
@@ -4031,7 +4293,8 @@ type AnthropicCacheParams = MessageCreateParamsStreaming & {
 type AnthropicCacheMode = "automatic" | "explicit" | "none";
 
 function isCacheableContentBlock(block: ContentBlockParam): boolean {
-	if (block.type === "thinking" || block.type === "redacted_thinking") return false;
+	const type = (block as { type?: unknown }).type;
+	if (type === "thinking" || type === "redacted_thinking" || type === "compaction") return false;
 	return block.type !== "text" || block.text.trim().length > 0;
 }
 
@@ -4192,6 +4455,268 @@ export function normalizeCacheControlTtlOrdering(params: MessageCreateParamsStre
 	validateCacheControls(params as AnthropicCacheParams);
 }
 
+function isFoundryAnthropicCompactionBaseUrl(
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): boolean {
+	if (!baseUrl || !isFoundryEnabled(endpointConfiguration)) return false;
+	const foundryIdentity = getAnthropicEndpointIdentity(
+		readEndpointConfiguration(endpointConfiguration, "FOUNDRY_BASE_URL"),
+	);
+	if (!foundryIdentity) return false;
+	const current = getAnthropicEndpointIdentity(baseUrl);
+	return current !== undefined && current === foundryIdentity;
+}
+
+function isReplayableAnthropicCompactionBaseUrl(
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): boolean {
+	return isAnthropicApiBaseUrl(baseUrl) || isFoundryAnthropicCompactionBaseUrl(baseUrl, endpointConfiguration);
+}
+
+function canReplayAnthropicCompactionBlock(
+	model: Model<"anthropic-messages">,
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): boolean {
+	return (
+		model.api === "anthropic-messages" &&
+		model.provider === "anthropic" &&
+		supportsAnthropicOnDemandCompaction(model.id) &&
+		isReplayableAnthropicCompactionBaseUrl(baseUrl, endpointConfiguration)
+	);
+}
+
+function getReplayableAnthropicCompactionBlock(
+	messages: readonly Message[],
+	model: Model<"anthropic-messages">,
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): AnthropicCompactionBlock | undefined {
+	if (!canReplayAnthropicCompactionBlock(model, baseUrl, endpointConfiguration)) return undefined;
+	const first = messages[0];
+	if (!first || (first.role !== "user" && first.role !== "developer")) return undefined;
+	const payload = getAnthropicCompactionPayload(first.providerPayload, model.provider);
+	if (!payload) return undefined;
+	const currentIdentity = getAnthropicEndpointIdentity(baseUrl ?? "https://api.anthropic.com");
+	if (currentIdentity === undefined) return undefined;
+	if (payload.endpoint !== undefined) {
+		// Only a clean, non-secret identity is a safe replay binding. Legacy payloads
+		// that persisted a raw URL (query/userinfo included) are never replayed.
+		const storedIdentity = getAnthropicEndpointIdentity(payload.endpoint);
+		if (storedIdentity === undefined || storedIdentity !== payload.endpoint) return undefined;
+		if (storedIdentity !== currentIdentity) return undefined;
+	} else if (!isAnthropicApiBaseUrl(baseUrl)) {
+		return undefined;
+	}
+	return payload.block;
+}
+
+/**
+ * A prior signed compaction block replaces the summary message it was replayed from.
+ * Reject a native compaction attempt that lost or changed it after conversion or a
+ * payload-hook replacement, so the caller falls back to local summarization instead
+ * of overwriting the prior preserve data with a summary of truncated history.
+ */
+function assertAnthropicCompactionRetainsSignedCompactionBlock(
+	source: readonly Message[],
+	wireMessages: unknown,
+	model: Model<"anthropic-messages">,
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): void {
+	const expected = getReplayableAnthropicCompactionBlock(source, model, baseUrl, endpointConfiguration);
+	if (!expected) return;
+	const first = Array.isArray(wireMessages) && wireMessages.length > 0 ? wireMessages[0] : undefined;
+	const retained =
+		isRecord(first) &&
+		first.role === "assistant" &&
+		Array.isArray(first.content) &&
+		first.content.length === 1 &&
+		util.isDeepStrictEqual(first.content[0], expected);
+	if (!retained) {
+		throw new Error("Anthropic request dropped or altered the replayed signed compaction block");
+	}
+}
+
+/** Strip cache-control markers so payload shaping remains allowed while content/order is compared exactly. */
+function canonicalAnthropicConversation(messages: unknown): unknown {
+	if (!Array.isArray(messages)) return messages;
+	return messages.map(message => {
+		if (!isRecord(message)) return message;
+		const { cache_control: _messageCacheControl, content, ...rest } = message;
+		if (!Array.isArray(content)) return { ...rest, content };
+		return {
+			...rest,
+			content: content.map(block => {
+				if (!isRecord(block)) return block;
+				const { cache_control: _blockCacheControl, ...blockRest } = block;
+				return blockRest;
+			}),
+		};
+	});
+}
+
+/**
+ * A native compaction payload hook may shape non-message fields, but the messages
+ * summarized must remain exactly the persisted history converted for this request.
+ */
+function assertAnthropicCompactionRetainsPersistedConversation(
+	canonicalMessages: unknown,
+	wireMessages: unknown,
+): void {
+	if (
+		!util.isDeepStrictEqual(
+			canonicalAnthropicConversation(canonicalMessages),
+			canonicalAnthropicConversation(wireMessages),
+		)
+	) {
+		throw new Error(
+			"Anthropic native compaction payload hook changed conversation content absent from persisted history",
+		);
+	}
+}
+
+const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User[ \t]+language[*_]*:[*_]*[ \t]*(.+?)[ \t]*$/i;
+const RECORDED_USER_LANGUAGE_PLACEHOLDER = /^(?:not\s+shown\s+here|none|unknown|n\/a)[\s.!]*$/i;
+const SUMMARY_HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*)$/;
+const MARKDOWN_FENCE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+const CANONICAL_CONSTRAINTS_HEADING = /^Constraints[ \t]+&[ \t]+Preferences$/i;
+const LEGACY_USER_LANGUAGE_HEADING = /^User[ \t]+Language$/i;
+
+const RECORDED_READ_FILES_TAG = /<read-files>[\s\S]*?<\/read-files>/;
+const RECORDED_MODIFIED_FILES_TAG = /<modified-files>[\s\S]*?<\/modified-files>/;
+
+/**
+ * Deterministic file-operation tags appended to a compaction summary after the
+ * provider returned the signed block are not inside that block; keep them
+ * visible on replay as separate prompt context.
+ */
+function findRecordedFileOperationTags(text: string): string | undefined {
+	const read = RECORDED_READ_FILES_TAG.exec(text)?.[0];
+	const modified = RECORDED_MODIFIED_FILES_TAG.exec(text)?.[0];
+	if (!read && !modified) return undefined;
+	return [read, modified].filter((tag): tag is string => tag !== undefined).join("\n");
+}
+
+function findRecordedUserLanguageLine(text: string): string | undefined {
+	let recorded: string | undefined;
+	let fence: { char: string; length: number } | undefined;
+	let inCanonicalSection = false;
+	let pendingLegacy = false;
+	for (const rawLine of text.split("\n")) {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		const fenceMarker = MARKDOWN_FENCE.exec(line);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			pendingLegacy = false;
+			continue;
+		}
+		if (/^[ \t]*>/.test(line)) {
+			pendingLegacy = false;
+			continue;
+		}
+		if (pendingLegacy) {
+			if (!line.trim()) continue;
+			pendingLegacy = false;
+			const heading = SUMMARY_HEADING.exec(line);
+			if (!heading) {
+				const value = line.trim();
+				if (
+					value &&
+					!value.startsWith("#") &&
+					!/^-{3,}$/.test(value) &&
+					!RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)
+				) {
+					recorded = `- User language: ${value}`;
+				}
+				continue;
+			}
+		}
+		const heading = SUMMARY_HEADING.exec(line);
+		if (heading) {
+			inCanonicalSection = false;
+			const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+			if (CANONICAL_CONSTRAINTS_HEADING.test(title)) inCanonicalSection = true;
+			else if (LEGACY_USER_LANGUAGE_HEADING.test(title)) pendingLegacy = true;
+			continue;
+		}
+		if (!inCanonicalSection) continue;
+		const match = RECORDED_USER_LANGUAGE_LINE.exec(line);
+		if (!match) continue;
+		const value = match[1].trim();
+		if (!value || RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)) continue;
+		recorded = `- User language: ${value}`;
+	}
+	return recorded;
+}
+
+function messageText(message: Message | undefined): string {
+	if (!message) return "";
+	if (typeof message.content === "string") return message.content;
+	return message.content
+		.filter((block): block is TextContent => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+}
+
+/**
+ * Reject a compaction request whose final wire messages lost a signed thinking
+ * block the source history carried. Runs on the converted payload and again
+ * after a payload hook replacement so hook edits cannot summarize incomplete
+ * history.
+ */
+function assertAnthropicCompactionRetainsSignedThinking(source: readonly Message[], wireMessages: unknown): void {
+	const expected = new Map<string, number>();
+	for (const message of source) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type === "thinking" && block.thinkingSignature?.trim()) {
+				const key = `thinking:${block.thinkingSignature}`;
+				expected.set(key, (expected.get(key) ?? 0) + 1);
+			} else if (block.type === "redactedThinking" && block.data.trim()) {
+				const key = `redacted_thinking:${block.data}`;
+				expected.set(key, (expected.get(key) ?? 0) + 1);
+			}
+		}
+	}
+	if (expected.size === 0) return;
+	if (Array.isArray(wireMessages)) {
+		for (const message of wireMessages) {
+			if (!isRecord(message) || message.role !== "assistant" || !Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (!isRecord(block)) continue;
+				let key: string | undefined;
+				if (block.type === "thinking" && typeof block.signature === "string" && block.signature.trim()) {
+					key = `thinking:${block.signature}`;
+				} else if (block.type === "redacted_thinking" && typeof block.data === "string" && block.data.trim()) {
+					key = `redacted_thinking:${block.data}`;
+				}
+				if (!key) continue;
+				const remaining = expected.get(key);
+				if (remaining === undefined) continue;
+				if (remaining === 1) expected.delete(key);
+				else expected.set(key, remaining - 1);
+			}
+		}
+	}
+	if (expected.size > 0) {
+		throw new Error("Anthropic native compaction conversion dropped signed thinking blocks");
+	}
+}
+
 function countCacheControlBreakpoints(params: AnthropicCacheParams): number {
 	let total = params.cache_control ? 1 : 0;
 	for (const tool of params.tools ?? []) if ((tool as CacheControlBlock).cache_control) total++;
@@ -4226,11 +4751,21 @@ function buildParams(
 		cacheControl,
 		warnUnknownLongCacheRetention,
 	} = getCacheControl(model, baseUrl, options?.cacheRetention, generatedCacheBudget);
+	// A compaction request may end on an assistant turn (the API only rejects a
+	// trailing unanswered tool call); the summarizer must not read the synthetic
+	// "Continue." transport marker as a user reply, so it is dropped there.
+	const effectiveBaseUrl = options?.client?.baseURL ?? baseUrl;
+	const messageOptions = {
+		...(thinkingRepair ?? {}),
+		...(options?.compaction ? { appendTrailingContinue: false } : {}),
+		baseUrl: effectiveBaseUrl,
+		endpointConfiguration: options?.endpointConfiguration,
+	};
 
 	const params: AnthropicSamplingParams = {
 		// [1m] is a Claude Code selector suffix; MiniMax Messages uses the bare M4 ID.
 		model: model.provider === "minimax" && model.id === "MiniMax-M4[1m]" ? "MiniMax-M4" : model.id,
-		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, thinkingRepair),
+		messages: convertAnthropicMessages(context.messages, model, isOAuthToken, messageOptions),
 		max_tokens: options?.maxTokens || (miniMaxM4 ? model.maxTokens : (model.maxTokens / 3) | 0),
 		stream: true,
 	};
@@ -4244,7 +4779,8 @@ function buildParams(
 	if (options?.topK !== undefined && !miniMaxM4) {
 		params.top_k = options.topK;
 	}
-	if (options?.stopSequences?.length) {
+	// A compaction request rejects stop_sequences and a forced tool_choice.
+	if (options?.stopSequences?.length && !options.compaction) {
 		const seqs = options.stopSequences;
 		if (seqs.length > ANTHROPIC_STOP_SEQUENCES_MAX && !warnedStopSequencesTrim) {
 			warnedStopSequencesTrim = true;
@@ -4341,7 +4877,9 @@ function buildParams(
 		(params as ParamsWithSpeed).speed = "fast";
 	}
 
-	if (options?.toolChoice) {
+	if (options?.compaction) {
+		(params as ParamsWithCompaction).compaction = { ...options.compaction };
+	} else if (options?.toolChoice) {
 		const resolution = resolveToolChoice(model, options.toolChoice);
 		let omitToolChoice = false;
 		if (miniMaxM4) {
@@ -4378,9 +4916,22 @@ function buildParams(
 	// snapshot so the attribution hash covers the messages actually sent.
 	if (disableThinkingIfToolChoiceForced(params, model.id) && hasNativeThinkingBlocks(params.messages)) {
 		params.messages = convertAnthropicMessages(context.messages, model, isOAuthToken, {
-			...thinkingRepair,
+			...messageOptions,
 			repairAllAssistantThinking: true,
 		});
+	}
+
+	// Both history normalization and final wire conversion can collapse adjacent
+	// thinking. A valid response to that shorter history would hide the loss.
+	if (options?.compaction) {
+		assertAnthropicCompactionRetainsSignedThinking(context.messages, params.messages);
+		assertAnthropicCompactionRetainsSignedCompactionBlock(
+			context.messages,
+			params.messages,
+			model,
+			effectiveBaseUrl,
+			options?.endpointConfiguration,
+		);
 	}
 
 	// Anthropic compares the latest assistant message against the turn it actually
@@ -4393,13 +4944,23 @@ function buildParams(
 	// the whole replay — but only after a full round trip has been spent, and the
 	// condition is visible locally, so detect it here and degrade in the first
 	// build instead of paying for the 400 to discover it.
+	//
+	// A compaction request is the one request that exists to read this thinking,
+	// so the proactive drop never applies to it: stripping thinking before the
+	// request would let a then-valid compaction proof accept a summary that lost
+	// every reasoning-only decision as success. The request carries the surviving
+	// thinking instead; the server's rejection (the turn is missing a block it
+	// produced) is not repaired here either, and reaches the compaction caller,
+	// which falls back to the local summary and names the reason. Ordinary
+	// requests keep the proactive repair.
 	if (
+		!options?.compaction &&
 		!thinkingRepair?.repairAllAssistantThinking &&
 		latestAssistantThinkingIsUnreplayable(context.messages, model) &&
 		hasNativeThinkingBlocks(params.messages)
 	) {
 		params.messages = convertAnthropicMessages(context.messages, model, isOAuthToken, {
-			...thinkingRepair,
+			...messageOptions,
 			repairAllAssistantThinking: true,
 		});
 	}
@@ -4532,20 +5093,70 @@ export function convertAnthropicMessages(
 	messages: Message[],
 	model: Model<"anthropic-messages">,
 	isOAuthToken: boolean,
-	options?: { repairLatestAssistantThinking?: boolean; repairAllAssistantThinking?: boolean },
+	options?: {
+		repairLatestAssistantThinking?: boolean;
+		repairAllAssistantThinking?: boolean;
+		/** Keep the synthetic trailing user turn for assistant-final requests. */
+		appendTrailingContinue?: boolean;
+		/** Effective endpoint the request is dispatched to, used to gate signed-block replay. */
+		baseUrl?: string;
+		/** Trusted routing configuration used to recognize the configured Foundry endpoint. */
+		endpointConfiguration?: EndpointConfiguration;
+	},
 ): MessageParam[] {
 	const params: MessageParam[] = [];
 
 	// Turns kept after a client-written compaction summary carry thinking signed over the
 	// replaced prefix; endpoints that verify signatures reject it, so it is dropped here
 	// rather than after a 400. Endpoints that never sign keep replaying it unchanged.
+	const firstSummary = messages[0];
+	const hasNativeCompactionSummary =
+		firstSummary !== undefined &&
+		(firstSummary.role === "user" || firstSummary.role === "developer") &&
+		getAnthropicCompactionPayload(firstSummary.providerPayload, model.provider) !== undefined;
+	// A signed on-demand compaction block replaces the messages it summarizes and
+	// goes first in `messages`, exactly as the API returned it (signature intact).
+	const replayBaseUrl = options?.baseUrl ?? model.baseUrl;
+	const compactionBlock = getReplayableAnthropicCompactionBlock(
+		messages,
+		model,
+		replayBaseUrl,
+		options?.endpointConfiguration,
+	);
 	const transformedMessages = transformMessages(messages, model, normalizeToolCallId, {
 		...options,
+		// A retained suffix kept its thinking only for the signed native block that
+		// replaced the summarized prefix; if that block cannot replay here, the
+		// readable summary restores the old prefix and every later signature is stale.
+		repairAllAssistantThinking:
+			options?.repairAllAssistantThinking === true || (hasNativeCompactionSummary && compactionBlock === undefined),
 		dropPrefixInvalidatedThinking: !isNonSigningAnthropicEndpoint(model),
 	});
+	if (compactionBlock) {
+		params.push({
+			role: "assistant",
+			content: [structuredClone(compactionBlock) as unknown as ContentBlockParam],
+		});
+		// The signed block is immutable and carries whatever text the server returned.
+		// Deterministic file-operation tags and a recorded user-language line added to
+		// the readable summary afterwards must still reach the model on later requests
+		// instead of being hidden with the skipped summary message.
+		const summaryText = messageText(transformedMessages[0]);
+		const replayContext: Array<{ type: "text"; text: string }> = [];
+		const recordedFileOperations = findRecordedFileOperationTags(summaryText);
+		if (recordedFileOperations) replayContext.push({ type: "text", text: recordedFileOperations });
+		const recordedLanguage = findRecordedUserLanguageLine(summaryText);
+		if (recordedLanguage && !findRecordedUserLanguageLine(compactionBlock.content)) {
+			replayContext.push({ type: "text", text: recordedLanguage });
+		}
+		if (replayContext.length > 0) {
+			params.push({ role: "user", content: replayContext });
+		}
+	}
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
+		if (compactionBlock && i === 0) continue;
 
 		if (msg.role === "user" || msg.role === "developer") {
 			if (!msg.content) continue;
@@ -4676,7 +5287,15 @@ export function convertAnthropicMessages(
 	// the first block. This runs on the wire output because earlier phases here
 	// (e.g. skipping empty text blocks) can themselves create the adjacency.
 	collapseAdjacentThinkingBlocks(params);
-	if (params.length > 0 && params[params.length - 1]?.role === "assistant") {
+	// The synthetic turn is transport glue for assistant-final requests: the API
+	// rejects a trailing unanswered tool call otherwise. A compaction request
+	// (appendTrailingContinue: false) may end on an assistant turn, and the
+	// server-side summarizer must not read the marker as a user reply.
+	if (
+		(options?.appendTrailingContinue ?? true) &&
+		params.length > 0 &&
+		params[params.length - 1]?.role === "assistant"
+	) {
 		params.push({ role: "user", content: "Continue." });
 	}
 
@@ -5140,6 +5759,8 @@ function mapStopReason(reason: Anthropic.Messages.StopReason | string): StopReas
 		case "refusal":
 			return "error";
 		case "pause_turn": // Stop is good enough -> resubmit
+			return "stop";
+		case "compaction": // On-demand compaction produced its summary block
 			return "stop";
 		case "stop_sequence":
 			return "stop"; // We don't supply stop sequences, so this should never happen

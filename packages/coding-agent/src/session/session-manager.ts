@@ -6,7 +6,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
-import type { ConfiguredModelChainEntry as SharedConfiguredModelChainEntry } from "@gajae-code/agent-core/compaction";
+import {
+	getAnthropicNativeCompactionProviderPayload,
+	getPreservedAnthropicNativeCompactionData,
+	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
+} from "@gajae-code/agent-core/compaction";
 import type {
 	ImageContent,
 	Message,
@@ -3758,10 +3762,11 @@ function projectSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
-	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
+	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false, preserveKeptThinking = false) => {
 		if (isUnprojectableRestartSeed(entry, resolveProjectableSeeds)) return;
 		if (entry.type === "message") {
-			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
+			const message =
+				keptAfterCompaction && !preserveKeptThinking ? markKeptTurnThinking(entry.message) : entry.message;
 			associateSessionMessageEntryId(message, entry.id);
 			messages.push(message);
 		} else if (entry.type === "custom_message") {
@@ -3800,6 +3805,8 @@ function projectSessionContext(
 
 	if (compaction) {
 		const providerPayload: ProviderPayload | undefined = (() => {
+			const anthropic = getAnthropicNativeCompactionProviderPayload(compaction.preserveData);
+			if (anthropic) return anthropic;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
 			if (!candidate || typeof candidate !== "object") return undefined;
 			const remote = candidate as { provider?: unknown; replacementHistory?: unknown };
@@ -3811,7 +3818,8 @@ function projectSessionContext(
 				items: remote.replacementHistory as Array<Record<string, unknown>>,
 			};
 		})();
-		const remoteReplacementHistory = providerPayload?.items;
+		const remoteReplacementHistory =
+			providerPayload?.type === "openaiResponsesHistory" ? providerPayload.items : undefined;
 
 		// Emit summary first
 		messages.push(
@@ -3823,6 +3831,12 @@ function projectSessionContext(
 				providerPayload,
 			),
 		);
+
+		// A prefix-complete signed native block replaces the summarized prefix exactly,
+		// so the unchanged retained suffix keeps valid thinking; other summaries keep the mark.
+		const preserveKeptThinking =
+			providerPayload?.type === "anthropicCompaction" &&
+			getPreservedAnthropicNativeCompactionData(compaction.preserveData)?.prefixComplete === true;
 
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
@@ -3839,7 +3853,7 @@ function projectSessionContext(
 				}
 				if (foundFirstKept) {
 					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
-					appendMessage(entry, true);
+					appendMessage(entry, true, preserveKeptThinking);
 				}
 			}
 		}

@@ -137,6 +137,7 @@ import {
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
 	isSqliteError,
+	isThinkingPrefixInvalidated,
 	isUsageLimitError,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
@@ -1639,6 +1640,16 @@ interface TemporaryProviderSessionScopeRecord {
 	providerSessionState: Map<string, ProviderSessionState>;
 }
 
+/** Whether the message carries a thinking block the provider signed (it binds to all earlier context). */
+function hasSignedThinking(message: AgentMessage): boolean {
+	if (message.role !== "assistant") return false;
+	return message.content.some(block =>
+		block.type === "thinking"
+			? !!block.thinkingSignature?.trim()
+			: block.type === "redactedThinking" && block.data.trim().length > 0,
+	);
+}
+
 class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHooks {
 	#status: "healthy" | "fallback" = "healthy";
 	#suppressedCount = 0;
@@ -1646,7 +1657,7 @@ class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHo
 	recordRemoteCompactionFallback(event: RemoteCompactionFallbackHealthEvent): void {
 		if (event.kind === "success") {
 			if (this.#status === "fallback") {
-				logger.info("OpenAI remote compaction recovered", {
+				logger.info("Remote compaction recovered", {
 					model: event.model,
 					provider: event.provider,
 					suppressedCount: this.#suppressedCount,
@@ -1664,7 +1675,7 @@ class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHo
 
 		this.#status = "fallback";
 		this.#suppressedCount = 0;
-		logger.warn("OpenAI remote compaction failed, falling back to local summarization", {
+		logger.warn("Remote compaction failed, falling back to local summarization", {
 			error: event.error,
 			model: event.model,
 			provider: event.provider,
@@ -19716,6 +19727,78 @@ export class AgentSession {
 		return false;
 	}
 
+	/**
+	 * The custom type of a message a turn sends but the session never persists: the
+	 * project-context and MCP instruction copies, the memory recall, and the peer
+	 * roster. They live only in the request, so none of them may reach the input of a
+	 * summary that is stored.
+	 */
+	#requestScopedType(message: AgentMessage): string | undefined {
+		if (message.role !== "custom") return undefined;
+		const { customType } = message;
+		if (this.#isEphemeralCustomMessageType(customType)) return customType;
+		return customType === "hindsight-recall" || customType === "irc-peer-roster" ? customType : undefined;
+	}
+
+	/**
+	 * The persisted history the native compaction request summarizes, proven to be the
+	 * live conversation minus its request-scoped messages, which are never part of it.
+	 * A thinking signature is bound to everything that preceded it, so the types of the
+	 * request-scoped messages that sit before signed thinking inside the summarized part
+	 * are returned: the history the server signed cannot be rebuilt without them, so the
+	 * caller sends no native request for it. Messages after the last
+	 * summarized message belong to the kept tail and are not looked at. Throws when the
+	 * persisted history does not line up with the live messages, since the request could
+	 * not be proven equal to what the turns sent.
+	 */
+	#nativeCompactionHistory(history: AgentMessage[]): {
+		history: AgentMessage[];
+		turnHistory: AgentMessage[];
+		scopedTypes: string[];
+	} {
+		const result: AgentMessage[] = [];
+		const turnHistory: AgentMessage[] = [];
+		let signedAfterScoped = false;
+		const scopedTypes = new Set<string>();
+		const pendingTypes: string[] = [];
+		let matched = 0;
+		for (const live of this.agent.state.messages) {
+			if (matched === history.length) break;
+			turnHistory.push(live);
+			const scopedType = this.#requestScopedType(live);
+			if (scopedType !== undefined) {
+				pendingTypes.push(scopedType);
+				continue;
+			}
+			const persisted = history[matched];
+			const sameRole = live.role === persisted.role;
+			if (!sameRole || live.timestamp !== persisted.timestamp) {
+				throw new Error("Native compaction history does not line up with the live conversation");
+			}
+			// Only the live copy carries the invalidation mark; cloning the stored turn would lose it.
+			if (live.role === "assistant" && isThinkingPrefixInvalidated(live) && hasSignedThinking(persisted)) {
+				throw new Error("A previous compaction invalidated the retained thinking signature");
+			}
+			// The previous summary is the live message itself (timestamp, token count, short summary,
+			// payload), the one a turn sends; the persisted copy only proves it is the same summary.
+			if (live.role === "compactionSummary") {
+				if (live.summary !== (persisted as typeof live).summary) {
+					throw new Error("Native compaction history does not line up with the live conversation");
+				}
+				result.push(live);
+			} else {
+				result.push(persisted);
+			}
+			for (const type of pendingTypes.splice(0)) scopedTypes.add(type);
+			if (scopedTypes.size > 0 && hasSignedThinking(persisted)) signedAfterScoped = true;
+			matched++;
+		}
+		if (matched !== history.length) {
+			throw new Error("Native compaction history does not line up with the live conversation");
+		}
+		return { history: result, turnHistory, scopedTypes: signedAfterScoped ? [...scopedTypes] : [] };
+	}
+
 	#removeEphemeralCustomMessages(): void {
 		const messages = this.agent.state.messages;
 		const withoutEphemeralMessages = this.#withoutEphemeralCustomMessages(messages);
@@ -32114,6 +32197,83 @@ export class AgentSession {
 	}
 
 	/**
+	 * What Anthropic on-demand compaction needs to send the request a normal turn
+	 * would send: the live system prompt, the live tools with the same intent
+	 * normalization, and the session's own pre-LLM pipeline for the history. A
+	 * thinking signature is bound to the tools list and the earlier messages, so
+	 * none of these may be rebuilt by a separate path. Request-scoped messages (project
+	 * context, MCP instructions, memory recall, peer roster) are never part of the
+	 * history: it is the persisted one, and a summarized part that held them before
+	 * signed thinking is not sent natively at all. Neither is
+	 * a history an extension context transform changes, whether it edits its input in place
+	 * or returns another list, since nothing marks what such a transform adds by type: the
+	 * transforms get a copy of the history, so the local path summarizes it unchanged.
+	 * The reasoning level is the turns' own when the candidate is the session's model: the
+	 * effort is part of the cached prefix, so another level would not read the conversation cache.
+	 * The session's payload hook also shapes this request, since the live system prompt and
+	 * tools are provider-payload fields like any turn's.
+	 */
+	#nativeCompactionRequestOptions(
+		candidate: Model,
+	): Pick<
+		SummaryOptions,
+		| "systemPrompt"
+		| "tools"
+		| "intentTracing"
+		| "requestConvertToLlm"
+		| "turnReasoning"
+		| "onPayload"
+		| "anthropicNativeCompactionPrefixComplete"
+	> {
+		const live = this.agent.state.model;
+		// Credential fallbacks may receive the summary transcript, not private reasoning or live turn context.
+		if (!live || !modelsAreEqual(candidate, live)) return {};
+		let nativePrefixComplete = false;
+		return {
+			turnReasoning: { level: this.agent.state.thinkingLevel },
+			systemPrompt: this.agent.state.systemPrompt,
+			tools: this.agent.state.tools,
+			intentTracing: this.agent.intentTracing,
+			onPayload: this.#onPayload,
+			anthropicNativeCompactionPrefixComplete: () => nativePrefixComplete,
+			requestConvertToLlm: async (messages, signal) => {
+				// Ordinary turns hand the transform the complete live conversation, including the
+				// retained suffix. Run it on that full view (never on persisted scoped input), then
+				// verify the summarized prefix the native request would convert is still identical:
+				// a suffix-dependent rewrite of the prefix must fall back locally.
+				const liveSnapshot = structuredClone(this.agent.state.messages);
+				const { history, turnHistory, scopedTypes } = this.#nativeCompactionHistory(messages);
+				const summarizedPrefixLength = turnHistory.length;
+				nativePrefixComplete = !liveSnapshot.some(message => this.#requestScopedType(message) !== undefined);
+				const transformed = await this.#transformContext(structuredClone(liveSnapshot), signal);
+				if (
+					transformed.length !== liveSnapshot.length ||
+					!util.isDeepStrictEqual(
+						transformed.slice(0, summarizedPrefixLength),
+						liveSnapshot.slice(0, summarizedPrefixLength),
+					)
+				) {
+					throw new Error(
+						"An extension context transform changed the summarized history, so request-scoped content " +
+							"could reach the stored summary",
+					);
+				}
+				// A thinking signature is bound to everything before it. The request-scoped messages are not
+				// sent, so signed thinking that stood after them, whether or not a request would replay it,
+				// could not be sent as the server signed it, and nothing is stripped from the request to make
+				// it fit: the summary is left to the local path.
+				if (scopedTypes.length > 0) {
+					throw new Error(
+						`The summarized history holds request-scoped context (${scopedTypes.join(", ")}) before signed thinking; ` +
+							"the thinking is bound to that context, which a native compaction request never carries",
+					);
+				}
+				return this.#convertToLlm(structuredClone(history));
+			},
+		};
+	}
+
+	/**
 	 * Manual compact, auto compact, handoff, and branch summary keep the
 	 * existing conversion and obfuscate with the session registry prompt turns
 	 * already use.
@@ -32183,6 +32343,7 @@ export class AgentSession {
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
+					...this.#nativeCompactionRequestOptions(candidate),
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -32765,6 +32926,7 @@ export class AgentSession {
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+								...this.#nativeCompactionRequestOptions(candidate),
 								metadata: this.agent.metadataForProvider(candidate.provider),
 								initiatorOverride: "agent",
 								convertToLlm: messages => this.#summaryConvertToLlm(messages),
