@@ -37,7 +37,7 @@ export const ROOT_LAUNCH_FLAGS = {
 	"clipboard-ssh-host": Flags.string({
 		description: "SSH host alias for --clipboard-transport ssh (from ~/.ssh/config)",
 	}),
-	"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
+	"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a private workspace" }),
 	mode: Flags.string({
 		description: "Output mode: text (default), json, or acp",
 		options: ["text", "json", "acp"],

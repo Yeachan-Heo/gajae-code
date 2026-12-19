@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
-import { getLocalRootsDir, isEnoent } from "@gajae-code/utils";
+import { getLocalRootsDir, hasFsCode, isEacces, isEnoent } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 import { AgentRegistry } from "../registry/agent-registry";
 import { parseInternalUrl } from "./parse";
@@ -1307,10 +1307,37 @@ function previousManagedLocalRoot(options: LocalProtocolOptions): string | null 
 	try {
 		temporaryRoot = fsSync.realpathSync(os.tmpdir());
 	} catch (error) {
-		if (isEnoent(error)) return null;
+		if (isEnoent(error) || isEacces(error) || hasFsCode(error, "EPERM")) return null;
 		throw error;
 	}
 	return path.join(temporaryRoot, "gjc-local", safeSessionId(options));
+}
+
+/**
+ * A shared `/tmp/gjc-local` owned by another account is not our legacy
+ * storage. Only probe it when the parent directory itself passes the same
+ * owner and write-bit checks used when adopting a legacy root.
+ */
+function legacyLocalParentIsOurs(legacyRoot: string): boolean {
+	if (process.platform === "win32") return true;
+	const uid = process.getuid?.();
+	if (uid === undefined) return false;
+	try {
+		const legacyParent = path.dirname(legacyRoot);
+		const parent = fsSync.lstatSync(legacyParent);
+		if (
+			!parent.isDirectory() ||
+			parent.isSymbolicLink() ||
+			parent.uid !== uid ||
+			(parent.mode & GROUP_OR_WORLD_WRITABLE) !== 0
+		) {
+			return false;
+		}
+		fsSync.accessSync(legacyParent, fsSync.constants.R_OK | fsSync.constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /** The pre-persistence root is kept as an exact-removal authority until its copy is verified. */
@@ -1320,18 +1347,21 @@ function previousManagedLocalMigrationSource(options: LocalProtocolOptions): Man
 	const legacyParent = path.dirname(legacyRoot);
 	return {
 		hasLegacySourceSync: () => {
+			if (!legacyLocalParentIsOurs(legacyRoot)) return false;
 			try {
 				return lstatIfPresentSync(legacyRoot) !== undefined;
-			} catch {
+			} catch (error) {
+				if (isEacces(error) || hasFsCode(error, "EPERM")) return false;
 				return true;
 			}
 		},
 		capture: async () => {
+			if (!legacyLocalParentIsOurs(legacyRoot)) return null;
 			let rootStat: fsSync.Stats;
 			try {
 				rootStat = await fs.lstat(legacyRoot);
 			} catch (error) {
-				if (isEnoent(error)) return null;
+				if (isEnoent(error) || isEacces(error) || hasFsCode(error, "EPERM")) return null;
 				throw error;
 			}
 			assertAdoptedManagedRoot(await fs.lstat(legacyParent));
@@ -1863,7 +1893,7 @@ function initializeLocalRootSyncWhenLegacyAbsent(options: LocalProtocolOptions, 
 	}
 	assertNoPendingLegacySync(options, localRoot, recorded);
 	const previousRoot = previousManagedLocalRoot(options);
-	if (previousRoot && lstatIfPresentSync(previousRoot)) {
+	if (previousRoot && legacyLocalParentIsOurs(previousRoot) && lstatIfPresentSync(previousRoot)) {
 		throw new Error("local:// legacy migration must complete before path resolution");
 	}
 	writeMigrationMarkerSync(marker, "absent\n");
