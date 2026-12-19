@@ -14108,16 +14108,24 @@ export class SessionManager {
 	 */
 	#notifyPersistErrorObserver(error: Error): void {
 		if (this.#persistenceLossNotified && this.#persistenceLossNotifiedSessionFile === this.#sessionFile) return;
+		// Reserve the latch before invoking the observer so synchronous re-entry from
+		// a subscriber cannot notify a second time before this call returns.
+		const previousNotified = this.#persistenceLossNotified;
+		const previousSessionFile = this.#persistenceLossNotifiedSessionFile;
+		this.#persistenceLossNotified = true;
+		this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
+		let reported = false;
 		try {
 			const observer = this.#persistErrorObserver;
-			if (observer && observer(error) !== false) {
-				this.#persistenceLossNotified = true;
-				this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
-			}
+			if (observer && observer(error) !== false) reported = true;
 		} catch (observerError) {
 			logger.warn("Session persistence error observer failed", {
 				error: observerError instanceof Error ? observerError.message : String(observerError),
 			});
+		}
+		if (!reported) {
+			this.#persistenceLossNotified = previousNotified;
+			this.#persistenceLossNotifiedSessionFile = previousSessionFile;
 		}
 	}
 	/** Validate a restored plain repair fence against the transcript it names. */

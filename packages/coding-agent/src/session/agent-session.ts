@@ -599,6 +599,7 @@ import {
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
 import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
+import { markManagedAppendIdentityMismatchNoticed } from "./internal/managed-session-storage";
 
 export { ContextClearDeliveryError } from "./context-clear";
 export { DefaultModelSelectionRecoveryError } from "./default-model-selection";
@@ -9818,6 +9819,7 @@ export class AgentSession {
 			if (rejection.code !== "managed_append_identity_mismatch") return false;
 			if (typeof rejection.operatorMessage !== "string") return false;
 			this.emitNotice("error", rejection.operatorMessage, "session-persistence");
+			markManagedAppendIdentityMismatchNoticed(error);
 			return true;
 		});
 		this.#persistErrorObserverDisposers.set(this.sessionManager, detach);

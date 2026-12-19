@@ -81,7 +81,7 @@ export const RESUME_REJECTED_OPERATOR_MESSAGE =
 	"Session was resumed by another process; this resume did not run. Retry, or resume a different session.";
 
 /** A pre-mutation append fence rejection: no bytes from this append were written. */
-export class ManagedAppendIdentityMismatchError extends Error {
+	export class ManagedAppendIdentityMismatchError extends Error {
 	readonly code = "managed_append_identity_mismatch";
 	readonly relativePath: string;
 	readonly operatorMessage =
@@ -92,6 +92,18 @@ export class ManagedAppendIdentityMismatchError extends Error {
 		this.name = "ManagedAppendIdentityMismatchError";
 		this.relativePath = relativePath;
 	}
+}
+
+const noticedManagedAppendIdentityMismatches = new WeakSet<object>();
+
+/** Marks a mismatch already surfaced through the session persistence notice. */
+export function markManagedAppendIdentityMismatchNoticed(error: unknown): void {
+	if (error && typeof error === "object") noticedManagedAppendIdentityMismatches.add(error);
+}
+
+/** Whether a mismatch already produced an interactive persistence notice. */
+export function isManagedAppendIdentityMismatchNoticed(error: unknown): boolean {
+	return !!error && typeof error === "object" && noticedManagedAppendIdentityMismatches.has(error);
 }
 
 export class ManagedPublishError extends Error {
