@@ -1,0 +1,715 @@
+import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import * as os from "node:os";
+
+export interface XattrOps {
+	listXattr(path: string, buffer: Buffer | null, size: number): number;
+	getXattr(path: string, name: string, buffer: Buffer | null, size: number): number;
+	setXattr(path: string, name: string, buffer: Buffer | null, size: number): number;
+	errno(): number;
+}
+
+export const FsMetadataTestHooks: {
+	xattrOps?: XattrOps;
+	windowsAclOps?: WindowsAclOps;
+} = {};
+
+type ErrnoPointer = Parameters<typeof read.i32>[0];
+
+const errnoConstants = os.constants.errno as Record<string, number | undefined>;
+const NO_XATTR_ERRNOS = new Set(
+	[errnoConstants.ENODATA, errnoConstants.ENOATTR, errnoConstants.EOPNOTSUPP, errnoConstants.ENOTSUP].filter(
+		(value): value is number => value !== undefined,
+	),
+);
+
+interface DarwinAclOps {
+	getFile(path: string, type: number): number | bigint | null;
+	setFile(path: string, type: number, acl: number | bigint): number;
+	free(acl: number | bigint): number;
+	errno(): number;
+}
+
+export interface WindowsAclOps {
+	getNamedSecurityInfoW(
+		path: string,
+		objectType: number,
+		securityInfo: number,
+		owner: BigUint64Array,
+		group: BigUint64Array,
+		dacl: BigUint64Array,
+		sacl: BigUint64Array,
+		descriptor: BigUint64Array,
+	): number;
+	setNamedSecurityInfoW(
+		path: string,
+		objectType: number,
+		securityInfo: number,
+		owner: number | bigint | null,
+		group: number | bigint | null,
+		dacl: number | bigint | null,
+		sacl: number | bigint | null,
+	): number;
+	getSecurityDescriptorControl(descriptor: number, control: Uint16Array, revision: Uint32Array): number;
+	localFree(pointer: number): number | bigint;
+	lastError(): number;
+}
+
+interface WindowsStreamOps {
+	findFirstStreamW(
+		path: ReturnType<typeof ptr>,
+		infoLevel: number,
+		findStreamData: ReturnType<typeof ptr>,
+		flags: number,
+	): number | bigint | null;
+	findNextStreamW(handle: number, findStreamData: ReturnType<typeof ptr>): number;
+	findClose(handle: number): number;
+	createFileW(
+		path: ReturnType<typeof ptr>,
+		desiredAccess: number,
+		shareMode: number,
+		securityAttributes: ReturnType<typeof ptr> | null,
+		creationDisposition: number,
+		flagsAndAttributes: number,
+		templateFile: ReturnType<typeof ptr> | null,
+	): number | bigint | null;
+	readFile(
+		handle: number,
+		buffer: ReturnType<typeof ptr>,
+		bytesToRead: number,
+		bytesRead: ReturnType<typeof ptr>,
+		overlapped: ReturnType<typeof ptr> | null,
+	): number;
+	writeFile(
+		handle: number,
+		buffer: ReturnType<typeof ptr>,
+		bytesToWrite: number,
+		bytesWritten: ReturnType<typeof ptr>,
+		overlapped: ReturnType<typeof ptr> | null,
+	): number;
+	closeHandle(handle: number): number;
+	lastError(): number;
+}
+
+const ACL_TYPE_EXTENDED = 0x00000100;
+const ACL_ERRNO_NO_ACL = 2;
+const SE_FILE_OBJECT = 1;
+const OWNER_SECURITY_INFORMATION = 0x00000001;
+const GROUP_SECURITY_INFORMATION = 0x00000002;
+const DACL_SECURITY_INFORMATION = 0x00000004;
+const SACL_SECURITY_INFORMATION = 0x00000008;
+const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+const UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000;
+const PROTECTED_SACL_SECURITY_INFORMATION = 0x40000000;
+const UNPROTECTED_SACL_SECURITY_INFORMATION = 0x10000000;
+const SE_DACL_PROTECTED = 0x1000;
+const SE_SACL_PROTECTED = 0x2000;
+const ERROR_PRIVILEGE_NOT_HELD = 1314;
+
+let xattrOpsCache: XattrOps | undefined;
+let darwinAclOpsCache: DarwinAclOps | undefined;
+let windowsAclOpsCache: WindowsAclOps | undefined;
+let windowsStreamOpsCache: WindowsStreamOps | undefined;
+
+const WIN32_FIND_STREAM_DATA_CHARS = 260 + 36;
+const ERROR_HANDLE_EOF = 38;
+const ERROR_FILE_NOT_FOUND = 2;
+const GENERIC_READ = 0x80000000;
+const GENERIC_WRITE = 0x40000000;
+const FILE_SHARE_READ = 0x00000001;
+const FILE_SHARE_WRITE = 0x00000002;
+const FILE_SHARE_DELETE = 0x00000004;
+const OPEN_EXISTING = 3;
+const CREATE_ALWAYS = 2;
+const FILE_ATTRIBUTE_NORMAL = 0x00000080;
+
+function darwinAclOps(): DarwinAclOps {
+	if (darwinAclOpsCache) return darwinAclOpsCache;
+	const lib = dlopen("/usr/lib/libSystem.B.dylib", {
+		acl_get_file: { args: [FFIType.cstring, FFIType.i32], returns: FFIType.ptr },
+		acl_set_file: { args: [FFIType.cstring, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+		acl_free: { args: [FFIType.ptr], returns: FFIType.i32 },
+		__error: { args: [], returns: FFIType.ptr },
+	});
+	const symbols = lib.symbols as unknown as {
+		acl_get_file: (path: string, type: number) => number | bigint | null;
+		acl_set_file: (path: string, type: number, acl: number | bigint) => number;
+		acl_free: (acl: number | bigint) => number;
+		__error: () => ErrnoPointer;
+	};
+	const errnoPointer = symbols.__error();
+	darwinAclOpsCache = {
+		getFile: (path, type) => symbols.acl_get_file(path, type),
+		setFile: (path, type, acl) => symbols.acl_set_file(path, type, acl),
+		free: acl => symbols.acl_free(acl),
+		errno: () => read.i32(errnoPointer),
+	};
+	return darwinAclOpsCache;
+}
+
+function copyDarwinAcl(source: string, target: string): void {
+	const ops = darwinAclOps();
+	const acl = ops.getFile(source, ACL_TYPE_EXTENDED);
+	if (!acl) {
+		const err = ops.errno();
+		if (err === ACL_ERRNO_NO_ACL) return;
+		throw new Error(`failed to read destination ACL: errno ${err}`);
+	}
+	try {
+		if (ops.setFile(target, ACL_TYPE_EXTENDED, acl) !== 0) {
+			throw new Error(`failed to preserve destination ACL: errno ${ops.errno()}`);
+		}
+	} finally {
+		ops.free(acl);
+	}
+}
+
+function widePath(value: string): Buffer {
+	return Buffer.from(`${value}\0`, "utf16le");
+}
+
+function windowsAclOps(): WindowsAclOps {
+	const hook = FsMetadataTestHooks.windowsAclOps;
+	if (hook) return hook;
+	if (windowsAclOpsCache) return windowsAclOpsCache;
+	const advapi32 = dlopen("advapi32.dll", {
+		GetNamedSecurityInfoW: {
+			args: [FFIType.ptr, FFIType.i32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.u32,
+		},
+		SetNamedSecurityInfoW: {
+			args: [FFIType.ptr, FFIType.i32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.u32,
+		},
+		GetSecurityDescriptorControl: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+	});
+	const kernel32 = dlopen("kernel32.dll", {
+		LocalFree: { args: [FFIType.ptr], returns: FFIType.ptr },
+		GetLastError: { args: [], returns: FFIType.u32 },
+	});
+	const advapiSymbols = advapi32.symbols as unknown as {
+		GetNamedSecurityInfoW: (
+			path: ReturnType<typeof ptr>,
+			objectType: number,
+			securityInfo: number,
+			owner: ReturnType<typeof ptr>,
+			group: ReturnType<typeof ptr>,
+			dacl: ReturnType<typeof ptr>,
+			sacl: ReturnType<typeof ptr>,
+			descriptor: ReturnType<typeof ptr>,
+		) => number;
+		SetNamedSecurityInfoW: (
+			path: ReturnType<typeof ptr>,
+			objectType: number,
+			securityInfo: number,
+			owner: number | bigint | null,
+			group: number | bigint | null,
+			dacl: number | bigint | null,
+			sacl: number | bigint | null,
+		) => number;
+		GetSecurityDescriptorControl: (
+			descriptor: number,
+			control: ReturnType<typeof ptr>,
+			revision: ReturnType<typeof ptr>,
+		) => number;
+	};
+	const kernelSymbols = kernel32.symbols as unknown as {
+		LocalFree: (pointer: number) => number | bigint;
+		GetLastError: () => number;
+	};
+	windowsAclOpsCache = {
+		getNamedSecurityInfoW: (path, objectType, securityInfo, owner, group, dacl, sacl, descriptor) => {
+			const sourceWide = widePath(path);
+			return advapiSymbols.GetNamedSecurityInfoW(
+				ptr(sourceWide),
+				objectType,
+				securityInfo,
+				ptr(owner),
+				ptr(group),
+				ptr(dacl),
+				ptr(sacl),
+				ptr(descriptor),
+			);
+		},
+		setNamedSecurityInfoW: (path, objectType, securityInfo, owner, group, dacl, sacl) => {
+			const targetWide = widePath(path);
+			return advapiSymbols.SetNamedSecurityInfoW(
+				ptr(targetWide),
+				objectType,
+				securityInfo,
+				owner,
+				group,
+				dacl,
+				sacl,
+			);
+		},
+		getSecurityDescriptorControl: (descriptor, control, revision) =>
+			advapiSymbols.GetSecurityDescriptorControl(descriptor, ptr(control), ptr(revision)),
+		localFree: pointer => kernelSymbols.LocalFree(pointer),
+		lastError: () => kernelSymbols.GetLastError(),
+	};
+	return windowsAclOpsCache;
+}
+
+function windowsStreamOps(): WindowsStreamOps {
+	if (windowsStreamOpsCache) return windowsStreamOpsCache;
+	const kernel32 = dlopen("kernel32.dll", {
+		FindFirstStreamW: {
+			args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32],
+			returns: FFIType.ptr,
+		},
+		FindNextStreamW: {
+			args: [FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		FindClose: {
+			args: [FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		CreateFileW: {
+			args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr],
+			returns: FFIType.ptr,
+		},
+		ReadFile: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		WriteFile: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		CloseHandle: {
+			args: [FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		GetLastError: { args: [], returns: FFIType.u32 },
+	});
+	const symbols = kernel32.symbols as unknown as {
+		FindFirstStreamW: (
+			path: ReturnType<typeof ptr>,
+			infoLevel: number,
+			findStreamData: ReturnType<typeof ptr>,
+			flags: number,
+		) => number | bigint | null;
+		FindNextStreamW: (handle: number, findStreamData: ReturnType<typeof ptr>) => number;
+		FindClose: (handle: number) => number;
+		CreateFileW: (
+			path: ReturnType<typeof ptr>,
+			desiredAccess: number,
+			shareMode: number,
+			securityAttributes: ReturnType<typeof ptr> | null,
+			creationDisposition: number,
+			flagsAndAttributes: number,
+			templateFile: ReturnType<typeof ptr> | null,
+		) => number | bigint | null;
+		ReadFile: (
+			handle: number,
+			buffer: ReturnType<typeof ptr>,
+			bytesToRead: number,
+			bytesRead: ReturnType<typeof ptr>,
+			overlapped: ReturnType<typeof ptr> | null,
+		) => number;
+		WriteFile: (
+			handle: number,
+			buffer: ReturnType<typeof ptr>,
+			bytesToWrite: number,
+			bytesWritten: ReturnType<typeof ptr>,
+			overlapped: ReturnType<typeof ptr> | null,
+		) => number;
+		CloseHandle: (handle: number) => number;
+		GetLastError: () => number;
+	};
+	windowsStreamOpsCache = {
+		findFirstStreamW: (path, infoLevel, findStreamData, flags) =>
+			symbols.FindFirstStreamW(path, infoLevel, findStreamData, flags),
+		findNextStreamW: (handle, findStreamData) => symbols.FindNextStreamW(handle, findStreamData),
+		findClose: handle => symbols.FindClose(handle),
+		createFileW: (
+			path,
+			desiredAccess,
+			shareMode,
+			securityAttributes,
+			creationDisposition,
+			flagsAndAttributes,
+			templateFile,
+		) =>
+			symbols.CreateFileW(
+				path,
+				desiredAccess,
+				shareMode,
+				securityAttributes,
+				creationDisposition,
+				flagsAndAttributes,
+				templateFile,
+			),
+		readFile: (handle, buffer, bytesToRead, bytesRead, overlapped) =>
+			symbols.ReadFile(handle, buffer, bytesToRead, bytesRead, overlapped),
+		writeFile: (handle, buffer, bytesToWrite, bytesWritten, overlapped) =>
+			symbols.WriteFile(handle, buffer, bytesToWrite, bytesWritten, overlapped),
+		closeHandle: handle => symbols.CloseHandle(handle),
+		lastError: () => symbols.GetLastError(),
+	};
+	return windowsStreamOpsCache;
+}
+
+function windowsHandleNumber(handle: number | bigint | null): number | undefined {
+	if (handle === null || handle === undefined) return undefined;
+	if (handle === -1 || handle === -1n) return undefined;
+	const value = Number(handle);
+	return value > 0 ? value : undefined;
+}
+
+function readWindowsStreamName(data: BigUint64Array): string {
+	const bytes = Buffer.from(data.buffer, data.byteOffset + 8, WIN32_FIND_STREAM_DATA_CHARS * 2);
+	let end = 0;
+	while (end + 1 < bytes.length) {
+		if (bytes[end] === 0 && bytes[end + 1] === 0) break;
+		end += 2;
+	}
+	return bytes.subarray(0, end).toString("utf16le");
+}
+
+function copyWindowsNamedDataStream(source: string, target: string, streamName: string): void {
+	const ops = windowsStreamOps();
+	const sourceStream = widePath(`${source}${streamName}`);
+	const targetStream = widePath(`${target}${streamName}`);
+	const sourceHandle = windowsHandleNumber(
+		ops.createFileW(
+			ptr(sourceStream),
+			GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			null,
+			OPEN_EXISTING,
+			FILE_ATTRIBUTE_NORMAL,
+			null,
+		),
+	);
+	if (sourceHandle === undefined) {
+		throw new Error(`failed to open destination named stream "${streamName}": Windows error ${ops.lastError()}`);
+	}
+	try {
+		const targetHandle = windowsHandleNumber(
+			ops.createFileW(ptr(targetStream), GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null),
+		);
+		if (targetHandle === undefined) {
+			throw new Error(`failed to create replacement named stream "${streamName}": Windows error ${ops.lastError()}`);
+		}
+		try {
+			const buffer = Buffer.allocUnsafe(64 * 1024);
+			const bytesRead = new Uint32Array(1);
+			const bytesWritten = new Uint32Array(1);
+			while (true) {
+				if (ops.readFile(sourceHandle, ptr(buffer), buffer.length, ptr(bytesRead), null) === 0) {
+					throw new Error(
+						`failed to read destination named stream "${streamName}": Windows error ${ops.lastError()}`,
+					);
+				}
+				const count = bytesRead[0] ?? 0;
+				if (count === 0) break;
+				if (
+					ops.writeFile(targetHandle, ptr(buffer), count, ptr(bytesWritten), null) === 0 ||
+					(bytesWritten[0] ?? 0) !== count
+				) {
+					throw new Error(
+						`failed to preserve destination named stream "${streamName}": Windows error ${ops.lastError()}`,
+					);
+				}
+			}
+		} finally {
+			ops.closeHandle(targetHandle);
+		}
+	} finally {
+		ops.closeHandle(sourceHandle);
+	}
+}
+
+function copyWindowsNamedDataStreams(source: string, target: string): void {
+	const ops = windowsStreamOps();
+	const findData = new BigUint64Array(1 + Math.ceil((WIN32_FIND_STREAM_DATA_CHARS * 2) / 8));
+	const sourceWide = widePath(source);
+	const handle = ops.findFirstStreamW(ptr(sourceWide), 0, ptr(findData), 0);
+	const handleNumber = windowsHandleNumber(handle);
+	if (handleNumber === undefined) {
+		const error = ops.lastError();
+		if (error === ERROR_HANDLE_EOF || error === ERROR_FILE_NOT_FOUND) return;
+		throw new Error(`failed to enumerate destination named streams: Windows error ${error}`);
+	}
+	try {
+		while (true) {
+			const streamName = readWindowsStreamName(findData);
+			if (streamName && streamName !== "::$DATA" && streamName.startsWith(":")) {
+				copyWindowsNamedDataStream(source, target, streamName);
+			}
+			if (ops.findNextStreamW(handleNumber, ptr(findData)) !== 0) continue;
+			const error = ops.lastError();
+			if (error !== ERROR_HANDLE_EOF) {
+				throw new Error(`failed to enumerate destination named streams: Windows error ${error}`);
+			}
+			break;
+		}
+	} finally {
+		ops.findClose(handleNumber);
+	}
+}
+
+function windowsSecurityDescriptorReadError(status: number): string {
+	if (status === ERROR_PRIVILEGE_NOT_HELD) {
+		return (
+			"failed to read destination security descriptor: Windows error 1314 " +
+			"(reading the destination SACL requires an elevated token with SeSecurityPrivilege enabled)"
+		);
+	}
+	return `failed to read destination security descriptor: Windows error ${status}`;
+}
+
+/**
+ * Verify up front that the destination's full security descriptor, including
+ * its SACL, can be read before any update staging or publication begins.
+ */
+export function preflightWindowsSecurityDescriptor(source: string): void {
+	const ops = windowsAclOps();
+	const owner = new BigUint64Array(1);
+	const group = new BigUint64Array(1);
+	const dacl = new BigUint64Array(1);
+	const sacl = new BigUint64Array(1);
+	const descriptor = new BigUint64Array(1);
+	const status = ops.getNamedSecurityInfoW(
+		source,
+		SE_FILE_OBJECT,
+		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+		owner,
+		group,
+		dacl,
+		sacl,
+		descriptor,
+	);
+	if (status !== 0) {
+		throw new Error(windowsSecurityDescriptorReadError(status));
+	}
+	const descriptorPtr = descriptor[0];
+	if (!descriptorPtr) {
+		throw new Error("failed to read destination security descriptor: empty descriptor");
+	}
+	ops.localFree(Number(descriptorPtr));
+}
+
+/**
+ * Preserve the destination's full security descriptor (owner, group, DACL, and
+ * SACL, including protected states) onto the staged replacement. Fails closed
+ * before publication when any component cannot be read or applied.
+ */
+export function copyWindowsSecurityDescriptor(source: string, target: string): void {
+	const ops = windowsAclOps();
+	const owner = new BigUint64Array(1);
+	const group = new BigUint64Array(1);
+	const dacl = new BigUint64Array(1);
+	const sacl = new BigUint64Array(1);
+	const descriptor = new BigUint64Array(1);
+	const readSecurityInfo =
+		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION;
+	const status = ops.getNamedSecurityInfoW(
+		source,
+		SE_FILE_OBJECT,
+		readSecurityInfo,
+		owner,
+		group,
+		dacl,
+		sacl,
+		descriptor,
+	);
+	if (status !== 0) {
+		throw new Error(windowsSecurityDescriptorReadError(status));
+	}
+	const descriptorPtr = descriptor[0];
+	if (!descriptorPtr) {
+		throw new Error("failed to read destination security descriptor: empty descriptor");
+	}
+	try {
+		const control = new Uint16Array(1);
+		const revision = new Uint32Array(1);
+		if (ops.getSecurityDescriptorControl(Number(descriptorPtr), control, revision) === 0) {
+			throw new Error(`failed to inspect destination security descriptor: Windows error ${ops.lastError()}`);
+		}
+		const protectedDacl = (control[0]! & SE_DACL_PROTECTED) !== 0;
+		const protectedSacl = (control[0]! & SE_SACL_PROTECTED) !== 0;
+		const securityInfo =
+			readSecurityInfo |
+			(protectedDacl ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION) |
+			(protectedSacl ? PROTECTED_SACL_SECURITY_INFORMATION : UNPROTECTED_SACL_SECURITY_INFORMATION);
+		const ownerPtr = owner[0];
+		const groupPtr = group[0];
+		const daclPtr = dacl[0];
+		const saclPtr = sacl[0];
+		const applied = ops.setNamedSecurityInfoW(
+			target,
+			SE_FILE_OBJECT,
+			securityInfo,
+			ownerPtr ? Number(ownerPtr) : null,
+			groupPtr ? Number(groupPtr) : null,
+			daclPtr ? Number(daclPtr) : null,
+			saclPtr ? Number(saclPtr) : null,
+		);
+		if (applied !== 0) {
+			throw new Error(`failed to preserve destination security descriptor: Windows error ${applied}`);
+		}
+	} finally {
+		ops.localFree(Number(descriptorPtr));
+	}
+}
+
+function xattrOps(): XattrOps {
+	if (xattrOpsCache) return xattrOpsCache;
+	if (process.platform === "linux") {
+		const lib = dlopen("libc.so.6", {
+			llistxattr: {
+				args: [FFIType.cstring, FFIType.ptr, FFIType.u64],
+				returns: FFIType.i64,
+			},
+			lgetxattr: {
+				args: [FFIType.cstring, FFIType.cstring, FFIType.ptr, FFIType.u64],
+				returns: FFIType.i64,
+			},
+			lsetxattr: {
+				args: [FFIType.cstring, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.i32],
+				returns: FFIType.i32,
+			},
+			__errno_location: { args: [], returns: FFIType.ptr },
+		});
+		const symbols = lib.symbols as unknown as {
+			llistxattr: (path: string, buffer: Buffer | null, size: number) => number | bigint;
+			lgetxattr: (path: string, name: string, buffer: Buffer | null, size: number) => number | bigint;
+			lsetxattr: (path: string, name: string, buffer: Buffer | null, size: number, flags: number) => number;
+			__errno_location: () => ErrnoPointer;
+		};
+		const errnoPointer = symbols.__errno_location();
+		xattrOpsCache = {
+			listXattr: (path, buffer, size) => Number(symbols.llistxattr(path, buffer, size)),
+			getXattr: (path, name, buffer, size) => Number(symbols.lgetxattr(path, name, buffer, size)),
+			setXattr: (path, name, buffer, size) => symbols.lsetxattr(path, name, buffer, size, 0),
+			errno: () => read.i32(errnoPointer),
+		};
+		return xattrOpsCache;
+	}
+	if (process.platform === "darwin") {
+		const lib = dlopen("/usr/lib/libSystem.B.dylib", {
+			listxattr: {
+				args: [FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.i32],
+				returns: FFIType.i64,
+			},
+			getxattr: {
+				args: [FFIType.cstring, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.i32],
+				returns: FFIType.i64,
+			},
+			setxattr: {
+				args: [FFIType.cstring, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.i32],
+				returns: FFIType.i32,
+			},
+			__error: { args: [], returns: FFIType.ptr },
+		});
+		const symbols = lib.symbols as unknown as {
+			listxattr: (path: string, buffer: Buffer | null, size: number, options: number) => number | bigint;
+			getxattr: (
+				path: string,
+				name: string,
+				buffer: Buffer | null,
+				size: number,
+				position: number,
+				options: number,
+			) => number | bigint;
+			setxattr: (
+				path: string,
+				name: string,
+				buffer: Buffer | null,
+				size: number,
+				position: number,
+				options: number,
+			) => number;
+			__error: () => ErrnoPointer;
+		};
+		const errnoPointer = symbols.__error();
+		xattrOpsCache = {
+			listXattr: (path, buffer, size) => Number(symbols.listxattr(path, buffer, size, 1)),
+			getXattr: (path, name, buffer, size) => Number(symbols.getxattr(path, name, buffer, size, 0, 1)),
+			setXattr: (path, name, buffer, size) => symbols.setxattr(path, name, buffer, size, 0, 0),
+			errno: () => read.i32(errnoPointer),
+		};
+		return xattrOpsCache;
+	}
+	throw new Error(`cannot preserve destination access control metadata on ${process.platform}`);
+}
+
+/**
+ * Copy the destination's extended attributes (including POSIX ACLs) onto a
+ * replacement inode before publication. Fails closed when security metadata
+ * cannot be read or applied.
+ */
+export function copyExtendedAttributes(source: string, target: string): void {
+	if (process.platform === "win32") {
+		copyWindowsSecurityDescriptor(source, target);
+		copyWindowsNamedDataStreams(source, target);
+		return;
+	}
+	const ops = FsMetadataTestHooks.xattrOps ?? xattrOps();
+
+	let names: string[] = [];
+	let listSize = ops.listXattr(source, null, 0);
+	if (listSize < 0) {
+		const err = ops.errno();
+		if (!NO_XATTR_ERRNOS.has(err)) {
+			throw new Error(`failed to read destination extended attributes: errno ${err}`);
+		}
+	} else if (listSize > 0) {
+		const listBuffer = Buffer.alloc(listSize);
+		listSize = ops.listXattr(source, listBuffer, listSize);
+		if (listSize < 0) {
+			const err = ops.errno();
+			if (!NO_XATTR_ERRNOS.has(err)) {
+				throw new Error(`failed to read destination extended attributes: errno ${err}`);
+			}
+		} else {
+			names = listBuffer.subarray(0, listSize).toString("utf8").split("\0");
+		}
+	}
+	for (const name of names) {
+		if (!name) continue;
+		let valueSize = ops.getXattr(source, name, null, 0);
+		if (valueSize < 0) {
+			const err = ops.errno();
+			throw new Error(`failed to read destination extended attribute "${name}": errno ${err}`);
+		}
+		const value = valueSize === 0 ? null : Buffer.alloc(valueSize);
+		if (valueSize > 0) {
+			valueSize = ops.getXattr(source, name, value, valueSize);
+			if (valueSize < 0) {
+				const err = ops.errno();
+				throw new Error(`failed to read destination extended attribute "${name}": errno ${err}`);
+			}
+		}
+		if (xattrMatchesTarget(ops, target, name, value, valueSize)) continue;
+		if (ops.setXattr(target, name, value, valueSize) < 0) {
+			const err = ops.errno();
+			throw new Error(`failed to preserve destination extended attribute "${name}": errno ${err}`);
+		}
+	}
+	if (process.platform === "darwin") copyDarwinAcl(source, target);
+}
+
+function xattrMatchesTarget(
+	ops: XattrOps,
+	target: string,
+	name: string,
+	value: Buffer | null,
+	valueSize: number,
+): boolean {
+	const targetSize = ops.getXattr(target, name, null, 0);
+	if (targetSize !== valueSize) return false;
+	if (targetSize === 0) return true;
+	if (targetSize < 0) return false;
+	const targetValue = Buffer.alloc(targetSize);
+	const actualSize = ops.getXattr(target, name, targetValue, targetSize);
+	if (actualSize !== valueSize) return false;
+	const sourceValue = value === null ? Buffer.alloc(0) : value.subarray(0, valueSize);
+	return sourceValue.equals(targetValue.subarray(0, actualSize));
+}

@@ -10,13 +10,23 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileType, glob } from "@gajae-code/natives";
-import { isEnoent, parseFrontmatter } from "@gajae-code/utils";
+import { isEnoent, parseFrontmatter, parseFrontmatterMetadata } from "@gajae-code/utils";
+import { YAML } from "bun";
 import { readMCPConfigFile, validateServerName } from "../runtime-mcp/config-writer";
 import { PROTECTED_AGENT_NAMES } from "./adapters";
+import {
+	agentTransactionMarkerPath,
+	findLegacyRetainedPredecessors,
+	findRetainedTransactionPredecessor,
+	MalformedAgentTransactionMarkerError,
+	type RetainedAgentRecovery,
+	readAgentTransactionMarker,
+} from "./agent-transaction";
 import { isSupportedHookEvent, renderHookModule } from "./hook-module";
 import { mapMcpEntry } from "./mcp-mapper";
 import { slugify } from "./skill-normalizer";
 import type { AdapterResult, ManualAction, MigrateAction, MigrateDestinations, MigrateWarning } from "./types";
+import { MIGRATE_SOURCES } from "./types";
 
 export interface PlanInput {
 	results: AdapterResult[];
@@ -96,6 +106,51 @@ interface PlannedCommandDestination {
 
 function isStrictPathPrefix(prefix: string[], candidate: string[]): boolean {
 	return prefix.length < candidate.length && prefix.every((segment, index) => segment === candidate[index]);
+}
+
+const FRONTMATTER_DOCUMENT_PATTERN = /^(\uFEFF?---[ \t]*\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))([\s\S]*)$/;
+
+function metadataValuesEqual(left: unknown, right: unknown): boolean {
+	if (left === right) return true;
+	if (Array.isArray(left) || Array.isArray(right)) {
+		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+		return left.every((value, index) => metadataValuesEqual(value, right[index]));
+	}
+	if (typeof left === "object" && left !== null && typeof right === "object" && right !== null) {
+		const leftRecord = left as Record<string, unknown>;
+		const rightRecord = right as Record<string, unknown>;
+		const leftKeys = Object.keys(leftRecord);
+		const rightKeys = Object.keys(rightRecord);
+		if (leftKeys.length !== rightKeys.length) return false;
+		return leftKeys.every(
+			key => Object.hasOwn(rightRecord, key) && metadataValuesEqual(leftRecord[key], rightRecord[key]),
+		);
+	}
+	return false;
+}
+
+function legacyDocumentBody(body: string): string {
+	return body.replace(/\r\n/g, "\n");
+}
+
+/**
+ * A legacy destination can be certified only when its frontmatter and body still
+ * match the complete current candidate apart from the stale legacy name. A
+ * truncated base-version write after a source change is otherwise
+ * indistinguishable from a customized file once the old source revision is gone.
+ */
+function legacyDocumentMatchesCandidate(
+	existingDocument: RegExpMatchArray,
+	existingMetadata: Record<string, unknown>,
+	candidateContent: string,
+	existingName: string,
+): boolean {
+	const candidateDocument = candidateContent.match(FRONTMATTER_DOCUMENT_PATTERN);
+	if (!candidateDocument) return false;
+	const candidateMetadata = parseFrontmatterMetadata(candidateDocument[2] ?? "");
+	if (!candidateMetadata) return false;
+	if (!metadataValuesEqual(existingMetadata, { ...candidateMetadata, name: existingName })) return false;
+	return legacyDocumentBody(existingDocument[4] ?? "") === legacyDocumentBody(candidateDocument[4] ?? "");
 }
 
 function commandNameFromDestination(commandsDir: string, destination: string): string {
@@ -877,11 +932,18 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 		for (const candidate of result.agentCandidates) {
 			const warnings = [...candidate.warnings];
 			let name = candidate.name;
+			let agentContent = candidate.content;
+			let protectedNameBefore: string | undefined;
 			if (PROTECTED_AGENT_NAMES.has(name.toLowerCase())) {
+				protectedNameBefore = name;
 				name = `${candidate.source}-${name}`;
 				warnings.push(
 					`renamed agent "${candidate.name}" to "${name}" so the bundled ${candidate.name} role stays authoritative`,
 				);
+				// Rewrite the frontmatter to reflect the new name
+				const { frontmatter, body } = parseFrontmatter(agentContent);
+				frontmatter.name = name;
+				agentContent = `---\n${YAML.stringify(frontmatter, null, 2).trimEnd()}\n---\n${body}`;
 			}
 			if (!validAgentName.test(name)) {
 				actions.push({
@@ -911,14 +973,18 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					operation: input.force ? "update" : "skip",
 					status: input.force ? "updated" : "skipped_exists",
 					reason: `duplicate agent destination with "${planned.name}"`,
-					...(input.force ? { agent: { content: candidate.content } } : {}),
+					...(input.force ? { agent: { content: agentContent } } : {}),
 				});
 				continue;
 			}
 
 			let exists = false;
+			let existingContent: string | undefined;
+			let destinationIdentity: { dev: bigint; ino: bigint; nlink: bigint } | undefined;
+			let recoveredRetained: RetainedAgentRecovery | undefined;
+			let cleanupRetained = false;
 			try {
-				const stat = await fs.lstat(destination);
+				const stat = await fs.lstat(destination, { bigint: true });
 				exists = true;
 				if (!stat.isFile() || stat.isSymbolicLink()) {
 					actions.push({
@@ -930,6 +996,8 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
 				}
+				destinationIdentity = { dev: stat.dev, ino: stat.ino, nlink: stat.nlink };
+				existingContent = await fs.readFile(destination, "utf-8");
 			} catch (error) {
 				if (!isEnoent(error)) {
 					actions.push({
@@ -941,20 +1009,323 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					plannedAgents.set(collisionKey, { name, destination });
 					continue;
 				}
+				const transaction = await findRetainedTransactionPredecessor(destination);
+				if (transaction.kind === "found") {
+					exists = true;
+					existingContent = transaction.content;
+					recoveredRetained = transaction.recovery;
+				} else if (transaction.kind === "invalid") {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason: `retained agent transaction could not be recovered: ${transaction.reason}; restore the existing document or resolve the retained files`,
+					});
+					plannedAgents.set(collisionKey, { name, destination });
+					continue;
+				} else if (transaction.kind === "malformed-marker") {
+					// A marker left by an interrupted direct write is not a valid transaction.
+					// Treat it as absent and let execution remove it safely alongside any legacy recovery.
+					cleanupRetained = true;
+				}
+				if (!exists) {
+					// Recover predecessors left by the earlier markerless replacement path.
+					// A bare protected role name does not identify which source namespace
+					// owned the retained document, so only destination-specific evidence may
+					// restore it. Ambiguous bare-role predecessors fail closed.
+					const legacyMatches: Array<{ path: string; content: string }> = [];
+					const ambiguousProtectedMatches: Array<{ path: string; content: string }> = [];
+					try {
+						const destinationName = name.toLowerCase();
+						const protectedNameLower = protectedNameBefore?.toLowerCase();
+						const predecessors = await findLegacyRetainedPredecessors(input.destinations.agentsDir);
+						for (const predecessor of predecessors) {
+							try {
+								const { frontmatter } = parseFrontmatter(predecessor.content, { level: "off" });
+								const persistedName =
+									typeof frontmatter.name === "string" ? frontmatter.name.trim().toLowerCase() : "";
+								if (persistedName && persistedName === destinationName) {
+									legacyMatches.push(predecessor);
+								} else if (persistedName && protectedNameLower && persistedName === protectedNameLower) {
+									ambiguousProtectedMatches.push(predecessor);
+								}
+							} catch {
+								// Ignore unparseable retained files; they are not identity matches.
+							}
+						}
+					} catch (scanError) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_io",
+							reason: `failed to inspect retained agent predecessors: ${(scanError as Error).message}`,
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					if (legacyMatches.length > 1) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"multiple retained agent predecessors match this destination; resolve the retained files before migrating",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					if (legacyMatches.length === 1) {
+						exists = true;
+						existingContent = legacyMatches[0]!.content;
+						recoveredRetained = { predecessorPath: legacyMatches[0]!.path };
+					} else if (ambiguousProtectedMatches.length > 0) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"retained agent predecessor has an ambiguous protected-role identity that does not identify this destination; resolve the retained files before migrating",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+				}
+			}
+			if (exists && !recoveredRetained) {
+				try {
+					if (await readAgentTransactionMarker(agentTransactionMarkerPath(destination))) cleanupRetained = true;
+				} catch (markerError) {
+					if (markerError instanceof MalformedAgentTransactionMarkerError) {
+						cleanupRetained = true;
+					} else {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason: `retained agent transaction could not be recovered: ${(markerError as Error).message}; restore the existing document or resolve the retained files`,
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+				}
+			}
+			if (exists && destinationIdentity && destinationIdentity.nlink > 1n && !recoveredRetained) {
+				// An interrupted markerless restore can leave the retained predecessor hard-linked
+				// to the canonical destination. Reconcile the verified alias on retry.
+				try {
+					const predecessors = await findLegacyRetainedPredecessors(input.destinations.agentsDir);
+					const alias = predecessors.find(
+						predecessor =>
+							predecessor.dev === destinationIdentity.dev &&
+							predecessor.ino === destinationIdentity.ino &&
+							predecessor.content === existingContent,
+					);
+					if (alias) recoveredRetained = { predecessorPath: alias.path };
+				} catch (scanError) {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_io",
+						reason: `failed to inspect retained agent predecessors: ${(scanError as Error).message}`,
+					});
+					plannedAgents.set(collisionKey, { name, destination });
+					continue;
+				}
 			}
 
 			if (exists && !input.force) {
-				actions.push({ ...base, operation: "skip", status: "skipped_exists" });
+				const { frontmatter: existingFrontmatter, body: existingBody } = parseFrontmatter(existingContent ?? "", {
+					level: "off",
+				});
+				const existingName = typeof existingFrontmatter.name === "string" ? existingFrontmatter.name : "";
+				const existingNameLower = existingName.toLowerCase();
+				// Repair only the persisted legacy identity of this candidate's own role
+				// (or an exact source-prefixed legacy mapping). An unrelated protected
+				// role at this destination must retain the normal non-force skip behavior.
+				const matchesProtectedRole =
+					protectedNameBefore !== undefined && existingNameLower === protectedNameBefore.toLowerCase();
+				// The first candidate may already use the prefixed filename. Repair its
+				// persisted identity before a later protected candidate hits duplicate handling.
+				const matchesLegacyMapping =
+					PROTECTED_AGENT_NAMES.has(existingNameLower) &&
+					name.toLowerCase() === `${candidate.source}-${existingName}`.toLowerCase();
+				if (matchesProtectedRole || matchesLegacyMapping) {
+					const existing = existingContent ?? "";
+					// A strict prefix can be an interrupted base-version write or a user who
+					// intentionally shortened the prompt while keeping legacy frontmatter.
+					// Never restore over that ambiguity without an explicit --force choice.
+					const ambiguousLegacyPrefix =
+						existing.length > 0 &&
+						((existing.length < candidate.content.length && candidate.content.startsWith(existing)) ||
+							(existing.length < agentContent.length && agentContent.startsWith(existing)));
+					if (ambiguousLegacyPrefix) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination is a strict prefix of the imported agent and may be an interrupted write or an intentional prompt edit; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					// Parse metadata strictly, but retain the body verbatim (including comments and whitespace).
+					const document = existing.match(FRONTMATTER_DOCUMENT_PATTERN);
+					let metadata: Record<string, unknown> | null | undefined;
+					if (!document?.[4]?.trim()) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					try {
+						metadata = parseFrontmatterMetadata(document[2] ?? "");
+					} catch {
+						metadata = undefined;
+					}
+					if (!metadata) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					if (!legacyDocumentMatchesCandidate(document, metadata, candidate.content, existingName)) {
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination does not match the complete imported agent and may be an interrupted write or a customized legacy file; restore the existing document or use --force",
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
+					const repairedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
+					actions.push({
+						...base,
+						operation: "update",
+						status: "updated",
+						reason: "repaired legacy protected-role frontmatter",
+						agent: {
+							content: repairedContent,
+							expectedContent: existingContent,
+							...(recoveredRetained ? { recoverRetained: recoveredRetained } : {}),
+							...(cleanupRetained ? { cleanupRetained: true } : {}),
+						},
+					});
+				} else if (protectedNameBefore && !existingName) {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason:
+							"agent destination has missing or invalid identity; restore the existing document or use --force",
+					});
+				} else if (protectedNameBefore && existingName === name && !existingBody.trim()) {
+					actions.push({
+						...base,
+						operation: "fail",
+						status: "failed_invalid_destination",
+						reason: "agent destination has an empty prompt; restore the existing document or use --force",
+					});
+				} else {
+					const agentPayload = recoveredRetained
+						? {
+								content: existingContent ?? "",
+								expectedContent: existingContent ?? "",
+								syncDirectory: true,
+								recoverRetained: recoveredRetained,
+								...(cleanupRetained ? { cleanupRetained: true } : {}),
+							}
+						: cleanupRetained || existingName === name
+							? {
+									content: existingContent ?? "",
+									...(cleanupRetained ? { cleanupRetained: true } : {}),
+									...(existingName === name
+										? {
+												// An earlier create may have linked this destination before its
+												// directory durability barrier failed; re-sync on retry.
+												syncDirectory: true,
+											}
+										: {}),
+								}
+							: undefined;
+					actions.push({
+						...base,
+						operation: "skip",
+						status: "skipped_exists",
+						...(agentPayload ? { agent: agentPayload } : {}),
+					});
+				}
 			} else {
 				actions.push({
 					...base,
 					operation: exists ? "update" : "create",
 					status: exists ? "updated" : "imported",
-					agent: { content: candidate.content },
+					agent: {
+						content: agentContent,
+						...(recoveredRetained ? { recoverRetained: recoveredRetained } : {}),
+						...(cleanupRetained ? { cleanupRetained: true } : {}),
+					},
 				});
 			}
 			plannedAgents.set(collisionKey, { name, destination });
 		}
+	}
+
+	// Rejected source candidates must not hide persisted legacy role overrides.
+	try {
+		const root = await fs.lstat(input.destinations.agentsDir);
+		const agentEntries =
+			root.isDirectory() && !root.isSymbolicLink()
+				? await fs.readdir(input.destinations.agentsDir, { withFileTypes: true })
+				: undefined;
+		if (agentEntries) {
+			for (const entry of agentEntries) {
+				if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith(".md")) continue;
+
+				const entryPath = path.join(input.destinations.agentsDir, entry.name);
+				const entryCollisionKey = path.resolve(entryPath).toLowerCase();
+
+				// Skip if already planned
+				if (plannedAgents.has(entryCollisionKey)) continue;
+
+				try {
+					const content = await fs.readFile(entryPath, "utf-8");
+					const { frontmatter } = parseFrontmatter(content, { level: "off" });
+					const frontmatterName = typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
+
+					// Only source-prefixed migration destinations are in scope, not user roles.
+					if (PROTECTED_AGENT_NAMES.has(frontmatterName.toLowerCase())) {
+						const baseNameNoExt = entry.name.slice(0, -3);
+						const source = MIGRATE_SOURCES.find(
+							source => baseNameNoExt.toLowerCase() === `${source}-${frontmatterName}`.toLowerCase(),
+						);
+						if (source) {
+							warnings.push({
+								source,
+								type: "agent",
+								message: `Persisted protected-role agent "${baseNameNoExt}" shadows the bundled ${frontmatterName} role; change its frontmatter name to "${baseNameNoExt}" while preserving its existing content`,
+							});
+						}
+					}
+				} catch {
+					// Failed to read/parse, skip
+				}
+			}
+		}
+	} catch {
+		// Failed to read agents directory, skip
 	}
 
 	return { actions, warnings, manualActions };

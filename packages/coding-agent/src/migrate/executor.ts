@@ -6,11 +6,25 @@
  * the offending action flips to `failed_io`, already-written actions remain, and
  * remaining actions still run (no rollback). Dry-run never calls this.
  */
+import * as nodeCrypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { exactReplacePath, type NativeExactFileIdentity } from "@gajae-code/natives";
 import { getTrustedHomeDir } from "@gajae-code/utils";
 import { upsertMCPServer } from "../runtime-mcp/config-writer";
+import {
+	type AgentTransactionMarker,
+	agentStagedFilePath,
+	cleanupRetainedAgentTransaction,
+	flushAgentTransactionDirectory,
+	publishStagedFileNoReplace,
+	removeAgentTransactionMarker,
+	restoreRetainedAgentPredecessor,
+	withAgentTransactionLock,
+	writeAgentTransactionMarker,
+} from "./agent-transaction";
+import { copyExtendedAttributes, preflightWindowsSecurityDescriptor } from "./fs-metadata";
 import type { MigrateAction } from "./types";
 
 function trustedSkillDestinationBase(destination: string): string {
@@ -18,6 +32,172 @@ function trustedSkillDestinationBase(destination: string): string {
 	const skillsRoot = path.dirname(skillDir);
 	const scopeRoot = path.dirname(skillsRoot);
 	return path.basename(scopeRoot) === ".gjc" ? path.dirname(scopeRoot) : scopeRoot;
+}
+
+async function captureExactFileIdentity(file: string, label: string): Promise<NativeExactFileIdentity> {
+	const [bytes, stat, parent] = await Promise.all([
+		fs.readFile(file),
+		fs.lstat(file, { bigint: true }),
+		fs.stat(path.dirname(file), { bigint: true }),
+	]);
+	if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`${label} is not a regular file`);
+	return {
+		dev: stat.dev,
+		ino: stat.ino,
+		nlink: stat.nlink,
+		parentDev: parent.dev,
+		parentIno: parent.ino,
+		size: stat.size,
+		mtimeNs: stat.mtimeNs,
+		sha256: nodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+	};
+}
+
+/** Publish agent repairs only after their complete contents have reached disk. */
+async function atomicWriteFileNoFollow(destination: string, content: string, expectedContent?: string): Promise<void> {
+	const original = await fs.lstat(destination);
+	if (!original.isFile() || original.isSymbolicLink()) throw new Error("agent destination is not a regular file");
+	if (expectedContent !== undefined && (await fs.readFile(destination, "utf-8")) !== expectedContent) {
+		throw new Error("agent destination changed after planning; rerun migration");
+	}
+	// Establish Windows descriptor/SACL access before creating any staging file.
+	if (process.platform === "win32") preflightWindowsSecurityDescriptor(destination);
+	// Acquire the durability handle before publication, so access failures leave the original intact.
+	const directory =
+		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
+	const tempFile = agentStagedFilePath(destination);
+	let preserveTemp = false;
+	try {
+		const handle = await fs.open(
+			tempFile,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			original.mode & 0o777,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+			await handle.chmod(original.mode & 0o777);
+			copyExtendedAttributes(destination, tempFile);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		if (expectedContent !== undefined) {
+			const expectedHash = nodeCrypto.createHash("sha256").update(expectedContent).digest("hex");
+			await cleanupRetainedAgentTransaction(destination);
+			const [sourceIdentity, destinationIdentity] = await Promise.all([
+				captureExactFileIdentity(tempFile, "staged agent replacement"),
+				captureExactFileIdentity(destination, "agent destination"),
+			]);
+			if (destinationIdentity.sha256 !== expectedHash) {
+				throw new Error("agent destination changed after planning; rerun migration");
+			}
+			const marker: AgentTransactionMarker = {
+				version: 1,
+				destination: path.basename(destination),
+				destinationDev: destinationIdentity.dev.toString(),
+				destinationIno: destinationIdentity.ino.toString(),
+				destinationSha256: expectedHash,
+				sourceDev: sourceIdentity.dev.toString(),
+				sourceIno: sourceIdentity.ino.toString(),
+				sourceSha256: nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex"),
+				stagedName: path.basename(tempFile),
+			};
+			let markerWritten = false;
+			let keepMarker = false;
+			let markerPath: string | undefined;
+			try {
+				markerPath = await writeAgentTransactionMarker(destination, marker);
+				markerWritten = true;
+				// Make the recovery marker durable before the replacement can strand a
+				// retained predecessor without a marker after a Windows interruption.
+				await flushAgentTransactionDirectory(path.dirname(destination), directory);
+				// Identity-checked atomic exchange: an edit after the snapshot above makes
+				// the native exchange reject instead of overwriting the newer document.
+				const replaced = exactReplacePath(tempFile, destination, sourceIdentity, destinationIdentity);
+				if (!replaced.ok) {
+					if (
+						replaced.detachedPath ||
+						replaced.retainedSuccessorPath ||
+						replaced.retainedPlaceholderPath ||
+						replaced.retainedUnknownPath
+					) {
+						preserveTemp = true;
+						keepMarker = true;
+					}
+					if (replaced.code === "identity_mismatch") {
+						throw new Error("agent destination changed during repair; rerun migration");
+					}
+					if (replaced.code === "atomic_unavailable") {
+						throw new Error(
+							"conditional agent replacement is unavailable; restore the existing document or use --force",
+						);
+					}
+					throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
+				}
+				// Make the destination publication durable before cleanup retires the
+				// retained predecessor and transaction recovery state.
+				keepMarker = true;
+				await flushAgentTransactionDirectory(path.dirname(destination), directory);
+				// Reconcile the scrubbed predecessor quarantine and other native residue
+				// before retiring the marker. A cleanup failure keeps the marker so a retry
+				// can finish reconciliation instead of orphaning the residue.
+				await cleanupRetainedAgentTransaction(destination);
+				keepMarker = false;
+			} finally {
+				if (markerWritten && !keepMarker && markerPath) await removeAgentTransactionMarker(markerPath);
+			}
+			return;
+		}
+		const current = await fs.lstat(destination);
+		if (
+			!current.isFile() ||
+			current.isSymbolicLink() ||
+			current.ino !== original.ino ||
+			current.dev !== original.dev ||
+			current.mtimeMs !== original.mtimeMs ||
+			current.ctimeMs !== original.ctimeMs
+		) {
+			throw new Error("agent destination changed during repair");
+		}
+		await fs.rename(tempFile, destination);
+		await flushAgentTransactionDirectory(path.dirname(destination), directory);
+	} finally {
+		try {
+			if (!preserveTemp) await fs.rm(tempFile, { force: true });
+		} finally {
+			await directory?.close();
+		}
+	}
+}
+
+/** Publish a new agent file atomically without overwriting a destination that appeared first. */
+async function atomicCreateFileNoFollow(destination: string, content: string): Promise<void> {
+	// Acquire the durability handle before publication, so access failures leave no destination behind.
+	const directory =
+		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
+	const tempFile = agentStagedFilePath(destination);
+	try {
+		const handle = await fs.open(
+			tempFile,
+			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
+			0o666,
+		);
+		try {
+			await handle.writeFile(content, "utf-8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await publishStagedFileNoReplace(tempFile, destination);
+		await fs.rm(tempFile, { force: true });
+		await flushAgentTransactionDirectory(path.dirname(destination), directory);
+	} finally {
+		try {
+			await fs.rm(tempFile, { force: true });
+		} finally {
+			await directory?.close();
+		}
+	}
 }
 
 async function ensureRealDirectoryPathNoFollow(
@@ -126,12 +306,7 @@ async function writeInstructionFileNoFollow(destination: string, content: string
 	}
 }
 
-async function writeAgentFileNoFollow(
-	destination: string,
-	content: string,
-	project: boolean,
-	createOnly: boolean,
-): Promise<void> {
+async function ensureAgentDestinationDirectoryNoFollow(destination: string, project: boolean): Promise<void> {
 	const destinationDirectory = path.dirname(destination);
 	if (project) {
 		const agentsRoot = path.dirname(destinationDirectory);
@@ -142,20 +317,21 @@ async function writeAgentFileNoFollow(
 	} else {
 		await ensureInstructionDirectory(destinationDirectory, false, "agent destination");
 	}
-	const handle = await fs.open(
-		destination,
-		createOnly
-			? fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW
-			: fsSync.constants.O_WRONLY |
-					fsSync.constants.O_CREAT |
-					fsSync.constants.O_TRUNC |
-					fsSync.constants.O_NOFOLLOW,
-		0o666,
-	);
-	try {
-		await handle.writeFile(content, "utf-8");
-	} finally {
-		await handle.close();
+}
+
+async function writeAgentFileNoFollow(
+	destination: string,
+	content: string,
+	project: boolean,
+	createOnly: boolean,
+	expectedContent?: string,
+): Promise<void> {
+	await ensureAgentDestinationDirectoryNoFollow(destination, project);
+	if (createOnly) {
+		await atomicCreateFileNoFollow(destination, content);
+	} else {
+		// Update existing: use atomic rename for crash-safety
+		await atomicWriteFileNoFollow(destination, content, expectedContent);
 	}
 }
 
@@ -233,11 +409,51 @@ export async function executeActions(
 ): Promise<MigrateAction[]> {
 	const out: MigrateAction[] = [];
 	for (const action of actions) {
-		if (action.operation !== "create" && action.operation !== "update") {
+		const reconcileDirectory =
+			action.type === "agent" &&
+			action.operation === "skip" &&
+			action.destination &&
+			action.agent &&
+			(action.agent.syncDirectory || action.agent.recoverRetained || action.agent.cleanupRetained);
+		if (action.operation !== "create" && action.operation !== "update" && !reconcileDirectory) {
 			out.push(action);
 			continue;
 		}
 		try {
+			if (reconcileDirectory) {
+				const destination = action.destination;
+				const agent = action.agent;
+				if (action.type !== "agent" || !destination || !agent) {
+					out.push(action);
+					continue;
+				}
+				await ensureAgentDestinationDirectoryNoFollow(destination, options?.project ?? false);
+				await withAgentTransactionLock(destination, async () => {
+					if (agent.recoverRetained) {
+						await restoreRetainedAgentPredecessor(
+							destination,
+							agent.expectedContent ?? agent.content,
+							agent.recoverRetained,
+						);
+					}
+					if (agent.cleanupRetained) {
+						await cleanupRetainedAgentTransaction(destination);
+					}
+					if (agent.syncDirectory && process.platform !== "win32") {
+						const directory = await fs.open(
+							path.dirname(destination),
+							fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
+						);
+						try {
+							await directory.sync();
+						} finally {
+							await directory.close();
+						}
+					}
+				});
+				out.push(action);
+				continue;
+			}
 			if (action.type === "mcp" && action.mcp && action.name && action.destination) {
 				// `project` is the migrate scope, not a guess from the directory name.
 				// A user agent dir may itself be named `.gjc`.
@@ -268,12 +484,28 @@ export async function executeActions(
 				await writeHookModuleNoFollow(action.destination, action.hook.content, action.operation === "create");
 				out.push(action);
 			} else if (action.type === "agent" && action.agent && action.destination) {
-				await writeAgentFileNoFollow(
-					action.destination,
-					action.agent.content,
-					options?.project ?? false,
-					action.operation === "create",
-				);
+				const destination = action.destination;
+				const agent = action.agent;
+				await ensureAgentDestinationDirectoryNoFollow(destination, options?.project ?? false);
+				await withAgentTransactionLock(destination, async () => {
+					if (agent.recoverRetained) {
+						await restoreRetainedAgentPredecessor(
+							destination,
+							agent.expectedContent ?? agent.content,
+							agent.recoverRetained,
+						);
+					}
+					if (agent.cleanupRetained) {
+						await cleanupRetainedAgentTransaction(destination);
+					}
+					await writeAgentFileNoFollow(
+						destination,
+						agent.content,
+						options?.project ?? false,
+						action.operation === "create",
+						agent.expectedContent,
+					);
+				});
 				out.push(action);
 			} else if (action.type === "command" && action.command && action.destination && action.name) {
 				await writeCommandFileNoFollow(
