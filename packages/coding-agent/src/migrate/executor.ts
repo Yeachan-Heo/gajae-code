@@ -24,7 +24,7 @@ import {
 	withAgentTransactionLock,
 	writeAgentTransactionMarker,
 } from "./agent-transaction";
-import { copyExtendedAttributes } from "./fs-metadata";
+import { copyExtendedAttributes, preflightWindowsSecurityDescriptor } from "./fs-metadata";
 import type { MigrateAction } from "./types";
 
 function trustedSkillDestinationBase(destination: string): string {
@@ -60,6 +60,8 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 	if (expectedContent !== undefined && (await fs.readFile(destination, "utf-8")) !== expectedContent) {
 		throw new Error("agent destination changed after planning; rerun migration");
 	}
+	// Establish Windows descriptor/SACL access before creating any staging file.
+	if (process.platform === "win32") preflightWindowsSecurityDescriptor(destination);
 	// Acquire the durability handle before publication, so access failures leave the original intact.
 	const directory =
 		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);

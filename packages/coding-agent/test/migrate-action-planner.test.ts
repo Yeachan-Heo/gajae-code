@@ -10,6 +10,7 @@ import { planMigration } from "../src/migrate/action-planner";
 import {
 	AgentTransactionTestHooks,
 	agentTransactionMarkerPath,
+	cleanupRetainedAgentTransaction,
 	MalformedAgentTransactionMarkerError,
 	readAgentTransactionMarker,
 	writeAgentTransactionMarker,
@@ -19,6 +20,7 @@ import {
 	copyExtendedAttributes,
 	copyWindowsSecurityDescriptor,
 	FsMetadataTestHooks,
+	preflightWindowsSecurityDescriptor,
 	type WindowsAclOps,
 	type XattrOps,
 } from "../src/migrate/fs-metadata";
@@ -1304,6 +1306,37 @@ describe("legacy agent repair regressions", () => {
 		}
 	});
 
+	test("Windows update preflights SACL access before staging any replacement", async () => {
+		const content = "---\nname: executor\n---\nOriginal";
+		await writeDestAgentContent("claude-code-executor", content);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", content)] })],
+			destinations: dest,
+			force: false,
+		});
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalAclOps = FsMetadataTestHooks.windowsAclOps;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		FsMetadataTestHooks.windowsAclOps = {
+			getNamedSecurityInfoW: () => 1314,
+			setNamedSecurityInfoW: () => 0,
+			getSecurityDescriptorControl: () => 1,
+			localFree: () => 0,
+			lastError: () => 0,
+		};
+		try {
+			const [failed] = await executeActions(planned.actions, { project: true });
+			expect(failed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(failed.reason).toContain("SeSecurityPrivilege");
+		} finally {
+			FsMetadataTestHooks.windowsAclOps = originalAclOps;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+		expect(await fs.readFile(destination, "utf-8")).toBe(content);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+	});
+
 	test("repair refuses in-place edits made after planning", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
@@ -2155,6 +2188,48 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readFile(destination, "utf-8")).toContain("name: custom-agent");
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"transaction marker reader rejects a FIFO marker without blocking",
+		async () => {
+			await fs.mkdir(dest.agentsDir, { recursive: true });
+			const markerPath = agentTransactionMarkerPath(path.join(dest.agentsDir, "custom-agent.md"));
+			expect(Bun.spawnSync(["mkfifo", markerPath]).exitCode).toBe(0);
+			await expect(readAgentTransactionMarker(markerPath)).rejects.toThrow(/not a regular file/);
+		},
+	);
+
+	test("case-sensitive Windows destinations keep distinct marker identity and ownership", async () => {
+		await fs.mkdir(dest.agentsDir, { recursive: true });
+		const upperDestination = path.join(dest.agentsDir, "Foo.md");
+		const lowerDestination = path.join(dest.agentsDir, "foo.md");
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalHook = AgentTransactionTestHooks.directoryCaseSensitive;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		AgentTransactionTestHooks.directoryCaseSensitive = () => true;
+		try {
+			expect(agentTransactionMarkerPath(upperDestination)).not.toBe(agentTransactionMarkerPath(lowerDestination));
+			await fs.writeFile(
+				agentTransactionMarkerPath(lowerDestination),
+				JSON.stringify({
+					version: 1,
+					destination: "Foo.md",
+					destinationDev: "1",
+					destinationIno: "2",
+					destinationSha256: testSha256("old"),
+					sourceDev: "3",
+					sourceIno: "4",
+					sourceSha256: testSha256("new"),
+					stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
+				}),
+				"utf-8",
+			);
+			await expect(cleanupRetainedAgentTransaction(lowerDestination)).rejects.toThrow(/different destination/);
+		} finally {
+			AgentTransactionTestHooks.directoryCaseSensitive = originalHook;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
 	test("oversized transaction marker is rejected before parsing", async () => {
 		await fs.mkdir(dest.agentsDir, { recursive: true });
 		const markerPath = agentTransactionMarkerPath(path.join(dest.agentsDir, "custom-agent.md"));
@@ -2664,6 +2739,28 @@ describe("copyExtendedAttributes", () => {
 				sacl: 404,
 			},
 		]);
+	});
+
+	test("preflight reports the Windows SACL privilege constraint before mounting an update", () => {
+		let freed: number | undefined;
+		const ops: WindowsAclOps = {
+			getNamedSecurityInfoW: () => 1314,
+			setNamedSecurityInfoW: () => 0,
+			getSecurityDescriptorControl: () => 1,
+			localFree(pointer) {
+				freed = pointer;
+				return 0;
+			},
+			lastError: () => 0,
+		};
+		const original = FsMetadataTestHooks.windowsAclOps;
+		FsMetadataTestHooks.windowsAclOps = ops;
+		try {
+			expect(() => preflightWindowsSecurityDescriptor("C:\\source.md")).toThrow(/SeSecurityPrivilege/);
+		} finally {
+			FsMetadataTestHooks.windowsAclOps = original;
+		}
+		expect(freed).toBeUndefined();
 	});
 
 	test("fails closed when a Windows security descriptor cannot be applied", () => {

@@ -103,6 +103,7 @@ const PROTECTED_SACL_SECURITY_INFORMATION = 0x40000000;
 const UNPROTECTED_SACL_SECURITY_INFORMATION = 0x10000000;
 const SE_DACL_PROTECTED = 0x1000;
 const SE_SACL_PROTECTED = 0x2000;
+const ERROR_PRIVILEGE_NOT_HELD = 1314;
 
 let xattrOpsCache: XattrOps | undefined;
 let darwinAclOpsCache: DarwinAclOps | undefined;
@@ -453,6 +454,47 @@ function copyWindowsNamedDataStreams(source: string, target: string): void {
 	}
 }
 
+function windowsSecurityDescriptorReadError(status: number): string {
+	if (status === ERROR_PRIVILEGE_NOT_HELD) {
+		return (
+			"failed to read destination security descriptor: Windows error 1314 " +
+			"(reading the destination SACL requires an elevated token with SeSecurityPrivilege enabled)"
+		);
+	}
+	return `failed to read destination security descriptor: Windows error ${status}`;
+}
+
+/**
+ * Verify up front that the destination's full security descriptor, including
+ * its SACL, can be read before any update staging or publication begins.
+ */
+export function preflightWindowsSecurityDescriptor(source: string): void {
+	const ops = windowsAclOps();
+	const owner = new BigUint64Array(1);
+	const group = new BigUint64Array(1);
+	const dacl = new BigUint64Array(1);
+	const sacl = new BigUint64Array(1);
+	const descriptor = new BigUint64Array(1);
+	const status = ops.getNamedSecurityInfoW(
+		source,
+		SE_FILE_OBJECT,
+		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+		owner,
+		group,
+		dacl,
+		sacl,
+		descriptor,
+	);
+	if (status !== 0) {
+		throw new Error(windowsSecurityDescriptorReadError(status));
+	}
+	const descriptorPtr = descriptor[0];
+	if (!descriptorPtr) {
+		throw new Error("failed to read destination security descriptor: empty descriptor");
+	}
+	ops.localFree(Number(descriptorPtr));
+}
+
 /**
  * Preserve the destination's full security descriptor (owner, group, DACL, and
  * SACL, including protected states) onto the staged replacement. Fails closed
@@ -478,7 +520,7 @@ export function copyWindowsSecurityDescriptor(source: string, target: string): v
 		descriptor,
 	);
 	if (status !== 0) {
-		throw new Error(`failed to read destination security descriptor: Windows error ${status}`);
+		throw new Error(windowsSecurityDescriptorReadError(status));
 	}
 	const descriptorPtr = descriptor[0];
 	if (!descriptorPtr) {

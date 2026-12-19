@@ -14,7 +14,7 @@ import * as fsSync from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { flushDirectoryEntryPath, renameNoReplacePathAsync } from "@gajae-code/natives";
+import { directoryCaseSensitive, flushDirectoryEntryPath, renameNoReplacePathAsync } from "@gajae-code/natives";
 import { isFsError } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 
@@ -51,6 +51,7 @@ export class MalformedAgentTransactionMarkerError extends Error {
 
 export const AgentTransactionTestHooks: {
 	flushWindowsDirectory?: (directory: string) => void | Promise<void>;
+	directoryCaseSensitive?: (directory: string) => boolean | null | undefined;
 } = {};
 
 export async function flushAgentTransactionDirectory(directory: string, handle?: FileHandle): Promise<void> {
@@ -167,9 +168,23 @@ export async function publishStagedFileNoReplace(sourcePath: string, destination
 	}
 }
 
+function destinationDirectoryCaseSensitive(destination: string): boolean {
+	if (process.platform !== "win32") return true;
+	const directory = path.dirname(destination);
+	try {
+		const hook = AgentTransactionTestHooks.directoryCaseSensitive;
+		const sensitive = hook ? hook(directory) : directoryCaseSensitive(directory);
+		// Unknown case semantics stay case-sensitive so alias destinations cannot share cleanup authority.
+		return sensitive !== false;
+	} catch {
+		return true;
+	}
+}
+
 function destinationKey(destination: string): string {
-	const basename =
-		process.platform === "win32" ? path.basename(destination).toLowerCase() : path.basename(destination);
+	const basename = destinationDirectoryCaseSensitive(destination)
+		? path.basename(destination)
+		: path.basename(destination).toLowerCase();
 	return nodeCrypto.createHash("sha256").update(basename).digest("hex").slice(0, 24);
 }
 
@@ -230,7 +245,12 @@ function requireComponentField(record: Record<string, unknown>, key: string): st
 export async function readAgentTransactionMarker(markerPath: string): Promise<AgentTransactionMarker | undefined> {
 	let handle: FileHandle;
 	try {
-		handle = await fs.open(markerPath, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW);
+		handle = await fs.open(
+			markerPath,
+			fsSync.constants.O_RDONLY |
+				fsSync.constants.O_NOFOLLOW |
+				(process.platform === "win32" ? 0 : (fsSync.constants.O_NONBLOCK ?? 0)),
+		);
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
 		if ((error as NodeJS.ErrnoException).code === "ELOOP") {
@@ -411,9 +431,9 @@ async function removeVerifiedRetainedFileMatching(
 
 function markerDestinationNameMatches(marker: AgentTransactionMarker, destination: string): boolean {
 	const actual = path.basename(destination);
-	return process.platform === "win32"
-		? actual.toLowerCase() === marker.destination.toLowerCase()
-		: actual === marker.destination;
+	if (actual === marker.destination) return true;
+	if (process.platform !== "win32" || destinationDirectoryCaseSensitive(destination)) return false;
+	return actual.toLowerCase() === marker.destination.toLowerCase();
 }
 
 type RetainedResidueKind = "source-alias" | "source-cleanup" | "destination-quarantine";
@@ -649,6 +669,9 @@ async function cleanupNativePidRetainedResidue(
 }
 
 async function cleanupMarkerResidue(destination: string, marker: AgentTransactionMarker): Promise<void> {
+	if (!markerDestinationNameMatches(marker, destination)) {
+		throw new Error("retained agent transaction marker belongs to a different destination");
+	}
 	await assertSafeAgentTransactionDirectory(destination);
 	const dir = path.dirname(destination);
 	await removeVerifiedRetainedFile(
