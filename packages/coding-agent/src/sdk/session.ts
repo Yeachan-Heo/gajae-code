@@ -6398,6 +6398,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			initialPersistedDiscoveredBuiltinToolNames: explicitlyRequestedDiscoveredBuiltinToolNames,
 			defaultSelectedMCPServerNames: settings.get("mcp.discoveryDefaultServers") ?? [],
 			ttsrManager,
+			// A sub-session answers its parent agent, not the user.
+			responseLanguageReminders: !isCanonicalSubSession,
 			obfuscator,
 			agentId: resolvedAgentId,
 			agentRegistry,

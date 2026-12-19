@@ -501,6 +501,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with {
 	type: "text",
 };
+import responseLanguageReminderTemplate from "../prompts/system/response-language-reminder.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrToolBlockedReminderTemplate from "../prompts/system/ttsr-tool-blocked-reminder.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
@@ -652,6 +653,14 @@ import { operatorErrorMessage } from "./operator-error-message";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
 import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
+import {
+	inspectUserLanguage,
+	isInLanguage,
+	isLatinReply,
+	type LanguageEvidence,
+	RESPONSE_LANGUAGE_REMINDER_TYPE,
+	recordedSummaryLanguage,
+} from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
 import { formatSessionDumpText } from "./session-dump-format";
 import type {
@@ -672,6 +681,7 @@ import type {
 } from "./session-manager";
 import {
 	associateSessionMessageEntryId,
+	buildSessionContext,
 	createReadonlySessionManager,
 	GraphSuccessorUnavailableError,
 	getLatestCompactionEntry,
@@ -1284,6 +1294,8 @@ export interface AgentSessionConfig {
 	mandatoryMCPToolNames?: string[];
 	/** TTSR manager for time-traveling stream rules */
 	ttsrManager?: TtsrManager;
+	/** Remind the model mid-turn to write in the user's language. Off for sub-sessions, which answer their parent agent. */
+	responseLanguageReminders?: boolean;
 	/** Secret obfuscator for deobfuscating streaming edit content */
 	obfuscator?: SecretObfuscator;
 	/** Logical owner for retained Python kernels created by this session. */
@@ -5347,6 +5359,11 @@ export class AgentSession {
 
 	// TTSR manager for time-traveling stream rules
 	#ttsrManager: TtsrManager | undefined = undefined;
+	#responseLanguageReminders = false;
+	#responseLanguageReminderQueued: CustomMessage | undefined;
+	#responseLanguageReminderDelivered = false;
+	#responseLanguageReminderDeliveredMessage: CustomMessage | undefined;
+	#languageEvidenceByMessage = new WeakMap<AgentMessage, { content: unknown; item: LanguageEvidence }>();
 	#delegationHint: DelegationHintController;
 	#pendingTtsrInjections: Rule[] = [];
 	/**
@@ -6164,6 +6181,13 @@ export class AgentSession {
 
 	#commitSessionTransition(): void {
 		if (!this.#sessionTransitionCommitted) {
+			// MCP tool-catalog controls commit a transition without replacing the
+			// conversation, so they must not re-arm the per-turn reminder cap.
+			if (this.#sessionTransitionKind !== "mcp-control") {
+				this.#responseLanguageReminderQueued = undefined;
+				this.#responseLanguageReminderDelivered = false;
+				this.#responseLanguageReminderDeliveredMessage = undefined;
+			}
 			this.#sessionTransitionCommitted = true;
 			this.#sessionTransitionGeneration += 1;
 			this.#discoveredToolActivationChain = Promise.resolve();
@@ -7966,7 +7990,8 @@ export class AgentSession {
 			// fresh lineage applies: these entries were never queued as SDK input
 			// and "fresh" entries are not eligible here.
 			this.#settleDeliveredOwnedRegistrations(messages);
-			return messages;
+			const languageReminder = this.#responseLanguageReminder();
+			return languageReminder ? [...messages, languageReminder] : messages;
 		});
 		// Stop-after-result, never abort: a fold arms this once and the loop ends the
 		// turn at its next checkpoint. Consuming the flag here keeps the pause scoped
@@ -7996,6 +8021,7 @@ export class AgentSession {
 				this.awaitPendingContextTransformations().then(() => this.#runMidRunMaintenance(context, lifecycle)),
 			),
 		);
+		this.agent.setBeforeModelRequest(context => this.#deliverQueuedResponseLanguageReminder(context));
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -8070,6 +8096,7 @@ export class AgentSession {
 			);
 		}
 		this.#ttsrManager = config.ttsrManager;
+		this.#responseLanguageReminders = config.responseLanguageReminders === true;
 		// Reconcile TTSR consumption from persisted custom messages. If ttsr_injection markers
 		// failed to publish but custom messages were persisted, we must mark those rules as consumed
 		// to prevent duplicate reminders on reopen (#7838).
@@ -9950,6 +9977,17 @@ export class AgentSession {
 		}
 		// A new run means the conversation is moving on: no pending recap may commit.
 		if (event.type === "agent_start") this.#cancelPendingSessionRecap();
+		// A genuine user message starts a fresh reminder turn. Delivery is
+		// recorded at the provider boundary, not when the ephemeral message is
+		// committed, so mid-run maintenance cannot drop it unseen.
+		if (event.type === "message_start") {
+			const { message } = event;
+			if (message.role === "user" && !message.synthetic && message.attribution !== "agent") {
+				this.#responseLanguageReminderQueued = undefined;
+				this.#responseLanguageReminderDelivered = false;
+				this.#responseLanguageReminderDeliveredMessage = undefined;
+			}
+		}
 		if (event.type === "message_start" && event.message.role === "assistant") this.#assistantStreamSequence++;
 		else if (event.type === "message_update") this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
 		this.#agentEventAdmission.set(event, {
@@ -12648,6 +12686,168 @@ export class AgentSession {
 		if (claims?.size === 0) this.#perToolTtsrClaims.delete(toolCallId);
 	}
 
+	#languageEvidenceOf(messages: readonly AgentMessage[], excludeAssistant?: AgentMessage): LanguageEvidence[] {
+		const evidence: LanguageEvidence[] = [];
+		for (const message of messages) {
+			if (message.role === "user") {
+				if (message.synthetic === true || message.attribution === "agent") continue;
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.content) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "user", text: this.#extractUserMessageText(message.content) };
+					this.#languageEvidenceByMessage.set(message, { content: message.content, item });
+					evidence.push(item);
+				}
+			} else if (message.role === "compactionSummary") {
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.summary) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "summary", text: message.summary };
+					this.#languageEvidenceByMessage.set(message, { content: message.summary, item });
+					evidence.push(item);
+				}
+			} else if (message.role === "branchSummary") {
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.summary) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "branchSummary", text: message.summary };
+					this.#languageEvidenceByMessage.set(message, { content: message.summary, item });
+					evidence.push(item);
+				}
+			} else if (message.role === "custom" && message.customType === "handoff") {
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.content) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = { kind: "summary", text: this.#extractUserMessageText(message.content) };
+					this.#languageEvidenceByMessage.set(message, { content: message.content, item });
+					evidence.push(item);
+				}
+			} else if (message.role === "assistant" && message !== excludeAssistant) {
+				const cached = this.#languageEvidenceByMessage.get(message);
+				if (cached && cached.content === message.content) {
+					evidence.push(cached.item);
+				} else {
+					const item: LanguageEvidence = {
+						kind: "assistant",
+						text: this.#extractUserMessageText(message.content),
+					};
+					this.#languageEvidenceByMessage.set(message, { content: message.content, item });
+					evidence.push(item);
+				}
+			}
+		}
+		return evidence;
+	}
+
+	#userLanguage(
+		messages: readonly AgentMessage[] = this.agent.state.messages,
+		excludeAssistant?: AgentMessage,
+	): string | undefined {
+		return inspectUserLanguage(this.#languageEvidenceOf(messages, excludeAssistant)).language;
+	}
+
+	/**
+	 * Keep an unsent reminder in the request that is actually about to reach the
+	 * provider, and drop any prior reminder whose target language no longer matches
+	 * after the user switches languages. History maintenance filters request-scoped
+	 * custom messages, so a reminder queued before maintenance can be dropped before
+	 * its first request; reinsert it here and only then mark it delivered.
+	 */
+	#deliverQueuedResponseLanguageReminder(context: AgentContext): void {
+		const isLanguageReminder = (message: AgentMessage): boolean =>
+			message.role === "custom" && message.customType === RESPONSE_LANGUAGE_REMINDER_TYPE;
+		// A steer consumed after tool execution skips the step-boundary provider, so
+		// evaluate the prior tool-call reply here as well at the request boundary.
+		this.#responseLanguageReminder(context.messages);
+		const deliveredReminder = this.#responseLanguageReminderDelivered
+			? this.#responseLanguageReminderDeliveredMessage
+			: undefined;
+		if (
+			!this.#responseLanguageReminderQueued &&
+			!context.messages.some(isLanguageReminder) &&
+			!this.agent.state.messages.some(isLanguageReminder) &&
+			!deliveredReminder
+		) {
+			return;
+		}
+		const current = inspectUserLanguage(this.#languageEvidenceOf(context.messages));
+		if (current.hasEvidence) {
+			const isStale = (message: AgentMessage): boolean => {
+				if (!isLanguageReminder(message)) return false;
+				const reminderLanguage = (message as CustomMessage & { details?: { language?: string } }).details?.language;
+				return reminderLanguage !== undefined && reminderLanguage !== current.language;
+			};
+			for (let i = context.messages.length - 1; i >= 0; i--) {
+				if (isStale(context.messages[i]!)) context.messages.splice(i, 1);
+			}
+			if (this.agent.state.messages.some(isStale)) {
+				this.agent.replaceMessages(this.agent.state.messages.filter(message => !isStale(message)));
+			}
+			if (this.#responseLanguageReminderQueued && isStale(this.#responseLanguageReminderQueued)) {
+				this.#responseLanguageReminderQueued = undefined;
+			}
+			if (
+				this.#responseLanguageReminderDeliveredMessage &&
+				isStale(this.#responseLanguageReminderDeliveredMessage)
+			) {
+				this.#responseLanguageReminderDeliveredMessage = undefined;
+			}
+		}
+		if (this.#responseLanguageReminderDelivered) {
+			// Same-turn compaction rebuilds live messages from durable history without
+			// this ephemeral reminder. Restore the delivered copy without resetting the
+			// per-turn cap or adding it to durable history.
+			const delivered = this.#responseLanguageReminderDeliveredMessage;
+			if (delivered) {
+				if (!context.messages.some(isLanguageReminder)) context.messages.push(delivered);
+				if (!this.agent.state.messages.some(isLanguageReminder)) this.agent.appendMessage(delivered);
+			}
+			return;
+		}
+		const reminder = this.#responseLanguageReminderQueued;
+		if (!reminder) return;
+		if (!context.messages.includes(reminder)) context.messages.push(reminder);
+		if (!this.agent.state.messages.includes(reminder)) this.agent.appendMessage(reminder);
+		this.#responseLanguageReminderQueued = undefined;
+		this.#responseLanguageReminderDelivered = true;
+		this.#responseLanguageReminderDeliveredMessage = reminder;
+	}
+
+	/** Remind once per user turn when the last tool-calling reply drifted into Latin script. */
+	#responseLanguageReminder(messages: readonly AgentMessage[] = this.agent.state.messages): CustomMessage | undefined {
+		if (
+			!this.#responseLanguageReminders ||
+			this.#responseLanguageReminderDelivered ||
+			this.#responseLanguageReminderQueued
+		)
+			return undefined;
+		const reply = messages.findLast(message => message.role === "assistant");
+		if (!reply?.content.some(content => content.type === "toolCall")) return undefined;
+		// What the user reads of this message: its text and the intents shown for its tool calls.
+		const shown = [
+			this.#extractUserMessageText(reply.content),
+			...reply.content.flatMap(content => (content.type === "toolCall" && content.intent ? [content.intent] : [])),
+		].join("\n");
+		if (!isLatinReply(shown)) return undefined;
+		const language = this.#userLanguage(messages, reply);
+		if (!language || isInLanguage(shown, language)) return undefined;
+		const reminder: CustomMessage = {
+			role: "custom",
+			customType: RESPONSE_LANGUAGE_REMINDER_TYPE,
+			content: prompt.render(responseLanguageReminderTemplate, { language }),
+			display: false,
+			details: { language },
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		this.#responseLanguageReminderQueued = reminder;
+		return reminder;
+	}
+
 	/**
 	 * `afterToolCall` hook: fold any per-tool TTSR reminders into the result.
 	 * The claim stays provisional until #settlePerToolTtsrDelivery sees the
@@ -14863,6 +15063,7 @@ export class AgentSession {
 
 		this.agent.setOnBeforeYield(undefined);
 		this.agent.setStepBoundaryMessageProvider(undefined);
+		this.agent.setBeforeModelRequest(undefined);
 		try {
 			if (this.#extensionRunner?.hasHandlers("session_shutdown")) {
 				await awaitDisposeStep(
@@ -17487,6 +17688,10 @@ export class AgentSession {
 		this.#pendingAppliedToolSignature = undefined;
 	}
 
+	async #refreshBaseSystemPromptAfterTransition(): Promise<void> {
+		await this.refreshBaseSystemPrompt();
+	}
+
 	async #buildSystemPromptForAgentStart(promptText: string): Promise<string[]> {
 		const backend = await this.memoryBackend.get("agent-start-prompt");
 		if (!backend.beforeAgentStartPrompt) return this.#baseSystemPrompt;
@@ -19448,7 +19653,11 @@ export class AgentSession {
 
 	/** Request-scoped metadata must never become durable history or compaction input. */
 	#isEphemeralCustomMessageType(customType: string): boolean {
-		return customType === "volatile-project-context" || customType === "untrusted-mcp-server-instructions";
+		return (
+			customType === "volatile-project-context" ||
+			customType === "untrusted-mcp-server-instructions" ||
+			customType === RESPONSE_LANGUAGE_REMINDER_TYPE
+		);
 	}
 
 	#withoutEphemeralCustomMessages(messages: AgentMessage[]): AgentMessage[] {
@@ -38562,6 +38771,20 @@ export class AgentSession {
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
 			if (summaryText) {
+				// Only record the abandoned branch's language as a fallback when the
+				// destination branch itself has no language evidence (e.g. a root rewind
+				// where the common ancestor is neither retained nor sent to the summarizer).
+				const destinationMessages =
+					newLeafId === null
+						? []
+						: buildSessionContext(this.sessionManager.getBranch(newLeafId), newLeafId).messages;
+				const destination = inspectUserLanguage(this.#languageEvidenceOf(destinationMessages));
+				if (!destination.hasEvidence && !destination.language) {
+					const language = this.#userLanguage();
+					if (language && recordedSummaryLanguage(summaryText) !== language) {
+						summaryText += `\n\n- User language: ${language}`;
+					}
+				}
 				// Create summary at target position (can be null for root)
 				const summaryId = this.sessionManager.branchWithSummary(
 					newLeafId,
