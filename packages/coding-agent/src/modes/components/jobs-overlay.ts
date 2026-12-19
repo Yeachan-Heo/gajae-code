@@ -56,6 +56,8 @@ export class JobsOverlayComponent extends Container {
 	readonly #callbacks: JobsOverlayCallbacks;
 	readonly #embedded: boolean;
 	readonly #includeSessionBacked: boolean;
+	#viewportHeight: number | undefined;
+	#suppressRender = false;
 	#view: JobsOverlayView = "list";
 	#ref: JobRef | undefined;
 	#action: JobsOverlayAction | undefined;
@@ -108,6 +110,24 @@ export class JobsOverlayComponent extends Container {
 
 	/** Rebuild the current view without changing its navigation or selected row. */
 	refresh(): void {
+		this.#renderCurrentView();
+	}
+
+	/** Bound an embedded selector's viewport to the host's available body height. */
+	setViewportHeight(height: number): void {
+		if (!this.#embedded) return;
+		const next = Math.max(1, Math.floor(height));
+		if (this.#viewportHeight === next) return;
+		this.#viewportHeight = next;
+		this.#suppressRender = true;
+		try {
+			this.#renderCurrentView();
+		} finally {
+			this.#suppressRender = false;
+		}
+	}
+
+	#renderCurrentView(): void {
 		const selected = this.#selectList?.getSelectedItem();
 		if (this.#view === "confirm" && this.#action) this.#renderConfirm(this.#action, selected?.value);
 		else if (this.#view === "list") this.#renderList();
@@ -138,14 +158,18 @@ export class JobsOverlayComponent extends Container {
 	): void {
 		this.clear();
 		if (!this.#embedded) this.addChild(new DynamicBorder());
-		this.#selectList = new SelectList(items, maxVisible, getSelectListTheme());
+		const visible =
+			this.#embedded && this.#viewportHeight !== undefined
+				? Math.max(1, Math.min(maxVisible, this.#viewportHeight))
+				: maxVisible;
+		this.#selectList = new SelectList(items, visible, getSelectListTheme());
 		this.#selectList.onSelect = onSelect;
 		this.#selectList.onCancel = onCancel;
 		const selectedIndex = items.findIndex(item => item.value === selectedValue);
 		if (selectedIndex >= 0) this.#selectList.setSelectedIndex(selectedIndex);
 		this.addChild(this.#selectList);
 		if (!this.#embedded) this.addChild(new DynamicBorder());
-		this.#callbacks.requestRender();
+		if (!this.#suppressRender) this.#callbacks.requestRender();
 	}
 
 	#renderList(): void {

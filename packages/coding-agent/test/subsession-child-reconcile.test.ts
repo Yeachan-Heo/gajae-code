@@ -98,6 +98,7 @@ test("reconciliation resolves a failed turn with a missing receipt instead of re
 					clientRef: "wire-ref",
 					commandId: "command",
 					turnId: "turn",
+					acceptedAt: 1,
 					receiptState: "missing",
 					terminalAt: Date.now(),
 					error: { code: "prompt_failed", message: "failed" },
@@ -112,6 +113,64 @@ test("reconciliation resolves a failed turn with a missing receipt instead of re
 	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
 	expect(prompts).toBe(1);
 	expect(queries).toBe(1);
+});
+
+test("a retained preflight rejection surfaces definitively and permits a fresh attempt", async () => {
+	let prompts = 0;
+	let queries = 0;
+	const f = fixture(frame => {
+		if (frame.operation === "turn.prompt") {
+			prompts++;
+			if (prompts === 1) throw new SdkClientError("uncertain_after_send", "delivery uncertain");
+			return { ok: true, result: { commandId: "retry-command", turnId: "retry-turn", accepted: true } };
+		}
+		if (frame.query === "turn.result") {
+			queries++;
+			return {
+				ok: true,
+				result: {
+					status: "failed",
+					clientRef: "wire-ref",
+					commandId: "command",
+					turnId: "turn",
+					receiptState: "missing",
+					terminalAt: 1,
+					error: {
+						code: "cancelled",
+						message:
+							"The submission was rejected before it was accepted. It never ran and was not recorded in the transcript; submit it again.",
+					},
+				},
+			};
+		}
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({
+		code: "prompt_rejected",
+		message: expect.stringContaining("rejected before it was accepted"),
+	});
+	expect(prompts).toBe(1);
+	expect(queries).toBe(1);
+	const turn = await child.prompt("continue", "request-key");
+	expect(turn).toEqual({ clientRef: "request-key", commandId: "retry-command", turnId: "retry-turn" });
+	expect(prompts).toBe(2);
+	expect(queries).toBe(1);
+	expect(f.prepares).toBe(2);
+});
+
+test("steer preserves an authoritative turn_not_active rejection", async () => {
+	const f = fixture(frame => {
+		if (frame.operation === "turn.steer")
+			throw new SdkClientError("turn_not_active", "The expected run is not active.");
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await expect(child.steer("revise", "steer-key", seedTurn)).rejects.toMatchObject({
+		code: "turn_not_active",
+		message: "The expected run is not active.",
+	});
 });
 
 test("client_ref_conflict reconciles an accepted turn without a second dispatch", async () => {
