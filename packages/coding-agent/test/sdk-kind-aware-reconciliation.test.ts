@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { createKindAwareReconciliation } from "../src/sdk/bus/kind-aware-reconciliation";
 import { createReconciliationStore } from "../src/sdk/bus/reconciliation-store";
 import { promptFailureMessage } from "../src/sdk/prompt-failure";
+import type { SdkPromptTerminalOutcome } from "../src/sdk/prompt-status";
 import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
 
 describe("kind-aware reconciliation", () => {
@@ -205,9 +206,8 @@ describe("kind-aware reconciliation", () => {
 				message: promptFailureMessage("post_start", "provider_rejected"),
 			},
 		});
-		expect(result.outcome?.kind === "failed" ? result.outcome.providerCode : undefined).not.toBe(
-			MODEL_UNAVAILABLE_CODE,
-		);
+		const outcome = result.outcome as SdkPromptTerminalOutcome | undefined;
+		expect(outcome?.kind === "failed" ? outcome.providerCode : undefined).not.toBe(MODEL_UNAVAILABLE_CODE);
 		expect(JSON.stringify(result)).not.toContain("Choose the model again");
 	});
 
