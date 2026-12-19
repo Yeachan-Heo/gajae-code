@@ -7,7 +7,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
+import { Agent, type AgentOptions, ThinkingLevel } from "@gajae-code/agent-core";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import type { ConfigHotReloadCandidate } from "../src/config/config-hot-reload";
 import {
 	activateModelProfile,
@@ -114,6 +115,7 @@ async function fixture(options?: {
 	globalModelRoles?: Record<string, unknown>;
 	globalAgentModelOverrides?: Record<string, unknown>;
 	profileExecutor?: string | readonly string[];
+	streamFn?: AgentOptions["streamFn"];
 }): Promise<Fixture> {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-shared-root-control-"));
 	roots.push(root);
@@ -170,9 +172,11 @@ async function fixture(options?: {
 			tools: [],
 			messages: manager.buildSessionContext().messages,
 		},
-		streamFn: () => {
-			throw new Error("Shared root controls must not request a provider");
-		},
+		streamFn:
+			options?.streamFn ??
+			(() => {
+				throw new Error("Shared root controls must not request a provider");
+			}),
 	});
 	const session = new AgentSession({
 		agent,
@@ -814,6 +818,76 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 		expect(f.settings.get("task.agentModelOverrides").executor).toBe(initialSelector);
+	});
+});
+
+describe("#7824 model selection after a session-scoped preset in a root TUI session", () => {
+	function promptStream(): AgentOptions["streamFn"] {
+		const mock = createMockModel({ handler: () => ({ content: ["fixture reply"] }) });
+		return ((model, context, options) => mock.stream(model, context, options)) as AgentOptions["streamFn"];
+	}
+
+	it("keeps a different default model selection across the next prompt and session reload", async () => {
+		const f = await fixture({ streamFn: promptStream() });
+		await activatePreset(f);
+		expect(f.session.model).toMatchObject({ provider, id: "selected" });
+		expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		const fallback = f.registry.find(provider, "fallback");
+		if (!fallback) throw new Error(`Missing fixture model: ${fallbackSelector}`);
+
+		await f.session.setModel(fallback, "default", {
+			cause: "user-selection",
+			selector: fallbackSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		const expectSelectionKept = () => {
+			expect(f.session.model).toMatchObject({ provider, id: "fallback" });
+			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Off);
+			expect(f.session.getActiveModelProfile()).toBeUndefined();
+			expect(f.settings.get("modelRoles").default).toBe(`${fallbackSelector}:off`);
+			expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		};
+		expectSelectionKept();
+
+		await f.session.prompt("next turn");
+		await f.session.waitForIdle();
+		expectSelectionKept();
+
+		expect(await f.session.switchSession(f.file)).toBe(true);
+		expectSelectionKept();
+	});
+
+	it("keeps the preset default model when overriding a non-default role across the next prompt and session reload", async () => {
+		const f = await fixture({ streamFn: promptStream() });
+		await activatePreset(f);
+		expect(f.session.model).toMatchObject({ provider, id: "selected" });
+		expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		const selected = f.registry.find(provider, "selected");
+		if (!selected) throw new Error(`Missing fixture model: ${selectedSelector}`);
+		const assignments = new Map([["executor" as const, selectedSelector]]);
+		const materialized = await materializeActiveModelProfileAssignments({
+			session: f.session,
+			settings: f.settings,
+			assignments,
+		});
+		if (!materialized) await commitModelAssignments(f.settings, assignments);
+		f.session.markProfileRoleOverrideManual?.("task.agentModelOverrides", "executor");
+
+		const expectSelectionKept = () => {
+			expect(f.session.model).toMatchObject({ provider, id: "selected" });
+			expect(f.session.getActiveModelProfile()).toBeUndefined();
+			expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
+			expect(f.settings.get("modelRoles").default).toBe(`${selectedSelector}:high`);
+		};
+		expectSelectionKept();
+
+		await f.session.prompt("next turn");
+		await f.session.waitForIdle();
+		expectSelectionKept();
+
+		expect(await f.session.switchSession(f.file)).toBe(true);
+		expectSelectionKept();
 	});
 });
 

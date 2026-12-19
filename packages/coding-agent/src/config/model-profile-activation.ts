@@ -581,30 +581,50 @@ function materializationRoleBases(
 		concretizeAgentModelOverrides,
 	);
 	const defaultChain = options.session.getConfiguredModelChainState?.("default");
-	if (defaultChain?.origin !== "startup-override" || !defaultChain.entries[0]) {
+	const activeProfile = materializableActivatedProfile(options.session);
+	if (defaultChain?.origin === "startup-override" && defaultChain.entries[0]) {
+		// The runtime roles can still contain the CLI model; materialize the
+		// profile's default instead. Profile-derived defaults require an activated
+		// profile: a persisted profile that failed activation contributes nothing.
+		let configuredDefault: ModelSelectorValue | undefined;
+		if (activeProfile) {
+			const activatedDefaultChain = options.session.getProfileInstalledOverrideState?.().configuredDefaultChain;
+			const profile = options.session.modelRegistry?.getModelProfile?.(activeProfile);
+			configuredDefault = resolveMaterializedDefaultSelector(
+				activatedDefaultChain,
+				profile ? resolveProfileBindings(profile).defaultSelector : undefined,
+				globalModelRoles.default,
+			);
+		} else {
+			configuredDefault = globalModelRoles.default;
+		}
+		if (configuredDefault === undefined) delete modelRoles.default;
+		else {
+			modelRoles.default = configuredDefault;
+			concretizeModelRoles.add("default");
+		}
 		return { modelRoles, agentModelOverrides, concretizeModelRoles, concretizeAgentModelOverrides };
 	}
-
-	// The runtime roles can still contain the CLI model; materialize the
-	// profile's default instead. Profile-derived defaults require an activated
-	// profile: a persisted profile that failed activation contributes nothing.
-	const activeProfile = materializableActivatedProfile(options.session);
-	let configuredDefault: ModelSelectorValue | undefined;
-	if (activeProfile) {
-		const activatedDefaultChain = options.session.getProfileInstalledOverrideState?.().configuredDefaultChain;
+	if (defaultChain?.origin === "profile-activation" && activeProfile) {
+		// The session-activated profile owns the active default in runtime state,
+		// not necessarily in the durable role map. Persist its concrete active
+		// default when materializing another role so an older persisted default
+		// cannot replace the active preset.
+		const activatedDefaultChain =
+			options.session.getProfileInstalledOverrideState?.().configuredDefaultChain ?? defaultChain.entries;
 		const profile = options.session.modelRegistry?.getModelProfile?.(activeProfile);
-		configuredDefault = resolveMaterializedDefaultSelector(
-			activatedDefaultChain,
-			profile ? resolveProfileBindings(profile).defaultSelector : undefined,
-			globalModelRoles.default,
-		);
-	} else {
-		configuredDefault = globalModelRoles.default;
-	}
-	if (configuredDefault === undefined) delete modelRoles.default;
-	else {
-		modelRoles.default = configuredDefault;
-		concretizeModelRoles.add("default");
+		const configuredDefault =
+			materializeConfiguredDefaultChain(options.session) ??
+			resolveMaterializedDefaultSelector(
+				activatedDefaultChain,
+				profile ? resolveProfileBindings(profile).defaultSelector : undefined,
+				globalModelRoles.default,
+			);
+		if (configuredDefault === undefined) delete modelRoles.default;
+		else {
+			modelRoles.default = configuredDefault;
+			concretizeModelRoles.add("default");
+		}
 	}
 	return { modelRoles, agentModelOverrides, concretizeModelRoles, concretizeAgentModelOverrides };
 }
