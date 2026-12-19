@@ -19,6 +19,7 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import * as activeStateModule from "@gajae-code/coding-agent/skill-state/active-state";
 import { hookFetch, TempDir } from "@gajae-code/utils";
 import { attachExactMcpControls } from "../src/runtime-mcp/redaction";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 describe("AgentSession handoff", () => {
 	let tempDir: TempDir;
@@ -1279,6 +1280,65 @@ describe("AgentSession handoff", () => {
 		expect(result?.document).toBe(handoffText);
 		expect(session.sessionId).not.toBe(beforeId);
 	});
+	it("restores an untrusted predecessor's title-history trust after a post-adoption handoff failure", async () => {
+		const handoffText = "## Goal\nContinue from here";
+		vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue(handoffText);
+		const seeded = SessionManager.create(tempDir.path(), tempDir.path());
+		const seed = seeded.appendMessage({ role: "user", content: "seed", timestamp: 1 });
+		seeded.appendMessage(makeAssistantMessage());
+		seeded.appendCompaction("compacted secret summary", "short", seed, 123);
+		await seeded.flush();
+		const file = seeded.getSessionFile()!;
+		await seeded.close();
+		const resumed = await SessionManager.open(file, tempDir.path());
+		expect(resumed.isTitleHistoryPolicyCurrent()).toBe(false);
+		const beforeId = resumed.getSessionId();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected built-in anthropic model to exist");
+		const agent = new Agent({
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			appendOnlyContext: createAppendOnlyContextManager(model.provider),
+		});
+		const resumedSession = new AgentSession({
+			agent,
+			sessionManager: resumed,
+			settings: Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.autoContinue": false,
+			}),
+			modelRegistry,
+			agentId: "owner",
+		});
+		try {
+			const originalCommit = resumed.commitPreparedNewSession.bind(resumed);
+			vi.spyOn(resumed, "commitPreparedNewSession").mockImplementationOnce(prepared => {
+				originalCommit(prepared);
+				expect(resumed.isTitleHistoryPolicyCurrent()).toBe(true);
+				throw new Error("post-adoption boom");
+			});
+
+			let caught: unknown;
+			try {
+				await resumedSession.handoff();
+			} catch (error) {
+				caught = error;
+			}
+
+			expect(caught).toBeInstanceOf(Error);
+			expect((caught as Error).message).toContain("post-adoption boom");
+			expect(resumed.getSessionId()).toBe(beforeId);
+			expect(resumed.isTitleHistoryPolicyCurrent()).toBe(false);
+		} finally {
+			await resumedSession.dispose();
+			await resumed.close();
+		}
+	});
+
 	it("retains the committed successor when a post-commit step fails (no rollback)", async () => {
 		const handoffText = "## Goal\nContinue from here";
 		vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue(handoffText);
