@@ -121,6 +121,11 @@ const BASH_FIND_MUTATING_EXECUTABLES = new Set([
 	"touch",
 	"ln",
 ]);
+/** A directory change retargets every later relative path in the same shell command. */
+const BASH_CWD_CHANGE_COMMAND_RE = new RegExp(
+	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:cd|pushd|popd)\\b`,
+	"i",
+);
 /**
  * Write APIs a planning one-liner cannot be allowed to call. The destination is
  * not a static path the temp allowlist can trust, so a match fails closed the
@@ -259,6 +264,13 @@ interface ExtractedTargets {
 	 * runtime-owned `.gjc/**` state even when the root itself is outside `.gjc`.
 	 */
 	recursivePaths?: string[];
+	/**
+	 * Source operands of link-creating commands. They are not themselves mutated
+	 * by the command, but a later write through the created alias would reach them,
+	 * so they are checked against runtime-owned state without entering the
+	 * planning allowlist/neutral-temp target set.
+	 */
+	aliasSources?: string[];
 }
 
 export interface WorkflowMutationDecision {
@@ -665,6 +677,11 @@ function cleanShellWord(value: string): string {
 function addRecursivePath(targets: ExtractedTargets, rawPath: string): void {
 	if (!targets.recursivePaths) targets.recursivePaths = [];
 	if (!targets.recursivePaths.includes(rawPath)) targets.recursivePaths.push(rawPath);
+}
+
+function addAliasSource(targets: ExtractedTargets, rawPath: string): void {
+	if (!targets.aliasSources) targets.aliasSources = [];
+	if (!targets.aliasSources.includes(rawPath)) targets.aliasSources.push(rawPath);
 }
 
 function findCommandIsMutating(parts: readonly string[]): boolean {
@@ -3566,6 +3583,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		targets.explicitMutation = true;
 		targets.unknown = true;
 	}
+	if (BASH_CWD_CHANGE_COMMAND_RE.test(scanned.masked)) targets.unresolved = true;
 	for (const match of scanned.masked.matchAll(BASH_EXTENDED_WRITE_RE)) {
 		targets.explicitMutation = true;
 		const rawTarget = match[1] ?? "";
@@ -3620,16 +3638,28 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		const chmodModeIndex =
 			commandName === "chmod" ? parts.findIndex(part => BASH_CHMOD_MODE_RE.test(cleanShellWord(part))) : -1;
 		let targetParts = parts;
-		if (
+		const createsLink =
+			commandName === "cp" &&
+			parts.some(part => /^(?:-[^-]*[ls]|--(?:symbolic-link|link)(?:=|$))/.test(cleanShellWord(part)));
+		const sourceParts = commandName === "ln" || createsLink ? parts.slice(0, -1) : commandName === "mv" ? parts : [];
+		if (commandName === "mv") {
+			// mv removes its source operands as well as writing the destination.
+			targetParts = parts;
+		} else if (
 			commandName === "cp" ||
-			commandName === "mv" ||
+			commandName === "ln" ||
 			commandName === "install" ||
-			commandName === "truncate" ||
-			commandName === "ln"
+			commandName === "truncate"
 		) {
 			targetParts = parts.slice(-1);
 		} else if (commandName === "chmod" && chmodModeIndex >= 0) {
 			targetParts = parts.filter((_part, index) => index !== chmodModeIndex);
+		}
+		for (const part of sourceParts) {
+			const cleaned = cleanShellWord(part);
+			if (!cleaned || cleaned.startsWith("-") || /^\d*[<>]/.test(cleaned)) continue;
+			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
+			addAliasSource(targets, cleaned);
 		}
 		const recursiveRemoval =
 			commandName === "rm" &&
@@ -4051,6 +4081,7 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 		if ((safeString(record.action) || "execute") === "clear") return targets;
 		if (typeof record.code !== "string" || record.code.trim() === "") return targets;
 		scanInterpreterWrites(record.code, "py", targets);
+		collectPythonSystemWrites(record.code, targets, 0, false);
 		return targets;
 	}
 	if (!Array.isArray(record.cells)) {
@@ -4065,8 +4096,10 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 			targets.explicitMutation = true;
 			continue;
 		}
-		if (cellRecord.language === "py") scanInterpreterWrites(cellRecord.code, "py", targets);
-		else if (cellRecord.language === "js") {
+		if (cellRecord.language === "py") {
+			scanInterpreterWrites(cellRecord.code, "py", targets);
+			collectPythonSystemWrites(cellRecord.code, targets, 0, false);
+		} else if (cellRecord.language === "js") {
 			scanInterpreterWrites(cellRecord.code, "js", targets);
 			if (interpreterCodeContainsWriteApi(cellRecord.code, "js")) {
 				targets.unknown = true;
@@ -4231,6 +4264,13 @@ async function recursivePathCanReachBlockedGjc(cwd: string, rawPath: string): Pr
 	return isPathWithin(realRoot, realGjcRoot);
 }
 
+async function hasBlockedGjcAliasSource(cwd: string, targets: ExtractedTargets): Promise<boolean> {
+	for (const rawPath of targets.aliasSources ?? []) {
+		if (await isBlockedGjcPath(cwd, rawPath)) return true;
+	}
+	return false;
+}
+
 async function hasBlockedGjcTarget(cwd: string, targets: ExtractedTargets): Promise<boolean> {
 	for (const rawPath of targets.paths) {
 		if (await isBlockedGjcPath(cwd, rawPath)) return true;
@@ -4238,7 +4278,7 @@ async function hasBlockedGjcTarget(cwd: string, targets: ExtractedTargets): Prom
 	for (const rawPath of targets.recursivePaths ?? []) {
 		if (await recursivePathCanReachBlockedGjc(cwd, rawPath)) return true;
 	}
-	return false;
+	return hasBlockedGjcAliasSource(cwd, targets);
 }
 
 function allTargetsAllowlisted(cwd: string, targets: ExtractedTargets, sessionId?: string | null): boolean {
@@ -4503,20 +4543,23 @@ export async function getWorkflowMutationDecision(
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const planning = await getActivePlanningSkill(input.cwd, input.sessionId, input.threadId, guardContext);
 	if (!planning) {
-		// Bash is a compound command list, but its recognized writes to runtime-owned
-		// `.gjc/**` paths still bypass the planning phase guard outside a planning
-		// posture (notably during Ultragoal execution), where they could forge state
-		// such as the persistent Ultragoal cancellation marker. Unresolved or
-		// variable-expanded Bash destinations fail closed because their runtime path
-		// cannot be verified outside runtime-owned state.
-		if (input.tool.name === "bash" && input.enforceWorkflowState !== false) {
-			const blockedGjcTarget = await hasBlockedGjcTarget(input.cwd, targets);
-			if (blockedGjcTarget || (targets.explicitMutation && targets.unresolved)) {
+		// Bash is a compound command list and python/eval run arbitrary code, but their
+		// recognized writes to runtime-owned `.gjc/**` paths still bypass the planning
+		// phase guard outside a planning posture (notably during Ultragoal execution),
+		// where they could forge state such as the persistent Ultragoal cancellation
+		// marker. Unresolved, variable-expanded, or dynamically computed destinations
+		// fail closed because their runtime path cannot be verified outside runtime-owned
+		// state. `github` is not a filesystem path mutation, so its non-path
+		// `explicitMutation` marker is excluded.
+		if (input.tool.name !== "github" && input.enforceWorkflowState !== false) {
+			const blockedGjcTarget = input.tool.name === "bash" ? await hasBlockedGjcTarget(input.cwd, targets) : false;
+			const unresolvedMutation = targets.explicitMutation && (targets.unresolved || targets.unknown);
+			if (blockedGjcTarget || unresolvedMutation) {
 				const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
 				const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
 				const message =
-					targets.unresolved && !blockedGjcTarget
-						? `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nBash mutation destinations with unresolved or variable-expanded paths are blocked because they cannot be verified outside runtime-owned \`.gjc/**\` state. Use a literal path or the sanctioned \`gjc\` CLI.`
+					unresolvedMutation && !blockedGjcTarget
+						? `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nMutation destinations with unresolved, variable-expanded, or dynamically computed paths are blocked because they cannot be verified outside runtime-owned \`.gjc/**\` state. Use a literal path or the sanctioned \`gjc\` CLI.`
 						: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`;
 				return {
 					blocked: true,
@@ -4526,7 +4569,9 @@ export async function getWorkflowMutationDecision(
 						? "workflow-state-target"
 						: targets.unresolved && !blockedGjcTarget
 							? "unresolved-target"
-							: "gjc-target",
+							: unresolvedMutation && !blockedGjcTarget
+								? "unknown-target"
+								: "gjc-target",
 					command,
 				};
 			}
@@ -4561,6 +4606,17 @@ export async function getWorkflowMutationDecision(
 		(await Promise.all(targets.paths.map(p => hasUnsharedFileTarget(input.cwd, p)))).every(Boolean)
 	) {
 		return { blocked: false, targets: targets.paths };
+	}
+	if (input.tool.name === "bash" && (await hasBlockedGjcAliasSource(input.cwd, targets))) {
+		const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
+		const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
+		return {
+			blocked: true,
+			message: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`,
+			targets: targets.aliasSources ?? targets.paths,
+			reason: stateSkill ? "workflow-state-target" : "gjc-target",
+			command,
+		};
 	}
 	const message = planningPhaseBlockMessage(planning.skill);
 	// Bash during a planning phase blocks only when a filesystem mutation was

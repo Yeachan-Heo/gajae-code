@@ -1183,14 +1183,25 @@ describe("workflow mutation guard", () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
 
+		const marker = ".gjc/_session-session-a/ultragoal/human-cancellation.json";
 		for (const command of [
-			"echo '{}' > .gjc/_session-session-a/ultragoal/human-cancellation.json",
+			`echo '{}' > ${marker}`,
 			"mkdir -p .gjc/_session-session-a/ultragoal && touch .gjc/_session-session-a/ultragoal/inline-cancellation-abc.json",
-			`python3 -c "open('.gjc/_session-session-a/ultragoal/human-cancellation.json', 'w').write('{}')"`,
-			"tee .gjc/_session-session-a/ultragoal/human-cancellation.json < /dev/null",
+			`python3 -c "open('${marker}', 'w').write('{}')"`,
+			`python3 -c "p='${marker}'; open(p, 'w').write('{}')"`,
+			`python3 -c "import os; os.system('touch ${marker}')"`,
+			`tee ${marker} < /dev/null`,
 			`marker=".gjc/_session-$GJC_SESSION_ID/ultragoal/human-cancellation.json"; touch "$marker"`,
 			`marker='.gjc/_session-session-a/ultragoal/human-cancellation.json'; echo '{}' > "$marker"`,
 			`dir=.gjc/_session-$GJC_SESSION_ID/ultragoal; mkdir -p "$dir"; tee "$dir/human-cancellation.json" < /dev/null`,
+			`ln -s ${marker} /tmp/gjc-marker-alias && printf '{}' > /tmp/gjc-marker-alias`,
+			`ln ${marker} /tmp/gjc-marker-hardlink && printf '{}' > /tmp/gjc-marker-hardlink`,
+			`ln -s ${marker} /tmp/gjc-marker-alias; echo '{}' >> /tmp/gjc-marker-alias`,
+			`cp -s ${marker} /tmp/gjc-marker-copy-link && printf '{}' > /tmp/gjc-marker-copy-link`,
+			`cp -l ${marker} /tmp/gjc-marker-copy-hardlink && printf '{}' > /tmp/gjc-marker-copy-hardlink`,
+			`mv ${marker} /tmp/gjc-marker-moved`,
+			`cd .gjc/_session-session-a/ultragoal && printf '{}' > human-cancellation.json`,
+			`pushd .gjc/_session-session-a/ultragoal && touch human-cancellation.json`,
 			"find .gjc -name human-cancellation.json -delete",
 			"find .gjc -name human-cancellation.json -exec rm {} +",
 			"find . -name human-cancellation.json -delete",
@@ -1209,12 +1220,14 @@ describe("workflow mutation guard", () => {
 		}
 
 		for (const command of [
-			"cat .gjc/_session-session-a/ultragoal/human-cancellation.json",
-			`marker=".gjc/_session-session-a/ultragoal/human-cancellation.json"; cat "$marker"`,
+			`cat ${marker}`,
+			`marker="${marker}"; cat "$marker"`,
 			"echo x > src/product.ts",
 			"gjc ultragoal status --json",
 			"find . -name '*.md'",
 			"find src -name '*.ts' -delete",
+			"ln -sf stage/pwn.txt src/product.ts",
+			"cd .gjc/_session-session-a/ultragoal && cat human-cancellation.json",
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
@@ -1223,6 +1236,71 @@ describe("workflow mutation guard", () => {
 				args: { command },
 			});
 			expect(decision.blocked, command).toBe(false);
+		}
+	});
+
+	it("blocks dynamically constructed python and eval writes outside planning", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		const cases: Array<[string, unknown]> = [
+			[
+				"python",
+				{
+					code: 'marker = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\nopen(marker, "w").write("{}")\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nmarker = Path(".gjc") / "_session-session-a" / "ultragoal" / "human-cancellation.json"\nmarker.write_text("{}")\n',
+				},
+			],
+			["python", { code: "import os\nos.system(command)\n" }],
+			[
+				"eval",
+				{
+					cells: [
+						{
+							language: "js",
+							code: 'const p = ".gjc/_session-session-a/ultragoal/human-cancellation.json"; await write(p, "{}")',
+						},
+					],
+				},
+			],
+			[
+				"eval",
+				{
+					cells: [
+						{
+							language: "py",
+							code: 'p = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\nopen(p, "w").write("{}")\n',
+						},
+					],
+				},
+			],
+		];
+		for (const [name, args] of cases) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool(name),
+				args,
+			});
+			expect(decision.blocked, `${name} ${JSON.stringify(args)}`).toBe(true);
+			expect(decision.reason, `${name} ${JSON.stringify(args)}`).toBe("unknown-target");
+		}
+
+		for (const [name, args] of [
+			["python", { code: 'p = "src/product.ts"\nopen(p, "r").read()\n' }],
+			["eval", { cells: [{ language: "js", code: 'console.log("ok")' }] }],
+		] as const) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool(name),
+				args,
+			});
+			expect(decision.blocked, `${name} ${JSON.stringify(args)}`).toBe(false);
 		}
 	});
 
