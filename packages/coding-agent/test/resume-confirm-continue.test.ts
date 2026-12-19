@@ -158,12 +158,15 @@ describe("bare resume startup gating", () => {
 		}
 	});
 
-	it("rejects --confine on Windows before any startup work or session", async () => {
+	it("rejects --confine off macOS before any startup work or session", async () => {
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
-		Object.defineProperty(process, "platform", { value: "win32" });
 		try {
-			for (const args of [parseArgs(["--confine"]), parseArgs(["--confine", "--resume"])]) {
-				expect(await expectEarlyBareResumeRejection(args, true)).toBe(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+			// Linux runs the pinned file walk but has no sandbox for the confined shell and walks.
+			for (const value of ["win32", "linux"] as const) {
+				Object.defineProperty(process, "platform", { value });
+				for (const args of [parseArgs(["--confine"]), parseArgs(["--confine", "--resume"])]) {
+					expect(await expectEarlyBareResumeRejection(args, true)).toBe(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+				}
 			}
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);

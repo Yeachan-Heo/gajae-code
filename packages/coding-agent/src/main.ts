@@ -160,6 +160,7 @@ import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import { resolvePromptInput } from "./system-prompt";
 import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } from "./task/token-log";
 import type { LspStartupServerInfo } from "./tools";
+import { sandboxExecAvailable } from "./tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "./tools/confine-source-worker";
 import { BUN_CONFIG_FILE, confinedRootRefusal, confinedStorageRefusal } from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
@@ -990,7 +991,7 @@ export const BARE_RESUME_CONFLICT_ERROR =
 	"--resume without a session cannot be combined with --continue, --fork, or --no-session.";
 export const BARE_RESUME_INTERACTIVE_ERROR = "--resume requires an interactive terminal; use --resume <id>.";
 export const CONFINE_UNSUPPORTED_PLATFORM_ERROR =
-	"--confine is not supported on Windows: confined file access needs descriptor-pinned Unix file operations.";
+	"--confine needs macOS: the confined shell and file walks run under /usr/bin/sandbox-exec, which this system lacks.";
 export const CONFINE_ACP_ERROR =
 	"--confine cannot be combined with --mode acp: an ACP client opens sessions in directories it chooses, and its file and terminal bridge runs outside the sandbox.";
 /**
@@ -2634,9 +2635,10 @@ export async function runRootCommand(
 	dropProjectSuppliedSessionOwnershipOverride(process.env, startupProjectEnvSnapshot());
 	const parsedArgs = parsed;
 	assertMasterLaunchArgs(parsedArgs);
-	// Refuse before any session exists: every confined file tool would fail on this platform.
-	// Checked first, so Windows is not told to drop --worktree for a mode it cannot run at all.
-	if (parsedArgs.confine && !isConfinementSupported()) {
+	// Refuse before any session exists: without the macOS sandbox every confined shell and
+	// walk would fail (and on Windows every confined file tool). Checked first, so such a
+	// system is not told to drop --worktree for a mode it cannot run at all.
+	if (parsedArgs.confine && !(isConfinementSupported() && sandboxExecAvailable())) {
 		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
