@@ -3576,8 +3576,10 @@ export class ModelRegistry {
 
 	/**
 	 * Reload models from disk (embedded + accepted registry + custom from models.yml).
+	 * `force` reloads even when the file's mtime still matches the last load, for callers
+	 * that must observe a same-tick replacement before committing a credential.
 	 */
-	async refreshStatic(): Promise<void> {
+	async refreshStatic(options: { force?: boolean } = {}): Promise<void> {
 		for (
 			let wait = this.#foreignSavedModelRestore(undefined);
 			wait;
@@ -3591,6 +3593,7 @@ export class ModelRegistry {
 			this.#catalogRefreshGeneration++;
 			this.#suspendRebuild();
 			try {
+				if (options.force) this.#staticModelsLoaded = false;
 				this.#reloadStaticModels();
 				this.#suppressedSelectors.clear();
 				this.#selectorCircuits.clear();
@@ -3599,6 +3602,23 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 		});
+	}
+
+	/** @internal Mtime of the models.yml content the current static load published; undefined when unverified. */
+	getLoadedModelsConfigMtime(): number | null | undefined {
+		if (!this.#staticModelsLoaded || this.#lastStaticLoadMtimeUnverified) return undefined;
+		return this.#lastStaticLoadMtime;
+	}
+
+	/** @internal Whether models.yml on disk still matches the published static config and its mtime. */
+	isModelsConfigUnchanged(mtime: number | null | undefined): boolean {
+		if (mtime === undefined || !this.#staticModelsLoaded || this.#lastStaticLoadMtimeUnverified) return false;
+		if (this.#lastStaticLoadMtime !== mtime || this.#modelsConfigFile.getMtimeMs() !== mtime) return false;
+		if (this.#modelsConfigSource) return true;
+		this.#modelsConfigFile.invalidate();
+		const content = this.#modelsConfigContentKey();
+		this.#modelsConfigFile.invalidate();
+		return sameModelsConfigContent(content, this.#lastStaticLoadContent);
 	}
 
 	/** Refresh the signed profile catalog online, then publish its accepted snapshot. */

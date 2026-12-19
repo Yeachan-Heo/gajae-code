@@ -189,6 +189,96 @@ describe("SDK secure-local provider setup controls", () => {
 			});
 		});
 
+		it("binds a key to the address another process committed in models.yml", async () => {
+			const provider = "vllm";
+			const first = "https://vllm-old.example.test/v1";
+			const second = "https://vllm-new.example.test/v1";
+			await controls.execute("provider.endpoint.set", { provider, values: { baseUrl: first } });
+			const peerAuth = await AuthStorage.create(path.join(dir, "auth.db"));
+			const peerRegistry = new ModelRegistry(peerAuth, modelsPath, Settings.isolated());
+			const peerRefreshProvider = spyOn(peerRegistry, "refreshProvider").mockResolvedValue(undefined);
+			const peerSession = new AgentSession({
+				agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated(),
+				modelRegistry: peerRegistry,
+			});
+			const peerAuthorization = new AuthorizationControls(peerSession);
+			try {
+				expect(peerRegistry.getCredentialBaseUrl(provider)).toBe(first);
+				await controls.execute("provider.endpoint.set", { provider, values: { baseUrl: second } });
+				// The peer's in-memory registry is still stale before the store.
+				expect(peerRegistry.getCredentialBaseUrl(provider)).toBe(first);
+				await peerAuthorization.execute("auth.apiKey.store", { provider, key: "sk-peer-key" });
+				expect(peerAuth.get(provider)).toMatchObject({
+					type: "api_key",
+					key: "sk-peer-key",
+					origin: new URL(second).origin,
+				});
+				expect(peerRegistry.getCredentialBaseUrl(provider)).toBe(second);
+			} finally {
+				peerRefreshProvider.mockRestore();
+				await peerAuthorization.close();
+				await peerSession.dispose();
+				await peerRegistry.dispose();
+				peerAuth.close();
+			}
+		});
+
+		it("retries once when models.yml is replaced with the same provider address before the write lock", async () => {
+			const provider = "vllm";
+			const baseUrl = "https://vllm-stable.example.test/v1";
+			await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } });
+			const original = auth.underCredentialWriteLock.bind(auth);
+			let replaced = false;
+			const lock = spyOn(auth, "underCredentialWriteLock").mockImplementation(<T>(fn: () => T): T => {
+				if (!replaced) {
+					replaced = true;
+					const document = YAML.parse(fsSync.readFileSync(modelsPath, "utf8")) as {
+						providers: Record<string, Record<string, unknown>>;
+					};
+					document.providers[provider]!.headers = { "X-Trace": "reloaded" };
+					fsSync.writeFileSync(modelsPath, YAML.stringify(document));
+				}
+				return original(fn);
+			});
+			restore.push(() => lock.mockRestore());
+			await authorization.execute("auth.apiKey.store", { provider, key: "sk-stable-key" });
+			expect(replaced).toBe(true);
+			expect(auth.get(provider)).toMatchObject({
+				type: "api_key",
+				key: "sk-stable-key",
+				origin: new URL(baseUrl).origin,
+			});
+			expect((await models())[provider]?.headers).toEqual({ "X-Trace": "reloaded" });
+		});
+
+		it("refuses with busy when the provider address changes before the write lock", async () => {
+			const provider = "vllm";
+			const first = "https://vllm-first.example.test/v1";
+			const second = "https://vllm-moved.example.test/v1";
+			await controls.execute("provider.endpoint.set", { provider, values: { baseUrl: first } });
+			const original = auth.underCredentialWriteLock.bind(auth);
+			let replaced = false;
+			const lock = spyOn(auth, "underCredentialWriteLock").mockImplementation(<T>(fn: () => T): T => {
+				if (!replaced) {
+					replaced = true;
+					const document = YAML.parse(fsSync.readFileSync(modelsPath, "utf8")) as {
+						providers: Record<string, { baseUrl?: string }>;
+					};
+					document.providers[provider]!.baseUrl = second;
+					fsSync.writeFileSync(modelsPath, YAML.stringify(document));
+				}
+				return original(fn);
+			});
+			restore.push(() => lock.mockRestore());
+			await expect(
+				authorization.execute("auth.apiKey.store", { provider, key: "sk-moved-key" }),
+			).rejects.toMatchObject({ code: "busy", message: "Authorization is busy" });
+			expect(replaced).toBe(true);
+			expect(auth.get(provider)).toBeUndefined();
+		});
+
 		it("requires a destination for key storage", async () => {
 			const provider = "azure-openai";
 			const error = { code: "credential_origin_required" };
