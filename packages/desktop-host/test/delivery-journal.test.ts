@@ -165,6 +165,21 @@ describe("delivery journal", () => {
 		expect(restored.list()).toEqual([{ id: "kept", sessionId: "other", disposition: "unknown" }]);
 	});
 
+	test("bounds persisted acknowledgement tombstones", async () => {
+		const dir = await directory();
+		const acknowledged = Array.from({ length: 4098 }, (_, index) => `id-${index}`);
+		await Bun.write(path.join(dir, "deliveries.json"), JSON.stringify({ version: 1, receipts: [], acknowledged }));
+		const journal = new DeliveryJournal(dir);
+		await journal.initialize();
+		const saved = JSON.parse(await Bun.file(path.join(dir, "deliveries.json")).text()) as {
+			acknowledged: string[];
+		};
+		expect(saved.acknowledged).toHaveLength(4096);
+		expect(saved.acknowledged[0]).toBe("id-2");
+		expect(saved.acknowledged.at(-1)).toBe("id-4097");
+		expect(journal.hasAcknowledged("id-2")).toBe(true);
+	});
+
 	test("invalid persisted data fails closed", async () => {
 		const dir = await directory();
 		await Bun.write(

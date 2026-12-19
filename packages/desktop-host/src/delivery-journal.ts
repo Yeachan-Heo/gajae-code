@@ -4,6 +4,8 @@ import * as path from "node:path";
 import type { DesktopDeliveryReceipt } from "./protocol";
 
 const active = new Set<DesktopDeliveryReceipt["disposition"]>(["pending", "accepted", "queued"]);
+/** Bounded acknowledgement tombstones; oldest IDs age out behind any realistic recovery window. */
+const MAX_ACKNOWLEDGED_IDS = 4096;
 const dispositions = new Set<DesktopDeliveryReceipt["disposition"]>([
 	"pending",
 	"accepted",
@@ -44,6 +46,7 @@ export class DeliveryJournal {
 				throw new Error("Invalid delivery journal");
 			this.#acknowledged.add(id);
 		}
+		this.#pruneAcknowledged(this.#acknowledged);
 		for (const item of value.receipts) {
 			if (
 				!item ||
@@ -72,6 +75,13 @@ export class DeliveryJournal {
 		await this.#save(this.#receipts);
 	}
 
+	#pruneAcknowledged(acknowledged: Set<string>): void {
+		for (const id of acknowledged) {
+			if (acknowledged.size <= MAX_ACKNOWLEDGED_IDS) break;
+			acknowledged.delete(id);
+		}
+	}
+
 	list(): DesktopDeliveryReceipt[] {
 		return [...this.#receipts.values()].map(receipt => ({ ...receipt }));
 	}
@@ -90,6 +100,7 @@ export class DeliveryJournal {
 				const receipts = new Map(this.#receipts);
 				const acknowledged = new Set(this.#acknowledged);
 				change(receipts, acknowledged);
+				this.#pruneAcknowledged(acknowledged);
 				try {
 					await this.#save(receipts, acknowledged);
 				} catch (error) {

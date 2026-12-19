@@ -620,11 +620,12 @@ export async function loadEffectiveGjcPluginRegistry(
 	cwd: string,
 	options: { migrate?: boolean } = {},
 ): Promise<GjcPluginRegistryEntry[]> {
+	const projectPluginsDisabled = process.env.GJC_DISABLE_PROJECT_PLUGINS === "1";
 	const [user, project] = await Promise.all([
 		readRegistry("user", cwd, options),
-		readRegistry("project", cwd, options),
+		projectPluginsDisabled ? Promise.resolve(undefined) : readRegistry("project", cwd, options),
 	]);
-	return sortRegistryEntries([...user.plugins, ...project.plugins]);
+	return sortRegistryEntries([...user.plugins, ...(project?.plugins ?? [])]);
 }
 
 export function registryEntryFingerprint(entry: GjcPluginRegistryEntry): string {

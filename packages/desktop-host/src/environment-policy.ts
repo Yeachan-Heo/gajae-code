@@ -85,10 +85,12 @@ export function brokerLaunchEnvironment(
 	if (prepared.GJC_DESKTOP_ISOLATED === "1") {
 		const hermetic = { ...prepared };
 		for (const key of desktopOnlyVariables) delete hermetic[key];
+		hermetic.GJC_DISABLE_PROJECT_PLUGINS = "1";
 		return hermetic;
 	}
 	const environment = { ...inherited };
 	for (const key of desktopOnlyVariables) delete environment[key];
+	environment.GJC_DISABLE_PROJECT_PLUGINS = "1";
 	environment.GJC_CODING_AGENT_DIR = agentDir;
 	environment.PI_CODING_AGENT_DIR = agentDir;
 	return environment;
@@ -111,6 +113,9 @@ export function prepareDesktopEnvironment(environment: Record<string, string | u
 	});
 	const normal = environment.DEVIN_PERMISSION_MODE?.trim().toLowerCase() === "normal";
 	isolateEnvironment(environment);
+	// Project plugin bundles are repository-controlled code; the Desktop Host has no
+	// durable user consent flow for them, so every session in its process excludes them.
+	environment.GJC_DISABLE_PROJECT_PLUGINS = "1";
 	for (const key of deny) environment[key] = "deny";
 	if (normal) environment.DEVIN_PERMISSION_MODE = "normal";
 	environment.GJC_DESKTOP_DATA_DIR = root;

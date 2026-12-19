@@ -991,6 +991,10 @@ export class DesktopHost {
 			options.emit(detached);
 		};
 		this.#createSession = options.createSession ?? createAgentSession;
+		// Opening a workspace is not approval to execute repository-controlled plugin
+		// code. This host has no durable per-project plugin consent, so project plugin
+		// bundles stay excluded for every session (including subagents) it starts.
+		process.env.GJC_DISABLE_PROJECT_PLUGINS = "1";
 		this.#releaseTimings = { ...RELEASE_TIMINGS, ...options.releaseTimings };
 		this.#remoteControl = options.remoteControl === true;
 		this.#brokerSupportsOwnerSessionClose =
@@ -2059,13 +2063,35 @@ export class DesktopHost {
 		} finally {
 			this.#pendingRemovals.delete(removal);
 		}
-		await this.#forgetDeliveries(metadata);
 		if (!metadata.file) {
+			await this.#forgetDeliveries(metadata);
 			this.#publishSnapshot();
 			return null;
 		}
-		// A deletion that fails, or never finishes, leaves the identity released for good.
-		await this.#deleteTranscript(metadata.file, metadata.scope);
+		let deletionError: unknown;
+		try {
+			await this.#deleteTranscript(metadata.file, metadata.scope);
+		} catch (error) {
+			deletionError = error;
+		}
+		if (deletionError instanceof SessionHeldError) {
+			// Another surface claimed the transcript between disposal and the SDK delete
+			// claim. The transcript still exists, so restore the row and its hidden
+			// identity instead of stranding it behind the release marker.
+			if (!this.#catalog.sessions.includes(metadata))
+				this.#catalog.sessions.splice(Math.min(index, this.#catalog.sessions.length), 0, metadata);
+			this.#unrelease(released);
+			this.#held.set(metadata.id, deletionError);
+			try {
+				await this.#save();
+			} catch (saveError) {
+				throw new AggregateError([deletionError, saveError], "Session deletion refusal could not be restored");
+			}
+			this.#publishSnapshot();
+			throw deletionError;
+		}
+		await this.#forgetDeliveries(metadata);
+		if (deletionError) throw deletionError;
 		try {
 			await this.#settleRelease(released);
 		} finally {

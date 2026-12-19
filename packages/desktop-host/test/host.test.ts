@@ -11,6 +11,7 @@ import {
 	captureSessionView,
 	createAgentSession,
 	type ExtensionContext,
+	SessionHeldError,
 	Settings,
 } from "@gajae-code/coding-agent/sdk";
 import { SessionManager, SessionNearLimitRewriteError } from "@gajae-code/coding-agent/session/session-manager";
@@ -1414,6 +1415,29 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect((await h.call<DesktopSnapshot>("bootstrap")).sessions).toEqual([]);
 		await h.close();
 		expect((await h.restart()).sessions).toEqual([]);
+	});
+
+	test("ownership refusal during delete restores the catalog row and release marker", async () => {
+		const h = await launch();
+		const remove = vi
+			.spyOn(SessionManager, "deleteManagedCandidate")
+			.mockRejectedValueOnce(new SessionHeldError("held-session"));
+		spies.push(remove);
+		try {
+			await expect(h.call("session.delete", { sessionId: h.source.id })).rejects.toThrow(
+				"open for writing in another gjc process",
+			);
+			const catalog: SavedCatalog = await Bun.file(path.join(h.dataDir, "catalog.json")).json();
+			expect(catalog.sessions.map(session => session.id)).toEqual([h.source.id]);
+			expect(catalog.released ?? []).not.toContain(catalog.sessions[0]!.sessionId);
+			expect(await Bun.file(h.sourceFile).exists()).toBe(true);
+			expect((await h.call<DesktopSnapshot>("bootstrap")).sessions.map(session => session.id)).toContain(
+				h.source.id,
+			);
+		} finally {
+			remove.mockRestore();
+		}
+		await h.close();
 	});
 
 	test("artifact deletion failure does not resurrect a durably removed catalog entry", async () => {

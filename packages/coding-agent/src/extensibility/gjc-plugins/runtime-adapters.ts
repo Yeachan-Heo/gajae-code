@@ -944,9 +944,10 @@ async function assertInstalledTreeAuthenticated(entry: GjcPluginRegistryEntry): 
 }
 
 async function loadValidatedPluginRegistry(cwd: string, forceRefresh = false): Promise<ValidatedPluginRegistry> {
+	const cacheKey = `${process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" ? "user-only:" : ""}${cwd}`;
 	const registryFiles = await snapshotRegistryFiles(cwd);
 	const registryKey = snapshotsKey(registryFiles);
-	const cached = validatedRegistryCache.get(cwd);
+	const cached = validatedRegistryCache.get(cacheKey);
 	if (!forceRefresh && cached && cached.registryKey === registryKey) {
 		const pluginFiles = await snapshotPluginFiles(cached.effective);
 		const pluginKey = snapshotsKey(pluginFiles);
@@ -973,7 +974,7 @@ async function loadValidatedPluginRegistry(cwd: string, forceRefresh = false): P
 		registryKey: snapshotsKey(currentRegistryFiles),
 		pluginKey: snapshotsKey(pluginFiles),
 	};
-	validatedRegistryCache.set(cwd, next);
+	validatedRegistryCache.set(cacheKey, next);
 	return next;
 }
 
