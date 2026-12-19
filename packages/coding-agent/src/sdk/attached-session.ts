@@ -81,6 +81,7 @@ export interface AttachedGateChoice {
 	readonly label: string;
 	readonly description?: string;
 	readonly value: unknown;
+	readonly requiresComments?: boolean;
 }
 
 export interface AttachedGateInteraction {
@@ -93,6 +94,8 @@ export interface AttachedGateInteraction {
 	readonly prompt?: string;
 	readonly choices: readonly AttachedGateChoice[];
 	readonly schema: Record<string, unknown>;
+	readonly multi: boolean;
+	readonly allowEmpty: boolean;
 }
 
 export type AttachedInteraction = AttachedAskInteraction | AttachedPermissionInteraction | AttachedGateInteraction;
@@ -290,29 +293,77 @@ function parsePermissionInteraction(item: Record<string, unknown>): AttachedPerm
 	};
 }
 
+function decisionRequiresComments(schema: Record<string, unknown>, decision: string): boolean {
+	const branches = Array.isArray(schema.anyOf) ? schema.anyOf : [];
+	for (const branch of branches) {
+		if (!isRecord(branch)) continue;
+		const properties = recordField(branch, "properties");
+		const decisionSchema = properties ? recordField(properties, "decision") : undefined;
+		if (!decisionSchema) continue;
+		const matches =
+			(typeof decisionSchema.const === "string" && decisionSchema.const === decision) ||
+			(Array.isArray(decisionSchema.enum) && decisionSchema.enum.includes(decision));
+		if (!matches) continue;
+		const required = Array.isArray(branch.required) ? branch.required : [];
+		if (required.includes("comments")) return true;
+	}
+	return false;
+}
+
+function withCommentRequirement(schema: Record<string, unknown>, choice: AttachedGateChoice): AttachedGateChoice {
+	const decision =
+		isRecord(choice.value) && typeof choice.value.decision === "string" ? choice.value.decision : undefined;
+	return decision && decisionRequiresComments(schema, decision) ? { ...choice, requiresComments: true } : choice;
+}
+
 function gateChoices(schema: Record<string, unknown>, rawOptions: unknown): AttachedGateChoice[] {
+	const rawChoices: AttachedGateChoice[] = [];
 	if (Array.isArray(rawOptions)) {
-		const choices: AttachedGateChoice[] = [];
 		for (const option of rawOptions) {
 			if (!isRecord(option)) continue;
 			const label = stringField(option, "label");
 			if (!label) continue;
-			choices.push({
+			rawChoices.push({
 				label,
 				...(stringField(option, "description") ? { description: stringField(option, "description") } : {}),
 				value: option.value,
 			});
 		}
-		if (choices.length > 0) return choices;
 	}
 	const properties = recordField(schema, "properties");
-	if (!properties) return [];
-	if (isRecord(properties.decision) && Array.isArray(properties.decision.enum)) {
-		return properties.decision.enum.map(value => ({
-			label: String(value),
-			value: { decision: value },
-		}));
+	const decisionSchema = properties ? recordField(properties, "decision") : undefined;
+	const decisionEnum = Array.isArray(decisionSchema?.enum) ? decisionSchema.enum : [];
+	if (decisionEnum.length > 0) {
+		const byDecision = new Map<string, AttachedGateChoice>();
+		const enumDecisions = new Set<string>();
+		for (const value of decisionEnum) if (typeof value === "string") enumDecisions.add(value);
+		for (const choice of rawChoices) {
+			if (isRecord(choice.value) && typeof choice.value.decision === "string") {
+				byDecision.set(choice.value.decision, choice);
+			}
+		}
+		const merged: AttachedGateChoice[] = [];
+		for (const decision of enumDecisions) {
+			const existing = byDecision.get(decision);
+			merged.push(
+				withCommentRequirement(
+					schema,
+					existing ?? {
+						label: decision,
+						value: { decision },
+					},
+				),
+			);
+		}
+		for (const choice of rawChoices) {
+			const decision =
+				isRecord(choice.value) && typeof choice.value.decision === "string" ? choice.value.decision : undefined;
+			if (decision === undefined || !enumDecisions.has(decision)) merged.push(choice);
+		}
+		return merged;
 	}
+	if (rawChoices.length > 0) return rawChoices;
+	if (!properties) return [];
 	const selected = recordField(properties, "selected");
 	const itemSchema = selected ? recordField(selected, "items") : undefined;
 	const labels = Array.isArray(itemSchema?.enum)
@@ -329,6 +380,35 @@ function gateChoices(schema: Record<string, unknown>, rawOptions: unknown): Atta
 	return [];
 }
 
+function selectedSchemaNodes(schema: Record<string, unknown>): Record<string, unknown>[] {
+	const nodes: Record<string, unknown>[] = [];
+	const properties = recordField(schema, "properties");
+	const selected = properties ? recordField(properties, "selected") : undefined;
+	if (selected) nodes.push(selected);
+	for (const branch of Array.isArray(schema.anyOf) ? schema.anyOf : []) {
+		if (!isRecord(branch)) continue;
+		const branchProperties = recordField(branch, "properties");
+		const branchSelected = branchProperties ? recordField(branchProperties, "selected") : undefined;
+		if (branchSelected) nodes.push(branchSelected);
+	}
+	return nodes;
+}
+
+function gateIsMultiSelect(schema: Record<string, unknown>, stageState: Record<string, unknown> | undefined): boolean {
+	if (typeof stageState?.multi === "boolean") return stageState.multi;
+	const nodes = selectedSchemaNodes(schema);
+	if (!nodes.some(node => node.type === "array")) return false;
+	return !nodes.some(node => node.maxItems === 1);
+}
+
+function gateAllowsEmptySelection(
+	schema: Record<string, unknown>,
+	stageState: Record<string, unknown> | undefined,
+): boolean {
+	if (typeof stageState?.allow_empty === "boolean") return stageState.allow_empty;
+	return selectedSchemaNodes(schema).some(node => node.minItems === 0);
+}
+
 function parseGateInteraction(item: Record<string, unknown>): AttachedGateInteraction | undefined {
 	const gateId = stringField(item, "gate_id") ?? stringField(item, "gateId");
 	if (!gateId) return undefined;
@@ -336,6 +416,7 @@ function parseGateInteraction(item: Record<string, unknown>): AttachedGateIntera
 	if (tag !== undefined && tag !== "pending") return undefined;
 	const schema = recordField(item, "schema") ?? {};
 	const context = recordField(item, "context") ?? {};
+	const stageState = recordField(context, "stage_state");
 	const options = item.options;
 	return {
 		kind: "gate",
@@ -352,6 +433,8 @@ function parseGateInteraction(item: Record<string, unknown>): AttachedGateIntera
 			: {}),
 		choices: gateChoices(schema, options),
 		schema,
+		multi: gateIsMultiSelect(schema, stageState),
+		allowEmpty: gateAllowsEmptySelection(schema, stageState),
 	};
 }
 

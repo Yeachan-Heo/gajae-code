@@ -5,6 +5,7 @@ import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } fr
 import { formatDuration, formatNumber, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
+import { isCanonicalSessionId } from "../../sdk/session-id";
 import type { HostedFocusTarget, HostedSessionSummary, RetainedSubsessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
@@ -192,7 +193,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#attachTarget(key = this.#selectedKey): { sessionId: string; hostState: string } | undefined {
 		if (!this.#attachHintEnabled || !key?.startsWith("GJC:")) return undefined;
 		const child = (this.#hosted?.() ?? []).find(row => hostedKey(row) === key);
-		if (!child) return undefined;
+		if (!child || !isCanonicalSessionId(child.sessionId)) return undefined;
 		return { sessionId: child.sessionId, hostState: child.hostState };
 	}
 	attachActionHint(): string {
