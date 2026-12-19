@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,8 +16,10 @@ import {
 	runRootCommand,
 } from "../src/main";
 import { AuthStorage } from "../src/session/auth-storage";
+import * as sessionConfinement from "../src/session/session-confinement";
 import { type SessionInfo, SessionManager } from "../src/session/session-manager";
 import { SessionHeldError } from "../src/session/session-owner-holder";
+import * as confineSandbox from "../src/tools/confine-sandbox";
 
 const STATE_FILE_KEY = "GJC_COORDINATOR_SESSION_STATE_FILE";
 const PY_KEY = "GJC_PY";
@@ -39,6 +41,12 @@ afterEach(async () => {
 	}
 	for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
+
+/** Run a confined launch as on the macOS host it requires, without changing native platform behavior. */
+function useDarwinSandbox(): void {
+	spyOn(sessionConfinement, "isConfinementSupported").mockReturnValue(true);
+	spyOn(confineSandbox, "sandboxExecAvailable").mockReturnValue(true);
+}
 
 async function tempRoot(prefix: string): Promise<string> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -128,6 +136,8 @@ async function runUntilSettingsInit(argv: string[]): Promise<SettingsOptions | u
 }
 
 describe("confined launch drops project dotenv values", () => {
+	beforeEach(useDarwinSandbox);
+
 	it("removes static and dynamic project declarations but keeps a differing operator export", () => {
 		installLaunchEnv();
 		expect(dropProjectSuppliedDotenvEnv(process.env, projectSnapshot())).toBe(true);
@@ -138,7 +148,6 @@ describe("confined launch drops project dotenv values", () => {
 	});
 
 	it("drops them in runRootCommand before settings load, and asks for settings without the project layer", async () => {
-		Object.defineProperty(process, "platform", { value: "darwin" });
 		spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(projectSnapshot);
 		installLaunchEnv();
 		const options = await runUntilSettingsInit(["--confine"]);
@@ -160,7 +169,6 @@ describe("confined launch drops project dotenv values", () => {
 	});
 
 	it("refuses a confined launch when the project dotenv snapshot is incomplete", async () => {
-		Object.defineProperty(process, "platform", { value: "darwin" });
 		spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(() => ({
 			...projectSnapshot(),
 			incomplete: true,
@@ -198,6 +206,8 @@ describe("confined launch drops project dotenv values", () => {
 });
 
 describe("confined resume root", () => {
+	beforeEach(useDarwinSandbox);
+
 	it.skipIf(process.platform === "win32")(
 		"refuses, before opening it, a transcript named by path that is confined to another directory",
 		async () => {

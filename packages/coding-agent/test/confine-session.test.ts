@@ -10,6 +10,7 @@ import { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
 import { executeBash } from "../src/exec/bash-executor";
 import {
+	CONFINE_UNSUPPORTED_PLATFORM_ERROR,
 	confineBunConfigRefusal,
 	confineStorageLaunchRefusal,
 	createSessionManager,
@@ -32,9 +33,12 @@ import {
 } from "../src/session/session-confinement";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
+import { sandboxExecAvailable } from "../src/tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../src/tools/confine-source-worker";
 import { confinedDirectoryTree } from "../src/tools/confine-walk";
 import { confinedStorageRefusal } from "../src/tools/workspace-confine";
+
+const confineLaunchAvailable = isConfinementSupported() && sandboxExecAvailable();
 
 function writeTranscript(file: string, id: string, cwd: string, confined: boolean, padding = ""): void {
 	const header = {
@@ -131,15 +135,19 @@ describe("--confine CLI launch", () => {
 		// differently; the incompatible flags must be rejected before that step.
 		const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(worktreeArgs);
 		expect(exitCode, `${stdout}\n${stderr}`).toBe(1);
-		expect(stderr).toContain("--confine cannot be combined with --worktree");
-		expect(stderr).toContain("external Git metadata outside the confined directory");
-		expect(stderr).toContain("Omit --worktree");
-		expect(stderr).toContain("omit --confine");
+		if (confineLaunchAvailable) {
+			expect(stderr).toContain("--confine cannot be combined with --worktree");
+			expect(stderr).toContain("external Git metadata outside the confined directory");
+			expect(stderr).toContain("Omit --worktree");
+			expect(stderr).toContain("omit --confine");
+		} else {
+			expect(stderr).toBe(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+		}
 		expect(cwdEntries).toEqual([]);
 		expect(sessionsCreated).toBe(false);
 	}, 30_000);
 
-	it.skipIf(process.platform === "win32")(
+	it.skipIf(!confineLaunchAvailable)(
 		"rejects --mode acp before any session exists",
 		async () => {
 			const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(["--mode", "acp"]);
@@ -153,7 +161,7 @@ describe("--confine CLI launch", () => {
 		30_000,
 	);
 
-	it.skipIf(process.platform === "win32")(
+	it.skipIf(!confineLaunchAvailable)(
 		"refuses a source-run launch in a root with a bunfig.toml before the session starts",
 		async () => {
 			const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(["-p", "hello"], {
@@ -169,7 +177,7 @@ describe("--confine CLI launch", () => {
 		30_000,
 	);
 
-	it.skipIf(process.platform === "win32")(
+	it.skipIf(!confineLaunchAvailable)(
 		"refuses a session directory inside the root before the model runs",
 		async () => {
 			const { stdout, stderr, exitCode } = await launchConfined(["--session-dir", "sessions", "-p", "hello"]);
@@ -181,7 +189,7 @@ describe("--confine CLI launch", () => {
 		30_000,
 	);
 
-	it.skipIf(process.platform === "win32")(
+	it.skipIf(!confineLaunchAvailable)(
 		"refuses an in-root link to an outside session directory before writing through it",
 		async () => {
 			const outside = await fs.mkdtemp(path.join(os.tmpdir(), "confine-linked-sessions-"));
