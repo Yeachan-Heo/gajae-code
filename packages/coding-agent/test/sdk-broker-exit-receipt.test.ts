@@ -199,6 +199,35 @@ describe("durable session exit receipts", () => {
 		expect(await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" })).toHaveLength(1);
 	});
 
+	it("recovers missing receipts before compaction prunes terminal history", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-compact-recover-");
+		const sessionId = "compacted-recover-session";
+		const clock = Date.now() + 10_000;
+		const policy = { clock: () => clock, maxAgeMs: 1000 };
+		const index = await new SessionIndex(agentDir, policy).open();
+		const registration = await registerHost(index, agentDir, { sessionId, hostIncarnation: "host-a" });
+		await index.unregisterIfCurrent(registration);
+		const original = await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" });
+		expect(original).toHaveLength(1);
+		const receiptsRoot = path.join(agentDir, "sdk", "sessions", "exit-receipts");
+		const receiptFile = path.join(
+			receiptsRoot,
+			createHash("sha256").update(sessionId).digest("hex"),
+			`${original[0]!.receiptId}.json`,
+		);
+		await fs.rm(receiptsRoot, { recursive: true, force: true });
+
+		// The terminal row is past retention but not the newest row, so compaction
+		// prunes it; reopen and compact without querying first.
+		await registerHost(index, agentDir, { sessionId: "anchor-session", hostIncarnation: "host-b" });
+		const reopened = await new SessionIndex(agentDir, policy).open();
+		await reopened.compact();
+		expect(reopened.listSessions().sessions.some(session => session.sessionId === sessionId)).toBe(false);
+		await expect(fs.stat(receiptFile)).resolves.toBeDefined();
+		expect(await reopened.acknowledgeExitReceipt({ sessionId, receiptId: original[0]!.receiptId })).toBe(true);
+		expect(await reopened.listExitReceipts({ sessionId, hostIncarnation: "host-a" })).toEqual([]);
+	});
+
 	it("reconstructs missing receipt sidecars from retained terminal history on replay and query", async () => {
 		const agentDir = await tempAgentDir("gjc-exit-receipt-recover-");
 		const sessionId = "recovered-receipt-session";

@@ -1882,8 +1882,9 @@ export class SessionIndex {
 	async #reconcileExitReceiptsUnderLock(
 		sessionId?: string,
 		existingReceipts?: readonly SessionExitReceiptV1[],
+		events: readonly SessionIndexEvent[] = this.#events,
 	): Promise<boolean> {
-		const eligible = exitReceiptsFromTerminalEvents(this.#events, sessionId);
+		const eligible = exitReceiptsFromTerminalEvents(events, sessionId);
 		if (eligible.size === 0) return false;
 		let wrote = false;
 		for (const [candidateSessionId, receipts] of eligible) {
@@ -2149,7 +2150,9 @@ export class SessionIndex {
 		// unbounded snapshot, and every later locked transaction then re-parsed that
 		// whole history while holding the index lock — the broker burns CPU and
 		// unrelated launches time out waiting for the lock.
-		const events = compactEvents([...scan.snapshotEvents, ...scan.validLogEvents], this.#policy);
+		const survivingEvents = [...scan.snapshotEvents, ...scan.validLogEvents];
+		await this.#reconcileExitReceiptsUnderLock(undefined, undefined, survivingEvents);
+		const events = compactEvents(survivingEvents, this.#policy);
 		const snapshot = JSON.stringify({
 			version: SESSION_INDEX_SNAPSHOT_VERSION,
 			indexSeq: scan.diagnosis.validPrefixSeq,
@@ -2803,6 +2806,9 @@ export class SessionIndex {
 	}
 	async #snapshotUnderLock(): Promise<void> {
 		await this.#replayUnderLock();
+		// Recover crash-orphaned receipts before retention pruning can drop the
+		// terminal history they are reconstructed from.
+		await this.#reconcileExitReceiptsUnderLock();
 		const file = snapshotFor(this.#agentDir);
 		let current: unknown;
 		try {
@@ -2837,6 +2843,9 @@ export class SessionIndex {
 		// Every caller has already replayed/refreshed under this same lock.
 		// Replaying before snapshot and again after rotation needlessly parses
 		// the entire history multiple times in the append critical section.
+		// Recover missing receipts first: pruning terminal rows would erase the
+		// durable proof they are reconstructed from.
+		await this.#reconcileExitReceiptsUnderLock();
 		const events = compactEvents(this.#events, this.#policy);
 		await replaceAtomically(
 			snapshotFor(this.#agentDir),
