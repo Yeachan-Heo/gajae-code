@@ -351,7 +351,6 @@ class RouterSubsessionChild implements SubsessionChild {
 		);
 		const status = String(response.status);
 		if (status === "unknown") return undefined;
-		if (status === "failed" && response.receiptState === "missing") return undefined;
 		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
 			throw new SubsessionError("unavailable", "Invalid child result status.");
 		if (response.clientRef !== undefined && response.clientRef !== reserved.wireRef)
