@@ -5695,7 +5695,7 @@ async function emitHarmonyAudit(
  */
 interface AttemptToolAdmission {
 	rejectAll: boolean;
-	namedTargets: string[];
+	allowedTargetGroups: string[][];
 	admittedCallNames?: Set<string>;
 	repairTools: AgentContext["tools"];
 	repairOfferedNames: Set<string>;
@@ -5756,16 +5756,38 @@ function extractSubmittedPayloadToolChoice(payload: unknown): unknown {
 	const record = payloadRecord(payload);
 	if (!record) return undefined;
 	if (Object.hasOwn(record, "tool_choice")) return record.tool_choice;
+	const generationConfig = payloadRecord(record.generation_config) ?? payloadRecord(record.generationConfig);
+	if (generationConfig) {
+		if (Object.hasOwn(generationConfig, "tool_choice")) return generationConfig.tool_choice;
+		if (Object.hasOwn(generationConfig, "toolChoice")) return generationConfig.toolChoice;
+	}
 	const toolConfig = payloadRecord(record.toolConfig);
 	if (toolConfig && Object.hasOwn(toolConfig, "toolChoice")) return toolConfig.toolChoice;
+	const config = payloadRecord(record.config);
+	const configToolConfig = payloadRecord(config?.toolConfig);
+	if (configToolConfig && Object.hasOwn(configToolConfig, "toolChoice")) return configToolConfig.toolChoice;
+	const functionCallingConfig =
+		payloadRecord(toolConfig?.functionCallingConfig) ?? payloadRecord(configToolConfig?.functionCallingConfig);
+	if (functionCallingConfig) return functionCallingConfig;
 	return undefined;
 }
 
-function parseWireToolChoiceAdmission(toolChoice: unknown): { rejectAll: boolean; namedTarget?: string } {
-	if (toolChoice === "none") return { rejectAll: true };
+function parseWireToolChoiceAdmission(toolChoice: unknown): {
+	rejectAll: boolean;
+	namedTarget?: string;
+	allowedTargets?: string[];
+} {
+	if (typeof toolChoice === "string") return { rejectAll: toolChoice.toLowerCase() === "none" };
 	const record = payloadRecord(toolChoice);
 	if (!record) return { rejectAll: false };
+	if (typeof record.mode === "string" && record.mode.toLowerCase() === "none") return { rejectAll: true };
+	const allowedRaw = record.allowedFunctionNames ?? record.allowed_function_names;
+	if (Array.isArray(allowedRaw)) {
+		const allowedTargets = allowedRaw.filter((name): name is string => typeof name === "string" && name.length > 0);
+		if (allowedTargets.length > 0) return { rejectAll: false, allowedTargets };
+	}
 	if (record.type === "none") return { rejectAll: true };
+	if (typeof record.type === "string" && record.type.toLowerCase() === "none") return { rejectAll: true };
 	const fn = payloadRecord(record.function);
 	if (fn && typeof fn.name === "string" && fn.name.length > 0) {
 		return { rejectAll: false, namedTarget: fn.name };
@@ -5790,10 +5812,11 @@ function resolveAttemptToolAdmission(options: {
 	const logicalChoice = requestedToolChoiceLevel(options.logicalChoice);
 	const wireChoice = parseWireToolChoiceAdmission(options.submittedWireChoice);
 	const rejectAll = logicalChoice.requestedLevel === "none" || wireChoice.rejectAll;
-	const namedTargets: string[] = [];
-	if (logicalChoice.targetToolName) namedTargets.push(logicalChoice.targetToolName);
-	if (wireChoice.namedTarget && !namedTargets.includes(wireChoice.namedTarget)) {
-		namedTargets.push(wireChoice.namedTarget);
+	const allowedTargetGroups: string[][] = [];
+	if (logicalChoice.targetToolName) allowedTargetGroups.push([logicalChoice.targetToolName]);
+	if (wireChoice.namedTarget) allowedTargetGroups.push([wireChoice.namedTarget]);
+	if (wireChoice.allowedTargets && wireChoice.allowedTargets.length > 0) {
+		allowedTargetGroups.push(wireChoice.allowedTargets);
 	}
 	const submittedNames = options.submittedToolNames;
 	let admittedCallNames: Set<string> | undefined;
@@ -5812,12 +5835,17 @@ function resolveAttemptToolAdmission(options: {
 					if (rejectAll) return false;
 					const identities = toolCallNames(tool);
 					if (!identities.some(name => submittedNames.has(name))) return false;
-					if (namedTargets.length > 0 && !namedTargets.every(target => identities.includes(target))) return false;
+					if (
+						allowedTargetGroups.length > 0 &&
+						!allowedTargetGroups.every(group => group.some(target => identities.includes(target)))
+					) {
+						return false;
+					}
 					return true;
 				});
 	return {
 		rejectAll,
-		namedTargets,
+		allowedTargetGroups,
 		admittedCallNames,
 		repairTools,
 		repairOfferedNames: offeredToolIdentityNames(repairTools),
@@ -5833,14 +5861,16 @@ function toolCallAdmissionError(
 	if (admission.admittedCallNames && !admission.admittedCallNames.has(callName)) {
 		return `Tool call "${callName}" was not admitted by the submitted tool list.`;
 	}
-	if (admission.namedTargets.length > 0) {
+	if (admission.allowedTargetGroups.length > 0) {
 		const tool = findActiveTool(tools, callName);
-		const matches = admission.namedTargets.every(
-			target => callName === target || (tool !== undefined && toolCallNames(tool).includes(target)),
+		const failedGroup = admission.allowedTargetGroups.find(
+			group =>
+				!group.some(target => callName === target || (tool !== undefined && toolCallNames(tool).includes(target))),
 		);
-		if (!matches) {
-			const targets = admission.namedTargets.map(target => `"${target}"`).join(", ");
-			return `Tool call "${callName}" is not permitted because toolChoice requires ${targets}.`;
+		if (failedGroup) {
+			const targets = failedGroup.map(target => `"${target}"`).join(", ");
+			const requirement = failedGroup.length > 1 ? "allows" : "requires";
+			return `Tool call "${callName}" is not permitted because toolChoice ${requirement} ${targets}.`;
 		}
 	}
 	return undefined;

@@ -730,4 +730,21 @@ describe("DeepSeek DSML provider streaming", () => {
 			global.fetch = originalFetchInner;
 		}
 	});
+
+	it("keeps a complete fenced wrapper example as prose instead of a recovered call", async () => {
+		const example =
+			"Example:\n```xml\n" +
+			wrapperStart +
+			invocationStart +
+			"src/index.ts" +
+			invocationEnd +
+			wrapperEnd +
+			"\n```\nDone.";
+		const splitAt = 45;
+		const result = await response([{ content: example.slice(0, splitAt) }, { content: example.slice(splitAt) }]);
+
+		expect(result.stopReason).not.toBe("error");
+		expect(tools(result)).toEqual([]);
+		expect(text(result)).toBe(example);
+	});
 });

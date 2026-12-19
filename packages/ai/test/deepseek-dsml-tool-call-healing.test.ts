@@ -432,4 +432,34 @@ describe("DeepSeek DSML tool-call healing", () => {
 		expect(calls[0].incomplete).toBe(true);
 		expect(calls[0].name).toBe("bash");
 	});
+
+	it("keeps a complete fenced wrapper example as prose instead of recovering a call", () => {
+		const healer = new DsmlToolCallHealer();
+		const example =
+			"Example:\n```xml\n" +
+			"<｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">src/index.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>" +
+			"\n```\nDone.";
+		let clean = "";
+		for (let offset = 0; offset < example.length; offset += 5) {
+			clean += healer.feed(example.slice(offset, offset + 5));
+		}
+		clean += healer.flushPending();
+
+		expect(healer.drainCompleted()).toEqual([]);
+		expect(clean).toBe(example);
+	});
+
+	it("keeps a complete inline code-span wrapper example as prose", () => {
+		const healer = new DsmlToolCallHealer();
+		const example =
+			"Example: `<｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">a.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>` done.";
+		const clean = healer.feed(example) + healer.flushPending();
+
+		expect(healer.drainCompleted()).toEqual([]);
+		expect(clean).toBe(example);
+	});
 });

@@ -401,6 +401,52 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		]);
 	});
 
+	it("marks calls ambiguous instead of merging when a tool-call id is reused at a distinct index", async () => {
+		const result = await response([
+			{
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_dup",
+						type: "function",
+						function: { name: "job", arguments: '{"_i":"First","action":"poll","id":"bg_1"}' },
+					},
+				],
+			},
+			{
+				tool_calls: [
+					{
+						index: 1,
+						id: "call_other",
+						type: "function",
+						function: { name: "subagent", arguments: '{"_i":"Other","action":"run","ids":["a1"]}' },
+					},
+				],
+			},
+			{
+				tool_calls: [
+					{
+						index: 2,
+						id: "call_dup",
+						type: "function",
+						function: { name: "job", arguments: '{"_i":"Second","action":"poll","id":"bg_2"}' },
+					},
+				],
+			},
+		]);
+
+		const resultCalls = calls(result);
+		expect(resultCalls).toHaveLength(3);
+		const duplicated = resultCalls.filter(call => call.id === "call_dup");
+		expect(duplicated).toHaveLength(2);
+		expect(duplicated.map(call => call.arguments.id)).toEqual(["bg_1", "bg_2"]);
+		for (const call of duplicated) {
+			expect(call.incompleteArguments).toBe(true);
+			expect(call.incompleteArgumentsReason).toBe("ambiguous");
+		}
+		expect(resultCalls.find(call => call.id === "call_other")?.incompleteArguments).toBeFalsy();
+	});
+
 	it("recovers a streaming split whose first delta names the call _i and a later delta carries the real name", async () => {
 		const result = await response([
 			{ tool_calls: [{ index: 0, id: "call_split", function: { name: "_i", arguments: "" } }] },

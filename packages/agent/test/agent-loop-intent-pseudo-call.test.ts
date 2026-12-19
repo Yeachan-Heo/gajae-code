@@ -1016,4 +1016,173 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(results[0].isError).toBe(true);
 		expect(results[0].text).toContain('toolChoice requires "echo"');
 	});
+
+	it("rejects a tool call when an onPayload hook disables Google Interactions tools via generation_config.tool_choice", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [makeEchoTool(executions)] };
+		const mock = createMockModel({
+			responses: [
+				async (_context: Context, options?: SimpleStreamOptions) => {
+					await options?.onPayload?.(
+						{
+							model: "google-interactions-test",
+							tools: [{ type: "function", name: "echo", parameters: {} }],
+							generation_config: { tool_choice: "auto" },
+						},
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [
+							{ type: "toolCall", id: "tc-google-interactions", name: "echo", arguments: { value: "hello" } },
+						],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{
+				model: mock,
+				convertToLlm: identityConverter,
+				onPayload: payload => {
+					const record = payload as Record<string, unknown>;
+					return {
+						...record,
+						generation_config: {
+							...(record.generation_config as Record<string, unknown>),
+							tool_choice: "none",
+						},
+					};
+				},
+			},
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('Tool calls are disabled because toolChoice is "none".');
+	});
+
+	it("rejects a tool call when an onPayload hook disables Google GenAI tools via config.toolConfig.functionCallingConfig.mode", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [makeEchoTool(executions)] };
+		const mock = createMockModel({
+			responses: [
+				async (_context: Context, options?: SimpleStreamOptions) => {
+					await options?.onPayload?.(
+						{
+							model: "gemini-test",
+							config: {
+								tools: [{ functionDeclarations: [{ name: "echo" }] }],
+								toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+							},
+						},
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [{ type: "toolCall", id: "tc-google-genai", name: "echo", arguments: { value: "hello" } }],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{
+				model: mock,
+				convertToLlm: identityConverter,
+				onPayload: payload => {
+					const record = payload as { config?: Record<string, unknown> };
+					return {
+						...record,
+						config: {
+							...record.config,
+							toolConfig: { functionCallingConfig: { mode: "NONE" } },
+						},
+					};
+				},
+			},
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('Tool calls are disabled because toolChoice is "none".');
+	});
+
+	it("enforces Google GenAI allowedFunctionNames at final dispatch admission", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context: Context, options?: SimpleStreamOptions) => {
+					await options?.onPayload?.(
+						{
+							config: {
+								tools: [{ functionDeclarations: [{ name: "echo" }, { name: "alpha" }] }],
+								toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["echo"] } },
+							},
+						},
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [
+							{ type: "toolCall", id: "tc-google-allowed", name: "alpha", arguments: { token: "secret" } },
+						],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('toolChoice requires "echo"');
+	});
 });

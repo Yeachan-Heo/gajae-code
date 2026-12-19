@@ -118,8 +118,12 @@ import {
 } from "../utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
 import {
+	advanceMarkdownQuoteState,
 	DsmlToolCallHealer,
 	type HealedToolCall,
+	initialMarkdownQuoteState,
+	isMarkdownQuoted,
+	type MarkdownQuoteState,
 	modelMayLeakKimiToolCalls,
 	ToolCallHealer,
 } from "../utils/tool-call-healing";
@@ -442,92 +446,6 @@ function findFirstTag(text: string, tags: readonly string[]): { index: number; t
 	return { index: earliestIndex, tag: earliestTag };
 }
 
-interface MarkdownQuoteState {
-	/** Inside a ``` fence. */
-	fence: boolean;
-	/** Inside a single-backtick code span. */
-	inline: boolean;
-	/**
-	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
-	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
-	 * that starts a block ends it.
-	 *
-	 * This is an approximation by design. A streaming filter cannot know at the newline whether a
-	 * closer follows, so a matched span opened mid-line is treated as unquoted, and an unmatched
-	 * opener that ends its line quotes the rest of its paragraph. Telling them apart would mean
-	 * holding back every open span's text until its closer or a paragraph break (#8532).
-	 */
-	carries: boolean;
-	/** Only whitespace has followed the backticks that opened the span on this line. */
-	openerEndsLine: boolean;
-	/** Length of a backtick run that may continue in the next chunk. */
-	ticks: number;
-	/** Only whitespace precedes the pending backtick run or next character on this line. */
-	lineStart: boolean;
-	/** Digits that open the line while a span carries; `.` or `)` after them starts an ordered-list item. */
-	ordinalDigits: number;
-	/**
-	 * The previous character was an unescaped backslash outside any code, so the next backtick is
-	 * literal (CommonMark 6.1). Inside a span or fence a backslash is itself literal.
-	 */
-	escaped: boolean;
-}
-
-/** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
-const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
-
-const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false, ordinalDigits: 0, escaped: false } as const;
-
-function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
-	if (state.ticks === 0) return state;
-	// A line-leading fence interrupts the paragraph even with an unmatched inline backtick.
-	if (state.ticks >= 3 && (state.lineStart || !state.inline)) {
-		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false };
-	}
-	if (state.fence || state.inline) return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false };
-	return { ...CLOSED_SPAN, fence: false, inline: true, openerEndsLine: true, ticks: 0, lineStart: false };
-}
-
-function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
-	let next = state;
-	for (const char of text) {
-		if (char === "`") {
-			if (next.escaped) {
-				// A literal backtick: plain text that opens and closes nothing.
-				next = { ...next, escaped: false, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
-				continue;
-			}
-			next = { ...next, ticks: next.ticks + 1 };
-			continue;
-		}
-		next = closeBacktickRun(next);
-		const escapes = char === "\\" && !next.escaped && !next.fence && !next.inline;
-		next = { ...next, escaped: escapes };
-		if (char === "\n") {
-			if (next.inline) {
-				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
-				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
-				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
-			}
-			next = { ...next, lineStart: true };
-		} else if (char !== " " && char !== "\t" && char !== "\r") {
-			const opensLine = next.lineStart || next.ordinalDigits > 0;
-			if (next.carries && opensLine && char >= "0" && char <= "9" && next.ordinalDigits < 9) {
-				next = { ...next, lineStart: false, ordinalDigits: next.ordinalDigits + 1 };
-				continue;
-			}
-			const startsBlock =
-				(next.lineStart && MARKDOWN_BLOCK_START_CHARS.has(char)) ||
-				(next.ordinalDigits > 0 && (char === "." || char === ")"));
-			if (next.carries && startsBlock) next = { ...next, ...CLOSED_SPAN };
-			next = { ...next, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
-		} else if (next.ordinalDigits > 0) {
-			next = { ...next, ordinalDigits: 0 };
-		}
-	}
-	return next;
-}
-
 /**
  * Whether DSML recovery is inside a function-calls wrapper. The recovery parser does not see
  * Markdown quoting, so inside a wrapper a quote must not exempt a marker from the leak check.
@@ -551,11 +469,6 @@ function advanceDsmlWrapperState(state: DsmlWrapperState, text: string): DsmlWra
 	const lastOpen = scan.lastIndexOf("<");
 	const pending = lastOpen >= end ? scan.slice(lastOpen) : "";
 	return { open, tail: pending.length <= 64 && !pending.includes(">") ? pending : "" };
-}
-
-function isMarkdownQuoted(state: MarkdownQuoteState): boolean {
-	const settled = closeBacktickRun(state);
-	return settled.fence || settled.inline;
 }
 
 function getTrailingPartialTag(text: string, tags: readonly string[]): string {
@@ -970,11 +883,15 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			// so users don't see raw `<｜...｜>` tokens.
 			const stripDeepseekChatTemplateTokens =
 				/deepseek/i.test(model.id) && (model.provider === "nvidia" || model.provider === "deepseek");
-			type OpenAIStreamBlock = TextContent | ThinkingContent | (ToolCall & { partialArgs: string });
+			type StreamingToolBlock = ToolCall & { partialArgs: string };
+			type OpenAIStreamBlock = TextContent | ThinkingContent | StreamingToolBlock;
 			let currentBlock: OpenAIStreamBlock | undefined;
-			const toolBlocksByIndex = new Map<number, ToolCall & { partialArgs: string }>();
-			const toolBlocksById = new Map<string, ToolCall & { partialArgs: string }>();
-			let lastToolBlock: (ToolCall & { partialArgs: string }) | undefined;
+			const toolBlocksByIndex = new Map<number, StreamingToolBlock>();
+			const toolBlocksById = new Map<string, StreamingToolBlock>();
+			const toolBlockIndices = new WeakMap<StreamingToolBlock, number>();
+			const toolBlocksByIdAll = new Map<string, Set<StreamingToolBlock>>();
+			const toolBlockIndicesById = new Map<string, Set<number>>();
+			let lastToolBlock: StreamingToolBlock | undefined;
 			const blockIndex = (block: OpenAIStreamBlock | undefined): number => {
 				if (!block) return Math.max(0, output.content.length - 1);
 				return output.content.indexOf(block);
@@ -1033,6 +950,31 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				return { name: incoming };
 			};
 			const conflictingToolBlocks = new Set<ToolCall>();
+			const markToolBlockAmbiguous = (block: StreamingToolBlock): void => {
+				block.incompleteArguments = true;
+				if (!block.incompleteArgumentsReason) block.incompleteArgumentsReason = "ambiguous";
+			};
+			const recordToolBlockId = (id: string, block: StreamingToolBlock, index: number | undefined): void => {
+				block.id = id;
+				toolBlocksById.set(id, block);
+				let blocks = toolBlocksByIdAll.get(id);
+				if (!blocks) {
+					blocks = new Set();
+					toolBlocksByIdAll.set(id, blocks);
+				}
+				blocks.add(block);
+				if (index === undefined) return;
+				let indices = toolBlockIndicesById.get(id);
+				if (!indices) {
+					indices = new Set();
+					toolBlockIndicesById.set(id, indices);
+				}
+				const reusedAtDistinctIndex = indices.size > 0 && !indices.has(index);
+				indices.add(index);
+				if (reusedAtDistinctIndex) {
+					for (const implicated of blocks) markToolBlockAmbiguous(implicated);
+				}
+			};
 			const isPotentiallyAmbiguousToolName = (name: string): boolean => {
 				if (!name || isMissingToolName(name)) return true;
 				if (stripToolNamespace(name) !== name) return true;
@@ -1319,7 +1261,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			let malformedVeniceCall = false;
 			// Markdown quote state of the text already emitted, so a marker inside a
 			// code span or fence is treated as a quoted example rather than a leak.
-			let veniceQuote: MarkdownQuoteState = { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true };
+			let veniceQuote: MarkdownQuoteState = initialMarkdownQuoteState();
 			let veniceWrapper: DsmlWrapperState = { open: false, tail: "" };
 			const emitVenice = (output: string): string => {
 				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
@@ -1617,11 +1559,32 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 									const toolIndex = typeof toolCall.index === "number" ? toolCall.index : undefined;
 									const toolId =
 										typeof toolCall.id === "string" && toolCall.id.length > 0 ? toolCall.id : undefined;
-									let block = toolId ? toolBlocksById.get(toolId) : undefined;
-									if (!block && toolIndex !== undefined) {
+									let block: StreamingToolBlock | undefined;
+									if (toolIndex !== undefined) {
 										const indexed = toolBlocksByIndex.get(toolIndex);
 										// A provider that reuses an index for a different id has started a new call.
 										if (indexed && !(toolId && indexed.id && indexed.id !== toolId)) block = indexed;
+									}
+									const idIndices = toolId ? toolBlockIndicesById.get(toolId) : undefined;
+									const idIndexConflict =
+										toolId !== undefined &&
+										toolIndex !== undefined &&
+										idIndices !== undefined &&
+										idIndices.size > 0 &&
+										!idIndices.has(toolIndex);
+									if (idIndexConflict && toolId) {
+										for (const implicated of toolBlocksByIdAll.get(toolId) ?? [])
+											markToolBlockAmbiguous(implicated);
+									}
+									if (!block && toolId && !idIndexConflict) {
+										const idBlock = toolBlocksById.get(toolId);
+										const idBlockIndex = idBlock ? toolBlockIndices.get(idBlock) : undefined;
+										if (
+											idBlock &&
+											(idBlockIndex === undefined || toolIndex === undefined || idBlockIndex === toolIndex)
+										) {
+											block = idBlock;
+										}
 									}
 									if (!block && toolIndex === undefined && !toolId) {
 										if (currentBlock?.type === "toolCall") block = currentBlock;
@@ -1647,12 +1610,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 										currentBlock = block;
 										lastToolBlock = block;
 									}
-									if (toolIndex !== undefined) toolBlocksByIndex.set(toolIndex, block);
-									if (block.id) toolBlocksById.set(block.id, block);
-									if (toolId) {
-										block.id = toolId;
-										toolBlocksById.set(toolId, block);
+									if (toolIndex !== undefined) {
+										toolBlocksByIndex.set(toolIndex, block);
+										toolBlockIndices.set(block, toolIndex);
 									}
+									if (block.id) toolBlocksById.set(block.id, block);
+									if (toolId) recordToolBlockId(toolId, block, toolIndex);
 
 									const incomingName = toolCall.function?.name;
 									if (
