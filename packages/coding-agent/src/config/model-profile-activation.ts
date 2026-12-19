@@ -37,6 +37,8 @@ import {
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
 	readDurableModelProfileRoleWritesFromRaw,
+	readSettingsConfigFingerprint,
+	readSettingsDurableWriteEpoch,
 } from "./model-profile-ownership";
 import {
 	createRegistrySelectorIndex,
@@ -320,6 +322,8 @@ export interface MaterializationRoleBaseline {
 	readonly modelRoles: Readonly<Record<string, ModelSelectorValue>>;
 	readonly agentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
 	readonly roleWrites?: Readonly<Record<string, number>>;
+	readonly configFingerprint?: string;
+	readonly configWriteEpoch?: number;
 }
 
 export interface MaterializeModelProfileAssignmentOptions {
@@ -517,6 +521,8 @@ function mergeProfileOwnedMaterializedRoles(
 	stagingBaseline: Readonly<Record<string, ModelSelectorValue>>,
 	stagingRoleWrites: Readonly<Record<string, number>>,
 	currentRoleWrites: Readonly<Record<string, number>>,
+	activationRoleWrites: Readonly<Record<string, number>> | undefined,
+	untrackedDurableWrite: boolean,
 	ownedRoles: Readonly<Record<string, ModelSelectorValue>>,
 	concretizeRoles: Set<string>,
 ): Record<string, ModelSelectorValue> {
@@ -528,6 +534,17 @@ function mergeProfileOwnedMaterializedRoles(
 		const writeKey = modelProfileRoleWriteKey(settingsPath, role);
 		// Equal-valued explicit selections must also win over a stale profile overlay.
 		if ((stagingRoleWrites[writeKey] ?? 0) !== (currentRoleWrites[writeKey] ?? 0)) continue;
+		// Preserve a durable role edit made after this profile activation even though
+		// the selection baseline was captured after that edit.
+		if (
+			activationRoleWrites !== undefined &&
+			(activationRoleWrites[writeKey] ?? 0) !== (currentRoleWrites[writeKey] ?? 0)
+		)
+			continue;
+		// A same-value write by an older client leaves our generation marker
+		// unchanged, so a changed config file with an unchanged marker conservatively
+		// preserves roles that already had a durable value at staging.
+		if (untrackedDurableWrite && Object.hasOwn(stagingBaseline, role)) continue;
 		merged[role] = value;
 		concretizeRoles.add(role);
 	}
@@ -559,6 +576,15 @@ function materializationRoleBases(
 		? readDurableModelProfileRoleWritesFromRaw(current)
 		: readDurableModelProfileRoleWrites(options.settings.getGlobal("modelProfile.roleWrites"));
 	const baselineRoleWrites = durableBaseline?.roleWrites ?? currentRoleWrites;
+	const activationRoleWrites = options.session.getProfileInstalledOverrideState?.().activationRoleWrites;
+	const currentConfigFingerprint = readSettingsConfigFingerprint(options.settings);
+	const currentConfigWriteEpoch = readSettingsDurableWriteEpoch(options.settings);
+	const untrackedDurableWrite =
+		durableBaseline?.configFingerprint !== undefined &&
+		currentConfigFingerprint !== durableBaseline.configFingerprint &&
+		(durableBaseline.configWriteEpoch === undefined ||
+			currentConfigWriteEpoch === durableBaseline.configWriteEpoch) &&
+		util.isDeepStrictEqual(baselineRoleWrites, currentRoleWrites);
 	const owned = profileOwnedRuntimeRoles(options);
 	const concretizeModelRoles = new Set<string>();
 	const concretizeAgentModelOverrides = new Set<string>();
@@ -568,6 +594,8 @@ function materializationRoleBases(
 		baselineModelRoles,
 		baselineRoleWrites,
 		currentRoleWrites,
+		activationRoleWrites,
+		untrackedDurableWrite,
 		owned.modelRoles,
 		concretizeModelRoles,
 	);
@@ -577,6 +605,8 @@ function materializationRoleBases(
 		baselineAgentModelOverrides,
 		baselineRoleWrites,
 		currentRoleWrites,
+		activationRoleWrites,
+		untrackedDurableWrite,
 		owned.agentModelOverrides,
 		concretizeAgentModelOverrides,
 	);
@@ -747,6 +777,8 @@ async function commitMaterializedProfileAssignments(
 		modelRoles: asRoleRecord(options.settings.getGlobal("modelRoles")),
 		agentModelOverrides: asRoleRecord(options.settings.getGlobal("task.agentModelOverrides")),
 		roleWrites: readDurableModelProfileRoleWrites(options.settings.getGlobal("modelProfile.roleWrites")),
+		configFingerprint: readSettingsConfigFingerprint(options.settings),
+		configWriteEpoch: readSettingsDurableWriteEpoch(options.settings),
 	};
 	const profileName = resolveMaterializationProfile(options, true)!;
 	const previousChain = options.session.getConfiguredModelChainState?.("default");

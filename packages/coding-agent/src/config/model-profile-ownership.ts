@@ -1,3 +1,4 @@
+import * as fsSync from "node:fs";
 import * as util from "node:util";
 import { resolveModelProfileName } from "./model-profile-contract";
 import type { SettingsAtomicPatch } from "./settings";
@@ -34,6 +35,7 @@ export interface DurableModelProfileOwnershipStore extends ModelProfileOwnership
 
 export const MODEL_PROFILE_OWNERSHIP_ENTRY = "model_profile_ownership";
 export const MODEL_PROFILE_ROLE_WRITES_SETTING_PATH = "modelProfile.roleWrites" as const;
+export const MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS = 256;
 
 export type ModelProfileRoleWriteSettingsPath = "modelRoles" | "task.agentModelOverrides";
 
@@ -150,11 +152,41 @@ export function buildDurableModelProfileRoleWritePatch(
 		changed = true;
 	}
 	if (!changed) return undefined;
+	if (Object.keys(generations).length > MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS) {
+		throw new RangeError(
+			`Model-profile role-write ledger exceeds ${MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS} roles; refusing to record another role write.`,
+		);
+	}
 	return {
 		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 		op: "set",
 		value: { schemaVersion: 1, generations } satisfies DurableModelProfileRoleWrites,
 	};
+}
+
+/** Process-independent evidence that the durable config file changed since a snapshot. */
+export function readDurableModelProfileConfigFingerprint(configPath: string | null | undefined): string | undefined {
+	if (!configPath) return undefined;
+	try {
+		const stat = fsSync.statSync(configPath, { bigint: true });
+		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT") return "absent";
+		return `error:${code ?? "unknown"}`;
+	}
+}
+
+export function readSettingsConfigFingerprint(settings: unknown): string | undefined {
+	const getter = (settings as { getGlobalConfigPath?: () => string | null } | undefined)?.getGlobalConfigPath;
+	if (typeof getter !== "function") return undefined;
+	return readDurableModelProfileConfigFingerprint(getter.call(settings));
+}
+
+export function readSettingsDurableWriteEpoch(settings: unknown): number | undefined {
+	const getter = (settings as { getDurableWriteEpoch?: () => number } | undefined)?.getDurableWriteEpoch;
+	if (typeof getter !== "function") return undefined;
+	return getter.call(settings);
 }
 
 /**

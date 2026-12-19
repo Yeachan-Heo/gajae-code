@@ -648,8 +648,11 @@ async function applyStartupModelProfilesWithPolicy(
 	// deferred `--model <pattern>` path resolved inside createAgentSession.
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
+	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
 	const defaultProfileProjectSourced =
-		defaultProfile !== undefined && defaultProfile !== args.settings.getGlobal("modelProfile.default");
+		defaultProfile !== undefined &&
+		defaultProfileResolution.origin === "project" &&
+		defaultProfileResolution.layers.includes("project");
 	const preferCachedProfiles =
 		(args.preferCachedModels === true && args.parsedArgs.mpreset !== undefined) ||
 		(args.preferCachedDefaultProfile === true && defaultProfile !== undefined);

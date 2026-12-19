@@ -305,6 +305,8 @@ import {
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
 	readDurableModelProfileRoleWritesFromRaw,
+	readSettingsConfigFingerprint,
+	readSettingsDurableWriteEpoch,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import {
@@ -3377,6 +3379,7 @@ export interface AgentSessionProfileInstalledOverrideState {
 	configuredDefaultChain?: readonly string[];
 	preProfileModel: Model | undefined;
 	projectSourcedActivation?: boolean;
+	activationRoleWrites?: Readonly<Record<string, number>>;
 }
 
 export interface PreparedProfileModelSelection {
@@ -3731,6 +3734,7 @@ export class AgentSession {
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
+	#activeProfileActivationRoleWrites: Record<string, number> = {};
 	#activeProfileManualModelRoles = new Set<string>();
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
@@ -26201,6 +26205,9 @@ export class AgentSession {
 		if (name !== this.#activeModelProfile) {
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
+			this.#activeProfileActivationRoleWrites = {};
+		} else if (!activatedByThisProcess) {
+			this.#activeProfileActivationRoleWrites = {};
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
@@ -27020,12 +27027,18 @@ export class AgentSession {
 	/** Effective defaults supplied by a project/user-local layer stay session-scoped. */
 	#isProjectSourcedModelProfileDefault(
 		profileName: string | undefined,
-		settings: Pick<Settings, "get" | "getGlobal"> = this.settings,
+		settings: Pick<Settings, "get" | "getGlobal"> & Partial<Pick<Settings, "getResolutionSnapshot">> = this.settings,
 	): boolean {
 		if (profileName === undefined) return false;
 		const effectiveDefault = settings.get("modelProfile.default");
 		if (effectiveDefault === undefined || !this.#modelProfileNamesMatch(effectiveDefault, profileName)) return false;
+		const resolution = settings.getResolutionSnapshot?.()["modelProfile.default"];
+		if (resolution) return resolution.origin === "project" && resolution.layers.includes("project");
 		return !this.#modelProfileNamesMatch(settings.getGlobal("modelProfile.default"), profileName);
+	}
+
+	#isProjectSourcedActivationBlockingDurableClear(): boolean {
+		return this.#activatedModelProfileProjectSourced && this.getMaterializableModelProfile() === undefined;
 	}
 
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
@@ -27074,6 +27087,7 @@ export class AgentSession {
 			this.#activeProfileInstalledRoleValues.clear();
 			this.#activeProfileInstalledAgentOverrideValues.clear();
 			this.#activeProfileConfiguredAgentModelOverrides.clear();
+			this.#activeProfileActivationRoleWrites = {};
 		}
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
 			this.#modelRegistry.reapplyConfiguredModelBindings(this.settings);
@@ -27158,6 +27172,9 @@ export class AgentSession {
 		}
 		this.#activeProfileManualModelRoles = new Set(manual?.modelRoles ?? []);
 		this.#activeProfileManualAgentModelOverrides = new Set(manual?.agentModelOverrides ?? []);
+		this.#activeProfileActivationRoleWrites = readDurableModelProfileRoleWrites(
+			this.settings.getGlobal("modelProfile.roleWrites"),
+		);
 		const activeDefaultChain = this.getConfiguredModelChainState("default");
 		const effectiveDefaultChain =
 			configuredDefaultChain ??
@@ -27184,6 +27201,7 @@ export class AgentSession {
 				: undefined,
 			preProfileModel: this.#preProfileModel,
 			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
+			activationRoleWrites: { ...this.#activeProfileActivationRoleWrites },
 		};
 	}
 
@@ -27201,6 +27219,7 @@ export class AgentSession {
 		this.#preProfileModel = state.preProfileModel;
 		this.#activatedModelProfileProjectSourced =
 			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
+		this.#activeProfileActivationRoleWrites = state.activationRoleWrites ? { ...state.activationRoleWrites } : {};
 	}
 
 	/** Drop the recorded profile-installed override keys after materialization. */
@@ -27213,6 +27232,7 @@ export class AgentSession {
 		this.#activeProfileManualAgentModelOverrides.clear();
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileActivationRoleWrites = {};
 	}
 
 	/** Current profile-installed override keys, for deriving the activation base. */
@@ -27280,6 +27300,8 @@ export class AgentSession {
 			modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
 			agentModelOverrides: structuredClone(this.settings.getGlobal("task.agentModelOverrides") ?? {}),
 			roleWrites: readDurableModelProfileRoleWrites(this.settings.getGlobal("modelProfile.roleWrites")),
+			configFingerprint: readSettingsConfigFingerprint(this.settings),
+			configWriteEpoch: readSettingsDurableWriteEpoch(this.settings),
 		};
 	}
 
@@ -27821,7 +27843,7 @@ export class AgentSession {
 		};
 		options?.onMutationStarted?.();
 		let materialized = false;
-		if (observedAtRequest?.marker.kind === "profile") {
+		if (observedAtRequest?.marker.kind === "profile" && !this.#isProjectSourcedActivationBlockingDurableClear()) {
 			assertCurrent();
 			const level = resolveThinkingLevelForModel(
 				model,
@@ -28418,7 +28440,11 @@ export class AgentSession {
 							throw new Error("Default model selection was superseded before publication");
 					};
 					try {
-						if (observedAtRequest.marker.kind === "profile" || materialized) {
+						if (
+							materialized ||
+							(observedAtRequest.marker.kind === "profile" &&
+								!this.#isProjectSourcedActivationBlockingDurableClear())
+						) {
 							// Rebase materialized role maps on the transaction's durable values so a
 							// concurrent role-only write during session staging is not overwritten.
 							const extraPatches = materialized ? buildSelectionPatches : patches;
@@ -37562,6 +37588,7 @@ export class AgentSession {
 			const previousActiveProfileInstalledAgentOverrideValues = new Map(
 				this.#activeProfileInstalledAgentOverrideValues,
 			);
+			const previousActiveProfileActivationRoleWrites = { ...this.#activeProfileActivationRoleWrites };
 			const previousActiveProfileManualModelRoles = new Set(this.#activeProfileManualModelRoles);
 			const previousActiveProfileManualAgentModelOverrides = new Set(this.#activeProfileManualAgentModelOverrides);
 			const previousActiveProfileConfiguredAgentModelOverrides = new Set(
@@ -38218,6 +38245,7 @@ export class AgentSession {
 				this.#activeProfileInstalledAgentOverrideValues = new Map(
 					previousActiveProfileInstalledAgentOverrideValues,
 				);
+				this.#activeProfileActivationRoleWrites = { ...previousActiveProfileActivationRoleWrites };
 				this.#activeProfileManualModelRoles = new Set(previousActiveProfileManualModelRoles);
 				this.#activeProfileManualAgentModelOverrides = new Set(previousActiveProfileManualAgentModelOverrides);
 				this.#activeProfileConfiguredAgentModelOverrides = new Set(

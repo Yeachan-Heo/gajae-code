@@ -725,6 +725,69 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: fallbackSelector });
 	});
 
+	it("preserves a durable role edit made while a session preset is active before default selection", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		await f.settings.commitAtomicBatchWithCurrent(current => {
+			const task = current.task as Record<string, unknown> | undefined;
+			const overrides = {
+				...(task?.agentModelOverrides as Record<string, unknown> | undefined),
+				executor: selectedSelector,
+			};
+			return [{ path: "task.agentModelOverrides", op: "set", value: overrides }];
+		});
+		expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(selectedSelector);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
+		expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
+	});
+
+	it("preserves a role reasserted by a base-version client during default selection", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+		const configPath = path.join(f.agentDir, "config.yml");
+		const configText = await Bun.file(configPath).text();
+		const stageEntered = Promise.withResolvers<void>();
+		const releaseStage = Promise.withResolvers<void>();
+		const originalStage = f.manager.stageDefaultModelSelection.bind(f.manager);
+		vi.spyOn(f.manager, "stageDefaultModelSelection").mockImplementation(async (...args) => {
+			stageEntered.resolve();
+			await releaseStage.promise;
+			return originalStage(...args);
+		});
+
+		const selection = f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+		await stageEntered.promise;
+		// A base-version CLI rewrites the same durable role value without knowing the generation marker.
+		const legacyWritable = `${configPath}.legacy-write`;
+		await Bun.write(legacyWritable, configText);
+		await fs.rename(legacyWritable, configPath);
+		releaseStage.resolve();
+		await selection;
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+	});
+
 	it("keeps a concurrent role-only update committed while default selection is staging", async () => {
 		const f = await fixture();
 		await activatePreset(f);
@@ -974,6 +1037,48 @@ describe("#7824 configuration reload that changes the active profile in a root T
 			}
 		});
 	}
+
+	it("preserves equal-valued project default provenance across configuration reload before default selection", async () => {
+		const f = await fixture({
+			durableDefaultProfile: profileName,
+			projectSettings: { modelProfile: { default: profileName } },
+		});
+		await applyStartupModelProfiles({
+			session: f.session,
+			settings: f.settings,
+			modelRegistry: f.registry,
+			parsedArgs: {},
+			preferCachedDefaultProfile: true,
+		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		const configPath = path.join(f.agentDir, "config.yml");
+		const config = Bun.YAML.parse(await Bun.file(configPath).text()) as Record<string, unknown>;
+		config.modelProfile = {
+			...(config.modelProfile as Record<string, unknown> | undefined),
+			default: staleProfileName,
+		};
+		await Bun.write(configPath, JSON.stringify(config));
+		const candidate = await reloadCandidate(f, 1);
+		await expect(f.session.reloadConfiguration(candidate, new AbortController().signal)).resolves.toMatchObject({
+			applied: true,
+			modelsChanged: true,
+		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.settings.getGlobal("modelProfile.default")).toBe(staleProfileName);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelProfile.default")).toBe(staleProfileName);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+	});
 
 	it("preserves explicit activation provenance across configuration reload when a project default names the same profile", async () => {
 		const f = await fixture({

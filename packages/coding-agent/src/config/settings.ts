@@ -862,6 +862,8 @@ export class Settings implements NotificationSettingsReader {
 	#changeListeners = new Set<(path: SettingPath) => void>();
 	#tentativePublicationDepth = 0;
 	#pendingSaveSlot?: PendingSaveSlot;
+	/** In-process count of durable config writes, used to exclude our own saves from external-write detection. */
+	#durableWriteEpoch = 0;
 
 	/** Legacy fallback migration warnings emitted once per settings instance. */
 	#legacyFallbackMigrationWarnings = 0;
@@ -1203,6 +1205,11 @@ export class Settings implements NotificationSettingsReader {
 	/** The resolved global config.yml path, or null for in-memory settings. */
 	getGlobalConfigPath(): string | null {
 		return this.#configPath;
+	}
+
+	/** Monotonic count of durable config writes completed by this Settings instance. */
+	getDurableWriteEpoch(): number {
+		return this.#durableWriteEpoch;
 	}
 
 	/**
@@ -1845,6 +1852,7 @@ export class Settings implements NotificationSettingsReader {
 		const failureRefresh = this.#reserveAtomicFailureRefresh(commit);
 		try {
 			const receipt = await commit;
+			this.#durableWriteEpoch++;
 			await failureRefresh;
 			const publication = this.#applyDurableBatch(revisions);
 			if (publication.supersededByOverlap) await this.#refreshAfterSupersededPublication();
@@ -1945,6 +1953,7 @@ export class Settings implements NotificationSettingsReader {
 		const failureRefresh = this.#reserveAtomicFailureRefresh(commit);
 		try {
 			const receipt = await commit;
+			this.#durableWriteEpoch++;
 			await failureRefresh;
 			const publication = this.#applyDurableBatch(revisions);
 			if (publication.supersededByOverlap) await this.#refreshAfterSupersededPublication();
@@ -6786,7 +6795,8 @@ export class Settings implements NotificationSettingsReader {
 					},
 					shouldWrite: result => result.shouldWrite,
 					mutationPaths: () => captured.map(settingsPatchKey),
-					committed: current => {
+					committed: (current, result) => {
+						if (result.shouldWrite) this.#durableWriteEpoch++;
 						for (const patch of captured) {
 							const key = settingsPatchStorageKey(patch);
 							if (this.#modified.get(key)?.generation === patch.generation) this.#modified.delete(key);
