@@ -580,6 +580,73 @@ function advertisedDiscoveryInput(item: Record<string, unknown>): Model<Api>["in
 	return advertised.includes("image") ? ["text", "image"] : ["text"];
 }
 
+/**
+ * Boolean reasoning capability a models-list row advertises at the top level
+ * (`supports_reasoning`) or under `capabilities.supports_reasoning`. Returns
+ * undefined when omitted so the caller can fall back to reference metadata.
+ */
+function advertisedDiscoveryReasoning(item: Record<string, unknown>): boolean | undefined {
+	if (typeof item.supports_reasoning === "boolean") return item.supports_reasoning;
+	if (isRecord(item.capabilities) && typeof item.capabilities.supports_reasoning === "boolean") {
+		return item.capabilities.supports_reasoning;
+	}
+	return undefined;
+}
+
+function parseNonNegativeDiscoveryRate(value: unknown): number | undefined {
+	let numeric: number;
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!/^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(trimmed)) return undefined;
+		numeric = Number(trimmed);
+	} else if (typeof value === "number") {
+		numeric = value;
+	} else {
+		return undefined;
+	}
+	return Number.isFinite(numeric) && numeric >= 0 ? numeric : undefined;
+}
+
+function scalePerTokenRateToPerMillion(perToken: number): number | undefined {
+	if (perToken === 0) return 0;
+	const scaled = Number((perToken * 1_000_000).toPrecision(12));
+	return Number.isFinite(scaled) && scaled >= 0 ? scaled : undefined;
+}
+
+/**
+ * OpenRouter-style per-token USD pricing on a models-list row
+ * (`pricing.prompt`, `pricing.completion`, optional `pricing.input_cache_read`
+ * and `pricing.input_cache_write`), scaled to USD per 1M tokens. Payloads that
+ * declare an explicit `unit` or a non-USD `currency` are ignored so
+ * provider-specific rate schemas are not misinterpreted.
+ */
+function advertisedDiscoveryCost(item: Record<string, unknown>): Model<Api>["cost"] | undefined {
+	const pricing = item.pricing;
+	if (!isRecord(pricing)) return undefined;
+	if (pricing.unit !== undefined) return undefined;
+	if (pricing.currency !== undefined && pricing.currency !== "USD") return undefined;
+	const prompt = parseNonNegativeDiscoveryRate(pricing.prompt);
+	const completion = parseNonNegativeDiscoveryRate(pricing.completion);
+	if (prompt === undefined || completion === undefined) return undefined;
+	const cacheReadRaw =
+		pricing.input_cache_read === undefined || pricing.input_cache_read === null
+			? 0
+			: parseNonNegativeDiscoveryRate(pricing.input_cache_read);
+	const cacheWriteRaw =
+		pricing.input_cache_write === undefined || pricing.input_cache_write === null
+			? 0
+			: parseNonNegativeDiscoveryRate(pricing.input_cache_write);
+	if (cacheReadRaw === undefined || cacheWriteRaw === undefined) return undefined;
+	const input = scalePerTokenRateToPerMillion(prompt);
+	const output = scalePerTokenRateToPerMillion(completion);
+	const cacheRead = scalePerTokenRateToPerMillion(cacheReadRaw);
+	const cacheWrite = scalePerTokenRateToPerMillion(cacheWriteRaw);
+	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
+		return undefined;
+	}
+	return { input, output, cacheRead, cacheWrite };
+}
+
 function impactRelayCapabilities(item: Record<string, unknown>): string[] {
 	if (!Array.isArray(item.capabilities)) return [];
 	return item.capabilities
@@ -1493,6 +1560,8 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 	return providerConfig.discovery.catalogFormat === "impact-relay" || isImpactRelayEndpoint(providerConfig.baseUrl);
 }
 
+const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v1";
+
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
  * identity: non-secret credential evidence, normalized endpoint, effective
@@ -1520,6 +1589,16 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		return undefined;
 	}
 	if (Object.keys(providerConfig.headers ?? {}).some(isSensitiveDiscoveryHeader)) return undefined;
+	// Generic models-list parsers (advertised pricing and supports_reasoning)
+	// run on wire rows only, and a cached Model cannot be re-derived, so version
+	// the parser policy to invalidate base-version caches on upgrade.
+	const usesModelsListMetadata =
+		providerConfig.discovery.type === "openai-models-list" ||
+		providerConfig.discovery.type === "lm-studio" ||
+		providerConfig.discovery.type === "omlx" ||
+		providerConfig.discovery.type === "rapid-mlx" ||
+		providerConfig.discovery.type === "vllm" ||
+		providerConfig.discovery.type === "sglang";
 	const context = JSON.stringify({
 		authEvidence,
 		endpoint,
@@ -1528,6 +1607,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		api: providerConfig.api,
 		apiByModelPrefix: sortEntries(providerConfig.discovery.apiByModelPrefix),
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
+		...(usesModelsListMetadata ? { metadataParserPolicy: MODELS_LIST_METADATA_PARSER_VERSION } : {}),
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
@@ -7273,7 +7353,8 @@ export class ModelRegistry {
 				kunavo && api === "openai-completions" && /^gpt-\d/.test(id) && capabilities?.includes("thinking");
 			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
 			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
-			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
+			const advertisedReasoning = advertisedDiscoveryReasoning(item);
+			const cost = impactRelay ? impactRelayCost(item) : (advertisedDiscoveryCost(item) ?? referenceModel?.cost);
 			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
 			if (impactRelay && !cost) {
 				pricingRejectedRows++;
@@ -7290,7 +7371,10 @@ export class ModelRegistry {
 						? true
 						: advertisesReasoning
 							? true
-							: (capabilities?.includes("thinking") ?? referenceModel?.reasoning ?? false),
+							: (advertisedReasoning ??
+								capabilities?.includes("thinking") ??
+								referenceModel?.reasoning ??
+								false),
 				thinking: hasEndpointReasoning
 					? (endpointReasoningConfig!.thinking as ThinkingConfig)
 					: referenceModel?.thinking,
