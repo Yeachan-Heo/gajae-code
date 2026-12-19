@@ -371,8 +371,9 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
-		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
+	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && redacted.includes("\n")) {
+		redacted = redactMultilineQuotedCredentials(redacted, rules);
+		if (hasColon) redacted = redactFoldedHeaders(redacted, rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
@@ -572,6 +573,12 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
+function isMultilineQuoteValueBoundary(text: string, index: number): boolean {
+	const next = text[index];
+	if (next === undefined || /[\s,;)}:.\]]/.test(next)) return true;
+	return next === ">" || (next === "/" && text[index + 1] === ">");
+}
+
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
@@ -582,15 +589,22 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const start = pattern.lastIndex;
 			const quote = match[2];
 			let end = start;
+			let closed = false;
 			for (; end < text.length; end++) {
 				if (text[end] === "\\") {
 					end++;
 					continue;
 				}
-				if (text[end] === quote) break;
+				if (text[end] === quote) {
+					closed = true;
+					break;
+				}
 			}
 			const value = text.slice(start, end);
-			if (value.includes("\n")) {
+			// Only fold quoted credential continuations across lines when the closing
+			// delimiter sits on a value boundary; otherwise leave the assignment to the
+			// line-bounded rules so later diagnostics stay intact.
+			if (value.includes("\n") && closed && isMultilineQuoteValueBoundary(text, end + 1)) {
 				output +=
 					text.slice(copied, start) +
 					value
