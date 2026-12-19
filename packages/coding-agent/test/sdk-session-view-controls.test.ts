@@ -91,6 +91,7 @@ describe("SDK exact session view", () => {
 			rebuildSystemPrompt: names => rebuild(names),
 			onToolNamesChanged,
 		});
+		await created.workflowGateToolRestoration;
 		sessions.push(created);
 		return created;
 	}

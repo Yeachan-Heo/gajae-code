@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-19
+
+## [0.23.2] - 2026-12-19
+
+## [0.23.1] - 2026-12-19
+
+### Fixed
+
+- Bump tree-sitter-md to 0.5.4 to fix deep-nesting crash in Markdown files (port omp 9a272db26b)
+
+- The loader skips stale native addons that can remove a session owner sidecar without first marking it for removal.
+
 ## [0.23.0] - 2026-12-15
 
 ### Fixed

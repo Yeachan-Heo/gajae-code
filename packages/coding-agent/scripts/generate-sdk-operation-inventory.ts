@@ -150,6 +150,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal restored-or-live workflow guard for session rescope, not a user-facing SDK control seam",
 	"agent_session:refreshEffectiveActiveWorkflowSkillState":
 		"internal durable workflow identity refresh before session safety checks, not an independent public SDK operation",
+	"agent_session:publishRestartCleanupWarning":
+		"internal fresh-audit restart cleanup warning publication seam, not a user-facing SDK control seam",
 	"agent_session:replaceOwnedMcpManager":
 		"internal cwd-rebinding helper for owned MCP authority after move_session, not a user-facing SDK control seam",
 	"agent_session:replaceNamedCustomTools":

@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-19
+
+## [0.23.2] - 2026-12-19
+
+## [0.23.1] - 2026-12-19
+
+### Added
+
+- `AuthStorage.hasUsableAuth` accepts `baseUrl`. When the option is present, a stored credential counts only if the same row is usable and applies to that address, matching `hasAuth`.
+
+- Add MiniMax-M4[1m] to the Anthropic MiniMax model catalog with its documented 1M context window, output limit, pricing, and reasoning-effort options. Thinking is always on, so saved or explicit Off selections resolve to Low; omitted effort defaults to max, while forced tool choice and top_p are not sent because the route does not support them.
+
+### Fixed
+
+- First-time CLI sign-in for vLLM and SGLang now binds credentials to the local discovery address when no endpoint is configured.
+- Auth broker snapshots omit vLLM and SGLang keys bound to loopback origins (including `*.localhost`) or left unbound, reject broker writes for them, and clients reject legacy broker snapshots that expose them instead of reporting success without a retrievable credential.
+- Env-key migration for vLLM and SGLang skips unbound or loopback keys and binds remote keys to their configured non-loopback endpoint origin before upload.
+
+- Fixed the Venice DeepSeek leak detector treating a wrapperless DSML example as a malformed tool call when it sat inside an inline code span that crossed a line break. A code span now ends at its closing backticks or at a blank line, as in Markdown, rather than at every newline.
+
+- Devin and Antigravity ACP turns now finish with a clear error if the agent replies to `session/prompt` with `null`.
+
+- Deliver Codex tool-call argument deltas before tool finalization, preserving event order. Publishing response output commits the attempt: subsequent failures surface through the existing error path instead of silently replaying already-published deltas, which consumers cannot retract. Retries remain available before publication, and complete tool-call salvage is unchanged.
+- Suppress queued completion events when cancellation occurs during the final cooperative flush yield.
+
+- Codex provider event flushing and direct delta publication are now cooperative, yielding periodically and observing aborts so timers and other concurrent work make progress during long streaming responses (#8127)
+
+- Prevent CodeX WebSocket close crashes by wrapping socket.close() in try/catch (port omp 46a5c3a578)
+
+- Passive auth checks now accept a live config-override presence so an unset env-backed override no longer hides an applicable same-owner literal API key.
+
+- Structured `refusal` content parts in completed OpenAI Responses and Codex Responses streams now mark the response as a provider safety stop with the refusal text instead of returning the refusal as ordinary assistant text (#8204).
+
+- Venice DeepSeek: an escaped backtick (`` \` ``) at the end of a line no longer opens a code span, so a malformed DSML payload on the next line is still caught and retried instead of passing as quoted text (#8532).
+
 ## [0.23.0] - 2026-12-15
 
 ### Added

@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-19
+
+## [0.23.2] - 2026-12-19
+
+## [0.23.1] - 2026-12-19
+
+### Added
+
+- Added `getLocalRootsDir()` to resolve the per-user `local` directory through the existing agent state-directory rules.
+
+### Fixed
+
+- GJC now reads the values in a project `.env` as Bun does also where it has to read the file itself: in a compiled GJC, in a `gjc --tmux` pane on macOS, in a `gjc --tmux --worktree` pane, and for a variable that the shell exports blank. `\n` in double quotes is a line break, a quoted value can span several lines, and escapes in quotes are kept the same way. GJC's own reading left the first as a backslash and an `n`, and cut the second at the end of its first line. References such as `$NAME` can still differ, because GJC resolves some that Bun leaves empty or unexpanded, for example a reference in `.env.development` to a name that only `.env` sets. Your own `.env` files are read as before.
+- In a `gjc --tmux` pane on macOS and a `gjc --tmux --worktree` pane, a GJC installed from npm or run from source now also reads the project `.env.<mode>` files that Bun selects: those of `BUN_ENV`, and `.env.development` for a `NODE_ENV` other than `production` or `test`. It read only those named after `NODE_ENV`. The gjc that the supervisor in a pane starts now gets the `BUN_ENV` that the supervisor was started with, also on Linux, where a `BUN_ENV` from the project `.env` could make it select other files.
+- A project `.env` that declares `__proto__` no longer stops GJC at startup.
+
 ## [0.23.0] - 2026-12-15
 
 ### Removed
