@@ -2037,6 +2037,8 @@ export class AcpAgent implements AcpAgentHandlers {
 		this.#agentDir = typeof candidate?.agentDir === "string" ? candidate.agentDir : getAgentDir();
 		this.#router = new SessionRouter({
 			agentDir: this.#agentDir,
+			gateResponder: true,
+			executionApprovalResponder: true,
 			// Receive turns the attached host runs for another owner (a terminal-typed
 			// turn) while still counting as demand for a broker-launched host.
 			turnStream: true,
@@ -5308,7 +5310,6 @@ export class AcpAgent implements AcpAgentHandlers {
 				this.#brokerEndpoint = { connection: pending, url: discovery.url, token: discovery.token };
 				const client = await SdkClient.connect(discovery.url, discovery.token, {
 					...ACP_SESSION_RECONNECT,
-					capabilities: ["gate_responder_v1"],
 				});
 				const adapter = new AcpSdkAdapter({ client });
 				adapter.onReconnectFailed(() => {

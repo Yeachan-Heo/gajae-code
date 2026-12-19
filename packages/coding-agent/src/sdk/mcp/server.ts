@@ -136,7 +136,7 @@ function resultError(error: unknown): { ok: false; error: { code: string; messag
 			error: {
 				code: "broker_unavailable",
 				message: normalized.cleanupUnverified
-					? brokerLockRefusalApiMessage(normalized.refusalCode) + " Spawned broker cleanup was not verified."
+					? `${brokerLockRefusalApiMessage(normalized.refusalCode)} Spawned broker cleanup was not verified.`
 					: brokerLockRefusalApiMessage(normalized.refusalCode),
 			},
 		};
@@ -256,7 +256,7 @@ function textResult(
 /** Creates the model-facing MCP adapter with Router-owned live session authority. */
 export function createSdkMcpServer(options: SdkMcpServerOptions = {}) {
 	const agentDir = options.agentDir ?? getAgentDir();
-	const router = options.router ?? new SessionRouter({ agentDir, gateResponder: true });
+	const router = options.router ?? new SessionRouter({ agentDir });
 	const lifecycleService = options.lifecycleService ?? createBrokerSessionLifecycleService(agentDir);
 	let startPromise: Promise<void> | undefined;
 	let closePromise: Promise<void> | undefined;

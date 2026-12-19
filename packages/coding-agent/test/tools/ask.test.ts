@@ -2511,6 +2511,7 @@ describe("AskTool custom input", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async (gate: OpenGateInput) => {
 				const prompt = typeof gate.context?.prompt === "string" ? gate.context.prompt : "";
 				return prompt.includes("$100")
@@ -4332,6 +4333,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const emitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Execute with ultragoal"] })),
 		};
 		const remote = await new AskTool(
@@ -4781,6 +4783,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Timeline"] })),
 		};
 		await new AskTool(
@@ -4810,6 +4813,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const defaultGateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Budget"] })),
 		};
 		await new AskTool(
@@ -4837,6 +4841,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const ralplanGateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			onGateEmitted: (onGate: (gate: WorkflowGate) => void) => {
 				listener = onGate;
 				return stopObservation;
@@ -4927,6 +4932,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Keep current"] })),
 		};
 
@@ -5218,6 +5224,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["no"] })),
 		};
 		const select = vi.fn(async () => "yes");
@@ -5243,6 +5250,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(() => {
 				gateStarted.resolve();
 				return gateAnswer.promise;
@@ -5305,6 +5313,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Approve"] })),
 		};
 		const tool = new AskTool(
@@ -5316,26 +5325,27 @@ describe("AskTool deep-interview recorder persistence", () => {
 			} as Partial<ToolSession>),
 		);
 		try {
-			const result = await tool.execute(
-				"call-approval-preflight-route",
-				{
-					questions: [
-						{
-							id: "ralplan-approval",
-							question: "Approve the plan?",
-							options: [{ label: "Approve" }, { label: "Revise" }],
-							workflowGate: { stage: "ralplan", kind: "approval" },
-						},
-					],
-				},
-				undefined,
-				undefined,
-				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
-			);
+			await expect(
+				tool.execute(
+					"call-approval-preflight-route",
+					{
+						questions: [
+							{
+								id: "ralplan-approval",
+								question: "Approve the plan?",
+								options: [{ label: "Approve" }, { label: "Revise" }],
+								workflowGate: { stage: "ralplan", kind: "approval" },
+							},
+						],
+					},
+					undefined,
+					undefined,
+					{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+				),
+			).rejects.toThrow("Execution approval requires interactive UI or an authenticated human-approval responder");
 			expect(gateEmitter.emitGate).not.toHaveBeenCalled();
-			expect(protocol.awaitAnswer).toHaveBeenCalledTimes(1);
+			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
 			expect(capture).toHaveBeenCalledTimes(2);
-			expect(result.details?.selectedOptions).toEqual(["Revise"]);
 		} finally {
 			disposeProtocol?.();
 		}
@@ -5378,6 +5388,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["JWT"] })),
 		};
 		const interactive = {
@@ -5432,6 +5443,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Approve"] })),
 		};
 		const tool = new AskTool(
@@ -5488,6 +5500,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Budget"] })),
 		};
 		const tool = new AskTool(
@@ -5518,6 +5531,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["A"] })),
 		};
 		const tool = new AskTool(
@@ -5548,6 +5562,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Continue"] })),
 		};
 		const adapterContext = {
@@ -6057,6 +6072,7 @@ describe("AskTool Round-0 intent recovery", () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Looks right"] })),
 		};
 		const tool = new AskTool(
@@ -6257,6 +6273,14 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 			objective: "Choose the next workflow",
 			mode: "web",
 			slug: "asked-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
 		});
 		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
 		const questions = [
@@ -6560,5 +6584,78 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 				],
 			}).success,
 		).toBe(false);
+	});
+});
+
+describe("AskTool execution approval review regressions", () => {
+	it("rejects a headless execution approval when only a generic gate channel exists", async () => {
+		const sessionId = "ask-approval-no-human-channel";
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			emitGate: vi.fn(async () => ({ selected: ["Approve"] })),
+		};
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getSessionId: () => sessionId,
+				getWorkflowGateEmitter: () => gateEmitter,
+			} as Partial<ToolSession>),
+		);
+		await expect(
+			tool.execute(
+				"call-approval-no-human-channel",
+				{
+					questions: [
+						{
+							id: "ralplan-approval",
+							question: "Approve the plan?",
+							options: [{ label: "Approve" }, { label: "Revise" }],
+							workflowGate: { stage: "ralplan", kind: "approval" },
+						},
+					],
+				},
+				undefined,
+				undefined,
+				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+			),
+		).rejects.toThrow("Execution approval requires interactive UI or an authenticated human-approval responder");
+		expect(gateEmitter.emitGate).not.toHaveBeenCalled();
+	});
+
+	it("does not record a marked verdict-handoff choice before a conclusive verdict", async () => {
+		const sessionId = "ask-autoresearch-pre-verdict";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "pre-verdict-mission",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		await tool.execute(
+			"ask-pre-verdict",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toBeUndefined();
 	});
 });

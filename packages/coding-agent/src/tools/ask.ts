@@ -53,7 +53,7 @@ import {
 	assertDeepInterviewStructuredResponseWithinLimit,
 	MAX_USER_RESPONSE_LENGTH,
 } from "../gjc-runtime/deep-interview-state";
-import type { ExecutionApprovalPresentation } from "../gjc-runtime/state-runtime";
+import type { ExecutionApprovalAnswerProvenance, ExecutionApprovalPresentation } from "../gjc-runtime/state-runtime";
 import {
 	captureExecutionApprovalPresentation,
 	executionApprovalLineage,
@@ -1235,6 +1235,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		// Free-text Other input is not persisted as a synthetic "custom" choice:
 		// leaving the mission uncommitted requires an explicit supported target.
 		if (customInput !== undefined || selectedOptions.length !== 1) return;
+		const openedState = options.openedState;
+		if (!openedState?.missionExists || !openedState.conclusive) return;
 		const selectedOption = selectedOptions[0]!;
 		const chosen = q.options.find(option => option.label === selectedOption && option.handoff_choice !== undefined);
 		if (!chosen?.handoff_choice) return;
@@ -1244,7 +1246,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		if (!sessionId) {
 			throw new ToolError("autoresearch handoff choice requires a session id");
 		}
-		const expectedMissionId = options.openedState?.missionId;
+		const expectedMissionId = openedState.missionId;
 		if (!expectedMissionId) {
 			throw new ToolError("autoresearch handoff choice requires a bound mission generation");
 		}
@@ -1277,6 +1279,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		toolCallId: string,
 		executionGateId?: string,
 		executionPresentation?: ExecutionApprovalPresentation,
+		answerProvenance?: ExecutionApprovalAnswerProvenance,
 	): Promise<void> {
 		const deepInterviewExecution = q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution";
 		const ralplanApproval = q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval";
@@ -1302,6 +1305,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		if (!sessionId) throw new ToolAbortError("Deep Interview execution approval requires a session");
 		if (!executionPresentation)
 			throw new ToolAbortError("Execution approval publication could not be authenticated before consent");
+		if (answerProvenance !== "interactive-ui" && answerProvenance !== "sdk-human-approval")
+			throw new ToolAbortError("Execution approval requires authenticated human-origin answer provenance");
 		const approvalStage = ralplanApproval ? "ralplan" : "deep-interview";
 		const lineage = await executionApprovalLineage(this.session.cwd, sessionId, approvalStage);
 		const transcriptEvidence =
@@ -1321,6 +1326,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			transcriptPath: transcriptEvidence.transcriptPath,
 			transcriptSha256: transcriptEvidence.transcriptSha256,
 			approvalStage,
+			answerProvenance,
 			presentation: executionPresentation,
 		});
 		// Ralplan approval is consumed by the subsequent handoff, after the agent
@@ -1955,6 +1961,16 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			const isExecutionApprovalQuestion =
 				(q.workflowGate?.stage === "deep-interview" && q.workflowGate.kind === "execution") ||
 				(q.workflowGate?.stage === "ralplan" && q.workflowGate.kind === "approval");
+			if (isExecutionApprovalQuestion && !hasInteractiveUi) {
+				const currentSource = this.session.getAskAnswerSource?.();
+				const approvalGateAvailable =
+					gateEmitter?.hasExecutionApprovalAnswerChannel?.() === true &&
+					(!currentSource || isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), currentSource));
+				if (!approvalGateAvailable)
+					throw new ToolError(
+						"Execution approval requires interactive UI or an authenticated human-approval responder.",
+					);
+			}
 			const captureApprovalPresentation = async (): Promise<ExecutionApprovalPresentation | undefined> => {
 				if (!isExecutionApprovalQuestion) return undefined;
 				const sessionId = this.session.getSessionId?.();
@@ -2036,6 +2052,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					clarificationQuestion: decoded.clarificationQuestion,
 					executionGateId,
 					executionPresentation,
+					executionApprovalProvenance: isExecutionApprovalQuestion ? ("sdk-human-approval" as const) : undefined,
 					navigation: undefined as NavigationControls | undefined,
 					cancelled: false,
 					timedOut: false,
@@ -2064,6 +2081,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					if (signal?.aborted) throw new ToolAbortError("Ask input was cancelled");
 					return await emitWorkflowGate(executionPresentation);
 				}
+				if (isExecutionApprovalQuestion && !hasInteractiveUi)
+					throw new ToolError(
+						"Execution approval requires interactive UI or an authenticated human-approval responder.",
+					);
 				if (isExecutionApprovalQuestion)
 					rawOptionLabels = withExecutionApprovalOptionLabel(
 						q.options,
@@ -2255,6 +2276,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					clarificationQuestion,
 					executionGateId,
 					executionPresentation,
+					executionApprovalProvenance:
+						isExecutionApprovalQuestion && hasInteractiveUi ? ("interactive-ui" as const) : undefined,
 					navigation,
 					cancelled,
 					timedOut,
@@ -2328,6 +2351,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					clarificationQuestion,
 					executionGateId,
 					executionPresentation,
+					executionApprovalProvenance,
 					cancelled,
 					timedOut,
 				} = await askQuestion(q);
@@ -2359,6 +2383,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					_toolCallId,
 					executionGateId,
 					executionPresentation,
+					executionApprovalProvenance,
 				);
 				await this.#recordAutoresearchHandoffChoice(q, selectedOptions, customInput, {
 					unanswered,
@@ -2422,6 +2447,9 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		const executionPresentationsByIndex: Array<ExecutionApprovalPresentation | undefined> = Array.from({
 			length: params.questions.length,
 		});
+		const executionProvenancesByIndex: Array<ExecutionApprovalAnswerProvenance | undefined> = Array.from({
+			length: params.questions.length,
+		});
 		let questionIndex = 0;
 		while (questionIndex < params.questions.length) {
 			const q = params.questions[questionIndex]!;
@@ -2439,6 +2467,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				clarificationQuestion,
 				executionGateId,
 				executionPresentation,
+				executionApprovalProvenance,
 				navigation: navAction,
 				cancelled,
 				timedOut,
@@ -2460,6 +2489,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			};
 			executionGateIdsByIndex[questionIndex] = executionGateId;
 			executionPresentationsByIndex[questionIndex] = executionPresentation;
+			executionProvenancesByIndex[questionIndex] = executionApprovalProvenance;
 
 			if (
 				clarificationQuestion === undefined &&
@@ -2501,6 +2531,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				_toolCallId,
 				executionGateIdsByIndex[index],
 				executionPresentationsByIndex[index],
+				executionProvenancesByIndex[index],
 			);
 		const responseLines = results.map(formatQuestionResult);
 		const responseText = `User answers:\n${responseLines.join("\n")}`;

@@ -2945,6 +2945,12 @@ export async function executionApprovalLineage(
 	return inner.crystal !== undefined || receipt.command === "gjc deep-interview crystallize" ? "crystal" : "ordinary";
 }
 
+export type ExecutionApprovalAnswerProvenance = "interactive-ui" | "sdk-human-approval";
+
+function isExecutionApprovalAnswerProvenance(value: unknown): value is ExecutionApprovalAnswerProvenance {
+	return value === "interactive-ui" || value === "sdk-human-approval";
+}
+
 interface NonCrystalExecutionApprovalRecord {
 	schema_version: 1;
 	status: "pending" | "consumed" | "revoked";
@@ -2962,6 +2968,7 @@ interface NonCrystalExecutionApprovalRecord {
 	transcript_path: string;
 	transcript_sha256: string;
 	transcript_boundary: ExecutionApprovalTranscriptBoundary;
+	answer_provenance: ExecutionApprovalAnswerProvenance;
 	created_at: string;
 	expires_at: string;
 }
@@ -3181,6 +3188,7 @@ async function readNonCrystalApproval(
 		!path.isAbsolute(value.transcript_path) ||
 		!isSha256(value.transcript_sha256) ||
 		!isExecutionApprovalTranscriptBoundary(value.transcript_boundary) ||
+		!isExecutionApprovalAnswerProvenance(value.answer_provenance) ||
 		typeof value.expires_at !== "string" ||
 		!Number.isFinite(Date.parse(value.expires_at))
 	)
@@ -3203,6 +3211,7 @@ export async function recordNonCrystalExecutionApproval(options: {
 	transcriptPath: string;
 	transcriptSha256: string;
 	toolCallId: string;
+	answerProvenance: ExecutionApprovalAnswerProvenance;
 	presentation: ExecutionApprovalPresentation;
 }): Promise<void> {
 	const { sessionId, approvalStage: stage } = options;
@@ -3211,6 +3220,7 @@ export async function recordNonCrystalExecutionApproval(options: {
 		!isExecutionApprovalId(options.questionId) ||
 		!isExecutionApprovalId(options.gateId) ||
 		!isExecutionApprovalId(options.toolCallId) ||
+		!isExecutionApprovalAnswerProvenance(options.answerProvenance) ||
 		!options.presentation ||
 		options.target !== "ultragoal" ||
 		options.selectedOptions.length !== 1
@@ -3256,6 +3266,7 @@ export async function recordNonCrystalExecutionApproval(options: {
 							options.transcriptSha256,
 							options.toolCallId,
 						),
+						answer_provenance: options.answerProvenance,
 						created_at: nowIso(),
 						expires_at: new Date(Date.now() + DEEP_INTERVIEW_EXECUTION_APPROVAL_MAX_AGE_MS).toISOString(),
 					});
@@ -3277,6 +3288,8 @@ async function assertNonCrystalApprovalCurrent(
 	const record = await readNonCrystalApproval(cwd, sessionId, stage);
 	if (!record || record.status !== status || (status === "pending" && Date.parse(record.expires_at) <= Date.now()))
 		throw new StateCommandError(2, "ordinary execution approval is missing, expired or consumed");
+	if (!isExecutionApprovalAnswerProvenance(record.answer_provenance))
+		throw new StateCommandError(2, "ordinary execution approval answer provenance is invalid");
 	const publication = await nonCrystalApprovalPublication(
 		cwd,
 		sessionId,
@@ -3365,6 +3378,7 @@ export interface DeepInterviewExecutionApprovalRecord {
 	transcript_path: string;
 	transcript_sha256: string;
 	transcript_boundary: ExecutionApprovalTranscriptBoundary;
+	answer_provenance: ExecutionApprovalAnswerProvenance;
 	approval_stage?: "deep-interview" | "ralplan";
 	ralplan_state_path?: string;
 	ralplan_state_revision?: number;
@@ -3413,6 +3427,7 @@ function assertExecutionApprovalRecordShape(value: unknown): asserts value is De
 		"transcript_path",
 		"transcript_sha256",
 		"transcript_boundary",
+		"answer_provenance",
 		"approval_stage",
 		"ralplan_state_path",
 		"ralplan_state_revision",
@@ -3449,6 +3464,7 @@ function assertExecutionApprovalRecordShape(value: unknown): asserts value is De
 		!path.isAbsolute(value.transcript_path) ||
 		!isSha256(value.transcript_sha256) ||
 		!isExecutionApprovalTranscriptBoundary(value.transcript_boundary) ||
+		!isExecutionApprovalAnswerProvenance(value.answer_provenance) ||
 		typeof value.created_at !== "string" ||
 		typeof value.expires_at !== "string"
 	)
@@ -3608,6 +3624,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 	transcriptPath: string;
 	transcriptSha256: string;
 	toolCallId: string;
+	answerProvenance: ExecutionApprovalAnswerProvenance;
 	approvalStage?: "deep-interview" | "ralplan";
 	presentation: ExecutionApprovalPresentation;
 }): Promise<{ path: string; record: DeepInterviewExecutionApprovalRecord }> {
@@ -3618,6 +3635,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 		!isExecutionApprovalId(options.sessionId) ||
 		!isExecutionApprovalId(options.questionId) ||
 		!isExecutionApprovalId(options.toolCallId) ||
+		!isExecutionApprovalAnswerProvenance(options.answerProvenance) ||
 		!options.presentation
 	)
 		throw new StateCommandError(2, "deep-interview execution approval descriptor is invalid");
@@ -3758,6 +3776,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 					options.transcriptSha256,
 					options.toolCallId,
 				),
+				answer_provenance: options.answerProvenance,
 				approval_stage: options.approvalStage ?? "deep-interview",
 				...(ralplanFinal
 					? {
@@ -6377,6 +6396,8 @@ async function handleApproveExecutionRecordLocked(
 	const approvalRecord = await readDeepInterviewExecutionApprovalRecord(approvalRecordPath);
 	if (!approvalRecord)
 		throw new StateCommandError(2, "approve-execution requires a user-origin execution approval record");
+	if (!isExecutionApprovalAnswerProvenance(approvalRecord.answer_provenance))
+		throw new StateCommandError(2, "approve-execution requires authenticated human-origin approval provenance");
 	await assertExecutionApprovalSpecIdentity(approvalRecord);
 	await assertExecutionApprovalTranscriptBoundary(
 		cwd,
@@ -6411,6 +6432,7 @@ async function handleApproveExecutionRecordLocked(
 			!(await isSamePathIdentity(existingReceipt.transcript_path, approvalRecord.transcript_path)) ||
 			existingReceipt.transcript_sha256 !== approvalRecord.transcript_sha256 ||
 			JSON.stringify(existingReceipt.transcript_boundary) !== JSON.stringify(approvalRecord.transcript_boundary) ||
+			existingReceipt.answer_provenance !== approvalRecord.answer_provenance ||
 			existingReceipt.target !== approvalRecord.target ||
 			existingReceipt.approval_stage !== (approvalRecord.approval_stage ?? "deep-interview") ||
 			!(await samePathIdentityOrBothAbsent(existingReceipt.ralplan_state_path, approvalRecord.ralplan_state_path)) ||
@@ -6539,6 +6561,7 @@ async function handleApproveExecutionRecordLocked(
 		transcript_path: approvalRecord.transcript_path,
 		transcript_sha256: approvalRecord.transcript_sha256,
 		transcript_boundary: approvalRecord.transcript_boundary,
+		answer_provenance: approvalRecord.answer_provenance,
 		target: approvalRecord.target,
 		approval_stage: approvalRecord.approval_stage ?? "deep-interview",
 		...(approvalRecord.approval_stage === "ralplan"

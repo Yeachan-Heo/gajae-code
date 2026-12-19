@@ -23,6 +23,7 @@ export interface AutoresearchRetirementMarker {
 	slug: string;
 	retiredTo: string;
 	missionId?: string;
+	transactionId?: string;
 }
 
 export interface AutoresearchRetirementRecovery {
@@ -66,13 +67,15 @@ async function readRetirementMarker(
 	}
 	const record = value as Record<string, unknown>;
 	const missionId = typeof record.missionId === "string" ? record.missionId.trim() : undefined;
+	const transactionId = typeof record.transactionId === "string" ? record.transactionId.trim() : undefined;
 	if (
 		record.version !== 1 ||
 		typeof record.slug !== "string" ||
 		record.slug.trim() === "" ||
 		typeof record.retiredTo !== "string" ||
 		record.retiredTo.trim() === "" ||
-		(record.missionId !== undefined && !missionId)
+		(record.missionId !== undefined && !missionId) ||
+		(record.transactionId !== undefined && !transactionId)
 	) {
 		throw new Error("autoresearch retirement marker is malformed");
 	}
@@ -81,6 +84,7 @@ async function readRetirementMarker(
 		slug: record.slug,
 		retiredTo: assertRetiredLocation(paths, record.retiredTo),
 		...(missionId ? { missionId } : {}),
+		...(transactionId ? { transactionId } : {}),
 	};
 }
 
@@ -136,15 +140,16 @@ async function moveMissionArtifacts(paths: AutoresearchArtifactPaths, retiredTo:
 export async function retireAutoresearchMissionArtifacts(
 	paths: AutoresearchArtifactPaths,
 	slug: string,
-	options: { cwd: string; missionId?: string; beforeMove?: () => Promise<void> },
+	options: { cwd: string; missionId?: string; beforeMove?: (transaction: { transactionId: string }) => Promise<void> },
 ): Promise<string> {
+	const transactionId = crypto.randomUUID();
 	const retiredTo = await reserveRetiredDir(paths, slug);
 	await writeRetirementMarker(
 		paths,
-		{ version: 1, slug, retiredTo, ...(options.missionId ? { missionId: options.missionId } : {}) },
+		{ version: 1, slug, retiredTo, transactionId, ...(options.missionId ? { missionId: options.missionId } : {}) },
 		options.cwd,
 	);
-	await options.beforeMove?.();
+	await options.beforeMove?.({ transactionId });
 	await moveMissionArtifacts(paths, retiredTo);
 	await clearRetirementMarker(paths, options.cwd);
 	return retiredTo;
@@ -229,8 +234,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function missionClearedEventMatches(value: unknown, slug: string, missionId: string | undefined): boolean {
+function missionClearedEventMatches(
+	value: unknown,
+	slug: string,
+	missionId: string | undefined,
+	transactionId: string | undefined,
+): boolean {
 	if (!isRecord(value) || value.event !== "mission_cleared" || value.slug !== slug) return false;
+	if (transactionId !== undefined) return value.transactionId === transactionId;
 	const existingMissionId =
 		typeof value.missionId === "string" && value.missionId.trim() !== "" ? value.missionId.trim() : undefined;
 	return missionId === undefined ? existingMissionId === undefined : existingMissionId === missionId;
@@ -252,6 +263,7 @@ async function ledgerHasMissionClearedEvent(
 	ledgerPath: string,
 	slug: string,
 	missionId: string | undefined,
+	transactionId: string | undefined,
 ): Promise<boolean> {
 	let raw: string;
 	try {
@@ -263,7 +275,7 @@ async function ledgerHasMissionClearedEvent(
 	for (const line of raw.split(/\r?\n/)) {
 		if (!line.trim()) continue;
 		try {
-			if (missionClearedEventMatches(JSON.parse(line), slug, missionId)) return true;
+			if (missionClearedEventMatches(JSON.parse(line), slug, missionId, transactionId)) return true;
 		} catch {
 			// A corrupt append cannot establish the clear event.
 		}
@@ -292,12 +304,14 @@ async function ensureMissionClearedRecorded(
 		timestamp: new Date().toISOString(),
 		slug: marker.slug,
 		...(missionId ? { missionId } : {}),
+		...(marker.transactionId ? { transactionId: marker.transactionId } : {}),
 	};
 	await appendJsonlIdempotent(ledgerPath, entry, {
 		cwd,
-		equals: (_candidate, existing) => missionClearedEventMatches(existing, marker.slug, missionId),
+		equals: (_candidate, existing) =>
+			missionClearedEventMatches(existing, marker.slug, missionId, marker.transactionId),
 	});
-	if (!(await ledgerHasMissionClearedEvent(ledgerPath, marker.slug, missionId))) {
+	if (!(await ledgerHasMissionClearedEvent(ledgerPath, marker.slug, missionId, marker.transactionId))) {
 		throw new Error(
 			`autoresearch retirement could not ensure mission_cleared for ${marker.slug} in the outgoing ledger`,
 		);

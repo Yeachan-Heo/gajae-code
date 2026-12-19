@@ -27,6 +27,7 @@ import {
 	type SdkSessionEndpoint,
 } from "../client/discovery";
 import {
+	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
 	GATE_RESPONDER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
@@ -35,7 +36,13 @@ import {
 } from "../host/host";
 import { isSecureLocalOperation, type SecureLocalOperation } from "../protocol/client-control-contracts";
 import { getSecureLocalAuthority } from "../secure-local-authority";
-import { SECURE_LOCAL_PROOF_FIELD, secureLocalFrameOperation, signSecureLocalFrame } from "../secure-local-controls";
+import {
+	EXECUTION_APPROVAL_PROOF_FIELD,
+	SECURE_LOCAL_PROOF_FIELD,
+	secureLocalFrameOperation,
+	signExecutionApprovalFrame,
+	signSecureLocalFrame,
+} from "../secure-local-controls";
 import {
 	type ActivatedPreparedSession,
 	type PreparedSessionActivationClient,
@@ -307,6 +314,8 @@ export interface SessionRouterOptions {
 	observer?: boolean;
 	/** Advertise only when the attachment can answer workflow gates. */
 	gateResponder?: boolean;
+	/** Trusted local application attestation for execution-approval gate answers. */
+	executionApprovalResponder?: boolean;
 	/**
 	 * Negotiates `turn_stream` on default SDK clients, so they receive turns owned by
 	 * other invocations while still counting as demand. `observer` implies it.
@@ -341,6 +350,7 @@ function redactDispatchFrame(frame: Record<string, unknown>): Record<string, unk
 	const redacted: Record<string, unknown> = { ...frame };
 	delete redacted.token;
 	delete redacted[SECURE_LOCAL_PROOF_FIELD];
+	delete redacted[EXECUTION_APPROVAL_PROOF_FIELD];
 	if (secureLocalFrameOperation(frame)) delete redacted.input;
 	const frozen = deepFreeze(redacted);
 	return frozen as Record<string, unknown>;
@@ -645,6 +655,7 @@ type AdoptedSession = {
 export class SessionRouter {
 	readonly #agentDir: string;
 	readonly #secureLocalOperations: ReadonlySet<SecureLocalOperation>;
+	readonly #executionApprovalResponder: boolean;
 	#secureLocalAuthority: string | undefined;
 	readonly #sensitivePending = new Map<AttachedSession, Set<string>>();
 	readonly #sessionIds: ReadonlySet<string> | undefined;
@@ -702,6 +713,7 @@ export class SessionRouter {
 		this.#attachFilter = options.attachFilter;
 		this.#observer = options.observer === true;
 		this.#gateResponder = options.gateResponder === true;
+		this.#executionApprovalResponder = options.executionApprovalResponder === true;
 		this.#turnStream = options.turnStream === true;
 		this.#compactTurnStream = options.compactTurnStream === true;
 		this.#positionedNotificationEffects = options.positionedNotificationEffects === true;
@@ -748,7 +760,7 @@ export class SessionRouter {
 			this.#lastReconciledIndexSeq = -1;
 		}
 		try {
-			if (this.#secureLocalOperations.size > 0)
+			if (this.#secureLocalOperations.size > 0 || this.#executionApprovalResponder)
 				this.#secureLocalAuthority = await getSecureLocalAuthority(this.#agentDir);
 			// Seed a cold reader from the snapshot before the forced authority refresh.
 			// Forced passes must not reopen the index repeatedly, but startup still
@@ -967,7 +979,7 @@ export class SessionRouter {
 		if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot))
 			throw new SessionRouterError("pre_send", "SDK request must serialize to a frame.");
 		frame = snapshot as Record<string, unknown>;
-		if (Object.hasOwn(frame, SECURE_LOCAL_PROOF_FIELD))
+		if (Object.hasOwn(frame, SECURE_LOCAL_PROOF_FIELD) || Object.hasOwn(frame, EXECUTION_APPROVAL_PROOF_FIELD))
 			throw new SessionRouterError("pre_send", "Clients cannot supply internal SDK grants.");
 		if (frame.type === "query_request" && Object.hasOwn(frame, "operation"))
 			throw new SessionRouterError("pre_send", "Query requests cannot shadow their query with an operation.");
@@ -997,6 +1009,19 @@ export class SessionRouter {
 		if (secureOperation)
 			prepared[SECURE_LOCAL_PROOF_FIELD] = signSecureLocalFrame(
 				this.#secureLocalAuthority!,
+				attached.endpoint.token,
+				prepared,
+			);
+		if (
+			this.#executionApprovalResponder &&
+			this.#secureLocalAuthority &&
+			prepared.type === "control_request" &&
+			prepared.operation === "workflow.gate_answer" &&
+			typeof connectionId === "string" &&
+			connectionId.length > 0
+		)
+			prepared[EXECUTION_APPROVAL_PROOF_FIELD] = signExecutionApprovalFrame(
+				this.#secureLocalAuthority,
 				attached.endpoint.token,
 				prepared,
 			);
@@ -1696,6 +1721,7 @@ export class SessionRouter {
 			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
 			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
 			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
+			...(this.#executionApprovalResponder ? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY] : []),
 		];
 		const negotiation = capabilities.length > 0 ? { capabilities } : {};
 		if (createClient) {

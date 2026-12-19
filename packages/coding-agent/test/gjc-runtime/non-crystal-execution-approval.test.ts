@@ -660,6 +660,7 @@ describe("non-Crystal user-gated execution approval", () => {
 						transcriptSha256: createHash("sha256")
 							.update(await fs.readFile(transcriptPath))
 							.digest("hex"),
+						answerProvenance: "interactive-ui",
 						presentation: await captureExecutionApprovalPresentation(cwd, sessionId, stage),
 					});
 					manager.appendMessage({
@@ -1420,6 +1421,7 @@ describe("non-Crystal user-gated execution approval", () => {
 					.update(await fs.readFile(transcriptPath))
 					.digest("hex"),
 				toolCallId: renewalToolCallId,
+				answerProvenance: "interactive-ui" as const,
 				presentation: await captureExecutionApprovalPresentation(cwd, sessionId, "deep-interview"),
 			};
 			await expect(
@@ -1692,6 +1694,7 @@ describe("non-Crystal user-gated execution approval", () => {
 					.update(await fs.readFile(transcriptPath))
 					.digest("hex"),
 				toolCallId,
+				answerProvenance: "interactive-ui",
 				presentation: await captureExecutionApprovalPresentation(realRoot, sessionId, "ralplan"),
 			});
 			manager.appendMessage({

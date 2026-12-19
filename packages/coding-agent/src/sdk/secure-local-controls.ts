@@ -3,6 +3,18 @@ import { isSecureLocalOperation, type SecureLocalOperation } from "./protocol/cl
 import { OPERATIONS } from "./protocol/operation-registry";
 
 export const SECURE_LOCAL_PROOF_FIELD = "__sdkLocalGrant";
+export const EXECUTION_APPROVAL_PROOF_FIELD = "__sdkExecutionApprovalGrant";
+export const VERIFIED_EXECUTION_APPROVAL = Symbol("gjc.sdk.verifiedExecutionApproval");
+
+export function hasVerifiedExecutionApproval(frame: object): boolean {
+	return (frame as Record<symbol, unknown>)[VERIFIED_EXECUTION_APPROVAL] === true;
+}
+export function markVerifiedExecutionApproval(frame: Record<string, unknown>): void {
+	Object.defineProperty(frame, VERIFIED_EXECUTION_APPROVAL, { value: true, enumerable: false });
+}
+function executionApprovalFrameEligible(frame: Record<string, unknown>): boolean {
+	return frame.type === "control_request" && frame.operation === "workflow.gate_answer";
+}
 const GRANT_TTL_MS = 30_000;
 export function secureLocalFrameOperation(frame: Record<string, unknown>): SecureLocalOperation | undefined {
 	if (frame.type === "query_request" && Object.hasOwn(frame, "operation")) return undefined;
@@ -33,14 +45,17 @@ function digest(
 	frame: Record<string, unknown>,
 	nonce: string,
 	expiresAt: number,
+	domain = "gjc-secure-local-operation-v2",
+	_proofField = SECURE_LOCAL_PROOF_FIELD,
 ): string {
 	const body = { ...frame };
 	delete body[SECURE_LOCAL_PROOF_FIELD];
+	delete body[EXECUTION_APPROVAL_PROOF_FIELD];
 	// Bind every wire field, including correlation identity, pagination and
 	// idempotency. Only the proof itself is omitted; endpoint identity is also
 	// bound independently of any caller-supplied token field.
 	return createHmac("sha256", authority)
-		.update("gjc-secure-local-operation-v2\0")
+		.update(`${domain}\0`)
 		.update(JSON.stringify([endpointToken, nonce, expiresAt, canonical(body)]))
 		.digest("hex");
 }
@@ -81,4 +96,45 @@ export class SecureLocalGrantReplayFence {
 		this.#used.set(proof, Number(proof.split(".", 1)[0]));
 		return "accepted";
 	}
+}
+
+/** Internal single-use attestation that a trusted local client is answering an execution approval gate. */
+export function signExecutionApprovalFrame(
+	authority: string,
+	endpointToken: string,
+	frame: Record<string, unknown>,
+): string {
+	if (!authority || !executionApprovalFrameEligible(frame))
+		throw new TypeError("Invalid execution-approval SDK grant.");
+	const expiresAt = Date.now() + GRANT_TTL_MS;
+	const nonce = randomUUID();
+	return `${expiresAt}.${nonce}.${digest(authority, endpointToken, frame, nonce, expiresAt, "gjc-execution-approval-v1", EXECUTION_APPROVAL_PROOF_FIELD)}`;
+}
+export function verifyExecutionApprovalFrame(
+	authority: string,
+	endpointToken: string,
+	frame: Record<string, unknown>,
+): boolean {
+	if (!authority || !executionApprovalFrameEligible(frame)) return false;
+	const proof = frame[EXECUTION_APPROVAL_PROOF_FIELD];
+	if (typeof proof !== "string") return false;
+	const parts = /^(\d{13})\.([a-f0-9-]{36})\.([a-f0-9]{64})$/.exec(proof);
+	if (!parts) return false;
+	const expiresAt = Number(parts[1]);
+	if (expiresAt < Date.now() || expiresAt > Date.now() + GRANT_TTL_MS) return false;
+	return timingSafeEqual(
+		Buffer.from(parts[3]!, "hex"),
+		Buffer.from(
+			digest(
+				authority,
+				endpointToken,
+				frame,
+				parts[2]!,
+				expiresAt,
+				"gjc-execution-approval-v1",
+				EXECUTION_APPROVAL_PROOF_FIELD,
+			),
+			"hex",
+		),
+	);
 }

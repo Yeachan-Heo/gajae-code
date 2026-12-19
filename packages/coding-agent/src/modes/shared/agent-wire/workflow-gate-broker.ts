@@ -35,6 +35,7 @@ import { RESERVED_WORKFLOW_STAGES, WORKFLOW_GATE_V1_STAGES } from "./workflow-ga
 export type PersistedSemanticDisposition = "commit" | "resolve_without_commit";
 export type PersistedResolutionOrigin =
 	| { kind: "generic"; channel: "sdk" | "other" }
+	| { kind: "human_approval"; channel: "sdk" }
 	| { kind: "telegram_notification"; interactionActionId: string };
 
 /** Keep accepted diagnostics below the coordinator's cumulative Q12 snapshot cap. */
@@ -115,10 +116,13 @@ export interface WorkflowGateEmitter {
 	hasRemoteGateAnswerChannel?(): boolean;
 	/** Register a remote gate responder channel. Returns a disposer. */
 	registerRemoteGateAnswerChannel?(): () => void;
+	/** Whether a connected responder can provide authenticated human-origin execution approval. */
+	hasExecutionApprovalAnswerChannel?(): boolean;
+	registerExecutionApprovalAnswerChannel?(): () => void;
 	/** Opens a gate and awaits its answer. Revocation through `options.signal` is required. */
 	emitGate(input: OpenGateInput, options: EmitGateOptions): Promise<unknown>;
 	onGateEmitted?(listener: (gate: WorkflowGate) => void): () => void;
-	resolveGate?(response: WorkflowGateResponse): Promise<WorkflowGateResolution>;
+	resolveGate?(response: WorkflowGateResponse, options?: GateResolutionOptions): Promise<WorkflowGateResolution>;
 	resolveGateFromNotification?(
 		response: WorkflowGateResponse,
 		options: NotificationGateResolutionOptions,
@@ -172,6 +176,7 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 	readonly #emitterHooks: Pick<BrokerHooks, "advance">;
 	#runtimeTurnProvider: (() => string | undefined) | undefined;
 	#remoteGateAnswerChannelCount = 0;
+	#executionApprovalAnswerChannelCount = 0;
 
 	constructor(runId: string, store: GateStore, emitterHooks: Pick<BrokerHooks, "advance" | "continuationLost"> = {}) {
 		this.#runId = runId;
@@ -201,6 +206,17 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 		this.#remoteGateAnswerChannelCount += 1;
 		return () => {
 			this.#remoteGateAnswerChannelCount = Math.max(0, this.#remoteGateAnswerChannelCount - 1);
+		};
+	}
+
+	hasExecutionApprovalAnswerChannel(): boolean {
+		return this.#executionApprovalAnswerChannelCount > 0;
+	}
+
+	registerExecutionApprovalAnswerChannel(): () => void {
+		this.#executionApprovalAnswerChannelCount += 1;
+		return () => {
+			this.#executionApprovalAnswerChannelCount = Math.max(0, this.#executionApprovalAnswerChannelCount - 1);
 		};
 	}
 
@@ -268,10 +284,10 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 		return () => this.#listeners.delete(listener);
 	}
 
-	resolveGate(response: WorkflowGateResponse): Promise<WorkflowGateResolution> {
+	resolveGate(response: WorkflowGateResponse, options?: GateResolutionOptions): Promise<WorkflowGateResolution> {
 		if (this.#fenced || this.#suspended)
 			return Promise.reject(new WorkflowGateBrokerError("unknown_gate", `workflow gate emitter is unavailable`));
-		return this.#broker.resolve(response).catch(error => {
+		return this.#broker.resolve(response, options).catch(error => {
 			if (!this.#fenced && !this.#suspended) this.#scheduleRecovery();
 			throw error;
 		});

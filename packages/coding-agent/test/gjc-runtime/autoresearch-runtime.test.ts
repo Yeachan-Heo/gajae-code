@@ -28,6 +28,10 @@ import {
 	sessionAutoresearchDir,
 	sessionAutoresearchRunsDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
+import {
+	recoverInterruptedAutoresearchRetirement,
+	retireAutoresearchMissionArtifacts,
+} from "../../src/autoresearch/retirement";
 import { FileLockAcquireError } from "../../src/config/file-lock";
 import { withWorkflowStateLock } from "../../src/gjc-runtime/state-writer";
 
@@ -1052,7 +1056,7 @@ describe("autoresearch ledger", () => {
 			async () => {
 				retirementPromise = autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID);
 				await Bun.sleep(50);
-				const mission = (await autoresearchRead(root, TEST_SESSION_ID)).mission!;
+				const mission = (await Bun.file(paths.missionPath).json()) as { slug: string; missionId: string };
 				const inconclusive = {
 					eventId: "later-inconclusive",
 					event: "verdict_issued",
@@ -1983,3 +1987,48 @@ interface AutoresearchCriticReceiptLike {
 	evaluator: string;
 	recordedAt: string;
 }
+
+describe("autoresearch retirement review regressions", () => {
+	it("recovers an interrupted retirement before returning a read snapshot", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		await interruptRetirementMidMove(root);
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(state.exists).toBe(false);
+		expect(await Bun.file(path.join(paths.dir, ".retirement.json")).exists()).toBe(false);
+		expect(await Bun.file(paths.ledgerPath).exists()).toBe(false);
+	});
+
+	it("deduplicates mission_cleared by retirement transaction identity", async () => {
+		const root = await tempDir();
+		await autoresearchWrite(baseMission(root));
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		const oldClear = {
+			eventId: "old-clear",
+			event: "mission_cleared",
+			timestamp: "2025-01-01T00:00:00.000Z",
+			slug: "tokenizer-mission",
+		};
+		await fs.appendFile(paths.ledgerPath, `${JSON.stringify(oldClear)}\n`, "utf-8");
+		await expect(
+			retireAutoresearchMissionArtifacts(paths, "tokenizer-mission", {
+				cwd: root,
+				beforeMove: async () => {
+					throw new Error("stop before append");
+				},
+			}),
+		).rejects.toThrow("stop before append");
+		await recoverInterruptedAutoresearchRetirement(paths, { cwd: root });
+		const retiredLedgers = await fs.readdir(path.join(paths.retiredRoot));
+		expect(retiredLedgers.length).toBeGreaterThan(0);
+		const retiredDir = path.join(paths.retiredRoot, retiredLedgers[0]!);
+		const ledger = (await Bun.file(path.join(retiredDir, "ledger.jsonl")).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { event?: string; transactionId?: string });
+		const clears = ledger.filter(event => event.event === "mission_cleared");
+		expect(clears).toHaveLength(2);
+		expect(clears.some(event => typeof event.transactionId === "string")).toBe(true);
+	});
+});

@@ -373,7 +373,7 @@ test("MCP rejects malformed session.list continuation pages without returning pa
 	}
 });
 
-test("MCP default router admits a headless MCP-only ask, list, and answer flow", async () => {
+test("MCP default router withholds model-facing gate answering", async () => {
 	const repo = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-mcp-gate-"));
 	const agentDir = path.join(repo, ".gjc", "agent");
 	const priorNotifications = process.env.GJC_NOTIFICATIONS;
@@ -417,71 +417,20 @@ test("MCP default router admits a headless MCP-only ask, list, and answer flow",
 			await Bun.sleep(20);
 		}
 		expect(initial).toMatchObject({ ok: true });
-
 		const emitter = hostSession.getWorkflowGateEmitter();
 		if (!emitter) throw new Error("headless host is missing its workflow-gate emitter");
-		const channelDeadline = Date.now() + 5_000;
-		while (emitter.hasRemoteGateAnswerChannel?.() !== true) {
-			if (Date.now() > channelDeadline)
-				throw new Error("default MCP router did not negotiate a gate-answer channel");
-			await Bun.sleep(10);
-		}
-
+		expect(emitter.hasRemoteGateAnswerChannel?.() ?? false).toBe(false);
 		const ask = hostSession.getToolByName("ask");
 		if (!ask) throw new Error("headless host is missing its ask tool");
-		const askSettled = ask
-			.execute(
+		await expect(
+			ask.execute(
 				"mcp-only-ask",
-				{
-					questions: [{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] }],
-				},
+				{ questions: [{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] }] },
 				undefined,
 				undefined,
 				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
-			)
-			.then(
-				result => ({ ok: true as const, result }),
-				error => ({ ok: false as const, error }),
-			);
-
-		const gateDeadline = Date.now() + 5_000;
-		let gateId: string | undefined;
-		while (gateId === undefined && Date.now() < gateDeadline) {
-			const listed = await mcp.callTool("gjc_session_query", {
-				sessionId: hostSession.sessionId,
-				query: "workflow.gates.list",
-				input: {},
-			});
-			const page = (listed as { page?: { items?: unknown[] } } | null)?.page;
-			const items = Array.isArray(page?.items) ? page.items : [];
-			const gate = items.find(
-				item =>
-					typeof item === "object" &&
-					item !== null &&
-					(item as Record<string, unknown>).tag === "pending" &&
-					(item as Record<string, unknown>).stage === "deep-interview",
-			);
-			if (gate && typeof (gate as Record<string, unknown>).gate_id === "string")
-				gateId = (gate as Record<string, unknown>).gate_id as string;
-			else await Bun.sleep(10);
-		}
-		if (gateId === undefined) {
-			const early = await Promise.race([askSettled, Bun.sleep(10).then(() => undefined)]);
-			if (early && !early.ok) throw new Error(`Ask rejected before opening a gate: ${String(early.error)}`);
-		}
-		expect(gateId).toBeDefined();
-
-		const answer = await mcp.callTool("gjc_session_control", {
-			sessionId: hostSession.sessionId,
-			operation: "workflow.gate_answer",
-			input: { id: gateId, response: { selected: ["JWT"] }, expectedSessionId: hostSession.sessionId },
-		});
-		expect(answer).toMatchObject({ ok: true, result: { status: "accepted" } });
-
-		const settled = await askSettled;
-		expect(settled.ok).toBe(true);
-		if (!settled.ok) throw settled.error;
-		expect(JSON.stringify((settled.result as { details?: unknown }).details)).toContain("JWT");
+			),
+		).rejects.toThrow("Ask tool requires interactive mode");
 	} finally {
 		try {
 			await mcp?.close();

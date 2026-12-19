@@ -139,6 +139,7 @@ import {
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
+	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
 	GATE_RESPONDER_CAPABILITY,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
@@ -845,6 +846,13 @@ export class SessionSdkSessionRuntime {
 	hasRemoteGateAnswerChannel(): boolean {
 		return [...this.#connectionIds].some(
 			connectionId => this.#connectionCapabilitiesProvider(connectionId)?.has(GATE_RESPONDER_CAPABILITY) === true,
+		);
+	}
+
+	hasExecutionApprovalAnswerChannel(): boolean {
+		return [...this.#connectionIds].some(
+			connectionId =>
+				this.#connectionCapabilitiesProvider(connectionId)?.has(EXECUTION_APPROVAL_RESPONDER_CAPABILITY) === true,
 		);
 	}
 
@@ -2874,6 +2882,7 @@ async function resolveSdkWorkflowGate(
 	expectedSessionId: string | undefined,
 	idempotencyKey: string,
 	canResolve: () => boolean,
+	options: { executionApprovalVerified?: boolean } = {},
 ): Promise<unknown> {
 	if (!canResolve())
 		throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
@@ -2895,7 +2904,22 @@ async function resolveSdkWorkflowGate(
 		typeof clearPreparedTerminalization !== "function"
 	)
 		throw Object.assign(new Error("Workflow gates are unavailable for this session."), { code: "resource_gone" });
+	const pendingGate = workflowGate.listPendingGates?.().find(gate => gate.gate_id === id);
+	const executionApprovalGate =
+		pendingGate !== undefined &&
+		((pendingGate.stage === "deep-interview" && pendingGate.kind === "execution") ||
+			(pendingGate.stage === "ralplan" && pendingGate.kind === "approval"));
+	if (operation === "workflow.gate_answer" && executionApprovalGate && options.executionApprovalVerified !== true) {
+		throw Object.assign(
+			new Error("Execution approval gates require authenticated human-origin proof from a trusted local client."),
+			{ code: "operation_prohibited" },
+		);
+	}
 	const response = { gate_id: id, answer, idempotency_key: idempotencyKey };
+	const resolutionOptions =
+		operation === "workflow.gate_answer" && executionApprovalGate && options.executionApprovalVerified === true
+			? { resolutionOrigin: { kind: "human_approval" as const, channel: "sdk" as const } }
+			: undefined;
 	return await withWorkflowGateTransaction(workflowGate, id, async () => {
 		if (!canResolve())
 			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
@@ -2919,7 +2943,7 @@ async function resolveSdkWorkflowGate(
 		if (!prepareTerminalization.call(workflowGate, id, "not_published", proofOwner))
 			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
 		try {
-			const resolution = await resolveGate.call(workflowGate, response);
+			const resolution = await resolveGate.call(workflowGate, response, resolutionOptions);
 			if ((resolution as { status?: unknown }).status === "rejected")
 				clearPreparedTerminalization.call(workflowGate, id, proofOwner);
 			return resolution;
@@ -5048,7 +5072,7 @@ function createControlSurface(
 			);
 		},
 		answerAsk: (requestId, answer) => answerPendingAsk(ctx.sessionManager.getSessionId(), requestId, answer),
-		answerGate: async (id, response, expectedSessionId, idempotencyKey) =>
+		answerGate: async (id, response, expectedSessionId, idempotencyKey, gateOptions) =>
 			await trackGateResolution(
 				resolveSdkWorkflowGate(
 					ctx,
@@ -5058,6 +5082,7 @@ function createControlSurface(
 					expectedSessionId,
 					idempotencyKey ?? id,
 					canResolveGate,
+					gateOptions,
 				),
 			),
 		approvePlan: async (id, choice, expectedSessionId) =>
@@ -8480,12 +8505,19 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// Ask admission and its live description consult the emitter, not the SDK
 		// transport. Hold one registration while this runtime has any responders.
 		let disposeAnswerChannel: (() => void) | undefined;
+		let disposeApprovalAnswerChannel: (() => void) | undefined;
 		const disposeConnectionState = runtime.onConnectionStateChanged(() => {
 			if (runtime.hasRemoteGateAnswerChannel()) {
 				disposeAnswerChannel ??= ctx.workflowGate?.registerRemoteGateAnswerChannel?.();
 			} else {
 				disposeAnswerChannel?.();
 				disposeAnswerChannel = undefined;
+			}
+			if (runtime.hasExecutionApprovalAnswerChannel()) {
+				disposeApprovalAnswerChannel ??= ctx.workflowGate?.registerExecutionApprovalAnswerChannel?.();
+			} else {
+				disposeApprovalAnswerChannel?.();
+				disposeApprovalAnswerChannel = undefined;
 			}
 		});
 		// Every fold (steer, chord, auto-background timer, `bash.background`)

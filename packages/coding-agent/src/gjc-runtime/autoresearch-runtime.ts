@@ -566,6 +566,20 @@ export async function autoresearchRead(cwd: string, sessionId?: string | null): 
 	const resolvedSessionId =
 		sessionId?.trim() ||
 		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
+	const dirExists = await fs.stat(paths.dir).then(
+		stat => stat.isDirectory(),
+		() => false,
+	);
+	if (dirExists) {
+		await withWorkflowStateLock(
+			paths.missionPath,
+			async () => {
+				await recoverInterruptedAutoresearchRetirement(paths, { cwd });
+			},
+			{ cwd },
+		);
+	}
 	const mission = await readAutoresearchMission(cwd, resolvedSessionId);
 	const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
 	return {
@@ -573,7 +587,7 @@ export async function autoresearchRead(cwd: string, sessionId?: string | null): 
 		exists: mission !== null,
 		...(mission ? { mission } : {}),
 		ledger,
-		paths: getAutoresearchPaths(cwd, resolvedSessionId),
+		paths,
 		sessionId: resolvedSessionId,
 	};
 }
@@ -697,8 +711,8 @@ async function retireLegacyOrphanedArtifactsUnderLock(
 	if (!(await hasAutoresearchMissionArtifacts(paths))) return;
 	await retireAutoresearchMissionArtifacts(paths, "recovered", {
 		cwd,
-		beforeMove: async () => {
-			await appendAutoresearchLedger(cwd, { event: "mission_cleared", slug: "recovered" }, sessionId);
+		beforeMove: async ({ transactionId }) => {
+			await appendAutoresearchLedger(cwd, { event: "mission_cleared", slug: "recovered", transactionId }, sessionId);
 		},
 	});
 }
@@ -742,12 +756,13 @@ async function clearAutoresearchMissionUnderLock(input: {
 		// before moving artifacts so the retired copy ends with its own clear row.
 		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, existing.slug, {
 			cwd: input.cwd,
-			beforeMove: async () => {
+			beforeMove: async ({ transactionId }) => {
 				ledgerEvent = await appendAutoresearchLedger(
 					input.cwd,
 					{
 						event: "mission_cleared",
 						slug: existing.slug,
+						transactionId,
 						...(existing.missionId ? { missionId: existing.missionId } : {}),
 					},
 					input.resolvedSessionId,
@@ -761,10 +776,10 @@ async function clearAutoresearchMissionUnderLock(input: {
 		// was interrupted mid-move. Retry moving any remaining artifacts to recovery.
 		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, "recovered", {
 			cwd: input.cwd,
-			beforeMove: async () => {
+			beforeMove: async ({ transactionId }) => {
 				ledgerEvent = await appendAutoresearchLedger(
 					input.cwd,
-					{ event: "mission_cleared", slug: "recovered" },
+					{ event: "mission_cleared", slug: "recovered", transactionId },
 					input.resolvedSessionId,
 				);
 			},

@@ -3,8 +3,11 @@ import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract"
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
 import {
+	EXECUTION_APPROVAL_PROOF_FIELD,
+	markVerifiedExecutionApproval,
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
+	verifyExecutionApprovalFrame,
 	verifySecureLocalFrame,
 } from "../secure-local-controls";
 import { redactBrokerRuntimeCapabilities, redactObservedRequestContent } from "./control/runtime-gate";
@@ -152,6 +155,7 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  * query endpoints must not negotiate this capability.
  */
 export const GATE_RESPONDER_CAPABILITY = "gate_responder_v1";
+export const EXECUTION_APPROVAL_RESPONDER_CAPABILITY = "execution_approval_responder_v1";
 /**
  * Opts notification adapters into positioned-only delivery for matching live
  * effects: the host excludes a negotiating connection from the raw native leg
@@ -329,6 +333,7 @@ export class SessionSdkHost {
 	readonly reverse: ReverseLeaseRuntime;
 	readonly #options: SessionSdkHostOptions;
 	readonly #secureLocalGrants = new SecureLocalGrantReplayFence();
+	readonly #executionApprovalGrants = new SecureLocalGrantReplayFence();
 	#started = false;
 	#stopping = false;
 	#dispatches = 0;
@@ -774,6 +779,29 @@ export class SessionSdkHost {
 					});
 					return;
 				}
+			}
+			if (Object.hasOwn(frame, EXECUTION_APPROVAL_PROOF_FIELD)) {
+				const grant =
+					typeof connectionId === "string" &&
+					connectionId.length > 0 &&
+					frame.connectionId === connectionId &&
+					this.#options.secureLocalAuthority &&
+					verifyExecutionApprovalFrame(this.#options.secureLocalAuthority, this.#options.token, frame)
+						? this.#executionApprovalGrants.consume(frame)
+						: "rejected";
+				if (grant !== "accepted") {
+					await this.#send(connectionId, {
+						type: "control_response",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok: false,
+						error: {
+							code: "operation_prohibited",
+							message: "Execution approval requires an exact authenticated grant.",
+						},
+					});
+					return;
+				}
+				if (frame.type === "control_request") markVerifiedExecutionApproval(frame as Record<string, unknown>);
 			}
 			const admissionFrame = sensitive
 				? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }

@@ -293,6 +293,7 @@ async function recordExecutionApproval(
 		selectedOptions: ["Approve execution via ultragoal"],
 		transcriptPath,
 		transcriptSha256: createHash("sha256").update(transcript).digest("hex"),
+		answerProvenance: "interactive-ui",
 		approvalStage,
 		presentation: await captureExecutionApprovalPresentation(cwd, TEST_SESSION_ID, approvalStage),
 	});
