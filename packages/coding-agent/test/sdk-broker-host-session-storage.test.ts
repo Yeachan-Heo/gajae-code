@@ -649,6 +649,10 @@ describe("broker host session storage configuration reuse", () => {
 			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
 			expect(await isBrokerReusable(fresh, { specifier: `${vaultModule}.other`, rejected: false })).toBe(false);
 			expect(await isBrokerReusable(old, { rejected: true })).toBe(false);
+			// An unset caller has no store to read a host-stored transcript with, so it must not
+			// attach to a broker launched with one; an unconfigured incumbent stays reusable.
+			expect(await isBrokerReusable(fresh, { rejected: false })).toBe(false);
+			expect(await isBrokerReusable(old, { rejected: false })).toBe(true);
 		} finally {
 			await incumbent.stop().catch(() => {});
 			await shutdownPublishedBroker(agentDir).catch(() => {});

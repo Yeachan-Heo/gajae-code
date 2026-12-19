@@ -724,7 +724,7 @@ function brokerMatchesHostStorageExpectation(
 	if (!expected) return true;
 	if (expected.rejected)
 		return discovery.hostSessionStorageRejected === 1 || discovery.hostSessionStorageModule !== undefined;
-	if (expected.specifier === undefined) return true;
+	if (expected.specifier === undefined) return discovery.hostSessionStorageModule === undefined;
 	return discovery.hostSessionStorageModule === expected.specifier && discovery.hostSessionStorageRejected !== 1;
 }
 

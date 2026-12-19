@@ -7137,6 +7137,11 @@ export function canonicalDeleteLocatorPath(pathname: string): string {
 	}
 }
 
+function hostStoreProviderIdentity(): string | undefined {
+	const resolution = resolveConfiguredHostSessionStorageModule();
+	return resolution.kind === "trusted" ? resolution.specifier : undefined;
+}
+
 function hostStoreDeleteReceipt(input: {
 	target: VerifiedSessionDeleteTarget;
 	transcriptIdentity?: SessionStorageFileIdentity;
@@ -7156,6 +7161,7 @@ function hostStoreDeleteReceipt(input: {
 	retainedTranscriptUnknownPath?: string;
 }): CleanupEvidence {
 	const { target } = input;
+	const provider = hostStoreProviderIdentity();
 	const transcriptIdentity = input.transcriptIdentity ?? target.transcriptIdentity;
 	const retainedArtifactsSide = [
 		input.retainedArtifactsSuccessorPath,
@@ -7165,6 +7171,7 @@ function hostStoreDeleteReceipt(input: {
 	return {
 		cleanupReceiptVersion: 1,
 		hostStorage: true,
+		...(provider !== undefined ? { hostStorageModule: provider } : {}),
 		phase: input.phase,
 		sessionId: target.sessionId,
 		sessionsRoot: target.sessionsRoot,
@@ -7396,6 +7403,13 @@ async function validateHostStoreDelete(
 	if (typeof storage.deleteSessionVerified !== "function")
 		return fail("invalid_input", "The configured host session store does not support verified deletion.");
 	if (cleanup) {
+		const provider = hostStoreProviderIdentity();
+		if (provider === undefined || cleanup.hostStorageModule !== provider)
+			return fail(
+				"cleanup_pending",
+				"Host-store cleanup receipt belongs to a different host session store provider; restore that provider to finish the deletion.",
+				cleanup,
+			);
 		const replay = replayHostStoreDeleteTarget(cleanup);
 		if ("ok" in replay) return replay;
 		if (
@@ -7462,6 +7476,22 @@ async function validateHostStoreDelete(
 	return { storage, target, metadataRoot: canonicalRequestedRoot };
 }
 
+async function hostStoreTranscriptAbsent(storage: SessionStorage, target: VerifiedSessionDeleteTarget): Promise<boolean> {
+	const candidates = [
+		target.transcriptPath,
+		target.detachedTranscriptPath,
+		target.retainedTranscriptSuccessorPath,
+		target.retainedTranscriptPlaceholderPath,
+		target.retainedTranscriptUnknownPath,
+	].filter((candidate): candidate is string => candidate !== undefined);
+	try {
+		for (const candidate of candidates) if (await storage.exists(candidate)) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function executeHostStoreDelete(
 	broker: Broker,
 	identity: string,
@@ -7526,15 +7556,41 @@ async function executeHostStoreDelete(
 					});
 					return pending;
 				}
+				// Artifacts are already removed, so the transcript unlink may have landed before its
+				// completion was recorded. Absence in the host store is completion evidence; any other
+				// verification failure stays replayable instead of becoming an immutable terminal error.
+				const transcriptGone =
+					error.kind === "stat" &&
+					(await hostStoreTranscriptAbsent(validated.storage, target));
+				if (!transcriptGone) {
+					const receipt = hostStoreDeleteReceipt({
+						target,
+						metadataRoot: validated.metadataRoot,
+						phase: "transcript",
+						artifactsRemoved: true,
+						detachedTranscriptPath: target.detachedTranscriptPath,
+						retainedTranscriptSuccessorPath: target.retainedTranscriptSuccessorPath,
+						retainedTranscriptPlaceholderPath: target.retainedTranscriptPlaceholderPath,
+						retainedTranscriptUnknownPath: target.retainedTranscriptUnknownPath,
+					});
+					const pending = fail(
+						"cleanup_pending",
+						`Saved session host-store cleanup remains pending in transcript: ${error.message}`,
+						receipt,
+					);
+					await broker.ledger.transition(identity, "effect_started", {
+						intendedSessionId: id,
+						response: pending,
+					});
+					return pending;
+				}
+				result = { kind: "deleted" };
+			} else {
 				return fail(
-					"invalid_input",
-					`Saved session deletion verification failed (${error.kind}): ${error.message}`,
+					"unavailable",
+					`Unable to delete saved session transcript: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
-			return fail(
-				"unavailable",
-				`Unable to delete saved session transcript: ${error instanceof Error ? error.message : String(error)}`,
-			);
 		}
 		if (
 			result.kind === "cleanup_pending" &&

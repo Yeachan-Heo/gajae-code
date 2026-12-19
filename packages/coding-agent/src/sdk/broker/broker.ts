@@ -350,6 +350,8 @@ export type BrokerCleanupEvidence = {
 	cleanupReceiptVersion?: 1;
 	/** Delete cleanup replayed through the configured host session store instead of managed files. */
 	hostStorage?: true;
+	/** Trusted module specifier of the host store that owns this receipt; replay refuses any other provider. */
+	hostStorageModule?: string;
 	/** Ledger-bound deletion target; never reconstructed from a retry request. */
 	sessionsRoot?: string;
 	transcriptPath?: string;
