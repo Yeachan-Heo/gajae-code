@@ -63,6 +63,7 @@ import {
 	hasBrokerRuntimeAbortCapability,
 } from "../src/sdk/host/control/runtime-gate";
 import { resolveManagedScope } from "../src/sdk/session-readonly/scope";
+import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 import { prepareManagedSessionScopeForWrite } from "../src/session/internal/managed-session-scope";
 import { SessionManager } from "../src/session/session-manager";
 import {
@@ -2383,7 +2384,7 @@ describe("SDK broker identity and discovery", () => {
 			}),
 		);
 		try {
-			const discovery = await waitForDiscovery(dir, children);
+			let discovery = await waitForDiscovery(dir, children);
 			// The losing broker exits once it observes the winner's discovery record.
 			// Poll instead of a fixed delay so the assertion is robust to CI scheduling
 			// (the loser's exit can lag the discovery write under load).
@@ -2393,6 +2394,16 @@ describe("SDK broker identity and discovery", () => {
 			expect(exited).toHaveLength(1);
 			const owner = children.find(child => child.exitCode === null);
 			expect(owner).toBeDefined();
+			// Discovery may briefly publish the contender that is about to exit; wait for
+			// the surviving broker's record before comparing PIDs.
+			for (let attempt = 0; attempt < 200; attempt++) {
+				const current = await readBrokerDiscovery(dir);
+				if (current?.pid === owner!.pid) {
+					discovery = current;
+					break;
+				}
+				await sleep(25);
+			}
 			expect(discovery.pid).toBe(owner!.pid!);
 			owner!.kill("SIGTERM");
 			await Promise.all(children.map(child => child.exited));
@@ -4006,6 +4017,59 @@ describe("SDK broker identity and discovery", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("replays a legacy file-delete receipt through file storage when host storage is configured", async () => {
+		const dir = await temp();
+		const cwd = path.join(dir, "repo");
+		const sessionId = "legacy-host-config-delete";
+		const sessionPath = await managedSessionPath(dir, cwd, sessionId);
+		await fs.writeFile(
+			sessionPath,
+			`${JSON.stringify({ type: "session", id: sessionId, timestamp: new Date().toISOString(), cwd })}\n`,
+		);
+		const broker = new Broker({ agentDir: dir });
+		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		FileSessionStorage.prototype.deleteSessionVerified = async target => ({
+			kind: "cleanup_pending" as const,
+			phase: "transcript" as const,
+			error: new Error("legacy cleanup remains pending"),
+			transcriptIdentity: target.transcriptIdentity,
+		});
+		try {
+			await broker.start();
+			const input = { sessionId, sessionPath, cwd };
+			const pending = (await broker.handleRequest(
+				"session.delete",
+				input,
+				"legacy-host-config-key",
+			)) as BrokerResponse;
+			expect(pending).toMatchObject({ ok: false, error: { code: "cleanup_pending" } });
+			if (pending.ok || !pending.error.cleanup) throw new Error("Expected a legacy cleanup receipt");
+			expect(pending.error.cleanup.hostStorage).toBeUndefined();
+			FileSessionStorage.prototype.deleteSessionVerified = originalDelete;
+			process.env[HOST_SESSION_STORAGE_MODULE_ENV] = path.join(
+				import.meta.dir,
+				"fixtures",
+				"host-session-storage-module.ts",
+			);
+			delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			resetHostSessionStorageForTests();
+			const completed = await broker.handleRequest("session.delete", { sessionId }, "legacy-host-config-key");
+			expect(completed).toMatchObject({ ok: true, result: { sessionId } });
+			expect(syncFs.existsSync(sessionPath)).toBe(false);
+		} finally {
+			FileSessionStorage.prototype.deleteSessionVerified = originalDelete;
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await broker.stop();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects traversal and conflicting session-id aliases before lifecycle state access", async () => {
 		const dir = await temp();
 		const broker = new Broker({ agentDir: dir });

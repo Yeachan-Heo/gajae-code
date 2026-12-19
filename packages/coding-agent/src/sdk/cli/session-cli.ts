@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -12,6 +12,7 @@ import {
 	type PublicFailureKind,
 } from "../../cli/public-command-errors";
 import type { EvidenceReference } from "../../cli/public-command-evidence";
+import { loadHostSessionStorage } from "../../session/host-session-storage";
 import { repo as resolveGitRepository } from "../../utils/git";
 import { ensureBroker } from "../broker/ensure";
 import { normalizeBrokerLockRefusalError } from "../broker/lock-refusal";
@@ -51,6 +52,7 @@ import { adapterDispositionError, findOperation, type OperationKind } from "../p
 import { normalizeSdkRevisionInput } from "../protocol/revision-contracts";
 import { type SessionAttachment, SessionRouter, SessionRouterError, type SessionRouterFrame } from "../router";
 import { SessionListTraversalError, sessionListPageFromResponse, traverseSessionList } from "../session-list";
+import type { SessionStorageRangeSnapshot, SessionStorageStat } from "../session-readonly/storage";
 import { SESSION_REQUEST_TIMEOUT_MS } from "../session-reconnect";
 import {
 	type SdkCheckpointRecordV1,
@@ -137,6 +139,7 @@ const TAIL_OFFLINE_SCAN_CHUNK_BYTES = 64 * 1024;
 const TAIL_OFFLINE_MAX_SCAN_BYTES = 4 * 1024 * 1024;
 const TAIL_OFFLINE_MAX_SCANNED_LINES = 4_096;
 const TAIL_OFFLINE_MAX_LINE_BYTES = 256 * 1024;
+const HOST_TAIL_HASH_CHUNK_BYTES = 1024 * 1024;
 const transcriptDecoder = new TextDecoder("utf-8", { fatal: true });
 const SEARCH_PROBE_TIMEOUT_MS = 2_000;
 const SEARCH_PROBE_MAX_ROWS = 100;
@@ -1606,6 +1609,26 @@ function matchesRetainedTranscriptIdentity(
 	}
 }
 
+function matchesRetainedTranscriptStorageIdentity(
+	identity: SessionLifecycleSavedSessionIdentity,
+	stat: SessionStorageStat,
+): boolean {
+	try {
+		return (
+			stat.isFile &&
+			stat.dev === BigInt(identity.dev) &&
+			stat.ino === BigInt(identity.ino) &&
+			(stat.nlink ?? 1n) === BigInt(identity.nlink) &&
+			stat.size === identity.size &&
+			stat.mtimeMs === identity.mtimeMs &&
+			stat.mtimeNs === BigInt(identity.mtimeNs) &&
+			stat.ctimeNs === BigInt(identity.ctimeNs)
+		);
+	} catch {
+		return false;
+	}
+}
+
 function retainedTranscriptCorrupt(): RetainedTranscriptTailError {
 	return new RetainedTranscriptTailError(
 		"corrupt",
@@ -1726,6 +1749,77 @@ async function readRetainedTranscriptTail(
 	savedSession: SessionLifecycleSavedSession,
 	afterTranscriptId?: string,
 ): Promise<unknown[]> {
+	const hostStorage = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (hostStorage) {
+		try {
+			const storage = await hostStorage;
+			if (savedSession.identity.size < 0 || !Number.isSafeInteger(savedSession.identity.size))
+				throw retainedTranscriptUnavailable();
+			let readRangeSnapshot: ((start: number, length: number) => Promise<SessionStorageRangeSnapshot>) | undefined;
+			if (storage.readRangeSync) {
+				readRangeSnapshot = async (start, length) => storage.readRangeSync!(savedSession.path, start, length);
+			} else if (storage.readRange) {
+				readRangeSnapshot = (start, length) => storage.readRange!(savedSession.path, start, length);
+			} else {
+				// Host stores are required to provide readSnapshotSync. Serve bounded tail ranges
+				// from that exact descriptor snapshot when both optional range reads are omitted.
+				const snapshot = storage.readSnapshotSync(savedSession.path);
+				if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, snapshot.stat))
+					throw retainedTranscriptIdentityMismatch();
+				if (snapshot.bytes.byteLength !== savedSession.identity.size) throw retainedTranscriptUnavailable();
+				readRangeSnapshot = (start, length) => {
+					if (
+						!Number.isSafeInteger(start) ||
+						!Number.isSafeInteger(length) ||
+						start < 0 ||
+						length < 0 ||
+						start > snapshot.bytes.byteLength - length
+					)
+						return Promise.reject(retainedTranscriptUnavailable());
+					return Promise.resolve({ bytes: snapshot.bytes.subarray(start, start + length), stat: snapshot.stat });
+				};
+			}
+			const before = storage.statSync(savedSession.path);
+			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, before))
+				throw retainedTranscriptIdentityMismatch();
+			if (before.size !== savedSession.identity.size) throw retainedTranscriptUnavailable();
+			const hasher = createHash("sha256");
+			for (let offset = 0; offset < before.size; offset += HOST_TAIL_HASH_CHUNK_BYTES) {
+				const length = Math.min(HOST_TAIL_HASH_CHUNK_BYTES, before.size - offset);
+				const range = await readRangeSnapshot(offset, length);
+				if (range.bytes.byteLength !== length) throw retainedTranscriptUnavailable();
+				if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, range.stat))
+					throw retainedTranscriptIdentityMismatch();
+				hasher.update(range.bytes);
+			}
+			if (hasher.digest("hex") !== savedSession.identity.sha256) throw retainedTranscriptIdentityMismatch();
+			const entries = await scanRetainedTranscriptTail(
+				{
+					size: before.size,
+					readRange: async (start, end) => {
+						const range = await readRangeSnapshot(start, end - start);
+						if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, range.stat))
+							throw new RetainedTranscriptTailError(
+								"changed",
+								"Retained transcript history changed while reading; refusing to replay it.",
+							);
+						return range.bytes;
+					},
+				},
+				{ boundaryId: afterTranscriptId },
+			);
+			const after = storage.statSync(savedSession.path);
+			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, after))
+				throw new RetainedTranscriptTailError(
+					"changed",
+					"Retained transcript history changed while reading; refusing to replay it.",
+				);
+			return entries;
+		} catch (error) {
+			if (error instanceof RetainedTranscriptTailError) throw error;
+			throw retainedTranscriptUnavailable();
+		}
+	}
 	let descriptor: fs.FileHandle | undefined;
 	try {
 		descriptor = await fs.open(savedSession.path, retainedTranscriptOpenFlags());

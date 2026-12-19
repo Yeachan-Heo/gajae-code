@@ -45,6 +45,11 @@ import {
 	GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV,
 } from "../../gjc-runtime/session-state-sidecar";
 import {
+	isValidHostSessionStorageModuleSpecifier,
+	loadHostSessionStorage,
+	resolveConfiguredHostSessionStorageModule,
+} from "../../session/host-session-storage";
+import {
 	artifactTreePayloadAbsent,
 	type ManagedGcProtocolScopeInspector,
 	managedGcProtocolScopeInspectorForScope,
@@ -68,7 +73,10 @@ import {
 import { liveSessionOwnershipModeFor, type SessionOwnershipMode } from "../../session/session-ownership-mode";
 import {
 	FileSessionStorage,
+	type NativeDirectoryTreeSnapshot,
+	type SessionArtifactsDeletionAuthority,
 	SessionDeleteVerificationError,
+	type SessionStorage,
 	type SessionStorageFileIdentity,
 	type VerifiedSessionDeleteResult,
 	type VerifiedSessionDeleteTarget,
@@ -97,7 +105,7 @@ import {
 	resolveManagedSessionScope,
 } from "../session-directory";
 import { validateManagedArtifactTree } from "../session-readonly/inspection";
-import type { ManagedScope } from "../session-readonly/scope";
+import { identityFor, type ManagedScope } from "../session-readonly/scope";
 import type { SessionStorageSnapshot } from "../session-readonly/storage";
 import {
 	lifecycleKnownSecrets,
@@ -749,6 +757,8 @@ export interface SessionLifecycleLaunchRequestBase {
 	 */
 	modelId?: string;
 	modelPreset?: string;
+	/** Broker-verified host session storage module carried across the host launch boundary. */
+	hostSessionStorageModule?: string;
 	mcpServers?: SessionLifecycleMcpServer[];
 	worktree?: SessionLifecycleWorktreeTarget;
 	/** Absent means the stock immediate contract; `deferred` prepares the session. */
@@ -944,6 +954,8 @@ export function readSessionLifecycleLaunchRequest(
 			(typeof request.effectMarker !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(request.effectMarker))) ||
 		(request.modelId !== undefined && (typeof request.modelId !== "string" || !request.modelId.trim())) ||
 		(request.modelPreset !== undefined && (typeof request.modelPreset !== "string" || !request.modelPreset)) ||
+		(request.hostSessionStorageModule !== undefined &&
+			!isValidHostSessionStorageModuleSpecifier(request.hostSessionStorageModule)) ||
 		(request.mcpServers !== undefined && !isSessionLifecycleMcpServers(request.mcpServers)) ||
 		!hasValidLifecycleDeadlines(
 			{
@@ -1651,6 +1663,7 @@ type ValidatedTranscript = {
 	path: string;
 	id: string;
 	identity: SessionLifecycleTranscriptIdentity;
+	storageIdentity?: { nlink: string; ctimeNs: string };
 };
 
 function serializeTranscriptIdentity(identity: {
@@ -1669,6 +1682,22 @@ function serializeTranscriptIdentity(identity: {
 		mtimeNs: identity.mtimeNs.toString(),
 		sha256: identity.sha256,
 	};
+}
+
+/** Compare existing directories by canonical identity so workspace symlink aliases agree. */
+function sameExistingWorkspace(left: string, right: string): boolean {
+	try {
+		const leftIdentity = identityFor(left);
+		const rightIdentity = identityFor(right);
+		return (
+			leftIdentity.ok &&
+			rightIdentity.ok &&
+			leftIdentity.platform === rightIdentity.platform &&
+			leftIdentity.canonicalPath === rightIdentity.canonicalPath
+		);
+	} catch {
+		return false;
+	}
 }
 async function managedCandidates(
 	broker: Broker,
@@ -1694,6 +1723,130 @@ async function managedCandidates(
 	return { candidates: listed.owned, migrationPolicy: migration, scope: resolved.scope };
 }
 
+/**
+ * Admission of a saved transcript when the host supplies the session store (GJC_SESSION_STORAGE_MODULE).
+ * The filesystem inventory cannot see that store, so the store itself is read: the transcript must sit under
+ * the broker's sessions directory, its header must carry the requested session id and workspace, and a
+ * caller-supplied content digest must match. A store that cannot load refuses; nothing falls back to files.
+ */
+async function validateHostStoredTranscript(
+	broker: Broker,
+	cwd: string,
+	suppliedPath: string | undefined,
+	expectedSessionId: string | undefined,
+	label: "Saved" | "Source",
+	expectedIdentity: unknown,
+	loading: Promise<SessionStorage>,
+): Promise<ValidatedTranscript | BrokerResponse> {
+	if (label !== "Saved")
+		return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return fail("invalid_input", "The configured host session storage could not be loaded.");
+	}
+	const migration = await broker.settings.resolveDirectoryMigration(cwd);
+	if (migration !== "copy-retain" && migration !== "disabled")
+		return fail("invalid_input", "Broker directory migration policy is invalid.");
+	if (!suppliedPath || !expectedSessionId || !isCanonicalSessionId(expectedSessionId))
+		return fail("invalid_input", "Saved session does not match the requested workspace and session id.");
+	const canonicalPath = path.resolve(suppliedPath);
+	const relative = path.relative(path.resolve(broker.settings.agentDir, "sessions"), canonicalPath);
+	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !canonicalPath.endsWith(".jsonl"))
+		return fail("invalid_input", "Saved session is outside the host-supplied session store scope.");
+	let snapshot: SessionStorageSnapshot;
+	try {
+		if (!storage.readSnapshotSync) throw new Error("readSnapshotSync is not implemented");
+		snapshot = storage.readSnapshotSync(canonicalPath);
+	} catch {
+		return fail("not_found", "Requested saved session does not exist in the host-supplied session store.");
+	}
+	let header: { type?: unknown; id?: unknown; cwd?: unknown };
+	try {
+		const text = Buffer.from(snapshot.bytes).toString("utf8");
+		header = JSON.parse(text.slice(0, text.includes("\n") ? text.indexOf("\n") : text.length));
+	} catch {
+		return fail("invalid_input", "Saved session header in the host-supplied store is unreadable.");
+	}
+	if (
+		header.type !== "session" ||
+		header.id !== expectedSessionId ||
+		typeof header.cwd !== "string" ||
+		!sameExistingWorkspace(header.cwd, cwd)
+	)
+		return fail("invalid_input", "Saved session does not match the requested workspace and session id.");
+	const sha256 = createHash("sha256").update(snapshot.bytes).digest("hex");
+	const actualIdentity = {
+		dev: snapshot.stat.dev,
+		ino: snapshot.stat.ino,
+		size: snapshot.stat.size,
+		mtimeMs: snapshot.stat.mtimeMs,
+		mtimeNs: snapshot.stat.mtimeNs,
+		sha256,
+	};
+	if (expectedIdentity !== undefined && !sameSavedTranscriptIdentity(actualIdentity, expectedIdentity))
+		return fail("invalid_input", "Saved session transcript identity does not match the requested snapshot.");
+	return {
+		path: canonicalPath,
+		id: expectedSessionId,
+		identity: serializeTranscriptIdentity(actualIdentity),
+		storageIdentity: {
+			nlink: (snapshot.stat.nlink ?? 1n).toString(),
+			ctimeNs: snapshot.stat.ctimeNs.toString(),
+		},
+	};
+}
+
+/**
+ * session.list resolution of one saved session by id when the host supplies the session store.
+ * Returns undefined when no store is configured (the filesystem inventory applies). Otherwise the
+ * store is scanned under the broker sessions directory and each candidate is admitted through the
+ * same checks as a resume, so workspace and session identity are preserved; nothing is read from
+ * plaintext files.
+ */
+export async function resolveHostStoredSavedSession(
+	broker: Broker,
+	cwd: string,
+	sessionId: string,
+): Promise<{ savedSession: Record<string, unknown> } | { omission: Record<string, unknown> } | undefined> {
+	const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (!loading) return undefined;
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return { omission: { sessionId, reason: "candidate_scan_failed" } };
+	}
+	const directory = path.resolve(broker.settings.agentDir, "sessions");
+	let files: string[];
+	try {
+		files = storage.listFilesSync(directory, "*.jsonl");
+	} catch {
+		return { omission: { sessionId, reason: "candidate_scan_failed" } };
+	}
+	const matches: ValidatedTranscript[] = [];
+	for (const file of files) {
+		const admitted = await validateHostStoredTranscript(broker, cwd, file, sessionId, "Saved", undefined, loading);
+		if (!("ok" in admitted)) matches.push(admitted);
+	}
+	if (matches.length === 0) return { omission: { sessionId, reason: "candidate_not_found" } };
+	if (matches.length > 1)
+		return { omission: { sessionId, reason: "candidate_ambiguous", candidateCount: matches.length } };
+	const match = matches[0]!;
+	return {
+		savedSession: {
+			id: match.id,
+			path: match.path,
+			identity: {
+				...match.identity,
+				nlink: match.storageIdentity?.nlink ?? "1",
+				ctimeNs: match.storageIdentity?.ctimeNs ?? match.identity.mtimeNs,
+			},
+		},
+	};
+}
+
 async function validateSavedTranscript(
 	broker: Broker,
 	cwd: string,
@@ -1702,6 +1855,17 @@ async function validateSavedTranscript(
 	label: "Saved" | "Source",
 	expectedIdentity?: unknown,
 ): Promise<ValidatedTranscript | BrokerResponse> {
+	const hostStorage = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (hostStorage)
+		return validateHostStoredTranscript(
+			broker,
+			cwd,
+			suppliedPath,
+			expectedSessionId,
+			label,
+			expectedIdentity,
+			hostStorage,
+		);
 	const inventory = await managedCandidates(broker, cwd, label);
 	if ("ok" in inventory) return inventory;
 	const canonicalPath = suppliedPath ? path.resolve(suppliedPath) : undefined;
@@ -1765,6 +1929,35 @@ async function validateLiveResumeScope(
 		return fail("endpoint_stale", "Live session does not match the requested resume scope.");
 	const sessionPath = text(input.sessionPath);
 	if (!sessionPath) return fail("invalid_input", "sessionPath is required to resume a saved session.");
+	const hostStorage = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (hostStorage) {
+		const validated = await validateHostStoredTranscript(
+			broker,
+			cwd,
+			sessionPath,
+			requestedSessionId,
+			"Saved",
+			undefined,
+			hostStorage,
+		);
+		if ("ok" in validated) return validated;
+		const sessionIdentity = {
+			dev: BigInt(validated.identity.dev),
+			ino: BigInt(validated.identity.ino),
+			size: validated.identity.size,
+			mtimeMs: validated.identity.mtimeMs,
+			mtimeNs: BigInt(validated.identity.mtimeNs),
+			sha256: validated.identity.sha256,
+		};
+		if (input.sessionIdentity !== undefined && !sameSavedTranscriptIdentity(sessionIdentity, input.sessionIdentity))
+			return fail("invalid_input", "Saved session transcript identity does not match the requested snapshot.");
+		return {
+			cwd,
+			stateRoot: root,
+			sessionPath: validated.path,
+			sessionIdentity,
+		};
+	}
 	const inventory = await managedCandidates(broker, cwd, "Saved");
 	if ("ok" in inventory)
 		return fail("endpoint_stale", "Requested saved session could not be verified for the requested workspace.");
@@ -1920,6 +2113,30 @@ export type SpawnChildHostLaunch = {
 	terminationStartDeadlineAt: number;
 };
 
+/**
+ * The host-session storage module this broker verified and must hand to the session hosts it
+ * launches. A configured but rejected or ambiguous module fails the launch instead of letting
+ * the host fall back to plaintext file storage; an unset module preserves ordinary file storage.
+ */
+function brokerHostSessionStorageModule(): string | undefined {
+	const resolution = resolveConfiguredHostSessionStorageModule();
+	if (resolution.kind === "unset") return undefined;
+	if (resolution.kind === "trusted") return resolution.specifier;
+	if (resolution.kind === "untrusted") {
+		throw new Error(
+			"Host session storage module provenance is not trusted; refusing to launch a session host without it.",
+		);
+	}
+	if (resolution.kind === "rejected") {
+		throw new Error(
+			"Host session storage module configuration was rejected during project dotenv sanitization; refusing to launch a session host without it.",
+		);
+	}
+	throw new Error(
+		"Host session storage module provenance is incomplete; refusing to launch a session host without it.",
+	);
+}
+
 export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
@@ -1936,6 +2153,7 @@ export function prepareSpawnChildHostLaunch(
 	const stateRoot = defaultStateRoot(cwd);
 	const effectMarker = randomUUID();
 	const deadlines = deriveLifecycleDeadlines(input.receivedAt ?? Date.now(), DEFAULT_READINESS_TIMEOUT_MS);
+	const hostSessionStorageModule = input.ephemeral === true ? undefined : brokerHostSessionStorageModule();
 	const request: SessionLifecycleLaunchRequest = {
 		operation: "session.create",
 		sessionId: childId,
@@ -1946,6 +2164,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.ephemeral === true ? { ephemeral: true } : {}),
 		...(input.modelId === undefined ? {} : { modelId: input.modelId }),
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
+		...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
 	};
 	const cmd = command(broker, input.ephemeral === true);
 	const inherited = sessionHostInheritedEnv(broker, cmd);
@@ -6674,6 +6893,11 @@ type ValidatedDelete = {
 	taskArtifactOwnerCaptureError?: string;
 	inspectProtocol?: ManagedGcProtocolScopeInspector;
 };
+type ValidatedHostDelete = {
+	storage: SessionStorage;
+	target: VerifiedSessionDeleteTarget;
+	metadataRoot: string;
+};
 function cleanupIdentity(
 	identity: BrokerCleanupEvidence["transcriptIdentity"],
 	allowEmptySha256 = false,
@@ -6912,6 +7136,544 @@ export function canonicalDeleteLocatorPath(pathname: string): string {
 			current = parent;
 		}
 	}
+}
+
+function hostStoreProviderIdentity(): string | undefined {
+	const resolution = resolveConfiguredHostSessionStorageModule();
+	return resolution.kind === "trusted" ? resolution.specifier : undefined;
+}
+
+function hostStoreDeleteReceipt(input: {
+	target: VerifiedSessionDeleteTarget;
+	transcriptIdentity?: SessionStorageFileIdentity;
+	metadataRoot: string;
+	phase: "artifacts" | "transcript";
+	artifactsRemoved?: boolean;
+	artifactsAbsentAtAuthorization?: true;
+	artifactsIdentity?: SessionStorageFileIdentity;
+	artifactTree?: NativeDirectoryTreeSnapshot;
+	detachedArtifactsPath?: string;
+	retainedArtifactsSuccessorPath?: string;
+	retainedArtifactsPlaceholderPath?: string;
+	retainedArtifactsUnknownPath?: string;
+	detachedTranscriptPath?: string;
+	retainedTranscriptSuccessorPath?: string;
+	retainedTranscriptPlaceholderPath?: string;
+	retainedTranscriptUnknownPath?: string;
+}): CleanupEvidence {
+	const { target } = input;
+	const provider = hostStoreProviderIdentity();
+	const transcriptIdentity = input.transcriptIdentity ?? target.transcriptIdentity;
+	const retainedArtifactsSide = [
+		input.retainedArtifactsSuccessorPath,
+		input.retainedArtifactsPlaceholderPath,
+		input.retainedArtifactsUnknownPath,
+	].some(candidate => candidate !== undefined);
+	return {
+		cleanupReceiptVersion: 1,
+		hostStorage: true,
+		...(provider !== undefined ? { hostStorageModule: provider } : {}),
+		phase: input.phase,
+		sessionId: target.sessionId,
+		sessionsRoot: target.sessionsRoot,
+		transcriptPath: target.transcriptPath,
+		cwd: target.cwd,
+		metadataRoot: input.metadataRoot,
+		transcriptIdentity: serializeCleanupIdentity(transcriptIdentity),
+		...(input.artifactsRemoved === true ? { artifactsRemoved: true } : {}),
+		...(input.artifactsAbsentAtAuthorization === true && input.artifactsRemoved !== true
+			? { artifactsAbsentAtAuthorization: true as const }
+			: {}),
+		...(input.artifactsIdentity ? { artifactsIdentity: serializeCleanupIdentity(input.artifactsIdentity) } : {}),
+		...(input.artifactTree && input.artifactsIdentity && target.plannedArtifactsPath
+			? {
+					artifactTree: {
+						identity: serializeCleanupIdentity(input.artifactsIdentity),
+						snapshot: input.artifactTree,
+						plannedPath: target.plannedArtifactsPath,
+					},
+				}
+			: {}),
+		...(input.detachedArtifactsPath ? { detachedArtifactsPath: input.detachedArtifactsPath } : {}),
+		...(input.retainedArtifactsSuccessorPath
+			? { retainedArtifactsSuccessorPath: input.retainedArtifactsSuccessorPath }
+			: {}),
+		...(input.retainedArtifactsPlaceholderPath
+			? { retainedArtifactsPlaceholderPath: input.retainedArtifactsPlaceholderPath }
+			: {}),
+		...(input.retainedArtifactsUnknownPath
+			? { retainedArtifactsUnknownPath: input.retainedArtifactsUnknownPath }
+			: {}),
+		...(input.artifactsRemoved !== true
+			? { retainedArtifactsSideAuthority: retainedArtifactsSide ? "retained" : "none" }
+			: {}),
+		...(input.detachedTranscriptPath ? { detachedTranscriptPath: input.detachedTranscriptPath } : {}),
+		...(input.retainedTranscriptSuccessorPath
+			? { retainedTranscriptSuccessorPath: input.retainedTranscriptSuccessorPath }
+			: {}),
+		...(input.retainedTranscriptPlaceholderPath
+			? { retainedTranscriptPlaceholderPath: input.retainedTranscriptPlaceholderPath }
+			: {}),
+		...(input.retainedTranscriptUnknownPath
+			? { retainedTranscriptUnknownPath: input.retainedTranscriptUnknownPath }
+			: {}),
+		...(target.plannedArtifactsPath ? { plannedArtifactsPath: target.plannedArtifactsPath } : {}),
+		...(target.plannedTranscriptPath ? { plannedTranscriptPath: target.plannedTranscriptPath } : {}),
+	};
+}
+
+function replayHostStoreDeleteTarget(
+	cleanup: CleanupEvidence,
+): { target: VerifiedSessionDeleteTarget; metadataRoot: string } | BrokerResponse {
+	if (
+		cleanup.hostStorage !== true ||
+		cleanup.cleanupReceiptVersion !== 1 ||
+		(cleanup.phase !== "artifacts" && cleanup.phase !== "transcript") ||
+		!cleanup.sessionId ||
+		!isCanonicalSessionId(cleanup.sessionId) ||
+		!cleanup.sessionsRoot ||
+		!cleanup.transcriptPath ||
+		!cleanup.cwd ||
+		!cleanup.metadataRoot
+	)
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks a complete ledger-bound deletion target.");
+	const parsed = cleanupIdentity(cleanup.transcriptIdentity);
+	const transcriptIdentity: SessionStorageFileIdentity | undefined =
+		parsed?.nlink !== undefined ? { ...parsed, nlink: parsed.nlink } : undefined;
+	if (!transcriptIdentity)
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks exact transcript identity authority.");
+	const plannedArtifactsPath = cleanup.plannedArtifactsPath;
+	const plannedTranscriptPath = cleanup.plannedTranscriptPath;
+	const validPlannedPath = (candidate: string | undefined): candidate is string =>
+		candidate !== undefined &&
+		path.dirname(candidate) === path.dirname(cleanup.transcriptPath!) &&
+		path.basename(candidate).startsWith(".gjc-delete-");
+	if (!validPlannedPath(plannedArtifactsPath) || !validPlannedPath(plannedTranscriptPath))
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks preauthorized quarantine paths.");
+	if (cleanup.phase === "transcript" && cleanup.artifactsRemoved !== true)
+		return fail("terminal_uncertain", "Host-store transcript cleanup lacks artifact completion proof.");
+	const artifactsIdentity = cleanupIdentity(cleanup.artifactsIdentity, true, false);
+	const artifactTreeIdentity = cleanup.artifactTree
+		? cleanupIdentity(cleanup.artifactTree.identity, true, false)
+		: undefined;
+	if (
+		cleanup.artifactsRemoved === true &&
+		(artifactsIdentity || cleanup.artifactTree || cleanup.detachedArtifactsPath)
+	)
+		return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains artifact authority.");
+	if (cleanup.artifactsRemoved === true && cleanup.artifactsAbsentAtAuthorization !== undefined)
+		return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains absence authority.");
+	if (cleanup.artifactsAbsentAtAuthorization !== undefined && cleanup.artifactsAbsentAtAuthorization !== true)
+		return fail("terminal_uncertain", "Host-store artifact absence receipt is invalid.");
+	if (cleanup.artifactsRemoved !== true && cleanup.artifactsAbsentAtAuthorization === true) {
+		if (artifactsIdentity || cleanup.artifactTree || cleanup.detachedArtifactsPath)
+			return fail("terminal_uncertain", "Host-store artifact absence receipt retains artifact authority.");
+	} else if (cleanup.artifactsRemoved !== true && (!artifactsIdentity || !artifactTreeIdentity)) {
+		return fail(
+			"terminal_uncertain",
+			"Host-store artifact cleanup receipt lacks persisted artifact-tree identity authority.",
+		);
+	}
+	if (cleanup.artifactsRemoved !== true && (artifactsIdentity !== undefined) !== (artifactTreeIdentity !== undefined))
+		return fail("terminal_uncertain", "Host-store artifact cleanup receipt lacks its immutable tree snapshot.");
+	if (
+		artifactsIdentity &&
+		artifactTreeIdentity &&
+		(artifactsIdentity.dev !== artifactTreeIdentity.dev || artifactsIdentity.ino !== artifactTreeIdentity.ino)
+	)
+		return fail("terminal_uncertain", "Host-store artifact cleanup tree does not match its root identity.");
+	return {
+		metadataRoot: cleanup.metadataRoot,
+		target: {
+			sessionsRoot: cleanup.sessionsRoot,
+			transcriptPath: cleanup.transcriptPath,
+			sessionId: cleanup.sessionId,
+			cwd: cleanup.cwd,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			...(cleanup.artifactsRemoved === true ? { artifactsRemoved: true } : {}),
+			...(cleanup.artifactsRemoved !== true && cleanup.artifactsAbsentAtAuthorization === true
+				? { artifactsAbsentAtAuthorization: true as const }
+				: {}),
+			...(cleanup.artifactsRemoved !== true && artifactsIdentity
+				? { expectedArtifactsIdentity: artifactsIdentity }
+				: {}),
+			...(cleanup.artifactsRemoved !== true && cleanup.artifactTree
+				? { expectedArtifactsTree: cleanup.artifactTree.snapshot }
+				: {}),
+			...(cleanup.detachedArtifactsPath ? { detachedArtifactsPath: cleanup.detachedArtifactsPath } : {}),
+			...(cleanup.retainedArtifactsSuccessorPath
+				? { retainedArtifactsSuccessorPath: cleanup.retainedArtifactsSuccessorPath }
+				: {}),
+			...(cleanup.retainedArtifactsPlaceholderPath
+				? { retainedArtifactsPlaceholderPath: cleanup.retainedArtifactsPlaceholderPath }
+				: {}),
+			...(cleanup.retainedArtifactsUnknownPath
+				? { retainedArtifactsUnknownPath: cleanup.retainedArtifactsUnknownPath }
+				: {}),
+			...(cleanup.detachedTranscriptPath ? { detachedTranscriptPath: cleanup.detachedTranscriptPath } : {}),
+			...(cleanup.retainedTranscriptSuccessorPath
+				? { retainedTranscriptSuccessorPath: cleanup.retainedTranscriptSuccessorPath }
+				: {}),
+			...(cleanup.retainedTranscriptPlaceholderPath
+				? { retainedTranscriptPlaceholderPath: cleanup.retainedTranscriptPlaceholderPath }
+				: {}),
+			...(cleanup.retainedTranscriptUnknownPath
+				? { retainedTranscriptUnknownPath: cleanup.retainedTranscriptUnknownPath }
+				: {}),
+		},
+	};
+}
+
+function hostStoreDeleteReceiptFromResult(
+	target: VerifiedSessionDeleteTarget,
+	metadataRoot: string,
+	result: Extract<VerifiedSessionDeleteResult, { kind: "cleanup_pending" }>,
+): CleanupEvidence | BrokerResponse {
+	if (
+		result.taskArtifactOwnerDeletionEvidence !== undefined ||
+		result.taskArtifactOwnerRetirementOutcome !== undefined ||
+		result.taskArtifactOwnerTranscriptDeleted === true ||
+		result.taskArtifactOwnerRetired === true ||
+		result.taskArtifactOwnerRetirementContinuation !== undefined ||
+		result.taskArtifactOwnerPayloadRetired === true ||
+		result.taskArtifactOwnerNamespaceRetained === true
+	)
+		return fail("unavailable", "Host session store deletion returned unsupported task-artifact-owner cleanup state.");
+	const resultTarget = { ...target, transcriptIdentity: result.transcriptIdentity };
+	if (result.phase === "transcript") {
+		return hostStoreDeleteReceipt({
+			target: resultTarget,
+			metadataRoot,
+			phase: "transcript",
+			artifactsRemoved: true,
+			detachedTranscriptPath: result.detachedTranscriptPath,
+			retainedTranscriptSuccessorPath: result.retainedSuccessorPath,
+			retainedTranscriptPlaceholderPath: result.retainedPlaceholderPath,
+			retainedTranscriptUnknownPath: result.retainedUnknownPath,
+		});
+	}
+	if (result.phase === "artifacts") {
+		return hostStoreDeleteReceipt({
+			target: resultTarget,
+			metadataRoot,
+			phase: "artifacts",
+			artifactsRemoved: target.artifactsRemoved === true ? true : undefined,
+			artifactsIdentity: result.artifactsIdentity,
+			artifactTree: result.artifactsTree,
+			detachedArtifactsPath: result.detachedArtifactsPath,
+			retainedArtifactsSuccessorPath: result.retainedSuccessorPath,
+			retainedArtifactsPlaceholderPath: result.retainedPlaceholderPath,
+			retainedArtifactsUnknownPath: result.retainedUnknownPath,
+		});
+	}
+	return fail("unavailable", "Host session store deletion returned unsupported task-artifact-owner cleanup state.");
+}
+
+async function validateHostStoreDelete(
+	broker: Broker,
+	input: Input,
+	id: string,
+	record: { locator: SessionLocatorV2 } | undefined,
+	cleanup: CleanupEvidence | undefined,
+	loading: Promise<SessionStorage>,
+): Promise<ValidatedHostDelete | BrokerResponse> {
+	const sessionPath = text(input.sessionPath);
+	const lexicalCwd = lifecycleCwd(input);
+	if (!sessionPath || !lexicalCwd)
+		return fail("invalid_input", "session.delete requires sessionPath and its configured cwd.");
+	const requestedRoot = stateRoot(input, lexicalCwd);
+	if (!requestedRoot || !hasDefaultStateRoot(lexicalCwd, requestedRoot))
+		return fail("invalid_input", "stateRoot must be the default .gjc/state for cwd.");
+	const cwd = canonicalExistingPath(lexicalCwd);
+	const canonicalRequestedRoot = canonicalExistingPath(requestedRoot);
+	if (
+		record &&
+		(canonicalExistingPath(record.locator.cwd) !== cwd ||
+			canonicalExistingPath(record.locator.stateRoot) !== canonicalRequestedRoot)
+	)
+		return fail("invalid_input", "session.delete locator does not match the indexed session.");
+	const candidatePath = canonicalDeleteLocatorPath(sessionPath);
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return fail("invalid_input", "The configured host session storage could not be loaded.");
+	}
+	if (typeof storage.deleteSessionVerified !== "function")
+		return fail("invalid_input", "The configured host session store does not support verified deletion.");
+	if (cleanup) {
+		const provider = hostStoreProviderIdentity();
+		if (provider === undefined || cleanup.hostStorageModule !== provider)
+			return fail(
+				"cleanup_pending",
+				"Host-store cleanup receipt belongs to a different host session store provider; restore that provider to finish the deletion.",
+				cleanup,
+			);
+		const replay = replayHostStoreDeleteTarget(cleanup);
+		if ("ok" in replay) return replay;
+		if (
+			replay.target.sessionId !== id ||
+			canonicalDeleteLocatorPath(replay.target.transcriptPath) !== candidatePath ||
+			canonicalExistingPath(replay.target.cwd) !== cwd ||
+			canonicalExistingPath(replay.metadataRoot) !== canonicalRequestedRoot
+		)
+			return fail("invalid_input", "Cleanup receipt does not match the requested saved-session locator.");
+		if (replay.target.detachedArtifactsPath === replay.target.plannedArtifactsPath)
+			replay.target.plannedArtifactsPath = path.join(
+				path.dirname(replay.target.transcriptPath),
+				`.gjc-delete-${randomUUID()}-artifacts`,
+			);
+		return { storage, target: replay.target, metadataRoot: canonicalRequestedRoot };
+	}
+	const validated = await validateHostStoredTranscript(
+		broker,
+		cwd,
+		candidatePath,
+		id,
+		"Saved",
+		input.sessionIdentity,
+		loading,
+	);
+	if ("ok" in validated) return validated;
+	const nlink = validated.storageIdentity?.nlink ?? "1";
+	if (!/^[0-9]+$/.test(nlink)) return fail("invalid_input", "Saved session transcript link identity is invalid.");
+	if (typeof storage.captureVerifiedDeleteArtifactsSync !== "function")
+		return fail(
+			"invalid_input",
+			"The configured host session store does not support verified artifact deletion authority.",
+		);
+	let artifactsAuthority: SessionArtifactsDeletionAuthority;
+	try {
+		artifactsAuthority = storage.captureVerifiedDeleteArtifactsSync(validated.path);
+	} catch (error) {
+		if (error instanceof SessionDeleteVerificationError)
+			return fail("invalid_input", `Saved session deletion verification failed (${error.kind}): ${error.message}`);
+		return fail(
+			"unavailable",
+			`Unable to inspect saved session artifacts: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	const target: VerifiedSessionDeleteTarget = {
+		sessionsRoot: path.resolve(broker.settings.agentDir, "sessions"),
+		transcriptPath: validated.path,
+		sessionId: id,
+		cwd,
+		transcriptIdentity: {
+			dev: BigInt(validated.identity.dev),
+			ino: BigInt(validated.identity.ino),
+			nlink: BigInt(nlink),
+			size: validated.identity.size,
+			mtimeNs: BigInt(validated.identity.mtimeNs),
+			sha256: validated.identity.sha256,
+		},
+		...(artifactsAuthority.kind === "present"
+			? { expectedArtifactsIdentity: artifactsAuthority.identity, expectedArtifactsTree: artifactsAuthority.tree }
+			: { artifactsAbsentAtAuthorization: true as const }),
+		plannedArtifactsPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-artifacts`),
+		plannedTranscriptPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-transcript`),
+	};
+	return { storage, target, metadataRoot: canonicalRequestedRoot };
+}
+
+async function hostStoreTranscriptAbsent(
+	storage: SessionStorage,
+	target: VerifiedSessionDeleteTarget,
+): Promise<boolean> {
+	const candidates = [
+		target.transcriptPath,
+		target.detachedTranscriptPath,
+		target.retainedTranscriptSuccessorPath,
+		target.retainedTranscriptPlaceholderPath,
+		target.retainedTranscriptUnknownPath,
+	].filter((candidate): candidate is string => candidate !== undefined);
+	try {
+		for (const candidate of candidates) if (await storage.exists(candidate)) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function executeHostStoreDelete(
+	broker: Broker,
+	identity: string,
+	id: string,
+	record: IndexedSession | undefined,
+	validated: ValidatedHostDelete,
+): Promise<BrokerResponse> {
+	const metadataPreflight = preflightLifecycleDeleteMetadata(validated.metadataRoot, id, record, value =>
+		processIncarnationForBroker(broker, value),
+	);
+	if ("ok" in metadataPreflight) return metadataPreflight;
+	const metadataCleanup = metadataPreflight.cleanup;
+	let target = { ...validated.target };
+	const preauthorized = hostStoreDeleteReceipt({
+		target,
+		metadataRoot: validated.metadataRoot,
+		phase: target.artifactsRemoved === true ? "transcript" : "artifacts",
+		artifactsRemoved: target.artifactsRemoved === true ? true : undefined,
+		artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
+		artifactsIdentity: target.expectedArtifactsIdentity,
+		artifactTree: target.expectedArtifactsTree,
+		detachedArtifactsPath: target.detachedArtifactsPath,
+		retainedArtifactsSuccessorPath: target.retainedArtifactsSuccessorPath,
+		retainedArtifactsPlaceholderPath: target.retainedArtifactsPlaceholderPath,
+		retainedArtifactsUnknownPath: target.retainedArtifactsUnknownPath,
+	});
+	await broker.ledger.transition(identity, "effect_started", {
+		intendedSessionId: id,
+		response: fail(
+			"cleanup_pending",
+			"Saved session host-store cleanup is preauthorized for durable reconciliation.",
+			preauthorized,
+		),
+	});
+	for (let attempt = 0; attempt < 4; attempt++) {
+		let result: VerifiedSessionDeleteResult;
+		try {
+			result = await validated.storage.deleteSessionVerified!(target);
+		} catch (error) {
+			if (error instanceof SessionDeleteVerificationError) {
+				if (target.artifactsRemoved !== true) {
+					const receipt = hostStoreDeleteReceipt({
+						target,
+						metadataRoot: validated.metadataRoot,
+						phase: "artifacts",
+						artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
+						artifactsIdentity: target.expectedArtifactsIdentity,
+						artifactTree: target.expectedArtifactsTree,
+						detachedArtifactsPath: target.detachedArtifactsPath,
+						retainedArtifactsSuccessorPath: target.retainedArtifactsSuccessorPath,
+						retainedArtifactsPlaceholderPath: target.retainedArtifactsPlaceholderPath,
+						retainedArtifactsUnknownPath: target.retainedArtifactsUnknownPath,
+					});
+					const pending = fail(
+						"cleanup_pending",
+						`Saved session host-store cleanup remains pending in artifacts: ${error.message}`,
+						receipt,
+					);
+					await broker.ledger.transition(identity, "effect_started", {
+						intendedSessionId: id,
+						response: pending,
+					});
+					return pending;
+				}
+				// Artifacts are already removed, so the transcript unlink may have landed before its
+				// completion was recorded. Absence in the host store is completion evidence; any other
+				// verification failure stays replayable instead of becoming an immutable terminal error.
+				const transcriptGone =
+					error.kind === "stat" && (await hostStoreTranscriptAbsent(validated.storage, target));
+				if (!transcriptGone) {
+					const receipt = hostStoreDeleteReceipt({
+						target,
+						metadataRoot: validated.metadataRoot,
+						phase: "transcript",
+						artifactsRemoved: true,
+						detachedTranscriptPath: target.detachedTranscriptPath,
+						retainedTranscriptSuccessorPath: target.retainedTranscriptSuccessorPath,
+						retainedTranscriptPlaceholderPath: target.retainedTranscriptPlaceholderPath,
+						retainedTranscriptUnknownPath: target.retainedTranscriptUnknownPath,
+					});
+					const pending = fail(
+						"cleanup_pending",
+						`Saved session host-store cleanup remains pending in transcript: ${error.message}`,
+						receipt,
+					);
+					await broker.ledger.transition(identity, "effect_started", {
+						intendedSessionId: id,
+						response: pending,
+					});
+					return pending;
+				}
+				result = { kind: "deleted" };
+			} else {
+				return fail(
+					"unavailable",
+					`Unable to delete saved session transcript: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+		if (
+			result.kind === "cleanup_pending" &&
+			result.phase === "artifacts" &&
+			result.artifactsPayloadDurable === true &&
+			result.retainedSuccessorPath === undefined &&
+			result.retainedPlaceholderPath === undefined &&
+			result.retainedUnknownPath === undefined &&
+			target.plannedArtifactsPath !== undefined &&
+			target.expectedArtifactsIdentity !== undefined &&
+			validated.storage.verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?.(
+				target.plannedArtifactsPath,
+				target.expectedArtifactsIdentity,
+			) === true
+		) {
+			// The host store durably removed the artifact payload and retained only its
+			// deterministic payload-free `.removing` namespace; continue to transcript cleanup.
+			result = {
+				kind: "artifacts_removed",
+				phase: "artifacts",
+				transcriptIdentity: result.transcriptIdentity,
+			};
+		}
+		if (result.kind === "deleted") {
+			const completion = { ok: true, result: { sessionId: id } } as const;
+			if (metadataCleanup.lifecycleFiles?.length) {
+				await broker.ledger.transition(identity, "effect_started", {
+					intendedSessionId: id,
+					response: fail(
+						"cleanup_pending",
+						"Lifecycle metadata cleanup is preauthorized for durable reconciliation.",
+						metadataCleanup,
+					),
+				});
+				const reconciled = await reconcileLifecycleCleanup(broker, identity, metadataCleanup, completion);
+				if (!reconciled.ok) return reconciled;
+			}
+			if (record) await appendSessionDeletedEvidence(broker, record);
+			return completion;
+		}
+		if (result.kind === "artifacts_removed") {
+			const receipt = hostStoreDeleteReceipt({
+				target: { ...target, transcriptIdentity: result.transcriptIdentity },
+				metadataRoot: validated.metadataRoot,
+				phase: "transcript",
+				artifactsRemoved: true,
+			});
+			await broker.ledger.transition(identity, "effect_started", {
+				intendedSessionId: id,
+				response: fail(
+					"cleanup_pending",
+					"Saved session artifacts are removed; transcript cleanup is preauthorized.",
+					receipt,
+				),
+			});
+			target = {
+				...target,
+				transcriptIdentity: result.transcriptIdentity,
+				artifactsRemoved: true,
+				artifactsAbsentAtAuthorization: undefined,
+				expectedArtifactsIdentity: undefined,
+				expectedArtifactsTree: undefined,
+				detachedArtifactsPath: undefined,
+				retainedArtifactsSuccessorPath: undefined,
+				retainedArtifactsPlaceholderPath: undefined,
+				retainedArtifactsUnknownPath: undefined,
+			};
+			continue;
+		}
+		const receipt = hostStoreDeleteReceiptFromResult(target, validated.metadataRoot, result);
+		if ("ok" in receipt) return receipt;
+		const pending = fail(
+			"cleanup_pending",
+			`Saved session cleanup is pending in ${result.phase}: ${result.error.message}`,
+			receipt,
+		);
+		await broker.ledger.transition(identity, "effect_started", { intendedSessionId: id, response: pending });
+		return pending;
+	}
+	return fail("unavailable", "Saved session host-store deletion did not converge.");
 }
 
 async function validateDeletePath(
@@ -7586,6 +8348,14 @@ async function executeLifecycleResponse(
 
 		const launch = startupLaunchInputs.get(input) ?? (await launchInput(broker, operation, input));
 		if ("ok" in launch) return launch;
+		let hostSessionStorageModule: string | undefined;
+		if (launch.ephemeral !== true) {
+			try {
+				hostSessionStorageModule = brokerHostSessionStorageModule();
+			} catch (error) {
+				return fail("invalid_input", error instanceof Error ? error.message : String(error));
+			}
+		}
 		if (launch.worktreePlan && deadlineFieldsPresent(input) && input.admittedAt === undefined) {
 			return fail(
 				"invalid_input",
@@ -7823,6 +8593,7 @@ async function executeLifecycleResponse(
 			...(launch.sessionPath ? { sessionPath: launch.sessionPath } : {}),
 			...(launch.sessionIdentity ? { sessionIdentity: launch.sessionIdentity } : {}),
 			...(launch.modelPreset ? { modelPreset: launch.modelPreset } : {}),
+			...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
 			...(launch.modelId ? { modelId: launch.modelId } : {}),
 			...(launch.mcpServers ? { mcpServers: launch.mcpServers } : {}),
 			...(launch.worktree ? { worktree: launch.worktree } : {}),
@@ -8494,6 +9265,22 @@ async function executeLifecycleResponse(
 					return response;
 				}
 			}
+		}
+		// Select the replay backend from durable receipt provenance: hostStore-tagged
+		// receipts replay through the configured host store, historical untagged file
+		// receipts replay through the legacy file-backed path even when a host store is
+		// now configured, and current configuration applies only to a new delete.
+		const hostReceiptReplay = cleanup?.hostStorage === true;
+		const hostStorageLoading =
+			cleanup !== undefined && !hostReceiptReplay
+				? undefined
+				: loadHostSessionStorage(undefined, { failOnRejected: true });
+		if (hostReceiptReplay || (cleanup === undefined && hostStorageLoading)) {
+			if (!hostStorageLoading)
+				return fail("terminal_uncertain", "The configured host session store is unavailable for cleanup replay.");
+			const hostValidated = await validateHostStoreDelete(broker, input, id, record, cleanup, hostStorageLoading);
+			if ("ok" in hostValidated) return hostValidated;
+			return await executeHostStoreDelete(broker, identity, id, record, hostValidated);
 		}
 		const validated = await validateDeletePath(broker, input, id, record, cleanup);
 		if ("ok" in validated) return validated;

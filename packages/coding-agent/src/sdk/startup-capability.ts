@@ -217,6 +217,8 @@ export class SdkStartupCapability {
 		readonly rollback?: SdkStartupRollbackTracker,
 		readonly readiness: "immediate" | "deferred" = "immediate",
 		readonly lifecycleRequestId?: string,
+		/** Broker-verified host session store specifier carried by the launch request. */
+		readonly hostSessionStorageModule?: string,
 	) {}
 
 	normalizeFailure(phase: SdkStartupPhase, reason: SdkStartupReason, error?: unknown): SdkStartupFailure {

@@ -100,6 +100,11 @@ import {
 } from "../sdk/startup-capability";
 import { runSdkServe, SdkServeError } from "../sdk/transport/serve-cli";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
+import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	loadHostSessionStorage,
+	setBrokerLaunchHostSessionStorageEnvironment,
+} from "../session/host-session-storage";
 import { type CapturedSessionTranscriptSnapshot, SessionManager } from "../session/session-manager";
 import { setSessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -519,41 +524,83 @@ export async function openLifecycleSessionManager(
 		) {
 			throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
 		}
+		const loadHostStorage = async () => {
+			const loading = loadHostSessionStorage(undefined, {
+				...(request.hostSessionStorageModule ? { brokerVerifiedModule: request.hostSessionStorageModule } : {}),
+				failOnRejected: true,
+			});
+			return loading ? await loading : undefined;
+		};
 		if (request.operation === "session.create") {
 			if (request.ephemeral === true) {
 				// Ephemeral sessions keep transcripts in memory only
 				sessionManager = SessionManager.inMemory(cwd);
 			} else {
-				sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				const hostStorage = await loadHostStorage();
+				if (hostStorage) {
+					sessionManager = SessionManager.create(
+						cwd,
+						SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+						hostStorage,
+						ownership,
+					);
+				} else {
+					sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				}
 			}
 		} else {
-			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
-			if (request.operation === "session.resume") {
+			const hostStorage = await loadHostStorage();
+			if (hostStorage) {
+				// The host-owned store is not a managed directory on disk, so the filesystem inventory
+				// and native capture do not apply: the store itself is the authority for the transcript.
+				if (request.operation !== "session.resume")
+					throw new Error("A host-supplied session store supports create and resume, not fork.");
+				const source = lifecycleTranscriptSource(request, cwd);
+				const inspected = await SessionManager.inspectSessionTailReadOnly(source.path, hostStorage);
+				if (inspected.kind === "error" || inspected.identity.sessionId !== source.id)
+					throw new Error("The host-supplied session store has no resumable transcript for this session.");
+				if (!source.identity || !sameTranscriptIdentity(inspected.identity, source.identity))
+					throw new Error("Lifecycle saved session authority changed before the session host consumed it.");
 				const opened = await SessionManager.openExistingStrict(
-					snapshot.identity,
-					SessionManager.managedDestination(cwd, agentDir),
-					undefined,
+					inspected.identity,
+					SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+					hostStorage,
 					migrationPolicy,
 					lifecycleSettings.get("sessionMemory.mode"),
 					ownership,
 				);
 				if (opened.kind === "error")
-					throw new Error("Lifecycle saved session authority changed while the session host opened it.");
+					throw new Error("The host-supplied session store changed while the session host opened it.");
 				sessionManager = opened.manager;
-				await revalidateLifecycleTranscript(snapshot.identity);
 			} else {
-				const forked = await SessionManager.forkFromCaptured(
-					snapshot,
-					cwd,
-					SessionManager.managedDestination(cwd, agentDir),
-					migrationPolicy,
-					lifecycleSettings.get("sessionMemory.mode"),
-					request.sourceEntryId,
-					ownership,
-				);
-				if (forked.kind === "error")
-					throw new Error("Lifecycle saved session authority changed while the session host forked it.");
-				sessionManager = forked.manager;
+				const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
+				if (request.operation === "session.resume") {
+					const opened = await SessionManager.openExistingStrict(
+						snapshot.identity,
+						SessionManager.managedDestination(cwd, agentDir),
+						undefined,
+						migrationPolicy,
+						lifecycleSettings.get("sessionMemory.mode"),
+						ownership,
+					);
+					if (opened.kind === "error")
+						throw new Error("Lifecycle saved session authority changed while the session host opened it.");
+					sessionManager = opened.manager;
+					await revalidateLifecycleTranscript(snapshot.identity);
+				} else {
+					const forked = await SessionManager.forkFromCaptured(
+						snapshot,
+						cwd,
+						SessionManager.managedDestination(cwd, agentDir),
+						migrationPolicy,
+						lifecycleSettings.get("sessionMemory.mode"),
+						request.sourceEntryId,
+						ownership,
+					);
+					if (forked.kind === "error")
+						throw new Error("Lifecycle saved session authority changed while the session host forked it.");
+					sessionManager = forked.manager;
+				}
 			}
 		}
 		result = { parsed, sessionManager };
@@ -715,6 +762,14 @@ export async function runSessionHost(
 		throw new Error("Lifecycle effect marker does not match the broker-issued request.");
 	if (!request.effectMarker) throw new Error("Lifecycle effect marker is required.");
 	const effectMarker = request.effectMarker;
+	if (request.hostSessionStorageModule !== undefined) {
+		// The broker verified this module for the host launch. In-process readers and broker
+		// reuse checks resolve storage through the launch environment, so carry the verified
+		// module there instead of the sanitized child environment.
+		setBrokerLaunchHostSessionStorageEnvironment({
+			[HOST_SESSION_STORAGE_MODULE_ENV]: request.hostSessionStorageModule,
+		});
+	}
 	const markerPath = path.join(request.stateRoot, "sdk", `${request.sessionId}.lifecycle.json`);
 	let marker: { pid?: unknown; effectMarker?: unknown; incarnation?: unknown } | undefined;
 	do {
@@ -783,7 +838,12 @@ export async function runSessionHost(
 	}
 
 	const rollback = new SdkStartupRollbackTracker();
-	const capability = new SdkStartupCapability(rollback, request.readiness ?? "immediate", effectMarker);
+	const capability = new SdkStartupCapability(
+		rollback,
+		request.readiness ?? "immediate",
+		effectMarker,
+		request.hostSessionStorageModule,
+	);
 	const startupOwner: SdkLifecycleStartupOwner = { capability, rollback };
 	let startupComplete = false;
 	let readinessPublicationCleanupComplete = true;
