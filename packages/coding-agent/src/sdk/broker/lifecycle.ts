@@ -5567,6 +5567,7 @@ async function releaseForcedStaleWorktree(broker: Broker, id: string, expected: 
 		...(current.processIncarnation === undefined ? {} : { processIncarnation: current.processIncarnation }),
 		...(current.hostIncarnation === undefined ? {} : { hostIncarnation: current.hostIncarnation }),
 		...(current.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: current.endpointMtimeMs }),
+		...(current.endpointFileId === undefined ? {} : { endpointFileId: current.endpointFileId }),
 		...(current.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: current.lifecycleRequestId }),
 		terminalUncertain: true,
 		// Marks this claim as the forced release, which is the only terminal-uncertain
@@ -5574,6 +5575,7 @@ async function releaseForcedStaleWorktree(broker: Broker, id: string, expected: 
 		// `terminalUncertain` without it and keeps its checkout (see `worktreeOccupant`).
 		forcedStaleRelease: true,
 	});
+	if (observation === "exited") await broker.index.recordTerminalUncertainExitReceipt(current);
 }
 
 async function waitUntil(timing: LifecycleTiming, deadline: number): Promise<void> {
@@ -10051,29 +10053,39 @@ export interface ReapedSessionRegistration {
  * missing heartbeat merely makes a session read as not-live — the host may
  * still be running ahead of the next heartbeat checkpoint pass, so it is never
  * grounds for a reap. EPERM and unreadable incarnations stay "uncertain", so an
- * alien or unreadable process is never mistaken for a dead one. Terminal and
- * terminal-uncertain identities are retained. Identity-level rows let the sweep
- * retire a dead losing root without disturbing the surviving authority.
+ * alien or unreadable process is never mistaken for a dead one. Terminal
+ * identities are retained; terminal-uncertain rows stay fenced and retained too,
+ * but positive process-exit proof records their exact idempotent receipt.
+ * Identity-level rows let the sweep retire a dead losing root without disturbing
+ * the surviving authority.
  */
 export async function reapDeadSessionRegistrations(
 	broker: BrokerIndex,
 	limit = BROKER_DEAD_REGISTRATION_SWEEP_LIMIT,
 ): Promise<ReapedSessionRegistration[]> {
 	await broker.index.refresh();
-	const dead = broker.index
-		.listSessionIdentities()
-		.filter(session => {
-			if (session.terminal || session.terminalUncertain) return false;
-			const recordedIncarnation = session.hostIncarnation ?? session.processIncarnation;
-			return (
-				observeProcess(session.pid, recordedIncarnation, pid => processIncarnationForBroker(broker, pid)) ===
-				"exited"
-			);
-		})
-		.slice(0, Math.max(0, limit));
+	const dead = broker.index.listSessionIdentities().filter(session => {
+		if (session.terminal) return false;
+		const recordedIncarnation = session.hostIncarnation ?? session.processIncarnation;
+		return (
+			observeProcess(session.pid, recordedIncarnation, pid => processIncarnationForBroker(broker, pid)) === "exited"
+		);
+	});
 	const reaped: ReapedSessionRegistration[] = [];
 	for (const session of dead) {
-		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) continue;
+		if (session.terminalUncertain) {
+			// Terminal-uncertain rows stay fenced from authority changes, but positive
+			// process-exit proof still yields its exact idempotent receipt.
+			await broker.index.recordTerminalUncertainExitReceipt(session);
+		}
+	}
+	for (const session of dead.filter(session => !session.terminalUncertain).slice(0, Math.max(0, limit))) {
+		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) {
+			// A process-proven dead superseded generation stays fenced from current
+			// authority, but its exact exit receipt must still be recorded.
+			await broker.index.recordDeadHistoricalIdentityReceipt(session);
+			continue;
+		}
 		const record = {
 			sessionId: session.sessionId,
 			pid: session.pid,
