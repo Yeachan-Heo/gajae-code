@@ -219,7 +219,10 @@ describe("summary requests obfuscate registered secrets", () => {
 				},
 			]);
 
-			expect(converted[0]?.providerPayload).toBeUndefined();
+			const convertedMessage = converted[0];
+			expect(convertedMessage?.role).toBe("user");
+			if (convertedMessage?.role !== "user") throw new Error("Expected user message");
+			expect(convertedMessage.providerPayload).toBeUndefined();
 			const text = contextText({ systemPrompt: [], messages: converted });
 			expect(text).toContain(ORDINARY);
 			expect(text).not.toContain(CANARY);

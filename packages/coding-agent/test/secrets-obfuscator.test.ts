@@ -326,6 +326,7 @@ describe("deobfuscateSessionContext", () => {
 
 		const [result] = obfuscateMessages(obfuscator, [message]);
 		expect(result).toBe(message);
+		if (result.role !== "user") throw new Error("Expected user message");
 		expect(result.providerPayload).toEqual(providerPayload);
 	});
 });
