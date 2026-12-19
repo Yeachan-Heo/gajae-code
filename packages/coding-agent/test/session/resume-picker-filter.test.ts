@@ -8,6 +8,7 @@ import {
 	RESUME_PICKER_METADATA_SCAN_BYTES,
 } from "../../src/session/resume-picker-filter";
 import { resolveResumableSession, type SessionInfo, SessionManager } from "../../src/session/session-manager";
+import { FileSessionReader } from "../../src/sdk/session-readonly/storage";
 
 const TIMESTAMP = "2026-11-24T00:00:00.000Z";
 
@@ -29,6 +30,7 @@ const thinkingChange = {
 	parentId: "e1",
 	timestamp: TIMESTAMP,
 	thinkingLevel: "low",
+	operatorIntent: false,
 };
 const serviceTierChange = {
 	type: "service_tier_change",
@@ -79,8 +81,12 @@ describe("isMetadataOnlyTranscript", () => {
 		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), configuredModelChain]))).toBe(true);
 	});
 
-	it("keeps a thinking level the operator chose, and hides an automatic one (#8067 review)", () => {
+	it("keeps legacy unmarked operator effort and hides explicit automatic changes (#8067 review)", () => {
+		const legacyUnmarked = { ...thinkingChange, operatorIntent: undefined };
 		const operatorChoice = { ...thinkingChange, operatorIntent: true };
+		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), modelChange("e1", null), legacyUnmarked]))).toBe(
+			false,
+		);
 		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), modelChange("e1", null), operatorChoice]))).toBe(false);
 		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), { ...thinkingChange, operatorIntent: false }]))).toBe(
 			true,
@@ -247,6 +253,20 @@ describe("excludeMetadataOnlySessions", () => {
 		expect(firstBytes + Buffer.byteLength(padded, "utf8") + 1).toBe(RESUME_PICKER_METADATA_SCAN_BYTES + 1);
 
 		expect((await excludeMetadataOnlySessions(listed)).map(session => session.id)).toEqual(["bom-growing"]);
+	});
+
+	it("keeps a session when the prefix read is incomplete (#8067 review)", async () => {
+		await writeSession("short-read", [header("short-read", cwd), modelChange("e1", null), thinkingChange, userMessage]);
+		const listed = await SessionManager.listForResumePickerReadOnly(cwd, sessionDir);
+		class ShortReadReader extends FileSessionReader {
+			override async readTextPrefix(file: string, maxBytes: number): Promise<string> {
+				const full = await super.readTextPrefix(file, maxBytes);
+				return full.slice(0, full.lastIndexOf("\n", full.length - 2) + 1);
+			}
+		}
+		expect((await excludeMetadataOnlySessions(listed, new ShortReadReader())).map(session => session.id)).toEqual([
+			"short-read",
+		]);
 	});
 
 	it("keeps a session whose transcript cannot be read", async () => {

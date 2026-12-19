@@ -56,7 +56,8 @@ export function isMetadataOnlyTranscript(content: string): boolean {
 		}
 		if (typeof type !== "string" || !PRE_CONVERSATION_CONTROL_TYPES.has(type)) return false;
 		// An effort level the operator picked is a choice worth resuming, not a startup default.
-		if (type === "thinking_level_change" && record?.operatorIntent === true) return false;
+		// Unmarked legacy records predate the marker and may be operator choices, so fail open.
+		if (type === "thinking_level_change" && record?.operatorIntent !== false) return false;
 		controlRecords++;
 	}
 	return controlRecords > 0;
@@ -68,12 +69,16 @@ async function isMetadataOnlySession(session: SessionMetadata, storage: SessionS
 	if (session.title || session.starred || session.messageCount > 0) return false;
 	if (session.size > RESUME_PICKER_METADATA_SCAN_BYTES) return false;
 	try {
+		const before = storage.statSync(session.path);
+		if (before.size > RESUME_PICKER_METADATA_SCAN_BYTES) return false;
 		const content = await storage.readTextPrefix(session.path, RESUME_PICKER_METADATA_SCAN_BYTES + 1);
+		const after = storage.statSync(session.path);
+		// A concurrent append/growth or a short read cannot prove the transcript ended.
+		if (after.size !== before.size || after.size > RESUME_PICKER_METADATA_SCAN_BYTES) return false;
 		// Decoding can drop a leading UTF-8 BOM and otherwise never shortens the
-		// text, so it is at most UTF8_BOM_BYTES shorter than the bytes read. Only a
-		// decoded length that leaves room for that proves the read reached EOF; a
-		// file that grew past the bound after listing stays listed.
-		if (Buffer.byteLength(content, "utf8") + UTF8_BOM_BYTES > RESUME_PICKER_METADATA_SCAN_BYTES) return false;
+		// text; any other byte-count mismatch means the prefix was incomplete.
+		const decodedBytes = Buffer.byteLength(content, "utf8");
+		if (decodedBytes !== after.size && decodedBytes + UTF8_BOM_BYTES !== after.size) return false;
 		return isMetadataOnlyTranscript(content);
 	} catch {
 		return false;
