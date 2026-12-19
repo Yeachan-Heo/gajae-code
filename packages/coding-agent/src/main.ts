@@ -2816,6 +2816,7 @@ export async function runRootCommand(
 					selection.kind === "fork"
 						? {
 								kind: "opened",
+								// A confined launch's copy is confined to its root, as the scope check below requires.
 								manager: await SessionManager.forkFrom(
 									selection.path,
 									resumeCwd,
@@ -2824,6 +2825,7 @@ export async function runRootCommand(
 									resumeMigrationPolicy,
 									undefined,
 									ownership,
+									{ confined: confinedLaunch },
 								),
 							}
 						: await (deps.openExistingSessionStrict ?? SessionManager.openExistingStrict)(

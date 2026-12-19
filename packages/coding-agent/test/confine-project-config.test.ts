@@ -17,6 +17,7 @@ import {
 } from "../src/main";
 import { AuthStorage } from "../src/session/auth-storage";
 import { type SessionInfo, SessionManager } from "../src/session/session-manager";
+import { SessionHeldError } from "../src/session/session-owner-holder";
 
 const STATE_FILE_KEY = "GJC_COORDINATOR_SESSION_STATE_FILE";
 const PY_KEY = "GJC_PY";
@@ -507,6 +508,52 @@ describe("confined resume root", () => {
 		expect(refusal).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
 		expect(confinedRootMismatch("/launch", "/launch")).toBeUndefined();
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"confines a picker Fork of a held session of this root to the root",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-picker-fork-"));
+			const root = path.join(parent, "root");
+			const store = path.join(parent, "store");
+			for (const dir of [root, store]) await fs.mkdir(dir);
+			const source = await createConfinedTranscript(root, store);
+			const forkOptions: unknown[] = [];
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom").mockImplementation(async (...args) => {
+				forkOptions.push(args[7]);
+				throw new Error("fork captured");
+			});
+			const previousCwd = getProjectDir();
+			const previousExitCode = process.exitCode;
+			setProjectDir(root);
+			try {
+				const argv = ["--confine", "--resume", "--session-dir", store];
+				await captureStderr(() =>
+					runRootCommand(parseArgs(argv), argv, {
+						suppressProcessExit: true,
+						initTheme: async () => {},
+						isResumePickerTerminal: () => true,
+						selectResumeSession: async () => ({
+							kind: "fork",
+							path: source.file,
+							error: new SessionHeldError(source.id, { surface: "terminal", pid: 4242 }),
+						}),
+						loadSettingsForScope: async () =>
+							({
+								get: () => "copy-retain",
+								getGlobal: () => undefined,
+								getAgentDir: () => path.join(parent, "agent"),
+								close: async () => {},
+							}) as unknown as Settings,
+					}),
+				);
+			} finally {
+				setProjectDir(previousCwd);
+				process.exitCode = previousExitCode ?? 0;
+				forkFrom.mockRestore();
+			}
+			expect(forkOptions).toEqual([{ confined: true }]);
+		},
+	);
 });
 
 describe("settings without the project layer", () => {
