@@ -48,6 +48,7 @@ import {
 	listManagedSessionCandidates,
 	resolveManagedSessionScope,
 } from "../session-directory";
+import { isCanonicalSessionId } from "../session-id";
 import {
 	SESSION_LIST_SAVED_SESSION_OMISSION_DETAIL_CODES,
 	type SessionListSavedSessionOmission,
@@ -110,7 +111,6 @@ import {
 	hasSessionLifecycleFailureEvidence,
 	hasSessionLifecycleReadiness,
 	hasSessionLifecycleStartupCommit,
-	isCanonicalSessionId,
 	type LifecycleFailureArtifact,
 	markLifecycleRequestReceived,
 	prepareBrokerLaunchWorktree,
@@ -4165,7 +4165,7 @@ export class Broker {
 						frame: id => ({ ...frame, id }),
 						responseType: "inherited_context_install_result",
 						timeoutMs: 2_000,
-						requiredCapability: "inherited_context_install_v1",
+						requiredCapability: "inherited_context_install_v2",
 						signal: lease.signal,
 						beforeSend: () => lease.assertCurrent(connection),
 					});
@@ -4437,7 +4437,7 @@ export class Broker {
 						substrateKind: launchedProof?.substrateKind ?? "headless",
 						code: "child_registration_failed",
 						message: contextInstallationPending
-							? "Inherited child context was not installed. Update host support for inherited_context_install_v1 and retry with a live parent using persisted auth."
+							? "Inherited child context was not installed. Update host support for inherited_context_install_v2 and retry with a live parent using persisted auth."
 							: "session.spawn child host failed before registration",
 					};
 					try {
@@ -5983,6 +5983,7 @@ export class Broker {
 				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				filtersSessionEnv: 1,
 				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
+				acpParentEnrollment: 1,
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,

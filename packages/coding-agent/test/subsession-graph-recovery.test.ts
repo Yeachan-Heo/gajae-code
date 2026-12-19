@@ -120,6 +120,14 @@ describe("durable subsession graph and recovery", () => {
 		expect(isSpawnRelationV1({ ...older, version: 2 })).toBe(false);
 	});
 
+	test("rejects transcript relations whose child session id is not canonical", () => {
+		const crafted = relation({ childSessionId: "child;touch /tmp/pwn", relationId: "crafted" });
+		expect(isSpawnRelationV1(crafted)).toBe(false);
+		expect(readSubsessionLinks([{ type: "custom", customType: SUBSESSION_LINK_CUSTOM_TYPE, data: crafted }])).toEqual(
+			[],
+		);
+	});
+
 	test("accepts persisted relations with absolute locators from another operating system", () => {
 		const windowsDrive = relation({
 			childSessionId: "windows-child",
@@ -718,6 +726,40 @@ describe("durable subsession graph and recovery", () => {
 		expect(selected).toEqual(["worktree-child"]);
 		selector.handleInput("\x1b");
 		expect(selected).toEqual(["worktree-child"]);
+	});
+
+	test("tree selector refuses attach commands for non-canonical child session ids", () => {
+		const copiedAttach: string[] = [];
+		const selector = new TreeSelectorComponent(
+			[treeNode("entry-a")],
+			"entry-a",
+			40,
+			() => {},
+			() => {},
+			undefined,
+			"default",
+			{
+				children: [
+					{
+						sessionId: "crafted-child;touch /tmp/pwn",
+						label: "Crafted child",
+						cwd: "/workspace/crafted",
+						hostState: "unavailable",
+					},
+				],
+				onSelect: () => {},
+				onAttach: sessionId => copiedAttach.push(`gjc attach ${sessionId}`),
+			},
+		);
+		selector.handleInput("\t");
+		const rendered = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(rendered).not.toContain("gjc attach");
+		expect(rendered).not.toContain("a:copy command");
+		selector.handleInput("a");
+		expect(copiedAttach).toEqual([]);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
+			"Attach command unavailable for this session id.",
+		);
 	});
 
 	test("tree selector reconciles durable relations before assembling the child graph", async () => {

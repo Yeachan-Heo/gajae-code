@@ -61,6 +61,11 @@ function isRuntimeAuthSelector(value: unknown): value is { kind: string; value: 
 	);
 }
 
+/** Maximum serialized plaintext bytes of one sealed runtime credential handoff. */
+export const MAX_INHERITED_RUNTIME_AUTH_BYTES = 48 * 1024;
+/** Unpadded base64url ceiling for MAX_INHERITED_RUNTIME_AUTH_BYTES ciphertext bytes. */
+export const MAX_SEALED_RUNTIME_AUTH_CIPHERTEXT_CHARS = (MAX_INHERITED_RUNTIME_AUTH_BYTES / 3) * 4;
+
 function isSealedRuntimeAuth(value: unknown): value is SealedRuntimeAuth {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
 	const sealed = value as Record<string, unknown>;
@@ -72,7 +77,9 @@ function isSealedRuntimeAuth(value: unknown): value is SealedRuntimeAuth {
 		typeof sealed.ciphertext === "string" &&
 		/^[A-Za-z0-9_-]{16,64}$/.test(sealed.iv) &&
 		/^[A-Za-z0-9_-]{16,64}$/.test(sealed.tag) &&
-		/^[A-Za-z0-9_-]{1,16384}$/.test(sealed.ciphertext)
+		sealed.ciphertext.length >= 1 &&
+		sealed.ciphertext.length <= MAX_SEALED_RUNTIME_AUTH_CIPHERTEXT_CHARS &&
+		/^[A-Za-z0-9_-]+$/.test(sealed.ciphertext)
 	);
 }
 
@@ -80,18 +87,17 @@ export function isInheritedRuntimeAuth(value: unknown): value is InheritedRuntim
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
 	const item = value as Record<string, unknown>;
 	if (typeof item.provider !== "string" || item.provider.length === 0 || item.provider.length > 256) return false;
+	let valid = false;
 	if (item.kind === "api_key") {
-		return (
+		valid =
 			Object.keys(item).length === 3 &&
 			typeof item.apiKey === "string" &&
 			item.apiKey.length > 0 &&
-			item.apiKey.length <= 32_768
-		);
+			item.apiKey.length <= 32_768;
+	} else if (item.kind === "credential_selector" || item.kind === "preferred_credential_selector") {
+		valid = Object.keys(item).length === 3 && isRuntimeAuthSelector(item.selector);
 	}
-	if (item.kind === "credential_selector" || item.kind === "preferred_credential_selector") {
-		return Object.keys(item).length === 3 && isRuntimeAuthSelector(item.selector);
-	}
-	return false;
+	return valid && Buffer.byteLength(JSON.stringify(item), "utf8") <= MAX_INHERITED_RUNTIME_AUTH_BYTES;
 }
 
 function runtimeAuthKey(key: string): Buffer {
@@ -99,6 +105,10 @@ function runtimeAuthKey(key: string): Buffer {
 }
 
 export function sealRuntimeAuth(key: string, runtimeAuth: InheritedRuntimeAuth): SealedRuntimeAuth {
+	if (!isInheritedRuntimeAuth(runtimeAuth))
+		throw new Error(
+			`Inherited runtime credential is invalid or exceeds the ${MAX_INHERITED_RUNTIME_AUTH_BYTES}-byte sealed handoff limit.`,
+		);
 	const iv = randomBytes(12);
 	const cipher = createCipheriv("aes-256-gcm", runtimeAuthKey(key), iv);
 	const ciphertext = Buffer.concat([cipher.update(JSON.stringify(runtimeAuth), "utf8"), cipher.final()]);

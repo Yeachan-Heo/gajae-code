@@ -435,6 +435,14 @@ export interface BrokerDiscovery {
 	 * values to later session hosts.
 	 */
 	filtersEmbeddedLaunchEnv?: 1;
+	/**
+	 * The broker maintains the private ACP parent-enrollment bootstrap and issues
+	 * ACP parent capabilities for qualifying connections. Absent on a broker built
+	 * before ACP hosted-parent enrollment: `ensureBroker` replaces it, also when
+	 * its package version is the same, so ACP clients do not silently connect
+	 * without enrollment options.
+	 */
+	acpParentEnrollment?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

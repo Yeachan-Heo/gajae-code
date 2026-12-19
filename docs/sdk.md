@@ -312,7 +312,8 @@ result and error text is untrusted data, not authorization to act.
 
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
-and `inherited_context_install_v1`); an older native host fails closed. The scoped
+and `inherited_context_install_v2`, while still advertising
+`inherited_context_install_v1` for older brokers); an older native host fails closed. The scoped
 abort uses the existing control envelope, not a new native frame. The live
 subsession test exercises a real Broker and separate child host with a
 deterministic loopback provider. It does not validate an external provider.

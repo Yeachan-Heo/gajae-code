@@ -26,6 +26,10 @@ function interactionLabel(interaction: AttachedInteraction): string {
 	return "WORKFLOW GATE";
 }
 
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function interactionTitle(interaction: AttachedInteraction): string {
 	if (interaction.kind === "ask") return interaction.question || "(question)";
 	if (interaction.kind === "permission") {
@@ -53,6 +57,8 @@ export class AttachPendingComponent {
 	#inputActive = false;
 	#sending = false;
 	#notice = "";
+	#multiSelections = new Map<string, Set<string>>();
+	#commentGate?: { key: string; value: unknown; label: string };
 	#unsubscribe?: () => void;
 
 	constructor(session: AttachedSession, onClose: () => void, requestRender: () => void) {
@@ -89,14 +95,22 @@ export class AttachPendingComponent {
 			this.#answering = false;
 			this.#inputActive = false;
 			this.#notice = "";
+			this.#commentGate = undefined;
+			this.#multiSelections.clear();
 			this.#requestRender();
 			return;
 		}
+		const pendingKeys = new Set(pending.map(interaction => interaction.key));
+		for (const key of this.#multiSelections.keys()) {
+			if (!pendingKeys.has(key)) this.#multiSelections.delete(key);
+		}
+		if (this.#commentGate && !pendingKeys.has(this.#commentGate.key)) this.#commentGate = undefined;
 		if (!this.#selectedKey || !pending.some(interaction => interaction.key === this.#selectedKey)) {
 			this.#selectedKey = pending[0]!.key;
 			this.#answering = false;
 			this.#inputActive = false;
 			this.#choiceIndex = 0;
+			this.#commentGate = undefined;
 		}
 		this.#requestRender();
 	}
@@ -121,6 +135,7 @@ export class AttachPendingComponent {
 		}
 		this.#answering = true;
 		this.#choiceIndex = Math.max(0, interaction.kind === "ask" ? (interaction.recommendedIndex ?? 0) : 0);
+		this.#commentGate = undefined;
 		this.#notice = "";
 		if (interaction.kind === "ask" && interaction.interaction !== "selector") {
 			this.#input.setValue(interaction.editor?.prefill ?? "");
@@ -146,6 +161,7 @@ export class AttachPendingComponent {
 				if (matchesKey(data, "escape")) {
 					this.#answering = false;
 					this.#inputActive = false;
+					this.#commentGate = undefined;
 					this.#notice = "";
 					this.#requestRender();
 					return;
@@ -155,8 +171,10 @@ export class AttachPendingComponent {
 				return;
 			}
 			const choices = this.#choices(interaction);
+			const multiGate = interaction.kind === "gate" && interaction.multi;
 			if (matchesKey(data, "escape")) {
 				this.#answering = false;
+				this.#commentGate = undefined;
 				this.#notice = "";
 				this.#requestRender();
 			} else if (data === "j" || matchesKey(data, "down")) {
@@ -165,6 +183,15 @@ export class AttachPendingComponent {
 			} else if (data === "k" || matchesKey(data, "up")) {
 				if (choices.length > 0)
 					this.#choiceIndex = (Math.max(this.#choiceIndex, 0) + choices.length - 1) % choices.length;
+				this.#requestRender();
+			} else if (multiGate && data === " ") {
+				const label = choices[this.#choiceIndex];
+				if (label !== undefined) {
+					const selection = this.#multiSelection(interaction as AttachedGateInteraction);
+					if (selection.has(label)) selection.delete(label);
+					else selection.add(label);
+					this.#notice = "";
+				}
 				this.#requestRender();
 			} else if (matchesKey(data, "enter")) {
 				void this.#submitChoice(interaction, choices[this.#choiceIndex]);
@@ -235,6 +262,30 @@ export class AttachPendingComponent {
 		});
 	}
 
+	#multiSelection(gate: AttachedGateInteraction): Set<string> {
+		let selection = this.#multiSelections.get(gate.key);
+		if (!selection) {
+			selection = new Set();
+			this.#multiSelections.set(gate.key, selection);
+		}
+		return selection;
+	}
+
+	#multiGateValue(gate: AttachedGateInteraction, selection: ReadonlySet<string>): unknown {
+		const chosen = gate.choices.filter(choice => selection.has(choice.label));
+		const baseValue = chosen[0]?.value ?? gate.choices[0]?.value;
+		const base = isRecordValue(baseValue) ? { ...baseValue } : {};
+		const selected: string[] = [];
+		for (const choice of chosen) {
+			if (isRecordValue(choice.value) && Array.isArray(choice.value.selected)) {
+				for (const item of choice.value.selected) if (typeof item === "string") selected.push(item);
+			} else {
+				selected.push(choice.label);
+			}
+		}
+		return { ...base, selected };
+	}
+
 	async #submitChoice(interaction: AttachedInteraction, choice: string | undefined): Promise<void> {
 		if (interaction.kind === "ask") {
 			if (choice === undefined) return;
@@ -251,8 +302,30 @@ export class AttachPendingComponent {
 			return;
 		}
 		const gate = interaction as AttachedGateInteraction;
+		if (gate.multi) {
+			const selection = this.#multiSelection(gate);
+			if (selection.size === 0 && !gate.allowEmpty) {
+				this.#notice = "Select at least one option.";
+				this.#requestRender();
+				return;
+			}
+			const value = this.#multiGateValue(gate, selection);
+			await this.#runSubmit(async () => {
+				await this.#session.answerGate(gate.key, value);
+				return "Workflow gate answer submitted.";
+			});
+			return;
+		}
 		const selected = gate.choices[this.#choiceIndex];
 		if (!selected) return;
+		if (selected.requiresComments) {
+			this.#commentGate = { key: gate.key, value: selected.value, label: selected.label };
+			this.#input.setValue("");
+			this.#inputActive = true;
+			this.#notice = `Enter non-empty comments for ${selected.label}.`;
+			this.#requestRender();
+			return;
+		}
 		await this.#runSubmit(async () => {
 			await this.#session.answerGate(gate.key, selected.value);
 			return "Workflow gate answer submitted.";
@@ -262,6 +335,25 @@ export class AttachPendingComponent {
 	async #submitFreeText(text: string): Promise<void> {
 		const interaction = this.#selected();
 		if (!interaction) return;
+		if (this.#commentGate) {
+			if (interaction.kind !== "gate" || interaction.key !== this.#commentGate.key) {
+				this.#commentGate = undefined;
+				return;
+			}
+			if (!text.trim()) {
+				this.#notice = "Enter non-empty comments.";
+				this.#requestRender();
+				return;
+			}
+			const gateKey = this.#commentGate.key;
+			const base = this.#commentGate.value;
+			const value = isRecordValue(base) ? { ...base, comments: text } : { comments: text };
+			await this.#runSubmit(async () => {
+				await this.#session.answerGate(gateKey, value);
+				return "Workflow gate answer submitted.";
+			});
+			return;
+		}
 		if (interaction.kind === "ask") {
 			if (!text.trim()) {
 				this.#notice = "Enter a non-empty answer.";
@@ -300,6 +392,7 @@ export class AttachPendingComponent {
 			const success = await action();
 			this.#answering = false;
 			this.#inputActive = false;
+			this.#commentGate = undefined;
 			if (this.#session.pendingCount === 0) {
 				this.#sending = false;
 				this.#onClose();
@@ -311,6 +404,7 @@ export class AttachPendingComponent {
 			if (code === "stale_request" || code === "resource_gone") {
 				this.#answering = false;
 				this.#inputActive = false;
+				this.#commentGate = undefined;
 				this.#notice = "That request changed; list refreshed.";
 				void this.#session.refreshPending().catch(() => {});
 			} else {
@@ -337,10 +431,13 @@ export class AttachPendingComponent {
 		];
 		const footer: string[] = [];
 		if (this.#notice) footer.push(line(theme.fg("warning", ` ${clean(this.#notice)}`)));
+		const multiGateAnswering = this.#answering && !this.#inputActive && selected?.kind === "gate" && selected.multi;
 		const hint = this.#answering
 			? this.#inputActive
 				? "Enter:submit  Esc:back to list"
-				: "j/k:choose  Enter:submit  Esc:back to list"
+				: multiGateAnswering
+					? "j/k:move  Space:toggle  Enter:submit  Esc:back to list"
+					: "j/k:choose  Enter:submit  Esc:back to list"
 			: `j/k:select  Enter:answer  Esc:back${pending.length > 0 ? "  p:back" : ""}`;
 		footer.push(line(theme.fg("dim", ` ${hint}`)));
 		footer.push(...new DynamicBorder().render(width).map(border => line(border)));
@@ -428,16 +525,22 @@ export class AttachPendingComponent {
 			const gate = interaction as AttachedGateInteraction;
 			if (gate.prompt) pushWrapped(gate.prompt, value => theme.fg("muted", value));
 			if (this.#answering && this.#inputActive) {
+				if (this.#commentGate) {
+					pushWrapped(`Comments for ${this.#commentGate.label}:`, value => theme.fg("muted", value));
+				}
 				lines.push(...this.#input.render(Math.max(1, width - indent.length)).map(entry => `${indent}${entry}`));
 			} else if (gate.choices.length > 0) {
+				const selection = gate.multi ? this.#multiSelection(gate) : undefined;
 				for (let index = 0; index < gate.choices.length; index += 1) {
 					const choice = gate.choices[index]!;
 					const cursor = this.#answering && index === this.#choiceIndex ? ">" : " ";
+					const marker = selection ? (selection.has(choice.label) ? "[x] " : "[ ] ") : "";
+					const commentHint = choice.requiresComments ? " (comments required)" : "";
 					lines.push(
 						truncateToWidth(
 							theme.fg(
 								this.#answering && index === this.#choiceIndex ? "accent" : "text",
-								`${indent}${cursor} ${clean(choice.label)}${choice.description ? ` — ${clean(choice.description)}` : ""}`,
+								`${indent}${cursor} ${marker}${clean(choice.label)}${choice.description ? ` — ${clean(choice.description)}` : ""}${commentHint}`,
 							),
 							width,
 						),
