@@ -900,6 +900,7 @@ describe("native compaction request equals the ordinary turn of the same session
 				?.anthropicNativeCompaction,
 		).toEqual({
 			provider: "anthropic",
+			endpoint: "https://api.anthropic.com",
 			block: { type: "compaction", content: SUMMARY, signature: "s" },
 		});
 
@@ -909,6 +910,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(liveSummary?.providerPayload).toEqual({
 			type: "anthropicCompaction",
 			provider: "anthropic",
+			endpoint: "https://api.anthropic.com",
 			block: { type: "compaction", content: SUMMARY, signature: "s" },
 		});
 
@@ -919,6 +921,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(reopenedSummary?.providerPayload).toEqual({
 			type: "anthropicCompaction",
 			provider: "anthropic",
+			endpoint: "https://api.anthropic.com",
 			block: { type: "compaction", content: SUMMARY, signature: "s" },
 		});
 		session.agent.replaceMessages(reopened);
@@ -931,6 +934,10 @@ describe("native compaction request equals the ordinary turn of the same session
 			role: "assistant",
 			content: [{ type: "compaction", content: SUMMARY, signature: "s" }],
 		});
+		// Deterministic file-operation tags appended after the signed block remain visible on replay.
+		const replayContext = JSON.stringify(turn.body.messages.slice(1));
+		expect(replayContext).toContain("<read-files>");
+		expect(replayContext).toContain("notes.txt");
 		expect(turn.beta.split(",")).toContain("compact-2026-09-04");
 		expect("compaction" in turn.body).toBe(false);
 	});

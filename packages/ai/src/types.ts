@@ -915,6 +915,8 @@ export interface AnthropicCompactionBlock {
 export interface AnthropicCompactionPayload {
 	type: "anthropicCompaction";
 	provider: string;
+	/** Normalized endpoint that issued the signed block; replay is bound to it. */
+	endpoint?: string;
 	block: AnthropicCompactionBlock;
 }
 

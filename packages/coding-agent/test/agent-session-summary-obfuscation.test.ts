@@ -195,4 +195,35 @@ describe("summary requests obfuscate registered secrets", () => {
 			expect(text).toContain(STORED_ORDINARY);
 		});
 	});
+
+	it("suppresses replay of a persisted signed block that contains a newly active secret", async () => {
+		await withClearedSecretEnv(async () => {
+			const session = await createSession();
+			const providerPayload = {
+				type: "anthropicCompaction" as const,
+				provider: "anthropic",
+				endpoint: "https://api.anthropic.com",
+				block: {
+					type: "compaction" as const,
+					content: `Persisted signed summary ${CANARY} ${ORDINARY}`,
+					signature: "opaque-signature",
+				},
+			};
+			const converted = await session.convertMessagesToLlm([
+				{
+					role: "compactionSummary",
+					summary: `Persisted signed summary ${CANARY} ${ORDINARY}`,
+					tokensBefore: 1_000,
+					providerPayload,
+					timestamp: Date.now(),
+				},
+			]);
+
+			expect(converted[0]?.providerPayload).toBeUndefined();
+			const text = contextText({ systemPrompt: [], messages: converted });
+			expect(text).toContain(ORDINARY);
+			expect(text).not.toContain(CANARY);
+			expect(text).toMatch(PLACEHOLDER);
+		});
+	});
 });

@@ -29,6 +29,7 @@ export const ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY = "anthropicNativeCompacti
 
 export interface AnthropicNativeCompactionPreserveData {
 	provider: string;
+	endpoint?: string;
 	block: AnthropicCompactionBlock;
 }
 
@@ -39,8 +40,15 @@ export function getPreservedAnthropicNativeCompactionData(
 	const candidate = preserveData?.[ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY];
 	if (!isRecord(candidate)) return undefined;
 	if (typeof candidate.provider !== "string" || candidate.provider.length === 0) return undefined;
+	if (candidate.endpoint !== undefined && (typeof candidate.endpoint !== "string" || candidate.endpoint.length === 0)) {
+		return undefined;
+	}
 	if (!isAnthropicCompactionBlock(candidate.block)) return undefined;
-	return { provider: candidate.provider, block: candidate.block };
+	return {
+		provider: candidate.provider,
+		...(candidate.endpoint !== undefined ? { endpoint: candidate.endpoint } : {}),
+		block: candidate.block,
+	};
 }
 
 export function withAnthropicNativeCompactionPreserveData(
@@ -65,7 +73,12 @@ export function getAnthropicNativeCompactionProviderPayload(
 ): AnthropicCompactionPayload | undefined {
 	const data = getPreservedAnthropicNativeCompactionData(preserveData);
 	if (!data) return undefined;
-	return { type: "anthropicCompaction", provider: data.provider, block: data.block };
+	return {
+		type: "anthropicCompaction",
+		provider: data.provider,
+		...(data.endpoint !== undefined ? { endpoint: data.endpoint } : {}),
+		block: data.block,
+	};
 }
 
 /** First-party Anthropic Messages models documented to support on-demand compaction. */

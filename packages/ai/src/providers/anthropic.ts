@@ -2523,7 +2523,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			resolveAnthropicBaseUrl(model, apiKey, options?.endpointConfiguration) ?? "https://api.anthropic.com";
 		const effectiveBaseUrl = options?.client?.baseURL ?? resolvedBaseUrl;
 		const carriesAnthropicCompactionBlock =
-			getReplayableAnthropicCompactionBlock(context.messages, model, effectiveBaseUrl) !== undefined;
+			getReplayableAnthropicCompactionBlock(
+				context.messages,
+				model,
+				effectiveBaseUrl,
+				options?.endpointConfiguration,
+			) !== undefined;
 
 		const copilotDynamicHeaders =
 			model.provider === "github-copilot"
@@ -2719,6 +2724,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 						nextParams.messages,
 						model,
 						effectiveBaseUrl,
+						options?.endpointConfiguration,
 					);
 				}
 				// Managed-mode CPA steering (issue #4338): a previous managed attempt of
@@ -3080,6 +3086,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 										output.providerPayload = createAnthropicCompactionPayload(
 											model.provider,
 											structuredClone(compactionBlock),
+											normalizeAnthropicBaseUrl(effectiveBaseUrl) ?? effectiveBaseUrl,
 										);
 									}
 									const block: Block = { type: "text", text: compactionBlock.content, index: event.index };
@@ -4443,12 +4450,39 @@ export function normalizeCacheControlTtlOrdering(params: MessageCreateParamsStre
 	validateCacheControls(params as AnthropicCacheParams);
 }
 
-function canReplayAnthropicCompactionBlock(model: Model<"anthropic-messages">, baseUrl: string | undefined): boolean {
+function isFoundryAnthropicCompactionBaseUrl(
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): boolean {
+	if (!baseUrl || !isFoundryEnabled(endpointConfiguration)) return false;
+	const foundryBaseUrl = normalizeAnthropicBaseUrl(
+		readEndpointConfiguration(endpointConfiguration, "FOUNDRY_BASE_URL"),
+	);
+	if (!foundryBaseUrl) return false;
+	const current = normalizeAnthropicBaseUrl(baseUrl);
+	return current !== undefined && current === foundryBaseUrl;
+}
+
+function isReplayableAnthropicCompactionBaseUrl(
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): boolean {
+	return (
+		isAnthropicApiBaseUrl(baseUrl) ||
+		isFoundryAnthropicCompactionBaseUrl(baseUrl, endpointConfiguration)
+	);
+}
+
+function canReplayAnthropicCompactionBlock(
+	model: Model<"anthropic-messages">,
+	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
+): boolean {
 	return (
 		model.api === "anthropic-messages" &&
 		model.provider === "anthropic" &&
 		supportsAnthropicOnDemandCompaction(model.id) &&
-		isAnthropicApiBaseUrl(baseUrl)
+		isReplayableAnthropicCompactionBaseUrl(baseUrl, endpointConfiguration)
 	);
 }
 
@@ -4456,11 +4490,20 @@ function getReplayableAnthropicCompactionBlock(
 	messages: readonly Message[],
 	model: Model<"anthropic-messages">,
 	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
 ): AnthropicCompactionBlock | undefined {
-	if (!canReplayAnthropicCompactionBlock(model, baseUrl)) return undefined;
+	if (!canReplayAnthropicCompactionBlock(model, baseUrl, endpointConfiguration)) return undefined;
 	const first = messages[0];
 	if (!first || (first.role !== "user" && first.role !== "developer")) return undefined;
-	return getAnthropicCompactionPayload(first.providerPayload, model.provider)?.block;
+	const payload = getAnthropicCompactionPayload(first.providerPayload, model.provider);
+	if (!payload) return undefined;
+	const currentEndpoint = normalizeAnthropicBaseUrl(baseUrl) ?? "https://api.anthropic.com";
+	if (payload.endpoint !== undefined) {
+		if (normalizeAnthropicBaseUrl(payload.endpoint) !== currentEndpoint) return undefined;
+	} else if (!isAnthropicApiBaseUrl(baseUrl)) {
+		return undefined;
+	}
+	return payload.block;
 }
 
 /**
@@ -4474,8 +4517,9 @@ function assertAnthropicCompactionRetainsSignedCompactionBlock(
 	wireMessages: unknown,
 	model: Model<"anthropic-messages">,
 	baseUrl: string | undefined,
+	endpointConfiguration?: EndpointConfiguration,
 ): void {
-	const expected = getReplayableAnthropicCompactionBlock(source, model, baseUrl);
+	const expected = getReplayableAnthropicCompactionBlock(source, model, baseUrl, endpointConfiguration);
 	if (!expected) return;
 	const first = Array.isArray(wireMessages) && wireMessages.length > 0 ? wireMessages[0] : undefined;
 	const retained =
@@ -4495,6 +4539,21 @@ const SUMMARY_HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*)$/;
 const MARKDOWN_FENCE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
 const CANONICAL_CONSTRAINTS_HEADING = /^Constraints[ \t]+&[ \t]+Preferences$/i;
 const LEGACY_USER_LANGUAGE_HEADING = /^User[ \t]+Language$/i;
+
+const RECORDED_READ_FILES_TAG = /<read-files>[\s\S]*?<\/read-files>/;
+const RECORDED_MODIFIED_FILES_TAG = /<modified-files>[\s\S]*?<\/modified-files>/;
+
+/**
+ * Deterministic file-operation tags appended to a compaction summary after the
+ * provider returned the signed block are not inside that block; keep them
+ * visible on replay as separate prompt context.
+ */
+function findRecordedFileOperationTags(text: string): string | undefined {
+	const read = RECORDED_READ_FILES_TAG.exec(text)?.[0];
+	const modified = RECORDED_MODIFIED_FILES_TAG.exec(text)?.[0];
+	if (!read && !modified) return undefined;
+	return [read, modified].filter((tag): tag is string => tag !== undefined).join("\n");
+}
 
 function findRecordedUserLanguageLine(text: string): string | undefined {
 	let recorded: string | undefined;
@@ -4655,6 +4714,7 @@ function buildParams(
 		...(thinkingRepair ?? {}),
 		...(options?.compaction ? { appendTrailingContinue: false } : {}),
 		baseUrl: effectiveBaseUrl,
+		endpointConfiguration: options?.endpointConfiguration,
 	};
 
 	const params: AnthropicSamplingParams = {
@@ -4820,7 +4880,13 @@ function buildParams(
 	// thinking. A valid response to that shorter history would hide the loss.
 	if (options?.compaction) {
 		assertAnthropicCompactionRetainsSignedThinking(context.messages, params.messages);
-		assertAnthropicCompactionRetainsSignedCompactionBlock(context.messages, params.messages, model, effectiveBaseUrl);
+		assertAnthropicCompactionRetainsSignedCompactionBlock(
+			context.messages,
+			params.messages,
+			model,
+			effectiveBaseUrl,
+			options?.endpointConfiguration,
+		);
 	}
 
 	// Anthropic compares the latest assistant message against the turn it actually
@@ -4989,6 +5055,8 @@ export function convertAnthropicMessages(
 		appendTrailingContinue?: boolean;
 		/** Effective endpoint the request is dispatched to, used to gate signed-block replay. */
 		baseUrl?: string;
+		/** Trusted routing configuration used to recognize the configured Foundry endpoint. */
+		endpointConfiguration?: EndpointConfiguration;
 	},
 ): MessageParam[] {
 	const params: MessageParam[] = [];
@@ -5007,6 +5075,7 @@ export function convertAnthropicMessages(
 		transformedMessages,
 		model,
 		options?.baseUrl ?? model.baseUrl,
+		options?.endpointConfiguration,
 	);
 	if (compactionBlock) {
 		params.push({
@@ -5014,15 +5083,19 @@ export function convertAnthropicMessages(
 			content: [structuredClone(compactionBlock) as unknown as ContentBlockParam],
 		});
 		// The signed block is immutable and carries whatever text the server returned.
-		// A recorded user-language line added to the readable summary afterwards must
-		// still reach the model on later requests instead of being hidden with the
-		// skipped summary message.
-		const recordedLanguage = findRecordedUserLanguageLine(messageText(transformedMessages[0]));
+		// Deterministic file-operation tags and a recorded user-language line added to
+		// the readable summary afterwards must still reach the model on later requests
+		// instead of being hidden with the skipped summary message.
+		const summaryText = messageText(transformedMessages[0]);
+		const replayContext: Array<{ type: "text"; text: string }> = [];
+		const recordedFileOperations = findRecordedFileOperationTags(summaryText);
+		if (recordedFileOperations) replayContext.push({ type: "text", text: recordedFileOperations });
+		const recordedLanguage = findRecordedUserLanguageLine(summaryText);
 		if (recordedLanguage && !findRecordedUserLanguageLine(compactionBlock.content)) {
-			params.push({
-				role: "user",
-				content: [{ type: "text", text: recordedLanguage }],
-			});
+			replayContext.push({ type: "text", text: recordedLanguage });
+		}
+		if (replayContext.length > 0) {
+			params.push({ role: "user", content: replayContext });
 		}
 	}
 

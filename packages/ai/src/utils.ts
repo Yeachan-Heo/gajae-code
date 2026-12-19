@@ -546,8 +546,9 @@ export function isAnthropicCompactionBlock(value: unknown): value is AnthropicCo
 export function createAnthropicCompactionPayload(
 	provider: string,
 	block: AnthropicCompactionBlock,
+	endpoint?: string,
 ): AnthropicCompactionPayload {
-	return { type: "anthropicCompaction", provider, block };
+	return { type: "anthropicCompaction", provider, ...(endpoint ? { endpoint } : {}), block };
 }
 
 export function getAnthropicCompactionPayload(

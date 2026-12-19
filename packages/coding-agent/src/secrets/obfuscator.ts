@@ -434,10 +434,32 @@ export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Messag
 
 function obfuscateOutboundMessage(obfuscator: SecretObfuscator, msg: Message): Message {
 	const content = obfuscateMessageContent(obfuscator, msg);
-	if (content === msg.content) return msg;
-	const copy = { ...msg, content } as typeof msg;
-	carryThinkingPrefixInvalidated(msg, copy);
-	return copy;
+	const dropSignedCompactionReplay = signedCompactionReplayContainsSecret(obfuscator, msg);
+	if (content === msg.content && !dropSignedCompactionReplay) return msg;
+	const copy = { ...msg, content } as typeof msg & { providerPayload?: unknown };
+	if (dropSignedCompactionReplay) delete copy.providerPayload;
+	carryThinkingPrefixInvalidated(msg, copy as typeof msg);
+	return copy as typeof msg;
+}
+
+/**
+ * A persisted signed compaction block cannot be edited without invalidating its
+ * signature, so if an active secret appears inside it the block must not be
+ * replayed; dropping the payload sends the obfuscated readable summary instead.
+ */
+function signedCompactionReplayContainsSecret(obfuscator: SecretObfuscator, msg: Message): boolean {
+	const payload = (msg as { providerPayload?: { type?: unknown; block?: unknown } }).providerPayload;
+	if (payload?.type !== "anthropicCompaction") return false;
+	return containsSecretValue(obfuscator, payload.block);
+}
+
+function containsSecretValue(obfuscator: SecretObfuscator, value: unknown): boolean {
+	if (typeof value === "string") return obfuscator.obfuscate(value) !== value;
+	if (Array.isArray(value)) return value.some(item => containsSecretValue(obfuscator, item));
+	if (value !== null && typeof value === "object") {
+		return Object.values(value as Record<string, unknown>).some(item => containsSecretValue(obfuscator, item));
+	}
+	return false;
 }
 
 function obfuscateMessageContent(obfuscator: SecretObfuscator, msg: Message): Message["content"] {

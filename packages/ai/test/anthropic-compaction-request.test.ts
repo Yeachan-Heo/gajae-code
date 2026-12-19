@@ -816,6 +816,7 @@ describe("Anthropic signed compaction block preservation", () => {
 		expect(message.providerPayload).toEqual({
 			type: "anthropicCompaction",
 			provider: "anthropic",
+			endpoint: "https://gateway.example.test",
 			block: {
 				type: "compaction",
 				content: "Signed summary.",
@@ -968,6 +969,97 @@ describe("Anthropic signed compaction block preservation", () => {
 		const messages = calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
 		expect(messages[0]).toEqual({ role: "assistant", content: [providerPayload.block] });
 		expect(JSON.stringify(messages.slice(1))).toContain("- User language: Korean");
+	});
+
+	it("keeps deterministic file-operation tags visible outside a replayed signed block", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("Next answer."));
+		const providerPayload: AnthropicCompactionPayload = {
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+		};
+		const summaryMessage: Message = {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text:
+						"<summary>## Goal\nEarlier work.\n\n<read-files>\nnotes.txt\n</read-files>\n" +
+						"<modified-files>\nsrc/a.ts\n</modified-files></summary>",
+				},
+			],
+			providerPayload,
+			timestamp: 3,
+		};
+
+		await streamAnthropic(
+			firstPartyModel,
+			{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+			{ apiKey: "test-key", fetch },
+		).result();
+
+		const messages = calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
+		expect(messages[0]).toEqual({ role: "assistant", content: [providerPayload.block] });
+		const replayContext = JSON.stringify(messages.slice(1));
+		expect(replayContext).toContain("<read-files>");
+		expect(replayContext).toContain("notes.txt");
+		expect(replayContext).toContain("<modified-files>");
+		expect(replayContext).toContain("src/a.ts");
+	});
+
+	it("replays a signed block only on the Foundry endpoint that issued it", async () => {
+		const previousUseFoundry = Bun.env.CLAUDE_CODE_USE_FOUNDRY;
+		const previousFoundryBaseUrl = Bun.env.FOUNDRY_BASE_URL;
+		try {
+			Bun.env.CLAUDE_CODE_USE_FOUNDRY = "true";
+			Bun.env.FOUNDRY_BASE_URL = "https://foundry.example.com/anthropic/";
+			const { fetch, calls } = capturingFetchByCall((_call, index) =>
+				index === 0 ? compactionResponse("Foundry summary.") : textResponse("Next answer."),
+			);
+
+			const compaction = await streamAnthropic(model, context, {
+				apiKey: "test-key",
+				fetch,
+				compaction: { type: "summarize" },
+			}).result();
+			expect(compaction.providerPayload).toEqual({
+				type: "anthropicCompaction",
+				provider: "anthropic",
+				endpoint: "https://foundry.example.com/anthropic",
+				block: { type: "compaction", content: "Foundry summary.", signature: "sig" },
+			});
+
+			const summaryMessage: Message = {
+				role: "user",
+				content: [{ type: "text", text: "<summary>Foundry summary.</summary>" }],
+				providerPayload: compaction.providerPayload,
+				timestamp: 3,
+			};
+			await streamAnthropic(
+				model,
+				{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+				{ apiKey: "test-key", fetch },
+			).result();
+			let messages = calls[1].body.messages as Array<{ role?: string; content?: unknown }>;
+			expect(messages[0]).toEqual({ role: "assistant", content: [compaction.providerPayload?.block] });
+			expect(calls[1].beta.split(",")).toContain(ANTHROPIC_COMPACTION_BETA);
+
+			Bun.env.FOUNDRY_BASE_URL = "https://other-foundry.example.com/anthropic/";
+			await streamAnthropic(
+				model,
+				{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+				{ apiKey: "test-key", fetch },
+			).result();
+			messages = calls[2].body.messages as Array<{ role?: string; content?: unknown }>;
+			expect(messages[0]?.role).toBe("user");
+			expect(JSON.stringify(messages)).not.toContain('"type":"compaction"');
+			expect(calls[2].beta.split(",")).not.toContain(ANTHROPIC_COMPACTION_BETA);
+		} finally {
+			if (previousUseFoundry === undefined) delete Bun.env.CLAUDE_CODE_USE_FOUNDRY;
+			else Bun.env.CLAUDE_CODE_USE_FOUNDRY = previousUseFoundry;
+			if (previousFoundryBaseUrl === undefined) delete Bun.env.FOUNDRY_BASE_URL;
+			else Bun.env.FOUNDRY_BASE_URL = previousFoundryBaseUrl;
+		}
 	});
 
 	for (const [label, replace] of [
