@@ -21233,13 +21233,11 @@ export class AgentSession {
 				},
 			};
 			// Abort can race asynchronous preflight work. The injection signatures were
-			// consumed while building context, but no prompt was accepted, so reset them.
+			// consumed while building context, but no prompt was accepted, so reset them
+			// and hand the typed cancellation back to every caller.
 			if (this.#isPromptPreflightCancelled(generation, preflightSignal) || options?.preflightSignal?.aborted) {
 				this.#resetInjectedContextSignatures();
-				// Ack-waiting callers are told the preflight never ran; direct callers
-				// (aborted after setup) resolve gracefully as before f24f46ff5.
-				if (options?.onPreflightAccepted || options?.onPreflightAcceptCommit) throw promptPreflightCancelledError();
-				return;
+				throw promptPreflightCancelledError();
 			}
 
 			const agentPromptOptions = {
