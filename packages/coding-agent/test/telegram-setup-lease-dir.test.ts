@@ -88,13 +88,43 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		expect(events).toEqual(["old-start", "old-end", "new-start"]);
 	});
 
-	it("skips a symlinked legacy directory without writing through it", async () => {
+	it("fails closed for a symlinked legacy directory without writing through it", async () => {
 		await fs.symlink(victimTarget, path.join(sharedTemp, "gjc-telegram-setup"));
+		let ran = false;
 
-		const result = await withTelegramSetupLease("123:token", async () => "done");
+		await expect(
+			withTelegramSetupLease("123:token", async () => {
+				ran = true;
+			}),
+		).rejects.toThrow("is not a private directory owned by this user");
 
-		expect(result).toBe("done");
+		expect(ran).toBe(false);
 		expect(await fs.readdir(victimTarget)).toEqual([]);
+	});
+
+	it("fails closed when the legacy lease path is not a directory", async () => {
+		await fs.writeFile(path.join(sharedTemp, "gjc-telegram-setup"), "not a directory");
+		let ran = false;
+
+		await expect(
+			withTelegramSetupLease("123:token", async () => {
+				ran = true;
+			}),
+		).rejects.toThrow();
+
+		expect(ran).toBe(false);
+	});
+
+	it("recovers an aged empty ownerless legacy lock left by an interrupted old publisher", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+		const legacyLock = path.join(legacyDir, tokenFingerprint(token));
+		await fs.mkdir(legacyLock, { mode: 0o700 });
+		const oldTime = new Date(Date.now() - 60_000);
+		await fs.utimes(legacyLock, oldTime, oldTime);
+
+		expect(await withTelegramSetupLease(token, async () => "done")).toBe("done");
 	});
 	it("refuses a shared non-sticky temp parent where the lease directory could be swapped", async () => {
 		await fs.chmod(sharedTemp, 0o777);
