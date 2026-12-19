@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import * as asyncHooks from "node:async_hooks";
 import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -18,6 +18,7 @@ import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goa
 import {
 	cancellationEvidenceExists,
 	humanCancellationPath,
+	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
 } from "./ultragoal-cancellation";
@@ -749,7 +750,7 @@ export function recordUltragoalHumanBlockedAskAnswered(input: HumanBlockedAskRec
 
 // Capture before asynchronous brief/review work. Atomic replacement changes the
 // file identity without requiring readers to parse or follow workspace files.
-const publicationFence = new AsyncLocalStorage<string>();
+const publicationFence = new asyncHooks.AsyncLocalStorage<string>();
 
 function publicationPath(cwd: string, sessionId: string): string {
 	return path.join(path.dirname(humanCancellationPath(cwd, sessionId)), "publication-generation.json");
@@ -759,6 +760,19 @@ function publicationGeneration(cwd: string, sessionId: string): string {
 	const file = publicationPath(cwd, sessionId);
 	const stat = fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 	return `${file}:${stat?.ino}:${stat?.ctimeNs}`;
+}
+
+function planHasInlineCancellationEvidence(cwd: string, sessionId: string, plan: UltragoalPlan): boolean {
+	if (plan.goals.length === 0 || plan.goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status))) return false;
+	const ids = new Set<string>(["aggregate", ...plan.goals.map(goal => goal.id)]);
+	for (const id of ids) {
+		if (inlineGoalCancellationEvidenceExists(cwd, sessionId, id)) return true;
+	}
+	return false;
+}
+
+function planHasCancellationEvidence(cwd: string, sessionId: string, plan: UltragoalPlan): boolean {
+	return isUltragoalRunHeld(cwd, sessionId) || planHasInlineCancellationEvidence(cwd, sessionId, plan);
 }
 
 export async function writePlan(
@@ -779,7 +793,7 @@ export async function writePlan(
 			return writePlan(cwd, plan, resolvedSessionId, { ...options, lockHeld: true });
 		});
 	}
-	if (isUltragoalRunHeld(cwd, resolvedSessionId)) {
+	if (planHasCancellationEvidence(cwd, resolvedSessionId, plan)) {
 		throw new Error("Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.");
 	}
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
@@ -1440,7 +1454,7 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
-	if (plan && isUltragoalRunHeld(cwd, resolvedSessionId)) plan.stopHeld = true;
+	if (plan && planHasCancellationEvidence(cwd, resolvedSessionId, plan)) plan.stopHeld = true;
 	return plan ?? null;
 }
 
@@ -1465,7 +1479,13 @@ export async function hasUnfinishedUltragoalState(cwd: string, sessionId: string
 export async function cancelUltragoalRun(
 	cwd: string,
 	sessionId: string,
-	confirmation: { eventId: string; cancelledAt: string; audited: boolean; goalId?: string },
+	confirmation: {
+		eventId: string;
+		cancelledAt: string;
+		audited: boolean;
+		goalId?: string;
+		provenanceGoalId?: string;
+	},
 	durable: boolean,
 	onCommit?: () => void,
 ): Promise<boolean> {
@@ -1501,6 +1521,18 @@ export async function cancelUltragoalRun(
 			: undefined;
 		const markerExisted = inlineMarker ? cancellationEvidenceExists(inlineMarker) : true;
 		if (inlineMarker) await writeJsonAtomic(inlineMarker, { held: true }, { cwd });
+		// Ultragoal plan goals use plan-local ids (G001, ...), while the live
+		// goal mode id is a generated id. Persist the provenance goal marker too
+		// so native Ultragoal admission can honor the stop after a workspace
+		// session-marker deletion without parsing marker contents.
+		const provenanceInlineMarker =
+			confirmation.provenanceGoalId && confirmation.provenanceGoalId !== confirmation.goalId
+				? inlineGoalCancellationPath(cwd, sessionId, confirmation.provenanceGoalId)
+				: undefined;
+		const provenanceMarkerExisted = provenanceInlineMarker
+			? cancellationEvidenceExists(provenanceInlineMarker)
+			: true;
+		if (provenanceInlineMarker) await writeJsonAtomic(provenanceInlineMarker, { held: true }, { cwd });
 		if (onCommit) {
 			// Dispatch owned abort at publication, before any retryable accounting or reconciliation.
 			// The callback starts settlement; it must not wait for it under this lock.
@@ -1509,6 +1541,8 @@ export async function cancelUltragoalRun(
 			} catch (error) {
 				// Hold publication failed, so this stop is not committed; keep prior continuation state.
 				if (inlineMarker && !markerExisted) await fs.rm(inlineMarker, { force: true }).catch(() => {});
+				if (provenanceInlineMarker && !provenanceMarkerExisted)
+					await fs.rm(provenanceInlineMarker, { force: true }).catch(() => {});
 				throw error;
 			}
 			onCommit();
@@ -1554,7 +1588,7 @@ export async function readUltragoalPlanSnapshot(cwd: string, sessionId: string):
 		const bytes = await fs.readFile(getUltragoalPaths(cwd, sessionId).goalsPath);
 		const raw = JSON.parse(bytes.toString()) as JsonObject;
 		const plan = normalizePlan(raw);
-		if (isUltragoalRunHeld(cwd, sessionId)) plan.stopHeld = true;
+		if (planHasCancellationEvidence(cwd, sessionId, plan)) plan.stopHeld = true;
 		return {
 			plan,
 			sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
@@ -2009,6 +2043,9 @@ export async function startNextUltragoalGoal(input: {
 	return withUltragoalPlanOwnership(input.cwd, sessionId, async () => {
 		const plan = await readOperationalUltragoalPlan(input.cwd, sessionId);
 		if (!plan) throw new Error("No ultragoal plan found. Run `gjc ultragoal create-goals --brief ...` first.");
+		if (plan.stopHeld) {
+			throw new Error("Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.");
+		}
 		assertUltragoalPlanNotSuperseded(plan);
 		if (input.expectedRevision !== undefined && input.expectedRevision !== plan.state_revision) {
 			throw new Error("Ultragoal plan changed after checkpoint");

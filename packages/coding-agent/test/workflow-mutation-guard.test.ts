@@ -1191,6 +1191,12 @@ describe("workflow mutation guard", () => {
 			`marker=".gjc/_session-$GJC_SESSION_ID/ultragoal/human-cancellation.json"; touch "$marker"`,
 			`marker='.gjc/_session-session-a/ultragoal/human-cancellation.json'; echo '{}' > "$marker"`,
 			`dir=.gjc/_session-$GJC_SESSION_ID/ultragoal; mkdir -p "$dir"; tee "$dir/human-cancellation.json" < /dev/null`,
+			"find .gjc -name human-cancellation.json -delete",
+			"find .gjc -name human-cancellation.json -exec rm {} +",
+			"find . -name human-cancellation.json -delete",
+			"find .. -name human-cancellation.json -delete",
+			'find "$GJC_ROOT" -name human-cancellation.json -delete',
+			"rm -rf .",
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
@@ -1207,6 +1213,8 @@ describe("workflow mutation guard", () => {
 			`marker=".gjc/_session-session-a/ultragoal/human-cancellation.json"; cat "$marker"`,
 			"echo x > src/product.ts",
 			"gjc ultragoal status --json",
+			"find . -name '*.md'",
+			"find src -name '*.ts' -delete",
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,

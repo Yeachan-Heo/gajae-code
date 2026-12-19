@@ -744,6 +744,25 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(h.submissions).toEqual([]);
 		});
 
+	test("force drop falls back to local abort when hosted abort reports no_store", async () => {
+		const h = await harness();
+		const prompt = h.session.prompt("Execute the durable plan");
+		await h.started.promise;
+		h.session.registerHumanGoalStopAbort(async () => ({
+			ok: true,
+			selection: "owned",
+			turn: "no_store",
+			terminal: "terminal_no_effect",
+		}));
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.activePromptHandle).toBeUndefined();
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");
+	});
+
 	test("a pending or failed hold write fences continuation without publishing a clear", async () => {
 		const h = await harness();
 		const hold = humanCancellationPath(h.root.path(), h.manager.getSessionId());
@@ -1245,6 +1264,44 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(agent.state.messages).toEqual([user]);
 		} finally {
 			await reloaded.dispose();
+		}
+	});
+
+	test("retry allows an independently admitted post-stop root turn", async () => {
+		const h = await harness("steer", true, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const fresh = h.session.prompt("Independent follow-up after the stop");
+		await h.started.promise;
+		expect(h.session.isStreaming).toBe(true);
+		await h.session.abort();
+		await fresh;
+		expect(h.session.isStreaming).toBe(false);
+		const retried = await h.session.retry();
+		expect(retried).toBe(true);
+		await h.session.abort();
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+	});
+
+	test("native Ultragoal admission remains held by the inline goal marker after session marker deletion", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		await fs.rm(humanCancellationPath(cwd, sessionId), { force: true });
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+		const previous = process.env.GJC_SESSION_ID;
+		process.env.GJC_SESSION_ID = sessionId;
+		try {
+			const result = await runNativeUltragoalCommand(["complete-goals", "--json"], cwd);
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain("held");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
 		}
 	});
 

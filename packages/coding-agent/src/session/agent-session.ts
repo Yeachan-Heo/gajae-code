@@ -3661,6 +3661,7 @@ type GoalStopSource = "ultragoal" | "user";
 
 interface GoalStopIdentity {
 	goalId?: string;
+	provenanceGoalId?: string;
 	source?: GoalStopSource;
 	runId: string;
 }
@@ -3679,6 +3680,10 @@ function goalStopRecordMatches(record: HumanGoalStopRecord, cwd: string, identit
 	// current goal still carries its own id and must never reuse this record.
 	if (identity.goalId === undefined) return true;
 	return record.goalId === identity.goalId && record.source === identity.source && record.runId === identity.runId;
+}
+
+function isNoStoreTerminalAbortResult(result: unknown): boolean {
+	return typeof result === "object" && result !== null && (result as { turn?: unknown }).turn === "no_store";
 }
 
 function normalizeInheritedGoalState(state: GoalModeState | undefined, sessionId: string): GoalModeState | undefined {
@@ -4754,6 +4759,7 @@ export class AgentSession {
 	#humanGoalStopGeneration = 0;
 	#humanStoppedGoalSessions = new Map<string, HumanGoalStopRecord>();
 	#humanGoalStopRetries = new Map<string, HumanGoalStopRecord>();
+	#independentPostStopTurnLineages = new Set<string>();
 	#committingGoalStops = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
@@ -18879,6 +18885,13 @@ export class AgentSession {
 		return { turn, ownedWork: turn === "stopped" && settled && complete ? "stopped" : "uncertain" };
 	}
 
+	#isIndependentPostStopTurnRetry(): boolean {
+		if (!this.#turnLineageIdHash) return false;
+		return this.#independentPostStopTurnLineages.has(
+			`${this.sessionManager.getSessionId()}\0${this.#turnLineageIdHash}`,
+		);
+	}
+
 	#captureGoalStop() {
 		const sessionId = this.sessionManager.getSessionId();
 		const cwd = this.sessionManager.getCwd();
@@ -18886,7 +18899,8 @@ export class AgentSession {
 		const provenance = this.#goalModeState?.goal.provenance;
 		const source = provenance?.source;
 		const runId = provenance?.source === "ultragoal" ? provenance.runId : sessionId;
-		const identity: GoalStopIdentity = { goalId, source, runId };
+		const provenanceGoalId = provenance?.source === "ultragoal" ? provenance.goalId : undefined;
+		const identity: GoalStopIdentity = { goalId, provenanceGoalId, source, runId };
 		const generation = this.#promptGeneration;
 		const stopGeneration = this.#humanGoalStopGeneration;
 		const current = () => {
@@ -18951,6 +18965,7 @@ export class AgentSession {
 		const confirmation: HumanGoalStopRecord = existingStop ?? {
 			cwd,
 			goalId: identity.goalId,
+			provenanceGoalId: identity.provenanceGoalId,
 			source: identity.source,
 			runId: identity.runId,
 			eventId: crypto.randomUUID(),
@@ -18966,7 +18981,14 @@ export class AgentSession {
 			// The plan lock may have outlived the original turn or even this session.
 			if (!current() || generation !== this.#promptGeneration)
 				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-			return abortOwned ? abortOwned(`goal-stop:${confirmation.eventId}`) : this.#abortLocalGoalTurn();
+			if (!abortOwned) return this.#abortLocalGoalTurn();
+			const result = await abortOwned(`goal-stop:${confirmation.eventId}`);
+			// An in-memory session can have an SDK reconciliation store with no file
+			// path; terminalAbort then returns no_store before aborting any work.
+			if (!isNoStoreTerminalAbortResult(result)) return result;
+			if (!current() || generation !== this.#promptGeneration)
+				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			return this.#abortLocalGoalTurn();
 		};
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
@@ -21204,6 +21226,8 @@ export class AgentSession {
 		const predecessorAgentEndHold =
 			options?.predecessorAgentEndHold ?? this.#reserveDeferredAgentEndForContinuation();
 		const generation = this.#promptGeneration;
+		const inheritedIndependentPostStopTurn =
+			!options?.resetRetryReplaySafety && this.#isIndependentPostStopTurnRetry();
 		// Mint the immutable lineage identity for this prompt turn before the
 		// model runs; beforeToolCall attaches this lineage + attempt epoch to
 		// each tool call id so background registrations can be classified by
@@ -21213,6 +21237,9 @@ export class AgentSession {
 			generation,
 			this.#terminalLineageSecret,
 		);
+		if ((options?.resetRetryReplaySafety && this.#goalSessionHeld()) || inheritedIndependentPostStopTurn) {
+			this.#independentPostStopTurnLineages.add(`${this.sessionManager.getSessionId()}\0${this.#turnLineageIdHash}`);
+		}
 
 		const sessionPreflightSignal = this.#promptPreflightAbortController.signal;
 		const preflightSignal = options?.preflightSignal
@@ -35995,8 +36022,12 @@ export class AgentSession {
 		if (this.isGeneratingHandoff || this.#handoffTransitionActive) return false;
 		// A reopened session has no live abort lineage. Check the durable session hold
 		// independently of the current goal's provenance so a fresh user goal cannot
-		// replay a stopped transcript tail.
-		if (this.#goalSessionHeld() || this.#goalContinuationHeld()) return false;
+		// replay a stopped transcript tail. Independently admitted root turns after
+		// the stop have their own lineage and may retry that turn's failed tail.
+		if (this.#isIndependentPostStopTurnRetry()) {
+			const goal = this.#goalModeState?.goal;
+			if (goal && this.#isGoalHeld(goal)) return false;
+		} else if (this.#goalSessionHeld() || this.#goalContinuationHeld()) return false;
 
 		const messages = this.agent.state.messages;
 		let tailIndex = messages.length - 1;

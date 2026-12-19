@@ -17,6 +17,10 @@ export function isUltragoalRunHeld(cwd: string, sessionId: string): boolean {
 	return cancellationEvidenceExists(humanCancellationPath(cwd, sessionId));
 }
 
+export function inlineGoalCancellationEvidenceExists(cwd: string, sessionId: string, goalId: string): boolean {
+	return cancellationEvidenceExists(inlineGoalCancellationPath(cwd, sessionId, goalId));
+}
+
 export function cancellationEvidenceExists(file: string): boolean {
 	try {
 		return fsSync.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
