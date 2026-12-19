@@ -315,6 +315,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		let calls = 0;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
+			preferWebsockets: false,
 			initialState: { model: selectedModel, systemPrompt: ["Test"], tools: [noopTool], messages: [] },
 			convertToLlm,
 			cursorOnToolResult: async message => message,
@@ -1635,9 +1636,13 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		const bundledCodex = modelRegistry.find("openai-codex", "gpt-5.5");
 		if (!bundledCodex) throw new Error("Expected bundled openai-codex model");
 		const codexModel = { ...bundledCodex, contextWindow: 200_000, maxTokens: 32_768 };
-		const requestUrls: string[] = [];
-		using _hook = hookFetch(input => {
-			requestUrls.push(String(input instanceof Request ? input.url : input));
+		const requests: Array<{ url: string; inline: boolean }> = [];
+		using _hook = hookFetch((input, init) => {
+			const body = JSON.parse(String(init?.body)) as { input: Array<{ type: string }> };
+			requests.push({
+				url: String(input instanceof Request ? input.url : input),
+				inline: body.input.some(item => item.type === "compaction_trigger"),
+			});
 			return new Response("not found", { status: 404, statusText: "Not Found" });
 		});
 		const loop = await buildLoopSession({
@@ -1661,8 +1666,11 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		await loop.session.prompt("go");
 		await loop.session.waitForIdle();
 
-		expect(requestUrls.filter(url => url.endsWith("/responses/compact")).length).toBeGreaterThan(0);
-		expect(requestUrls.some(url => !url.endsWith("/responses/compact"))).toBe(true);
+		// Inline compaction and the fallback summary share the same endpoint.
+		const url = "https://chatgpt.com/backend-api/codex/responses";
+		expect(requests[0]).toEqual({ url, inline: true });
+		expect(requests.length).toBeGreaterThan(1);
+		for (const fallback of requests.slice(1)) expect(fallback).toEqual({ url, inline: false });
 		expect(getLatestCompactionEntry(loop.session.sessionManager.getBranch())).toBeNull();
 		expect(loop.streamCallCount()).toBe(1);
 		const compactionFailure = loop.events.find(

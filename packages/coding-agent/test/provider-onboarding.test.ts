@@ -3,10 +3,22 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clampThinkingLevelForModel, Effort, getSupportedEfforts } from "@gajae-code/ai";
-import { getAgentDbPath, getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
+import {
+	type Api,
+	clampThinkingLevelForModel,
+	closeModelCache,
+	Effort,
+	getSupportedEfforts,
+	type Model,
+	type ModelRefreshStrategy,
+	readModelCache,
+	writeModelCache,
+} from "@gajae-code/ai";
+import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
+import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/config/model-discovery-manager";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -29,11 +41,28 @@ import {
 	redactSecret,
 	reloadAndRefreshDiscoveryCatalog,
 	validateModelApi,
+	validateModelInput,
+	validateModelReasoningEfforts,
 } from "../src/setup/provider-onboarding";
 import { formatUnknownBuiltinSlashCommandDiagnostic } from "../src/slash-commands/builtin-registry";
 
 let tempRoot: string | undefined;
 const originalAgentDir = getAgentDir();
+
+function cachedKunavoModel(id: string): Model<Api> {
+	return {
+		provider: "kunavo",
+		id,
+		name: id,
+		api: "openai-completions",
+		baseUrl: "https://api.kunavo.com/v1",
+		reasoning: false,
+		input: ["text"],
+		contextWindow: 128000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} as Model<Api>;
+}
 
 async function tempModelsPath(): Promise<string> {
 	tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-provider-onboarding-"));
@@ -46,6 +75,7 @@ async function tempModelsPath(): Promise<string> {
 afterEach(async () => {
 	setAgentDir(originalAgentDir);
 	if (tempRoot) {
+		closeModelCache(path.join(tempRoot, "models.db"));
 		await fs.rm(tempRoot, { recursive: true, force: true });
 		tempRoot = undefined;
 	}
@@ -702,6 +732,451 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("requesty-ai")?.id).toBe("requesty");
 	});
 
+	it("adds Hopscotch with a seeded provider/model list and max_tokens", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "hopscotch", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					compat?: unknown;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.hopscotch;
+		const seeded = [
+			"z-ai/glm-5.3",
+			"moonshot-kimi/kimi-k3.1-pro",
+			"anthropic/claude-sonnet-5-5",
+			"anthropic/claude-opus-5-5",
+		];
+
+		expect(result.providerId).toBe("hopscotch");
+		expect(result.presetName).toBe("Hopscotch");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.hopscotchlabs.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "HOPSCOTCH_API_KEY",
+			compat: { maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
+		expect(findProviderPreset("hopscotch-labs")?.id).toBe("hopscotch");
+	});
+
+	it("rejects cached mixed rows from a generic models list when switching to Kunavo offline", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "my-gateway";
+		await addApiCompatibleProvider({ preset: "kunavo", providerId: provider, modelsPath });
+		const original = await Bun.file(modelsPath).text();
+		const generic = YAML.parse(original) as { providers: Record<string, { discovery: unknown }> };
+		generic.providers[provider]!.discovery = { type: "openai-models-list" };
+		await Bun.write(modelsPath, JSON.stringify(generic));
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		let requests = 0;
+		using _hook = hookFetch(() => {
+			requests++;
+			return Response.json({ data: [{ id: "video", kunavo: { endpoint: "video" } }] });
+		});
+		const open = () => new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const before = open();
+			try {
+				await before.refreshProvider(provider, "online");
+				expect(before.find(provider, "video")).toBeDefined();
+			} finally {
+				await before.dispose();
+			}
+			await Bun.write(modelsPath, original);
+			const after = open();
+			try {
+				await after.refreshProvider(provider, "offline");
+				expect(after.find(provider, "video")).toBeUndefined();
+				expect(requests).toBe(1);
+			} finally {
+				await after.dispose();
+			}
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("drops retired Kunavo IDs when an offline refresh is queued behind an online update", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		const started = Promise.withResolvers<void>();
+		const reply = Promise.withResolvers<Response>();
+		let calls = 0;
+		using _hook = hookFetch(() => {
+			if (++calls === 1) return Response.json({ data: [{ id: "old-chat", kunavo: { endpoint: "chat" } }] });
+			started.resolve();
+			return reply.promise;
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		const pending: Promise<void>[] = [];
+		try {
+			await registry.refreshProvider(provider, "online");
+			const old = registry.find(provider, "old-chat");
+			if (!old) throw new Error("Missing starting model");
+			expect(await registry.hasCurrentModelEvidence(old, undefined)).toBe(true);
+			pending.push(registry.refreshProvider(provider, "online"));
+			await started.promise;
+			pending.push(registry.refreshProvider(provider, "offline"));
+			reply.resolve(Response.json({ data: [] }));
+			await Promise.all(pending);
+			expect(calls).toBe(2);
+			expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "cached", models: [] });
+			expect(registry.find(provider, "old-chat")).toBeUndefined();
+			expect(await registry.hasCurrentModelEvidence(old, undefined)).toBe(false);
+			expect(registry.getAvailable().some(model => model.provider === provider)).toBe(false);
+		} finally {
+			reply.resolve(Response.json({ data: [] }));
+			await Promise.allSettled(pending);
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("uses the admitted Kunavo cache snapshot when another writer replaces the row before discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		let calls = 0;
+		using _hook = hookFetch(() => {
+			calls++;
+			return Response.json({ data: [{ id: "old-chat", kunavo: { endpoint: "chat" } }] });
+		});
+		const cacheDbPath = path.join(path.dirname(modelsPath), "models.db");
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		let spy: ReturnType<typeof vi.spyOn> | undefined;
+		try {
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "old-chat")).toBeDefined();
+			const cached = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			if (cached?.dynamicModelProvenance === undefined) throw new Error("Missing cache provenance");
+			const provenance = cached.dynamicModelProvenance;
+			// Same-provenance admitted row that supersedes the previously published ID.
+			writeModelCache(
+				provider,
+				Date.now(),
+				[cachedKunavoModel("admitted-chat")],
+				true,
+				"",
+				cacheDbPath,
+				["admitted-chat"],
+				provenance,
+			);
+			let replaced = false;
+			const originalDiscover = ModelDiscoveryManager.prototype.discover;
+			spy = vi.spyOn(ModelDiscoveryManager.prototype, "discover").mockImplementation(function (
+				this: ModelDiscoveryManager<{ provider: string }>,
+				target: { provider: string },
+				strategy: ModelRefreshStrategy,
+				callbacks: ProviderDiscoveryCallbacks<{ provider: string }>,
+			) {
+				if (!replaced) {
+					replaced = true;
+					// Cross-process replacement after admission but before discovery reads.
+					writeModelCache(
+						provider,
+						Date.now(),
+						[cachedKunavoModel("other-chat")],
+						true,
+						"",
+						cacheDbPath,
+						["other-chat"],
+						`${provenance}-other`,
+					);
+				}
+				return originalDiscover.call(this, target, strategy, callbacks);
+			});
+			await registry.refreshProvider(provider, "offline");
+			expect(calls).toBe(1);
+			expect(registry.find(provider, "old-chat")).toBeUndefined();
+			expect(registry.find(provider, "admitted-chat")).toBeDefined();
+			spy.mockRestore();
+		} finally {
+			spy?.mockRestore();
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it.each([
+		"replacement",
+		"removal",
+		"env replacement",
+		"env removal",
+	])("evicts Kunavo models after offline key %s without fetching", async action => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		const previous = Bun.env.KUNAVO_API_KEY;
+		let registry: ModelRegistry | undefined;
+		try {
+			if (action.startsWith("env")) Bun.env.KUNAVO_API_KEY = "first-test-key";
+			else {
+				delete Bun.env.KUNAVO_API_KEY;
+				auth.setRuntimeApiKey(provider, "first-test-key");
+			}
+			let calls = 0;
+			using _hook = hookFetch(() => {
+				calls++;
+				return Response.json({ data: [{ id: "first-chat", kunavo: { endpoint: "chat" } }] });
+			});
+			registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "first-chat")).toBeDefined();
+			if (action === "env removal") delete Bun.env.KUNAVO_API_KEY;
+			else if (action === "env replacement") Bun.env.KUNAVO_API_KEY = "next-test-key";
+			else if (action === "removal") auth.removeRuntimeApiKey(provider);
+			else auth.setRuntimeApiKey(provider, "next-test-key");
+			await registry.refreshProvider(provider, "offline");
+			expect(calls).toBe(1);
+			expect(registry.find(provider, "first-chat")).toBeUndefined();
+			expect(registry.getProviderDiscoveryState(provider)?.models ?? []).toEqual([]);
+		} finally {
+			if (previous === undefined) delete Bun.env.KUNAVO_API_KEY;
+			else Bun.env.KUNAVO_API_KEY = previous;
+			await registry?.dispose();
+			auth.close();
+		}
+	});
+
+	it("saves Kunavo chat discovery with an environment reference and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "kunavo", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+		expect(result.providerId).toBe("kunavo");
+		expect(result.presetName).toBe("Kunavo");
+		expect(result.modelIds).toEqual([]);
+		expect(parsed.providers?.kunavo).toEqual({
+			baseUrl: "https://api.kunavo.com/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "KUNAVO_API_KEY",
+			discovery: { type: "openai-models-list", catalogFormat: "kunavo" },
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+	});
+
+	it("preserves Kunavo chat discovery across restart when a rejected chat row accompanies media", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		const chat = { id: "good-chat", kunavo: { endpoint: "chat" } };
+		const media = { id: "video", kunavo: { endpoint: "video" } };
+		let calls = 0;
+		using _hook = hookFetch(() => {
+			const data = ++calls === 1 ? [chat] : [media, { ...chat, id: "unsafe\nrow" }];
+			return Response.json({ data });
+		});
+		const open = () => new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		let registry = open();
+		try {
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, chat.id)).toBeDefined();
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, chat.id)).toBeDefined();
+			expect(registry.getProviderDiscoveryState(provider)?.error).toContain("kunavo.endpoint");
+			expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "cached", stale: true });
+			await registry.dispose();
+			registry = open();
+			await registry.refreshProvider(provider, "offline");
+			expect(registry.find(provider, chat.id)).toBeDefined();
+			expect(calls).toBe(2);
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("retires Kunavo chats excluded by explicit modality filters with or without media", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "media-gateway";
+		await addApiCompatibleProvider({ preset: "kunavo", providerId: provider, modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, { discovery: Record<string, unknown> }>;
+		};
+		parsed.providers[provider]!.discovery.outputModalities = ["text"];
+		await Bun.write(modelsPath, JSON.stringify(parsed));
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		const old = { id: "old-chat", output_modalities: ["text"], kunavo: { endpoint: "chat" } };
+		const filtered = { id: "filtered", output_modalities: ["audio"], kunavo: { endpoint: "chat" } };
+		const media = { id: "video", output_modalities: ["video"], kunavo: { endpoint: "video" } };
+		let data = [old];
+		using _hook = hookFetch(() => Response.json({ data }));
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			for (const rows of [[filtered], [filtered, media], [media]]) {
+				data = [old];
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, old.id)).toBeDefined();
+				data = rows;
+				await registry.refreshProvider(provider, "online");
+				expect(registry.getAll().filter(model => model.provider === provider)).toEqual([]);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
+				await registry.refreshProvider(provider, "offline");
+				expect(registry.find(provider, old.id)).toBeUndefined();
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
+	it.each(["kunavo", "my-gateway"])("only publishes Kunavo chat rows under %s", async providerId => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "kunavo", providerId, modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(providerId, "test-key");
+		const chat = {
+			id: "claude-sonnet-4-6",
+			owned_by: "anthropic",
+			context_length: 200000,
+			kunavo: { endpoint: "chat", max_output_tokens: 64000, capabilities: ["vision", "streaming"] },
+		};
+		const media = { id: "video", kunavo: { endpoint: "video" } };
+		let data: unknown[] = [
+			chat,
+			{ id: "gpt-6-2-sol", kunavo: { endpoint: "chat", capabilities: ["thinking"] } },
+			media,
+			{ id: "missing-metadata", output_modalities: ["text"] },
+			{ id: "wrong-type", kunavo: "chat" },
+			{ id: "audio", kunavo: { endpoint: "audio_music" } },
+			{ id: "unsafe\nrow", kunavo: { endpoint: "chat" } },
+		];
+		using _hook = hookFetch(input => {
+			if (String(input) !== "https://api.kunavo.com/v1/models") throw new Error("Unexpected URL");
+			return Response.json({ object: "list", data });
+		});
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const ids = () =>
+				registry
+					.getAll()
+					.filter(model => model.provider === providerId)
+					.map(model => model.id)
+					.sort();
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([chat.id, "gpt-6-2-sol"]);
+			expect(registry.find(providerId, chat.id)).toMatchObject({
+				api: "openai-completions",
+				contextWindow: 200000,
+				maxTokens: 64000,
+			});
+			expect(registry.find(providerId, chat.id)).toMatchObject({ input: ["text", "image"], reasoning: false });
+			expect(registry.find(providerId, "gpt-6-2-sol")).toMatchObject({
+				api: "openai-completions",
+				input: ["text"],
+				reasoning: true,
+				compat: { supportsReasoningEffort: true },
+			});
+			data = [chat, media];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([chat.id]);
+			data = [media];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([]);
+			expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({ status: "empty", stale: false });
+			// An explicit empty list must evict a previously usable chat model.
+			data = [chat];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([chat.id]);
+			data = [];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([]);
+			expect(registry.find(providerId, chat.id)).toBeUndefined();
+			expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({
+				status: "empty",
+				stale: false,
+				models: [],
+			});
+			await registry.refreshProvider(providerId, "offline");
+			expect(ids()).toEqual([]);
+			data = [{ id: "missing-metadata" }];
+			await registry.refreshProvider(providerId, "online");
+			expect(registry.getProviderDiscoveryState(providerId)?.error).toContain("kunavo.endpoint");
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("sends Kunavo reasoning_effort for thinking GPT models and omits it for thinking Claude models", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "kunavo";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		const ids = ["gpt-6-2-sol", "claude-sonnet-5"];
+		const requests: Record<string, unknown>[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.kunavo.com/v1/models") {
+				return Response.json({
+					data: ids.map(id => ({ id, kunavo: { endpoint: "chat", capabilities: ["thinking"] } })),
+				});
+			}
+			if (request.url !== "https://api.kunavo.com/v1/chat/completions") throw new Error("Unexpected URL");
+			requests.push((await request.json()) as Record<string, unknown>);
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider(provider, "online");
+			for (const id of ids) {
+				const model = registry.find(provider, id);
+				if (model?.api !== "openai-completions") throw new Error(`Missing chat model ${id}`);
+				expect(model.reasoning).toBe(true);
+				if (id === "gpt-6-2-sol") expect(getSupportedEfforts(model)).toContain(Effort.High);
+				else expect(getSupportedEfforts(model)).toEqual([]);
+				const response = await streamOpenAICompletions(
+					model as Model<"openai-completions">,
+					{
+						messages: [
+							{ role: "developer", content: "Stable policy", timestamp: Date.now() },
+							{ role: "user", content: "Hello", timestamp: Date.now() },
+						],
+					},
+					{ apiKey: "test-key", reasoning: Effort.High },
+				).result();
+				expect(response.stopReason).toBe("stop");
+			}
+			expect(requests[0]).toMatchObject({ model: ids[0], reasoning_effort: "high" });
+			expect(requests[1]).toMatchObject({ model: ids[1] });
+			expect(requests[1]).not.toHaveProperty("reasoning_effort");
+			for (const request of requests) {
+				expect((request.messages as Array<{ role: string }>).map(message => message.role)).toEqual([
+					"developer",
+					"user",
+				]);
+			}
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
 	it("adds LLMTR with automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "llmtr", modelsPath });
@@ -763,6 +1238,415 @@ describe("provider onboarding setup core", () => {
 		expect(result.modelIds).toEqual([]);
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
+	});
+
+	it("adds Morse with a seeded vendor/model list", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{
+						id: string;
+						input?: string[];
+						reasoning?: boolean;
+						compat?: { reasoningEffortMap?: Record<string, string> };
+					}>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.morse;
+		const seeded = [
+			"deepseek/deepseek-v4.1-flash",
+			"z-ai/glm-5.3",
+			"deepseek-ai/deepseek-v4.1-flash-uncensored",
+			"z-ai/glm-5.3-uncensored",
+			"google/gemma-4-26b-a4b-uncensored",
+			"moonshotai/kimi-k3.1-pro-uncensored",
+		];
+
+		expect(result.providerId).toBe("morse");
+		expect(result.presetName).toBe("Morse");
+		expect(provider).toMatchObject({
+			baseUrl: "https://inference.trymorse.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "MORSE_API_KEY",
+			compat: {
+				supportsStore: false,
+				supportsDeveloperRole: true,
+				supportsReasoningEffort: true,
+				reasoningContentField: "reasoning_content",
+			},
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
+		// Image input follows the catalog's `input_modalities` for the seeded ids.
+		expect(provider?.models?.find(model => model.id === "google/gemma-4-26b-a4b-uncensored")?.input).toEqual([
+			"text",
+			"image",
+		]);
+		expect(provider?.models?.find(model => model.id === "z-ai/glm-5.3")?.input).toBeUndefined();
+		expect(provider?.models?.find(model => model.id === "z-ai/glm-5.3")).toMatchObject({
+			reasoning: true,
+			compat: { reasoningEffortMap: { low: "low", high: "high", max: "max" } },
+		});
+		expect(
+			provider?.models?.find(model => model.id === "deepseek/deepseek-v4.1-flash")?.compat?.reasoningEffortMap,
+		).toEqual({ minimal: "none", low: "low", high: "high", max: "max" });
+		expect(findProviderPreset("trymorse")?.id).toBe("morse");
+	});
+
+	it("loads the generated Morse config with catalog reasoning efforts and image input", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		// Rows shaped like https://inference.trymorse.ai/v1/models: `reasoning_efforts`
+		// is a list of strings, and `none` is the reasoning-off value.
+		const catalog = [
+			{
+				id: "deepseek/deepseek-v4.1-flash",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["none", "low", "high", "max"],
+			},
+			{ id: "z-ai/glm-5.3", object: "model", type: "chat", reasoning_efforts: ["low", "high", "max"] },
+			{
+				id: "google/gemma-4-26b-a4b-uncensored",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["high"],
+			},
+			{
+				id: "example/discovered-only",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["none", "low", "high"],
+			},
+		];
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (url !== "https://inference.trymorse.ai/v1/models") throw new Error(`Unexpected URL: ${url}`);
+				return new Response(JSON.stringify({ object: "list", data: catalog }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			const deepseek = registry.find("morse", "deepseek/deepseek-v4.1-flash");
+			const glm = registry.find("morse", "z-ai/glm-5.3");
+			const gemma = registry.find("morse", "google/gemma-4-26b-a4b-uncensored");
+			const discoveredOnly = registry.find("morse", "example/discovered-only");
+			if (!deepseek || !glm || !gemma || !discoveredOnly) throw new Error("Expected Morse models to load");
+
+			// `none` is offered as the lowest level and sent as `none`.
+			expect(getSupportedEfforts(deepseek)).toEqual([Effort.Minimal, Effort.Low, Effort.High, Effort.Max]);
+			expect(deepseek.compat).toMatchObject({
+				supportsReasoningEffort: true,
+				reasoningEffortMap: { minimal: "none", low: "low", high: "high", max: "max" },
+			});
+			expect(getSupportedEfforts(glm)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(gemma)).toEqual([Effort.High]);
+			expect(getSupportedEfforts(discoveredOnly)).toEqual([Effort.Minimal, Effort.Low, Effort.High]);
+			expect(clampThinkingLevelForModel(glm, Effort.Medium)).not.toBe(Effort.Medium);
+			expect(gemma.input).toEqual(["text", "image"]);
+			expect(glm.input).toEqual(["text"]);
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
+	it("keeps seeded Morse image input and fallback reasoning metadata when discovery fails", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(() => new Response("unavailable", { status: 503 }));
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			const deepseek = registry.find("morse", "deepseek/deepseek-v4.1-flash");
+			const glm = registry.find("morse", "z-ai/glm-5.3");
+			const glmUncensored = registry.find("morse", "z-ai/glm-5.3-uncensored");
+			const gemma = registry.find("morse", "google/gemma-4-26b-a4b-uncensored");
+			const kimi = registry.find("morse", "moonshotai/kimi-k3.1-pro-uncensored");
+			if (!deepseek || !glm || !glmUncensored || !gemma || !kimi) {
+				throw new Error("Expected seeded Morse models to load");
+			}
+			expect(deepseek.input).toEqual(["text", "image"]);
+			expect(gemma.input).toEqual(["text", "image"]);
+			expect(kimi.input).toEqual(["text", "image"]);
+			// Fallback effort levels match Morse's catalog instead of an unrelated bundled reference.
+			expect(getSupportedEfforts(deepseek)).toEqual([Effort.Minimal, Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(glm)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(glmUncensored)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(gemma)).toEqual([Effort.High]);
+			expect(getSupportedEfforts(kimi)).toEqual([Effort.Minimal, Effort.Low, Effort.High, Effort.Max]);
+			expect(clampThinkingLevelForModel(glm, Effort.Medium)).toBe(Effort.Low);
+			expect(deepseek.compat).toMatchObject({
+				reasoningEffortMap: { minimal: "none", low: "low", high: "high", max: "max" },
+			});
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
+	it("keeps discovered Morse reasoning maps authoritative over seeded fallback metadata", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const catalog = [
+			{
+				id: "deepseek/deepseek-v4.1-flash",
+				object: "model",
+				type: "chat",
+				reasoning_efforts: ["none", "low", "high"],
+			},
+			{ id: "z-ai/glm-5.3", object: "model", type: "chat", reasoning_efforts: ["low", "high"] },
+		];
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(() =>
+				Response.json({ object: "list", data: catalog }, { headers: { "Content-Type": "application/json" } }),
+			);
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			const deepseek = registry.find("morse", "deepseek/deepseek-v4.1-flash");
+			const glm = registry.find("morse", "z-ai/glm-5.3");
+			if (!deepseek || !glm) throw new Error("Expected Morse models to load");
+			expect(getSupportedEfforts(deepseek)).toEqual([Effort.Minimal, Effort.Low, Effort.High]);
+			expect(deepseek.compat).toMatchObject({
+				reasoningEffortMap: { minimal: "none", low: "low", high: "high" },
+			});
+			expect(getSupportedEfforts(glm)).toEqual([Effort.Low, Effort.High]);
+			expect(glm.compat).toMatchObject({ reasoningEffortMap: { low: "low", high: "high" } });
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
+	it("preserves the developer role on the Morse wire path", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		const ids = ["z-ai/glm-5.3", "example/discovered-only"];
+		const requests: Record<string, unknown>[] = [];
+		try {
+			using _hook = hookFetch(async (input, init) => {
+				const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+				if (request.url === "https://inference.trymorse.ai/v1/models") {
+					return Response.json({
+						object: "list",
+						data: [
+							{ id: ids[0], type: "chat", reasoning_efforts: ["low", "high", "max"] },
+							{
+								id: ids[1],
+								type: "chat",
+								input_modalities: ["text"],
+								reasoning_efforts: ["low", "high"],
+							},
+						],
+					});
+				}
+				if (request.url !== "https://inference.trymorse.ai/v1/chat/completions") {
+					throw new Error(`Unexpected URL: ${request.url}`);
+				}
+				requests.push((await request.json()) as Record<string, unknown>);
+				return new Response(
+					'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				await registry.refreshProvider("morse", "online");
+				for (const id of ids) {
+					const model = registry.find("morse", id);
+					if (model?.api !== "openai-completions") throw new Error(`Missing chat model ${id}`);
+					const response = await streamOpenAICompletions(
+						model as Model<"openai-completions">,
+						{
+							messages: [
+								{ role: "developer", content: "Stable policy", timestamp: Date.now() },
+								{ role: "user", content: "Hello", timestamp: Date.now() },
+							],
+						},
+						{ apiKey: "test-key", reasoning: Effort.High },
+					).result();
+					expect(response.stopReason).toBe("stop");
+				}
+				expect(requests).toHaveLength(ids.length);
+				for (const request of requests) {
+					expect((request.messages as Array<{ role: string }>).map(message => message.role)).toEqual([
+						"developer",
+						"user",
+					]);
+				}
+			} finally {
+				await registry.dispose();
+			}
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("adds Impact Relay with automatic discovery and Claude ids pinned to Chat Completions", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "impact-relay", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.["impact-relay"];
+
+		expect(result.providerId).toBe("impact-relay");
+		expect(result.presetName).toBe("Impact Relay");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.impact-relay.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "IMPACT_API_KEY",
+			discovery: { type: "openai-models-list", apiByModelPrefix: { claude: "openai-completions" } },
+		});
+		expect(provider?.compat).toBeUndefined();
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("impactrelay")?.id).toBe("impact-relay");
+	});
+
+	it.each(["impact-relay", "relay-alt"])("applies Impact Relay discovery under %s", async providerId => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "impact-relay", providerId, modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(providerId, "test-key");
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== "https://api.impact-relay.com/v1/models") {
+				throw new Error(`Unexpected URL: ${url}`);
+			}
+			const pricing = {
+				unit: "usd_per_1m_tokens",
+				input: 0.1,
+				output: 0.5,
+				cached_input: 0.005,
+				cache_write: 0.125,
+			};
+			// Row shapes copied from the live catalog: Claude rows carry
+			// `owned_by: anthropic`, which auto-detection maps to Anthropic Messages.
+			return new Response(
+				JSON.stringify({
+					object: "list",
+					data: [
+						{ id: "gpt-6.2-sol", object: "model", owned_by: "openai", pricing },
+						{ id: "claude-sonnet-5-5", object: "model", owned_by: "anthropic", pricing },
+						{
+							id: "deepseek-v4.1-flash-free",
+							object: "model",
+							owned_by: "free",
+							pricing: { unit: pricing.unit, input: 0, output: 0, cached_input: 0, cache_write: 0 },
+						},
+						{ id: "relay-vision-fixture", architecture: { input_modalities: ["text", "image"] }, pricing },
+						{
+							id: "relay-token-fixture",
+							capabilities: ["vision"],
+							pricing_per_token: {
+								currency: "USD",
+								prompt: "0.000001",
+								completion: "0.000004",
+								input_cache_read: "0.00000025",
+								input_cache_write: "0.000002",
+							},
+						},
+						{
+							id: "relay-reasoning-fixture",
+							capabilities: ["reasoning"],
+							reasoning_efforts: ["low", "medium", "high"],
+							pricing,
+						},
+						{ id: "relay-unpriced" },
+						{ id: "relay-unknown-unit", pricing: { ...pricing, unit: "credits" } },
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		try {
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refreshProvider(providerId);
+
+			expect(registry.find(providerId, "claude-sonnet-5-5")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "gpt-6.2-sol")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "deepseek-v4.1-flash-free")?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "deepseek-v4.1-flash-free")?.cost.input).toBe(0);
+			expect(registry.find(providerId, "relay-vision-fixture")).toMatchObject({
+				input: ["text", "image"],
+				cost: { input: 0.1, output: 0.5, cacheRead: 0.005, cacheWrite: 0.125 },
+			});
+			expect(registry.find(providerId, "relay-token-fixture")).toMatchObject({
+				input: ["text", "image"],
+				cost: { input: 1, output: 4, cacheRead: 0.25, cacheWrite: 2 },
+			});
+			const reasoningModel = registry.find(providerId, "relay-reasoning-fixture");
+			expect(reasoningModel).toMatchObject({
+				reasoning: true,
+				thinking: {
+					mode: "effort",
+					minLevel: Effort.Low,
+					maxLevel: Effort.High,
+					defaultLevel: Effort.Medium,
+					levels: [Effort.Low, Effort.Medium, Effort.High],
+				},
+			});
+			if (!reasoningModel) throw new Error("Expected unreferenced reasoning model to be discovered");
+			expect(getSupportedEfforts(reasoningModel)).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+			const reasoningCompat = reasoningModel.compat as
+				| { supportsReasoningEffort?: boolean; reasoningEffortMap?: Record<string, string> }
+				| undefined;
+			expect(reasoningCompat?.supportsReasoningEffort).toBe(true);
+			expect(reasoningCompat?.reasoningEffortMap).toMatchObject({
+				[Effort.Low]: "low",
+				[Effort.Medium]: "medium",
+				[Effort.High]: "high",
+			});
+			expect(registry.find(providerId, "relay-unpriced")).toBeUndefined();
+			expect(registry.find(providerId, "relay-unknown-unit")).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("loads the generated Alibaba Token Plan config into ModelRegistry with per-model routing and exact profile efforts", async () => {
@@ -850,6 +1734,27 @@ describe("provider onboarding setup core", () => {
 		expect(() =>
 			validateModelApi({ "unknown-model": "openai-responses" }, ["qwen3.8-max-preview", "glm-5.2"], "test-preset"),
 		).toThrow("Provider preset 'test-preset' declares modelApi for unknown model 'unknown-model'.");
+	});
+
+	it("rejects modelInput outside the preset models or without text input", () => {
+		expect(() => validateModelInput({ "unknown-model": ["text", "image"] }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares modelInput for unknown model 'unknown-model'.",
+		);
+		expect(() => validateModelInput({ "glm-5.2": ["image"] }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares invalid modelInput value 'image' for model 'glm-5.2'.",
+		);
+	});
+
+	it("rejects modelReasoningEfforts outside the preset models or with an invalid effort map", () => {
+		expect(() =>
+			validateModelReasoningEfforts({ "unknown-model": { high: "high" } }, ["glm-5.2"], "test-preset"),
+		).toThrow("Provider preset 'test-preset' declares modelReasoningEfforts for unknown model 'unknown-model'.");
+		expect(() => validateModelReasoningEfforts({ "glm-5.2": { bogus: "high" } }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares invalid modelReasoningEfforts value '[object Object]' for model 'glm-5.2'.",
+		);
+		expect(() => validateModelReasoningEfforts({ "glm-5.2": {} }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares invalid modelReasoningEfforts value '[object Object]' for model 'glm-5.2'.",
+		);
 	});
 
 	it("rejects modelApi with an invalid API value", () => {

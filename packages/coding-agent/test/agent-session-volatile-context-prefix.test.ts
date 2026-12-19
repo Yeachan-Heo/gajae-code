@@ -249,6 +249,34 @@ describe("AgentSession volatile context cache prefix extension", () => {
 		}
 	});
 
+	it("re-embeds a tree whose rescan shows a size the first scan left out", async () => {
+		fs.writeFileSync(path.join(workspaceDir, "notes.txt"), "x".repeat(42));
+		const treeCopies = (messages: AgentMessage[] | undefined): number =>
+			(messages ?? []).filter(msg => JSON.stringify(msg).includes("<workspace-tree>")).length;
+		const realNow = Date.now;
+		// With the clock shifted back, the first scan sees the file at age zero, which
+		// renders its name without a size.
+		let offset = -60_000;
+		const now = spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+		try {
+			await session.prompt("first?");
+			expect(treeCopies(requestContexts.at(-1))).toBe(1);
+			expect(JSON.stringify(requestContexts.at(-1))).toContain("notes.txt");
+			expect(JSON.stringify(requestContexts.at(-1))).not.toContain("42B");
+
+			offset = 120_000;
+			await session.prompt("second?");
+			expect(treeCopies(requestContexts.at(-1))).toBe(2);
+			expect(JSON.stringify(requestContexts.at(-1))).toContain("42B");
+
+			offset += 120_000;
+			await session.prompt("third?");
+			expect(treeCopies(requestContexts.at(-1))).toBe(2);
+		} finally {
+			now.mockRestore();
+		}
+	});
+
 	it("hides retained ephemerals from session.messages but still counts them in context usage", async () => {
 		scriptedResponses = [createTextAssistantMessage("first response")];
 		await session.prompt("first question?");

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { agentLoopContinue } from "@gajae-code/agent-core/agent-loop";
+import { Agent } from "@gajae-code/agent-core";
+import { agentLoopContinue, TOOL_IMAGE_UNTRUSTED_NOTICE } from "@gajae-code/agent-core/agent-loop";
 import { AppendOnlyContextManager } from "@gajae-code/agent-core/append-only-context";
 import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "@gajae-code/agent-core/types";
 import type { Context, Message } from "@gajae-code/ai";
@@ -45,7 +46,132 @@ async function runOnce(context: AgentContext, config: AgentLoopConfig, captured:
 	}
 }
 
+function makeCacheProbe(input: Message) {
+	const context = makeContext([input]);
+	const captured: Context[] = [];
+	let conversions = 0;
+	const config: AgentLoopConfig = {
+		model: createMockModel(),
+		convertToLlm: () => {
+			conversions++;
+			// Snapshot nested blocks so later mutations cannot hide stale cache hits.
+			return [structuredClone(input)];
+		},
+	};
+	return async (expectedConversions: number) => {
+		await runOnce(context, config, captured);
+		expect(conversions).toBe(expectedConversions);
+		expect(captured.at(-1)?.messages).toEqual([input]);
+	};
+}
+
 describe("agent loop converted context cache", () => {
+	it("reflects nested tool result edits and normalizes images across turns with Agent's default converter", async () => {
+		const mock = createMockModel({ responses: [{ content: ["ok"] }, { content: ["done"] }] });
+		const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+		const result = {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text" as const, text: "before" }, image],
+			isError: false,
+			timestamp: 1,
+		};
+		const call = createAssistantMessage([{ type: "toolCall", id: "call-1", name: "read", arguments: {} }], "toolUse");
+		const agent = new Agent({
+			initialState: { model: mock, messages: [createUserMessage("read"), call, result] },
+			streamFn: mock.stream,
+		});
+		const notice = { type: "text" as const, text: TOOL_IMAGE_UNTRUSTED_NOTICE };
+
+		await agent.continue();
+		expect(mock.calls[0].context.messages[2].content).toEqual([notice, { type: "text", text: "before" }, image]);
+
+		// Replace the block in place: a cached normalized array would still hold the old block.
+		result.content[0] = { type: "text", text: "after" };
+		await agent.prompt("check again");
+		expect(mock.calls).toHaveLength(2);
+		expect(mock.calls[1].context.messages[2].content).toEqual([notice, { type: "text", text: "after" }, image]);
+		expect(result.content).toEqual([{ type: "text", text: "after" }, image]);
+	});
+
+	it("reuses a single user text block but distinguishes edits, plain text and added properties", async () => {
+		const block = { type: "text" as const, text: "start" };
+		const input = createUserMessage(block.text);
+		input.content = [block];
+		const check = makeCacheProbe(input);
+
+		await check(1);
+		await check(1);
+		block.text = "updated";
+		await check(2);
+		input.timestamp++;
+		await check(3);
+		input.content = block.text;
+		await check(4);
+		input.content = [block];
+		await check(5);
+		Object.assign(block, { extra: true });
+		await check(6);
+		input.content = [{ type: "text", text: block.text }];
+		await check(7);
+		Object.assign(input, { extra: true });
+		await check(8);
+	});
+
+	it("reuses a single tool result text block until text or tool metadata changes", async () => {
+		const block = { type: "text" as const, text: "start" };
+		const input = {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [block],
+			isError: false,
+			timestamp: 1,
+		};
+		const check = makeCacheProbe(input);
+
+		await check(1);
+		await check(1);
+		block.text = "updated";
+		await check(2);
+		input.toolCallId = "call-2";
+		await check(3);
+		input.toolName = "search";
+		await check(4);
+		input.isError = true;
+		await check(5);
+		input.timestamp++;
+		await check(6);
+		Object.assign(input, { details: { count: 1 } });
+		await check(7);
+	});
+
+	it("invalidates mutable plain text keys on timestamp, content and metadata changes", async () => {
+		const input = { role: "user" as const, content: "start", timestamp: 1 };
+		const context = makeContext([input]);
+		const captured: Context[] = [];
+		let conversions = 0;
+		const config: AgentLoopConfig = {
+			model: createMockModel(),
+			convertToLlm: () => {
+				conversions++;
+				return [{ ...input }];
+			},
+		};
+		await runOnce(context, config, captured);
+		await runOnce(context, config, captured);
+		expect(conversions).toBe(1);
+		input.timestamp++;
+		await runOnce(context, config, captured);
+		input.content = "updated";
+		await runOnce(context, config, captured);
+		Object.assign(input, { extra: true });
+		await runOnce(context, config, captured);
+		expect(conversions).toBe(4);
+		expect(captured[4]?.messages[0]).toMatchObject({ content: "updated", timestamp: 2, extra: true });
+	});
+
 	it("reuses only a content-stable append-only converted prefix", async () => {
 		const mock = createMockModel();
 		const context = makeContext();

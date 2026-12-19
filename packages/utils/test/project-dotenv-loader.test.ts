@@ -5,15 +5,15 @@
  * that of the supervisor in a tmux pane.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
 const SRC = path.resolve(import.meta.dir, "../src");
 const roots: string[] = [];
 
-afterEach(() => {
-	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+afterEach(async () => {
+	for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
 
 interface Seen {
@@ -22,15 +22,13 @@ interface Seen {
 	passedOn: Record<string, string>;
 }
 
-function load(files: Record<string, string>, shell: Record<string, string> = {}) {
-	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-dotenv-loader-")));
+async function load(files: Record<string, string>, shell: Record<string, string> = {}) {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-dotenv-loader-")));
 	roots.push(root);
 	const home = path.join(root, "home");
 	const cwd = path.join(root, "project");
-	fs.mkdirSync(path.join(home, ".gjc", "agent"), { recursive: true });
-	fs.mkdirSync(cwd);
-	fs.writeFileSync(path.join(home, ".gjc", "agent", ".env"), "USER_SECRET=secret\n");
-	for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(cwd, name), content);
+	await Bun.write(path.join(home, ".gjc", "agent", ".env"), "USER_SECRET=secret\n");
+	for (const [name, content] of Object.entries(files)) await Bun.write(path.join(cwd, name), content);
 	const script = `
 		import { $credentialEnv, sameProjectChildEnv } from "${SRC}/env";
 		import { gjcChildInheritedEnv } from "${SRC}/shell-config";
@@ -76,15 +74,15 @@ describe("project dotenv values that GJC installs itself", () => {
 		["a name that only GJC reads", "P_A:1\nGJC_P=2\n", { P_A: "1", GJC_P: "2" }],
 		["a quote that is not closed", "P_A=\"x\nP_B=it's\n", { P_A: '"x', P_B: "it's" }],
 	];
-	it.each(cases)("are what Bun loads: %s", (_label, content, env) => {
-		const { autoload, noEnvFile, child } = load({ ".env": content });
+	it.each(cases)("are what Bun loads: %s", async (_label, content, env) => {
+		const { autoload, noEnvFile, child } = await load({ ".env": content });
 		expect(noEnvFile).toEqual({ env, credentials: [], passedOn: {} });
 		expect(autoload).toEqual(noEnvFile);
 		expect(child).toEqual(noEnvFile);
 	});
 
-	it("follow the same order of files, below the shell's", () => {
-		const { autoload, noEnvFile, child } = load(
+	it("follow the same order of files, below the shell's", async () => {
+		const { autoload, noEnvFile, child } = await load(
 			{
 				".env": 'P_A="1\\n"\nP_B=1\nP_C=1\nP_D=1\nP_SHELL=project\n',
 				".env.development": 'P_B="2\n2"\nP_C=2\nP_D=2\n',
@@ -110,8 +108,8 @@ describe("project dotenv values that GJC installs itself", () => {
 		["NODE_ENV alone", { NODE_ENV: "production" }, { P_A: "production", P_PROD: "1" }],
 		["another name", { NODE_ENV: "staging" }, { P_A: "development", P_DEV: "1", P_STAGING: "1" }],
 	];
-	it("select the same files in a child as Bun did when a project file sets BUN_ENV", () => {
-		const { autoload, autoloadChild } = load({
+	it("select the same files in a child as Bun did when a project file sets BUN_ENV", async () => {
+		const { autoload, autoloadChild } = await load({
 			".env": "BUN_ENV=production\n",
 			".env.development": "P_A=development\n",
 			// The child inherits `P_A`, so only a name that no other file sets shows the mode.
@@ -121,8 +119,8 @@ describe("project dotenv values that GJC installs itself", () => {
 		expect(autoloadChild).toEqual(autoload);
 	});
 
-	it.each(modes)("come from the files that Bun selects too: %s", (_label, shell, env) => {
-		const { autoload, noEnvFile, child } = load(
+	it.each(modes)("come from the files that Bun selects too: %s", async (_label, shell, env) => {
+		const { autoload, noEnvFile, child } = await load(
 			{
 				".env": "P_A=1\nP_BLANK=1\n",
 				".env.development": "P_A=development\nP_DEV=1\nP_BLANK=\n",
@@ -152,8 +150,8 @@ describe("project dotenv values that GJC installs itself", () => {
 		],
 		["alone", {}, { ".env": "BUN_ENV=production\n" }, { P_DEV: "1" }],
 	];
-	it.each(declared)("stay the project's when it sets BUN_ENV %s", (_label, shell, files, env) => {
-		const { autoload, noEnvFile, child } = load(
+	it.each(declared)("stay the project's when it sets BUN_ENV %s", async (_label, shell, files, env) => {
+		const { autoload, noEnvFile, child } = await load(
 			{ ".env.development": "P_DEV=1\n", ".env.production": "P_PROD=1\n", ...files },
 			shell,
 		);
@@ -162,8 +160,8 @@ describe("project dotenv values that GJC installs itself", () => {
 		expect(autoload.env).toEqual(env);
 	});
 
-	it("do not stop GJC when the file declares __proto__", () => {
-		const { autoload, noEnvFile } = load({ ".env": "__proto__=x\nP_A=1\n" });
+	it("do not stop GJC when the file declares __proto__", async () => {
+		const { autoload, noEnvFile } = await load({ ".env": "__proto__=x\nP_A=1\n" });
 		expect(autoload.env.P_A).toBe("1");
 		expect(noEnvFile.env.P_A).toBe("1");
 	});

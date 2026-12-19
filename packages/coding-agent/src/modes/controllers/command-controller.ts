@@ -65,10 +65,12 @@ import {
 	isSessionTitleGenerationCurrent,
 } from "../../utils/session-title-generation";
 import {
-	buildConversationTitleInput,
+	buildConversationTitleInputWithFallback,
 	generateSessionTitle,
 	setSessionTerminalTitle,
 	titleInputObfuscator,
+	titlePersistedHistoryAllowed,
+	titleSummaryFallbackAllowed,
 } from "../../utils/title-generator";
 import { addChatChild, prepareTranscriptRebuild, syncPendingExecutionComponents } from "../utils/ui-helpers";
 
@@ -1423,7 +1425,15 @@ export class CommandController {
 				const generation = beginSessionTitleGeneration(this.ctx.sessionManager);
 				const activeCwd = this.ctx.sessionManager.getCwd();
 				const obfuscateText = await titleInputObfuscator(this.ctx.settings, activeCwd);
-				const input = buildConversationTitleInput(this.ctx.session.messages, obfuscateText);
+				const input = buildConversationTitleInputWithFallback(
+					this.ctx.session.messages,
+					this.ctx.sessionManager,
+					obfuscateText,
+					{
+						allowPersistedUserText: titlePersistedHistoryAllowed(this.ctx.settings),
+						allowSummaryFallback: titleSummaryFallbackAllowed(this.ctx.settings, this.ctx.sessionManager),
+					},
+				);
 				if (!input) {
 					this.ctx.showError("Nothing to summarize yet — pass a title: /rename <title>");
 					return;
@@ -1438,11 +1448,7 @@ export class CommandController {
 					provider => this.ctx.session.agent.metadataForProvider(provider),
 					activeCwd,
 				);
-				if (
-					!isSessionTitleGenerationCurrent(this.ctx.sessionManager, generation) ||
-					buildConversationTitleInput(this.ctx.session.messages, obfuscateText) !== input
-				)
-					return;
+				if (!isSessionTitleGenerationCurrent(this.ctx.sessionManager, generation)) return;
 				if (!generated) {
 					this.ctx.showError("Could not generate a session title — pass one: /rename <title>");
 					return;
@@ -1845,11 +1851,14 @@ export class CommandController {
 			const notice = [auditAge(turns), session.isStreaming ? "A main-session response is still in progress." : ""]
 				.filter(Boolean)
 				.join(" ");
-			showMarkdownPanel(this.ctx, "Fresh audit", notice ? `${notice}\n\n${markdown}` : markdown);
 			canRestart =
 				Boolean(session.sessionFile) &&
 				audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
 				session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
+			const restartNotice = canRestart
+				? "Restart keeps the original requests and audit reference, not the old conversation. It attempts to retire the previous session's superseded ralplan and ultragoal runs only after verifying the saved seed."
+				: "";
+			showMarkdownPanel(this.ctx, "Fresh audit", [notice, markdown, restartNotice].filter(Boolean).join("\n\n"));
 			choice = await this.ctx.showHookSelector(
 				`Fresh audit verdict: ${audit.record.verdict.verdict}${notice ? ` (${notice})` : ""}`,
 				[shareOption, ...(canRestart ? [restartOption] : []), "Continue without sharing"],
@@ -2004,6 +2013,15 @@ export class CommandController {
 			ownsSuccessor,
 		);
 		if (this.ctx.isStopped?.()) return;
+		const failedSkills = [...new Set(result?.failed.map(item => item.skill))].join(", ");
+		const cleanupWarning = [
+			failedSkills
+				? `Could not close or confirm closed the previous session's live ${failedSkills} run(s). Do not resume them without checking.`
+				: "",
+			result?.cleanupWarning,
+		]
+			.filter(Boolean)
+			.join(" ");
 		if (failure) {
 			const onSuccessor = ownsSuccessor();
 			// Report the error after rebuilding, since rebuilding clears the chat.
@@ -2011,6 +2029,7 @@ export class CommandController {
 			// showError resets pending input, which may now belong to another session.
 			if (onSuccessor || isCurrentSource()) this.ctx.showError(failure);
 			else this.ctx.showWarning(failure);
+			if (cleanupWarning) this.ctx.showWarning(cleanupWarning);
 			return;
 		}
 		if (!result) {
@@ -2023,6 +2042,7 @@ export class CommandController {
 		}
 		if (!ownsSuccessor()) {
 			this.ctx.showStatus(`Restarted from audit in session ${result.sessionId}.`);
+			if (cleanupWarning) this.ctx.showWarning(cleanupWarning);
 			return;
 		}
 		if (!switched) return;
@@ -2031,6 +2051,7 @@ export class CommandController {
 		this.ctx.chatContainer.addChild(
 			new Text(theme.fg("accent", `${theme.status.success} ${renderRestartReport(result)}`), 1, 1),
 		);
+		if (cleanupWarning) this.ctx.showWarning(`${cleanupWarning} See the restart report.`);
 		this.ctx.ui.requestRender();
 	}
 

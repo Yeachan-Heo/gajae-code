@@ -2,6 +2,63 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Added
+
+- Add an official `agy` CLI usage provider (`agy usage --json`) and optional `disabled` flag on `UsageLimit` so disabled quota windows are distinguished from 100% remaining. A bare `agy` command is resolved on the operator's `PATH`, never a project-loaded one, and broker-backed stores keep the last `agy` usage result across restarts.
+
+- `exposesCredential` and `credentialSecrets` (moved from the coding agent) and `AuthStorage.credentialRowExposedBy`, which checks a display value against a stored row's API key or OAuth access and refresh token as held, not as redacted in `exportSnapshot()`.
+
+- Bundle GPT-6.3 Astra on verified OpenAI, Codex, OpenCode Zen, OpenRouter, Kilo, Vercel AI Gateway, and Cloudflare AI Gateway catalog routes. OpenAI documents a 1,050,000-token context window, 128,000 maximum output, and low through max reasoning effort. Standard and long-context pricing follow https://developers.openai.com/api/docs/models/gpt-6.3-astra.
+- Make GPT-6.3 Astra the first Codex catalog suggestion while retaining GPT-6.2 models. Audio and video are not advertised because the model input schema supports only text and images; Pro and Ultrafast are not supported by GPT-6.3 Astra.
+
+- Added bounded, cancellable, in-memory model-cache snapshots for offline preflight consumers. Snapshot reads never open SQLite on the source path or migrate its schema; active journals and unsupported schemas return explicit unavailable results.
+
+### Changed
+
+- Updated the official ACP SDK (`@agentclientprotocol/sdk`) from 1.3.0 to 2.x for the Devin and Antigravity providers.
+- When the Devin or Antigravity CLI prints a line that is not JSON on stdout, gjc now also answers it with a JSON-RPC error, as the protocol describes. It used to only log the line.
+
+- Provide narrow runtime exports for agent execution without loading the entire AI package.
+
+### Fixed
+
+- `SqliteAuthCredentialStore.open` now closes the database when schema setup fails (for example on a read-only database), instead of leaving the file open for the rest of the process (#8074).
+
+- Devin starts a fresh ACP process on the next turn after a cancelled or timed-out session handshake instead of waiting on the same unanswered request (#8374).
+
+- Return JSON-RPC `-32601` (`Method not found`) instead of empty success responses when a Devin or Antigravity ACP agent sends unsupported `fs/*` or `terminal/*` client requests (#8375).
+
+- A Devin or Antigravity CLI killed by a signal is now reported with the signal and its stderr, and the next Devin turn starts a new CLI. Devin used to lose both.
+
+- Removed the stale early return in bundled catalog hydration (`applyBundledCompatDefaults`) that skipped `applyGeneratedModelPolicies()` (pricing, thinking refresh, name scrubbing, and non-negative cost sanitization) for Anthropic/Bedrock Fable and Mythos rows lacking `compat.toolChoiceSupport`.
+
+- The provider auth catalog marks `glm-zcode` sign-in `manualCodeOnly`: it has no loopback callback and finishes only when the user pastes the `zcode://` code, so SDK clients no longer describe it as finishing on its own (#8265).
+
+- The provider auth catalog marks `google-ai-ultra` as `desktopHidden`: Google approves one OAuth client per app and the desktop app has none of its own, so a client that honours the flag does not offer a sign-in that could only fail there. The terminal sign-in is unchanged.
+
+- Drops malformed function_call arguments from Responses replay that wedge sessions with 400 JSON parse errors (port omp f059bc8b18)
+- Removes Gemini-unsupported minP and repetitionPenalty parameters from Google provider transports (port omp 96a5a29baf)
+
+- Venice DeepSeek turns that leak a wrapperless `_i` invocation followed by a `path`, `code`, `input`, or other named parameter now end as `venice_deepseek_malformed_tool_call` and get the existing one-shot retry. Detection previously required the next parameter to be `command`, so edit/read/REPL calls leaked as plain text and the turn ended silently with no tool run.
+- A wrapperless `_i` example quoted in a Markdown code span or fenced block (for any following parameter name, including `command`) now stays visible text instead of being classified as a malformed call. Its literal parameter closes are kept as written.
+
+### Security
+
+- The Antigravity provider keeps an operator's `GJC_AGY_PERMISSION_MODE=deny` when the project `.env` declares the same value or a dynamic one, instead of falling back to `allow`.
+
+- The Devin provider no longer passes loader settings from a project `.env` (such as `NODE_OPTIONS` or `PYTHONPATH`) to the Devin CLI, for turns and model discovery alike, matching the Antigravity provider.
+- A project `.env` can no longer loosen the Devin CLI's own `DEVIN_PERMISSION_MODE`. When the project declares it, Devin starts in `normal` mode unless the launching shell exports a different value.
+
+### Documentation
+
+- Document `agy login` and `agy login --no-browser` (for SSH and headless sessions) in the `agy` external auth hint and Antigravity ACP provider guide.
+
+### Performance
+
+- Hydrated bundled `packages/ai` provider catalogs in a single per-provider `applyGeneratedModelPolicies()` batch instead of running redundant `enrichModelThinking()` pre-passes and per-model single-element array allocations, and eliminated duplicate model-id/URL/compat evaluations during thinking policy resolution.
+
 ## [0.22.5] - 2026-12-07
 
 ### Added

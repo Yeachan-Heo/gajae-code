@@ -204,14 +204,78 @@ export function readProjectEnv(dir: string, files: string[]): Map<string, string
  */
 export interface ProjectEnvSnapshot {
 	values: Record<string, string>;
+	/** Expanded project values as this process resolved them, when available. */
+	loadedValues?: Record<string, string>;
 	dynamic: Set<string>;
 	/** True when at least one project dotenv layer could not be read safely. */
 	incomplete?: boolean;
 }
 
+export type ProjectDotenvMode = "development" | "production" | "test";
+
+/** A project dotenv declaration set captured once, when the startup environment was recorded. */
+export interface ProjectEnvDeclarations {
+	values: Record<string, string>;
+	dynamic: string[];
+	incomplete?: boolean;
+}
+
+/** Captured dotenv file contents for the process startup directories. */
+export interface CapturedProjectEnvFile {
+	content?: string;
+	incomplete: boolean;
+}
+
+export interface CapturedProjectEnvFiles {
+	/** Captured files keyed by the path returned by the directory listing. */
+	readonly files: ReadonlyMap<string, CapturedProjectEnvFile>;
+	/** Directories whose listing was incomplete; every layer in them is incomplete. */
+	readonly unlistedDirs: ReadonlySet<string>;
+	/** Directories whose filesystem resolves names case-insensitively. */
+	readonly caseInsensitiveDirs: ReadonlySet<string>;
+}
+
+/** Per-file, aggregate, and candidate-count bounds for the startup dotenv capture. */
+export const PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES = 256 * 1024;
+/** Kept in sync with the broker provenance transport bound: encoded declarations remain below it. */
+export const PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES = 256 * 1024;
+export const PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES = 64;
+export const PROJECT_STARTUP_CAPTURE_MAX_DIRECTORY_ENTRIES = 4096;
+
+export function projectEnvDeclarationsFromSnapshot(snapshot: ProjectEnvSnapshot): ProjectEnvDeclarations {
+	return {
+		values: { ...snapshot.values },
+		dynamic: [...snapshot.dynamic],
+		...(snapshot.incomplete ? { incomplete: true } : {}),
+	};
+}
+
+export function projectEnvSnapshotFromDeclarations(declarations: ProjectEnvDeclarations): ProjectEnvSnapshot {
+	return {
+		values: { ...declarations.values },
+		dynamic: new Set(declarations.dynamic),
+		...(declarations.incomplete ? { incomplete: true } : {}),
+	};
+}
+
 export interface ProjectEnvSnapshotOptions {
 	/** Maximum bytes read from each dotenv layer; unsafe files mark the snapshot incomplete. */
 	maxFileBytes?: number;
+	/**
+	 * A saved startup environment whose mode variables also select project layers.
+	 * An embedding application may delete NODE_ENV before loading this module, while
+	 * Bun loaded the project's mode-specific layer at process startup.
+	 */
+	startupEnv?: Record<string, string | undefined>;
+	/** Explicit project directories, lowest precedence first, instead of those of `cwd`. */
+	dirs?: readonly string[];
+	/** Override the process's `--no-env-file` autoload substitute; `null` disables it. */
+	skippedAutoloadMode?: ProjectDotenvMode | null;
+	/**
+	 * Dotenv file contents captured with the startup snapshot. When supplied, layers
+	 * are derived only from these captured readings, never from the mutable filesystem.
+	 */
+	capturedFiles?: CapturedProjectEnvFiles;
 }
 
 /**
@@ -223,6 +287,23 @@ export interface ProjectEnvSnapshotOptions {
  */
 export function canonicalEnvKey(name: string): string {
 	return process.platform === "win32" ? name.toUpperCase() : name;
+}
+
+/**
+ * Read a variable from a supplied environment record under this platform's name
+ * rules. On Windows names are case-insensitive: an exact canonical spelling is
+ * preferred over a differently cased entry, and otherwise the first
+ * case-insensitive match wins. POSIX names stay case-sensitive.
+ */
+export function savedEnvValue(env: Record<string, string | undefined> | undefined, name: string): string | undefined {
+	if (env === undefined) return undefined;
+	const key = canonicalEnvKey(name);
+	if (process.platform !== "win32") return env[key];
+	if (Object.hasOwn(env, key)) return env[key];
+	for (const [entry, value] of Object.entries(env)) {
+		if (canonicalEnvKey(entry) === key) return value;
+	}
+	return undefined;
 }
 
 /**
@@ -330,14 +411,20 @@ export function projectEnvLayerFiles(nodeEnv: string | undefined): string[] {
  * missing file is complete and empty; any other failure is `incomplete`.
  * `maxFileBytes` additionally bounds the read.
  */
-function readEnvFile(filePath: string, maxFileBytes?: number): { content?: string; incomplete: boolean } {
+function readEnvFile(
+	filePath: string,
+	maxFileBytes?: number,
+): { content?: string; incomplete: boolean; bytesRead?: number } {
 	let fileDescriptor: number | undefined;
 	try {
 		fileDescriptor = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
 		const initialStat = fs.fstatSync(fileDescriptor);
 		if (!initialStat.isFile()) return { incomplete: true };
-		if (maxFileBytes === undefined) return { content: fs.readFileSync(fileDescriptor, "utf-8"), incomplete: false };
-		if (initialStat.size > maxFileBytes) return { incomplete: true };
+		if (maxFileBytes === undefined) {
+			const content = fs.readFileSync(fileDescriptor, "utf-8");
+			return { content, incomplete: false, bytesRead: Buffer.byteLength(content, "utf8") };
+		}
+		if (initialStat.size > maxFileBytes) return { incomplete: true, bytesRead: 0 };
 
 		const buffer = Buffer.allocUnsafe(maxFileBytes + 1);
 		let bytesRead = 0;
@@ -347,14 +434,14 @@ function readEnvFile(filePath: string, maxFileBytes?: number): { content?: strin
 			bytesRead += count;
 		}
 		if (bytesRead > maxFileBytes || fs.fstatSync(fileDescriptor).size > maxFileBytes) {
-			return { incomplete: true };
+			return { incomplete: true, bytesRead: 0 };
 		}
-		return { content: buffer.subarray(0, bytesRead).toString("utf-8"), incomplete: false };
+		return { content: buffer.subarray(0, bytesRead).toString("utf-8"), incomplete: false, bytesRead };
 	} catch (error) {
 		if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-			return { incomplete: false };
+			return { incomplete: false, bytesRead: 0 };
 		}
-		return { incomplete: true };
+		return { incomplete: true, bytesRead: 0 };
 	} finally {
 		if (fileDescriptor !== undefined) fs.closeSync(fileDescriptor);
 	}
@@ -432,7 +519,7 @@ function lineDeclarations(content: string): Map<string, ProjectDeclaration> {
 }
 
 /** Bun loads only these three modes. `BUN_ENV` wins even when empty; any other name is development. */
-function bunDotenvMode(bunEnv: string | undefined, nodeEnv: string | undefined): "development" | "production" | "test" {
+function bunDotenvMode(bunEnv: string | undefined, nodeEnv: string | undefined): ProjectDotenvMode {
 	const mode = bunEnv ?? nodeEnv;
 	return mode === "production" || mode === "test" ? mode : "development";
 }
@@ -451,9 +538,22 @@ const startupNodeEnv = process.env.NODE_ENV;
  * The mode whose files Bun left out in a process started with `--no-env-file`, as in some tmux
  * panes. GJC installs them there. A compiled GJC has no autoload to stand in for.
  */
-const skippedAutoloadMode = process.execArgv.includes("--no-env-file")
+const skippedAutoloadMode: ProjectDotenvMode | undefined = process.execArgv.includes("--no-env-file")
 	? bunDotenvMode(startupBunEnv, startupNodeEnv)
 	: undefined;
+
+/** Mode variables captured before `env.ts` installed project or user dotenv values. */
+export function startupProjectEnvModes(): { BUN_ENV?: string; NODE_ENV?: string } {
+	return {
+		...(startupBunEnv === undefined ? {} : { BUN_ENV: startupBunEnv }),
+		...(startupNodeEnv === undefined ? {} : { NODE_ENV: startupNodeEnv }),
+	};
+}
+
+/** The autoload layer this process installs for `--no-env-file`, if any. */
+export function currentSkippedAutoloadMode(): ProjectDotenvMode | undefined {
+	return skippedAutoloadMode;
+}
 
 /** Mode values `env.ts` installed from a user or agent dotenv, after every project layer was chosen. */
 const userInstalledModes = new Map<string, string>();
@@ -535,12 +635,172 @@ export function projectEnvDirs(cwd: string): string[] {
 	return launchProject && cwd === launchProject.worktree ? [cwd, launchProject.launchDir] : [cwd];
 }
 
+const CAPTURE_DOTENV_NAME = /^\.env(?:\.|$)/i;
+
+function isMissingDirectoryError(error: unknown): boolean {
+	return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+/** Whether `dir` resolves `sampleName` and its case-swapped spelling to the same entry. */
+function isCaseInsensitiveDirectory(dir: string, sampleName: string): boolean {
+	let alternate = "";
+	for (const char of sampleName) {
+		const lower = char.toLowerCase();
+		const upper = char.toUpperCase();
+		alternate += char === lower && lower !== upper ? upper : lower;
+	}
+	if (alternate === sampleName) return false;
+	try {
+		const original = fs.statSync(path.join(dir, sampleName));
+		const swapped = fs.statSync(path.join(dir, alternate));
+		return original.dev === swapped.dev && original.ino === swapped.ino;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Dotenv filenames that a startup mode could select. Inactive files such as backups
+ * must not consume the capture budget ahead of these layers.
+ */
+function captureActiveDotenvNames(): { exact: ReadonlySet<string>; lower: ReadonlySet<string> } {
+	const names = new Set<string>();
+	const modes = new Set<string | undefined>([
+		"development",
+		"production",
+		"test",
+		undefined,
+		startupBunEnv,
+		startupNodeEnv,
+		skippedAutoloadMode,
+		Bun.env.BUN_ENV,
+		process.env.BUN_ENV,
+		process.env.NODE_ENV,
+	]);
+	for (const mode of modes) for (const file of projectEnvLayerFiles(mode)) names.add(file);
+	return { exact: names, lower: new Set([...names].map(name => name.toLowerCase())) };
+}
+
+function captureProjectEnvFiles(dirs: readonly string[]): CapturedProjectEnvFiles {
+	const files = new Map<string, CapturedProjectEnvFile>();
+	const unlistedDirs = new Set<string>();
+	const caseInsensitiveDirs = new Set<string>();
+	const activeNames = captureActiveDotenvNames();
+	const activeCandidates: string[] = [];
+	const inactiveCandidates: string[] = [];
+	let scannedEntries = 0;
+	for (const dir of dirs) {
+		let directory: fs.Dir;
+		try {
+			directory = fs.opendirSync(dir);
+		} catch (error) {
+			if (!isMissingDirectoryError(error)) unlistedDirs.add(dir);
+			continue;
+		}
+		const candidates: string[] = [];
+		let caseInsensitive = false;
+		let caseChecked = false;
+		try {
+			for (;;) {
+				const entry = directory.readSync();
+				if (entry === null) break;
+				scannedEntries++;
+				if (scannedEntries > PROJECT_STARTUP_CAPTURE_MAX_DIRECTORY_ENTRIES) {
+					unlistedDirs.add(dir);
+					break;
+				}
+				const file = entry.name;
+				if (!CAPTURE_DOTENV_NAME.test(file)) continue;
+				if (!caseChecked) {
+					caseChecked = true;
+					caseInsensitive = isCaseInsensitiveDirectory(dir, file);
+					if (caseInsensitive) caseInsensitiveDirs.add(dir);
+				}
+				candidates.push(file);
+			}
+		} catch {
+			unlistedDirs.add(dir);
+		} finally {
+			try {
+				directory.closeSync();
+			} catch {
+				// Closing a directory handle whose read already failed is best-effort.
+			}
+		}
+		for (const file of candidates) {
+			const active = activeNames.exact.has(file) || (caseInsensitive && activeNames.lower.has(file.toLowerCase()));
+			(active ? activeCandidates : inactiveCandidates).push(path.join(dir, file));
+		}
+	}
+	let remainingBytes = PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES;
+	const ordered = [...activeCandidates, ...inactiveCandidates].slice(0, PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES);
+	for (const filePath of ordered) {
+		const limit = Math.min(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES, Math.max(0, remainingBytes));
+		const read = readEnvFile(filePath, limit);
+		remainingBytes -= read.bytesRead ?? 0;
+		files.set(filePath, {
+			...(read.content === undefined ? {} : { content: read.content }),
+			incomplete: read.incomplete,
+		});
+	}
+	return { files, unlistedDirs, caseInsensitiveDirs };
+}
+
+function capturedDotenvFile(
+	captured: CapturedProjectEnvFiles,
+	dir: string,
+	fileName: string,
+): CapturedProjectEnvFile | undefined {
+	const exact = captured.files.get(path.join(dir, fileName));
+	if (exact !== undefined) return exact;
+	if (!captured.caseInsensitiveDirs.has(dir)) return undefined;
+	const lowerName = fileName.toLowerCase();
+	for (const [filePath, entry] of captured.files) {
+		if (path.dirname(filePath) === dir && path.basename(filePath).toLowerCase() === lowerName) return entry;
+	}
+	return undefined;
+}
+
+/**
+ * Project dotenv files as they were when this module loaded, used to filter or verify a
+ * saved startup environment without consulting files that may have changed since.
+ */
+const capturedStartupProjectEnvFiles = captureProjectEnvFiles(projectEnvDirs(process.cwd()));
+export function startupProjectEnvCapturedFiles(): CapturedProjectEnvFiles {
+	return capturedStartupProjectEnvFiles;
+}
+
+/**
+ * This process's environment when this module loaded, before `env.ts` installs dotenv values.
+ * A saved startup snapshot whose value was already present here came from process startup or
+ * before it, not from an assignment that happened later during initialization.
+ */
+const capturedStartupProcessEnvironment: Record<string, string | undefined> = { ...process.env };
+export function startupProcessEnvironmentSnapshot(): Record<string, string | undefined> {
+	return capturedStartupProcessEnvironment;
+}
+
 /** The sources of every directory that applies to `cwd`. What `env.ts` installs comes first, as it decides a tie. */
-function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[] {
-	const dirs = projectEnvDirs(cwd).reverse();
+function projectDotenvSources(cwd: string, options: ProjectEnvSnapshotOptions = {}): DotenvLayers[] {
+	const dirs = [...(options.dirs ?? projectEnvDirs(cwd))].reverse();
+	const skipped =
+		options.skippedAutoloadMode === undefined
+			? skippedAutoloadMode
+			: options.skippedAutoloadMode === null
+				? undefined
+				: options.skippedAutoloadMode;
 	// One directory's `NODE_ENV` also selected the files of the other, in this process or in the
 	// supervisor that started it, so a directory's own declarations do not tell which modes applied.
-	const sources = dirs.map(dir => directoryDotenvSources(dir, maxFileBytes, dirs.length > 1));
+	const sources = dirs.map(dir =>
+		directoryDotenvSources(
+			dir,
+			options.maxFileBytes,
+			dirs.length > 1,
+			options.startupEnv,
+			skipped,
+			options.capturedFiles,
+		),
+	);
 	return [...sources.flatMap(([installed]) => installed ?? []), ...sources.flatMap(([, ...others]) => others)];
 }
 
@@ -555,12 +815,27 @@ function projectDotenvSources(cwd: string, maxFileBytes?: number): DotenvLayers[
  * `env.ts` installs for the current `NODE_ENV`, see `readProjectEnv`. `modeMayDiffer`
  * counts the unset mode as possible also where `cwd` declares no mode variable.
  */
-function directoryDotenvSources(cwd: string, maxFileBytes?: number, modeMayDiffer = false): DotenvLayers[] {
+function directoryDotenvSources(
+	cwd: string,
+	maxFileBytes?: number,
+	modeMayDiffer = false,
+	startupEnv?: Record<string, string | undefined>,
+	skippedMode: ProjectDotenvMode | undefined = skippedAutoloadMode,
+	capturedFiles?: CapturedProjectEnvFiles,
+): DotenvLayers[] {
 	const files = new Map<string, Record<"bun" | "line", DotenvLayers>>();
+	const directoryUnlisted = capturedFiles?.unlistedDirs.has(cwd) ?? false;
 	const readFile = (file: string): Record<"bun" | "line", DotenvLayers> => {
 		let parsed = files.get(file);
 		if (!parsed) {
-			const { content = "", incomplete } = readEnvFile(path.join(cwd, file), maxFileBytes);
+			const filePath = path.join(cwd, file);
+			const captured = capturedFiles === undefined ? undefined : capturedDotenvFile(capturedFiles, cwd, file);
+			const { content = "", incomplete } =
+				capturedFiles === undefined
+					? readEnvFile(filePath, maxFileBytes)
+					: directoryUnlisted
+						? { ...(captured?.content === undefined ? {} : { content: captured.content }), incomplete: true }
+						: (captured ?? { incomplete: false });
 			parsed = {
 				bun: { declared: bunDeclarations(content), incomplete },
 				line: { declared: lineDeclarations(content), incomplete },
@@ -579,43 +854,59 @@ function directoryDotenvSources(cwd: string, maxFileBytes?: number, modeMayDiffe
 	const loadInstalled = (nodeEnv: string | undefined): DotenvLayers => {
 		const line = load("line", nodeEnv);
 		const declared = mergeReadings(line.declared, load("bun", nodeEnv).declared, ({ value }) => value);
-		if (skippedAutoloadMode === undefined) return { declared, incomplete: line.incomplete };
-		const skipped = load("bun", skippedAutoloadMode);
+		if (skippedMode === undefined) return { declared, incomplete: line.incomplete };
+		const skipped = load("bun", skippedMode);
 		return {
 			declared: mergeReadings(declared, skipped.declared, ({ value }) => value),
 			incomplete: line.incomplete || skipped.incomplete,
 		};
 	};
-	const liveBunEnv = selectingMode("BUN_ENV", Bun.env.BUN_ENV);
-	const liveNodeEnv = selectingMode("NODE_ENV", process.env.NODE_ENV);
+	// A saved startup snapshot describes the environment Bun loaded before any later live
+	// deletion. Do not let the mutable live mode select extra layers that could not have
+	// supplied that snapshot (for example development after NODE_ENV production was cleared).
+	const savedBunEnv = startupEnv === undefined ? undefined : savedEnvValue(startupEnv, "BUN_ENV");
+	const savedNodeEnv = startupEnv === undefined ? undefined : savedEnvValue(startupEnv, "NODE_ENV");
+	const liveBunEnv = startupEnv === undefined ? selectingMode("BUN_ENV", Bun.env.BUN_ENV) : savedBunEnv;
+	const liveNodeEnv = startupEnv === undefined ? selectingMode("NODE_ENV", process.env.NODE_ENV) : savedNodeEnv;
+	const startupBunEnvs = new Set<string | undefined>([startupEnv === undefined ? startupBunEnv : savedBunEnv]);
+	const startupNodeEnvs = new Set<string | undefined>([startupEnv === undefined ? startupNodeEnv : savedNodeEnv]);
 	/** Values the mode variable may have had before `source` was loaded. */
 	const origins = (
 		source: DotenvLayers,
 		name: "BUN_ENV" | "NODE_ENV",
-		startup: string | undefined,
+		startups: ReadonlySet<string | undefined>,
 	): Set<string | undefined> => {
-		const live = selectingMode(name, process.env[name]);
+		const live =
+			startupEnv === undefined
+				? selectingMode(name, process.env[name])
+				: name === "BUN_ENV"
+					? savedBunEnv
+					: savedNodeEnv;
 		const declaration = source.declared.get(canonicalEnvKey(name));
 		const supplied =
 			modeMayDiffer ||
 			source.incomplete ||
 			(declaration !== undefined &&
-				(declaration.dynamic || declaration.value === live || declaration.value === startup));
-		return new Set(supplied ? [live, startup, undefined] : [live, startup]);
+				(declaration.dynamic ||
+					declaration.value === live ||
+					[...startups].some(startup => declaration.value === startup)));
+		const values = new Set<string | undefined>([live, ...startups]);
+		if (supplied) values.add(undefined);
+		return values;
 	};
 
 	const sources = [loadInstalled(liveNodeEnv), load("line", liveNodeEnv)];
-	for (const nodeEnv of new Set([startupNodeEnv, undefined])) {
+	for (const nodeEnv of new Set([...startupNodeEnvs, undefined])) {
 		if (nodeEnv === liveNodeEnv) continue;
 		const source = loadInstalled(nodeEnv);
-		if (origins(source, "NODE_ENV", startupNodeEnv).has(nodeEnv)) sources.push(source, load("line", nodeEnv));
+		if (origins(source, "NODE_ENV", startupNodeEnvs).has(nodeEnv)) sources.push(source, load("line", nodeEnv));
 	}
 	const modes = (bunEnvs: Iterable<string | undefined>, nodeEnvs: Iterable<string | undefined>): Set<string> =>
 		new Set([...bunEnvs].flatMap(bunEnv => [...nodeEnvs].map(nodeEnv => bunDotenvMode(bunEnv, nodeEnv))));
 	// Read a mode's files only when some origin could select it.
-	for (const mode of modes([liveBunEnv, startupBunEnv, undefined], [liveNodeEnv, startupNodeEnv, undefined])) {
+	for (const mode of modes([liveBunEnv, ...startupBunEnvs, undefined], [liveNodeEnv, ...startupNodeEnvs, undefined])) {
 		const source = load("bun", mode);
-		const selected = modes(origins(source, "BUN_ENV", startupBunEnv), origins(source, "NODE_ENV", startupNodeEnv));
+		const selected = modes(origins(source, "BUN_ENV", startupBunEnvs), origins(source, "NODE_ENV", startupNodeEnvs));
 		if (selected.has(mode)) sources.push(source);
 	}
 	return sources;
@@ -630,14 +921,17 @@ export function projectEnvSnapshot(cwd = process.cwd(), options: ProjectEnvSnaps
 	}
 	const values: Record<string, string> = {};
 	const dynamic = new Set<string>();
-	const sources = projectDotenvSources(cwd, options.maxFileBytes);
+	const sources = projectDotenvSources(cwd, options);
 	for (const { declared } of sources) {
 		for (const [key, declaration] of declared) {
 			if (declaration.dynamic) dynamic.add(key);
 			// Sources may disagree. Report the value that is live, so that equality
 			// refuses it whichever source supplied it and keeps any other live value.
-			// `env.ts` fills an empty live value, so that one counts as unset.
-			const live = process.env[key];
+			// For a supplied startup snapshot, match the saved value rather than the
+			// mutable live process value so a changed or refilled live key cannot
+			// select another declaration. `env.ts` fills an empty live value, so that
+			// one counts as unset.
+			const live = options.startupEnv === undefined ? process.env[key] : savedEnvValue(options.startupEnv, key);
 			// `process.env.__proto__` is an object.
 			const isLive =
 				typeof live === "string" && live && (declaration.value === live || declaration.value === live.trim());
@@ -673,7 +967,7 @@ function emptyBridgeProvenance(incomplete: boolean): ProjectToolBridgeProvenance
 }
 
 function collectProjectToolBridgeProvenance(cwd: string): ProjectToolBridgeProvenance {
-	const sources = projectDotenvSources(cwd, PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES);
+	const sources = projectDotenvSources(cwd, { maxFileBytes: PROJECT_TOOL_BRIDGE_LAYER_MAX_BYTES });
 	if (sources.some(source => source.incomplete)) return emptyBridgeProvenance(true);
 	const literals: Record<string, readonly string[]> = {};
 	const ambiguous = new Set<string>();

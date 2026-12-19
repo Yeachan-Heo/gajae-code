@@ -91,9 +91,12 @@ export async function refreshMissingQualifiedModelProviders(
 	selectors: ModelSelectorValue | undefined,
 	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getRefreshableProviders" | "refreshProvider">,
 	credentialSessionId?: string,
+	/** Checked synchronously before each selector; `true` stops before starting another refresh. */
+	shouldStop?: () => boolean,
 ): Promise<boolean> {
 	const refreshedProviders = new Set<string>();
 	for (const selector of normalizeModelSelectorValue(selectors)) {
+		if (shouldStop?.()) break;
 		const parsedSelector = parseModelString(selector);
 		if (!parsedSelector) continue;
 		const provider = modelRegistry

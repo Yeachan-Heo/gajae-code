@@ -1,12 +1,7 @@
-/** An explicit restart carries requests and a local audit reference, never the old conversation. */
+/** An explicit restart carries requests and a local audit reference, then retires superseded workflows. */
 
 import type { ImageContent } from "@gajae-code/ai/core";
-import { modeStatePath } from "../gjc-runtime/session-layout";
-import { readExistingStateForMutation } from "../gjc-runtime/state-writer";
-import { getUltragoalRunCompletionState, readUltragoalPlan } from "../gjc-runtime/ultragoal-runtime";
 import type { AgentSession } from "../session/agent-session";
-import { loadEntriesFromFile } from "../session/session-manager";
-import { listActiveSkills, readVisibleSkillActiveStateWithStatus } from "../skill-state/active-state";
 
 import {
 	assertFreshAuditSessionIdentity,
@@ -32,7 +27,19 @@ import {
 	workspaceSafeToCopy,
 } from "./evidence";
 import {
+	abandonRestartCleanup,
+	captureRestartTargets,
+	completeRestartCleanup,
+	type FreshAuditRestartCleanupIntent,
+	prepareRestartCleanup,
+	readCommittedRestartBranch,
+	renderSupersedeFailure,
+	restartCleanupDigest,
+	type SupersedeOutcome,
+} from "./restart-cleanup";
+import {
 	assertRestartSeedMasking,
+	committedRestartCleanup,
 	newRestartSeedId,
 	recordedRestartSeeds,
 	recordRestartSeedProvenance,
@@ -50,12 +57,22 @@ import {
 	quarantineFreshAuditAdmission,
 } from "./seed-transition";
 
-export interface RestartFromAuditResult {
+/** Custom entry recording the predecessor workflow retirement outcome. */
+export const FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE = "fresh-audit-restart-cleanup";
+
+export interface RestartFromAuditResult extends SupersedeOutcome {
 	previousSessionId: string;
 	previousSessionFile: string;
 	sessionId: string;
 	/** Audit artifact copied into the new session (readable there). */
 	artifact: string;
+	sourceArtifact: string;
+	/** The seed is saved, but some cleanup or its reporting could not be confirmed. */
+	cleanupWarning?: string;
+}
+
+export interface FreshAuditRestartCleanup extends SupersedeOutcome {
+	sourceSessionId: string;
 	sourceArtifact: string;
 }
 
@@ -382,27 +399,6 @@ async function returnToPreviousSession(
 	return `Returning to the previous session was cancelled; reopen ${previousSessionFile} with /resume.`;
 }
 
-async function assertNoLiveWorkflows(cwd: string, sessionId: string): Promise<void> {
-	const visible = await readVisibleSkillActiveStateWithStatus(cwd, sessionId);
-	if (["failed", "unresolved", "recovered"].includes(visible.status))
-		throw new Error("Cannot verify active workflows; restart from audit refused.");
-	const active = listActiveSkills(visible.state);
-	for (const skill of ["ralplan", "ultragoal"] as const) {
-		const state = await readExistingStateForMutation(modeStatePath(cwd, sessionId, skill));
-		if (
-			active.some(entry => entry.skill === skill) ||
-			state.kind === "corrupt" ||
-			(state.kind === "valid" && state.value.active !== false)
-		) {
-			throw new Error(`Resolve the active or unreadable ${skill} workflow before restarting from audit.`);
-		}
-	}
-	// An interrupted writer may have published the plan before its projections.
-	const plan = await readUltragoalPlan(cwd, sessionId);
-	if (plan && getUltragoalRunCompletionState(plan).incompleteGoals.length)
-		throw new Error("Resolve the unfinished ultragoal plan before restarting from audit.");
-}
-
 /** A previously valid hash says nothing about today's masking policy. Check decoded
  * strings and keys before JSON escaping can split a literal secret. Do not rewrite
  * the saved evidence under the original hashes. */
@@ -615,13 +611,14 @@ async function restartFromAuditExclusive(
 
 	const checkBeforeSwitch = async () => {
 		assertStillSource();
-		await assertNoLiveWorkflows(cwd, previousSessionId);
-		assertStillSource();
 		assertCopySafe(session, record);
 		assertProspectiveSeed(prospectiveArtifact);
 	};
+	// Capture once. Veto and transition hooks may start a newer run; don't adopt it as a cleanup target.
+	const targets = await captureRestartTargets(cwd, previousSessionId);
 	await checkBeforeSwitch();
-	let seeded: RestartFromAuditResult | undefined;
+	let seeded: (RestartFromAuditResult & { entryId: string }) | undefined;
+	let cleanupIntent: FreshAuditRestartCleanupIntent | undefined;
 	let successorOwner: FreshAuditTransitionIdentity | undefined;
 	let sourceTranscript: FreshAuditRecoveryTransition["sourceTranscript"] | undefined;
 	const ownsSuccessor = () =>
@@ -694,16 +691,27 @@ async function restartFromAuditExclusive(
 						assertRestartSeedMasking(session.secretObfuscator, { content, details });
 					};
 					assertSeedCanPublish();
+					if (!successor.sessionFile) throw new Error("No saved successor session");
+					if (targets !== undefined) {
+						cleanupIntent = await prepareRestartCleanup({
+							cwd,
+							sourceSessionId: previousSessionId,
+							sourceArtifact,
+							successorSessionId: successor.sessionId,
+							seedId: details.seedId,
+							runs: targets,
+						});
+					}
+					const cleanupDigest = cleanupIntent ? restartCleanupDigest(cwd, cleanupIntent) : undefined;
+					assertSeedCanPublish();
 					submitted = true;
 					const entry = await sendSeed({ content, details });
 					assertStillSuccessor();
-					if (!successor.sessionFile) throw new Error("No saved successor session");
-					const entries = await loadEntriesFromFile(successor.sessionFile);
-					const header = entries[0];
-					const item = entries.find(row => row.type !== "session" && row.id === entry.id);
+					const unconfirmed = "Restart seed not confirmed on disk.";
+					if (!successorOwner) throw new Error(unconfirmed);
+					const branch = await readCommittedRestartBranch(successorOwner, assertStillSuccessor, unconfirmed);
+					const item = branch.entries.find(row => row.id === entry.id);
 					if (
-						header?.type !== "session" ||
-						header.id !== successor.sessionId ||
 						item?.type !== "custom_message" ||
 						item.customType !== FRESH_AUDIT_RESTART_MESSAGE_TYPE ||
 						item.display !== true ||
@@ -713,7 +721,7 @@ async function restartFromAuditExclusive(
 						JSON.stringify(item.details) !== JSON.stringify(details) ||
 						!sameRestartSeedContent(item.content, content)
 					)
-						throw new Error("Restart seed not confirmed on disk.");
+						throw new Error(unconfirmed);
 					assertStillSuccessor();
 					await recordRestartSeedProvenance(
 						session.getSessionAgentDir(),
@@ -721,7 +729,12 @@ async function restartFromAuditExclusive(
 						successor.sessionId,
 						entry,
 						content,
-						assertSeedCanPublish,
+						() => {
+							assertSeedCanPublish();
+							// The receipt store can await setup after branch verification. Recheck immediately before publishing.
+							branch.assertUnchanged();
+						},
+						cleanupDigest ? { intentDigest: cleanupDigest, sessionFile: successor.sessionFile } : undefined,
 					);
 					assertStillSuccessor();
 					seeded = {
@@ -730,6 +743,9 @@ async function restartFromAuditExclusive(
 						sessionId: successor.sessionId,
 						sourceArtifact,
 						artifact,
+						entryId: entry.id,
+						superseded: [],
+						failed: [],
 					};
 				},
 			},
@@ -742,23 +758,131 @@ async function restartFromAuditExclusive(
 				throw error;
 			}
 			if (submitted || seeded) {
-				const reason = seeded
+				let reason = seeded
 					? `The restart seed was saved in ${seeded.sessionId}, but session initialization failed. Inspect it before retrying. ${message}`
 					: `Restart seed delivery or provenance is unconfirmed; it may have persisted. Inspect the successor before retrying. ${message}`;
+				if (cleanupIntent) {
+					reason +=
+						" Workflow retirement is unconfirmed. Reopen the successor or the previous session to check it.";
+				}
 				const blocked = blockedRecoveryGuidance(session, previousSessionFile, reason);
 				if (blocked && ownsSuccessor()) session[quarantineFreshAuditAdmission]();
 				throw new Error(blocked ?? reason, { cause: error });
+			}
+			let pending = "";
+			if (cleanupIntent) {
+				try {
+					await abandonRestartCleanup(cwd, cleanupIntent);
+				} catch {
+					pending = " The uncommitted cleanup intent could not be withdrawn; it cannot retire any workflows.";
+				}
 			}
 			const where =
 				!ownsSuccessor() || session.isStreaming
 					? (blockedRecoveryGuidance(session, previousSessionFile) ?? "The current session was left open.")
 					: await returnToPreviousSession(session, previousSessionFile, sourceTranscript, successorOwner, onOwner);
-			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}`, { cause: error });
+			throw new Error(`Restart from audit could not seed the new session (${message}). ${where}${pending}`, {
+				cause: error,
+			});
 		});
 	if (!switched) return undefined;
 	if (!seeded) throw new Error("The new session did not seed the restart from audit.");
-	if (!ownsSuccessor()) throw new Error(`The session changed after seeding session ${seeded.sessionId}.`);
-	return seeded;
+	if (!ownsSuccessor()) {
+		const pending = cleanupIntent ? " Reopen either session to check workflow retirement." : "";
+		throw new Error(
+			`The session changed after seeding session ${seeded.sessionId}.${pending} Inspect the successor before retrying.`,
+		);
+	}
+	const { entryId, ...result } = seeded;
+	if (!cleanupIntent) return result;
+	return finishRestartCleanup(session, cwd, cleanupIntent, result, entryId, ownsSuccessor);
+}
+
+/** The seed is already verified; cleanup failures are not failed restarts. */
+async function finishRestartCleanup(
+	session: AgentSession,
+	cwd: string,
+	intent: FreshAuditRestartCleanupIntent,
+	result: RestartFromAuditResult,
+	entryId: string,
+	ownsSuccessor: () => boolean,
+): Promise<RestartFromAuditResult> {
+	const manager = session.sessionManager;
+	const identity = captureFreshAuditTransitionIdentity(manager);
+	const assertCanReport = () => {
+		if (
+			!ownsSuccessor() ||
+			(manager.getLeafId() !== entryId &&
+				!manager.getActivePathEntriesCanonical().some(entry => entry.id === entryId))
+		) {
+			throw new Error("The seeded successor is no longer active.");
+		}
+		session[assertFreshAuditAdmission]();
+	};
+	let settled: boolean;
+	try {
+		assertCanReport();
+		// Switch listeners run after seed publication. Require the same proof as a fresh open.
+		if (!committedRestartCleanup(session.getSessionAgentDir(), intent, restartCleanupDigest(cwd, intent))) {
+			return {
+				...result,
+				cleanupWarning:
+					"The restart receipt could not be verified after switching. No workflows were retired by this attempt. Inspect both sessions before retrying.",
+			};
+		}
+		const retirement = await completeRestartCleanup(cwd, intent, result.sessionId, {
+			agentDir: session.getSessionAgentDir(),
+			onUnresolved: async () => {
+				assertCanReport();
+				// A queued next-turn message would not be a durable warning.
+				if (session.isStreaming) throw new Error("The successor is streaming.");
+				await session.publishRestartCleanupWarning(identity, intent, assertCanReport);
+			},
+		});
+		// Never expose raw workspace diagnostics through the SDK or terminal report.
+		const mask = session.secretObfuscator;
+		const redact = (text: string) => mask?.obfuscate(text) ?? text;
+		result.superseded = retirement.outcome.superseded.map(({ skill, sessionId, reason }) => ({
+			skill,
+			sessionId,
+			reason: redact(reason),
+		}));
+		result.failed = retirement.outcome.failed.map(({ skill, sessionId, kind }) => ({
+			skill,
+			sessionId,
+			kind,
+			error:
+				kind === "close" ? "retirement is incomplete" : "the original workflow generation could not be confirmed",
+		}));
+		settled = retirement.settled;
+	} catch {
+		return {
+			...result,
+			cleanupWarning:
+				"Workflow retirement could not be confirmed. Reopen either session to check it, rather than restarting again.",
+		};
+	}
+	if (!settled) {
+		result.cleanupWarning =
+			"Workflow retirement is not confirmed complete. Reopen either session to check it, rather than restarting again.";
+	}
+	try {
+		assertCanReport();
+		const cleanup: FreshAuditRestartCleanup = {
+			sourceSessionId: intent.sourceSessionId,
+			sourceArtifact: intent.sourceArtifact,
+			superseded: result.superseded,
+			failed: result.failed,
+		};
+		await session.appendCustomEntryForSession(FRESH_AUDIT_RESTART_CLEANUP_ENTRY_TYPE, cleanup);
+		assertCanReport();
+		await manager.flush();
+		assertCanReport();
+	} catch {
+		const warning = "The successor's workflow retirement report could not be confirmed in its transcript.";
+		result.cleanupWarning = result.cleanupWarning ? `${result.cleanupWarning} ${warning}` : warning;
+	}
+	return result;
 }
 
 /**
@@ -782,5 +906,10 @@ export function renderRestartReport(result: RestartFromAuditResult): string {
 		`Restarted from audit in a new clean session (${result.sessionId}).`,
 		`Audit record: ${result.artifact} (copied from ${result.sourceArtifact} of session ${result.previousSessionId}).`,
 	];
+	for (const workflow of result.superseded) {
+		lines.push(`Closed live ${workflow.skill} run: ${workflow.reason}.`);
+	}
+	lines.push(...result.failed.map(renderSupersedeFailure));
+	if (result.cleanupWarning) lines.push(result.cleanupWarning);
 	return lines.join("\n");
 }

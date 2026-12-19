@@ -1624,6 +1624,47 @@ describe("atomic YAML patches", () => {
 		});
 	}
 
+	test("rejects before enqueue when a replacement outlasts realpath confirmation", async () => {
+		const lexicalPath = await configPathForTest();
+		const configPath = path.join(await fs.realpath(path.dirname(lexicalPath)), path.basename(lexicalPath));
+		await Bun.write(configPath, "feature: old\n");
+		const linkPath = path.join(path.dirname(configPath), "link.yml");
+		await fs.symlink(configPath, linkPath);
+		const temporary = `${configPath}.source-cleanup`;
+		const realpathSync = fsSync.realpathSync;
+		let asked = 0;
+		const operation = vi.fn(async (canonicalPath: string) => canonicalPath);
+		const spy = vi.spyOn(fsSync, "realpathSync").mockImplementation(((target: fsSync.PathLike, options?: never) => {
+			if (String(target) !== linkPath) return realpathSync(target, options);
+			if (asked++ === 0) fsSync.linkSync(configPath, temporary);
+			// The replacement keeps its staging name as a second link throughout.
+			return temporary;
+		}) as typeof fsSync.realpathSync);
+		try {
+			await expect(enqueueAtomicYamlOperation(linkPath, operation)).rejects.toMatchObject({ code: "EAGAIN" });
+			expect(operation).not.toHaveBeenCalled();
+			expect(asked).toBe(128);
+		} finally {
+			spy.mockRestore();
+			await fs.rm(temporary, { force: true });
+		}
+		expect(await enqueueAtomicYamlOperation(linkPath, operation)).toBe(configPath);
+	});
+
+	test("confirms a stable symlink to a multiply hard-linked target", async () => {
+		const lexicalPath = await configPathForTest();
+		const directory = await fs.realpath(path.dirname(lexicalPath));
+		const configPath = path.join(directory, "real-config.yml");
+		const extraLink = path.join(directory, "alias-config.yml");
+		await Bun.write(configPath, "feature: old\n");
+		await fs.link(configPath, extraLink);
+		const linkPath = path.join(directory, "link.yml");
+		await fs.symlink(configPath, linkPath);
+		const operation = vi.fn(async (canonicalPath: string) => canonicalPath);
+		await expect(enqueueAtomicYamlOperation(linkPath, operation)).resolves.toBe(configPath);
+		expect(operation).toHaveBeenCalledWith(configPath, linkPath);
+	});
+
 	test("resolves a symlinked config with one realpath of it when nothing else is saving", async () => {
 		const lexicalPath = await configPathForTest();
 		const configPath = path.join(await fs.realpath(path.dirname(lexicalPath)), path.basename(lexicalPath));

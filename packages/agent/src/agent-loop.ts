@@ -4,10 +4,16 @@
  */
 
 import { types as nodeUtilTypes } from "node:util";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	ToolChoice,
+	ToolResultMessage,
+	TSchema,
+	UserMessage,
+} from "@gajae-code/ai";
 import {
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type Context,
 	classifyContextOverflow,
 	classifyFallbackTrigger,
 	EventStream,
@@ -16,14 +22,10 @@ import {
 	SERVER_OVERLOADED_PROVIDER_CODE,
 	sanitizeProviderDiagnostic,
 	streamSimple,
-	type ToolChoice,
-	type ToolResultMessage,
-	type TSchema,
 	transportFailureFacts,
-	type UserMessage,
 	validateToolArguments,
 	zodToWireSchema,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/agent-runtime";
 import {
 	COMPOSER_BASH_POLICY_RECOVERY_PROMPT,
 	isCurrentComposerBashPolicyBlockedError,
@@ -47,6 +49,7 @@ import { markDesignedError } from "@gajae-code/utils/error-classification";
 import * as logger from "@gajae-code/utils/logger";
 import { revokeProviderSafetyStop } from "../../ai/src/adapter-internals/provider-safety-stop";
 import type { AttemptScope } from "./attempt-scope";
+import { defaultConvertToLlm } from "./default-converter";
 import {
 	createHarmonyAuditEvent,
 	detectHarmonyLeakInAssistantMessage,
@@ -4158,30 +4161,44 @@ export function normalizeMessagesForProvider(
 	model: AgentLoopConfig["model"],
 ): Context["messages"] {
 	const stripCerebrasThinking = model.provider === "cerebras";
-	let changed = false;
-	const normalized = messages.map(message => {
+	let normalized: Context["messages"] | undefined;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
 		let next = message;
 		if (message.role === "toolResult" && Array.isArray(message.content)) {
 			const content = annotateUntrustedToolImageContent(message.content);
 			if (content !== message.content) {
-				changed = true;
 				next = { ...message, content };
 			}
 		}
-		if (!stripCerebrasThinking || next.role !== "assistant" || !Array.isArray(next.content)) {
-			return next;
+		if (
+			stripCerebrasThinking &&
+			next.role === "assistant" &&
+			Array.isArray(next.content) &&
+			next.content.some(block => block.type === "thinking")
+		) {
+			next = { ...next, content: next.content.filter(block => block.type !== "thinking") };
 		}
-		const filtered = next.content.filter(block => block.type !== "thinking");
-		if (filtered.length === next.content.length) return next;
-		changed = true;
-		return { ...next, content: filtered };
-	});
-
-	return changed ? normalized : messages;
+		if (next !== message) {
+			normalized ??= messages.slice();
+			normalized[index] = next;
+		}
+	}
+	return normalized ?? messages;
 }
 
+interface TextMessageKey {
+	content: string;
+	timestamp: number;
+	block?: boolean;
+	toolCallId?: string;
+	toolName?: string;
+	isError?: boolean;
+}
+type ConversionKey = string | TextMessageKey;
+
 interface ConvertedContextCacheEntry {
-	messageHashes: string[];
+	messageHashes: ConversionKey[];
 	modelKey: string;
 	toolKey: string;
 	intentTracing: boolean;
@@ -4204,7 +4221,7 @@ function stableCacheString(value: unknown): string | undefined {
 }
 
 /**
- * Hash a message by full content serialization.
+ * Snapshot plain text fields directly; serialize arbitrary metadata in full.
  *
  * Deliberately NOT memoized by object identity: callers mutate messages in
  * place (compaction rewrites, obfuscation, abort markers) and the cache's
@@ -4213,7 +4230,77 @@ function stableCacheString(value: unknown): string | undefined {
  * convertToLlm + normalize on stable contexts, which dominates for
  * image-heavy histories.
  */
-function hashMessageContent(message: AgentMessage): string | undefined {
+function singleText(value: unknown): string | undefined {
+	if (nodeUtilTypes.isProxy(value) || !Array.isArray(value) || value.length !== 1 || "toJSON" in value)
+		return undefined;
+	const block: unknown = Object.getOwnPropertyDescriptor(value, "0")?.value;
+	if (
+		!block ||
+		typeof block !== "object" ||
+		nodeUtilTypes.isProxy(block) ||
+		Object.getPrototypeOf(block) !== Object.prototype ||
+		"toJSON" in block
+	)
+		return undefined;
+	const keys = Object.keys(block);
+	if (
+		keys.length !== 2 ||
+		keys[0] !== "type" ||
+		keys[1] !== "text" ||
+		Object.getOwnPropertyDescriptor(block, "type")?.value !== "text"
+	)
+		return undefined;
+	const text: unknown = Object.getOwnPropertyDescriptor(block, "text")?.value;
+	return typeof text === "string" ? text : undefined;
+}
+
+function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
+	if (
+		!nodeUtilTypes.isProxy(message) &&
+		Object.getPrototypeOf(message) === Object.prototype &&
+		!("toJSON" in message)
+	) {
+		const keys = Object.keys(message);
+		if (
+			keys.length === 3 &&
+			keys[0] === "role" &&
+			keys[1] === "content" &&
+			keys[2] === "timestamp" &&
+			Object.getOwnPropertyDescriptor(message, "role")?.value === "user"
+		) {
+			const content: unknown = Object.getOwnPropertyDescriptor(message, "content")?.value;
+			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
+			if (typeof content === "string" && typeof timestamp === "number" && Number.isFinite(timestamp))
+				return { content, timestamp };
+			const text = singleText(content);
+			if (text !== undefined && typeof timestamp === "number" && Number.isFinite(timestamp))
+				return { content: text, timestamp, block: true };
+		} else if (
+			keys.length === 6 &&
+			keys[0] === "role" &&
+			keys[1] === "toolCallId" &&
+			keys[2] === "toolName" &&
+			keys[3] === "content" &&
+			keys[4] === "isError" &&
+			keys[5] === "timestamp" &&
+			Object.getOwnPropertyDescriptor(message, "role")?.value === "toolResult"
+		) {
+			const content = singleText(Object.getOwnPropertyDescriptor(message, "content")?.value);
+			const toolCallId: unknown = Object.getOwnPropertyDescriptor(message, "toolCallId")?.value;
+			const toolName: unknown = Object.getOwnPropertyDescriptor(message, "toolName")?.value;
+			const isError: unknown = Object.getOwnPropertyDescriptor(message, "isError")?.value;
+			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
+			if (
+				content !== undefined &&
+				typeof toolCallId === "string" &&
+				typeof toolName === "string" &&
+				typeof isError === "boolean" &&
+				typeof timestamp === "number" &&
+				Number.isFinite(timestamp)
+			)
+				return { content, timestamp, toolCallId, toolName, isError };
+		}
+	}
 	return stableCacheString(message);
 }
 
@@ -4230,17 +4317,33 @@ function buildConvertedContextCacheKeys(
 		return undefined;
 	}
 	return {
-		messageHashes: messageHashes as string[],
+		messageHashes: messageHashes as ConversionKey[],
 		modelKey,
 		toolKey,
 		intentTracing,
 	};
 }
 
-function findStablePrefixLength(previous: string[], next: string[]): number {
+function findStablePrefixLength(previous: ConversionKey[], next: ConversionKey[]): number {
 	const max = Math.min(previous.length, next.length);
 	let index = 0;
-	while (index < max && previous[index] === next[index]) index++;
+	while (index < max) {
+		const a = previous[index];
+		const b = next[index];
+		if (
+			a !== b &&
+			(typeof a === "string" ||
+				typeof b === "string" ||
+				a.timestamp !== b.timestamp ||
+				a.content !== b.content ||
+				a.block !== b.block ||
+				a.toolCallId !== b.toolCallId ||
+				a.toolName !== b.toolName ||
+				a.isError !== b.isError)
+		)
+			break;
+		index++;
+	}
 	return index;
 }
 
@@ -4249,6 +4352,11 @@ async function convertAndNormalizeMessages(
 	context: AgentContext,
 	config: AgentLoopConfig,
 ): Promise<Context["messages"]> {
+	// Filtering roles costs less than fingerprinting the entire transcript. Only
+	// custom converters can benefit from reusing a prior conversion here.
+	if (config.convertToLlm === defaultConvertToLlm) {
+		return normalizeMessagesForProvider(defaultConvertToLlm(messages), config.model);
+	}
 	const keys = buildConvertedContextCacheKeys(messages, context, config);
 	if (!keys) {
 		return normalizeMessagesForProvider(await config.convertToLlm(messages), config.model);
@@ -4458,6 +4566,11 @@ async function runLoopBody(
 	let lastAttemptAcceptedFinalAssistantMessage = false;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	// A persisted tool-result tail resumes at the same boundary as a live tool
+	// step. Give steering the same precedence as in the in-run poll below.
+	if (!pendingMessages.length && currentContext.messages.at(-1)?.role === "toolResult" && !loopSignal.aborted) {
+		pendingMessages = config.getStepBoundaryMessages?.() ?? [];
+	}
 	let harmonyRetryAttempt = 0;
 	// Whether at least one assistant response has been produced in THIS run. The
 	// mid-run maintenance checkpoint only fires between tool iterations (after a
@@ -5200,6 +5313,7 @@ async function runLoopBody(
 					const executionResult = await executeToolCalls(
 						currentContext,
 						message,
+						toolCalls,
 						loopSignal,
 						stream,
 						config,
@@ -6134,11 +6248,12 @@ function isToolDiscoveryCallable(tools: ReadonlyArray<{ name: string; customWire
 }
 
 /**
- * Execute tool calls from an assistant message.
+ * Execute the local calls already selected by the loop, in message order.
  */
 async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
+	toolCalls: readonly Extract<AssistantMessage["content"][number], { type: "toolCall" }>[],
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	config: AgentLoopConfig,
@@ -6160,13 +6275,9 @@ async function executeToolCalls(
 		beforeToolCall,
 		afterToolCall,
 	} = config;
-	type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
-	const toolCalls = assistantMessage.content.filter(
-		(c): c is ToolCallContent => c.type === "toolCall" && !isProviderResolvedToolCall(c),
-	);
 	const emittedToolResults: ToolResultMessage[] = [];
-	const toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));
-	const batchId = `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}`;
+	const toolCallInfos = getToolContext ? toolCalls.map(call => ({ id: call.id, name: call.name })) : undefined;
+	const batchId = getToolContext ? `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}` : "";
 	const shouldInterruptImmediately = toolInterruptPolicy !== "finish_tools";
 	const steeringAbortController = new AbortController();
 	const toolSignals = [
@@ -6545,14 +6656,15 @@ async function executeToolCalls(
 				// Reflect post-hook args so emitted tool results / afterToolCall see what actually executed.
 				record.args = effectiveArgs;
 
-				const baseToolContext = getToolContext
-					? getToolContext({
-							batchId,
-							index,
-							total: toolCalls.length,
-							toolCalls: toolCallInfos,
-						})
-					: undefined;
+				const baseToolContext =
+					getToolContext && toolCallInfos
+						? getToolContext({
+								batchId,
+								index,
+								total: toolCalls.length,
+								toolCalls: toolCallInfos,
+							})
+						: undefined;
 				const toolContext = scope
 					? (Object.assign(baseToolContext ?? {}, { attemptScope: scope }) as AgentToolContext)
 					: baseToolContext;
@@ -6770,11 +6882,12 @@ async function executeToolCalls(
 		}
 	}
 
-	const malformedToolCallSignatures = records.flatMap(record =>
-		record.argumentValidationFailed && record.toolResultMessage?.isError
-			? [`${record.toolCall.name}:${JSON.stringify(record.toolCall.arguments)}`]
-			: [],
-	);
+	const malformedToolCallSignatures: string[] = [];
+	for (const record of records) {
+		if (record.argumentValidationFailed && record.toolResultMessage?.isError) {
+			malformedToolCallSignatures.push(`${record.toolCall.name}:${JSON.stringify(record.toolCall.arguments)}`);
+		}
+	}
 	return { toolResults: emittedToolResults, steeringMessages, malformedToolCallSignatures };
 }
 

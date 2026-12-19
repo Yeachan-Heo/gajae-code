@@ -41,9 +41,10 @@ export interface WorkspaceTree extends DirectoryTree {
 	/** AGENTS.md files beneath the root whose rules may apply to subdirectories. */
 	agentsMdFiles: string[];
 	/**
-	 * Wall-clock-independent identity of `rendered`: the shown entries with their
-	 * size and absolute mtime. Two scans with equal keys differ only in the
-	 * relative-age column, which changes with elapsed time alone.
+	 * Wall-clock-independent identity of `rendered`: each shown entry, whether its
+	 * size and age columns are shown, its size, and its absolute mtime.
+	 * Two scans with equal keys differ only in the text of the age column, which
+	 * changes with elapsed time alone.
 	 */
 	contentKey?: string;
 }
@@ -117,13 +118,13 @@ export async function buildWorkspaceTree(cwd: string, options: BuildWorkspaceTre
 			collectAgentsMd: true,
 			timeoutMs: options.timeoutMs,
 		});
-		const { tree, contentKey } = assembleTree(rootPath, result.entries, {
+		const { tree, lines } = assembleTree(rootPath, result.entries, {
 			perDirLimit: WORKSPACE_DEFAULTS.perDirLimit,
 			rootLimit: WORKSPACE_DEFAULTS.perDirLimit,
 			lineCap: WORKSPACE_DEFAULTS.lineCap,
 			nativeTruncated: result.truncated,
 		});
-		return { ...tree, agentsMdFiles: result.agentsMdFiles, contentKey };
+		return { ...tree, agentsMdFiles: result.agentsMdFiles, contentKey: contentKeyOf(lines) };
 	} catch {
 		return { ...emptyTree(rootPath), agentsMdFiles: [] };
 	}
@@ -162,7 +163,7 @@ function assembleTree(
 	rootPath: string,
 	entries: readonly GlobMatch[],
 	opts: AssembleOptions,
-): { tree: DirectoryTree; contentKey: string } {
+): { tree: DirectoryTree; lines: readonly RenderedLine[] } {
 	// Bucket entries by parent path. The native walker may yield siblings in
 	// any order across worker threads, so we group by string key and sort once
 	// per directory below.
@@ -226,7 +227,7 @@ function assembleTree(
 			truncated: truncated || elidedCount > 0,
 			totalLines: lines.length,
 		},
-		contentKey: lines.map(line => `${line.label}\0${line.size ?? ""}\0${line.mtimeMs ?? ""}`).join("\n"),
+		lines,
 	};
 }
 
@@ -298,14 +299,32 @@ function applyLineCap(
 	return { lines: kept, elidedCount: removable.length };
 }
 
+/**
+ * An entry renders its size and age columns only with a non-empty age; an age of
+ * zero seconds formats as empty, so a just-written entry shows its name alone.
+ */
+function showsColumns(line: RenderedLine): line is RenderedLine & { age: string } {
+	return Boolean(line.age);
+}
+
 function formatLines(lines: readonly RenderedLine[]): string {
 	const maxLabelLength = lines.reduce((max, line) => Math.max(max, line.label.length), 0);
 	return lines
 		.map(line => {
-			if (!line.age) return line.label;
+			if (!showsColumns(line)) return line.label;
 			const sizeColumn = (line.size ?? "").padEnd(8);
 			return `${line.label.padEnd(maxLabelLength + 2)}${sizeColumn}  ${line.age.padEnd(4)}`.trimEnd();
 		})
+		.join("\n");
+}
+
+/**
+ * Keys what `formatLines` can show except the age text: whether the columns are
+ * shown follows the same rule, so a rescan that reveals a size changes the key.
+ */
+function contentKeyOf(lines: readonly RenderedLine[]): string {
+	return lines
+		.map(line => `${line.label}\0${showsColumns(line)}\0${line.size ?? ""}\0${line.mtimeMs ?? ""}`)
 		.join("\n");
 }
 

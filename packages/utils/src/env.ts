@@ -202,8 +202,17 @@ const projectEnv = projectSnapshot.values;
 /** Project dotenv as it was when this module loaded, before a later `chdir` or file delete. */
 export function startupProjectEnvSnapshot(): ProjectEnvSnapshot {
 	return projectSnapshot.incomplete
-		? { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic, incomplete: true }
-		: { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic };
+		? {
+				values: projectSnapshot.values,
+				loadedValues: projectSnapshot.loadedValues,
+				dynamic: projectSnapshot.dynamic,
+				incomplete: true,
+			}
+		: {
+				values: projectSnapshot.values,
+				loadedValues: projectSnapshot.loadedValues,
+				dynamic: projectSnapshot.dynamic,
+			};
 }
 const authoritativeHomeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
 const declaredHomeKey = canonicalEnvKey(authoritativeHomeKey);

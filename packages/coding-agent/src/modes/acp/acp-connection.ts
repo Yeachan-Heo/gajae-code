@@ -127,7 +127,7 @@ export function connectAcpAgent(
 	for (const method of ACP_EXTENSION_METHODS)
 		app.onRequest(
 			method,
-			// The handler validates its own params and reports failures as `{ ok: false }`.
+			// Handlers validate params. Only `_gjc/sdk/*` reports failures as `{ ok: false }`.
 			params => params as JsonObject,
 			({ params }) => handlers.extMethod(method, params),
 		);

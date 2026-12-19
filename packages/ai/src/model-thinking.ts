@@ -217,7 +217,7 @@ export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): Ap
 		result =
 			normalizedThinking === undefined && model.thinking === undefined ? model : { ...model, thinking: undefined };
 	} else {
-		const thinking = normalizedThinking ?? inferModelThinking(model);
+		const thinking = normalizedThinking ?? thinkingFromReasoningEffortMap(model) ?? inferModelThinking(model);
 		result = thinkingsEqual(normalizedThinking, thinking) ? model : { ...model, thinking };
 	}
 	// Stash the enriched copy on a non-enumerable slot so callers that hand us
@@ -293,6 +293,21 @@ function refreshModelThinkingInternal<TApi extends Api>(
 		}
 	} else if (!modelSupportsReasoningControl(model)) {
 		return clearModelThinking(model);
+	}
+	// Endpoint-advertised effort maps carry authoritative levels. Preserve catalog-provided
+	// thinking metadata instead of widening or narrowing it from provider/API defaults.
+	if (model.api === "openai-completions") {
+		const effortMap = (model as ApiModel<"openai-completions">).compat?.reasoningEffortMap;
+		if (effortMap && Object.keys(effortMap).length > 0) {
+			const normalizedThinking = normalizeThinkingConfig(model.thinking);
+			if (normalizedThinking) {
+				return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+			}
+			const mappedThinking = thinkingFromReasoningEffortMap(model);
+			if (mappedThinking) {
+				return thinkingsEqual(model.thinking, mappedThinking) ? model : { ...model, thinking: mappedThinking };
+			}
+		}
 	}
 	// Fixed partner-doc catalogs: their declared levels are authoritative, and id-based inference
 	// (e.g. Gemini 4 Neon/Hydrogen on the Interactions API reaching xhigh) would narrow them.
@@ -1104,6 +1119,26 @@ function normalizeThinkingConfig(thinking: ThinkingConfig | undefined): Thinking
 		return undefined;
 	}
 	return thinking;
+}
+
+function thinkingFromReasoningEffortMap<TApi extends Api>(model: ApiModel<TApi>): ThinkingConfig | undefined {
+	if (model.api !== "openai-completions") return undefined;
+	const reasoningEffortMap = (model as ApiModel<"openai-completions">).compat?.reasoningEffortMap;
+	if (!reasoningEffortMap) return undefined;
+	const map = reasoningEffortMap as Record<string, unknown>;
+	const levels = THINKING_EFFORTS.filter(effort => {
+		const mapped = map[effort];
+		return typeof mapped === "string" && mapped.trim().length > 0;
+	});
+	if (levels.length === 0) return undefined;
+	const defaultLevel = levels.includes(Effort.Medium) ? Effort.Medium : levels[Math.floor(levels.length / 2)]!;
+	return {
+		mode: "effort",
+		minLevel: levels[0]!,
+		maxLevel: levels[levels.length - 1]!,
+		defaultLevel,
+		levels: [...levels],
+	};
 }
 
 function thinkingsEqual(left: ThinkingConfig | undefined, right: ThinkingConfig | undefined): boolean {

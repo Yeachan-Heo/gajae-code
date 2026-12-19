@@ -21,7 +21,7 @@ import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
 import type { CompactionEntry, SessionEntry } from "./entries";
-import { SummarizationProviderError } from "./errors";
+import { isSummarizationRefusalResponse, SummarizationProviderError, SummarizationRefusedError } from "./errors";
 import { type ConvertToLlm, convertToLlm, createBranchSummaryMessage, createCustomMessage } from "./messages";
 import {
 	buildOpenAiNativeHistory,
@@ -149,6 +149,8 @@ export interface CompactionSettings {
 	autoContinue?: boolean;
 	remoteEnabled?: boolean;
 	remoteEndpoint?: string;
+	/** Send `maxTokens` to the configured generic remote endpoint (opt-in). */
+	remoteEndpointMaxTokens?: boolean;
 }
 
 export type RemoteCompactionFallbackHealthEvent =
@@ -876,6 +878,8 @@ export interface SummaryOptions {
 	promptOverride?: string;
 	extraContext?: string[];
 	remoteEndpoint?: string;
+	/** Send `maxTokens` to `remoteEndpoint`; off by default to preserve the legacy request shape. */
+	remoteEndpointMaxTokens?: boolean;
 	remoteInstructions?: string;
 	initiatorOverride?: MessageAttribution;
 	/**
@@ -932,18 +936,174 @@ export function boundConversationTextForSummary(
 	model: Model,
 	outputMaxTokens: number,
 ): string {
-	const contextWindow = model.contextWindow;
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return conversationText;
+	const inputBudgetTokens = summaryInputBudgetTokens(model, outputMaxTokens);
+	if (inputBudgetTokens === undefined) return conversationText;
+	return boundTextToTokens(conversationText, inputBudgetTokens, "older conversation");
+}
 
-	const OVERHEAD_TOKENS = 4096;
-	const SAFETY_FACTOR = 0.6;
-	const inputBudgetTokens = Math.floor(
-		(contextWindow - Math.max(0, outputMaxTokens) - OVERHEAD_TOKENS) * SAFETY_FACTOR,
+/**
+ * Input tokens a summarization request may spend on the conversation and the previous summary together,
+ * or `undefined` when the model's context window is unknown.
+ */
+function summaryInputBudgetTokens(model: Model, outputMaxTokens: number): number | undefined {
+	const contextWindow = model.contextWindow;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return undefined;
+	return Math.floor(
+		(contextWindow - Math.max(0, outputMaxTokens) - SUMMARY_PROMPT_OVERHEAD_TOKENS) * SUMMARY_INPUT_SAFETY_FACTOR,
 	);
+}
+
+const SUMMARY_PROMPT_OVERHEAD_TOKENS = 4096;
+const SUMMARY_INPUT_SAFETY_FACTOR = 0.6;
+
+/**
+ * Prompt tokens that are always present in a summarization request, independent of the bounded conversation
+ * and previous summary. Used only when the conservative overhead exceeds a small model window.
+ */
+function summaryPromptOverheadTokens(
+	basePrompt: string,
+	extraContext: string[] | undefined,
+	includesPreviousSummary: boolean,
+): number {
+	const conversationTags = "<conversation>\n<untrusted-content>\n\n</untrusted-content>\n</conversation>\n\n";
+	const previousSummaryTags = includesPreviousSummary
+		? "<previous-summary>\n<untrusted-content>\n\n</untrusted-content>\n</previous-summary>\n\n"
+		: "";
+	return estimateTextTokensHeuristic([
+		SUMMARIZATION_SYSTEM_PROMPT,
+		conversationTags,
+		previousSummaryTags,
+		formatAdditionalContext(extraContext),
+		basePrompt,
+	]);
+}
+
+interface SummaryRequestBudgets {
+	maxTokens: number;
+	inputBudgetTokens: number | undefined;
+}
+
+/**
+ * Output and input budgets for a summary request, computed together so both normal windows with large
+ * variable prompt content and small windows retain room for the history they summarize.
+ *
+ * Output tokens are `requested`, bounded by the model's finite output cap and never more than half of what
+ * the window leaves after the prompt overhead. On the normal path the larger of the conservative overhead
+ * and the safety-margined measured prompt size is used; on a small window where the conservative overhead
+ * leaves no room, both budgets
+ * fall back to the safety-margined measured prompt size. A non-positive output cap would reach
+ * `completeSimple` as an unspecified cap and expand to the model's full default max tokens, overflowing
+ * a strict context-limited provider. When no positive output and input budget can fit beside the prompt,
+ * return `undefined` so the caller fails before dispatch.
+ */
+function summaryRequestBudgets(
+	model: Model,
+	requestedOutputTokens: number,
+	minimumPromptTokens: number,
+): SummaryRequestBudgets | undefined {
+	const contextWindow = model.contextWindow;
+	const modelOutputCapTokens =
+		Number.isFinite(model.maxTokens) && model.maxTokens > 0 ? Math.floor(model.maxTokens) : undefined;
+	const baseRequestedTokens = Number.isFinite(requestedOutputTokens)
+		? Math.max(1, Math.floor(requestedOutputTokens))
+		: 1;
+	const requestedTokens =
+		modelOutputCapTokens === undefined ? baseRequestedTokens : Math.min(baseRequestedTokens, modelOutputCapTokens);
+	if (requestedTokens < 1) return undefined;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
+		return { maxTokens: requestedTokens, inputBudgetTokens: undefined };
+	}
+
+	const measuredOverheadTokens = Math.ceil(minimumPromptTokens / SUMMARY_INPUT_SAFETY_FACTOR);
+	const normalOverheadTokens = Math.max(SUMMARY_PROMPT_OVERHEAD_TOKENS, measuredOverheadTokens);
+	const windowCap = Math.floor((contextWindow - normalOverheadTokens) / 2);
+	if (windowCap >= 1) {
+		const maxTokens = Math.min(requestedTokens, windowCap);
+		const inputBudgetTokens = Math.floor(
+			(contextWindow - maxTokens - normalOverheadTokens) * SUMMARY_INPUT_SAFETY_FACTOR,
+		);
+		if (inputBudgetTokens >= 1) return { maxTokens, inputBudgetTokens };
+	}
+
+	const availableTokens = contextWindow - measuredOverheadTokens;
+	if (availableTokens < 2) return undefined;
+	const maxTokens = Math.min(requestedTokens, Math.max(1, Math.floor(availableTokens / 2)));
+	const inputBudgetTokens = Math.floor(
+		(contextWindow - maxTokens - measuredOverheadTokens) * SUMMARY_INPUT_SAFETY_FACTOR,
+	);
+	if (inputBudgetTokens < 1) return undefined;
+	return { maxTokens, inputBudgetTokens };
+}
+
+/**
+ * Final safety guard before dispatch: verify the fully assembled summarization request
+ * (system prompt + prompt text with safety margin + output cap) fits the model context window.
+ */
+function assertAssembledSummaryFitsContextWindow(
+	model: Model,
+	promptText: string,
+	maxTokens: number,
+	failurePrefix: string,
+): void {
+	const contextWindow = model.contextWindow;
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return;
+	const estimatedInputTokens = estimateTextTokensHeuristic([SUMMARIZATION_SYSTEM_PROMPT, promptText]);
+	const budgetedInputTokens = Math.ceil(estimatedInputTokens / SUMMARY_INPUT_SAFETY_FACTOR);
+	if (budgetedInputTokens + maxTokens > contextWindow) {
+		throw new Error(`${failurePrefix}: assembled summary request exceeds model context window ${contextWindow}`);
+	}
+}
+
+/**
+ * Whether a bounded excerpt still carries any of the original text. A window whose budget cannot fit
+ * even a head/tail excerpt returns empty or marker-only text, which must not silently replace history.
+ */
+function boundedTextPreservesContent(bounded: string, original: string): boolean {
+	if (!bounded) return false;
+	if (!original.trim()) return true;
+	if (bounded === original) return true;
+	const markerStart = bounded.indexOf("\n\n[... ");
+	if (markerStart < 0) return true;
+	const markerEnd = bounded.indexOf(" ...]\n\n", markerStart);
+	if (markerEnd < 0) return true;
+	return markerStart > 0 || markerEnd + " ...]\n\n".length < bounded.length;
+}
+
+/** Cut a single stored line to `maxTokens`, appending an ellipsis when it is shortened. */
+function truncateTextToTokens(text: string, maxTokens: number): string {
+	if (maxTokens <= 0) return "";
+	if (estimateTextTokensHeuristic(text) <= maxTokens) return text;
+	const ellipsis = "…";
+	let low = 0;
+	let high = text.length;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		const candidate = `${text.slice(0, mid)}${ellipsis}`;
+		if (estimateTextTokensHeuristic(candidate) <= maxTokens) low = mid;
+		else high = mid - 1;
+	}
+	let end = low;
+	const code = end > 0 ? text.charCodeAt(end - 1) : 0;
+	if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+	if (end <= 0) return estimateTextTokensHeuristic(ellipsis) <= maxTokens ? ellipsis : "";
+	return `${text.slice(0, end)}${ellipsis}`;
+}
+
+/**
+ * Cut `text` to `inputBudgetTokens`, keeping the head (origin/goals) and the tail (most recent state) and
+ * eliding the middle. `what` names the elided part in the marker; `purpose` explains why it was cut.
+ */
+function boundTextToTokens(
+	text: string,
+	inputBudgetTokens: number,
+	what: string,
+	purpose = "so this summarization request fits within the model context window",
+): string {
+	const conversationText = text;
 	const totalEstimatedTokens = estimateTextTokensHeuristic(conversationText);
 	const assemble = (head: string, tail: string): string => {
 		const elided = conversationText.length - head.length - tail.length;
-		return `${head}\n\n[... ${elided} characters of older conversation elided so this summarization request fits within the model context window ...]\n\n${tail}`;
+		return `${head}\n\n[... ${elided} characters of ${what} elided ${purpose} ...]\n\n${tail}`;
 	};
 	const bareMarker = assemble("", "");
 	const fitsBudget = (candidate: string) => estimateTextTokensHeuristic(candidate) <= inputBudgetTokens;
@@ -979,6 +1139,222 @@ export function boundConversationTextForSummary(
 	return fitsBudget(bareMarker) ? bareMarker : "";
 }
 
+/** The `User language:` line a summary records; the update prompt preserves it. */
+const RECORDED_USER_LANGUAGE_LINE = /^[ \t]{0,3}(?:[-*][ \t]+)?[*_]*User[ \t]+language[*_]*:(.*)$/i;
+
+/**
+ * The turn-prefix prompt tells the model to write this when a prefix has no user-authored message, so it
+ * records the absence of language evidence rather than a language. Never let it override an earlier value.
+ */
+const RECORDED_USER_LANGUAGE_PLACEHOLDER = /^[\s"'`“”‘’*_]*not\s+shown\s+here[\s"'`“”‘’*_.!]*$/i;
+
+const SUMMARY_HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*)$/;
+const MARKDOWN_FENCE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+const CANONICAL_CONSTRAINTS_HEADING = /^Constraints[ \t]+&[ \t]+Preferences$/i;
+const LEGACY_USER_LANGUAGE_HEADING = /^User[ \t]+Language$/i;
+
+interface RecordedUserLanguage {
+	index: number;
+	line: string;
+	needle: string;
+	value: string;
+}
+
+/**
+ * Find the recorded user language in the canonical metadata section (`## Constraints & Preferences`) or the
+ * supported legacy split-turn section (`## User Language`). A persisted summary can contain transcript or
+ * progress text that looks like a language record, so only unquoted, non-fenced section content counts.
+ */
+function findRecordedUserLanguage(summary: string): RecordedUserLanguage | undefined {
+	let last: RecordedUserLanguage | undefined;
+	let fence: { char: string; length: number } | undefined;
+	let inCanonicalSection = false;
+	let pendingLegacy: { index: number; start: number } | undefined;
+
+	let offset = 0;
+	const lines = summary.split("\n").map(rawLine => {
+		const index = offset;
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		offset += rawLine.length + 1;
+		return { index, line, end: index + line.length };
+	});
+
+	for (const { index, line, end } of lines) {
+		const fenceMarker = MARKDOWN_FENCE.exec(line);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			pendingLegacy = undefined;
+			continue;
+		}
+		if (/^[ \t]*>/.test(line)) {
+			pendingLegacy = undefined;
+			continue;
+		}
+
+		if (pendingLegacy) {
+			if (!line.trim()) continue;
+			const legacy = pendingLegacy;
+			pendingLegacy = undefined;
+			const heading = SUMMARY_HEADING.exec(line);
+			if (!heading) {
+				const value = line.trim();
+				if (
+					value &&
+					!value.startsWith("#") &&
+					!/^-{3,}$/.test(value) &&
+					!/^\*\*Turn Context\b/.test(value) &&
+					!RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)
+				) {
+					last = {
+						index: legacy.index,
+						line: `- User language: ${value}`,
+						needle: summary.slice(legacy.start, end).trim(),
+						value,
+					};
+				}
+				continue;
+			}
+		}
+
+		const heading = SUMMARY_HEADING.exec(line);
+		if (heading) {
+			inCanonicalSection = false;
+			const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+			if (CANONICAL_CONSTRAINTS_HEADING.test(title)) {
+				inCanonicalSection = true;
+			} else if (LEGACY_USER_LANGUAGE_HEADING.test(title)) {
+				pendingLegacy = { index, start: index };
+			}
+			continue;
+		}
+		if (!inCanonicalSection) continue;
+
+		const match = RECORDED_USER_LANGUAGE_LINE.exec(line);
+		if (!match) continue;
+		const value = match[1].trim();
+		if (!value || RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)) continue;
+		const recordedLine = match[0].trim();
+		last = { index, line: recordedLine, needle: recordedLine, value };
+	}
+	return last;
+}
+
+/** Insert a recorded user-language bullet under the canonical section, or add the section. */
+function insertRecordedUserLanguage(summary: string, line: string): string {
+	let fence: { char: string; length: number } | undefined;
+	let offset = 0;
+	for (const rawLine of summary.split("\n")) {
+		const index = offset;
+		const rawEnd = index + rawLine.length;
+		const lineText = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		offset += rawLine.length + 1;
+
+		const fenceMarker = MARKDOWN_FENCE.exec(lineText);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			continue;
+		}
+		if (/^[ \t]*>/.test(lineText)) continue;
+
+		const heading = SUMMARY_HEADING.exec(lineText);
+		if (!heading) continue;
+		const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+		if (!CANONICAL_CONSTRAINTS_HEADING.test(title)) continue;
+		return `${summary.slice(0, rawEnd)}\n${line}${summary.slice(rawEnd)}`;
+	}
+	const trimmed = summary.replace(/[ \t\n\r]+$/, "");
+	return `${trimmed}\n\n## Constraints & Preferences\n${line}`;
+}
+
+/**
+ * Keep the previous summary's recorded user language when an update response omits it. An update that
+ * records a language itself (including a newer explicit request from the summarized messages) takes
+ * precedence.
+ */
+function preserveRecordedUserLanguage(summary: string, previousSummary: string | undefined): string {
+	if (!previousSummary || !summary.trim()) return summary;
+	if (findRecordedUserLanguage(summary)) return summary;
+	const recorded = findRecordedUserLanguage(previousSummary);
+	if (!recorded) return summary;
+	return insertRecordedUserLanguage(summary, `- User language: ${recorded.value}`);
+}
+
+/**
+ * Cut a summary to `tokenBudget` like {@link boundTextToTokens}, but keep its recorded
+ * `User language:` line (or legacy `## User Language` section, normalized). The update copies that line
+ * forward, and when the summarized turn holds no user text it is the only record of the user's language;
+ * a middle cut must not drop it.
+ */
+function boundSummaryPreservingRecordedLanguageToTokens(
+	summary: string,
+	tokenBudget: number,
+	what: string,
+	purpose: string,
+): string {
+	const bounded = boundTextToTokens(summary, tokenBudget, what, purpose);
+	if (bounded === summary) return summary;
+	const recorded = findRecordedUserLanguage(summary);
+	if (!recorded || bounded.includes(recorded.needle)) return bounded;
+	if (tokenBudget <= 0) return bounded;
+	// A persisted summary line is unbounded text. Give it at most half the summary budget and truncate
+	// it when needed so preserving it cannot defeat the bound or crowd out the rest.
+	const line = truncateTextToTokens(recorded.line, Math.max(1, Math.floor(tokenBudget / 2)));
+	if (!line) return bounded;
+	const kept = `${line}\n\n`;
+	const restBudgetTokens = tokenBudget - estimateTextTokensHeuristic(kept);
+	const rest = restBudgetTokens > 0 ? boundTextToTokens(summary, restBudgetTokens, what, purpose) : "";
+	const assembled = rest ? `${kept}${rest}` : line;
+	if (estimateTextTokensHeuristic(assembled) <= tokenBudget) return assembled;
+	return truncateTextToTokens(assembled, tokenBudget);
+}
+
+function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
+	return boundSummaryPreservingRecordedLanguageToTokens(
+		summary,
+		inputBudgetTokens,
+		"the previous summary",
+		"so this summarization request fits within the model context window",
+	);
+}
+
+/**
+ * Bound a generated summary to the model output budget. Both local and generic remote endpoints can
+ * return more than requested (and preserving a persisted language line can add an unbounded value),
+ * so the final summary is clipped instead of persisted over budget or failing compaction.
+ */
+function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, what: string): string {
+	const bounded = boundSummaryPreservingRecordedLanguageToTokens(
+		summary,
+		maxTokens,
+		what,
+		"to fit within the model output budget",
+	);
+	if (bounded) return bounded;
+	return truncateTextToTokens(summary, maxTokens);
+}
+
 const SUMMARY_FENCE_OPEN = "<untrusted-content>\n";
 const SUMMARY_FENCE_CLOSE = "\n</untrusted-content>";
 
@@ -1009,10 +1385,6 @@ export function frameSummaryConversationAfterClip(excerpt: string): string {
 	return `${SUMMARY_FENCE_OPEN}${escapeSummaryFenceClosers(excerpt)}${SUMMARY_FENCE_CLOSE}`;
 }
 
-function clippedSummaryConversation(serialized: string, model: Model, outputMaxTokens: number): string {
-	return frameSummaryConversationAfterClip(boundConversationTextForSummary(serialized, model, outputMaxTokens));
-}
-
 /** Convert a stored summary the same way as conversation text, for the outbound prompt only. */
 function outboundSummaryText(text: string, convert: ConvertToLlm): string {
 	const [message] = convert([
@@ -1032,7 +1404,7 @@ function outboundSummaryText(text: string, convert: ConvertToLlm): string {
 
 /**
  * Frame a stored previous summary at the model boundary.
- * Outbound conversion already ran; this text is not clipped.
+ * Outbound conversion and the input budget already ran on this text.
  * Fence and conversation closers stay neutralized, and previous-summary closers are too.
  */
 export function frameOutboundPreviousSummary(text: string): string {
@@ -1053,7 +1425,6 @@ export async function generateSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = Math.floor(0.8 * reserveTokens);
 
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
@@ -1063,27 +1434,69 @@ export async function generateSummary(
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
+	const minimumPromptTokens = summaryPromptOverheadTokens(basePrompt, options?.extraContext, Boolean(previousSummary));
+	const budgets = summaryRequestBudgets(model, Math.floor(0.8 * reserveTokens), minimumPromptTokens);
+	if (budgets === undefined) {
+		throw new Error(
+			`Summarization failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
+		);
+	}
+	const { maxTokens, inputBudgetTokens } = budgets;
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(currentMessages);
-	const conversationText = clippedSummaryConversation(serializeConversation(llmMessages), model, maxTokens);
-
-	// Build the prompt with conversation wrapped in tags.
+	const serializedConversation = escapeSummaryFenceClosers(serializeConversation(llmMessages));
 	// The stored summary stays unchanged; only this outbound copy is converted.
 	// A summary stored before issue #8204 can carry copied thinking parts; they
 	// leave the outbound copy first.
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		const outboundPreviousSummary = outboundSummaryText(
-			stripLegacyThinkingParts(previousSummary),
-			options?.convertToLlm ?? convertToLlm,
+	let outboundPreviousSummary = previousSummary
+		? escapeSummaryFenceClosers(
+				outboundSummaryText(stripLegacyThinkingParts(previousSummary), options?.convertToLlm ?? convertToLlm),
+			)
+		: undefined;
+	// The conversation and the previous summary share one input budget. The summary gets at most half,
+	// so an oversized one (a summary stacked by older split-turn compactions) is cut instead of crowding
+	// out the request; whatever it leaves unused goes to the conversation.
+	let conversationBudgetTokens = inputBudgetTokens;
+	if (inputBudgetTokens !== undefined && outboundPreviousSummary !== undefined) {
+		const rawPreviousSummary = outboundPreviousSummary;
+		const previousSummaryBudgetTokens = Math.floor(inputBudgetTokens / 2);
+		outboundPreviousSummary = boundPreviousSummaryToTokens(rawPreviousSummary, previousSummaryBudgetTokens);
+		if (estimateTextTokensHeuristic(outboundPreviousSummary) > previousSummaryBudgetTokens) {
+			outboundPreviousSummary = truncateTextToTokens(outboundPreviousSummary, previousSummaryBudgetTokens);
+		}
+		if (rawPreviousSummary.trim() && !boundedTextPreservesContent(outboundPreviousSummary, rawPreviousSummary)) {
+			throw new Error(
+				`Summarization failed: model context window ${model.contextWindow} cannot fit the previous summary`,
+			);
+		}
+		conversationBudgetTokens = inputBudgetTokens - estimateTextTokensHeuristic(outboundPreviousSummary);
+	}
+	const boundedConversation =
+		conversationBudgetTokens === undefined
+			? serializedConversation
+			: boundTextToTokens(serializedConversation, conversationBudgetTokens, "older conversation");
+	if (
+		inputBudgetTokens !== undefined &&
+		serializedConversation.trim() &&
+		!boundedTextPreservesContent(boundedConversation, serializedConversation)
+	) {
+		throw new Error(
+			`Summarization failed: model context window ${model.contextWindow} cannot fit the conversation history`,
 		);
+	}
+	const conversationText = frameSummaryConversationAfterClip(boundedConversation);
+
+	// Build the prompt with conversation wrapped in tags.
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (outboundPreviousSummary !== undefined) {
 		const framedPreviousSummary = frameOutboundPreviousSummary(outboundPreviousSummary);
 		promptText += `<previous-summary>\n${framedPreviousSummary}\n</previous-summary>\n\n`;
 	}
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
+	assertAssembledSummaryFitsContextWindow(model, promptText, maxTokens, "Summarization failed");
 
 	const summarizationMessages = [
 		{
@@ -1094,15 +1507,17 @@ export async function generateSummary(
 	];
 
 	if (options?.remoteEndpoint) {
-		const remote = await requestRemoteCompaction(
-			options.remoteEndpoint,
-			{
-				systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
-				prompt: promptText,
-			},
-			signal,
+		const remoteRequest = {
+			systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
+			prompt: promptText,
+			...(options.remoteEndpointMaxTokens ? { maxTokens } : {}),
+		};
+		const remote = await requestRemoteCompaction(options.remoteEndpoint, remoteRequest, signal);
+		return boundSummaryToOutputBudgetToTokens(
+			preserveRecordedUserLanguage(remote.summary, previousSummary),
+			maxTokens,
+			"the remote summary",
 		);
-		return remote.summary;
 	}
 
 	const response = await instrumentedCompleteSimple(
@@ -1127,7 +1542,8 @@ export async function generateSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new SummarizationProviderError("Summarization", response);
+		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
+		throw new Failure("Summarization", response);
 	}
 
 	const textContent = response.content
@@ -1135,7 +1551,11 @@ export async function generateSummary(
 		.map(c => c.text)
 		.join("\n");
 
-	return textContent;
+	return boundSummaryToOutputBudgetToTokens(
+		preserveRecordedUserLanguage(textContent, previousSummary),
+		maxTokens,
+		"the local summary",
+	);
 }
 
 // ============================================================================
@@ -1614,6 +2034,7 @@ export async function compact(
 		promptOverride: options?.promptOverride,
 		extraContext: options?.extraContext,
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
+		remoteEndpointMaxTokens: settings.remoteEndpointMaxTokens === true,
 		remoteInstructions: options?.remoteInstructions,
 		initiatorOverride: options?.initiatorOverride,
 		maintenanceCall: options?.maintenanceCall,
@@ -1697,33 +2118,57 @@ export async function compact(
 			summaryOptions.preferWebsockets !== false,
 	);
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
+	if (isSplitTurn && turnPrefixMessages.length > 0 && messagesToSummarize.length === 0 && previousSummary) {
+		// The turn right after a compaction is being split, so the previous summary is the whole
+		// history. Fold the prefix into it through the update format: the result stays one bounded
+		// summary, however many turns are split this way, and keeps the recorded user language.
+		summary = await generateSummary(
+			turnPrefixMessages,
+			model,
+			settings.reserveTokens,
+			apiKey,
+			signal,
+			customInstructions,
+			previousSummary,
+			summaryOptions,
+		);
+		if (!summary.trim()) {
+			throw new Error("Summarization failed: empty summary update");
+		}
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		// With no new history to summarize, the previous summary is still the history: it
 		// carries earlier goals and the recorded user language the prefix cannot see.
-		const runHistorySummary = () =>
+		const runHistorySummary = (summarySignal: AbortSignal | undefined) =>
 			messagesToSummarize.length > 0
 				? generateSummary(
 						messagesToSummarize,
 						model,
 						settings.reserveTokens,
 						apiKey,
-						signal,
+						summarySignal,
 						customInstructions,
 						previousSummary,
 						summaryOptions,
 					)
 				: Promise.resolve(previousSummary ?? "No prior history.");
-		const runTurnPrefixSummary = () =>
-			generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, apiKey, signal, summaryOptions);
+		const runTurnPrefixSummary = (summarySignal: AbortSignal | undefined) =>
+			generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				settings.reserveTokens,
+				apiKey,
+				summarySignal,
+				summaryOptions,
+			);
 
 		let historyResult: string;
 		let turnPrefixResult: string;
 		if (summariesMayShareWebSocketSession) {
 			// Sequential: avoids concurrent requests on the same provider session.
-			historyResult = await runHistorySummary();
-			turnPrefixResult = await runTurnPrefixSummary();
+			historyResult = await runHistorySummary(signal);
+			turnPrefixResult = await runTurnPrefixSummary(signal);
 		} else {
-			[historyResult, turnPrefixResult] = await Promise.all([runHistorySummary(), runTurnPrefixSummary()]);
+			[historyResult, turnPrefixResult] = await runSiblingSummaries(signal, runHistorySummary, runTurnPrefixSummary);
 		}
 		// Merge into single summary
 		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
@@ -1767,6 +2212,38 @@ export async function compact(
 }
 
 /**
+ * Run the split-turn history and turn-prefix summaries concurrently without
+ * letting either outlive a failed `compact()` call.
+ *
+ * `Promise.all` rejects on the first failure but leaves the sibling request
+ * running, so a caller that reacts to the failure (the candidate chain moving
+ * to the next model after a refusal, or a retry after a transient error) would
+ * overlap a request this call no longer needs. On the first failure the
+ * sibling is aborted through a call-local signal and awaited before that
+ * failure propagates; the caller's own signal is never aborted here.
+ */
+async function runSiblingSummaries(
+	signal: AbortSignal | undefined,
+	runHistorySummary: (signal: AbortSignal) => Promise<string>,
+	runTurnPrefixSummary: (signal: AbortSignal) => Promise<string>,
+): Promise<[string, string]> {
+	const siblingAbort = new AbortController();
+	const summarySignal = signal ? AbortSignal.any([signal, siblingAbort.signal]) : siblingAbort.signal;
+	let firstFailure: { error: unknown } | undefined;
+	const abortSiblingOnFailure = (summary: Promise<string>) =>
+		summary.catch((error: unknown) => {
+			firstFailure ??= { error };
+			siblingAbort.abort();
+			throw error;
+		});
+	const history = abortSiblingOnFailure(runHistorySummary(summarySignal));
+	const turnPrefix = abortSiblingOnFailure(runTurnPrefixSummary(summarySignal));
+	await Promise.allSettled([history, turnPrefix]);
+	if (firstFailure) throw firstFailure.error;
+	return [await history, await turnPrefix];
+}
+
+/**
  * Generate a summary for a turn prefix (when splitting a turn).
  */
 async function generateTurnPrefixSummary(
@@ -1778,11 +2255,33 @@ async function generateTurnPrefixSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
-	const maxTokens = Math.floor(0.5 * reserveTokens); // Smaller budget for turn prefix
+	const minimumPromptTokens = summaryPromptOverheadTokens(TURN_PREFIX_SUMMARIZATION_PROMPT, undefined, false);
+	const budgets = summaryRequestBudgets(model, Math.floor(0.5 * reserveTokens), minimumPromptTokens);
+	if (budgets === undefined) {
+		throw new Error(
+			`Turn prefix summarization failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
+		);
+	}
+	const { maxTokens, inputBudgetTokens } = budgets;
 
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(messages);
-	const conversationText = clippedSummaryConversation(serializeConversation(llmMessages), model, maxTokens);
+	const serializedConversation = escapeSummaryFenceClosers(serializeConversation(llmMessages));
+	const boundedConversation =
+		inputBudgetTokens === undefined
+			? serializedConversation
+			: boundTextToTokens(serializedConversation, inputBudgetTokens, "older conversation");
+	if (
+		inputBudgetTokens !== undefined &&
+		serializedConversation.trim() &&
+		!boundedTextPreservesContent(boundedConversation, serializedConversation)
+	) {
+		throw new Error(
+			`Turn prefix summarization failed: model context window ${model.contextWindow} cannot fit the conversation history`,
+		);
+	}
+	const conversationText = frameSummaryConversationAfterClip(boundedConversation);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	assertAssembledSummaryFitsContextWindow(model, promptText, maxTokens, "Turn prefix summarization failed");
 	const summarizationMessages = [
 		{
 			role: "user" as const,
@@ -1813,7 +2312,8 @@ async function generateTurnPrefixSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new SummarizationProviderError("Turn prefix summarization", response);
+		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
+		throw new Failure("Turn prefix summarization", response);
 	}
 
 	return response.content

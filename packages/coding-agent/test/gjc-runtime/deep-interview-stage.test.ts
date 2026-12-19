@@ -11,6 +11,9 @@ import { ENVELOPE_RESERVED_STATE_KEYS } from "@gajae-code/coding-agent/gjc-runti
 import { modeStatePath, sessionSpecsDir } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 
 const TEST_SESSION_ID = "stage-test-session";
+// These tests spawn the full CLI once per envelope-reserved key; under CI CPU
+// contention the 12-key loops can exceed Bun's 5s default per-test timeout.
+const STAGE_SPAWN_TEST_TIMEOUT_MS = 30_000;
 const INITIAL_IDEA = "clarify the staged transition surface";
 const tempRoots: string[] = [];
 const originalSessionId = process.env.GJC_SESSION_ID;
@@ -1042,83 +1045,96 @@ describe("deep-interview staged transitions", () => {
 		expect(state.note).toBe("payload with fabricated contract");
 	});
 
-	it("reports nested envelope-reserved keys instead of dropping them silently", async () => {
-		for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
+	it(
+		"reports nested envelope-reserved keys instead of dropping them silently",
+		async () => {
+			for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
+				const root = await tempDir();
+				await seed(root);
+				const before = await readState(root);
+				const staged = parse(
+					(
+						await run(root, [
+							"write",
+							"--input",
+							JSON.stringify({ state: { [key]: "discarded", note: "survives" } }),
+							"--json",
+						])
+					).stdout,
+				);
+				expect(staged.ok).toBe(true);
+				// The discard must be named: an unqualified success would misreport the write.
+				expect(staged.ignored_runtime_owned_keys).toEqual(expect.arrayContaining([`state.${key}`]));
+				const after = await readState(root);
+				// Envelope lifecycle is unchanged, and unreserved payload keys still land.
+				expect(after.current_phase).toBe(before.current_phase);
+				expect(after.active).toBe(true);
+				expect((after.state as Record<string, unknown>)[key]).toBeUndefined();
+				expect((after.state as Record<string, unknown>).note).toBe("survives");
+			}
+		},
+		STAGE_SPAWN_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"still rejects an oversized nested reserved value instead of reporting it away",
+		async () => {
+			for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
+				const root = await tempDir();
+				await seed(root);
+				const before = await readState(root);
+				// Naming a discarded key must not strip it before the structured-size check:
+				// an oversized value has to keep failing rather than turn into a quiet ignore.
+				const result = await run(root, [
+					"write",
+					"--input",
+					JSON.stringify({ state: { [key]: "x".repeat(200_000) } }),
+					"--json",
+				]);
+				expect(result.status).not.toBe(0);
+				const failure = parse(result.stderr && result.stderr.trim() !== "" ? result.stderr : (result.stdout ?? ""));
+				expect(failure.ok).toBe(false);
+				expect(failure.code).toBe("DI_STAGE_INPUT_INVALID");
+				const after = await readState(root);
+				expect(after.state_revision).toBe(before.state_revision);
+			}
+		},
+		STAGE_SPAWN_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"self-heals a poisoned intent contract in persisted state instead of bricking",
+		async () => {
 			const root = await tempDir();
 			await seed(root);
-			const before = await readState(root);
-			const staged = parse(
-				(
-					await run(root, [
-						"write",
-						"--input",
-						JSON.stringify({ state: { [key]: "discarded", note: "survives" } }),
-						"--json",
-					])
-				).stdout,
+			// Simulate the pre-guard poisoned write: an unverifiable contract already
+			// persisted (as happened in the dogfood run before the sanitizer existed).
+			// The contract was from before the intent_contract_required guard was added,
+			// so it would not have this flag set to true.
+			const statePath = modeStatePath(root, TEST_SESSION_ID, "deep-interview");
+			const current = await readState(root);
+			(current.state as Record<string, unknown>).intent_contract = {
+				version: 1,
+				status: "confirmed",
+				items: [{ id: "artifact:roadmap", category: "artifact", statement: "roadmap" }],
+			};
+			// Remove the guard flag to simulate the pre-guard state
+			delete (current.state as Record<string, unknown>).intent_contract_required;
+			await fs.writeFile(statePath, `${JSON.stringify(current, null, 2)}\n`, "utf-8");
+			// Any later delta write must succeed, not fail with `invalid intent contract`.
+			const written = parse(
+				(await run(root, ["write", "--input", JSON.stringify({ state: { note: "after poison" } }), "--json"]))
+					.stdout,
 			);
-			expect(staged.ok).toBe(true);
-			// The discard must be named: an unqualified success would misreport the write.
-			expect(staged.ignored_runtime_owned_keys).toEqual(expect.arrayContaining([`state.${key}`]));
+			expect(written.ok).toBe(true);
 			const after = await readState(root);
-			// Envelope lifecycle is unchanged, and unreserved payload keys still land.
-			expect(after.current_phase).toBe(before.current_phase);
-			expect(after.active).toBe(true);
-			expect((after.state as Record<string, unknown>)[key]).toBeUndefined();
-			expect((after.state as Record<string, unknown>).note).toBe("survives");
-		}
-	});
-
-	it("still rejects an oversized nested reserved value instead of reporting it away", async () => {
-		for (const key of ENVELOPE_RESERVED_STATE_KEYS) {
-			const root = await tempDir();
-			await seed(root);
-			const before = await readState(root);
-			// Naming a discarded key must not strip it before the structured-size check:
-			// an oversized value has to keep failing rather than turn into a quiet ignore.
-			const result = await run(root, [
-				"write",
-				"--input",
-				JSON.stringify({ state: { [key]: "x".repeat(200_000) } }),
-				"--json",
-			]);
-			expect(result.status).not.toBe(0);
-			const failure = parse(result.stderr && result.stderr.trim() !== "" ? result.stderr : (result.stdout ?? ""));
-			expect(failure.ok).toBe(false);
-			expect(failure.code).toBe("DI_STAGE_INPUT_INVALID");
-			const after = await readState(root);
-			expect(after.state_revision).toBe(before.state_revision);
-		}
-	});
-
-	it("self-heals a poisoned intent contract in persisted state instead of bricking", async () => {
-		const root = await tempDir();
-		await seed(root);
-		// Simulate the pre-guard poisoned write: an unverifiable contract already
-		// persisted (as happened in the dogfood run before the sanitizer existed).
-		// The contract was from before the intent_contract_required guard was added,
-		// so it would not have this flag set to true.
-		const statePath = modeStatePath(root, TEST_SESSION_ID, "deep-interview");
-		const current = await readState(root);
-		(current.state as Record<string, unknown>).intent_contract = {
-			version: 1,
-			status: "confirmed",
-			items: [{ id: "artifact:roadmap", category: "artifact", statement: "roadmap" }],
-		};
-		// Remove the guard flag to simulate the pre-guard state
-		delete (current.state as Record<string, unknown>).intent_contract_required;
-		await fs.writeFile(statePath, `${JSON.stringify(current, null, 2)}\n`, "utf-8");
-		// Any later delta write must succeed, not fail with `invalid intent contract`.
-		const written = parse(
-			(await run(root, ["write", "--input", JSON.stringify({ state: { note: "after poison" } }), "--json"])).stdout,
-		);
-		expect(written.ok).toBe(true);
-		const after = await readState(root);
-		const state = after.state as Record<string, unknown>;
-		expect(state.intent_contract).toBeUndefined();
-		expect(state.note).toBe("after poison");
-		expect(typeof after.intent_contract_healed_at).toBe("string");
-	});
+			const state = after.state as Record<string, unknown>;
+			expect(state.intent_contract).toBeUndefined();
+			expect(state.note).toBe("after poison");
+			expect(typeof after.intent_contract_healed_at).toBe("string");
+		},
+		STAGE_SPAWN_TEST_TIMEOUT_MS,
+	);
 
 	it("accepts the documented initialize payload with null prose markers first try", async () => {
 		const root = await tempDir();

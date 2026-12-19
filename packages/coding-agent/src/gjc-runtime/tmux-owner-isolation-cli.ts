@@ -1,7 +1,7 @@
 /** Internal JSON-line facade for the tmux owner-isolation contract. */
 import * as fs from "node:fs/promises";
 import { readLinuxProcStartTime } from "./linux-proc";
-import { tmuxServerEnvironment } from "./tmux-common";
+import { tmuxLaunchExecutable, tmuxServerEnvironment } from "./tmux-common";
 import {
 	type BootstrapRequest,
 	bootstrapTmuxOwnerIsolation,
@@ -134,7 +134,13 @@ export async function tmuxServerProof(
  */
 export function spawnTmuxServerCommand(argv: string[]): { exitCode: number | null; stdout: string } {
 	const env = tmuxServerEnvironment(process.env);
-	const result = Bun.spawnSync(argv, { stdin: "ignore", stdout: "pipe", stderr: "ignore", env });
+	const command = tmuxLaunchExecutable(argv[0]!, process.env, env);
+	const result = Bun.spawnSync([command, ...argv.slice(1)], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		env,
+	});
 	return { exitCode: result.exitCode, stdout: Buffer.from(result.stdout).toString() };
 }
 

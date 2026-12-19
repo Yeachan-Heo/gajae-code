@@ -3,12 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { closeModelCache, DEFAULT_MODEL_PER_PROVIDER, Effort, getBundledModel, type Model } from "@gajae-code/ai";
+import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
+import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { getAgentDbPath, getAgentDir, hookFetch, Snowflake, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
 
 setDefaultTimeout(20_000);
 
@@ -140,6 +142,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	async function seedOwnedDiscoveryFixture(
 		cacheCredential: "wrong" | "selected" = "selected",
+		keepRegistry = cacheCredential === "wrong",
 	): Promise<OwnedDiscoveryFixture> {
 		const root = path.join(tempDir, `owned-${Snowflake.next()}`);
 		const agentDir = path.join(root, "agent");
@@ -182,7 +185,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				JSON.stringify({
 					providers: {
 						[provider]: {
-							baseUrl,
+							baseUrl: baseUrl.replace(/\/v1$/, ""),
 							api: "openai-responses",
 							discovery: { type: "openai-models-list" },
 						},
@@ -227,7 +230,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await seedRegistry.refreshProvider(provider, "online");
 			expect(seedRequests).toBe(1);
 			expect(seedRegistry.find(provider, modelId)).toBeDefined();
-			const preloadedRegistry = cacheCredential === "wrong" ? seedRegistry : undefined;
+			const preloadedRegistry = keepRegistry ? seedRegistry : undefined;
 			if (!preloadedRegistry) {
 				seedAuth.close();
 				seedAuth = undefined;
@@ -385,47 +388,744 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await session.dispose();
 	});
 
+	/** Makes `provider` refreshable and registers `modelId` only once it is refreshed. */
+	function stubDiscoveredCatalog(provider: string, modelId: string) {
+		const registry = modelRegistry;
+		authStorage.setRuntimeApiKey(provider, "test-key");
+		const refreshable = vi.spyOn(registry, "getRefreshableProviders").mockReturnValue([provider]);
+		const refresh = vi.spyOn(registry, "refreshProvider").mockImplementation(async providerId => {
+			registry.registerProvider(providerId, {
+				baseUrl: "http://127.0.0.1:9/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [
+					{
+						id: modelId,
+						name: "Discovered Catalog Model",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128000,
+						maxTokens: 8192,
+					},
+				],
+			});
+		});
+		return {
+			refresh,
+			[Symbol.dispose]() {
+				refresh.mockRestore();
+				refreshable.mockRestore();
+			},
+		};
+	}
+
+	function savedModelSession(selector: string): SessionManager {
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(selector, "default");
+		return sessionManager;
+	}
+
 	for (const modelId of ["namespace/catalog-model", "catalog-model"]) {
 		test(`restores a CLI-owned discovered model with id ${modelId}`, async () => {
 			const provider = "runtime-catalog";
-			const registry = modelRegistry;
-			authStorage.setRuntimeApiKey(provider, "test-key");
-			using _refreshableProviders = vi.spyOn(registry, "getRefreshableProviders").mockReturnValue([provider]);
-			using refresh = vi.spyOn(registry, "refreshProvider").mockImplementation(async providerId => {
-				registry.registerProvider(providerId, {
-					baseUrl: "http://127.0.0.1:9/v1",
-					apiKey: "RUNTIME_KEY",
-					api: "openai-completions",
-					models: [
-						{
-							id: modelId,
-							name: "Discovered Catalog Model",
-							reasoning: false,
-							input: ["text"],
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: 128000,
-							maxTokens: 8192,
-						},
-					],
-				});
-			});
-			const sessionManager = SessionManager.inMemory(tempDir);
-			sessionManager.appendModelChange(`${provider}/${modelId}`, "default");
+			using catalog = stubDiscoveredCatalog(provider, modelId);
 
 			const { session, modelFallbackMessage } = await createAgentSession({
-				...buildSessionOptions(undefined, sessionManager),
+				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
 				settings: Settings.isolated(),
 				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
 			});
 			try {
 				expect(session.model).toMatchObject({ provider, id: modelId });
 				expect(modelFallbackMessage).toBeUndefined();
-				expect(refresh).toHaveBeenCalled();
+				expect(catalog.refresh).toHaveBeenCalled();
 			} finally {
 				await session.dispose();
 			}
 		});
 	}
+
+	for (const optedIn of [true, false]) {
+		test(`caller-owned registry ${optedIn ? "refreshes" : "does not refresh"} a missing saved provider ${optedIn ? "when opted in" : "by default"}`, async () => {
+			const provider = "runtime-catalog";
+			const modelId = "catalog-model";
+			const credentialSessionId = "saved-model-scope";
+			using catalog = stubDiscoveredCatalog(provider, modelId);
+			using registryDispose = vi.spyOn(modelRegistry, "dispose");
+
+			const { session, modelFallbackMessage } = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+				settings: Settings.isolated({ modelRoles: { default: `${provider}/${modelId}` } }),
+				credentialSessionId,
+				...(optedIn ? { refreshSavedModelProviders: true } : {}),
+			});
+			try {
+				if (optedIn) {
+					expect(session.model).toMatchObject({ provider, id: modelId });
+					expect(modelFallbackMessage).toBeUndefined();
+					expect(catalog.refresh).toHaveBeenCalledTimes(1);
+					expect(catalog.refresh).toHaveBeenCalledWith(provider, "online-if-uncached", credentialSessionId);
+				} else {
+					expect(session.model?.provider).not.toBe(provider);
+					expect(catalog.refresh).not.toHaveBeenCalled();
+				}
+			} finally {
+				await session.dispose();
+			}
+			expect(registryDispose).not.toHaveBeenCalled();
+		});
+	}
+
+	for (const startup of ["explicit model", "useCurrentDefault"] as const) {
+		test(`caller-owned saved-provider opt-in neither admits nor refreshes for ${startup}`, async () => {
+			const provider = "runtime-catalog";
+			const modelId = "catalog-model";
+			using catalog = stubDiscoveredCatalog(provider, modelId);
+			using admission = vi.spyOn(modelRegistry, "admitCachedProviderForStoredLiteralCredential");
+
+			const { session } = await createAgentSession({
+				...buildSessionOptions(
+					startup === "explicit model" ? `${provider}/${modelId}` : undefined,
+					savedModelSession(`${provider}/${modelId}`),
+				),
+				settings: Settings.isolated(
+					startup === "useCurrentDefault" ? { "session.resumeModelBehavior": "useCurrentDefault" } : {},
+				),
+				credentialSessionId: "saved-model-scope",
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(session.model?.provider).not.toBe(provider);
+				expect(catalog.refresh).not.toHaveBeenCalled();
+				expect(admission).not.toHaveBeenCalled();
+			} finally {
+				await session.dispose();
+			}
+		});
+	}
+
+	for (const outcome of ["available", "offline"] as const) {
+		test(`a pinned resume discards another account's discovered models when the selected catalog is ${outcome}`, async () => {
+			const fixture = await seedOwnedDiscoveryFixture("wrong");
+			const registry = fixture.preloadedRegistry!;
+			const { provider, modelId } = fixture;
+			const requests: boolean[] = [];
+			using _fetch = hookFetch((_input, init) => {
+				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-literal-selected");
+				if (outcome === "offline") return Promise.reject(new Error("fixture offline"));
+				return Response.json({ data: [{ id: "selected-only" }] });
+			});
+			try {
+				expect(registry.find(provider, modelId)).toBeDefined();
+				const { session } = await createAgentSession({
+					...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+					...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+					modelPattern: undefined,
+					modelRegistry: registry,
+					settings: Settings.isolated(),
+					refreshSavedModelProviders: true,
+				});
+				try {
+					expect(requests).toEqual([true]);
+					expect(registry.find(provider, modelId, session.credentialSessionId)).toBeUndefined();
+					expect(session.model?.id).toBe(outcome === "available" ? "selected-only" : undefined);
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				await fixture.cleanup();
+			}
+		});
+	}
+
+	test("profile writes during saved-model discovery keep a live-only fallback through late recovery", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		try {
+			// A sensitive discovery header gives discovered rows one-off provenance, so no disk row is reused.
+			await Bun.write(
+				path.join(fixture.agentDir, "models.yml"),
+				JSON.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: "https://owned-discovery.example.test",
+							api: "openai-responses",
+							headers: { "CF-Access-Jwt-Assertion": "fixture-access-token" },
+							discovery: { type: "openai-models-list" },
+						},
+					},
+				}),
+			);
+			await registry.refreshStatic();
+			let requests = 0;
+			using _fetch = hookFetch(async () => {
+				requests += 1;
+				// Every discovery request races a profile write.
+				await registry.saveCustomModelProfile(`during-discovery-${requests}`, {
+					display_name: "During discovery",
+					required_providers: [provider],
+					model_mapping: { default: `${provider}/selected-only` },
+				});
+				return Response.json({ data: [{ id: "selected-only" }] });
+			});
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(registry.getModelProfile("during-discovery-1")?.displayName).toBe("During discovery");
+				// No profile write rebuilt the catalog, so the live-only row survives both releases.
+				expect(session.model?.id).toBe("selected-only");
+				// Prompt-time chain resolution reads the live catalog, so the row must stay published.
+				expect(registry.find(provider, "selected-only", session.credentialSessionId)?.id).toBe("selected-only");
+				expect(requests).toBe(1);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("credential preflight failure in a fallback does not abort a usable head", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		try {
+			registerRuntimeProvider(registry);
+			const head = "runtime-provider/runtime-model";
+			const manager = savedModelSession(head);
+			manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [head, `${fixture.provider}/${fixture.modelId}`],
+				origin: "model_selection",
+				explicitHead: true,
+			});
+			using _fetch = hookFetch(() => Promise.reject(new Error("offline")));
+			using failure = vi
+				.spyOn(registry, "getApiKeyForProvider")
+				.mockRejectedValueOnce(new Error("credential unavailable"));
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, manager),
+				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(failure.mock.calls[0]?.[0]).toBe(fixture.provider);
+				expect(session.model?.id).toBe("runtime-model");
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("AUTO discovery skips a previous row bound to a different origin", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const auth = registry.authStorage;
+		const scope = "origin-switch";
+		const provider = fixture.provider;
+		try {
+			await auth.set(provider, [
+				{ type: "api_key", key: "previous", origin: "https://previous.invalid" },
+				{ type: "api_key", key: "current", origin: "https://owned-discovery.example.test" },
+			]);
+			auth.setSessionCredentialAuto(provider, scope);
+			expect(await auth.getApiKey(provider, scope, { baseUrl: "https://previous.invalid/v1" })).toBe("previous");
+			auth.setConfigApiKey(provider, "env-fallback", { envSourced: true, owner: registry.getAuthStorageOwner() });
+			const requests: boolean[] = [];
+			using _fetch = hookFetch((_input, init) => {
+				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer current");
+				return Response.json({ data: [{ id: "current-model" }] });
+			});
+			await registry.refreshProvider(provider, "online", scope);
+			expect(requests).toEqual([true]);
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("AUTO discovery honors an override after OAuth affinity was established", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const auth = registry.authStorage;
+		const scope = "auto-fixture";
+		const provider = fixture.provider;
+		try {
+			await auth.set(provider, [
+				{ type: "oauth", access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 3600000 },
+			]);
+			auth.setSessionCredentialAuto(provider, scope);
+			expect(await auth.getApiKey(provider, scope)).toBe("fixture-access");
+			expect(auth.getSessionCredentialRowId(provider, scope)).toBeDefined();
+			auth.setRuntimeApiKey(provider, "fixture-override");
+			const requests: boolean[] = [];
+			using _fetch = hookFetch((_input, init) => {
+				requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-override");
+				return Response.json({ data: [{ id: "override-model" }] });
+			});
+			await registry.refreshProvider(provider, "online", scope);
+			expect(requests).toEqual([true]);
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	for (const envSourced of [false, true])
+		test(`replayed AUTO rechecks rows primed by the masked global account (env override: ${envSourced})`, async () => {
+			const fixture = await seedOwnedDiscoveryFixture("selected", true);
+			const registry = fixture.preloadedRegistry!;
+			const { provider, modelId } = fixture;
+			try {
+				const auth = registry.authStorage;
+				if (envSourced) expect(await auth.peekApiKey(provider)).toBe("fixture-literal-wrong");
+				auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
+				const manager = savedModelSession(`${provider}/${modelId}`);
+				// Use a stable scope: AUTO ranks stored rows by scope, not by insertion order.
+				const credentialSessionId = "auto-scope";
+				await auth.getApiKey(provider, credentialSessionId, {
+					credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
+				});
+				expect(auth.getSessionCredentialRowId(provider, credentialSessionId)).toBe(fixture.wrongRowId);
+				if (envSourced)
+					auth.setConfigApiKey(provider, "fixture-env", { envSourced, owner: registry.getAuthStorageOwner() });
+				manager.appendCustomEntry("auth-credential-pin", {
+					v: 1,
+					provider,
+					scopeId: credentialSessionId,
+					pin: { auto: true },
+				});
+				const requests: boolean[] = [];
+				using _fetch = hookFetch((_input, init) => {
+					requests.push(new Headers(init?.headers).get("Authorization") === "Bearer fixture-literal-wrong");
+					return Response.json({ data: [{ id: "auto-only" }] });
+				});
+				const { session } = await createAgentSession({
+					...buildSessionOptions(undefined, manager),
+					credentialSessionId,
+					modelRegistry: registry,
+					settings: Settings.isolated(),
+					refreshSavedModelProviders: true,
+				});
+				try {
+					expect(auth.hasSessionCredentialAuto(provider, session.credentialSessionId)).toBe(true);
+					expect(requests).toEqual([true]);
+					expect(session.model?.id).toBe("auto-only");
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				await fixture.cleanup();
+			}
+		});
+
+	test("a matching pin retains verified live rows even if the disk cache disappears", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		try {
+			await fs.promises.unlink(path.join(fixture.agentDir, "models.db"));
+			using refresh = vi.spyOn(registry, "refreshProvider");
+			using _fetch = hookFetch(() => Promise.reject(new Error("offline")));
+			const { session } = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${fixture.provider}/${fixture.modelId}`)),
+				...ownedDiscoverySessionOptions(fixture, fixture.wrongRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			try {
+				expect(session.model?.id).toBe(fixture.modelId);
+				expect(refresh).not.toHaveBeenCalled();
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("saved-model cleanup waits for an in-flight refresh and discards the rows it publishes", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		const scope = "in-flight-cleanup";
+		const foreignScope = "in-flight-foreign";
+		const foreignRequest = Promise.withResolvers<void>();
+		const releaseForeign = Promise.withResolvers<void>();
+		const authorizations: Array<string | null> = [];
+		const order: string[] = [];
+		try {
+			registry.authStorage.setSessionCredentialSelector(scope, provider, {
+				kind: "id",
+				value: String(fixture.selectedRowId),
+			});
+			registry.authStorage.setSessionCredentialSelector(foreignScope, provider, {
+				kind: "id",
+				value: String(fixture.wrongRowId),
+			});
+			using _fetch = hookFetch(async (_input, init) => {
+				authorizations.push(new Headers(init?.headers).get("Authorization"));
+				foreignRequest.resolve();
+				await releaseForeign.promise;
+				return Response.json({ data: [{ id: modelId }] });
+			});
+			// Another context's refresh is already in flight when the resumed scope cleans up.
+			const foreignRefresh = registry.refreshProvider(provider, "online", foreignScope).then(() => {
+				order.push("foreign refresh");
+			});
+			await foreignRequest.promise;
+			const cleanup = registry.invalidateUnscopedSavedModels(provider, scope).then(() => {
+				order.push("cleanup");
+			});
+			releaseForeign.resolve();
+			await Promise.all([foreignRefresh, cleanup]);
+			expect(authorizations).toEqual(["Bearer fixture-literal-wrong"]);
+			expect(order).toEqual(["foreign refresh", "cleanup"]);
+			expect(registry.find(provider, modelId)).toBeUndefined();
+		} finally {
+			releaseForeign.resolve();
+			await fixture.cleanup();
+		}
+	});
+
+	for (const mode of ["chain", "single", "offline", "reload"] as const)
+		test(`a refresh after cleanup cannot replace the resumed account's model (${mode})`, async () => {
+			const fixture = await seedOwnedDiscoveryFixture("wrong");
+			const registry = fixture.preloadedRegistry!;
+			const { provider, modelId } = fixture;
+			const foreignScope = "restore-foreign";
+			const authorizations: Array<string | null> = [];
+			let foreignRefresh: Promise<void> | undefined;
+			try {
+				registry.authStorage.setSessionCredentialSelector(foreignScope, provider, {
+					kind: "id",
+					value: String(fixture.wrongRowId),
+				});
+				using _fetch = hookFetch((_input, init) => {
+					if (String(_input) !== "https://owned-discovery.example.test/v1/models")
+						return new Response(null, { status: 404 });
+					const authorization = new Headers(init?.headers).get("Authorization");
+					authorizations.push(authorization);
+					// The foreign account lists the saved model; the resumed account does not.
+					const id = authorization === "Bearer fixture-literal-wrong" ? modelId : "selected-only";
+					return Response.json({ data: [{ id }] });
+				});
+				const cleanup = registry.invalidateUnscopedSavedModels.bind(registry);
+				using _cleanup = vi
+					.spyOn(registry, "invalidateUnscopedSavedModels")
+					.mockImplementation(async (providerId, scope) => {
+						const removed = await cleanup(providerId, scope);
+						// Admitted after cleanup, before the missing-model check and restore.
+						foreignRefresh ??=
+							mode === "reload"
+								? registry.refresh("online", scope)
+								: mode === "offline"
+									? registry.refreshProvider(provider, "offline", scope)
+									: registry.refreshProvider(provider, "online", foreignScope);
+						return removed;
+					});
+				// A single missing head needs late recovery, unlike a chain with a usable tail.
+				const head = `${provider}/${modelId}`;
+				const manager = savedModelSession(head);
+				if (mode !== "single")
+					manager.appendConfiguredModelChain({
+						role: "default",
+						entries: [head, `${provider}/selected-only`],
+						origin: "model_selection",
+						explicitHead: true,
+					});
+				const { session } = await createAgentSession({
+					...buildSessionOptions(undefined, manager),
+					...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+					modelPattern: undefined,
+					modelRegistry: registry,
+					settings: Settings.isolated(),
+					refreshSavedModelProviders: true,
+				});
+				try {
+					expect(foreignRefresh).toBeDefined();
+					expect(session.model?.id).toBe("selected-only");
+					await foreignRefresh;
+					// The session's own discovery ran during the reservation; the foreign one after it.
+					const selected = "Bearer fixture-literal-selected";
+					const wrong = "Bearer fixture-literal-wrong";
+					expect(authorizations).toEqual(
+						{
+							chain: [selected, wrong],
+							single: [selected, wrong, selected],
+							offline: [selected],
+							reload: [selected, selected],
+						}[mode],
+					);
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				await foreignRefresh?.catch(() => undefined);
+				await fixture.cleanup();
+			}
+		});
+
+	test("saved-model reservations admit same-scope discovery and serialize other scopes", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider } = fixture;
+		let requests = 0;
+		const events: string[] = [];
+		const releases: Array<() => void> = [];
+		try {
+			using _fetch = hookFetch(() => {
+				requests += 1;
+				return Response.json({ data: [] });
+			});
+			const releaseA = await registry.reserveSavedModelRestore("scope-a");
+			releases.push(releaseA);
+			const foreign = registry.refreshProvider(provider, "online", "scope-x").then(() => {
+				events.push("foreign refresh");
+			});
+			const reservationB = registry.reserveSavedModelRestore("scope-b").then(release => {
+				releases.push(release);
+				events.push("reservation b");
+				return release;
+			});
+			// The holder's own discovery never waits on its reservation.
+			await registry.refreshProvider(provider, "online", "scope-a");
+			expect(requests).toBe(1);
+			expect(events).toEqual([]);
+			releaseA();
+			const releaseB = await reservationB;
+			releaseB();
+			await foreign;
+			expect(events).toContain("reservation b");
+			expect(events).toContain("foreign refresh");
+			expect(requests).toBe(2);
+		} finally {
+			for (const release of releases) release();
+			await fixture.cleanup();
+		}
+	});
+
+	test("a failed opt-in resume releases its reservation and drains deferred reloads even if one fails", async () => {
+		const accepted: Array<() => void> = [];
+		using _presets = capturePresetPublications(accepted);
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const { provider, modelId } = fixture;
+		try {
+			using _fetch = hookFetch(() => Response.json({ data: [] }));
+			const reserve = registry.reserveSavedModelRestore.bind(registry);
+			let reserved = false;
+			const reader = Settings.isolated();
+			using reads = vi.spyOn(reader, "get");
+			using warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			using reload = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			using _reserve = vi.spyOn(registry, "reserveSavedModelRestore").mockImplementation(async scope => {
+				const release = await reserve(scope);
+				reserved = true;
+				reload.mockImplementationOnce(() => {
+					throw new Error("fixture reload failure");
+				});
+				registry.setScopedSettings(reader);
+				accepted[0]!();
+				expect(reads).not.toHaveBeenCalled();
+				return release;
+			});
+			const profiles = registry.getModelProfiles.bind(registry);
+			using _profiles = vi.spyOn(registry, "getModelProfiles").mockImplementation(() => {
+				if (reserved) throw new Error("fixture startup failure");
+				return profiles();
+			});
+			await expect(
+				createAgentSession({
+					...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+					...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+					modelPattern: undefined,
+					modelRegistry: registry,
+					settings: Settings.isolated(),
+					refreshSavedModelProviders: true,
+				}),
+			).rejects.toThrow("fixture startup failure");
+			expect(reserved).toBe(true);
+			expect(warn.mock.calls.some(([message]) => message === "deferred model catalog reload failed")).toBe(true);
+			// The preset still published against the swapped settings after the first reload failed.
+			expect(reads).toHaveBeenCalled();
+			// A leaked reservation would leave this other-context refresh waiting forever.
+			await registry.refreshProvider(provider, "online", "after-failure");
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	// Captures the real preset-publication callback each registry hands to the background refresher.
+	function capturePresetPublications(accepted: Array<() => void>) {
+		return vi
+			.spyOn(modelPresetRegistryModule, "refreshModelPresetRegistryInBackground")
+			.mockImplementation((_dependencies, onAccepted) => {
+				if (onAccepted) accepted.push(onAccepted);
+				return async () => {};
+			});
+	}
+
+	test("preset publication and scoped settings wait through nested saved-model selection", async () => {
+		const accepted: Array<() => void> = [];
+		using _presets = capturePresetPublications(accepted);
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const scope = "selected";
+		try {
+			registry.authStorage.setSessionCredentialSelector(scope, fixture.provider, {
+				kind: "id",
+				value: String(fixture.selectedRowId),
+			});
+			const release = await registry.reserveSavedModelRestore(scope);
+			const inner = await registry.reserveSavedModelRestore(scope);
+			const reader = Settings.isolated();
+			using reads = vi.spyOn(reader, "get");
+			using _fetch = hookFetch(() => Response.json({ data: [{ id: "selected-only" }] }));
+			await registry.invalidateUnscopedSavedModels(fixture.provider, scope);
+			using reloads = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			try {
+				accepted[0]!();
+				registry.setScopedSettings(reader);
+				inner();
+				await registry.refreshProvider(fixture.provider, "online", scope);
+				expect(registry.find(fixture.provider, fixture.modelId)).toBeUndefined();
+				expect(registry.find(fixture.provider, "selected-only")?.id).toBe("selected-only");
+				expect(reloads).not.toHaveBeenCalled();
+				expect(reads).not.toHaveBeenCalled();
+			} finally {
+				inner();
+				release();
+			}
+			// The preset and settings each reload, with the latter remaining synchronous outside a reservation.
+			expect(reloads.mock.calls.length).toBeGreaterThanOrEqual(2);
+			expect(reads).toHaveBeenCalled();
+			reads.mockClear();
+			registry.setScopedSettings(reader);
+			expect(reads).toHaveBeenCalled();
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("profile writes during saved-model selection publish profiles without republishing cleaned rows", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const scope = "selected";
+		const registry = fixture.preloadedRegistry!;
+		const profile = {
+			display_name: "Fixture profile",
+			required_providers: [fixture.provider],
+			model_mapping: { default: `${fixture.provider}/${fixture.modelId}` },
+		};
+		try {
+			expect(registry.find(fixture.provider, fixture.modelId)).toBeDefined();
+			registry.authStorage.setSessionCredentialSelector(scope, fixture.provider, {
+				kind: "id",
+				value: String(fixture.selectedRowId),
+			});
+			const release = await registry.reserveSavedModelRestore(scope);
+			try {
+				await registry.invalidateUnscopedSavedModels(fixture.provider, scope);
+				expect(registry.find(fixture.provider, fixture.modelId)).toBeUndefined();
+				await registry.saveCustomModelProfile("first", profile);
+				expect(registry.getModelProfile("first")?.displayName).toBe("Fixture profile");
+				await registry.renameCustomModelProfile("first", "Renamed profile");
+				expect(registry.getModelProfile("first")?.displayName).toBe("Renamed profile");
+				// The other account's cached row stays out until the restore releases.
+				expect(registry.find(fixture.provider, fixture.modelId)).toBeUndefined();
+				using _fetch = hookFetch(() => Response.json({ data: [{ id: "selected-only" }] }));
+				await registry.refreshProvider(fixture.provider, "online", scope);
+				expect(registry.find(fixture.provider, "selected-only")?.id).toBe("selected-only");
+			} finally {
+				release();
+			}
+			// Release does not rebuild the catalog; the next reload picks up the writes.
+			expect(registry.find(fixture.provider, "selected-only")?.id).toBe("selected-only");
+			expect(registry.getModelProfile("first")?.displayName).toBe("Renamed profile");
+			await registry.refreshStatic();
+			expect(registry.getModelProfile("first")?.displayName).toBe("Renamed profile");
+			await registry.saveCustomModelProfile("second", profile);
+			expect(registry.getModelProfile("second")?.displayName).toBe("Fixture profile");
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	test("cold AUTO cleanup binds the session account before discovery even without dynamic rows", async () => {
+		const provider = "openrouter";
+		const modelId = "fictional/cold-model";
+		const scope = "cold-auto";
+		await authStorage.set(provider, [
+			{ type: "api_key", key: "fixture-first" },
+			{ type: "api_key", key: "fixture-second" },
+		]);
+		authStorage.setSessionCredentialAuto(provider, scope);
+		expect(authStorage.getSessionCredentialRowId(provider, scope)).toBeUndefined();
+		const requests: string[] = [];
+		using _fetch = hookFetch((input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url !== "https://openrouter.ai/api/v1/models") return Promise.reject(new Error("unexpected request"));
+			requests.push(new Headers(init?.headers).get("Authorization") ?? "");
+			return Response.json({ data: [{ id: modelId, supported_parameters: ["tools"] }] });
+		});
+		await modelRegistry.invalidateUnscopedSavedModels(provider, scope);
+		expect(authStorage.getSessionCredentialRowId(provider, scope)).toBeDefined();
+		await modelRegistry.refreshProvider(provider, "online-if-uncached", scope);
+		expect(requests).toEqual([`Bearer ${await modelRegistry.getApiKeyForProvider(provider, scope)}`]);
+		expect(modelRegistry.find(provider, modelId, scope)).toBeDefined();
+	});
+
+	test("credential preflight warnings omit selector-bearing error messages", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry!;
+		const selector = "account:fixture-person@example.invalid";
+		try {
+			using warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			using _peek = vi
+				.spyOn(registry.authStorage, "peekApiKey")
+				.mockRejectedValueOnce(new Error(`Credential ${selector} is unavailable`));
+			using _fetch = hookFetch(() => Promise.reject(new Error("offline")));
+			await registry.refreshProvider(fixture.provider, "online");
+			const preflight = warn.mock.calls.filter(
+				([message]) => message === "model discovery credential preflight failed",
+			);
+			expect(preflight).toEqual([
+				["model discovery credential preflight failed", { provider: fixture.provider, errorName: "Error" }],
+			]);
+			expect(JSON.stringify(warn.mock.calls)).not.toContain(selector);
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+
+	for (const provider of [undefined, ""])
+		test(`an unqualified selector (${JSON.stringify(provider)}) cannot start discovery through the default account`, async () => {
+			using catalog = stubDiscoveredCatalog("runtime-catalog", "catalog-model");
+			await expect(
+				createAgentSession({
+					...buildSessionOptions(undefined, savedModelSession("runtime-catalog/catalog-model")),
+					settings: Settings.isolated(),
+					credentialSelector: {
+						provider,
+						selector: { kind: "account", value: "fixture-account" },
+						raw: "account:fixture-account",
+					},
+					refreshSavedModelProviders: true,
+				}),
+			).rejects.toThrow("requires a resolved model or an explicit provider prefix");
+			expect(catalog.refresh).not.toHaveBeenCalled();
+		});
 
 	test("rechecks a recovered saved chain after startup extensions register its model", async () => {
 		const settings = Settings.isolated({
@@ -1762,5 +2462,539 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		} finally {
 			await session.dispose();
 		}
+	});
+
+	describe("saved-model restore and provider-setup commits", () => {
+		const commitScope = "commit-scope";
+		const commitModel = "commit-model";
+		const OLD = "old.commit.example.test";
+		const NEW = "new.commit.example.test";
+
+		let mtimeSeconds = Math.floor(Date.now() / 1000);
+		// `pin`: AUTO-pin each provider in the commit scope; `keyless`: `auth: none`, no stored key.
+		let fixtureAuth = { pin: true, keyless: false };
+
+		function writeProviders(hosts: Record<string, string>, sameMtime = false): void {
+			const providers = Object.fromEntries(
+				Object.entries(hosts).map(([provider, host]) => [
+					provider,
+					{
+						baseUrl: `https://${host}`,
+						api: "openai-responses",
+						discovery: { type: "openai-models-list" },
+						...(fixtureAuth.keyless ? { auth: "none" } : {}),
+					},
+				]),
+			);
+			const modelsPath = path.join(tempDir, "models.yml");
+			fs.writeFileSync(modelsPath, JSON.stringify({ providers }));
+			// A distinct mtime unless `sameMtime`, so an ordinary reload rereads the file however fast it was replaced.
+			if (!sameMtime) mtimeSeconds += 10;
+			fs.utimesSync(modelsPath, mtimeSeconds, mtimeSeconds);
+		}
+
+		async function seedProviders(
+			hosts: Record<string, string>,
+			auth: { pin: boolean; keyless: boolean } = { pin: true, keyless: false },
+		): Promise<void> {
+			fixtureAuth = auth;
+			writeProviders(hosts);
+			for (const provider of Object.keys(hosts)) {
+				if (!auth.keyless) await authStorage.set(provider, [{ type: "api_key", key: "fixture-key" }]);
+				if (auth.pin) authStorage.setSessionCredentialAuto(provider, commitScope);
+			}
+			await modelRegistry.refresh("offline");
+		}
+
+		/** A resumed transcript whose default chain is `entries`, each provider pinned to AUTO in the commit scope. */
+		function commitSession(...entries: string[]): SessionManager {
+			const manager = SessionManager.inMemory(tempDir);
+			manager.appendModelChange(entries[0]!, "default");
+			if (entries.length > 1)
+				manager.appendConfiguredModelChain({
+					role: "default",
+					entries,
+					origin: "model_selection",
+					explicitHead: true,
+				});
+			if (fixtureAuth.pin)
+				for (const provider of new Set(entries.map(entry => entry.slice(0, entry.indexOf("/")))))
+					manager.appendCustomEntry("auth-credential-pin", {
+						v: 1,
+						provider,
+						scopeId: commitScope,
+						pin: { auto: true },
+					});
+			return manager;
+		}
+
+		/** A provider-setup commit: the reload takes its queue slot, then models.yml is replaced and the write completes. */
+		function queueCommit(hosts: Record<string, string>, sameMtime = false): Promise<void> {
+			const written = Promise.withResolvers<void>();
+			const reload = modelRegistry.refresh("offline", commitScope, written.promise);
+			writeProviders(hosts, sameMtime);
+			written.resolve();
+			return reload;
+		}
+
+		/** Records each catalog request's host; `afterHold` counts those sent once `held` is set. */
+		function recordHosts(ids: (host: string) => string[] = () => [commitModel]) {
+			const state = { held: false, seen: [] as string[], afterHold: [] as string[] };
+			const hook = hookFetch(input => {
+				const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+				state.seen.push(host);
+				if (state.held) state.afterHold.push(host);
+				return Response.json({ data: ids(host).map(id => ({ id })) });
+			});
+			return Object.assign(state, { [Symbol.dispose]: () => hook[Symbol.dispose]() });
+		}
+
+		function commitSessionOptions(sessionManager: SessionManager, settings = Settings.isolated()) {
+			return {
+				...buildSessionOptions(undefined, sessionManager),
+				credentialSessionId: commitScope,
+				settings,
+				refreshSavedModelProviders: true,
+			};
+		}
+
+		/** Starts a session whose startup must fail; returns the error. */
+		async function startupError(options: Parameters<typeof createAgentSession>[0]): Promise<Error> {
+			const outcome = await createAgentSession(options).catch((error: unknown) => error);
+			if (outcome instanceof Error) return outcome;
+			await (outcome as Awaited<ReturnType<typeof createAgentSession>>).session.dispose();
+			throw new Error("Expected startup to fail closed");
+		}
+
+		afterEach(() => {
+			closeModelCache(path.join(tempDir, "models.db"));
+		});
+
+		test("a commit queued after cleanup restarts discovery on the committed endpoint", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const { session } = await createAgentSession(
+				commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+			);
+			try {
+				await commit;
+				expect(hosts.afterHold).not.toContain(OLD);
+				expect(hosts.afterHold).toContain(NEW);
+				expect(session.model?.id).toBe(commitModel);
+				expect(session.model?.baseUrl).toContain(NEW);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("a commit reload rereads a models.yml replaced within the same mtime", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			// An ordinary reload keeps the static mtime shortcut.
+			writeProviders({ "fixture-commit": NEW }, true);
+			await modelRegistry.refresh("offline");
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			expect(hosts.seen).toEqual([OLD]);
+			await queueCommit({ "fixture-commit": NEW }, true);
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			expect(hosts.seen).toEqual([OLD, NEW]);
+			expect(modelRegistry.find("fixture-commit", commitModel)?.baseUrl).toContain(NEW);
+		});
+
+		for (const auth of [
+			{ pin: true, keyless: false },
+			{ pin: false, keyless: false },
+			{ pin: false, keyless: true },
+		])
+			test(`a restore admitted before a commit yields to it instead of deadlocking (${auth.pin ? "pinned" : auth.keyless ? "keyless" : "unpinned"})`, async () => {
+				await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": OLD }, auth);
+				const entered = Promise.withResolvers<void>();
+				const gate = Promise.withResolvers<void>();
+				const seen: string[] = [];
+				using _fetch = hookFetch(async input => {
+					const url = new URL(input instanceof Request ? input.url : String(input));
+					seen.push(url.hostname);
+					if (seen.length === 1) {
+						entered.resolve();
+						await gate.promise;
+					}
+					// Without a pin, the new host drops the id the interrupted OLD fetch cached.
+					return Response.json({ data: [{ id: auth.pin || url.hostname === OLD ? commitModel : "other-model" }] });
+				});
+				const pending = createAgentSession(
+					commitSessionOptions(
+						commitSession(`fixture-commit-a/${commitModel}`, `fixture-commit-b/${commitModel}`),
+					),
+				);
+				// The first selector's refresh was admitted before the commit; the second is still pending.
+				await entered.promise;
+				const commit = queueCommit({ "fixture-commit-a": NEW, "fixture-commit-b": NEW });
+				const afterHold = seen.length;
+				gate.resolve();
+				if (!auth.pin) {
+					const outcome = await pending.then(
+						async ({ session }) => {
+							await session.dispose();
+							return new Error(`selected ${session.model?.provider}/${session.model?.id}`);
+						},
+						(error: unknown) => error,
+					);
+					await commit;
+					expect(seen[0]).toBe(OLD);
+					expect(seen.slice(afterHold)).not.toContain(OLD);
+					expect((outcome as Error).message).toContain(
+						`Model fixture-commit-a/${commitModel} is no longer available`,
+					);
+					return;
+				}
+				const { session } = await pending;
+				try {
+					await commit;
+					expect(seen[0]).toBe(OLD);
+					expect(seen.slice(afterHold)).not.toContain(OLD);
+					expect(session.model?.provider).toBe("fixture-commit-a");
+					expect(session.model?.baseUrl).toContain(NEW);
+				} finally {
+					await session.dispose();
+				}
+			});
+
+		for (const listed of [true, false])
+			test(`a commit after early selection ${listed ? "rebinds the model" : "fails startup when the endpoint drops it"}`, async () => {
+				await seedProviders({ "fixture-commit": OLD });
+				using hosts = recordHosts(host => (host === NEW && !listed ? ["other-model"] : [commitModel]));
+				let commit: Promise<void> | undefined;
+				const options = {
+					...commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+					// Extension loading runs after early selection, outside the reservation.
+					extensions: [
+						() => {
+							commit = queueCommit({ "fixture-commit": NEW });
+							hosts.held = true;
+						},
+					],
+				};
+				if (!listed) {
+					expect((await startupError(options)).message).toContain(
+						`Model fixture-commit/${commitModel} is no longer available`,
+					);
+					expect(commit).toBeDefined();
+					await commit;
+					expect(hosts.afterHold).not.toContain(OLD);
+					return;
+				}
+				const { session } = await createAgentSession(options);
+				try {
+					expect(commit).toBeDefined();
+					expect(hosts.seen[0]).toBe(OLD);
+					expect(hosts.afterHold).not.toContain(OLD);
+					expect(session.model?.id).toBe(commitModel);
+					expect(session.model?.baseUrl).toContain(NEW);
+				} finally {
+					await session.dispose();
+				}
+			});
+
+		test("a commit reload that fails during a restore never builds a stale session", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			using reloads = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						commit.catch(() => undefined);
+						hosts.held = true;
+						// The commit's static reload is the next models.yml stat.
+						reloads.mockImplementationOnce(() => {
+							throw new Error("fixture reload failure");
+						});
+					}
+					return removed;
+				});
+			const error = await startupError(commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)));
+			expect(error.message).toContain("could not be reloaded");
+			expect(error.message).not.toContain(tempDir);
+			expect(hosts.afterHold).toEqual([]);
+			// A later successful commit supersedes the failure.
+			await queueCommit({ "fixture-commit": NEW });
+			const { session } = await createAgentSession(
+				commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+			);
+			try {
+				expect(session.model?.baseUrl).toContain(NEW);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("a commit that writes an unparsable models.yml fails startup until a reload succeeds", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			const modelsPath = path.join(tempDir, "models.yml");
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						const written = Promise.withResolvers<void>();
+						commit = modelRegistry.refresh("offline", commitScope, written.promise);
+						fs.writeFileSync(modelsPath, "providers: [unclosed");
+						mtimeSeconds += 10;
+						fs.utimesSync(modelsPath, mtimeSeconds, mtimeSeconds);
+						written.resolve();
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const options = commitSessionOptions(commitSession(`fixture-commit/${commitModel}`));
+			const error = await startupError(options);
+			await commit;
+			expect(modelRegistry.getError()).toBeDefined();
+			expect(error.message).toContain("could not be reloaded");
+			expect(error.message).not.toContain(tempDir);
+			expect(hosts.afterHold).toEqual([]);
+			// A full reload that hits the same config error does not clear the failure.
+			await modelRegistry.refresh("offline");
+			expect((await startupError(options)).message).toContain("could not be reloaded");
+			writeProviders({ "fixture-commit": NEW });
+			await modelRegistry.refresh("offline");
+			const { session } = await createAgentSession(options);
+			try {
+				expect(session.model?.baseUrl).toContain(NEW);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("a corrupt preset registry does not fail a commit whose models.yml loads", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using _hosts = recordHosts();
+			const presets = path.join(tempDir, "model-presets");
+			fs.mkdirSync(presets, { recursive: true });
+			fs.writeFileSync(path.join(presets, "state.json"), "garbage-primary");
+			fs.writeFileSync(path.join(presets, "state.backup.json"), "garbage-backup");
+			const commit = queueCommit({ "fixture-commit": NEW });
+			await commit;
+			expect(modelRegistry.getError()?.id).toBe("model-preset-registry");
+			const { session } = await createAgentSession(
+				commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+			);
+			try {
+				expect(session.model?.baseUrl).toContain(NEW);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		for (const auth of [
+			{ pin: false, keyless: false },
+			{ pin: false, keyless: true },
+		])
+			test(`a commit pending at acquisition does not select its cached stale id (${auth.keyless ? "keyless" : "unpinned"})`, async () => {
+				await seedProviders({ "fixture-commit": OLD }, auth);
+				using hosts = recordHosts(host => (host === NEW ? ["other-model"] : [commitModel]));
+				// OLD's listing is cached; the commit's offline reload republishes it on NEW.
+				await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+				const written = Promise.withResolvers<void>();
+				const commit = modelRegistry.refresh("offline", commitScope, written.promise);
+				const reserve = modelRegistry.reserveSavedModelRestore.bind(modelRegistry);
+				using _reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore").mockImplementation(scope => {
+					const reservation = reserve(scope);
+					if (!hosts.held) {
+						writeProviders({ "fixture-commit": NEW });
+						written.resolve();
+						hosts.held = true;
+					}
+					return reservation;
+				});
+				const error = await startupError(commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)));
+				await commit;
+				expect(error.message).toContain(`Model fixture-commit/${commitModel} is no longer available`);
+				expect(hosts.seen[0]).toBe(OLD);
+				expect(hosts.afterHold).toEqual([NEW]);
+			});
+
+		test("an extension-time commit whose reload fails rejects startup without OLD discovery", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			using reloads = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			let commit: Promise<void> | undefined;
+			const error = await startupError({
+				...commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+				extensions: [
+					() => {
+						commit = queueCommit({ "fixture-commit": NEW });
+						commit.catch(() => undefined);
+						hosts.held = true;
+						// The commit's static reload is the next models.yml stat.
+						reloads.mockImplementationOnce(() => {
+							throw new Error("fixture reload failure");
+						});
+					},
+				],
+			});
+			expect(error.message).toContain("could not be reloaded");
+			expect(hosts.seen[0]).toBe(OLD);
+			expect(hosts.afterHold).toEqual([]);
+		});
+
+		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts(() => ["fallback-model"]);
+			let commit: Promise<void> | undefined;
+			const { session } = await createAgentSession({
+				...commitSessionOptions(
+					commitSession("fixture-commit/missing-model"),
+					Settings.isolated({ modelRoles: { default: "fixture-commit/fallback-model" } }),
+				),
+				extensions: [
+					() => {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					},
+				],
+			});
+			try {
+				expect(commit).toBeDefined();
+				expect(hosts.seen[0]).toBe(OLD);
+				expect(hosts.afterHold).not.toContain(OLD);
+				expect(session.model?.id).toBe("fallback-model");
+				expect(session.model?.baseUrl).toContain(NEW);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("a commit during selection that drops the model fails closed instead of switching provider", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts(host => (host === NEW ? [] : [commitModel]));
+			let commit: Promise<void> | undefined;
+			// Called under the reservation after cleanup and discovery, right before selection.
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				if (hosts.seen.length > 0 && !commit) {
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return profiles();
+			});
+			const error = await startupError(commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)));
+			expect(error.message).toContain(`Model fixture-commit/${commitModel} is no longer available`);
+			expect(commit).toBeDefined();
+			expect(hosts.afterHold).not.toContain(OLD);
+		});
+
+		for (const auth of [
+			{ pin: false, keyless: false },
+			{ pin: false, keyless: true },
+		])
+			test(`a cached id the committed endpoint dropped is not rebound (${auth.keyless ? "keyless" : "unpinned"})`, async () => {
+				await seedProviders({ "fixture-commit": OLD }, auth);
+				using hosts = recordHosts(host => (host === NEW ? ["other-model"] : [commitModel]));
+				let commit: Promise<void> | undefined;
+				const error = await startupError({
+					...commitSessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+					extensions: [
+						() => {
+							commit = queueCommit({ "fixture-commit": NEW });
+							hosts.held = true;
+						},
+					],
+				});
+				expect(error.message).toContain(`Model fixture-commit/${commitModel} is no longer available`);
+				expect(commit).toBeDefined();
+				expect(hosts.seen[0]).toBe(OLD);
+				expect(hosts.afterHold).toEqual([NEW]);
+			});
+
+		test("a startup failure with a queued commit propagates and lets the commit run", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using _hosts = recordHosts();
+			const reserve = modelRegistry.reserveSavedModelRestore.bind(modelRegistry);
+			let reserved = false;
+			using _reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore").mockImplementation(async scope => {
+				const release = await reserve(scope);
+				reserved = true;
+				return release;
+			});
+			let commit: Promise<void> | undefined;
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				if (!reserved) return profiles();
+				// Queued behind the holder: it can run only once the failed startup releases.
+				commit ??= queueCommit({ "fixture-commit": NEW });
+				throw new Error("fixture startup failure");
+			});
+			await expect(
+				createAgentSession(commitSessionOptions(commitSession(`fixture-commit/${commitModel}`))),
+			).rejects.toThrow("fixture startup failure");
+			await commit;
+			expect(modelRegistry.hasPendingSavedModelCommit()).toBe(false);
+			await modelRegistry.refreshProvider("fixture-commit", "online", "after-failure");
+			expect(modelRegistry.find("fixture-commit", commitModel)?.baseUrl).toContain(NEW);
+		});
+
+		test("dispose settles restore holders, pending commits and waiters without reloading", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			const release = await modelRegistry.reserveSavedModelRestore(commitScope);
+			const written = Promise.withResolvers<void>();
+			const commit = modelRegistry.refresh("offline", commitScope, written.promise);
+			const foreignRefresh = modelRegistry.refreshProvider("fixture-commit", "online", "foreign-scope");
+			const foreignReserve = modelRegistry.reserveSavedModelRestore("foreign-scope");
+			foreignReserve.catch(() => undefined);
+			using reloads = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			await modelRegistry.dispose();
+			await foreignRefresh;
+			await expect(foreignReserve).rejects.toThrow("disposed");
+			await expect(modelRegistry.reserveSavedModelRestore(commitScope)).rejects.toThrow("disposed");
+			written.resolve();
+			await commit;
+			release();
+			release();
+			expect(hosts.seen).toEqual([]);
+			expect(reloads).not.toHaveBeenCalled();
+		});
+
+		test("dispose settles a same-scope refresh queued behind a commit whose write never completes", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			const commit = modelRegistry.refresh("offline", commitScope, Promise.withResolvers<void>().promise);
+			const follower = modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			await modelRegistry.dispose();
+			await commit;
+			await follower;
+			expect(hosts.seen).toEqual([]);
+		});
+
+		test("without a restore, a refresh started right before a settings swap runs under the swapped settings", async () => {
+			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": NEW });
+			using hosts = recordHosts();
+			const refresh = modelRegistry.refresh("online");
+			modelRegistry.setScopedSettings(Settings.isolated({ disabledProviders: ["fixture-commit-a"] }));
+			await refresh;
+			expect(hosts.seen).not.toContain(OLD);
+			expect(hosts.seen).toContain(NEW);
+			expect(modelRegistry.find("fixture-commit-b", commitModel)).toBeDefined();
+		});
 	});
 });

@@ -143,14 +143,18 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `CLOUDGPU_API_KEY`              | CloudGPU auth                                    | Using the `cloudgpu` provider preset                           | Create at https://cloudgpu.app/api/console                                                          |
 | `CHEAPER_INFERENCE_API_KEY`     | Cheaper Inference auth                           | Using the `cheaper-inference` provider preset                  | Create at https://cheaperinference.com                                                              |
 | `STANDARDCOMPUTE_API_KEY`       | Standard Compute auth                            | Using the `standardcompute` provider preset                    | Create at https://standardcompute.com/dashboard                                                     |
-| `UBERLLM_API_KEY`               | UberLLM auth                                     | Using the `uberllm` provider preset                            | Create at https://uberllm.dev/signup                                                                |
+| `UBERLLM_API_KEY`               | MartLLM auth                                     | Using the `uberllm` provider preset                            | Create at https://martllm.com/signup                                                                |
 | `REQUESTY_API_KEY`              | Requesty auth                                    | Using the `requesty` provider preset                           | Create at https://app.requesty.ai/api-keys                                                          |
 | `WORLDROUTER_API_KEY` | WorldRouter auth | Using the `worldrouter` provider preset | Create at the [WorldRouter dashboard](https://www.worldrouter.ai/dashboard/api-keys) |
 | `LLMTR_API_KEY`                 | LLMTR auth                                       | Using the `llmtr` provider preset                              | Create at https://llmtr.com/dashboard/keys                                                          |
 | `TEAMOROUTER_API_KEY`           | TeamoRouter auth                                 | Using the `teamorouter` provider preset                        | Create at https://teamorouter.com/dashboard?tab=api-keys                                            |
 | `ATLARA_API_KEY`                | Atlara auth                                      | Using the `atlara` provider preset                             | Create at https://cloud.atlara.ai                                                                   |
+| `MORSE_API_KEY`                 | Morse auth                                       | Using the `morse` provider preset                              | Create at https://console.trymorse.ai                                                               |
+| `IMPACT_API_KEY`                | Impact Relay auth                                | Using the `impact-relay` provider preset                       | Create at https://impact-relay.com/api-keys                                                         |
 | `AIRUB_API_KEY`                 | airub auth                                       | Using the `airub` provider preset                              | Create at https://airub.ru/cabinet/keys                                                             |
 | `STRAITLY_API_KEY`              | Straitly auth                                    | Using the `straitly` provider preset                           | Create at https://straitly.ai/app/keys                                                              |
+| `HOPSCOTCH_API_KEY`             | Hopscotch auth                                   | Using the `hopscotch` provider preset                          | Create at https://hopscotchlabs.ai                                                                  |
+| `KUNAVO_API_KEY`                | Kunavo auth                                      | Using the `kunavo` provider preset                             | Create at https://kunavo.com/app/keys                                                               |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -492,6 +496,7 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `PARALLEL_API_KEY`                                  | Parallel search provider                                      |
 | `KEENABLE_API_KEY`                                  | Keenable search provider (optional; keyless without it)       |
 | `SPECSTREAM_API_KEY`                                | SpecStream search provider                                    |
+| `SOFYA_API_KEY`                                     | Sofya search provider                                         |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 
@@ -715,7 +720,7 @@ These are read as runtime signals; they are usually set by the terminal/OS rathe
 | `GJC_NOTIFY`              | `off` / `0` / `false` disables notification controls and completion notifications for this process. Neither `/notify on` nor explicit environment opt-in can override it. Global config is untouched and child processes inherit it. [SDK lifecycle sessions](./sdk.md#local-notify) still publish their identity header under either opt-out. Use it for non-interactive runs (`gjc -p --no-session`) that must remain silent. |
 | `GJC_TUI_WRITE_LOG`        | If set, logs TUI writes to file                                                       |
 | `GJC_HARDWARE_CURSOR`      | If `1`, enables hardware cursor mode                                                  |
-| `GJC_CLEAR_ON_SHRINK`      | If `1`, clears empty rows when content shrinks                                        |
+| `GJC_CLEAR_ON_SHRINK`      | If `1`, replays contracted frames to clear empty rows. This opt-in may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed; the default keeps the frontier and may leave spacer gaps. |
 | `GJC_DEBUG_REDRAW`         | If `1`, enables redraw debug logging                                                  |
 | `GJC_TUI_DEBUG`            | If `1`, enables deep TUI debug dump path                                              |
 | `GJC_FORCE_IMAGE_PROTOCOL` | Forces terminal image protocol detection (`kitty`, `iterm2`/`iterm`, `sixel`, `none`) |

@@ -3328,7 +3328,6 @@ describe("tmux owner isolation launch gate", () => {
 		spyOn(Bun, "spawnSync").mockImplementation(options => {
 			const command = "cmd" in options ? [...options.cmd] : [...options];
 			calls.push(command);
-			if (command[0]?.endsWith("tmux.exe")) return spawnResult(1, "", "no server running on /tmp/tmux");
 			if (command[0] === "systemd-run") return spawnResult(1, "", "scoped bootstrap intentionally stopped");
 			return spawnResult(1, "", "unexpected command");
 		});
@@ -3367,7 +3366,7 @@ describe("tmux owner isolation launch gate", () => {
 		try {
 			spyOn(Bun, "spawnSync").mockImplementation(options => {
 				const command = "cmd" in options ? [...options.cmd] : [...options];
-				return command[0] === "tmux"
+				return path.basename(command[0] ?? "") === "tmux" || command[0]?.endsWith("tmux.exe")
 					? spawnResult(1, "", "no server running")
 					: spawnResult(1, "", "scoped bootstrap intentionally stopped");
 			});

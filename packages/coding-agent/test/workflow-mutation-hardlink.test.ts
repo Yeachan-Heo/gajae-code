@@ -101,6 +101,34 @@ describe("planning hardlink target identity", () => {
 	}
 });
 
+describe("workspace symlink runtime-state guard", () => {
+	it("blocks file and directory symlink aliases into runtime .gjc state", async () => {
+		const { cwd } = await fixture();
+		const stateTarget = modeStatePath(cwd, sessionId, "ultragoal");
+		await Bun.write(stateTarget, JSON.stringify({ skill: "ultragoal", active: true }));
+		const before = await Bun.file(stateTarget).text();
+		const fileAlias = path.join(cwd, "state-alias.json");
+		const dirAlias = path.join(cwd, "state-dir-alias");
+		await fs.symlink(stateTarget, fileAlias);
+		await fs.symlink(path.dirname(stateTarget), dirAlias);
+		const dirTarget = path.join(dirAlias, "ultragoal.json");
+		for (const target of [fileAlias, dirTarget]) {
+			for (const [name, args] of [
+				["write", { path: target, content: "FORGED" }],
+				["edit", { path: target, edits: [] }],
+				["ast_edit", { paths: [target] }],
+			] as const) {
+				expect(
+					(await getWorkflowMutationDecision({ cwd, sessionId, tool: tool(name), args })).blocked,
+					`${name}:${target}`,
+				).toBe(true);
+			}
+			await expect(assertWorkflowMutationRawPathsAllowed({ cwd, sessionId, rawPaths: [target] })).rejects.toThrow();
+		}
+		expect(await Bun.file(stateTarget).text()).toBe(before);
+	});
+});
+
 describe("hardlink guard entry points", () => {
 	it("blocks neutral scratch aliases through each mutation tool and deferred raw paths", async () => {
 		const { cwd, scratch, product } = await fixture();

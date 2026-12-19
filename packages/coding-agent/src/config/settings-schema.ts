@@ -1399,7 +1399,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "appearance",
 			label: "Clear on Shrink",
-			description: "Clear empty rows when content shrinks (may cause flicker)",
+			description:
+				"Clear empty rows when content shrinks by replaying the frame; may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed (may cause flicker)",
 		},
 	},
 
@@ -2320,6 +2321,17 @@ export const SETTINGS_SCHEMA = {
 
 	"compaction.remoteEndpoint": { type: "string", default: undefined },
 
+	"compaction.remoteEndpointMaxTokens": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "context",
+			label: "Remote Compaction Output Cap",
+			description:
+				"Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+		},
+	},
+
 	// Below-threshold maintenance pruning (Finding 13). Internal/measurement-only:
 	// keep the runtime setting for targeted experiments, but do not expose it in
 	// settings UI. Live layofflabs/gpt-5.5 medium evidence on 2026-07-07 showed no
@@ -2971,7 +2983,7 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "editing",
 			label: "Eval: JavaScript backend",
-			description: "Allow the eval tool to dispatch to the in-process JavaScript runtime",
+			description: "Allow the eval tool to run JavaScript cells in the QuickJS sandbox",
 		},
 	},
 
@@ -3227,7 +3239,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "tools",
 			label: "GitHub view cache",
-			description: "Cache rendered issue/PR view output in ~/.gjc/cache/github-cache.db so repeated reads are free",
+			description:
+				"Cache rendered issue/PR view output in ~/.gjc/cache/github-cache-v5.db so repeated reads are free (GJC_GITHUB_CACHE_DB gets -v5 before its extension, or appended without one)",
 		},
 	},
 
@@ -4174,6 +4187,7 @@ export const SETTINGS_SCHEMA = {
 			"searxng",
 			"keenable",
 			"specstream",
+			"sofya",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4237,6 +4251,7 @@ export const SETTINGS_SCHEMA = {
 					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
 				},
 				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
+				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 			],
 		},
 	},
@@ -4806,6 +4821,7 @@ export interface CompactionSettings {
 	autoContinue: boolean;
 	remoteEnabled: boolean;
 	remoteEndpoint: string | undefined;
+	remoteEndpointMaxTokens: boolean;
 	maintenancePruningEnabled: boolean;
 	maintenancePruningMinSavingsTokens: number;
 	idleEnabled: boolean;

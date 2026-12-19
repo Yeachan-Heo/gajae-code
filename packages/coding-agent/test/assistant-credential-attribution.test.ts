@@ -8,6 +8,7 @@ import { Effort } from "@gajae-code/ai/model-thinking";
 import { getBundledModel } from "@gajae-code/ai/models";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai/types";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import * as oauth from "@gajae-code/ai/utils/oauth";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
@@ -225,6 +226,44 @@ describe("assistant message credential attribution through a real session", () =
 			(message): message is AssistantMessage => message.role === "assistant",
 		);
 		expect(live.at(-1)?.credentialId).toBe(rowIdForKey(authStorage, retriedKey));
+	});
+
+	it("refreshes the second rejected OAuth row through the production stream replacement wrapper", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		vi.spyOn(oauth, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
+			const credential = credentials[provider];
+			return credential ? { apiKey: credential.access, newCredentials: credential } : null;
+		});
+		const keys = registerProvider(key => (key === "fresh-access" ? "ok" : "auth"));
+		const { authStorage, sessionManager, session } = await setup([]);
+		authStorage.setUsageProbeMode("cache-only");
+		await authStorage.set(
+			PROVIDER,
+			["a", "b"].map(account => ({
+				type: "oauth" as const,
+				access: `access-${account}`,
+				refresh: `refresh-${account}`,
+				accountId: account,
+				expires: Date.now() + 3_600_000,
+			})),
+		);
+		const rows = authStorage.exportSnapshot().credentials;
+		const refresh = vi.spyOn(oauth, "refreshOAuthToken").mockResolvedValue({
+			access: "fresh-access",
+			refresh: "fresh-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		await session.prompt("hello");
+		await session.waitForIdle();
+		expect(keys).toHaveLength(3);
+		expect(new Set(keys.slice(0, 2))).toEqual(new Set(["access-a", "access-b"]));
+		expect(keys[2]).toBe("fresh-access");
+		expect(refresh).toHaveBeenCalledTimes(1);
+		expect(refresh.mock.calls[0]?.[1].refresh).toBe(keys[1]!.replace("access-", "refresh-"));
+		const replacementRow = rows.find(row => row.credential.type === "oauth" && row.credential.access === keys[1]);
+		const assistants = await persistedAssistants(sessionManager);
+		expect(assistants.at(-1)?.stopReason).toBe("stop");
+		expect(assistants.at(-1)?.credentialId).toBe(replacementRow?.id);
 	});
 
 	it("attributes an auth-retried turn to the replacement row, not the rejected one", async () => {

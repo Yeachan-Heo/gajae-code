@@ -1,5 +1,5 @@
-import { dlopen, FFIType } from "bun:ffi";
-import * as fs from "node:fs";
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import { readFileSync } from "node:fs";
 
 /**
  * This process's environment as it started, where Bun loaded no `.env` file into it: in a compiled
@@ -12,6 +12,19 @@ const startupEnv =
 		? { ...process.env }
 		: undefined;
 
+// Read the Linux snapshot synchronously: a top-level await here prevents the
+// compiled bun build from requiring this module.
+const linuxEntries =
+	process.platform === "linux"
+		? (() => {
+				try {
+					return readFileSync("/proc/self/environ", "utf8").split("\0");
+				} catch {
+					return undefined;
+				}
+			})()
+		: undefined;
+
 /**
  * The value of `name` in the environment this process was started with, also where Bun loaded
  * a `.env` file that sets the same name: Bun keeps those values, and assignments to `process.env`,
@@ -19,9 +32,8 @@ const startupEnv =
  */
 export function exportedEnvValue(name: string): string | undefined | null {
 	try {
-		if (process.platform === "linux") {
-			const entries = fs.readFileSync("/proc/self/environ", "utf8").split("\0");
-			return entries.find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
+		if (process.platform === "linux" && linuxEntries !== undefined) {
+			return linuxEntries.find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
 		}
 		if (process.platform === "darwin") {
 			const system = dlopen("/usr/lib/libSystem.B.dylib", {
@@ -33,6 +45,7 @@ export function exportedEnvValue(name: string): string | undefined | null {
 				system.close();
 			}
 		}
+		if (process.platform === "win32" && startupEnv === undefined) return windowsStartupEnvValue(name);
 	} catch {
 		// As on a system without either.
 	}
@@ -42,4 +55,68 @@ export function exportedEnvValue(name: string): string | undefined | null {
 	return Object.entries(startupEnv).find(
 		([entry]) => (process.platform === "win32" ? entry.toUpperCase() : entry) === key,
 	)?.[1];
+}
+
+/**
+ * Read a variable from the original OS environment block where the platform's
+ * runtime snapshots do not cover it. On Windows, Bun's dotenv autoload fills its
+ * JS environment map without calling `SetEnvironmentVariableW`, so kernel32 still
+ * answers the launching shell's value. Null when the lookup is unavailable.
+ */
+function windowsStartupEnvValue(name: string): string | undefined | null {
+	try {
+		const kernel32 = dlopen("kernel32.dll", {
+			GetEnvironmentVariableW: { args: ["ptr", "ptr", "u32"], returns: "u32" },
+			GetLastError: { args: [], returns: "u32" },
+			SetLastError: { args: ["u32"], returns: "void" },
+		});
+		try {
+			const key = new Uint16Array(name.length + 1);
+			for (let index = 0; index < name.length; index++) key[index] = name.charCodeAt(index);
+			kernel32.symbols.SetLastError(0);
+			let capacity = 256;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				const buffer = new Uint16Array(capacity);
+				const length = kernel32.symbols.GetEnvironmentVariableW(ptr(key), ptr(buffer), capacity);
+				if (length === 0) {
+					const error = kernel32.symbols.GetLastError();
+					if (error === 203) return undefined;
+					if (error === 122) {
+						capacity *= 2;
+						continue;
+					}
+					return error === 0 ? "" : null;
+				}
+				if (length >= capacity) {
+					capacity = length + 1;
+					continue;
+				}
+				return Buffer.from(buffer.buffer, 0, length * 2).toString("utf16le");
+			}
+			return null;
+		} finally {
+			kernel32.close();
+		}
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The launching environment's value for `name`, also where a test overrides
+ * `process.platform` to exercise another platform's behavior. Unlike
+ * `exportedEnvValue`, this keeps looking at the snapshot captured by the real
+ * host platform and reads the original Windows environment block. Null when no
+ * source can tell.
+ */
+export function startupEnvValue(name: string): string | undefined | null {
+	if (linuxEntries !== undefined) {
+		return linuxEntries.find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
+	}
+	if (startupEnv !== undefined) {
+		const key = name.toUpperCase();
+		return Object.entries(startupEnv).find(([entry]) => entry.toUpperCase() === key)?.[1];
+	}
+	if (process.platform === "win32") return windowsStartupEnvValue(name);
+	return null;
 }

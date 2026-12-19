@@ -97,7 +97,9 @@ GJC adds four extension requests:
 | `_gjc/sdk/control` | `sessionId`, `operation`, `input` | Runs a control operation on one session. |
 | `_gjc/sdk/query` | `sessionId`, `query`, `input`, `cursor` | Runs a query on one session. |
 
-An extension request that fails still gets a JSON-RPC result:
+`session/set_model` is a standard ACP request: when it fails, GJC returns a JSON-RPC error
+(for example invalid input as `-32602`) rather than a result envelope. The `_gjc/sdk/*`
+extension requests keep the result envelope on failure:
 `{ "ok": false, "error": { "code", "message" } }`. See
 [SDK machine interfaces](./sdk.md) for the operations.
 

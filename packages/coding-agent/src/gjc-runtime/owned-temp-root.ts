@@ -6,6 +6,7 @@ export const OWNED_TEMP_ROOT_PREFIXES = {
 	shell_snapshots: "gjc-shell-snapshots-",
 	sdk_snapshots: "gjc-sdk-snapshots-",
 	python_runners: "gjc-python-runner-",
+	legacy_pi_mirrors: "gjc-legacy-pi-mirror-",
 } as const;
 
 export type OwnedTempRootKind = keyof typeof OWNED_TEMP_ROOT_PREFIXES;

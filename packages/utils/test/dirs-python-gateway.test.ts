@@ -6,6 +6,7 @@ import { safeRm } from "../../../scripts/safe-cleanup";
 import {
 	getAgentDir,
 	getConfigDirName,
+	getLocalRootsDir,
 	getLogsDir,
 	getPluginsDir,
 	getPuppeteerDir,
@@ -75,6 +76,7 @@ describe("python gateway directory", () => {
 		setAgentDir(defaultAgentDir);
 
 		expect(getPythonGatewayDir()).toBe(path.join(process.env.XDG_STATE_HOME, "gjc", "python-gateway"));
+		expect(getLocalRootsDir()).toBe(path.join(process.env.XDG_STATE_HOME, "gjc", "local"));
 	});
 
 	it("keeps custom agent profiles isolated from XDG shared state", async () => {
@@ -87,6 +89,7 @@ describe("python gateway directory", () => {
 		setAgentDir(customAgentDir);
 
 		expect(getPythonGatewayDir()).toBe(path.join(customAgentDir, "python-gateway"));
+		expect(getLocalRootsDir()).toBe(path.join(customAgentDir, "local"));
 	});
 
 	it("refreshes every category path after a post-import config override", async () => {

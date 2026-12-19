@@ -281,6 +281,44 @@ describe("deep-interview ouroboros ooo-interview parity port", () => {
 	});
 });
 
+describe("deep-interview nonempty Other contract (#8101)", () => {
+	it("explains non-answers, applies corrections, and progresses substantive answers without changing clarification handling", () => {
+		const steps = extractSection(skill, "Steps");
+		const askStep = steps.slice(steps.indexOf("### Step 2b: Ask the Question"), steps.indexOf("### Step 2b′:"));
+		expect(askStep).toContain("Classify the meaning of free text");
+		expect(askStep).toMatch(
+			/Question or objection[\s\S]*explain it briefly in visible prose[\s\S]*rephrase the same pending decision/,
+		);
+		expect(askStep).toContain(
+			"Do not auto-answer, refine, score, report progress, or advance the interview for this non-answer",
+		);
+		expect(askStep).toContain("any runtime-recorded answered shell remains unscored");
+		expect(askStep).toContain("apply the actual correction");
+		expect(askStep).toContain("do not ask the user to repeat correction text already supplied");
+		expect(askStep).toMatch(
+			/Substantive interview answer[\s\S]*Refine when required, then score and continue normally/,
+		);
+		expect(askStep).toContain("exact original question, options, and `deepInterview.*` metadata");
+		expect(askStep).toContain("it must not be recorded as a round answer");
+		expect(askStep).toContain("preserve empty/cancelled input handling");
+		expect(askStep).toContain("do not invent an answer, correction, or confirmation from empty input");
+	});
+
+	it("requires listed gate confirmation even for typed assent and handles Refine corrections without repetition", () => {
+		const steps = extractSection(skill, "Steps");
+		const topology = steps.slice(steps.indexOf("## Round 0:"), steps.indexOf("### Step 2a:"));
+		expect(topology).toContain("For Round 0 and intent-review gates");
+		expect(topology).toContain("Explain that only selecting a listed confirmation option can confirm the gate");
+		expect(topology).toContain("typed assent such as `yes` through Other does not confirm it");
+		expect(topology).toContain("Round 0 requires a listed `confirmation_options` selection");
+		expect(topology).toContain("intent review requires a listed `approval_options` selection");
+		const refine = steps.slice(steps.indexOf("### Step 2b″:"), steps.indexOf("### Step 2c:"));
+		expect(refine).toContain("For nonempty Other input, apply Step 2b first");
+		expect(refine).toContain("fold supplied corrections into the structured interpretation before re-confirming");
+		expect(refine).toContain("selects an adjustment option without supplying the missing text");
+	});
+});
+
 describe("deep-interview invocation arguments contract", () => {
 	it("refers to the loader-appended user request without an unresolved placeholder", () => {
 		expect(skill).toContain("the appended `User:` request");

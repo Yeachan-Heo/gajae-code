@@ -37,6 +37,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal session-identity listener fan-out for in-process session surfaces; not a user-facing SDK control seam",
 	"agent_session:subscribeSessionIdentityChanges":
 		"internal session-identity subscription used by in-process adapters to follow session replacement; not a user-facing SDK control seam",
+	"agent_session:onQueuedAwaitedResult":
+		"internal in-process notification that an awaited job result entered the yield queue, so embedded hosts can republish queuedAwaitedResultGeneration; not a user-facing SDK control seam",
 	"agent_session:subscribeCommittedSessionSwitch":
 		"internal committed-switch subscription used by the interactive mode to reconcile plan and goal controllers; not a user-facing SDK control seam",
 	"agent_session:clearPlanModeBinding":
@@ -194,10 +196,14 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"test-only SDK terminal-event handler completion barrier, not a user-facing SDK control seam",
 	"agent_session:setCancelAndSubmitAbortOutcomeProviderForTests":
 		"test-only cancellation seam, not a user-facing SDK control seam",
+	"agent_session:discardQueuedAwaitedResult":
+		"in-process companion to onQueuedAwaitedResult; requires an owner-local token, not a remote abort operation",
 	"agent_session:awaitDisposeCompletion": "in-process teardown join, not a user-facing SDK control seam",
 	"agent_session:canReleaseDependenciesAfterDisposeFailure":
 		"in-process dependency ownership check requiring the exact disposal error, not a serializable SDK operation",
 	"agent_session:setDisposeTimeoutForTests": "test-only disposal timeout seam, not a user-facing SDK control seam",
+	"agent_session:getSdkCommandContextForTests":
+		"test-only SDK command context accessor for testing SDK extension behavior, not a user-facing SDK control seam",
 	"agent_session:trackPostPromptTaskForTests": "test-only post-prompt task seam, not a user-facing SDK control seam",
 	"agent_session:requestWorkerIntegrationForTests":
 		"test-only worker integration seam, not a user-facing SDK control seam",
@@ -364,6 +370,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal side-chat snapshot lifetime cleanup, not a user-facing SDK control seam",
 	"agent_session:observeMainProviderStream":
 		"internal main provider dispatch observation hook, not a user-facing SDK control seam",
+	"agent_session:resolveRequestOAuthCredential":
+		"internal OAuth dispatch provenance capture, not a user-facing SDK control seam",
 	"agent_session:recordBashResult": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:executePython": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:assertEvalExecutionAllowed": "internal accessor/plumbing, not a user-facing control seam",

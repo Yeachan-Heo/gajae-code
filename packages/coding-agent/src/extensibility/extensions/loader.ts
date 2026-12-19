@@ -18,7 +18,12 @@ import { execCommand } from "../../exec/exec";
 import type { QueuedRunStartFailure } from "../../session/agent-session";
 import type { CustomMessage } from "../../session/messages";
 import { EventBus } from "../../utils/event-bus";
-import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
+import {
+	createLegacyPiModuleLifecycle,
+	installLegacyPiSpecifierShim,
+	type LegacyPiModuleLifecycle,
+	loadLegacyPiModule,
+} from "../plugins/legacy-pi-compat";
 import { getAllPluginExtensionPaths } from "../plugins/loader";
 import * as TypeBox from "../typebox";
 import { resolvePath } from "../utils";
@@ -514,11 +519,15 @@ async function loadExtension(
 	cwd: string,
 	eventBus: EventBus,
 	runtime: IExtensionRuntime,
+	lifecycle?: LegacyPiModuleLifecycle,
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	let activation: ExtensionActivationScope | undefined;
 	try {
 		const resolvedPath = resolvePath(extensionPath, cwd);
-		const module = (await loadLegacyPiModule(resolvedPath)) as LoadedExtensionModule;
+		const module = (await loadLegacyPiModule(
+			resolvedPath,
+			lifecycle ? { lifecycle } : undefined,
+		)) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 
 		if (typeof factory !== "function") {
@@ -586,24 +595,41 @@ export async function loadExtensions(paths: string[], cwd: string, eventBus?: Ev
 	const errors: Array<{ path: string; error: string }> = [];
 	const resolvedEventBus = eventBus ?? new EventBus();
 	const runtime = new ExtensionRuntime();
+	const lifecycles: LegacyPiModuleLifecycle[] = [];
 
-	for (const extPath of paths) {
-		const { extension, error } = await loadExtension(extPath, cwd, resolvedEventBus, runtime);
+	try {
+		for (const extPath of paths) {
+			const lifecycle = createLegacyPiModuleLifecycle();
+			const { extension, error } = await loadExtension(extPath, cwd, resolvedEventBus, runtime, lifecycle);
 
-		if (error) {
-			errors.push({ path: safeErrorDescription(extPath), error });
-			continue;
+			if (error) {
+				await lifecycle.release();
+				errors.push({ path: safeErrorDescription(extPath), error });
+				continue;
+			}
+
+			if (extension) {
+				lifecycles.push(lifecycle);
+				extensions.push(extension);
+			} else {
+				await lifecycle.release();
+			}
 		}
-
-		if (extension) {
-			extensions.push(extension);
-		}
+	} catch (error) {
+		await Promise.allSettled(lifecycles.map(lifecycle => lifecycle.release()));
+		throw error;
 	}
 
+	let released = false;
 	return {
 		extensions,
 		errors,
 		runtime,
+		release: async () => {
+			if (released) return;
+			released = true;
+			await Promise.allSettled(lifecycles.map(lifecycle => lifecycle.release()));
+		},
 	};
 }
 
