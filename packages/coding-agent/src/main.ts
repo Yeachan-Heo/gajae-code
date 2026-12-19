@@ -119,6 +119,7 @@ import { setPrimaryControlSurface } from "./session/primary-control-surface";
 import {
 	isConfinementSupported,
 	printableRecordedPath,
+	recordsConfinedRoot,
 	sessionMatchesConfinement,
 } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
@@ -1130,11 +1131,6 @@ function confinedForkRootRefusal(
 	return sourceScope.cwd === undefined
 		? confinedUnknownRootRefusal(launchRoot)
 		: confinedRootMismatch(sourceScope.cwd, launchRoot);
-}
-
-/** True when a confined picker listing belongs to the launch root. */
-function sessionMatchesConfinedRoot(session: SessionInfo, launchRoot: string): boolean {
-	return session.cwd.length > 0 && resolveEquivalentPath(session.cwd) === resolveEquivalentPath(launchRoot);
 }
 
 export const CONFINE_WORKTREE_ERROR =
@@ -2732,7 +2728,7 @@ export async function runRootCommand(
 		).filter(
 			session =>
 				sessionMatchesConfinement(session, confinedLaunch) &&
-				(!confinedLaunch || sessionMatchesConfinedRoot(session, resumeCwd)),
+				(!confinedLaunch || recordsConfinedRoot(session, resumeCwd)),
 		);
 		if (sessions.length === 0) {
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);

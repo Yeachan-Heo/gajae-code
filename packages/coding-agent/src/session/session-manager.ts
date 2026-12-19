@@ -328,6 +328,7 @@ import {
 	isConfinedScope,
 	parseFilesystemScope,
 	printableRecordedPath,
+	recordsConfinedRoot,
 	sessionMatchesConfinement,
 } from "./session-confinement";
 import { type SessionManagerReadAccess, sessionManagerReadCapability } from "./session-manager-internal";
@@ -8368,10 +8369,7 @@ export function pickResumableSession(
 	const eligible = sessions.filter(session => sessionMatchesConfinement(session, confined));
 	const prefixEligible =
 		confined && confinedRoot !== undefined
-			? eligible.filter(
-					session =>
-						session.cwd.length > 0 && resolveEquivalentPath(session.cwd) === resolveEquivalentPath(confinedRoot),
-				)
+			? eligible.filter(session => recordsConfinedRoot(session, confinedRoot))
 			: eligible;
 	return (
 		eligible.find(session => session.id === sessionArg) ??
@@ -25239,12 +25237,7 @@ export class SessionManager {
 			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: dir });
 			if (refusal) throw new Error(refusal);
 			const [listed] = await readSessionMetadata([sourcePath], storage).catch(() => []);
-			if (
-				!listed ||
-				!sessionMatchesConfinement(listed, true) ||
-				listed.cwd.length === 0 ||
-				resolveEquivalentPath(listed.cwd) !== resolveEquivalentPath(cwd)
-			) {
+			if (!listed || !sessionMatchesConfinement(listed, true) || !recordsConfinedRoot(listed, cwd)) {
 				throw new Error(
 					`Cannot fork a confined session into ${cwd}: the source is not confined to that root or does not record it.`,
 				);
@@ -28031,12 +28024,7 @@ export class SessionManager {
 			// transcript is reached. The post-open checks in openCandidate stay authoritative.
 			const [listed] = await readSessionMetadata([selectedPath], storage).catch(() => []);
 			if (listed && !sessionMatchesConfinement(listed, confined)) return undefined;
-			if (
-				listed &&
-				confined &&
-				(listed.cwd.length === 0 || resolveEquivalentPath(listed.cwd) !== resolveEquivalentPath(cwd))
-			)
-				return undefined;
+			if (listed && confined && !recordsConfinedRoot(listed, cwd)) return undefined;
 			const targetDestination = destinationForManagedCandidate(candidateCwd);
 			const scopePolicy = await scopePolicyForCandidate(candidateCwd);
 			try {

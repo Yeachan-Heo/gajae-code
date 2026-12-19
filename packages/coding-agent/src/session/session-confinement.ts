@@ -5,6 +5,7 @@
  * header. Every reader of that field goes through these helpers, so the
  * persisted spelling is decided in one place.
  */
+import { resolveEquivalentPath } from "@gajae-code/utils";
 
 /** The only persisted scope value; an ordinary session omits the field. */
 export type FilesystemScope = "cwd";
@@ -53,4 +54,16 @@ export function sessionMatchesConfinement(session: ScopeCarrier, confined: boole
  */
 export function printableRecordedPath(value: string): string {
 	return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, char => `\\u{${char.codePointAt(0)!.toString(16)}}`);
+}
+
+/**
+ * True when a confined listing or header records `root` as the directory it is confined to.
+ * An unknown cwd (empty, or not read in full) records no root and matches none.
+ */
+export function recordsConfinedRoot(session: { readonly cwd: string | undefined }, root: string): boolean {
+	return (
+		session.cwd !== undefined &&
+		session.cwd.length > 0 &&
+		resolveEquivalentPath(session.cwd) === resolveEquivalentPath(root)
+	);
 }
