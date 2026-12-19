@@ -1797,6 +1797,7 @@ export class AuthStorage {
 	#persistedCredentialsRequired = false;
 	#persistedCredentialProvider: string | undefined;
 	#inheritedRuntimeAuthProviders = new Set<string>();
+	#inheritedRuntimeApiKeyProviders = new Set<string>();
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
 	#configOverrideRegistrations: Map<string, Map<object, ConfigApiKeyRegistration>> = new Map();
@@ -2740,14 +2741,20 @@ export class AuthStorage {
 	}
 
 	/** Permit credentials explicitly installed by a sealed inherited-context handoff. */
-	allowInheritedRuntimeAuth(provider: string): void {
-		this.#inheritedRuntimeAuthProviders.add(resolveOAuthStorageProvider(provider));
+	allowInheritedRuntimeAuth(
+		provider: string,
+		kind: "api_key" | "credential_selector" | "preferred_credential_selector",
+	): void {
+		const canonical = resolveOAuthStorageProvider(provider);
+		this.#inheritedRuntimeAuthProviders.add(canonical);
+		if (kind === "api_key") this.#inheritedRuntimeApiKeyProviders.add(canonical);
 	}
 
 	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
 		provider = resolveOAuthStorageProvider(provider);
 		const inheritedRuntimeAllowed = this.#inheritedRuntimeAuthProviders.has(provider);
 		const runtimeKey = this.hasRuntimeApiKey(provider);
+		const inheritedRuntimeApiKey = runtimeKey && this.#inheritedRuntimeApiKeyProviders.has(provider);
 		const effectiveSelector = this.hasEffectiveCredentialSelector(provider, sessionId);
 		const preferredSelector = this.hasRuntimePreferredCredentialSelector(provider);
 		const credentials = this.#getCredentialsForProvider(provider);
@@ -2756,7 +2763,8 @@ export class AuthStorage {
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
 			(!inheritedRuntimeAllowed && hasRuntimeAuthority) ||
 			this.#hasConfigOverride(provider, owner) ||
-			credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key)) ||
+			(!inheritedRuntimeApiKey &&
+				credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key))) ||
 			(!inheritedRuntimeAllowed && credentials.length === 0) ||
 			(inheritedRuntimeAllowed && !hasRuntimeAuthority && credentials.length === 0)
 		)

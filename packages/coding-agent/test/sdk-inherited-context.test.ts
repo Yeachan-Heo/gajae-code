@@ -569,10 +569,11 @@ describe("private inherited context", () => {
 			expect(child.install(inheritedContextFrame(key, binding, runtimeContext))).toBe(true);
 			expect(await installed.promise).toEqual(handoff);
 
+			await childAuth.set("openai", { type: "api_key", key: "!printf command-backed-secret" });
 			childAuth.requirePersistedCredentials("openai");
 			childAuth.setRuntimeApiKey("openai", "runtime-secret-do-not-echo");
 			await expect(childAuth.getApiKey("openai")).rejects.toThrow("persisted auth login");
-			childAuth.allowInheritedRuntimeAuth("openai");
+			childAuth.allowInheritedRuntimeAuth("openai", "api_key");
 			expect(await childAuth.getApiKey("openai")).toBe("runtime-secret-do-not-echo");
 			await expect(childAuth.peekApiKey("openai")).resolves.toBe("runtime-secret-do-not-echo");
 		} finally {

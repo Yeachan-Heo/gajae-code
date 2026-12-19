@@ -186,8 +186,10 @@ Runtime API keys, credential selectors and preferred selectors are exported from
 the parent's auth storage into an AES-256-GCM sealed field in the signed inherited
 context (never request argv, environment, transcript, or logs); the child decrypts
 and applies them only after exact frame installation, and cannot borrow Broker-era
-ambient or runtime keys. Command-backed keys and injected auth still fail closed
-with an actionable refusal. Client-backed permission/fs/terminal capabilities are
+ambient or runtime keys. Command-backed stored API-key rows and injected auth
+still fail closed with an actionable refusal; a command-backed row is admitted
+only when a sealed inherited runtime API key takes precedence and is installed
+for that provider. Client-backed permission/fs/terminal capabilities are
 reported as `clientOnlyCapabilities` in the inherited context instead of being
 silently delegated to the child or bypassing the parent's permission mode. The
 inherited tool allowlist is immutable at execution, including nested tool
@@ -240,8 +242,10 @@ their existing lifecycle semantics are unchanged. This Broker-only operation
 adds no native host frame or public schema version.
 
 `RouterSubsessionParentAuthority` now supplies the concrete child capability to
-the service. Eligible top-level interactive CLI sessions with an SDK host and
-owned async job manager bind one internal service to the current session. Its
+the service. Eligible top-level interactive CLI, print/noninteractive and hosted
+ACP sessions, plus eligible hosted children while `subsession` remains in their
+inherited allowlist, bind one internal service to the current session when they
+have an SDK host and owned async job manager. Its
 observer Router starts lazily, admitting only child IDs confirmed on the same
 persistent parent connection. Internal `subsession.child`
 returns the owning connection's complete host pin; the Router matches generation,
@@ -276,13 +280,19 @@ and discoverability. Saved parents need no additional consent. CLI parsing accep
 the invocation-only `--allow-persisted-children` switch, but it is intentionally
 hidden from help/catalogs until hosted children are usable. Environment,
 settings and spawn payloads cannot grant consent. Consent does not bypass Broker
-ownership, policy, context or capacity checks. Print/ACP consent remains deferred.
+ownership, policy, context or capacity checks. Print keeps its explicit consent
+gate for an unsaved `--no-session` parent; interactive CLI, print/noninteractive
+and hosted ACP parents use exact runtime bootstrap provenance.
 
-The discoverable `subsession` tool is limited to eligible interactive CLI
-parents using the SDK WebSocket host, persisted credentials and the CLI's own
-store and identity-registration extension. No service is offered through the
-notification adapter, to nested sessions, or outside the parent's tool selection.
-The grant rechecks live credentials and policy at spawn. Before discovery, the
+The discoverable `subsession` tool is limited to eligible interactive CLI,
+print/noninteractive and hosted ACP parents using the SDK WebSocket host and
+trusted credential-store provenance, with persisted authentication or a sealed
+inherited runtime handoff. Hosted children may also delegate while `subsession`
+remains in their inherited allowlist and their children stay within the root
+depth budget; each descendant grant is intersected with the child's installed
+inherited `tools`, so a nested child cannot widen tools its parent denied. No
+service is offered through the notification adapter or outside the parent's
+tool selection. The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch
 binding. A parent started with `--no-mcp` therefore keeps automatic MCP discovery
@@ -290,8 +300,10 @@ off in the child. The signed context also binds each active MCP tool name to its
 server implementation identity (canonical transport config plus endpoint or
 command identity); the child refuses to dispatch any MCP tool whose live
 connection does not match the parent-authorized identity. Hosted children cannot
-delegate through `subsession` or `task`. Runtime keys, credential selectors, custom tool
-registrations and unsupported authority overrides are not transferable.
+delegate through `task`. Runtime API keys, credential selectors and preferred
+selectors are transferred only through the sealed inherited-context handoff;
+custom tool registrations, client-only capabilities and unsupported authority
+overrides are not transferable.
 
 `spawn` takes a prompt and optional label. Keep the returned `handle` and
 `initialTurn` together. `prompt` returns a new turn; `steer` targets an exact
