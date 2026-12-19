@@ -986,21 +986,41 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				Array<{ event: BlockEvent; block: AssistantMessage["content"][number] }>
 			>();
 			const deferredBlocks = new Set<AssistantMessage["content"][number]>();
+			const publishedLiveToolBlocks = new Set<ToolCall>();
 			let sawPotentiallyRepairableToolCall = false;
 			let dsmlReconciliationActive = false;
+			// Tool-call events created in one chunk are held until the chunk is
+			// fully processed so a pseudo-call later in the same chunk can still
+			// defer the earlier real call before any live event escapes.
+			let bufferedChunkToolEvents:
+				| Array<{ block: AssistantMessage["content"][number]; event: BlockEvent }>
+				| undefined;
+			const recordDeferredBlockEvent = (block: AssistantMessage["content"][number], event: BlockEvent): void => {
+				let events = deferredBlockEvents.get(block);
+				if (!events) {
+					events = [];
+					deferredBlockEvents.set(block, events);
+				}
+				events.push({ event, block });
+			};
 			const deferBlockEvents = (block: AssistantMessage["content"][number] | undefined): void => {
 				if (block) deferredBlocks.add(block);
 			};
 			const publishBlockEvent = (event: BlockEvent): void => {
 				const block = output.content[event.contentIndex];
 				if (block && deferredBlocks.has(block)) {
-					let events = deferredBlockEvents.get(block);
-					if (!events) {
-						events = [];
-						deferredBlockEvents.set(block, events);
-					}
-					events.push({ event, block });
-				} else stream.push(event);
+					recordDeferredBlockEvent(block, event);
+				} else if (
+					block &&
+					block.type === "toolCall" &&
+					bufferedChunkToolEvents &&
+					!publishedLiveToolBlocks.has(block)
+				) {
+					bufferedChunkToolEvents.push({ block, event });
+				} else {
+					stream.push(event);
+					if (block?.type === "toolCall") publishedLiveToolBlocks.add(block);
+				}
 			};
 			const finishCurrentBlock = (block: AssistantMessage["content"][number] | undefined): void => {
 				if (!block) return;
@@ -1537,6 +1557,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 							if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
 								// Reset Gemini header runaway detector when transitioning to tool calls.
 								geminiHeaderRunDetector?.reset();
+								bufferedChunkToolEvents = [];
 								for (const toolCall of choice.delta.tool_calls) {
 									const toolIndex = typeof toolCall.index === "number" ? toolCall.index : undefined;
 									const toolId =
@@ -1618,6 +1639,21 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 										delta,
 										partial: output,
 									});
+								}
+								const pendingChunkToolEvents = bufferedChunkToolEvents;
+								bufferedChunkToolEvents = undefined;
+								if (pendingChunkToolEvents) {
+									for (const { block, event } of pendingChunkToolEvents) {
+										if (deferredBlocks.has(block)) {
+											recordDeferredBlockEvent(block, event);
+										} else if (sawPotentiallyRepairableToolCall) {
+											deferBlockEvents(block);
+											recordDeferredBlockEvent(block, event);
+										} else {
+											stream.push(event);
+											if (block.type === "toolCall") publishedLiveToolBlocks.add(block);
+										}
+									}
 								}
 							}
 
@@ -1745,12 +1781,27 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (partial !== undefined) captureUnicodeEscapeEvidence(block, partial);
 			}
 
+			// Recovered and repaired calls obey both the caller's logical tool choice
+			// and the choice actually sent. Hosts that cannot express tool_choice omit
+			// the wire field, so the logical request must still gate content-recovered
+			// calls. `none` on either side admits nothing; a named choice on either side
+			// admits only it.
+			const wireChoice = extractToolChoiceLevel(effectiveToolChoice);
+			const logicalChoice = requestedToolChoiceLevel(options?.toolChoice);
+			const allowedNames = [wireChoice.targetToolName, logicalChoice.targetToolName].filter(
+				(name): name is string => name !== undefined,
+			);
+			const rejectAll = wireChoice.requestLevel === "none" || logicalChoice.requestedLevel === "none";
 			const repairTools = (context.tools ?? []).filter(tool => {
 				if (submittedToolNames.size === 0) return false;
-				return (
+				const submitted =
 					submittedToolNames.has(tool.name) ||
-					(tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName))
-				);
+					(tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName));
+				if (!submitted || rejectAll) return false;
+				if (allowedNames.length > 0) {
+					return allowedNames.every(name => name === tool.name || name === tool.customWireName);
+				}
+				return true;
 			});
 			const repairOfferedNames = offeredToolIdentityNames(repairTools);
 			// DeepSeek can emit `_i` as a standalone tool call (or split a real
@@ -1758,6 +1809,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			// reconciliation can treat it as a real tool.
 			repairAssistantMessageIntentPseudoToolCalls(output, repairTools, {
 				offeredNames: repairOfferedNames,
+				isCallMutable: call => !publishedLiveToolBlocks.has(call as ToolCall),
 			});
 
 			if (dsmlHealer) {
@@ -1765,12 +1817,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				// actually sent. Hosts that cannot express tool_choice omit the wire field,
 				// so the logical request must still gate content-recovered calls. `none` on
 				// either side admits nothing; a named choice on either side admits only it.
-				const wireChoice = extractToolChoiceLevel(effectiveToolChoice);
-				const logicalChoice = requestedToolChoiceLevel(options?.toolChoice);
-				const allowedNames = [wireChoice.targetToolName, logicalChoice.targetToolName].filter(
-					(name): name is string => name !== undefined,
-				);
-				const rejectAll = wireChoice.requestLevel === "none" || logicalChoice.requestedLevel === "none";
+				// (choice values are computed once above so native repair and DSML agree.)
 				// Recovered calls never bypass the request's tool contract: a name the
 				// request did not offer (or any name when no tools were offered) is dropped.
 				const offeredToolNames = new Set((context.tools ?? []).map(tool => tool.name));
@@ -1882,14 +1929,29 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			finishCurrentBlock(currentBlock);
 			if (deferredBlockEvents.size > 0) {
 				const finalIndices = new Map(output.content.map((block, index) => [block, index] as const));
-				const orderedEvents = [...deferredBlockEvents.values()]
-					.flat()
-					.flatMap(({ event, block }) => {
+				const orderedBlocks = [...deferredBlockEvents.entries()]
+					.flatMap(([block, events]) => {
 						const contentIndex = finalIndices.get(block);
-						return contentIndex === undefined ? [] : [{ ...event, contentIndex }];
+						return contentIndex === undefined ? [] : [{ block, contentIndex, events }];
 					})
 					.sort((a, b) => a.contentIndex - b.contentIndex);
-				for (const event of orderedEvents) stream.push(event);
+				for (const { block, contentIndex, events } of orderedBlocks) {
+					if (block.type === "toolCall") {
+						// Deferred tool calls were finalized and possibly repaired after
+						// their live deltas were withheld. Emit arguments from the
+						// canonical call so Chat/Responses streaming matches terminal output.
+						stream.push({ type: "toolcall_start", contentIndex, partial: output });
+						stream.push({
+							type: "toolcall_delta",
+							contentIndex,
+							delta: JSON.stringify(block.arguments ?? {}),
+							partial: output,
+						});
+						stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+					} else {
+						for (const { event } of events) stream.push({ ...event, contentIndex });
+					}
+				}
 			}
 
 			// A repetition abort usually surfaces as a throw from the stream

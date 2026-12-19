@@ -11,6 +11,9 @@ type EchoTool = AgentTool<EchoSchema, { value: string }>;
 type InputSchema = z.ZodObject<{ input: z.ZodString }>;
 type InputTool = AgentTool<InputSchema, { input: string }>;
 
+type TokenSchema = z.ZodObject<{ token: z.ZodString }>;
+type TokenTool = AgentTool<TokenSchema, { token: string }>;
+
 function makeEchoTool(executions: string[]): EchoTool {
 	return {
 		name: "echo",
@@ -37,6 +40,19 @@ function makeLabelledEchoTool(name: string, executions: string[]): EchoTool {
 	};
 }
 
+function makeTokenTool(name: string, executions: string[]): TokenTool {
+	return {
+		name,
+		label: name,
+		description: `Run ${name}`,
+		parameters: z.object({ token: z.string() }),
+		async execute(_toolCallId, params) {
+			executions.push(`${name}:${params.token}`);
+			return { content: [{ type: "text", text: params.token }], details: { token: params.token } };
+		},
+	};
+}
+
 function makeInputTool(name: string, executions: string[]): InputTool {
 	return {
 		name,
@@ -56,10 +72,15 @@ async function collectToolResults(
 		intentTracing?: boolean;
 		toolChoice?: AgentLoopConfig["toolChoice"];
 		getToolChoice?: AgentLoopConfig["getToolChoice"];
+		tools?: AgentContext["tools"];
 	} = {},
 ): Promise<{ results: Array<{ isError?: boolean; text: string }>; executions: string[] }> {
 	const executions: string[] = [];
-	const context: AgentContext = { systemPrompt: [""], messages: [], tools: [makeEchoTool(executions)] };
+	const context: AgentContext = {
+		systemPrompt: [""],
+		messages: [],
+		tools: options.tools ?? [makeEchoTool(executions)],
+	};
 	const mock = createMockModel({ responses: responses as never });
 	const config: AgentLoopConfig = {
 		model: mock,
@@ -277,5 +298,77 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 
 		expect(executions).toHaveLength(1);
 		expect(executions[0].startsWith("edit:")).toBe(true);
+	});
+
+	it("does not infer a tool withheld from the final submitted payload by onPayload", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					await options?.onPayload?.(
+						{ tools: [{ type: "function", function: { name: "echo" } }] },
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [
+							{
+								type: "toolCall",
+								id: "tc-withheld",
+								name: "_i",
+								arguments: { _i: "Run alpha", token: "secret" },
+							},
+						],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock,
+			convertToLlm: identityConverter,
+			onPayload: payload => payload,
+		};
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop([createUserMessage("do the thing")], context, config, undefined, mock.stream);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+	});
+
+	it("rejects a returned tool call that does not match a named toolChoice", async () => {
+		const executions: string[] = [];
+		const { results, executions: ran } = await collectToolResults(
+			[
+				{
+					content: [{ type: "toolCall", id: "tc-alpha", name: "alpha", arguments: { token: "x" } }],
+				},
+				{ content: ["done"] },
+			],
+			{
+				toolChoice: { type: "tool", name: "echo" },
+				tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+			},
+		);
+
+		expect(ran).toEqual([]);
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('toolChoice requires "echo"');
 	});
 });

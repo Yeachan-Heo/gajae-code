@@ -50,6 +50,7 @@ import {
 	unicodeEscapeScalarTag,
 	verifyUnicodeEscapeEvidence,
 } from "@gajae-code/ai/utils/json-parse";
+import { requestedToolChoiceLevel } from "@gajae-code/ai/utils/tool-choice-capability";
 import { $credentialEnv, sanitizeText } from "@gajae-code/utils";
 import { markDesignedError } from "@gajae-code/utils/error-classification";
 import * as logger from "@gajae-code/utils/logger";
@@ -4762,6 +4763,9 @@ async function runLoopBody(
 			let recovered: HarmonyRecoveredToolCall | undefined;
 			let message: AssistantMessage;
 			let attemptLogicalToolChoice: ToolChoice | undefined;
+			let attemptAdmission: AttemptToolAdmission | undefined;
+			let submittedPayloadToolNames: Set<string> | undefined;
+			let submittedPayloadToolChoice: unknown;
 			const attemptTransaction = managedTransaction;
 			const recoveryAttempt = pendingRecovery;
 			const wasMalformedToolRecoveryAttempt = recoveryAttempt?.kind === "malformed-tool-call";
@@ -4789,13 +4793,31 @@ async function runLoopBody(
 					}
 					return getLogicalTurnToolChoice() ?? config.toolChoice;
 				};
-				const attemptConfig = attemptTransaction
+				const baseAttemptConfig = attemptTransaction
 					? {
 							...config,
 							onAssistantMessageEvent: (partial: AssistantMessage, event: AssistantMessageEvent) =>
 								attemptTransaction.stageAssistantMessageEvent(partial, event),
 						}
 					: config;
+				const configuredOnPayload = config.onPayload;
+				const attemptConfig = configuredOnPayload
+					? {
+							...baseAttemptConfig,
+							onPayload: async (
+								payload: unknown,
+								model?: Parameters<NonNullable<AgentLoopConfig["onPayload"]>>[1],
+								scope?: Parameters<NonNullable<AgentLoopConfig["onPayload"]>>[2],
+								signal?: AbortSignal,
+							) => {
+								const replacement = await configuredOnPayload(payload, model, scope, signal);
+								const finalPayload = replacement ?? payload;
+								submittedPayloadToolNames = extractSubmittedPayloadToolNames(finalPayload);
+								submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(finalPayload);
+								return replacement;
+							},
+						}
+					: baseAttemptConfig;
 				if (recoveryAttempt && !recoveryAttempt.inserted) {
 					const recoveryContent =
 						recoveryAttempt.kind === "composer-bash-policy"
@@ -4840,17 +4862,21 @@ async function runLoopBody(
 					attemptTransaction,
 				);
 				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
+				const admission = resolveAttemptToolAdmission({
+					tools: currentContext.tools,
+					logicalChoice: attemptLogicalToolChoice,
+					submittedToolNames: submittedPayloadToolNames,
+					submittedWireChoice: submittedPayloadToolChoice,
+				});
+				attemptAdmission = admission;
 				// Repair `_i` pseudo-calls from any provider before dispatch. Provider
 				// adapters repair their own streamed calls, but custom/alternate
-				// providers can still hand the loop a standalone intent call. Pass every
-				// dispatcher-accepted identity so an exact `functions.<name>` tool name
-				// or custom wire alias is never rewritten to a different configured tool.
-				const offeredNames = currentContext.tools ? offeredToolIdentityNames(currentContext.tools) : undefined;
-				repairAssistantMessageIntentPseudoToolCalls(
-					message,
-					currentContext.tools,
-					offeredNames ? { offeredNames } : {},
-				);
+				// providers can still hand the loop a standalone intent call. Restrict
+				// repair to the final submitted tools and active tool-choice boundary so
+				// a pseudo-call can never be inferred into a withheld or disallowed tool.
+				repairAssistantMessageIntentPseudoToolCalls(message, admission.repairTools, {
+					offeredNames: admission.repairOfferedNames,
+				});
 				// Detect Harmony leaks after repair so content indices reflect the
 				// message that recovery and dispatch will actually use.
 				const detection = detectHarmonyLeakInAssistantMessage(message);
@@ -5335,10 +5361,10 @@ async function runLoopBody(
 							status: "skipped",
 						});
 					}
-				} else if (attemptLogicalToolChoice === "none") {
-					// Logical toolChoice `none` disables tools for the whole request. A
-					// provider can still return calls (including repaired native `_i`
-					// pseudo-calls); reject them before dispatch instead of executing.
+				} else if (attemptAdmission?.rejectAll) {
+					// Effective or logical toolChoice `none` disables tools for the whole
+					// request. A provider can still return calls (including repaired native
+					// `_i` pseudo-calls); reject them before dispatch instead of executing.
 					for (const toolCall of toolCalls) {
 						const result = createAbortedToolResult(
 							toolCall,
@@ -5356,42 +5382,66 @@ async function runLoopBody(
 						});
 					}
 				} else {
-					// The caller may have locked history during provider streaming.
-					if (stream instanceof ContinuationHistoryStream) stream.assertWritableHistory();
-					const executionResult = await executeToolCalls(
-						currentContext,
-						message,
-						toolCalls,
-						loopSignal,
-						stream,
-						config,
-						telemetry,
-						invokeAgentSpan,
-						attemptScope,
-					);
-
-					toolResults.push(...executionResult.toolResults);
-					steeringMessagesFromExecution = executionResult.steeringMessages;
-					sawComposerBashPolicyBlock = executionResult.toolResults.some(isComposerBashPolicyBlockedToolResult);
-
-					const malformedSignatures = executionResult.malformedToolCallSignatures;
-					const allToolCallsMalformed =
-						toolResults.length > 0 && malformedSignatures.length === toolResults.length;
-					if (allToolCallsMalformed) {
-						consecutiveMalformedTurns += 1;
-						const uniqueMalformedSignatures = new Set(malformedSignatures);
-						repeatedMalformedToolCall =
-							uniqueMalformedSignatures.size < malformedSignatures.length ||
-							[...uniqueMalformedSignatures].some(signature => previousMalformedToolSignatures.has(signature));
-						previousMalformedToolSignatures = uniqueMalformedSignatures;
-					} else {
-						consecutiveMalformedTurns = 0;
-						previousMalformedToolSignatures = new Set();
-					}
-
-					for (const result of toolResults) {
+					const admittedForDispatch: ToolCallContent[] = [];
+					for (const toolCall of toolCalls) {
+						const admissionError = attemptAdmission
+							? toolCallAdmissionError(toolCall.name, attemptAdmission, currentContext.tools)
+							: undefined;
+						if (!admissionError) {
+							admittedForDispatch.push(toolCall);
+							continue;
+						}
+						const result = createAbortedToolResult(toolCall, stream, "error", admissionError);
 						currentContext.messages.push(result);
 						newMessages.push(result);
+						toolResults.push(result);
+						recordSkippedTool(telemetry, {
+							toolCallId: toolCall.id,
+							toolName: toolCall.name,
+							status: "skipped",
+						});
+					}
+					if (admittedForDispatch.length > 0) {
+						// The caller may have locked history during provider streaming.
+						if (stream instanceof ContinuationHistoryStream) stream.assertWritableHistory();
+						const executionResult = await executeToolCalls(
+							currentContext,
+							message,
+							admittedForDispatch,
+							loopSignal,
+							stream,
+							config,
+							telemetry,
+							invokeAgentSpan,
+							attemptScope,
+						);
+
+						const executedToolResults = executionResult.toolResults;
+						toolResults.push(...executedToolResults);
+						steeringMessagesFromExecution = executionResult.steeringMessages;
+						sawComposerBashPolicyBlock = executedToolResults.some(isComposerBashPolicyBlockedToolResult);
+
+						const malformedSignatures = executionResult.malformedToolCallSignatures;
+						const allToolCallsMalformed =
+							executedToolResults.length > 0 && malformedSignatures.length === executedToolResults.length;
+						if (allToolCallsMalformed) {
+							consecutiveMalformedTurns += 1;
+							const uniqueMalformedSignatures = new Set(malformedSignatures);
+							repeatedMalformedToolCall =
+								uniqueMalformedSignatures.size < malformedSignatures.length ||
+								[...uniqueMalformedSignatures].some(signature =>
+									previousMalformedToolSignatures.has(signature),
+								);
+							previousMalformedToolSignatures = uniqueMalformedSignatures;
+						} else {
+							consecutiveMalformedTurns = 0;
+							previousMalformedToolSignatures = new Set();
+						}
+
+						for (const result of executedToolResults) {
+							currentContext.messages.push(result);
+							newMessages.push(result);
+						}
 					}
 				}
 			}
@@ -5615,6 +5665,142 @@ async function emitHarmonyAudit(
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
  */
+interface AttemptToolAdmission {
+	rejectAll: boolean;
+	namedTargets: string[];
+	admittedCallNames?: Set<string>;
+	repairTools: AgentContext["tools"];
+	repairOfferedNames: Set<string>;
+}
+
+function payloadRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function collectPayloadToolNames(entry: unknown, names: Set<string>): void {
+	const record = payloadRecord(entry);
+	if (!record) return;
+	if (typeof record.name === "string" && record.name.length > 0) names.add(record.name);
+	const fn = payloadRecord(record.function);
+	if (fn && typeof fn.name === "string" && fn.name.length > 0) names.add(fn.name);
+	const spec = payloadRecord(record.toolSpec);
+	if (spec && typeof spec.name === "string" && spec.name.length > 0) names.add(spec.name);
+	const declarations = record.functionDeclarations ?? record.function_declarations;
+	if (Array.isArray(declarations)) {
+		for (const declaration of declarations) collectPayloadToolNames(declaration, names);
+	}
+}
+
+function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undefined {
+	const record = payloadRecord(payload);
+	if (!record) return undefined;
+	const toolConfig = payloadRecord(record.toolConfig);
+	const rawTools = Object.hasOwn(record, "tools")
+		? record.tools
+		: toolConfig && Object.hasOwn(toolConfig, "tools")
+			? toolConfig.tools
+			: undefined;
+	if (
+		rawTools === undefined &&
+		!Object.hasOwn(record, "tools") &&
+		!(toolConfig && Object.hasOwn(toolConfig, "tools"))
+	) {
+		return undefined;
+	}
+	const names = new Set<string>();
+	if (Array.isArray(rawTools)) {
+		for (const tool of rawTools) collectPayloadToolNames(tool, names);
+	}
+	return names;
+}
+
+function extractSubmittedPayloadToolChoice(payload: unknown): unknown {
+	const record = payloadRecord(payload);
+	if (!record) return undefined;
+	if (Object.hasOwn(record, "tool_choice")) return record.tool_choice;
+	const toolConfig = payloadRecord(record.toolConfig);
+	if (toolConfig && Object.hasOwn(toolConfig, "toolChoice")) return toolConfig.toolChoice;
+	return undefined;
+}
+
+function parseWireToolChoiceAdmission(toolChoice: unknown): { rejectAll: boolean; namedTarget?: string } {
+	if (toolChoice === "none") return { rejectAll: true };
+	const record = payloadRecord(toolChoice);
+	if (!record) return { rejectAll: false };
+	if (record.type === "none") return { rejectAll: true };
+	const fn = payloadRecord(record.function);
+	if (fn && typeof fn.name === "string" && fn.name.length > 0) {
+		return { rejectAll: false, namedTarget: fn.name };
+	}
+	if (typeof record.name === "string" && record.name.length > 0) {
+		return { rejectAll: false, namedTarget: record.name };
+	}
+	return { rejectAll: false };
+}
+
+function resolveAttemptToolAdmission(options: {
+	tools: AgentContext["tools"];
+	logicalChoice: ToolChoice | undefined;
+	submittedToolNames: Set<string> | undefined;
+	submittedWireChoice: unknown;
+}): AttemptToolAdmission {
+	const tools = options.tools ?? [];
+	const logicalChoice = requestedToolChoiceLevel(options.logicalChoice);
+	const wireChoice = parseWireToolChoiceAdmission(options.submittedWireChoice);
+	const rejectAll = logicalChoice.requestedLevel === "none" || wireChoice.rejectAll;
+	const namedTargets: string[] = [];
+	if (logicalChoice.targetToolName) namedTargets.push(logicalChoice.targetToolName);
+	if (wireChoice.namedTarget && !namedTargets.includes(wireChoice.namedTarget)) {
+		namedTargets.push(wireChoice.namedTarget);
+	}
+	const submittedNames = options.submittedToolNames;
+	let admittedCallNames: Set<string> | undefined;
+	if (submittedNames) {
+		admittedCallNames = new Set<string>();
+		for (const tool of tools) {
+			const identities = toolCallNames(tool);
+			if (!identities.some(name => submittedNames.has(name))) continue;
+			for (const identity of identities) admittedCallNames.add(identity);
+		}
+	}
+	const repairTools = tools.filter(tool => {
+		if (rejectAll) return false;
+		const identities = toolCallNames(tool);
+		if (submittedNames && !identities.some(name => submittedNames.has(name))) return false;
+		if (namedTargets.length > 0 && !namedTargets.every(target => identities.includes(target))) return false;
+		return true;
+	});
+	return {
+		rejectAll,
+		namedTargets,
+		admittedCallNames,
+		repairTools,
+		repairOfferedNames: offeredToolIdentityNames(repairTools),
+	};
+}
+
+function toolCallAdmissionError(
+	callName: string,
+	admission: AttemptToolAdmission,
+	tools: AgentContext["tools"],
+): string | undefined {
+	if (isMissingToolName(callName)) return undefined;
+	if (admission.admittedCallNames && !admission.admittedCallNames.has(callName)) {
+		return `Tool call "${callName}" was not admitted by the submitted tool list.`;
+	}
+	if (admission.namedTargets.length > 0) {
+		const tool = findActiveTool(tools, callName);
+		const matches = admission.namedTargets.every(
+			target => callName === target || (tool !== undefined && toolCallNames(tool).includes(target)),
+		);
+		if (!matches) {
+			const targets = admission.namedTargets.map(target => `"${target}"`).join(", ");
+			return `Tool call "${callName}" is not permitted because toolChoice requires ${targets}.`;
+		}
+	}
+	return undefined;
+}
+
 async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,

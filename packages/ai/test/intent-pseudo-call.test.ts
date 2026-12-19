@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
-import type { AssistantMessage, AssistantMessageEvent, Model, Tool, ToolCall } from "../src/types";
-import { repairIntentPseudoToolCallList } from "../src/utils/intent-pseudo-call";
+import type { AssistantMessage, AssistantMessageEvent, Model, Tool, ToolCall, ToolChoice } from "../src/types";
+import { inferToolNameFromArgumentShape, repairIntentPseudoToolCallList } from "../src/utils/intent-pseudo-call";
 import { verifyUnicodeEscapeEvidence } from "../src/utils/json-parse";
 
 const originalFetch = global.fetch;
@@ -66,7 +66,13 @@ const tools: Tool[] = [
 
 async function response(
 	deltas: Delta[],
-	options: { tools?: Tool[]; apiKey?: string; provider?: string; finishReason?: string } = {},
+	options: {
+		tools?: Tool[];
+		apiKey?: string;
+		provider?: string;
+		finishReason?: string;
+		toolChoice?: ToolChoice;
+	} = {},
 	observeToolEnd?: (name: string, index: number) => void,
 	observeEvent?: (event: AssistantMessageEvent) => void,
 ): Promise<AssistantMessage> {
@@ -93,7 +99,10 @@ async function response(
 	const stream = streamOpenAICompletions(
 		targetModel,
 		{ messages: [{ role: "user", content: "continue", timestamp: 0 }], tools: options.tools ?? tools },
-		{ apiKey: options.apiKey ?? "test" },
+		{
+			apiKey: options.apiKey ?? "test",
+			...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
+		},
 	);
 	if (observeToolEnd || observeEvent) {
 		for await (const event of stream) {
@@ -556,5 +565,220 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		const toolEvents = events.filter(event => event.type.startsWith("toolcall_"));
 		expect(toolEvents.map(event => event.type)).toEqual(["toolcall_start", "toolcall_delta", "toolcall_end"]);
 		expect(toolEvents.every(event => event.contentIndex === 0)).toBe(true);
+	});
+
+	it("infers a payload-bearing _i call against schemas instead of merging it into an equidistant neighbor", async () => {
+		const websetTools: Tool[] = [
+			{
+				name: "webset_update",
+				description: "Update a set",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, id: { type: "string" } },
+					required: ["id"],
+					additionalProperties: false,
+				},
+			},
+			{
+				name: "webset_create",
+				description: "Create a set",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, name: { type: "string" } },
+					required: ["name"],
+					additionalProperties: false,
+				},
+			},
+			{
+				name: "webset_get",
+				description: "Get a set",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, id: { type: "string" } },
+					required: ["id"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_update",
+							function: { name: "webset_update", arguments: '{"id":"existing"}' },
+						},
+						{
+							index: 1,
+							id: "call_intent",
+							function: { name: "_i", arguments: '{"_i":"Create a new set","name":"new"}' },
+						},
+						{
+							index: 2,
+							id: "call_get",
+							function: { name: "webset_get", arguments: '{"id":"existing"}' },
+						},
+					],
+				},
+			],
+			{ tools: websetTools },
+		);
+
+		const repaired = calls(result);
+		expect(repaired.map(call => call.name)).toEqual(["webset_update", "webset_create", "webset_get"]);
+		expect(repaired[0].arguments).toEqual({ id: "existing" });
+		expect(repaired[1].arguments).toEqual({ _i: "Create a new set", name: "new" });
+	});
+
+	it("requires nested object schemas to accept the arguments before inferring a tool", () => {
+		const nestedTools: Tool[] = [
+			{
+				name: "submit",
+				description: "Submit nested payload",
+				parameters: {
+					type: "object",
+					properties: {
+						_i: { type: "string" },
+						payload: {
+							type: "object",
+							properties: { token: { type: "string" } },
+							required: ["token"],
+							additionalProperties: false,
+						},
+					},
+					required: ["payload"],
+					additionalProperties: false,
+				},
+			},
+		];
+
+		expect(inferToolNameFromArgumentShape({ _i: "Submit", payload: {} }, nestedTools)).toBeUndefined();
+		expect(inferToolNameFromArgumentShape({ _i: "Submit", payload: { token: "abc" } }, nestedTools)).toBe("submit");
+	});
+
+	it("does not infer an unselected tool under a named toolChoice", async () => {
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_named",
+							function: {
+								name: "_i",
+								arguments: '{"_i":"Await subagent","action":"await","ids":["a1"]}',
+							},
+						},
+					],
+				},
+			],
+			{ toolChoice: { type: "function", function: { name: "job" } } },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+	});
+
+	it("does not infer a tool under toolChoice none", async () => {
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_none",
+							function: {
+								name: "_i",
+								arguments: '{"_i":"Poll job","action":"poll","id":"bg_58"}',
+							},
+						},
+					],
+				},
+			],
+			{ toolChoice: "none" },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+	});
+
+	it("does not mutate a live-emitted real call when a late _i call arrives", async () => {
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_job",
+							function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+						},
+					],
+				},
+				{
+					tool_calls: [
+						{
+							index: 1,
+							id: "call_intent",
+							function: { name: "_i", arguments: '{"_i":"Polling background job"}' },
+						},
+					],
+				},
+			],
+			{},
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].arguments).toEqual({ action: "poll", id: "bg_58" });
+		const deltas = events
+			.filter(
+				(event): event is Extract<AssistantMessageEvent, { type: "toolcall_delta" }> =>
+					event.type === "toolcall_delta",
+			)
+			.map(event => event.delta)
+			.join("");
+		expect(JSON.parse(deltas)).toEqual(calls(result)[0].arguments);
+	});
+
+	it("emits repaired canonical arguments on deferred tool-call events", async () => {
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_real",
+							function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+						},
+						{
+							index: 1,
+							id: "call_intent",
+							function: { name: "_i", arguments: '{"_i":"Polling background job"}' },
+						},
+					],
+				},
+			],
+			{},
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		const expected = { action: "poll", id: "bg_58", _i: "Polling background job" };
+		expect(calls(result)[0].arguments).toEqual(expected);
+		const toolEvents = events.filter(event => event.type.startsWith("toolcall_"));
+		expect(toolEvents.map(event => event.type)).toEqual(["toolcall_start", "toolcall_delta", "toolcall_end"]);
+		const deltas = toolEvents
+			.filter(
+				(event): event is Extract<AssistantMessageEvent, { type: "toolcall_delta" }> =>
+					event.type === "toolcall_delta",
+			)
+			.map(event => event.delta)
+			.join("");
+		expect(JSON.parse(deltas)).toEqual(expected);
 	});
 });

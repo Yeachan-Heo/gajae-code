@@ -12,6 +12,7 @@ export const INTENT_TOOL_PARAMETER = "_i";
 const TOOL_NAMESPACE_PREFIX = "functions.";
 
 export interface ToolCallLike {
+	id?: string;
 	name: string;
 	arguments: Record<string, unknown>;
 	incompleteArguments?: boolean;
@@ -25,6 +26,12 @@ export interface IntentPseudoCallRepairOptions {
 	intentField?: string;
 	/** Restrict shape-based tool inference to names actually offered on this request. */
 	offeredNames?: ReadonlySet<string>;
+	/**
+	 * Whether repair may rename, merge into, or remove this call. Streaming
+	 * providers freeze calls whose events were already published so terminal
+	 * arguments cannot diverge from the emitted deltas.
+	 */
+	isCallMutable?: (call: ToolCallLike) => boolean;
 }
 
 export interface IntentPseudoCallRepairStats {
@@ -84,9 +91,31 @@ function jsonTypeMatches(type: unknown, value: unknown): boolean | undefined {
 	}
 }
 
-function propertyValueMatches(schema: unknown, value: unknown): boolean {
+function schemaMatchesValue(schema: unknown, value: unknown, intentField: string, ignoreIntentField: boolean): boolean {
+	if (schema === false) return false;
 	const record = asRecord(schema);
 	if (!record) return true;
+
+	if (Array.isArray(record.allOf) && record.allOf.length > 0) {
+		if (!record.allOf.every(branch => schemaMatchesValue(branch, value, intentField, ignoreIntentField))) {
+			return false;
+		}
+	}
+	if (Array.isArray(record.anyOf) && record.anyOf.length > 0) {
+		if (!record.anyOf.some(branch => schemaMatchesValue(branch, value, intentField, ignoreIntentField))) {
+			return false;
+		}
+	}
+	if (Array.isArray(record.oneOf) && record.oneOf.length > 0) {
+		let matchCount = 0;
+		for (const branch of record.oneOf) {
+			if (schemaMatchesValue(branch, value, intentField, ignoreIntentField)) {
+				matchCount += 1;
+				if (matchCount > 1) return false;
+			}
+		}
+		if (matchCount !== 1) return false;
+	}
 	if (Object.hasOwn(record, "const") && record.const !== value) return false;
 	if (Array.isArray(record.enum) && !record.enum.some(candidate => candidate === value)) return false;
 	if (record.type !== undefined) {
@@ -101,6 +130,35 @@ function propertyValueMatches(schema: unknown, value: unknown): boolean {
 		}
 		if (known && !matched) return false;
 	}
+
+	if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+		const objectValue = value as Record<string, unknown>;
+		const properties = asRecord(record.properties);
+		const required = Array.isArray(record.required)
+			? record.required.filter(
+					(key): key is string => typeof key === "string" && !(ignoreIntentField && key === intentField),
+				)
+			: [];
+		for (const key of required) {
+			if (!Object.hasOwn(objectValue, key)) return false;
+		}
+		const additionalSchema = asRecord(record.additionalProperties);
+		for (const [key, propValue] of Object.entries(objectValue)) {
+			if (ignoreIntentField && key === intentField) continue;
+			if (properties && Object.hasOwn(properties, key)) {
+				if (!schemaMatchesValue(properties[key], propValue, intentField, false)) return false;
+			} else if (record.additionalProperties === false) {
+				return false;
+			} else if (additionalSchema && !schemaMatchesValue(additionalSchema, propValue, intentField, false)) {
+				return false;
+			}
+		}
+	}
+	if (Array.isArray(value) && record.items !== undefined && !Array.isArray(record.items)) {
+		for (const item of value) {
+			if (!schemaMatchesValue(record.items, item, intentField, false)) return false;
+		}
+	}
 	return true;
 }
 
@@ -112,6 +170,7 @@ const UNSUPPORTED_SCHEMA_KEYWORDS = new Set([
 	"if",
 	"then",
 	"else",
+	"dependentRequired",
 	"dependentSchemas",
 	"dependencies",
 	"patternProperties",
@@ -144,6 +203,7 @@ function schemaHasUnsupportedConstraints(schema: unknown): boolean {
 	for (const key of Object.keys(record)) {
 		if (UNSUPPORTED_SCHEMA_KEYWORDS.has(key)) return true;
 	}
+	if (Array.isArray(record.items)) return true;
 	const properties = asRecord(record.properties);
 	if (properties && Object.values(properties).some(schemaHasUnsupportedConstraints)) return true;
 	const defs = asRecord(record.$defs) ?? asRecord(record.definitions);
@@ -193,24 +253,8 @@ function schemaMatchesArguments(
 
 	const properties = asRecord(schema.properties);
 	if (!properties) return unionMatched;
-
-	const required = Array.isArray(schema.required)
-		? schema.required.filter((key): key is string => typeof key === "string" && key !== intentField)
-		: [];
-	for (const key of required) {
-		if (!Object.hasOwn(args, key)) return false;
-	}
-
-	let matchedKnownKey = false;
-	for (const key of argumentKeys) {
-		if (Object.hasOwn(properties, key)) {
-			matchedKnownKey = true;
-			if (!propertyValueMatches(properties[key], args[key])) return false;
-		} else if (schema.additionalProperties === false) {
-			return false;
-		}
-	}
-	return matchedKnownKey;
+	if (!schemaMatchesValue(schema, args, intentField, true)) return false;
+	return argumentKeys.some(key => Object.hasOwn(properties, key));
 }
 
 /**
@@ -218,6 +262,36 @@ function schemaMatchesArguments(
  * input schema accepts it. Ambiguous or unknown shapes deliberately return
  * undefined so callers can report a missing tool name instead of guessing.
  */
+function toolIsOffered(tool: Tool, offeredNames: ReadonlySet<string> | undefined, intentField: string): boolean {
+	if (!tool?.name || isMissingToolName(tool.name, intentField)) return false;
+	if (!offeredNames) return true;
+	return offeredNames.has(tool.name) || (tool.customWireName !== undefined && offeredNames.has(tool.customWireName));
+}
+
+function toolAcceptsArguments(tool: Tool, args: Record<string, unknown>, intentField: string): boolean {
+	let schema: Record<string, unknown>;
+	try {
+		schema = toolWireSchema(tool);
+	} catch {
+		return false;
+	}
+	if (schemaHasUnsupportedConstraints(schema)) return false;
+	return schemaMatchesArguments(schema, args, intentField);
+}
+
+function findOfferedToolByCallName(
+	callName: string,
+	tools: readonly Tool[] | undefined,
+	offeredNames: ReadonlySet<string> | undefined,
+	intentField: string,
+): Tool | undefined {
+	for (const tool of tools ?? []) {
+		if (!toolIsOffered(tool, offeredNames, intentField)) continue;
+		if (tool.name === callName || tool.customWireName === callName) return tool;
+	}
+	return undefined;
+}
+
 export function inferToolNameFromArgumentShape(
 	args: Record<string, unknown>,
 	tools: readonly Tool[] | undefined,
@@ -229,22 +303,8 @@ export function inferToolNameFromArgumentShape(
 
 	const matches: string[] = [];
 	for (const tool of tools) {
-		if (!tool?.name || isMissingToolName(tool.name, intentField)) continue;
-		if (
-			options.offeredNames &&
-			!options.offeredNames.has(tool.name) &&
-			!(tool.customWireName && options.offeredNames.has(tool.customWireName))
-		) {
-			continue;
-		}
-		let schema: Record<string, unknown>;
-		try {
-			schema = toolWireSchema(tool);
-		} catch {
-			continue;
-		}
-		if (schemaHasUnsupportedConstraints(schema)) continue;
-		if (schemaMatchesArguments(schema, args, intentField)) matches.push(tool.name);
+		if (!toolIsOffered(tool, options.offeredNames, intentField)) continue;
+		if (toolAcceptsArguments(tool, args, intentField)) matches.push(tool.name);
 	}
 	return matches.length === 1 ? matches[0] : undefined;
 }
@@ -354,6 +414,41 @@ function shouldDropSilently(call: ToolCallLike, args: Record<string, unknown>, i
 	return typeof intent === "string" && intent.trim().length > 0;
 }
 
+function hasPseudoCallPayload(args: Record<string, unknown>, intentField: string): boolean {
+	return Object.keys(args).some(key => key !== intentField && !key.startsWith("__"));
+}
+
+function mergeCandidateAcceptsPayload(
+	pseudo: ToolCallLike,
+	target: ToolCallLike,
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions,
+	intentField: string,
+): boolean {
+	const source = asRecord(pseudo.arguments);
+	const targetArgs = asRecord(target.arguments);
+	if (!source || !targetArgs) return false;
+	const merged: Record<string, unknown> = { ...targetArgs };
+	for (const [key, value] of Object.entries(source)) {
+		if (key === intentField || key.startsWith("__")) continue;
+		if (Object.hasOwn(merged, key)) {
+			if (merged[key] !== value) return false;
+			continue;
+		}
+		merged[key] = value;
+	}
+	const intent = source[intentField];
+	if (
+		typeof intent === "string" &&
+		intent.trim().length > 0 &&
+		(typeof merged[intentField] !== "string" || merged[intentField].trim().length === 0)
+	) {
+		merged[intentField] = intent;
+	}
+	const tool = findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField);
+	return tool ? toolAcceptsArguments(tool, merged, intentField) : false;
+}
+
 /**
  * Repair `_i` pseudo-calls in a tool-call sequence from one assistant message:
  * merge a standalone pseudo-call's intent into an adjacent real call, otherwise
@@ -381,10 +476,12 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 	for (const name of offeredToolIdentityNames(tools)) exactIdentities.add(name);
 
 	for (const call of items) {
+		if (options.isCallMutable && !options.isCallMutable(call)) continue;
 		if (normalizeCallNameForRepair(call, options.offeredNames, exactIdentities, intentField)) stats.changed = true;
 	}
 
 	const isPseudoIndex = (index: number): boolean => isIntentPseudoToolName(items[index].name, intentField);
+	const canMutate = (call: ToolCallLike): boolean => options.isCallMutable?.(call) ?? true;
 
 	for (let i = 0; i < items.length; i++) {
 		const call = items[i];
@@ -404,30 +501,78 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 				break;
 			}
 		}
-		const adjacentIndex =
-			previousReal >= 0 && (nextReal < 0 || i - previousReal <= nextReal - i) ? previousReal : nextReal;
+		const args = asRecord(call.arguments) ?? {};
+		const payloadBearing = hasPseudoCallPayload(args, intentField);
 
-		if (adjacentIndex >= 0) {
-			mergePseudoIntoReal(call, items[adjacentIndex], intentField);
-			removed.add(i);
-			stats.merged += 1;
-			stats.changed = true;
-			continue;
+		if (payloadBearing) {
+			// Payload-bearing pseudo-calls must resolve by schema, never by
+			// position alone: copying a payload into an equidistant neighbor can
+			// retarget the intended tool. If the arguments uniquely fit an
+			// offered tool, materialize that call; otherwise only merge into a
+			// neighbor whose own schema accepts the combined arguments.
+			const inferred = inferToolNameFromArgumentShape(args, tools, {
+				intentField,
+				offeredNames: options.offeredNames,
+			});
+			if (inferred && canMutate(call)) {
+				call.name = inferred;
+				stats.inferred += 1;
+				stats.changed = true;
+				continue;
+			}
+
+			const candidateIndices = [previousReal, nextReal].filter(
+				(index, position, all): index is number => index >= 0 && all.indexOf(index) === position,
+			);
+			const explicitCorrelated = candidateIndices.filter(index => {
+				const candidate = items[index];
+				return (
+					call.id !== undefined &&
+					call.id.length > 0 &&
+					candidate.id !== undefined &&
+					call.id === candidate.id &&
+					canMutate(candidate) &&
+					mergeCandidateAcceptsPayload(call, candidate, tools, options, intentField)
+				);
+			});
+			const schemaQualified = candidateIndices.filter(index => {
+				const candidate = items[index];
+				return canMutate(candidate) && mergeCandidateAcceptsPayload(call, candidate, tools, options, intentField);
+			});
+			const mergeTargets =
+				explicitCorrelated.length > 0 ? explicitCorrelated : schemaQualified.length === 1 ? schemaQualified : [];
+
+			if (mergeTargets.length === 1 && canMutate(call)) {
+				mergePseudoIntoReal(call, items[mergeTargets[0]], intentField);
+				removed.add(i);
+				stats.merged += 1;
+				stats.changed = true;
+				continue;
+			}
+		} else {
+			const adjacentIndex =
+				previousReal >= 0 && (nextReal < 0 || i - previousReal <= nextReal - i) ? previousReal : nextReal;
+			if (adjacentIndex >= 0 && canMutate(items[adjacentIndex]) && canMutate(call)) {
+				mergePseudoIntoReal(call, items[adjacentIndex], intentField);
+				removed.add(i);
+				stats.merged += 1;
+				stats.changed = true;
+				continue;
+			}
 		}
 
-		const args = asRecord(call.arguments) ?? {};
 		const inferred = inferToolNameFromArgumentShape(args, tools, {
 			intentField,
 			offeredNames: options.offeredNames,
 		});
-		if (inferred) {
+		if (inferred && canMutate(call)) {
 			call.name = inferred;
 			stats.inferred += 1;
 			stats.changed = true;
 			continue;
 		}
 
-		if (shouldDropSilently(call, args, intentField)) {
+		if (shouldDropSilently(call, args, intentField) && canMutate(call)) {
 			removed.add(i);
 			stats.dropped += 1;
 			stats.changed = true;
@@ -438,7 +583,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		stats.unresolved += 1;
 		// `_i` is never a usable tool name; mark the name so downstream checks see
 		// it as missing rather than a legitimate tool named after a parameter.
-		if (isPseudoIndex(i)) call.name = "";
+		if (isPseudoIndex(i) && canMutate(call)) call.name = "";
 	}
 
 	const kept = items.filter((_, index) => !removed.has(index));
