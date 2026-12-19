@@ -5,6 +5,7 @@ import {
 	CURATED_TIER_LABELS,
 	CURATED_TIER_MAP,
 	type CuratedTierLabels,
+	collectTierMapValidationIssues,
 	computeMapFingerprint,
 	TIER_MAP_SKIP_LIST,
 	type TierMapKey,
@@ -105,5 +106,10 @@ describe("autorouting tier map", () => {
 		expect(computeMapFingerprint({ labels: CURATED_TIER_LABELS, skips: TIER_MAP_SKIP_LIST, version: 2 })).not.toBe(
 			original,
 		);
+	});
+
+	it("validates CURATED_TIER_MAP against the bundled catalog", () => {
+		expect(collectTierMapValidationIssues(CURATED_TIER_MAP)).toEqual([]);
+		validateTierMap(CURATED_TIER_MAP);
 	});
 });

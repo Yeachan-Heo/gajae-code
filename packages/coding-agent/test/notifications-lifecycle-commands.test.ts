@@ -151,6 +151,16 @@ describe("lifecycle command parser (G009)", () => {
 		expect(validateLifecycleTarget("session_create", { kind: "existing_path", path: "~other/repo" }).ok).toBe(false);
 	});
 
+	it("rejects a relative folder, which would start from the daemon's own directory", () => {
+		for (const command of ["path .", "dir tmp/new", "worktree ../repo feat/x"]) {
+			const parsed = parseLifecycleCommand(`/session_create ${command}`);
+			expect(parsed).toMatchObject({ kind: "reject", reason: "invalid_target" });
+			expect((parsed as { message: string }).message).toContain("absolute path or one that starts with ~/");
+		}
+		expect(validateLifecycleTarget("session_create", { kind: "plain_dir", path: "tmp/new" }).ok).toBe(false);
+		expect(normalizeLifecyclePath("projects/work")).toBeUndefined();
+	});
+
 	it("requires exact arity for create (rejects trailing tokens)", () => {
 		// Trailing benign text -> usage (no create intent leaks through).
 		expect(parseLifecycleCommand("/session_create path /repo extra").kind).toBe("usage");

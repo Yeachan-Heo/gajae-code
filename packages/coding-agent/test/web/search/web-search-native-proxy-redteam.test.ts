@@ -10,7 +10,18 @@ import {
 } from "../../../src/web/search/provider";
 import { AnthropicProvider } from "../../../src/web/search/providers/anthropic";
 import { GeminiProvider } from "../../../src/web/search/providers/gemini";
+import { findApiKey as findSyntheticKey } from "../../../src/web/search/providers/synthetic";
+import { findApiKey as findZaiKey } from "../../../src/web/search/providers/zai";
 import type { ActiveSearchModelContext } from "../../../src/web/search/types";
+
+it("does not retry fixed search endpoints with unscoped credentials after an origin mismatch", async () => {
+	const authStorage = {
+		getApiKey: async (_provider: string, _session: unknown, options?: { baseUrl?: string }) =>
+			options?.baseUrl && new URL(options.baseUrl).origin !== "https://proxy.example" ? undefined : "proxy-key",
+	} as unknown as AuthStorage;
+	expect(await findSyntheticKey(authStorage)).toBeUndefined();
+	expect(await findZaiKey(authStorage)).toBeNull();
+});
 
 function keyAuth(keys: Record<string, string> = {}): AuthStorage {
 	return {
@@ -19,17 +30,6 @@ function keyAuth(keys: Record<string, string> = {}): AuthStorage {
 		getOAuthAccess: () => undefined,
 		getApiKey: (provider: string) => keys[provider],
 		getSessionCredentialType: () => "api-key",
-	} as unknown as AuthStorage;
-}
-
-function oauthAuth(keys: Record<string, string> = {}): AuthStorage {
-	return {
-		hasAuth: (provider: string) => Boolean(keys[provider]),
-		hasOAuth: (provider: string) => Boolean(keys[provider]),
-		getOAuthAccess: (provider: string) =>
-			keys[provider] ? { accessToken: keys[provider], projectId: `${provider}-project` } : undefined,
-		getApiKey: (provider: string) => keys[provider],
-		getSessionCredentialType: () => "oauth",
 	} as unknown as AuthStorage;
 }
 
@@ -121,19 +121,17 @@ describe("native-over-proxy provider-chain red-team", () => {
 		await expect(chainIds(ctx, keyAuth({ proxy: "sk-proxy" }))).resolves.toEqual(["duckduckgo"]);
 	});
 
-	it("does not select canonical Gemini search for a custom Cloud Code wire", async () => {
+	it("does not select Gemini search for an unsupported Google wire API", async () => {
 		const ctx: ActiveSearchModelContext = {
-			provider: "google-gemini-cli",
+			provider: "google",
 			modelId: "gemini-proxy",
-			api: "google-gemini-cli",
+			api: "google-vertex",
 			baseUrl: "https://proxy.example",
 			resolveCredentials: async () => ({ apiKey: "active-owner-key" }),
 		};
 
 		expect(activeContextNativeId(ctx)).toBeUndefined();
-		await expect(chainIds(ctx, oauthAuth({ "google-gemini-cli": "oauth-canonical" }))).resolves.toEqual([
-			"duckduckgo",
-		]);
+		await expect(chainIds(ctx, keyAuth({ google: "sk-not-used" }))).resolves.toEqual(["duckduckgo"]);
 	});
 });
 
@@ -253,29 +251,6 @@ describe("native-over-proxy provider red-team", () => {
 		expect(result.details.error).toContain("Gemini native search returned no grounding sources");
 	});
 
-	it("canonical Gemini OAuth still uses Cloud Code for an official active endpoint", async () => {
-		let capturedUrl = "";
-		using _hook = hookFetch(async input => {
-			capturedUrl = String(input);
-			return new Response("data: {}\n\n", { headers: { "Content-Type": "text/event-stream" } });
-		});
-
-		await new GeminiProvider().search({
-			query: "hello",
-			systemPrompt: "Use web search.",
-			authStorage: oauthAuth({ "google-gemini-cli": "oauth-active", proxy: "sk-active" }),
-			activeModelContext: {
-				provider: "google-gemini-cli",
-				modelId: "gemini-2.5-pro",
-				api: "google-generative-ai",
-				baseUrl: "https://cloudcode-pa.googleapis.com",
-			},
-		});
-
-		expect(capturedUrl).toContain("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent");
-		expect(capturedUrl).not.toContain("/v1beta");
-	});
-
 	it("canonical Gemini provider uses the owner key and proxy endpoint over canonical OAuth", async () => {
 		let capturedUrl = "";
 		let capturedHeaders: Record<string, string> = {};
@@ -298,9 +273,9 @@ describe("native-over-proxy provider red-team", () => {
 		await new GeminiProvider().search({
 			query: "hello",
 			systemPrompt: "Use web search.",
-			authStorage: oauthAuth({ "google-gemini-cli": "oauth-canonical" }),
+			authStorage: keyAuth({ google: "oauth-canonical" }),
 			activeModelContext: {
-				provider: "google-gemini-cli",
+				provider: "google",
 				modelId: "gemini-local-name",
 				wireModelId: "gemini-proxy-model",
 				api: "google-generative-ai",
@@ -339,7 +314,7 @@ describe("native-over-proxy provider red-team", () => {
 		const result = await new GeminiProvider().search({
 			query: "hello",
 			systemPrompt: "Use web search.",
-			authStorage: oauthAuth({ "google-gemini-cli": "oauth-canonical" }),
+			authStorage: keyAuth({ google: "oauth-canonical" }),
 			activeModelContext: {
 				provider: "custom-proxy",
 				modelId: "gemini-local-name",
@@ -363,8 +338,8 @@ describe("native-over-proxy provider red-team", () => {
 		let oauthLookups = 0;
 		let fetchCalls = 0;
 		const authStorage = {
-			hasAuth: (provider: string) => provider === "google-gemini-cli",
-			hasOAuth: (provider: string) => provider === "google-gemini-cli",
+			hasAuth: (provider: string) => provider === "google",
+			hasOAuth: (provider: string) => provider === "google",
 			getOAuthAccess: async () => {
 				oauthLookups++;
 				return { accessToken: "oauth-canonical", projectId: "canonical-project" };
@@ -383,9 +358,9 @@ describe("native-over-proxy provider red-team", () => {
 				systemPrompt: "Use web search.",
 				authStorage,
 				activeModelContext: {
-					provider: "google-gemini-cli",
+					provider: "google",
 					modelId: "gemini-proxy",
-					api: "google-gemini-cli",
+					api: "google-vertex",
 					baseUrl: "https://proxy.example",
 					resolveCredentials: async () => ({ apiKey: "active-owner-key" }),
 				},

@@ -3,10 +3,12 @@ import type { FetchImpl, Model } from "../types";
 const OPENCODE_GO_ORIGIN = "https://opencode.ai";
 const OPENCODE_GO_OPENAI_BASE_PATH = "/zen/go/v1";
 const OPENCODE_GO_ANTHROPIC_BASE_PATH = "/zen/go";
+const OPENCODE_GO_GOOGLE_BASE_PATH = "/inference/go/google/v1beta";
 
-export type OpenCodeGoApiFamily = "openai" | "anthropic";
+export type OpenCodeGoApiFamily = "openai" | "anthropic" | "google";
 
 function expectedBasePath(apiFamily: OpenCodeGoApiFamily): string {
+	if (apiFamily === "google") return OPENCODE_GO_GOOGLE_BASE_PATH;
 	return apiFamily === "openai" ? OPENCODE_GO_OPENAI_BASE_PATH : OPENCODE_GO_ANTHROPIC_BASE_PATH;
 }
 

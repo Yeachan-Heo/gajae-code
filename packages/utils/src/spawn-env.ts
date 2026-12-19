@@ -4,8 +4,9 @@ export function isSafeEnvName(name: string): boolean {
 	return name.length > 0 && !name.includes("=") && !name.includes("\0");
 }
 
+/** Also false for what is no string: `process.env.__proto__` is an object once a `.env` declares that name. */
 export function isSafeEnvValue(value: string): boolean {
-	return !value.includes("\0");
+	return typeof value === "string" && !value.includes("\0");
 }
 
 export function shouldForwardSpawnEnvName(name: string): boolean {

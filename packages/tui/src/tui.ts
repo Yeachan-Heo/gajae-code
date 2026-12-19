@@ -12,6 +12,7 @@ import {
 	onDefaultTabWidthChange,
 	redactCrashSecrets,
 } from "@gajae-code/utils";
+import { LRUCache } from "lru-cache/raw";
 import { getKeybindings } from "./keybindings";
 import { isKeyRelease } from "./keys";
 import { renderMetrics } from "./metrics";
@@ -30,6 +31,7 @@ import {
 import {
 	type CopyRowAnnotation,
 	Ellipsis,
+	emittedLineWidths,
 	extractCopyRowAnnotation,
 	extractSegments,
 	isPrintableAscii,
@@ -182,44 +184,56 @@ function csiEnd(bytes: string, start: number): number | undefined {
  * and keeps later frames renderable.
  */
 function stripTerminalEraseControls(bytes: string): string {
+	let nextEsc = bytes.indexOf("\x1b");
+	let nextCsi8 = bytes.indexOf("\x9b");
+	if (nextEsc === -1 && nextCsi8 === -1) return bytes;
+
 	let sanitized = "";
 	let spanStart = 0;
-	for (let index = 0; index < bytes.length; index += 1) {
-		const value = bytes.charCodeAt(index);
-		const isEscapeCsi = value === 0x1b && bytes.charCodeAt(index + 1) === 0x5b;
-		const isEightBitCsi = value === 0x9b;
-		if (value === 0x1b && index === bytes.length - 1) {
+	const length = bytes.length;
+	while (nextEsc !== -1 || nextCsi8 !== -1) {
+		const isEightBitCsi = nextCsi8 !== -1 && (nextEsc === -1 || nextCsi8 < nextEsc);
+		const index = isEightBitCsi ? nextCsi8 : nextEsc;
+		let resumeAt: number;
+		if (!isEightBitCsi && index === length - 1) {
 			sanitized += bytes.slice(spanStart, index);
-			spanStart = bytes.length;
+			spanStart = length;
 			break;
 		}
-		if (!isEscapeCsi && !isEightBitCsi) continue;
-
-		const start = isEightBitCsi ? index + 1 : index + 2;
-		const end = csiEnd(bytes, start);
-		if (end === undefined) {
-			// Drop the CSI introducer and its complete parameter/intermediate prefix.
-			// If an invalid delimiter follows, revisit it as ordinary text.
-			let next = start;
-			while (next < bytes.length) {
-				const nextValue = bytes.charCodeAt(next);
-				if (!CSI_PARAMETER(nextValue) && !CSI_INTERMEDIATE(nextValue)) break;
-				next += 1;
+		if (!isEightBitCsi && bytes.charCodeAt(index + 1) !== 0x5b) {
+			resumeAt = index + 1;
+		} else {
+			const start = isEightBitCsi ? index + 1 : index + 2;
+			const end = csiEnd(bytes, start);
+			if (end === undefined) {
+				// Drop the CSI introducer and its complete parameter/intermediate prefix.
+				// If an invalid delimiter follows, revisit it as ordinary text.
+				let next = start;
+				while (next < length) {
+					const nextValue = bytes.charCodeAt(next);
+					if (!CSI_PARAMETER(nextValue) && !CSI_INTERMEDIATE(nextValue)) break;
+					next += 1;
+				}
+				sanitized += bytes.slice(spanStart, index);
+				spanStart = next;
+				resumeAt = next;
+			} else {
+				const final = bytes.charCodeAt(end);
+				if (final === 0x4a || final === 0x4b) {
+					sanitized += bytes.slice(spanStart, index);
+					spanStart = end + 1;
+				}
+				resumeAt = end + 1;
 			}
-			sanitized += bytes.slice(spanStart, index);
-			spanStart = next;
-			index = next - 1;
-			continue;
 		}
-		const final = bytes.charCodeAt(end);
-		if (final === 0x4a || final === 0x4b) {
-			sanitized += bytes.slice(spanStart, index);
-			spanStart = end + 1;
-		}
-		index = end;
+		if (nextEsc !== -1 && nextEsc < resumeAt) nextEsc = bytes.indexOf("\x1b", resumeAt);
+		if (nextCsi8 !== -1 && nextCsi8 < resumeAt) nextCsi8 = bytes.indexOf("\x9b", resumeAt);
 	}
 	return spanStart === 0 ? bytes : sanitized + bytes.slice(spanStart);
 }
+
+/** @internal Exposed for differential unit tests and benchmarks. */
+export const __stripTerminalEraseControlsForTest = stripTerminalEraseControls;
 type InputListenerResult = { consume?: boolean; data?: string } | undefined;
 type InputListener = (data: string) => InputListenerResult;
 type PostRenderEmission = {
@@ -259,9 +273,15 @@ export type MouseSelectionPoint = {
 /** Granularity a manual selection extends by: single click, double click, triple click. */
 type MouseSelectionMode = "char" | "word" | "line";
 
+const SGR_MOUSE_EVENT_PATTERN = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
+const CELL_SIZE_RESPONSE_PATTERN = /^\x1b\[6;(\d+);(\d+)t$/;
+
 /** Parse xterm SGR mouse reports for wheel, left-click, drag, and release events. */
 export function parseSgrMouseEvent(data: string): MouseEvent | undefined {
-	const match = data.match(/^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/);
+	if (data.length < 9 || data.charCodeAt(0) !== 0x1b || data.charCodeAt(1) !== 0x5b || data.charCodeAt(2) !== 0x3c) {
+		return undefined;
+	}
+	const match = SGR_MOUSE_EVENT_PATTERN.exec(data);
 	if (!match) return undefined;
 	const button = Number(match[1]);
 	const x = Number(match[2]);
@@ -832,6 +852,10 @@ function safeRenderComponentWithViewportAnchorSource(
 	}
 }
 
+// Count UTF-16 payloads independently even when strings share storage. A single
+// oversized row should bypass caching rather than displace a working viewport.
+const LINE_CACHE_ENTRY_BYTES = 256 * 1024;
+
 type LineNormalizationCacheEntry = {
 	normalized: string;
 	terminated: string;
@@ -858,6 +882,7 @@ type TuiRenderCounterSnapshot = {
 	widthReflowVisibleWidthCalls: number;
 	kittyPlacementScanRows: number;
 	kittyPlacementReferenceRows: number;
+	eraseControlScanRows: number;
 	/** Rows copied into the frame while the render scope is layout-only. */
 	layoutAssemblyRows: number;
 	/** Off-screen prefix comparisons performed by a layout-only frame. */
@@ -1075,13 +1100,30 @@ export class TUI extends Container {
 	#restartDurableWidth = 0;
 	#transcriptIdentityReplaced = false;
 	#transcriptRebuildPending = false;
-	#lineNormalizationCache = new Map<string, LineNormalizationCacheEntry>();
-	#lineEmitWidthCache = new Map<string, number>();
-	#lineTruncationCache = new Map<string, string>();
+	#lineEmitWidthCache = new LRUCache<string, number>({
+		maxSize: 2 * 1024 * 1024,
+		maxEntrySize: LINE_CACHE_ENTRY_BYTES,
+		sizeCalculation: (_, key) => 8 + key.length * 2,
+	});
+	#lineNormalizationCache = new LRUCache<string, LineNormalizationCacheEntry>({
+		maxSize: 4 * 1024 * 1024,
+		maxEntrySize: LINE_CACHE_ENTRY_BYTES,
+		sizeCalculation: (entry, key) => 32 + (key.length + entry.normalized.length + entry.terminated.length) * 2,
+		dispose: entry => {
+			this.#lineEmitWidthCache.delete(entry.terminated);
+		},
+	});
+	#lineTruncationCache = new LRUCache<string, string>({
+		maxSize: 2 * 1024 * 1024,
+		maxEntrySize: LINE_CACHE_ENTRY_BYTES,
+		sizeCalculation: (value, key) => 16 + (key.length + value.length) * 2,
+	});
 	#lineNormalizationCacheLimit = 0;
 	#lineTruncationCacheLimit = 0;
 	#previousWidth = 0;
 	#previousHeight = 0;
+	// Contiguous physical rows painted since terminal handoff, including native history.
+	#ownedTerminalRows = 0;
 	#focusedComponent: Component | null = null;
 	#inputListeners = new Set<InputListener>();
 	#viewportAnchorRenderCache:
@@ -1096,6 +1138,7 @@ export class TUI extends Container {
 				kittyPlacements: KittyPlacementReference[][];
 		  }
 		| undefined;
+	#childSafeLinesCache = new WeakMap<Component, { raw: string[]; safe: string[] }>();
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	onDebug?: () => void;
@@ -1133,6 +1176,7 @@ export class TUI extends Container {
 	#tabWidthRepairPending = false;
 	#forcedRenderQueued = false;
 	#restartViewportRepaintPending = false;
+	#handoffHeight = 0;
 	#lastObservedWidth = 0;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
@@ -1162,6 +1206,7 @@ export class TUI extends Container {
 	#viewportTopRow = 0; // Content row currently mapped to screen row 0
 	#scrollbackResumeViewportTop: number | undefined; // Reflowed history below this frontier is already committed
 	#nativeScrollbackViewportTop = 0;
+	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
 	#manualViewportTop: number | undefined;
@@ -1274,6 +1319,7 @@ export class TUI extends Container {
 		widthReflowVisibleWidthCalls: 0,
 		kittyPlacementScanRows: 0,
 		kittyPlacementReferenceRows: 0,
+		eraseControlScanRows: 0,
 		layoutAssemblyRows: 0,
 		layoutOffscreenPrefixCompares: 0,
 		layoutPrefixLineCopies: 0,
@@ -1288,6 +1334,7 @@ export class TUI extends Container {
 			widthReflowVisibleWidthCalls: 0,
 			kittyPlacementScanRows: 0,
 			kittyPlacementReferenceRows: 0,
+			eraseControlScanRows: 0,
 			layoutAssemblyRows: 0,
 			layoutOffscreenPrefixCompares: 0,
 			layoutPrefixLineCopies: 0,
@@ -1509,6 +1556,7 @@ export class TUI extends Container {
 
 	setClearOnShrink(enabled: boolean): void {
 		this.#clearOnShrink = enabled;
+		if (!enabled) this.#compactReplayFrontier = false;
 	}
 
 	/** Overlays rely on padded rows, so contraction replays only without them. */
@@ -1590,12 +1638,14 @@ export class TUI extends Container {
 	override removeChild(component: Component): void {
 		this.#invalidateFocusForRemovedTree(component);
 		super.removeChild(component);
+		this.#childSafeLinesCache.delete(component);
 		if (component === this.#viewportAnchorComponent) this.#viewportAnchorRenderCache = undefined;
 	}
 
 	override clear(): void {
 		for (const child of this.children) this.#invalidateFocusForRemovedTree(child);
 		super.clear();
+		this.#childSafeLinesCache = new WeakMap();
 		this.#viewportAnchorRenderCache = undefined;
 	}
 
@@ -1657,6 +1707,7 @@ export class TUI extends Container {
 		return this.#viewportAnchorComponent;
 	}
 	#captureManualResumeViewportTop(): void {
+		this.#compactReplayFrontier = false;
 		if (this.#latestRenderedFrontierSpacerLineCount === 0) return;
 		const committedFrontier = this.#scrollbackResumeViewportTop ?? this.#nativeScrollbackViewportTop;
 		this.#manualResumeViewportTop = committedFrontier > 0 ? committedFrontier : undefined;
@@ -1671,6 +1722,7 @@ export class TUI extends Container {
 		this.#viewportAnchorFrame = null;
 		this.#scrollbackResumeViewportTop = undefined;
 		this.#nativeScrollbackViewportTop = 0;
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
@@ -2023,6 +2075,7 @@ export class TUI extends Container {
 	showOverlay(component: Component, options?: OverlayOptions): OverlayHandle {
 		const entry = { component, options, preFocus: this.#focusedComponent, hidden: false, mouseBounds: undefined };
 
+		this.#compactReplayFrontier = false;
 		this.overlayStack.push(entry);
 		// Only focus if overlay is actually visible
 		if (this.#isOverlayVisible(entry)) {
@@ -3038,11 +3091,13 @@ export class TUI extends Container {
 			this.#manualViewportTop === undefined &&
 			(this.#previousLines.length > 0 || this.#maxLinesRendered > 0);
 		if (this.#restartViewportRepaintPending) {
+			this.#handoffHeight = this.terminal.rows;
 			this.#restartDurableLineCount = this.#durableLineCount;
 			this.#restartDurableRenderedLines = this.#durableRenderedLines.slice();
 			this.#restartDurableRawLines = this.#durableRawLines.slice();
 			this.#restartDurableWidth = this.#previousWidth;
 		} else {
+			this.#handoffHeight = 0;
 			this.#restartDurableLineCount = 0;
 			this.#restartDurableRenderedLines = [];
 			this.#restartDurableRawLines = [];
@@ -3055,6 +3110,9 @@ export class TUI extends Container {
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
 		this.#durableLineCount = 0;
+		// Foreground output may establish a new native frontier while suspended.
+		// A compact replay from the previous lifecycle cannot authorize clearing it.
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#durableRenderedLines.length = 0;
 		this.#durableRawLines.length = 0;
@@ -3065,6 +3123,7 @@ export class TUI extends Container {
 		this.#lineEmitWidthCache.clear();
 		this.#previousWidth = 0;
 		this.#previousHeight = 0;
+		this.#ownedTerminalRows = 0;
 		this.#cursorRow = 0;
 		this.#hardwareCursorRow = 0;
 		this.#viewportTopRow = 0;
@@ -3493,100 +3552,110 @@ export class TUI extends Container {
 			data = current;
 		}
 
-		let mouse = parseSgrMouseEvent(data);
-		if (mouse) {
-			// A held selection may leave the window; clamp it to the nearest cell so
-			// the drag keeps extending instead of being discarded.
-			if (this.#mouseButtonDown && (mouse.kind === "drag" || mouse.kind === "release" || mouse.kind === "wheel")) {
-				mouse = {
-					...mouse,
-					x: Math.min(mouse.x, this.terminal.columns),
-					y: Math.min(mouse.y, this.terminal.rows),
-				};
+		if (data.charCodeAt(0) === 0x1b) {
+			let mouse = parseSgrMouseEvent(data);
+			if (mouse) {
+				// A held selection may leave the window; clamp it to the nearest cell so
+				// the drag keeps extending instead of being discarded.
+				if (
+					this.#mouseButtonDown &&
+					(mouse.kind === "drag" || mouse.kind === "release" || mouse.kind === "wheel")
+				) {
+					mouse = {
+						...mouse,
+						x: Math.min(mouse.x, this.terminal.columns),
+						y: Math.min(mouse.y, this.terminal.rows),
+					};
+				}
+				// Coordinates outside the current terminal cannot name a visible cell.
+				if (mouse.x > this.terminal.columns || mouse.y > this.terminal.rows) {
+					this.#clearMouseSelection();
+					this.#resetClickCount();
+					return;
+				}
+				if (mouse.kind === "wheel" && this.#mouseButtonDown && this.#mouseSelectionAnchor !== null) {
+					// Wheel during a held drag scrolls under the pointer and keeps extending.
+					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+					this.#extendMouseSelectionAt(mouse);
+					this.#updateMouseAutoScroll();
+				} else if (mouse.kind === "wheel") {
+					this.#clearMouseSelection();
+					this.#resetClickCount();
+					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+				} else if (mouse.kind === "click") {
+					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
+					if (focusedOverlay) {
+						if (!this.#isOverlayVisible(focusedOverlay)) {
+							focusedOverlay.mouseBounds = undefined;
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+						const bounds = focusedOverlay.mouseBounds;
+						if (bounds?.termWidth !== this.terminal.columns || bounds.termHeight !== this.terminal.rows) {
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+
+						if (
+							!bounds ||
+							mouse.x < bounds.col + 1 ||
+							mouse.x > bounds.col + bounds.width ||
+							mouse.y < bounds.row + 1 ||
+							mouse.y > bounds.row + bounds.height
+						) {
+							this.#clearMouseSelection();
+							this.#resetClickCount();
+							return;
+						}
+						this.#clearMouseSelection();
+						this.#resetClickCount();
+						this.#focusedComponent?.handleMouse?.({
+							...mouse,
+							localX: mouse.x - bounds.col,
+							localY: mouse.y - bounds.row,
+						});
+					} else {
+						this.#beginMouseSelection(mouse);
+						this.#focusedComponent?.handleMouse?.(mouse);
+					}
+				} else if (mouse.kind === "drag") {
+					this.#updateMouseSelection(mouse);
+				} else {
+					this.#finishMouseSelection(mouse);
+				}
+				this.requestRender(false, "mouse");
+				return;
 			}
-			// Coordinates outside the current terminal cannot name a visible cell.
-			if (mouse.x > this.terminal.columns || mouse.y > this.terminal.rows) {
+			// SGR-looking reports, including malformed reports, are terminal controls.
+			if (data.startsWith("\x1b[<")) {
 				this.#clearMouseSelection();
 				this.#resetClickCount();
 				return;
 			}
-			if (mouse.kind === "wheel" && this.#mouseButtonDown && this.#mouseSelectionAnchor !== null) {
-				// Wheel during a held drag scrolls under the pointer and keeps extending.
-				this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
-				this.#extendMouseSelectionAt(mouse);
-				this.#updateMouseAutoScroll();
-			} else if (mouse.kind === "wheel") {
-				this.#clearMouseSelection();
-				this.#resetClickCount();
-				this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
-			} else if (mouse.kind === "click") {
-				const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
-				if (focusedOverlay) {
-					if (!this.#isOverlayVisible(focusedOverlay)) {
-						focusedOverlay.mouseBounds = undefined;
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
-					const bounds = focusedOverlay.mouseBounds;
-					if (bounds?.termWidth !== this.terminal.columns || bounds.termHeight !== this.terminal.rows) {
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
 
-					if (
-						!bounds ||
-						mouse.x < bounds.col + 1 ||
-						mouse.x > bounds.col + bounds.width ||
-						mouse.y < bounds.row + 1 ||
-						mouse.y > bounds.row + bounds.height
-					) {
-						this.#clearMouseSelection();
-						this.#resetClickCount();
-						return;
-					}
-					this.#clearMouseSelection();
-					this.#resetClickCount();
-					this.#focusedComponent?.handleMouse?.({
-						...mouse,
-						localX: mouse.x - bounds.col,
-						localY: mouse.y - bounds.row,
-					});
-				} else {
-					this.#beginMouseSelection(mouse);
-					this.#focusedComponent?.handleMouse?.(mouse);
-				}
-			} else if (mouse.kind === "drag") {
-				this.#updateMouseSelection(mouse);
-			} else {
-				this.#finishMouseSelection(mouse);
+			// Consume terminal cell size responses without blocking unrelated input.
+			if (this.#consumeCellSizeResponse(data)) {
+				return;
 			}
-			this.requestRender(false, "mouse");
-			return;
-		}
-		// SGR-looking reports, including malformed reports, are terminal controls.
-		if (data.startsWith("\x1b[<")) {
-			this.#clearMouseSelection();
-			this.#resetClickCount();
-			return;
-		}
 
-		// Consume terminal cell size responses without blocking unrelated input.
-		if (this.#consumeCellSizeResponse(data)) {
-			return;
-		}
-
-		// DA1 and XTSMGRAPHICS replies belong to the sixel probe, whose listener runs
-		// above. Reaching this point means the probe already finished, timed out, or
-		// was cleared by a stop()/start() cycle while the terminal still owed the
-		// reply. These are terminal-to-host reports, never user input, so drop them
-		// instead of typing them into the focused component.
-		if (DEVICE_REPORT_PATTERN.test(data)) {
-			return;
+			// DA1 and XTSMGRAPHICS replies belong to the sixel probe, whose listener runs
+			// above. Reaching this point means the probe already finished, timed out, or
+			// was cleared by a stop()/start() cycle while the terminal still owed the
+			// reply. These are terminal-to-host reports, never user input, so drop them
+			// instead of typing them into the focused component.
+			if (
+				data.length >= 4 &&
+				data.charCodeAt(1) === 0x5b &&
+				data.charCodeAt(2) === 0x3f &&
+				DEVICE_REPORT_PATTERN.test(data)
+			) {
+				return;
+			}
 		}
 		// Global debug key handler (registry: tui.global.debug, default Shift+Ctrl+D)
-		if (getKeybindings().matches(data, "tui.global.debug") && this.onDebug) {
+		if (this.onDebug && getKeybindings().matches(data, "tui.global.debug")) {
 			this.onDebug();
 			return;
 		}
@@ -3609,7 +3678,7 @@ export class TUI extends Container {
 		// The focused component can decide how to handle Ctrl+C
 		if (this.#focusedComponent?.handleInput) {
 			// Filter out key release events unless component opts in
-			if (isKeyRelease(data) && !this.#focusedComponent.wantsKeyRelease) {
+			if (!this.#focusedComponent.wantsKeyRelease && isKeyRelease(data)) {
 				return;
 			}
 			this.#focusedComponent.handleInput(data);
@@ -4149,7 +4218,17 @@ export class TUI extends Container {
 
 	#consumeCellSizeResponse(data: string): boolean {
 		// Response format: ESC [ 6 ; height ; width t
-		const match = data.match(/^\x1b\[6;(\d+);(\d+)t$/);
+		if (
+			data.length < 8 ||
+			data.charCodeAt(0) !== 0x1b ||
+			data.charCodeAt(1) !== 0x5b ||
+			data.charCodeAt(2) !== 0x36 ||
+			data.charCodeAt(3) !== 0x3b ||
+			data.charCodeAt(data.length - 1) !== 0x74
+		) {
+			return false;
+		}
+		const match = CELL_SIZE_RESPONSE_PATTERN.exec(data);
 		if (!match) {
 			return false;
 		}
@@ -4507,7 +4586,7 @@ export class TUI extends Container {
 		if (cached !== undefined) return cached;
 		const normalized = normalizeTerminalOutput(line);
 		const terminated = normalized + (normalized.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET);
-		const entry = { normalized, terminated, width: undefined };
+		const entry = { normalized, terminated, width: isPrintableAscii(normalized) ? normalized.length : undefined };
 		this.#lineNormalizationCache.set(line, entry);
 		return entry;
 	}
@@ -4516,23 +4595,9 @@ export class TUI extends Container {
 		const limit = Math.max(1, lineCount * 2);
 		this.#lineNormalizationCacheLimit = limit;
 		this.#lineTruncationCacheLimit = limit;
-		while (this.#lineNormalizationCache.size > limit) {
-			const key = this.#lineNormalizationCache.keys().next().value;
-			if (key === undefined) break;
-			const entry = this.#lineNormalizationCache.get(key);
-			if (entry !== undefined) this.#lineEmitWidthCache.delete(entry.terminated);
-			this.#lineNormalizationCache.delete(key);
-		}
-		while (this.#lineTruncationCache.size > limit) {
-			const key = this.#lineTruncationCache.keys().next().value;
-			if (key === undefined) break;
-			this.#lineTruncationCache.delete(key);
-		}
-		while (this.#lineEmitWidthCache.size > limit * 2) {
-			const key = this.#lineEmitWidthCache.keys().next().value;
-			if (key === undefined) break;
-			this.#lineEmitWidthCache.delete(key);
-		}
+		while (this.#lineNormalizationCache.size > limit) this.#lineNormalizationCache.pop();
+		while (this.#lineTruncationCache.size > limit) this.#lineTruncationCache.pop();
+		while (this.#lineEmitWidthCache.size > limit * 2) this.#lineEmitWidthCache.pop();
 	}
 
 	getLineRenderCacheStats(): {
@@ -4540,45 +4605,58 @@ export class TUI extends Container {
 		truncationSize: number;
 		normalizationLimit: number;
 		truncationLimit: number;
+		retainedBytes: number;
+		byteLimit: number;
 	} {
 		return {
 			normalizationSize: this.#lineNormalizationCache.size,
 			truncationSize: this.#lineTruncationCache.size,
 			normalizationLimit: this.#lineNormalizationCacheLimit,
 			truncationLimit: this.#lineTruncationCacheLimit,
+			retainedBytes:
+				this.#lineNormalizationCache.calculatedSize +
+				this.#lineTruncationCache.calculatedSize +
+				this.#lineEmitWidthCache.calculatedSize,
+			byteLimit:
+				this.#lineNormalizationCache.maxSize + this.#lineTruncationCache.maxSize + this.#lineEmitWidthCache.maxSize,
 		};
 	}
 
 	#normalizeLinesForEmit(lines: string[], width: number, start = 0): string[] {
 		const widthCheckIndexes: number[] = [];
-		const widthCheckLines: string[] = [];
-		const retainedWidths: (number | undefined)[] = [];
+		let unmeasured: Set<LineNormalizationCacheEntry> | undefined;
+		const pendingEntries: LineNormalizationCacheEntry[] = [];
 		for (let i = start; i < lines.length; i++) {
 			const line = lines[i];
 			if (TERMINAL.isImageLine(line)) continue;
 			const entry = this.#normalizeLineForRender(line);
-			const { normalized, terminated } = entry;
-			if (isPrintableAscii(normalized) && normalized.length <= width) {
-				entry.width = normalized.length;
-				this.#lineEmitWidthCache.set(terminated, normalized.length);
-				lines[i] = terminated;
+			if (entry.width !== undefined && entry.width <= width) {
+				this.#lineEmitWidthCache.set(entry.terminated, entry.width);
+				lines[i] = entry.terminated;
 				continue;
 			}
 			widthCheckIndexes.push(i);
-			retainedWidths.push(entry.width);
-			if (entry.width === undefined) widthCheckLines.push(normalized);
+			pendingEntries.push(entry);
+			if (entry.width === undefined) {
+				unmeasured ??= new Set();
+				unmeasured.add(entry);
+			}
 		}
 
-		const widths = widthCheckLines.length === 0 ? [] : visibleWidths(widthCheckLines);
+		if (pendingEntries.length === 0) return lines;
+		// Duplicate rows share one cache entry and therefore one batch slot.
+		if (unmeasured) {
+			const widths = visibleWidths(Array.from(unmeasured, entry => entry.normalized));
+			let measuredIndex = 0;
+			for (const entry of unmeasured) entry.width = widths[measuredIndex++] ?? 0;
+		}
 		const truncateIndexes: number[] = [];
 		const truncateLines: string[] = [];
-		let measuredIndex = 0;
 		for (let i = 0; i < widthCheckIndexes.length; i++) {
 			const lineIndex = widthCheckIndexes[i];
-			const entry = this.#normalizeLineForRender(lines[lineIndex]);
+			const entry = pendingEntries[i];
 			const { normalized } = entry;
-			const measuredWidth = retainedWidths[i] ?? widths[measuredIndex++] ?? 0;
-			entry.width = measuredWidth;
+			const measuredWidth = entry.width ?? 0;
 			if (measuredWidth <= width) {
 				this.#lineEmitWidthCache.set(entry.terminated, measuredWidth);
 				lines[lineIndex] = entry.terminated;
@@ -4598,14 +4676,16 @@ export class TUI extends Container {
 			truncateLines.push(normalized);
 		}
 
-		const truncated = truncateLines.length === 0 ? [] : truncateLinesToWidth(truncateLines, width, Ellipsis.Omit);
+		if (truncateLines.length === 0) return lines;
+		const truncated = truncateLinesToWidth(truncateLines, width, Ellipsis.Omit);
+		const truncatedWidths = emittedLineWidths(truncated);
 		for (let i = 0; i < truncateIndexes.length; i++) {
 			const lineIndex = truncateIndexes[i];
 			const normalized = truncateLines[i];
 			const truncatedLine = truncated[i] ?? "";
 			const terminated = truncatedLine + (truncatedLine.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET);
 			this.#lineTruncationCache.set(`${width}\0${normalized}`, terminated);
-			this.#lineEmitWidthCache.set(terminated, visibleWidth(truncatedLine));
+			this.#lineEmitWidthCache.set(terminated, truncatedWidths[i] ?? 0);
 			lines[lineIndex] = terminated;
 		}
 
@@ -4933,6 +5013,20 @@ export class TUI extends Container {
 			this.#rasterCleanup.size === 0 &&
 			!visibleLines.some(line => TERMINAL.isImageLine(line));
 		let buffer = `${preserveRasterLeases ? "\x1b[?2026h" : ""}${deletePlan.output}${preserveRasterLeases ? "\x1b[?25l" : ""}`;
+		// Growth can expose shell rows above the old frame. Before homing, extend
+		// from its cursor-relative bottom: LF consumes space below it or scrolls
+		// the exposed rows back into history, without guessing which host we have.
+		if (this.#handoffHeight > 0 && height > this.#handoffHeight) {
+			// The shell controls the cursor during handoff. Move down relative to
+			// its position (clamped by the terminal), not the reset TUI cursor.
+			if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+			buffer += "\n".repeat(height - this.#handoffHeight);
+		} else if (this.#previousHeight > 0 && height > this.#previousHeight && height > this.#ownedTerminalRows) {
+			const cursorScreenRow = this.#hardwareCursorRow - this.#viewportTopRow;
+			const down = Math.min(this.#previousHeight, this.#ownedTerminalRows) - 1 - cursorScreenRow;
+			if (down > 0) buffer += `\x1b[${down}B`;
+			buffer += "\n".repeat(height - this.#ownedTerminalRows);
+		}
 		if (!preserveRasterLeases) buffer += "\x1b[H";
 		const committedTranscriptRows: Array<number | null> = [];
 		for (let screenRow = 0; screenRow < height; screenRow++) {
@@ -4985,6 +5079,7 @@ export class TUI extends Container {
 			lines.length,
 			() => {
 				contentWritten = true;
+				this.#ownedTerminalRows = Math.max(this.#ownedTerminalRows, height);
 				this.#hardwareCursorRow = cursorToRow;
 				this.#committedTranscriptRows = committedTranscriptRows;
 				this.#cursorRow = Math.max(0, lines.length - 1);
@@ -5160,6 +5255,61 @@ export class TUI extends Container {
 		return { newLines: nextRendered, rawLines: nextRaw, diffStart: winTop, cursorPos };
 	}
 
+	/**
+	 * Memoize `stripTerminalEraseControls` per top-level child by immutable string
+	 * reference identity. Snapshotting `raw` ensures an in-place mutation to a
+	 * component's returned `string[]` array cannot bypass erase-control stripping,
+	 * while containers that rebuild `string[]` every frame still hit O(1) for
+	 * every unchanged prefix row.
+	 */
+	#sanitizeChildLines(child: Component, lines: string[]): string[] {
+		const prev = this.#childSafeLinesCache.get(child);
+		const count = lines.length;
+		if (prev !== undefined && prev.raw.length === count) {
+			let allUnchanged = true;
+			for (let i = 0; i < count; i += 1) {
+				if (lines[i] !== prev.raw[i]) {
+					allUnchanged = false;
+					break;
+				}
+			}
+			if (allUnchanged) return prev.safe;
+		}
+
+		const safe = new Array<string>(count);
+		const rawSnapshot = new Array<string>(count);
+		if (prev !== undefined) {
+			const prevRaw = prev.raw;
+			const prevSafe = prev.safe;
+			const shared = Math.min(count, prevRaw.length);
+			for (let i = 0; i < shared; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				if (line === prevRaw[i]) {
+					safe[i] = prevSafe[i]!;
+				} else {
+					TUI.#renderCounters.eraseControlScanRows += 1;
+					safe[i] = stripTerminalEraseControls(line);
+				}
+			}
+			for (let i = shared; i < count; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				TUI.#renderCounters.eraseControlScanRows += 1;
+				safe[i] = stripTerminalEraseControls(line);
+			}
+		} else {
+			for (let i = 0; i < count; i += 1) {
+				const line = lines[i]!;
+				rawSnapshot[i] = line;
+				TUI.#renderCounters.eraseControlScanRows += 1;
+				safe[i] = stripTerminalEraseControls(line);
+			}
+		}
+		this.#childSafeLinesCache.set(child, { raw: rawSnapshot, safe });
+		return safe;
+	}
+
 	#doRender(): void {
 		if (this.#stopped || !this.terminalAvailable) return;
 		const layoutSpareValid = this.#layoutSpareValid;
@@ -5235,7 +5385,7 @@ export class TUI extends Container {
 			const rendered = reuseCached
 				? cached.rendered
 				: safeRenderComponentWithViewportAnchors(child, width, "tui-child");
-			const safeLines = reuseCached ? cached.safeLines : rendered.lines.map(stripTerminalEraseControls);
+			const safeLines = reuseCached ? cached.safeLines : this.#sanitizeChildLines(child, rendered.lines);
 			const kittyPlacements = reuseCached
 				? cached.kittyPlacements
 				: TERMINAL.imageProtocol === ImageProtocol.Kitty
@@ -5315,6 +5465,17 @@ export class TUI extends Container {
 			this.#lineEmitWidthCache.clear();
 		}
 		const heightChanged = this.#previousHeight !== 0 && this.#previousHeight !== height;
+		// A compact pinned frame can leave the cursor on the bottom row. On height
+		// growth some hosts pull history back into view and others leave it committed.
+		// Rebuild on that resize event rather than guessing the new native frontier.
+		const ambiguousHeightGrowth =
+			this.#clearOnShrinkReplays() &&
+			this.#compactReplayFrontier &&
+			hasStickySuffix &&
+			frontierPreviousHeight > 0 &&
+			height > frontierPreviousHeight &&
+			prevViewportTop > 0 &&
+			this.#hardwareCursorRow - prevViewportTop === frontierPreviousHeight - 1;
 		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
 		let coalescedWidthAppend = false;
 		const VIEWPORT_NORMALIZE_OVERSCAN = TUI.#viewportNormalizeOverscan;
@@ -5325,7 +5486,7 @@ export class TUI extends Container {
 		let usedWindowNormalize = false;
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
-		let strandedContractionReplay = false;
+		let retainedFrontierContraction = false;
 		if (reusedAnchor !== null && layoutPrefixEligible && !layoutPrefixBlocked) {
 			const reused = this.#reuseCachedLayoutPrefix(
 				width,
@@ -5370,28 +5531,21 @@ export class TUI extends Container {
 				// would otherwise stay on screen as a blank gap above the pinned component.
 				const preserveLiveFrontier =
 					!this.#clearOnShrinkReplays() &&
+					!ambiguousHeightGrowth &&
 					!transcriptIdentityReplaced &&
 					!transcriptRebuildPending &&
 					frontierPreviousWidth === width &&
 					(frontierPreviousHeight === height || this.#viewportRepaintHost());
-				// Padding to the committed frontier keeps scrollback rows from being
-				// repainted, but when the contraction ends the transcript at or above that
-				// frontier the padded viewport holds nothing but spacer rows. Replay the
-				// frame instead of leaving a blank screen above the pinned component. A
-				// pinned suffix that already fills the viewport hides the spacers, so it
-				// keeps the frontier and its scrollback.
-				strandedContractionReplay =
+				// A retained-frontier contraction must stay on the viewport-only path so
+				// default (clearOnShrink off) hosts preserve committed scrollback. Keep the
+				// frontier padding and let the viewport repaint below fill or clear rows.
+				retainedFrontierContraction =
 					preserveLiveFrontier &&
 					!heightChanged &&
 					frontierPreviousHeight === height &&
-					this.overlayStack.length === 0 &&
 					prevViewportTop > 0 &&
-					sourceTranscriptLineCount > 0 &&
-					sourceTranscriptLineCount <= prevViewportTop &&
-					newLines.length < prevViewportTop + height &&
-					newLines.length - sourceTranscriptLineCount < height;
-				const minimumLineCount =
-					preserveLiveFrontier && !strandedContractionReplay ? prevViewportTop + height : height;
+					newLines.length < this.#latestRenderedLines.length - this.#latestRenderedFrontierSpacerLineCount;
+				const minimumLineCount = preserveLiveFrontier ? prevViewportTop + height : height;
 				const padded = this.#padBeforeBottomPinnedComponent(
 					newLines,
 					minimumLineCount,
@@ -5639,7 +5793,12 @@ export class TUI extends Container {
 			targetViewportTopOrAllowPastLiveBottom?: number | boolean,
 			allowPastLiveBottom?: boolean,
 		) => boolean;
-		const fullRender = (clear: boolean, reason = "full render", forceScrollbackClear = false): void => {
+		const fullRender = (
+			clear: boolean,
+			reason = "full render",
+			forceScrollbackClear = false,
+			compactReplay = false,
+		): void => {
 			if (
 				clear &&
 				!forceScrollbackClear &&
@@ -5679,7 +5838,9 @@ export class TUI extends Container {
 			if (
 				!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 					this.#cursorRow = cursorRow;
+					this.#ownedTerminalRows = newLines.length;
 					this.#hardwareCursorRow = toRow;
+					this.#compactReplayFrontier = compactReplay;
 					this.#maxLinesRendered = clear ? newLines.length : Math.max(this.#maxLinesRendered, newLines.length);
 					this.#viewportTopRow = Math.max(0, this.#maxLinesRendered - height);
 					this.#nativeScrollbackViewportTop = clear
@@ -5756,6 +5917,10 @@ export class TUI extends Container {
 		}
 		if (tabWidthRepairPending && !initialRender) {
 			fullRender(true, "tab width changed", true);
+			return;
+		}
+		if (ambiguousHeightGrowth && !initialRender) {
+			fullRender(true, "terminal height changed with bottom cursor", true);
 			return;
 		}
 		// A width change may only use the durable append path when the current raw
@@ -5901,6 +6066,7 @@ export class TUI extends Container {
 				this.#restartDurableRenderedLines = [];
 				this.#restartDurableRawLines = [];
 				this.#restartDurableWidth = 0;
+				this.#handoffHeight = 0;
 				this.#restartViewportRepaintPending = false;
 			}
 			return;
@@ -5966,22 +6132,13 @@ export class TUI extends Container {
 			return;
 		}
 
-		// Content shrunk below the previous render and no overlays - re-render to clear empty rows
-		// (overlays need the padding, so only do this when no overlays are active)
-		// Configurable via setClearOnShrink() or GJC_CLEAR_ON_SHRINK=0 env var
-		// Erase native scrollback too: scrolled-off rows cannot be pulled back into the
-		// viewport, and repainting them on screen would duplicate them in history.
+		// Content shrunk below the previous render and no overlays - re-render to clear empty rows.
+		// This is the explicit clearOnShrink opt-in. Erasing native scrollback also removes
+		// pre-TUI/shell history the application cannot reconstruct, so it must never run
+		// without current consent (configured via setClearOnShrink() or GJC_CLEAR_ON_SHRINK).
 		if (this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length) {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "clearOnShrink", true);
-			return;
-		}
-		// Default (clearOnShrink off) still replays when frontier padding would leave the
-		// viewport with no transcript row, e.g. a tall live block collapsing back into
-		// history. Same scrollback erase as above, for the same duplication reason.
-		if (strandedContractionReplay) {
-			logRedraw(`stranded contraction (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "stranded contraction", true);
+			fullRender(true, "clearOnShrink", true, true);
 			return;
 		}
 
@@ -6251,7 +6408,7 @@ export class TUI extends Container {
 					if (displacedRows < visibleRows - offset) continue;
 					const reason = `offscreen insertion displaced committed rows (${firstChanged} < ${prevViewportTop}, offset=${offset}/${visibleRows})`;
 					logRedraw(reason);
-					if (useViewportRepaintPath) viewportRepaint(reason);
+					if (useViewportRepaintPath || retainedFrontierContraction) viewportRepaint(reason);
 					else fullRender(true, reason);
 					return;
 				}
@@ -6290,7 +6447,7 @@ export class TUI extends Container {
 
 		if (firstChanged < prevViewportTop && !durableAppend) {
 			logRedraw(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
-			if (useViewportRepaintPath) {
+			if (useViewportRepaintPath || retainedFrontierContraction) {
 				viewportRepaint(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
 			} else {
 				fullRender(true, "firstChanged < viewportTop");
@@ -6482,6 +6639,11 @@ export class TUI extends Container {
 				() => {
 					this.#hardwareCursorRow = toRow;
 					this.#cursorRow = Math.max(0, newLines.length - 1);
+					const scrolled = Math.max(0, newLines.length - Math.max(height, this.#previousLines.length));
+					this.#ownedTerminalRows = Math.max(
+						Math.min(newLines.length, height),
+						this.#ownedTerminalRows + scrolled,
+					);
 					this.#maxLinesRendered = newLines.length;
 					this.#viewportTopRow = Math.max(0, newLines.length - height);
 					this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, this.#viewportTopRow);

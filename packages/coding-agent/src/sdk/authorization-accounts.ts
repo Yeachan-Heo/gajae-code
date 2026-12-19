@@ -11,8 +11,9 @@ import {
 	getProviderAuthDescriptor,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { logger } from "@gajae-code/utils";
 import type { Settings } from "../config/settings";
-import { clearPersistentPinForRemovedRows } from "../session/account-inventory";
+import { persistentPinRemovalPatches } from "../session/account-inventory";
 import { EXTERNAL_PROVIDER_LABELS, type ImportableCredential } from "../setup/credential-import";
 
 export interface AuthorizationAccount {
@@ -72,27 +73,31 @@ function displayLabel(text: string): string {
 	return safe.length > 120 ? `${safe.slice(0, 119)}…` : safe;
 }
 
-function accountLabel(row: CredentialInventoryRecord, key: string | undefined): string {
+function accountLabel(auth: AuthStorage, row: CredentialInventoryRecord, apiKey: string | undefined): string {
 	if (row.credentialKind === "api_key")
-		return key && key.length >= 12 ? `API key …${displayLabel(key.slice(-4))}` : "API key";
+		return apiKey && apiKey.length >= 12 ? `API key …${displayLabel(apiKey.slice(-4))}` : "API key";
 	// Not identityLabel: it can be an internal id (a Google Cloud project), not a name a person picked.
-	const identity = row.email ?? row.organizationName;
+	// Imported OAuth metadata is untrusted, so a value carrying the row's own access or refresh token
+	// is never shown. The check runs against the stored credential: the snapshot redacts the refresh.
+	const identity = [row.email, row.organizationName].find(
+		value => value && !auth.credentialRowExposedBy(row.provider, row.id, value),
+	);
 	return identity ? displayLabel(identity) : "Signed-in account";
 }
 
 export function listAccounts(auth: AuthStorage, provider: string): AuthorizationAccount[] {
 	const storageProvider = resolveOAuthStorageProvider(provider);
-	const keys = new Map<number, string>();
+	const apiKeys = new Map<number, string>();
 	for (const entry of auth.exportSnapshot().credentials)
 		if (entry.provider === storageProvider && entry.credential.type === "api_key")
-			keys.set(entry.id, entry.credential.key);
+			apiKeys.set(entry.id, entry.credential.key);
 	return auth
 		.listCredentialInventory(storageProvider)
 		.filter(row => row.provider === storageProvider)
 		.map(row => ({
 			id: String(row.id),
 			kind: row.credentialKind,
-			label: accountLabel(row, keys.get(row.id)),
+			label: accountLabel(auth, row, apiKeys.get(row.id)),
 			active: !row.disabled,
 		}));
 }
@@ -122,9 +127,26 @@ export async function removeAccount(
 	// Listed but not locally removable: the store is a broker's (the TUI's /logout rule).
 	const target = auth.listCredentialRemovalTargets(storageProvider).find(candidate => candidate.id === id);
 	if (!target) throw new AuthorizationBrokerManagedError();
-	await clearPersistentPinForRemovedRows(settings, storageProvider, inventory, [id], { activeStoreIdentity });
-	const result = auth.removeAuthCredentialsHard(storageProvider, [target]);
-	if (result.kind !== "removed") throw new Error("Account inventory changed");
+	const ids = new Set([id]);
+	let removed = false;
+	try {
+		while (!removed) {
+			await settings.commitAtomicBatchWithCurrent(current => {
+				const patches = persistentPinRemovalPatches(current, storageProvider, inventory, ids, activeStoreIdentity);
+				// A matching pin must be durably cleared first. Re-enter the writer lock
+				// to catch any re-pin and delete only in a batch with no YAML write left.
+				if (patches.length > 0) return patches;
+				const result = auth.removeAuthCredentialsHard(storageProvider, [target]);
+				if (result.kind !== "removed") throw new Error("Account inventory changed");
+				removed = true;
+				return [];
+			});
+		}
+	} catch (error) {
+		if (!removed) throw error;
+		// A failed lock release cannot undo the deletion. Let the caller refresh its catalog.
+		logger.warn("SDK account removed but settings cleanup failed");
+	}
 }
 
 export function importCandidate(id: string, credential: ImportableCredential): AuthorizationImportCandidate {

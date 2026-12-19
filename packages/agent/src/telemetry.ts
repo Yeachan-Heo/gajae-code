@@ -23,11 +23,11 @@
  * cheap pass-throughs.
  */
 
+import { completeSimple } from "@gajae-code/ai/stream";
 import {
 	type Api,
 	type AssistantMessage,
 	type Context,
-	completeSimple,
 	type Message,
 	type Model,
 	modelSupportsServiceTier,
@@ -38,7 +38,7 @@ import {
 	shouldSendServiceTier,
 	type ToolChoice,
 	type Usage,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/types";
 import { $credentialEnv, startupProjectEnvSnapshot } from "@gajae-code/utils";
 import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 import { isDesignedError } from "@gajae-code/utils/error-classification";
@@ -653,8 +653,6 @@ function mapProviderNameToOtel(provider: string | undefined): string | undefined
 		case "amazon-bedrock":
 			return "aws.bedrock";
 		case "google":
-		case "google-antigravity":
-		case "google-gemini-cli":
 			return "gcp.gemini";
 		case "google-vertex":
 			return "gcp.vertex_ai";

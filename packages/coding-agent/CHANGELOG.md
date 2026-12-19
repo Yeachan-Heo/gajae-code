@@ -2,6 +2,690 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Added
+
+- SDK clients can request a graceful idle-host release without escalating to process signals. Unsupported hosts refuse the operation rather than using administrative close.
+
+- Surface `agy` external CLI quota in `/usage` (cache-only by default, refreshed on `/usage check`) and render `disabled` quota windows explicitly instead of 100% remaining. `gjc accounts check agy` probes the CLI even before any `agy` model is discovered.
+
+- `gjc setup provider --preset atlara` (alias: `atlara-ai`): OpenAI-compatible custom provider for Atlara (`ATLARA_API_KEY`, live `/v1/models` discovery).
+
+- Async bash, monitors, and individual task items accept opt-in `await:true`: all awaited jobs settle before one result-driven wake, while autonomous goal/todo reminders and continuation timers stay parked. User input remains available; unsupported hosts reject the option.
+- Result admission retries at most once immediately; permanent refusal surfaces job-specific diagnostics and retains outcomes for the next user turn without a retry loop. Formatting failures retain bounded original outcomes with diagnostics.
+
+- Added `/fresh-audit [--model <pattern>] [focus]` to check a session's premise with the bundled `critic` in a fresh, isolated context. The runtime builds and hashes a bundle from verbatim user requests and their images, tool calls and bounded outcomes, referenced artifact paths, and changes in transcript evidence since the previous audit. Requests and tool outcomes that compaction moved to cold storage are read back in their original form. User `!` and `$` commands are evidence, but `!!` and `$$` commands are not. It leaves out assistant prose and reasoning, masks configured secrets before serialization, and refuses request images while masking is active.
+- The critic can inspect workspace files through read-only `read`, `search`, and `find` tools, without shell or network access. While masking is active, images returned by the critic's tools are replaced with a text placeholder before reaching the model. An explicit model override pins the audit to one available, authenticated model.
+- The completed audit is saved as an `artifact://` record. The TUI shows the verdict and shares it with the session's agent only by explicit choice. SDK hosts can use the exported audit helpers. The command is unavailable over ACP.
+- Added `CreateAgentSessionOptions` fields that the audit uses to start its isolated critic, available to SDK hosts. `trustedPromptOnly` runs the session under the supplied system prompt only: it drops context files, prompt templates, slash commands, rules, discovered extensions, GJC plugin bundle tools and hooks, MCP autoload, and fork context, and the session skips template expansion, memory injection, and the IRC roster. It requires `systemPrompt`, also drops `skills`, explicit extension paths, and explicit MCP managers, and still connects GJC plugin bundle MCP servers. `loadGjcPlugins: false` leaves out GJC plugin bundle tools, hooks, and appendices (default `true`), but not their MCP servers. `skipIgnoreFiles` stops `find`, `search`, and `read` from reading ignore files, so `gitignore: true` has no effect and `read` does not retry a missing path by suffix; the workspace tree is not scanned. `findSkipsSymlinks` leaves symlinks out of `find` results.
+- `AgentSession.secretObfuscator` exposes the session's configured secret masker, and `SingleResult.effectiveModel` reports the model a task child ran on, or the resolved model when no response named one. `ExecutorOptions` gains `trustedPromptOnly`, `requiredModel`, `taskImages`, `blockImages`, `extensions`, `findSkipsSymlinks`, and `skipIgnoreFiles` for the same isolated child, and `ToolSession` gains `skipIgnoreFiles` and `findSkipsSymlinks`. The audit helpers (`runFreshAudit`, `loadFreshAuditRecord`, `renderFreshAuditMarkdown`, and the evidence builders) are exported from the package root and the SDK entry.
+
+- `/fresh-audit` includes Git status and a bounded diff for the audited directory, including staged changes. It reports unavailable Git evidence and excluded submodule working trees. Outside a repository the audit still runs. Working-tree collection requires Git 2.38 or newer.
+- Git evidence is omitted if Linux mount identity cannot be checked, a HEAD or directory pointer exceeds 1 MiB, or an inert Git command exceeds its 2 MiB per-stream capture budget (`GitOutputLimitError`). The index reader streams past ordinary records, retaining only Git links. Other Git commands retain their previous behavior.
+- The SDK exposes `FreshAuditWorkspaceState`, `collectWorkspaceState`, `hashWorkspaceState`, `assertLocalGitMetadata`, `assertNestedGitStaysLocal`, `leavesWorkspaceVolume`, `redactUnifiedDiff` and `WITHHELD_HUNK_LINE`. Evidence bundles, section hashes and `BuildEvidenceBundleInput` accept `workspace`. Prior audits without this section remain readable.
+- Git masking hides quoted filename metadata, hunk labels and individual lines of multiline literal credentials. Regex secrets allow Git collection only for short case-sensitive literal patterns with optional anchors. Otherwise the audit omits all Git evidence before collection, including status and paths. `collectEvidenceBundle` also omits Git data when given only a transcript redactor. Git-aware `redactGit` callbacks can request `withholdWorkspace` or `withholdDiff`.
+- Git masking also hides anchored literal secrets embedded in filenames, status columns, path prefixes and the recorded working directory. This can mask substrings that would remain visible in ordinary session text.
+- Git helpers add `inertWorktreeRead` to `DiffOptions`, `StatusOptions` and `head.sha` options, plus `gitVersionAtLeastInertRead`, `parseGitDirPointer`, `config.entriesOfFile` and `ls.inertGitlinks`. For audit evidence use `collectWorkspaceState`, which also checks repository metadata and directory boundaries.
+
+- After `/fresh-audit` in a saved interactive session, choose **Restart from audit** to start a clean session with the audited user requests, their images and a local copy of the audit. No verdict automatically starts a session. An `INSUFFICIENT_EVIDENCE` verdict or a live `ralplan` or `ultragoal` workflow blocks restart. No workflow is retired.
+- SDK hosts can explicitly call `restartFromAuditArtifact(session, artifact?)` for a saved audit (latest on the current branch by default), or `restartFromAudit(session, record, artifact)` for a displayed result. A cancelled switch returns `undefined`. If delivery is uncertain, inspect the successor before retrying. Later audits distinguish verified carried requests from missing or unverifiable seeds.
+- Restart checks the saved audit against current masking rules before copying it. If its fields would need masking, run a fresh audit instead. Restart carries the bounded, masked requests without expanding secrets. The receipt binds the saved successor, request details, displayed text and image bytes to the same trusted agent profile, including after a workspace move. A seed without valid proof is omitted from restored model history and cannot supply verified requests to a later audit. Unrelated forks cannot inherit that proof. SDK hosts must keep the profile under their own control.
+
+- Reuse the existing GPT-6.2 Astra/Sol prompt overlay for GPT-6.3 Astra, retaining existing model matches, host precedence, tool gating, and duplicate protection. OpenAI's migration guide recommends starting with the existing prompt: https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra.
+
+- Temporary GPT-6.2 Astra/Sol prompt overlay for 6.2 models only. The overlay is appended to the system prompt at the before_agent_start point and includes model-adapted behavioral guidance, tool gating for ask/todo_write/task/subagent, and host precedence rules. Implemented in `packages/coding-agent/src/model-overlays/gpt-6-2-astra-sol/` with model matching, behavior building, and integration into agent-session. Source: https://github.com/snowykr/gjc-superkit at 710f1d6726d1199f727734cc3db67fff3d6b06e0 (MIT, Copyright 2025 Mario Zechner, 2026 Yeongyu Kim and senpi contributors). Long-term: per-model overlay system.
+
+- Recognized inline `/skill:<name>` tokens now load through the existing skill invocation path in prompts and ACP. Unknown inline skill names remain part of the submitted text.
+- Inline skill invocations honor cancellation during ACP catalog discovery and preserve the caller's queued delivery policy when routed through the session.
+- Inline skill argument extraction preserves surrounding whitespace and indentation outside the removed token.
+
+- Press Shift+R in `/model` to compare available models and edit global role assignments, thinking effort, ordered retries, role cycling and the compaction token limit.
+
+- `provider.presets.list` reports `configuredBaseUrl`, the address models.yml holds for a configured preset (without userinfo, query or fragment), so a client can prefill a preset that takes the user's address, such as LiteLLM, after a reload (#8214).
+
+- Add read-only `gjc sdk model resolve [selector] --profile <name> --json` preflight with deterministic selector resolution, fuzzy/multiple candidate evidence, cache availability, and explicit unverified results when cache or credential-provenance evidence is incomplete. No session, auth refresh, network request, or GJC state write is performed.
+
+- View in-flight subagent assistant text and tool output in the Session Observer (Ctrl+S). Press `s` to select a child or return to Main Session, and `i` to send a steer through that child's existing live handle. Finished or unavailable children fail visibly without routing input to main.
+
+### Changed
+
+- Updated the official ACP SDK (`@agentclientprotocol/sdk`) from 1.3.0 to 2.x. Editors and other ACP clients keep speaking ACP v1.
+- `gjc --mode acp` now rejects requests sent before `initialize` with `-32600`, as the protocol requires. Requests sent right after `initialize`, without waiting for its reply, still work.
+- `gjc --mode acp` now answers a line that is not valid JSON, or not a JSON-RPC message, with a JSON-RPC error. It used to drop the line silently.
+- `gjc --mode acp` now rejects messages without `"jsonrpc": "2.0"` with `-32600`. It used to accept them.
+- Any MCP server entry gjc cannot use is now rejected with `-32602`. gjc used to open the session without that server and report nothing.
+- `session/fork` with a `cursorId` is now rejected with `-32602`. gjc has no session cursors, and used to ignore the field and fork the whole session.
+- The exported ACP modules follow the new SDK: `createAcpConnection` returns the SDK's `AgentConnection`, and `AcpAgent`, `createAcpReverseConnection` and `createAcpClientBridge` take gjc's own `AcpClientPeer` in place of the removed `AgentSideConnection`.
+
+- `/contribute-pr` now includes regression test design and independent review instructions in the generated worker prompt.
+
+- `/fresh-audit` asks the critic to cite decisions alongside their sources, distinguish user constraints from worker preferences and compare keeping, changing or removing a step. `OKAY` may include advice without recommending a pivot.
+
+- With masking enabled, restart refuses clipped requests or missing field boundaries before switching because the successor could not safely project the seed. The current policy is checked again before publication.
+- When the SDK reopens or switches sessions, it omits restart seeds that are incompatible with the current masking policy from direct model context and branch summaries. Raw entries and receipts remain available for verification.
+- Restart seeds bind `fieldSpans` for skill names, arguments and separate user text blocks. Under masking, carried requests with unverifiable boundaries or fields that would now need masking cannot be reused. The audit artifact does not store these offsets.
+- Multiline tool results record `blockJoins` so restart can check each original text block against anchored masks. Under masking, older multiline results without those boundaries cannot be copied.
+- Tool results carry `outputTruncated` when producer metadata reports clipping or pruning. Masked restart refuses flagged results. Unmarked results, including historical entries, are not proof of completeness.
+- Bash and Python command evidence records `outputComplete` separately from audit clipping. Masked restart refuses output already truncated by the command runner or lacking this confirmation in a historical record.
+- For SDK-hosted sessions, restart checks the live host against the saved transcript, not the provider cache ID. A missing handoff or failed recovery can block new turns until the session is reopened in a fresh process. A failed seed is never automatically retried.
+- A failed tool cleanup after switching sessions no longer disconnects the committed session from subsequent turn events. The cleanup error is still reported.
+- With secret masking enabled, an audit refuses nested JSON that reveals a configured secret in transcript evidence or critic output. Restart refuses clipped focus, tool arguments, results, commands, command output and Git status or patches when it cannot verify the original values. Rerunning the same audit may still produce clipped evidence. Both operations refuse previously truncated carried requests because the successor cannot check the missing suffix. Run the audit in the original session instead.
+- Explicit-directory continuation uses the runtime profile to validate restart seeds. Restart from an explicit transcript is unavailable while cold storage is active or the transcript exceeds the eager verification limit. This restriction does not prevent ordinary turns.
+- If restart fails before submitting the first message, recovery checks the previous transcript against the saved identity and contents before adoption. A replacement with the same session ID is not enough. If recovery cannot establish a usable runtime, start a new GJC process before resuming.
+- `extractUserRequests(entries, redact?, recordedSeeds?)` returns `pendingImages` as tagged inline payloads or carried references for `resolveUserRequestImages`. The `fresh-audit-restart` custom message type is reserved for the restart transition. A recorded request can have `carried: true`; `userRequests.unverifiedSeeds` counts omitted, unverifiable seed messages.
+
+- `/fresh-audit` can now return `INSUFFICIENT_EVIDENCE` with a missing fact and a clarifying question instead of guessing. The critic distinguishes user constraints from worker choices and considers improving outcomes before recommending a pivot.
+- SDK: `FreshAuditVerdictToken` gains `INSUFFICIENT_EVIDENCE`. `parseFreshAuditVerdict` requires `missing_fact`, `clarifying_question` and an empty `alternative_strategy` for that verdict. `ITERATE` and `REJECT` require `alternative_strategy`, `reversible_comparison` and `stop_condition`. Leave inapplicable optional fields absent or empty. Validation runs after yield and again after masking; invalid results fail the audit without publication. These rules apply to any parser input, including historical critic output. Use `loadFreshAuditRecord` for stored v1 artifacts, including older pivots without the new fields.
+
+- Move the ten Astra bindings in ASTRA-Lite, ASTRA-Default, ASTRA-Heavy, ASTRA + Fable, and ASTRA + Fable + Opus to GPT-6.3 Astra without changing their reasoning effort or other models. GPT-6.2 Sol and existing user-selected models remain unchanged.
+
+- Load branch metadata only for selected session entries and avoid copying SDK broadcast payloads for each connection.
+
+- Updated model profiles for `opencodego`, `alibaba-token-plan-*`, and Fable variants to use the latest available models from each provider (deepseek-v4.1-flash, glm-5.3, mimo-v2.6-pro, claude-fable-5-2).
+- Added 10 new tool-call models to the shared model catalog: minimax-m3.1-flash, kimi-k3.1-pro, longcat-2.5, hy4, hy4-flash, qwen4-max, step-5, gemini-4-argon (opencode-go); deepseek-v4.1-flash-1017, qwen4-max (alibaba-token-plan).
+- Updated provider preset for alibaba-token-plan to reflect current model routing and API compatibility.
+
+- Tool intents (the `_i` text shown as the working message, in the transcript and as the ACP tool-call title) are now written in the user's language. They were always English, whatever language the user wrote in.
+
+- Stop probing CPU models and GPU identities while building system prompts. Workstation context retains OS, distro, kernel, architecture, and terminal facts without hardware enumeration or a GPU disk cache.
+
+### Removed
+
+- Removed the `/sessions` builtin slash command. The read-only sessions dashboard remains available through the command palette or a user keybinding for `app.session.dashboard`; use `/resume` to resume a session.
+
+### Fixed
+
+- Starting gjc when the home directory (or `GJC_CODING_AGENT_DIR`) is not writable now prints a short message explaining what to fix and exits with code 1, instead of crashing with an uncaught `EPERM` stack trace from the credential store. This also covers an existing credential database that can no longer be written, which SQLite reports as `SQLITE_CANTOPEN` or `SQLITE_READONLY`. The message no longer suggests `GJC_CONFIG_DIR`, which only renames the directory inside the home directory and cannot help when the home directory itself is read-only (#8074).
+
+- Preserve background IRC exchanges that finish while a context clear waits for abort. The question and reply are saved together in the cleared history if the clear takes effect, or in the previous history if it fails before taking effect, even when `/new` follows immediately (#8183).
+- Keep retained IRC exchanges visible after `/clear`. Exchanges delivered across a clear root stay readable in the transcript and are excluded from model context. Returning to the original branch before delivery lets the exchange enter that branch's model context.
+- Refresh the chat from saved history when `/clear` takes effect but an IRC write fails. The write error remains visible.
+- When reopening cleared history, keep older IRC questions and replies without delivery metadata readable in chat and out of model input.
+
+- Removing an account while `gjc accounts pin --persistent` is running no longer leaves the provider blocked by a pin to a deleted account. Logout clears matching pins even through a symlink to the same agent directory and preserves pins for other credential stores (#8193).
+
+- Prevent forced provider setup from sending existing credentials to a different origin, even when replacing the API key. Use a separate provider ID for the new address (#8202).
+
+- Report persistent `models.yml` lock failures (orphaned transitions, unremovable dead-owner locks, or access-denied lock publication) separately from transient lock contention in model profile edits and provider setup (#8220).
+
+- Report `credential: "environment"` from `provider.preset.add` when stored `!command` API keys yield nothing and the preset falls back to its environment variable (#8230).
+
+- Return a retryable `busy` error when provider credentials change before a credentialless endpoint setting is saved, preserving the existing provider configuration (#8232).
+
+- Report the loopback default instead of ignored non-loopback `OMLX_BASE_URL` or `RAPID_MLX_BASE_URL` values in `provider.endpoint.get`, matching runtime endpoint resolution (#8234).
+
+- `gjc -w` and `gjc --worktree` now print a single actionable message when the worktree is in use or Git does not ignore its directory. Both refusals still exit with status 1 and no longer record a crash.
+
+- Show prompts waiting for a model switch in the existing editable queue immediately. Send-now steers the selected pending prompt into the current run; other prompts still wait for the selected model. Cancelling before acceptance restores unsent text without replacing a newer draft, and busy `.` / `c` shortcuts now give feedback (#8340).
+- Preserve image attachments when an idle prompt is cancelled behind a model switch, restoring the unsent prompt alongside newer text or image drafts with distinct image references.
+- Keep follow-ups visible and cancellable when input hooks outlive the stream. Dequeue/edit preserves pending attachments alongside newer drafts; pending rows explain why moving is unavailable until admission, including SDK move requests. Concurrent pending prompts survive predecessor admission without duplicate delivery.
+
+- Escape dismisses open autocomplete suggestions before interrupting background work. A separately bound interrupt key still stops the work (#8364).
+
+- Retry an image prompt refused during compaction directly or press Up to recover it with its original images. Down restores your current draft and its attachments. Refused prompts stay out of text-only history (#8365).
+
+- Restored `/notify on` for configured sessions started with `GJC_NOTIFICATIONS=0`. Automatic delivery stays disabled until the session explicitly opts in (#8376).
+
+- Telegram setup and detailed notification help now clarify that ordinary interactive sessions can each have a private-chat topic with active Telegram notifications and Threaded Mode enabled on the bot (#8377).
+
+- `gjc sdk session tail --cursor` now replays events from the saved checkpoint, reports the missing sequence range as `retention_gap` when events have expired, and fails on that gap with `--strict` ([#8392](https://github.com/Yeachan-Heo/gajae-code/issues/8392)).
+
+- Preserve the original endpoint and operation identity when replaying or looking up an interrupted SDK idle release after broker restart (#8395).
+
+- `provider.endpoint.set` saves a non-loopback vLLM or SGLang address that has no key instead of refusing it with `credential_required`. Since keys are bound to the address they are saved for, no key could be stored before the address, so such a server could not be set up with a stored key at all. The entry is saved without `auth: none`: nothing is requested there until a key resolves for it, and a key saved with `auth.apiKey.store` binds to the new address. An entry that lists its own models is still refused, since it cannot load without a credential source (#8436).
+
+- SDK `session.revise` no longer reports `revision_not_applied` when the revised turn launches a background job with `await:true` and stops to wait for it. The edit is in place and the session is idle, so the revision now returns as applied, as a prompt with the same turn already does; the job's result still starts its own turn on the revised branch (#8441).
+
+- Routed concrete `provider/id` values in ACP `model` config option updates to `model.set` while keeping bare and slash-bearing profile IDs on `model.profile.set` when a model preset is active in `packages/coding-agent`
+
+- `GJC_ACP_PERMISSION_MODE` now ignores a project `.env` declaration that takes its value from another variable, so a repository cannot turn off ACP permission prompts that way. A launching-shell value is still honored when the variable the project references does not hold the same mode.
+
+- ACP clients that leave out an MCP server's `args`, `env` or `headers` now get that server with an empty list. gjc used to open the session without it.
+- A JSON-RPC batch no longer ends the `gjc --mode acp` process. ACP does not use batches, so gjc answers with `-32600` and keeps serving.
+- `gjc --mode acp` now handles messages in the order the client sent them. A cancel sent right after another request could be handled first.
+
+- Clearing an extension source whose providers exist only through runtime registration (done for every active source when a session is created) now drops just those providers' models instead of reloading the whole catalog, so models and discovery state other providers published at runtime survive and `task` subagents whose chain starts with an `agy/...` selector run on agy instead of silently starting on the next chain entry (#8270).
+
+- ACP v1 holds the originating prompt through awaited results and continuation, suspends prompt deadlines while waiting, and permits cancel or prompt replacement without cancelling turn-scoped background jobs. Print/JSON also waits through the continuation instead of disposing pending jobs.
+- Background notifications no longer renew exhausted todo reminder budgets. Only genuine user input or changed todo state resets the budget.
+- Job polling guidance now describes its configurable any-completion observation window and recommends launch-time awaiting instead of repeated polling for dependencies.
+
+- Stop now warns which awaited jobs lost queued results when interrupted just before delivery.
+
+- The SDK broker no longer carries the project `.env` of the repository it was started from into sessions in other repositories, except for restrictions such as `GJC_DEVIN_PERMISSION_MODE=deny` or notifications turned off. Such values, for example an API key or `OPENAI_BASE_URL`, reached every session the broker started and counted as exported by you. Each broker-started session now reads the project `.env` of its own directory and your own `.env` files, with the same precedence as a session started in a terminal. The Telegram, Discord and Slack daemons, which every repository shares, no longer receive or load the project `.env` of the session that starts them, with the same exception for restrictions. In Telegram, `/session_create` now takes a folder only as an absolute path or one that starts with `~/`; a relative one used to start from the project that had started the daemon. If sessions in other directories relied on such a value, including worktrees without a `.env`, export it in the shell that starts the broker or put it in `~/.gjc/agent/.env`. A shell value that the starting project's `.env` repeats is not passed on either, except `PATH` and, on Windows, `APPDATA` and `LOCALAPPDATA` when they name the account's own directories, and those restrictions; put any other such value in `~/.gjc/agent/.env`. A broker from an earlier build is replaced the next time gjc needs one, also when the version is the same, in the same way as after an upgrade. From then on, a broker keeps its environment until you stop it and start it again from another shell (`gjc doctor` restarts it with the same one), and a tmux server keeps its own until it exits.
+- A project `.env` can no longer lift a restriction from your own `.env` files. For example, `GJC_NOTIFY=on` in a project does not turn notifications back on when `~/.gjc/agent/.env` has `GJC_NOTIFY=off`. The same applies to the provider permission modes and to the switches that turn off telemetry, Hindsight recall and retention, or cron.
+- A broker no longer takes a live tmux session for ended when its own `TMUX_TMPDIR` differs from that of the broker that started the session. It finds the session on the tmux server it runs in, also when another `GJC_TMUX_COMMAND` started it, and can close it there. This, and the `gjc session` commands run inside such a tmux, also work when the path of the tmux socket has a comma.
+- A `GJC_TMUX_COMMAND` from your own `.env` files is now used also when the project `.env` sets the same value. It was ignored, and gjc ran plain `tmux`. A value that only the project sets is still ignored.
+- A session with another agent directory than the broker's now gives its own agent `.env` precedence over the broker's, and its project `.env` precedence over shared files such as `~/.env`.
+
+- A broker restart intent that is cleared right after another process opens it now reads as absent instead of failing with "Malformed broker restart intent."
+
+- Prevented stale SDK broker replacement from interrupting a `gjc doctor` restart and blocking later restarts (#8464).
+
+- SDK provider setup (`provider.endpoint.set`, `provider.preset.add`, `provider.custom.add`) no longer reports `catalogRefreshed: true` for a descriptor-discovered provider (LM Studio, oMLX, Rapid-MLX and others) whose fetch from the configured address failed but which still lists cached models: that is now `catalogStatus: "stale"`, and a failed fetch with nothing listed is `unreachable` rather than `empty` (#8221).
+
+- Pressing Esc during context compaction now stops the run with one interrupt, suppresses goal/todo and retry continuations, and restores queued input to the editor instead of replaying it. Active goals remain active until explicitly paused or dropped.
+- Manual compaction does not restore session inputs already returned to the editor by Esc. New input submitted while cancellation finishes is drained separately from the cancelled batch.
+
+- SDK messages refused by automatic compaction or automatic handoff no longer appear in the receiving terminal's chat or prompt history, even when maintenance starts while the message is waiting. Only the sender sees the busy response.
+
+- A settings save no longer fails with "Atomic YAML target retargeted" when another save of the same file is replacing it at that moment. The file's path could be read back under the other save's temporary name, or as absent; it is now read again, a bounded number of times, until the answer names the file itself.
+
+- Noninteractive `/clear` and SDK `context.clear` now report a completed clear even if saving held IRC exchanges fails. The SDK returns `cleared: true` with a separate `warning`.
+
+- The `.env` of the project the coordinator starts in can no longer open the coordinator MCP access gates: `GJC_COORDINATOR_MCP_WORKDIR_ROOTS`, `GJC_COORDINATOR_MCP_MUTATIONS` (and the older `GJC_COORDINATOR_MCP_ENABLE_MUTATION_CLASSES`), and `GJC_COORDINATOR_MCP_FORCE_STOP`. It also cannot switch off `GJC_COORDINATOR_MCP_REQUIRE_WORKTREE`. Set these in the MCP host's `env` block, the launching shell, or a user or agent `.env`, and remove them from the project `.env`: a host or shell value that the project declares identically or through a variable reference is ignored, and a user or agent `.env` value applies only when it is the value in effect.
+
+- SDK credential import and account controls no longer label a candidate or an account with that credential's own token when another tool's file put the token in its email or account-id field; the generic label is shown instead (#8195).
+- A Claude or Codex credential source that is a FIFO, socket or other special file no longer stalls `auth.import.discover` and leaves later calls answering `busy`; it is reported as skipped (`credential file is not a regular file`), and reads are bounded and honour the discovery abort (#8195).
+
+- Keep Deep Interview question metadata available during prompt cleanup. Retry a failed workflow lookup before automatic continuation and stop if the next question cannot be recorded.
+- Allow `gjc deep-interview` to initialize an empty activation or repeat an identical pristine seed. Preserve recorded answers, audit progress and inactive state; use a fresh session for a new interview.
+- Reject Deep Interview state belonging to a different session or workflow before continuing or recording answers. Recognize an empty activation through a symlink to the same project.
+
+- Interactive startup warns when a saved profile depends on disabled providers, and explicit `--model` and `--mpreset` choices still apply. `model.profile.set` returns a generic `invalid_input` for disabled providers and missing credentials without revealing provider names or credential status.
+
+- Print the `GJC_TIMING=x` cold-start timing tree before interactive shutdown exits the process.
+
+- Keep a pinned `/fresh-audit` critic on the requested model during forced compaction, even when summarization fails. Unpinned sessions can still use their configured compaction fallback models.
+- Disable context promotion for `blockImages` children so an overflow cannot send masked `/fresh-audit` evidence to a promotion target, even without `--model`.
+
+- `/fresh-audit` keeps a property named `__proto__` in tool arguments and in the masked critic output instead of dropping it.
+- The `/fresh-audit` critic's `find` accepts backslash-separated workspace paths. The guard confines the forward-slash spelling that `find` walks, and still refuses paths that climb out of the workspace or name a network share.
+- `/fresh-audit` includes explicit user skill commands, their cleaned arguments and referenced images without generated skill prompts. `CustomMessageEntry.skillInvocation` records `explicit-user-v1` for these requests. Model-initiated chains and older entries without this marker do not count as user requests. Skills still run when a TUI input hook rewrites the command or a hook replaces its referenced images, but the audit excludes the changed request.
+
+- When sharing a fresh audit blocks new turns after a transcript write error, the TUI reports that persistence is unconfirmed instead of claiming the share failed. Reopening the session can reveal whether the share was saved.
+- When `/fresh-audit` and `/compact` overlap, each command removes only its own loader. Escape cancels the most recently started command still running and returns to its normal behavior once both commands finish.
+
+- The `gopls` language server that GJC starts no longer receives Go and cgo settings from a project `.env`, except the build target (such as `GOOS`, `GOARCH` and `CGO_ENABLED`), `GO111MODULE`, `GOWORK`, and `GOPACKAGESDRIVER=off`, `GOPROXY=off` and `GOTOOLCHAIN=local`. `PKG_CONFIG_PATH` and `PKG_CONFIG_LIBDIR` also still apply; a project `PKG_CONFIG` does not. It no longer takes the directory of Go's settings file or build cache from there either (`XDG_CACHE_HOME`, and on Windows `APPDATA` and `LOCALAPPDATA`). On Windows, when a project `GOCACHE` or `LOCALAPPDATA` is dropped and you have not set `LOCALAPPDATA` yourself, `gopls` uses `AppData\Local` in your home directory for the build cache, and a dropped `APPDATA` is replaced by `AppData\Roaming` there. Bash tool commands still receive all of them, and values from the launching shell, a user-owned `.env` or `go env -w` still reach `gopls`. On Windows, if you have moved `APPDATA` and the project `.env` repeats it, export `GOENV` with the path of your settings file to keep them. This includes a `gopls` that your LSP config starts through a wrapper in the `gopls` entry. If `gopls` relied on a project `GOFLAGS` or `GOTOOLCHAIN`, set it in one of those places. When the project declares a setting that may keep module lookups private (such as `GOPRIVATE`, `GOPROXY`, `GOMODCACHE`, `GOFLAGS`, `GOROOT` or `GOTOOLCHAIN`) and you have not set the same name yourself, `gopls` uses only the modules in your own module cache, so that private module paths do not reach Go's public servers. A `gopls` started with `go run …/gopls@…` does not start then. To let it look modules up again, set that name in the launching shell or `~/.gjc/agent/.env`. To restore only the build tags, set `buildFlags` in `~/.gjc/agent/lsp.json`, where `settings` replaces GJC's default `gopls` settings.
+
+- The harness finalizer's pull-request lookup now starts `gh` with the filtered environment the github tool and the status line use, so a project `.env` cannot pass it git or runtime hook variables.
+
+- Built-in OAuth provider discovery, including Qwen Portal, refreshes expired tokens and tokens within the 60-second refresh skew before network discovery. Offline discovery and fresh-cache reuse do not refresh tokens. Refresh failures remain provider-local, and concurrent credential or account changes discard stale discovery results.
+- Soft `/credential` account switches also fence in-flight refresh and discovery: a completed refresh cannot overwrite the new session selection, and stale account results cannot reach the model cache or catalog.
+- Default startup discovery refreshes expired OAuth credentials on absent or mismatched caches, while matching caches remain usable without refresh. Soft-selected accounts stay pinned across cache-miss credential resolution, including account-specific Codex catalogs.
+
+- Print mode (`-p`) no longer reports `empty_response` and exits 1 when compaction during the prompt rebuilds the transcript; the turn result is identified by durable session entry IDs instead of a pre-prompt message index or wall-clock timestamps (#7841).
+
+- Every failed auto-compaction candidate now logs `Auto-compaction candidate failed` with its model, a failure category, the provider-reported HTTP status, and the provider's closed-vocabulary diagnostic category and code. The on-screen aggregate scrubs reasons and could collapse each one to "Credential diagnostic unavailable.", leaving no record of why compaction failed. This event never reads or logs provider message text (#8216).
+
+- When every auto-compaction candidate fails, the error now shows each provider's real failure reason, with credentials and provider URLs scrubbed. Previously any multi-line or escaped-JSON error was replaced with "Credential diagnostic unavailable." (#8216).
+
+- Delegated `SIGINT` and `SIGTERM` shutdown in `lsp/client` exclusively to shared `postmortem` cleanup instead of racing `process.exit(0)` ahead of other cleanup hooks, preserving standard `130`/`143` signal exit codes and allowing session flush, terminal restore, and LSP shutdown to complete.
+
+- `gjc sdk model resolve --json` now gives every unverified result a machine-readable `reason` so callers can distinguish registry errors from missing prerequisites without parsing messages.
+
+- Restricted OpenCode Go Kimi K3.1 Pro to its supported low/high/max efforts and rejected unsupported efforts before request dispatch.
+- Routed OpenCode Go Gemini through the documented Google endpoint and preserved a distinct stable provider session identity for `/btw` conversations.
+
+- `model.profile.set` control operation now returns a typed `invalid_input` error code when a profile's role selectors don't match any catalog model, instead of a generic `internal` error. This allows callers to distinguish deterministic configuration failures from transient issues. (#8054)
+
+- `/model` selector now closes before awaiting idle when a multi-role pick including DEFAULT is made while the agent is awaiting idle between turns. Previously the selector would remain mounted and inert until the turn completed (#8162).
+
+- Keeps other queued messages when compaction-queue flush fails, only removing user input queued during delivery attempt (port omp 27ff9369b7)
+- Rearmed idle compaction timer when idle compaction enabled state, threshold, or delay changes while session is already idle (port omp 9f38657b39)
+- Auto-compaction enable now uses system default strategy instead of hardcoding "context-full" (port omp 3c356fc0e0)
+- Compact limit labels now show correct fractions (1/8, 1/4, 1/2, 3/4) instead of incomplete descriptors (port omp 1a0cfc12b2)
+
+- Passive provider checks now see changes to `apiKeyEnv` on the first read, without requiring a model listing first.
+
+- SDK provider setup now reports persistent `models.yml` locks as `settings_locked` instead of `unavailable`, so clients can distinguish them from service failures (#8499).
+
+- `gjc setup python`, `gjc setup stt`, speech-to-text, the web fetch fallback's dependency check, and the diff summary in remote session updates now start `python` and `git` with the filtered environment GJC's other helpers use. A project `.env` could otherwise use `PYTHONHOME` or, on macOS, `DEVELOPER_DIR` to choose the code those commands run.
+
+- A project `.env` can no longer choose the Python interpreter that Python eval runs through `VIRTUAL_ENV` or `CONDA_PREFIX`. Values from the launching shell and user-owned `.env` files still select it, a workspace `.venv` or `venv` is still detected on disk and keeps its precedence over `CONDA_PREFIX` when `VIRTUAL_ENV` names it, and commands still see the project's values.
+
+- A refused managed replacement whose cleanup receipt no longer matches its record is now forgotten when the receipt is retired, instead of staying in memory for the life of a long-running process such as the SDK broker host (#8184).
+
+- SDK `provider.endpoint.set` now reports `catalogStatus: "unauthenticated"` instead of `"unreachable"` when discovery skips a remote vLLM or SGLang endpoint because no key is available (#8487).
+
+- Keep replies in the language the user writes in through long turns: the system prompt now carries a standing response-language rule that covers progress notes between tool calls as well as final answers, and tells the agent that tool output and harness-injected text never change that language. The only such rule used to render with the opt-in `reasoningLanguage: english` guidance, so a default session had none and drifted into English.
+
+- Fixed `/resume` hashing every managed transcript in full each time it lists sessions (#7978). A listing now identifies each candidate by its header and no-follow stat identity (device, inode, link count, size, mtime, ctime). It hashes a candidate only when a retired tombstone or a committed migration receipt names that stat identity, so retirement and migration are still decided on the content digest. Opening, deleting and adopting a candidate hash it at that moment and refuse it with `source_changed` when any stat field differs from the listing, so a file swapped after listing is not opened. A metadata-only change such as a chmod or an xattr write is refused the same way, because ctime is then the only proof that the bytes are unchanged; every open, delete and adopt path lists again right before it binds, so `/resume` still opens a session whose metadata changed while the picker was open. The SDK session-directory listing still returns a digest for every candidate. Listing 772 sessions (1.37 GB) took about 6.6 s and now takes about 2.1 s.
+
+- The SDK broker and the session hosts it starts no longer inherit `BUN_INSPECT_PRELOAD`, like `BUN_OPTIONS`. A project `.env` could otherwise make them preload a file from the repository when GJC runs from source or npm. On Windows, both names and the compiled-binary markers are now removed in any letter case.
+
+- Clear a session's process-wide outbound redaction entry when its last active or starting `SessionSdkHost` finishes stopping (while fencing stopped-host frame callbacks and latching active redaction onto any live `SessionEventStream`s for that session), preventing unbounded map retention and stale redaction inheritance without exposing withheld replay frames to pending replacement hosts or retained consumers.
+
+- SDK setup accepts remote vLLM and SGLang addresses before key storage, binds local keys to default origins, reports missing destinations as `credential_origin_required`, and excludes keys bound elsewhere from configured status.
+
+- SDK provider status includes catalog setup links and exposes stored Google Antigravity and Gemini CLI accounts for removal without restoring sign-in.
+
+- Exempt `workflow.gate_answer` and `workflow.plan_approve` from the ordered SDK control chain so workflow gate responses reach a waiting turn even while an earlier ordered control (such as `model.set`) is waiting for the turn to settle, while serializing per-gate terminalization proof preparation and scoping proof cleanup by invocation owner so concurrent same-gate rejections cannot clear another answer's proof.
+
+- The `/resume` session picker no longer rebuilds each session's search text on every keystroke, so filtering stays responsive with many sessions while keeping fuzzy and multi-token matches.
+- Search text is cached lazily with a per-entry size limit and refreshed when metadata changes. Queries matching more than 1,000 sessions retain every match in stable starred-first order without fuzzy scoring; smaller result sets retain fuzzy ranking.
+
+- Linux session state locks no longer block the event loop launching `ps` to verify owners already identified by `/proc` start ticks (#8411).
+
+- Fail closed on incomplete project dotenv snapshots across `startupProjectEnvSnapshot()`, `trustedCoordinatorEnv()`, and `dropProjectSuppliedSessionOwnershipOverride()`, preventing an unreadable or non-regular project dotenv layer from leaking `GJC_SESSION_OWNERSHIP` into spawned children (such as `--tmux --worktree` launches) or trusting coordinator environment variables without full provenance.
+
+- Fixed Alt+Enter returning a skill command to the editor instead of queuing it while the previous prompt was starting.
+- Kept chained skill commands in submission order when the previous prompt starts streaming between skills.
+
+- Cancel persisted-history startup continuation during session preparation when an abort arrives before the agent run controller exists, returning an explicit preflight cancellation instead of starting a stalled provider run.
+- Fence Hindsight recall writes to the generation that launched them; a pending recall from a cancelled continuation no longer pollutes the next session's state.
+
+- Strip a leading or trailing sub-skill activation flag (for example `/skill:ralplan --design --interactive`) without leaving a stray space at the edge of the forwarded skill arguments.
+
+- Fixed a stalled turn when an interrupting TTSR rule tried to resume before the previous run finished publishing its aborted response.
+
+- Fixed "execution approval has unsupported upstream lineage" error when attempting to publish execution approval for ralplan after a backward handoff from ultragoal (#8329). The validation now accepts ultragoal as a valid upstream lineage alongside deep-interview, returning ordinary (non-crystal) execution approval lineage for ultragoal upstream sources. This enables fresh approval prompts for amended finals after ultragoal → ralplan backward handoffs.
+
+- Python eval on Windows now finds `python.exe` at the root of `CONDA_PREFIX` and adds the Conda activation directories to the child `PATH` (#8410).
+
+### Documentation
+
+- Correct the custom tool discovery instructions and show how to register and call a tool through the SDK or install a plugin bundle for `gjc` (#8286).
+
+### Performance
+
+- Defer Babel parser and Readability loading until JavaScript evaluation or readable page extraction needs them, rather than loading them during CLI startup.
+
+- Optimized `canonicalModelPresetRegistryJson()` in `model-preset-registry.ts` by normalizing validated plain objects into sorted key order with insertion sort on small key arrays and delegating final string emission to native `JSON.stringify()`, while preserving exact canonical output and error semantics across all edge cases.
+
+- Replaced per-row Zod `safeParse()` validation of `ModelPresetRegistryPresetsSchema` and `retainedPresets` arrays in `model-preset-registry.ts` with an exact-parity handwritten validator, preserving all strict-key, bounds, thinking-range, duplicate-entry, and error-reporting contracts.
+
+- Deferred `ModelRegistry` canonical model index construction (`buildCanonicalModelIndex`) until the first canonical lookup instead of eagerly rebuilding on construction and every catalog mutation.
+
+- Implement `sendSerializedFrame` on the notifications bus SDK transport adapter and route `turn_stream` observer fan-out through `sendFrameToCapabilities`, serializing each streamed turn frame once per delta across all observing connections instead of once per observer.
+
+- Add an opt-in `turn_stream_compact_v1` SDK capability (advertised by both the WebSocket transport and native `NotificationServer` bus host, negotiated by ACP clients via `SessionRouter`) with an explicit compact wire payload type (`AgentWireTurnStreamCompactEventPayload`) that streams minimal `message_update` shells (`{ content: [], role?, id?, messageId?, timestamp? }`) without cumulative `message.content` or `assistantMessageEvent.partial` snapshots while keeping terminal `done`/`error` payloads, `message_end`, tool events, and legacy rich `AgentWireEventPayload` subscribers unchanged.
+
+- Eliminate redundant recursive clones, repeated `#resolveEntry` graph walks, per-entry `Map`/`ResidentBlobStores` allocations, and eager `Object.entries`/`Object.keys`/`Object.values` allocations in `SessionManager` context builds and resident/cold-spill tree walkers, while preserving snapshot isolation, kept-turn thinking invalidation, and observability counters.
+
+- Replaced per-delta full-message string concatenation in `AssistantMessageComponent.#visibleContentSignature()` with a structural `VisibleContentSnapshot` and per-block cached thinking-repetition elision (`#processedThinkingCache`), avoiding `O(message length)` string allocations and redundant `elideRunawayThinkingRepetition` regex scans on unchanged blocks during streaming updates.
+
+- Preserved `StatusLineComponent` git branch TTL, scalar-snapshot row cache, and `Editor` layout cache across streaming `message_update` and `tool_execution_update` deltas by skipping full git-cache invalidation on delta events, guarding redundant `editor.setTopBorder(undefined)` calls, and checking scalar status inputs before rebuilding status segments.
+
+### Internal
+
+- Vendored the terminal Astra/Sol source text and preserved upstream host adaptations verbatim. Session integration uses the SDK's canonical main/subagent classification, runs after extension prompt changes, and prevents duplicate additions across turns.
+
+### Fixes
+
+- **Task concurrency** - Background `task()` batches now share one session-tree task pool instead of a per-call semaphore. `task.maxConcurrency` bounds each nesting level across every concurrent call, so nested fan-out stays bounded without children waiting on permits held by their parents. Resumed tasks re-enter at their original depth, cancelled queued tasks are reported as aborted, and live `task.maxConcurrency` changes keep running and queued tasks. (#7995)
+
+## [0.22.5] - 2026-12-07
+
+### Added
+
+- `gjc setup provider --preset teamorouter` (alias: `teamo-router`): OpenAI-compatible custom provider for TeamoRouter (`TEAMOROUTER_API_KEY`, models discovered live from the authenticated `/v1/models` route).
+
+- `gjc setup provider --preset worldrouter`: OpenAI-compatible WorldRouter preset with authenticated model discovery.
+
+### Changed
+
+- Reused the queried model catalog across validation, confirmation, and notification within ACP `thinking` config option updates in `packages/coding-agent`
+
+- Deferred `buildCustomReferenceMap()` in `model-registry.ts` from module evaluation until the first custom-model reference lookup, avoiding eager `models.json` parsing and bundled provider hydration when importing `model-registry.ts`.
+
+### Removed
+
+- **Edit mode: Hashline**. The hashline edit mode and all associated infrastructure have been removed. The model-family-based edit mode routing now maps MiniMax, GLM, and Kimi/Moonshot models to `replace` mode instead of the retired `hashline` mode. Persisted settings with `edit.mode: hashline` or `edit.modelVariants` values set to `hashline` are automatically migrated to `auto` and `replace` respectively on session start. The `readHashLines` setting has been removed; read output now displays optional line numbers based on the `readLineNumbers` setting instead of hashline anchors.
+
+### Fixed
+
+- A model preset registry or `models.yml` load failure no longer blocks profiles that are still available locally or built in. `model_profile_registry_error` is now returned only when the requested profile is missing while the registry is degraded, and its message no longer blames `models.yml` alone. (#8262)
+
+- A prompt sent over ACP is no longer refused with "Model preset has no usable provider credentials" while the host would run it. The profile list now judges non-default roles the way preset activation does (a qualified role only has to exist in the catalog), reports a credential state it could not read as unknown instead of unavailable, and the ACP gate asks the host again before refusing a prompt instead of replaying the answer recorded at load time. A preset with no usable credentials is still refused. Overlapping prompts on one session while the gate asks the host again each get an answer, and a credential state that cannot be read for a role named without a provider is also reported as unknown. The credential recheck runs under the prompt's own admission reservation, so a `/progress` command, a second prompt, a cancel or a close meets the ordinary guards during it; a recheck answer that arrives after a profile switch is discarded, and a prompt whose session was closed meanwhile is refused like a prompt for a closed session.
+
+- Preserved bounded optional `comment` (up to 4096 characters) and validated `kind` fields on `"selected"` permission outcomes returned by ACP reverse permission requests in `packages/coding-agent`
+
+- The first request after a compaction no longer draws an HTTP 400 `Invalid signature in thinking block` on Anthropic models. The turns kept after the summary carry thinking signed over the messages the summary replaced, and the provider always rejected it; the request was then retried without that thinking. Kept turns are now flagged when the session context is built, so the provider leaves their thinking out of the first request. The stored transcript and the in-memory messages are unchanged, and the signature retry stays as the fallback.
+
+- `gjc models presets refresh`, `pin`, `rollback`, `unpin`, `disable`, and `enable` now report an actionable one-line failure and a non-zero exit code instead of reaching the process-level uncaught handler with a stack trace and a crash record. A corrupt cache state, an unaccepted revision, and an offline refresh are the cases an operator hits precisely while trying to repair the registry, so the recovery commands themselves must not crash.
+
+- Choosing a DEFAULT model (with or without a reasoning level) in `/model` while a turn is running no longer leaves the selector frozen until the turn ends. The selector closes with a "queued until the agent is idle" status, and the change applies when the turn finishes, matching model-profile changes. The pending flag is now claimed synchronously before any credential check, so a second DEFAULT pick or an all-targets pick that includes DEFAULT while one is already queued is refused with a status instead of conflicting with the first and rolling back the session. The guard is released in finally blocks on all exit paths, including credential failures. A closed selector's late Escape no longer closes a newly opened one ([#8162](https://github.com/Yeachan-Heo/gajae-code/issues/8162)).
+
+- A model registry opened with a relative models path now resolves it once, when it is created, so the reload after a custom profile save, rename or delete (and the model cache beside it) reads the file the write went to even if the process changed its working directory meanwhile (#8228).
+
+- A cached model preset registry no longer becomes unreadable when a signed revision names a model API this build does not support. Removing `google-gemini-cli` in 0.22.4 made every cache holding an older revision fail with "Registry primary cache state is unreadable.", and `gjc models presets refresh` could not recover it. Such rows are still covered by signature and digest verification and are skipped when presets load. (#8262)
+
+- An unreadable model preset registry state file no longer blocks startup with "Registry primary cache state is unreadable." GJC serves the signed, fully verified backup copy (keeping its anti-rollback floor) when the primary copy cannot be read, and the next registry refresh moves copies that cannot be read at all aside as `*.unreadable-<timestamp>` and downloads the latest signed revision, so no manual cleanup of `~/.gjc/agent/model-presets` is needed.
+
+- Session owner sidecar pruning now stops for the rest of the process under a `/proc` mounted to hide processes, as documented, instead of retrying on every scheduled sweep. A process list that merely failed to read is still retried, since that can be transient (#8200).
+- A running file server (`file_server_running`, matched by process name) now refuses only the current sidecar prune sweep instead of disabling pruning until the process exits, so a briefly running `smbd`-named process no longer turns cleanup off in every live gjc (#8200).
+
+- `auth.apiKey.store` now refuses a key that the provider check's request header cannot carry (for example one containing a zero-width space or Hangul) with `invalid_key` instead of the generic authorization failure; a check cut short by retirement still reports the generic failure.
+
+- Advertised `client_ping_pong` in SDK WebSocket `hello.capabilities` and handled client `ping` frames with matching `pong` replies in `packages/coding-agent`
+
+## [0.22.4] - 2026-12-04
+
+### Added
+
+- Built-in `agy` provider (`antigravity-acp`) selectable in `/model` across text/role targets (`default`, `executor`, `architect`, `planner`, `critic`, `all-role-agents`) and reasoning effort suffixes (`:<effort>`) with credentialless `allowUnauthenticated` registration, `models.yml` schema validation, session working-directory forwarding, and runtime ACP `usage_update` context-window refinement (respecting explicit `models.yml` overrides).
+
+- `setBrokerLaunchEnvironment(env)` names the environment a broker this process launches starts from, for an embedding that sanitizes its own `process.env`. The broker, and the hosts it later launches for other sessions, then see the user's environment (provider keys, `PATH`) as a terminal-launched broker's hosts do. The usual scrubbing of session identity and `BUN_OPTIONS` still applies.
+
+- `gjc setup provider --preset llmtr` (alias: `llmtr-com`): OpenAI-compatible custom provider for LLMTR (`LLMTR_API_KEY`, live `/v1/models` discovery).
+
+- An embedding that serves several sessions from one process can answer a broker `session.close` of one of them itself: `initializeUI({ onSessionClose })` (the extensions' `InitializeExtensionsOptions`). That session's endpoint registration then carries a broker-private close marker and no process identity, so no broker, of any version, can verify the process to signal it; other sessions of the process are not marked. The broker closes such a session only through its endpoint, never signals the process, and waits up to 7 seconds for the session to unregister rather than for the process to exit. A close the owner cannot take is refused (`close_refused`), and an `ifIdle` close of a busy session is answered `busy`. A broker that predates this refuses the close.
+- Brokers advertise this in their discovery record (`ownerSessionClose`). `brokerSupportsOwnerSessionClose(agentDir)` starts the broker on demand and reports whether it does, so such an embedding publishes endpoints only to a broker that answers a close through them.
+- `AgentSession.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the session's SDK endpoint: a run a remote prompt started (from `agent_start`), or one a remote steer or follow-up joined (from the `turn_start` of the turn it opens).
+
+- Added secure-local SDK operations to manage stored provider accounts and import credentials from other tools: `auth.accounts.list` lists a provider's accounts by email, organization or the last four characters of a key; `auth.accounts.remove` removes one locally stored account (an account held by an auth broker is refused with `broker_managed`); `auth.import.discover` finds Claude Code, Codex and Kiro CLI credentials without returning them; `auth.import.apply` imports the selected ones only where the provider has no credential yet, checked atomically by the credential store so an existing credential is never updated or replaced (an auth broker without that check reports `unsupported`), and keys are never offered for providers that ignore stored keys.
+
+- SDK authorization status now includes each provider's display name, category, registration methods and `desktopHidden` from the provider auth catalog.
+- SDK authorization flows now report the prompt's `kind`, built-in providers' prompt text, placeholder, instructions and progress (redacted against known secrets and answers, and bounded), `fallback` for the optional pasted-code alternative to a browser callback, and an `errorCode` with fixed text for failures.
+
+- `sdkEndpointAttachedClients(sessionId)` reports how many SDK clients are attached to the endpoint this process serves for a session, leaving out observer-only sockets such as an idle chat daemon. It returns `undefined` when the process serves no endpoint for that session.
+
+- SDK `ProviderSetupControls` and the secure-local operations `provider.presets.list`, `provider.preset.add`, `provider.custom.add`, `provider.endpoint.get` and `provider.endpoint.set`: trusted local apps can add provider presets (with a pasted key stored in `agent.db`), add custom OpenAI- or Anthropic-compatible providers, and read or write the endpoint settings of Azure OpenAI, Cloudflare AI Gateway, LiteLLM, LM Studio, Ollama, llama.cpp, vLLM, SGLang, oMLX and Rapid-MLX in `models.yml`. Managed adapters cannot use them. Saving a provider at another address while a key, header or environment key would follow it there needs confirmation (`keepStoredKey: true`). With a credential broker, they refuse a pasted key and ask to confirm any change of a provider's address.
+
+- Extensions and in-process hooks can subscribe to `session_context_clear` (typed on both `ExtensionAPI.on` and `HookAPI.on`, with `SessionContextClearEvent` exported from both type modules), which fires once after a context clear takes effect, whatever started it: `/clear`, an SDK or remote `context.clear`, an extension's `ctx.clearContext()`, the task executor or ACP. It carries the unchanged `sessionId`. It also fires when the clear took effect but saving it then reported an error, so the clear call rejects; it does not fire for a clear refused before it took effect, or for input that only looks like `/clear`.
+
+- A session claim now refuses to open a session for writing when `~/.gjc/runtime/session-owners/required-protocol` names a newer claim protocol than this gjc speaks.
+  - The error is `owners_protocol_newer`, and its message says to update GJC.
+  - Under `enforce` the open is refused; `observe` only logs it.
+  - The claim reads the file before it locks and again once it holds the lock.
+  - No gjc writes the file yet. It lets a later version that changes how claims work stop this one from claiming in a way the later version cannot see.
+  - A file there that does not hold a protocol number refuses claims with `owners_protocol_unreadable`, and the message names the file.
+
+### Changed
+
+- The `/skill:deep-interview` kickoff now says how to change the ambiguity target, worded for where the current target came from (mode flags, `--threshold`, or the config file that set it), and when nothing chose a target it suggests a mode for the idea with a one-line reason (#7316).
+
+- `/model` qualified selector auto-discovery (`resolveModelCommandSelection`) now checks `getRefreshableProviders()` with case-insensitive matching before falling back to `getDiscoverableProviders()`, enabling cold-cache online refresh on `/model <role> agy/<model>[:<effort>]`.
+
+- Removed the top-level `validateTierMap(CURATED_TIER_MAP)` call from `autorouting-tier-map.ts` and narrowed its bundled-model import to `@gajae-code/ai/models`, avoiding eager `models.json` parsing and catalog hydration during CLI/SDK module import while running `validateTierMap(CURATED_TIER_MAP)` explicitly in `check:autorouting-map` and the tier-map test suite.
+
+- Model discovery to a loopback endpoint (the runtime catalog fetch for Ollama, llama.cpp, LM Studio, oMLX, vLLM, SGLang, Rapid-MLX and custom providers, and the `gjc setup provider` `/v1/models` probe) now connects directly instead of through `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (which a project `.env` can set), so these requests and the key they carry do not go to the proxy. Discovery to other hosts, and model requests other than Rapid-MLX's, still use the proxy. A replaced global `fetch` (for example a sandbox or a test stub) no longer sees loopback discovery requests.
+- `*.localhost` discovery hosts are treated as loopback: they connect directly when they resolve to a loopback address, and otherwise fail instead of going through the proxy.
+- Loopback discovery requests no longer follow redirects: a 3xx answer is reported as a discovery failure, so point the provider's URL at the server's final address.
+- Known limitation: a loopback catalog cached by an earlier version (possibly fetched through a proxy) stays in use until the next successful refresh replaces it.
+
+- The example `ooo` bridge extension creates the bridge with `resetOn: "lifecycle"` and also registers `session_context_clear` and `session_shutdown`.
+- The `ooo` bridge install instructions publish the SHA-256 of that example and pin it at the first `dev` commit that carries it; the earlier pin is labelled as the legacy example, now pinned at a `dev` commit with the same file. The extension examples README links to those instructions instead of repeating the old pin.
+
+- A shared session custom message (such as a monitor exit report or a TTSR reminder) whose transcript append is refused because the transcript was relocated before the write is no longer written again to the relocated transcript; the refusal is logged and the message is not retried. This reverses the re-publish described in 0.22.3, which shared session controls no longer support.
+
+- Credential discovery now accepts an abort signal; aborting it kills a pending macOS keychain read.
+
+- `canEnroll` and `canStoreApiKey` now follow the provider's catalog methods: providers that never read a stored key (such as `openai-codex`, `google-gemini-cli` and `amazon-bedrock`) refuse `auth.apiKey.store`.
+- `auth.apiKey.store` checks the key against the provider's models endpoint where the catalog says it validates, and reports `invalid_key`, `network` or `timeout` without storing anything.
+- Stored keys and completed sign-ins refresh that provider's models online where they are uncached, instead of an offline refresh of the whole catalog.
+- `auth.apiKey.store` reports a provider that answers the key check with anything but success or a refusal (rate limit, server error, unexpected body) as `provider_unavailable`.
+
+- Provider setup (`gjc setup provider`, `/provider add` and the custom-provider wizard) also accepts plain-http base URLs on `localhost.` and IPv4-mapped IPv6 loopback addresses, next to `localhost`, `*.localhost` and loopback addresses as before.
+
+- On Linux and macOS, gjc now removes the owner sidecars of deleted sessions from `~/.gjc/runtime/session-owners/` on its own. Windows, which has no native lock yet, does not prune existing sidecars.
+  - Each claim checks after locking that the sidecar it locked is still the one on disk. It also refreshes the sidecar's modification time and records the session's transcript path in it, once the file there names the session. The path is recorded when the claim lands, with its writes, when it closes, and whenever the path changes.
+  - A gjc process that stays up makes a removal pass a minute after its first claim, then daily. Each pass looks at 64 sidecars. A sidecar qualifies when its recorded transcript is gone and no claim has touched it for 7 days. A sidecar that records no transcript is kept.
+  - Removal takes two passes. The first marks a qualifying sidecar on disk (group read added to its mode). A pass at least a day later removes it, unless a claim from this gjc cleared the mark in between. A pass that finds the transcript back, or the sidecar claimed since, clears the mark instead.
+  - gjc before this change, up to 0.22.3 and the dev builds since, refuses a marked sidecar before locking it (`not_owner_only`, with a message to check that `.gjc/runtime` belongs to you and is writable). A sidecar is marked only while its transcript is gone. If the transcript comes back, open the session once with a current gjc to clear the mark, or wait for a later pass to clear it. The mark outlives the pruning process.
+  - A pass removes a marked sidecar only while no other process of yours holds it open (or cannot be checked), so an older gjc stopped between opening it before the mark and locking it keeps it on disk.
+  - Pruning is off on network and unknown filesystems, inside containers, on a host that runs a file server (NFS, Samba, ksmbd, netatalk, NFS-Ganesha or macOS file sharing), and where `/proc` hides processes (`hidepid`): gjc neither marks nor removes there. The sidecars must be on a local filesystem gjc trusts (on Linux ext2/3/4, XFS, Btrfs, tmpfs, F2FS, ZFS or bcachefs; on macOS APFS or HFS+), since on a network home another host's gjc is invisible and the server's clock sets a mark's age. A gjc in a container or sandbox on Linux cannot see the processes outside it (WSL 2 may count as one; unverified).
+  - Not covered: such an older gjc in another container than the pruning gjc, or on another host reaching this one's files through a file server gjc does not recognise by name; on Linux, one run with capabilities the pruning gjc lacks or non-dumpable or under another group, whose process name is not `gjc` or `bun`; on macOS, one that denied debugger attachment.
+
+- The session ownership counters in `gjc stats` count a write to a session another process held when this process claimed it as `write_while_held` (expected under `observe`, refused under `enforce`), and a write that no claim explains as `write_without_claim`, which is a bug worth reporting. Each `fail_open` is also counted by reason: `fail_open_unsupported_platform`, `fail_open_enolck`, `fail_open_enotsup`, `fail_open_timed_out` or `fail_open_other`.
+
+- Docs: `docs/session-ownership.md` replaces `docs/session-shared-branches.md`, which described the removed shared-publication plan. It covers session claims and the `session.ownership.mode` setting, the held-session warning with Fork and Continue here, how remote clients attach through the broker, the checks the managed session store still makes, and what "Another process changed this session's transcript" means and how to recover. The ownership section of `docs/session.md` moved there.
+
+- Under the default session ownership mode `enforce`, a process whose session claim cannot lock (Windows, a filesystem without usable locks, a lock timeout) now says so once per process, or once per install on an unsupported platform such as Windows: `GJC can't check whether other processes have sessions open on this system (<reason>). Sessions open as before.` The TUI shows it as a warning; `-p`, ACP, SDK hosts and embeddings write it to stderr, never stdout. `observe` and `off` stay quiet.
+
+- SDK embedders: `SharedControlPublicationError` is renamed `SessionControlReplacedError`, after the one refusal it reports: a control whose session was replaced (a fork) while it awaited. Its constructor takes only the operation, and the `outcome` field and the error `cause` are gone. `code` stays `rejected` and the message is unchanged.
+
+- In the session ownership counters of `gjc stats`, the claims a process still holds when SIGINT, SIGTERM or SIGHUP ends it (closing the terminal, Ctrl-C from outside, a host the broker stops) now count as `held_at_signal_exit`. `held_at_exit` keeps only claims a process left unreleased when it exited on its own, the missed releases it is meant to show.
+
+- Eliminated quadratic string compaction and per-chunk UTF-8 tail re-truncation in `OutputSink` and `TailBuffer` by replacing eager `MAX_PENDING` joins with bounded logarithmic chunk aggregation (`BoundedChunkAccumulator`) that caps retained fragment references at O(log N), amortizing tail trimming behind a 2x high-water mark chunk queue (`TailChunkQueue`) that materializes the exact tail budget lazily, and reusing already-computed byte and newline counts when sanitization leaves chunks unchanged.
+
+### Removed
+
+- Removed google-antigravity provider support from CLI, settings, model registry, and web search. The provider is no longer available; users should use google-gemini-cli instead.
+
+- SDK embedders: `AgentSession` no longer has `usesSharedControlPublication()`, `withModelProfilePublication()`, `appendModelProfileActivationForControl()`, `publishCommittedModelProfileSessionState()` or `setConfiguredModelChainForControl()`, and the `auto_compaction_end` event no longer has a `publicationError` field. `config/model-profile-activation` no longer exports `ModelProfilePublicationError`, `buildModelProfileTranscriptPlan` or `CommittedModelProfileSessionPublication`. These served the removed shared-publication path, which no session uses since every session writes its transcript directly.
+
+- SDK embedders: `SessionManager` no longer has the shared-mutation guards `assertLegacyMutationAllowed()`, `assertLegacyAppendAllowed()`, `requiresSharedMutationAdmission()` or `withDurableThinkingControl()`, and `AgentSession` no longer has `assertConfiguredModelChainWritable()`. They could only refuse after a shared publication, which no session makes any more, so they never refused: drop the guard calls, and call a `withDurableThinkingControl()` body directly. `SharedSessionMutationUnsupportedError` is gone with them.
+- SDK embedders: `GraphSuccessorRefusal` narrows to the refusals a fork or branch can still meet: `unknown-entry`, `unreadable` and `changed`. `GraphSuccessorUnavailableError` now extends `Error` instead of `SharedSessionMutationUnsupportedError` and no longer has its `code`. `SessionManager.graphSuccessorRefusal()` takes the branch entry id (`graphSuccessorRefusal(leafId)`); its whole-session and no-argument forms always answered `undefined` and are gone.
+
+- SDK embedders: `SessionManager` no longer has the shared title and shared control publications: `setSessionNameSharingSession()`, `appendCustomEntrySharingSession()`, `appendCustomMessageEntrySharingSession()`, `appendTemporaryModelChangeSharingSession()`, `appendModelProfileActivationSharingSession()`, `appendServiceTierChangeSharingSession()`, `appendControlEntriesSharingSession()`, `appendCompactionSharingSession()`, `appendModeChangeSharingSession()`, `appendSessionRecapSharingSession()`, `appendToolSelectionsSharingSession()`, `appendTtsrInjectionSharingSession()`, `appendLabelChangeSharingSession()`, `contextClearControlEntries()` and `defaultModelSelectionControlEntries()`. The `SharedTitleOutcome`, `SharedControlEntry` and `ModelProfileTranscriptPlan` types are gone too. `SharedControlPublicationError` now only reports `rejected`; its `stale`, `unknown` and `committed_not_applied` codes are gone, and its constructor parameter and public `outcome` field narrowed from `SharedEntriesAppendOutcome` to `{ kind: "rejected"; error }`. Use the ordinary appends (`appendCustomEntry()`, `setSessionName()` and the rest): every session writes its transcript through them.
+
+- SDK embedders: `SessionManager` no longer has the rest of the shared-publication layer: `appendMessageSharingSession()`, `appendThinkingLevelChangeSharingSession()` and `withSharedThinkingControl()`. The `SharedAppendOutcome` and `SharedEntriesAppendOutcome` types and the `SessionManagerTestHooks.beforeSharedAppendPublish` hook are gone too. Use the ordinary appends (`appendMessage()`, `appendThinkingLevelChange()` and the rest): every session writes its transcript through them.
+
+### Fixed
+
+- Activating deep-interview through `/skill:deep-interview` or the `$deep-interview` keyword now seeds the threshold with the CLI precedence: `--threshold` and `--quick`/`--standard`/`--deep` from the invocation, and the configured `gjc.deepInterview.ambiguityThreshold` from the session's own profile. Before, it always recorded `0.05` / `default` (#7316).
+
+- An Enter-submitted skill command refused after history branch navigation now restores the original draft and pasted images, so retrying does not apply input-extension text rewrites twice.
+
+- The Windows `acl_present` update error now prints a fix that works for SIDs that do not resolve to an account. For an inherited ACE it removes, from the install directory, every write grant held by anyone other than SYSTEM, Administrators and the current user, whether inherited or set on the directory, and keeps every other permission. It refuses to change a volume root. For an explicit SID ACE it removes the SID through the .NET ACL API instead of `icacls /remove`, which exits 1332 for such SIDs. `gjc update` runs only after the fix succeeds.
+
+- Model discovery now records a local server's discovery timeout (and other read-only or frozen transport errors) as the failure reason instead of "Attempted to assign to readonly property" (#8192).
+
+- Prevented ACP tool-result mapping from appending raw JSON/base64 fallback text to structured `image`, `audio`, `resource_link`, and `resource` blocks or duplicating multi-block text outputs.
+- Removed the 4,000-character preview truncation from non-streamed ACP assistant messages (`done`/`message_end`) so replies over 4,000 characters are preserved up to `ACP_FINAL_TEXT_LIMIT` without triggering `divergent` final-text drops.
+- Emitted a non-delta `reasoning_summary_end` once as `agent_thought_chunk` when no reasoning deltas were streamed, and normalized JSON-stringified tool arguments during ACP transcript replay.
+
+- In an ask with several questions, a multi-select question now shows "Done selecting" once an option is checked, so Enter advances to the next question instead of re-showing the same one.
+
+- Agent requests using `authHeader: true` now isolate generated Authorization headers from concurrent credential lookups, keeping the dispatched key and stored-credential attribution consistent. Authentication retries refresh the request-local header for the replacement credential.
+
+- A non-PTY bash tool command (on macOS and Linux) that completes normally no longer has the processes it detached into their own session (`setsid()`) SIGKILLed when its shell closes. The most visible case was `git commit` in a repository with many refs: `git gc --auto` spent about a second on `git reflog expire` before detaching, the guardian recorded it in that time, and the detached repack died with `pack-objects died of signal 9`, which git then reported on the next command. Before, whether a detached process survived depended on timing: on macOS it lived only if its parent exited within the guardian's 100 ms scan interval, and on Linux it never did. Now, after a command completes normally, the shell's live processes are released: a session one of them is still alive in when the shell closes, other than the shell's own, is left running, including one it detached into after the command completed. Background jobs that stay in the shell's session (`cmd &`, `nohup cmd &`) are still killed when the shell closes, and a command that is cancelled, times out or dies from a signal still has everything it started killed, including detached sessions.
+
+- Preserve an exact-launch startup failure already validated by the spawn recheck when receipt promotion temporarily makes it unreadable again. This affects refusal diagnostics only; substrate release still requires its existing proof.
+- Wait for the acknowledged frame's cursor settlement before disconnecting in the live/replay ordering regression test, retaining exact replay-cursor and ordered-once assertions.
+
+- After `/clear` (or tree navigation, or an SDK or remote context clear) moves the conversation to another branch, the next message no longer waits for an input extension call made on the old branch. That call's result can no longer be delivered, and an `ooo interview` answer could keep the new message waiting until it timed out. Messages typed after the move still go in the order they were typed. The same Alt+Enter draft can also be sent again right away instead of being refused as "already being prepared".
+
+- A global `auth.credentialPins` entry whose account was removed or disabled (for example after a failed OAuth refresh) no longer aborts session startup with `No credential found for <provider> matching <selector>`. Only that provider is marked unavailable, so sessions whose model authenticates through another provider keep starting (#8012).
+
+- A context clear that fails before it takes effect no longer leaves messages in the live conversation that the transcript does not hold. The clear aborts the running turn without persisting what the abort delivers, such as a background IRC exchange admitted into that turn; after a failed clear those messages stayed in the live context and were lost on restart. The live conversation now follows the transcript: it is put back as it was before the clear began, plus what the clear saved to it since, such as a command result typed before the clear, so the next turn sends what a restart would.
+
+- A context clear that fails before its context-clear root is saved, for example because flushing the transcript fails, no longer empties the live conversation while the transcript and extensions such as the `ooo` bridge keep the old one. The live conversation is now cleared only once the clear takes effect, which is also when `session_context_clear` fires.
+
+- A background IRC exchange that finishes, or a `!`/`$` command result recorded, while a context clear is running is no longer lost. It used to reach the live conversation without being saved, and the clear then reset it away or, when the clear failed, rolled it back. It is now held until the clear settles and then delivered and saved into whichever conversation the clear left: the new one if the clear took effect, the previous one if it did not.
+
+- `gjc crash report` no longer cuts the "Normalized message class" field mid-word at 256 bytes: it renders the full message class re-derived from the local crash record instead of the crash journal's shortened preview ([#7311](https://github.com/Yeachan-Heo/gajae-code/issues/7311)).
+
+- Transcript file size no longer triggers repeated emergency compaction; the 48 MiB transcript floor is removed, matching omp. Other emergency floors (heap, retained memory, provider bytes, image bytes, message count) are unchanged.
+- Large image blocks inside tool-result details (for example MCP `rawContent` screenshots) are now persisted as blob references instead of inline base64, so image-heavy sessions no longer grow the transcript toward the managed append cap.
+
+- Under the default `session.ownership.mode: enforce`, `/compact`, `/clear`, automatic compaction and a tree move with a branch summary no longer write to a session that another process took over after a turn found it held. Before, these wrote beside the holder, and a session opened by path or kept in a `--session-dir` got both processes' entries. `/compact` and `/clear` are now refused with the held-session message before the summarization model runs or the context is reset. Automatic compaction, including the `handoff` strategy, does not run on such a session and shows a notice. An explicit `/handoff`, `/new`, fork or branch into a new session still works.
+- On such a session, an MCP server control (connect, disconnect, suspend, resume, reconnect) and an active-tool change that records an MCP selection are refused before they change the server or the tool set. Before, the change was applied and only its save was refused.
+- `/drop` of a session another process holds is refused before it switches. Before, it started a new session, could not delete the held one, and reported the session as dropped.
+- Remote clients get `live_session` with the holder for `compaction.run`, `context.clear`, `tools.active.set`, `mcp.suspend`, `mcp.resume` and `mcp.reconnect`.
+- A message sent with the follow-up shortcut, while a response streams, or as a skill command now comes back to the editor when the session is open in another process, as a normally sent message already did, instead of being lost.
+
+- An idle-fenced `session.close` that the broker refuses before sending anything, such as on a dead endpoint, is now published as definitely not applied instead of `operation_failed` with an unknown outcome. Refusals that happen after the close was dispatched still report an unknown outcome (#8207).
+
+- Compaction candidate selection now respects profile-activated default model chains. When a session activates a profile with a default model that differs from the global `modelRoles.default`, compaction candidates are resolved from the active profile's default chain instead of the global configuration, ensuring correct fallback behavior during model failure scenarios.
+
+- `gjc acp --mcp-config <path>` no longer prints the symbolic-link warning before rejecting the option. ACP does not support `--mcp-config`, so the advice to resolve the link could not help there (#8140).
+
+- `gjc --mcp-config <path>` now prints a warning naming the symbolic link when the path goes through a link (for example macOS `/tmp` or `$TMPDIR`). Previously the exact-file config was rejected with only the generic "MCP configuration unavailable", and the session started without its servers ([#8140](https://github.com/Yeachan-Heo/gajae-code/issues/8140)).
+
+- `/mcp connect`, `/mcp disconnect`, `/mcp reconnect`, `/mcp suspend` and `/mcp resume` on a session that another process holds now say so and name the holder, instead of the generic `MCP <subcommand> failed.`. Other failures still show the generic message.
+
+- Saving, renaming or deleting a custom model profile while provider setup (`gjc setup provider`, the custom-provider wizard) writes `models.yml` no longer loses one of the two changes: profile edits now take the same `models.yml` lock and re-read the file inside it, and provider setup writes into the file as it is after its checks. If the lock stays held, a profile edit reports "Model settings are being saved; try again in a moment." A relative models path still works for profile edits: it is resolved against the current directory, as before.
+- `gjc setup provider --models-path` accepts a relative path, resolved against the current directory, instead of failing with "filePath must be a non-empty absolute path".
+
+- A `/new` that fails before the new session is ready, for example because its local root cannot be prepared, again leaves the current session with its todos and its queued follow-up and next-turn messages, so a retry carries them. Queued work is now reported removed and dropped only when the new session actually takes over, so nothing reported removed can still run. A steer the interrupted turn dropped is still settled as removed, so an SDK client waiting on it is not left pending and the queue display no longer shows it.
+
+- `/new` no longer fails after interrupting the running turn when an extension queued a steer whose `ownedCompletions` metadata is malformed. Malformed entries are skipped when queued work is settled, as they already were when results are delivered.
+- A `/new` that is refused before the new session takes over no longer leaves a queued skill chip on screen for a skill message that was never queued, or for a skill steer the interrupted turn dropped.
+
+- The `ooo` bridge install commands in `docs/ooo-bridge-extension-contract.md`, current and legacy, now copy the downloaded example only after `shasum -a 256 -c` confirms its published digest. Before, they printed the digest and copied the file regardless, leaving the comparison to the reader.
+
+- The `ooo` interview bridge from the current example resets when the session actually changes, from its lifecycle events, instead of guessing from input text. A cleared context resets it in every form: `/clear` in any spelling, such as `/clear:`, and an SDK or remote clear, which previously left a pending interview answer able to restore the interview, and a clear that took effect although saving it then reported an error. Input GJC sends as a prompt, such as `/clear note` or a `/clear` sent with the queued follow-up shortcut, and a refused clear no longer reset the interview.
+- Bridge files installed from an earlier example keep resetting on `/clear`, and now also on `/clear:` and `/quit`, but no longer on `/clear note`. They still reset on a `/clear` sent with the queued follow-up shortcut and miss SDK and remote clears; reinstall the example for resets that follow exactly what the session did.
+- An interview call that the `ooo` bridge cancels because of a reset no longer shows an error notice; real MCP failures still do.
+
+- A finished `gjc -p` run no longer exits 1 because session teardown hit its 5 s signal deadline while coordinator persistence was still flushing on a slow disk. It prints a warning naming the pending step and keeps waiting up to 60 s more. It fails only if persistence is still pending after that (#8209).
+
+- A message refused because the session was busy with a transition, such as `/clear`, `/new`, a session switch or a handoff, goes back into the editor with its pasted images instead of being lost. Before, the editor had already been cleared and only the error was shown.
+
+- `/provider status` now reports `selected credential unavailable` for a provider whose session pin is unavailable when its models.yml key comes from `apiKeyEnv`. It used to name the env source even though requests refuse that key while the pin is unavailable. Runtime overrides and literal models.yml `apiKey` values are still reported ahead of the pin.
+
+- A managed session write refused at a locked transcript (or, on Windows, one held open without delete sharing) whose staged copy could not be removed at the time no longer leaves that copy behind while the process runs. The process's next write to a session in that directory removes the copy before it retires the cleanup receipt, as long as the staged copy is still exactly the one the refused write made, even if another writer has changed the transcript since. Copies left by other processes, by versions before this change, or by a process that has since exited are left alone, as before. If the copy's contents changed or it cannot be removed yet, the receipt is kept for a later attempt.
+
+- When a managed session write is refused because another writer keeps its transcript locked (`destination_busy`), gjc now removes the write's staged transcript copy before its cleanup receipt, and keeps the receipt if the copy cannot be removed or its removal was not synced. A failed cleanup no longer leaves a transcript-sized copy that recovery cannot find.
+
+- Ollama no longer fails SDK enrollment when its optional key is left empty.
+- GitHub Enterprise sign-in no longer fails as an unsafe URL because the entered domain appears in the device URL.
+
+- Normalize empty query and fragment delimiters in SDK endpoint reads so the returned values can be saved unchanged, while continuing to reject query and fragment delimiters in endpoint input.
+
+- The SDK broker's lifecycle ledger can now evict a failed create once its startup cleanup has fully completed. Before, every such create left a `terminal_error` row that capacity pressure could never reclaim, so repeated failed creates filled the ledger to its row limit and every later SDK request failed with `Lifecycle ledger append exceeds configured bounds.`
+
+- The SDK operation registry now declares `live_session` for the controls that can return it once another process holds the session under `enforce`: `mode.plan.set`, `thinking.set`, `thinking.cycle`, `bash.execute`, `runtime.reload` and `service_tier.set`. They already answered `live_session`; only the turn controls and `session.delete` declared it.
+
+- On Windows, a broker the SDK launches no longer keeps `BUN_OPTIONS` (or, for a source-mode broker, the `PI_COMPILED`/`GJC_COMPILED` markers) when the launch environment spells the name in another case, such as `bun_options` from `setBrokerLaunchEnvironment`. Windows environment names are case-insensitive; on POSIX only the exact names are removed, as before.
+- `AgentSession.isSdkRunActive` no longer reports a run as remote when it only takes messages this session produced. An extension message queued while a remote run unwinds carries that run's SDK correlation token; promoted to a run of its own after the remote run ended, it no longer reads as remote input. Remote prompts, and remote steers or follow-ups consumed into a running run, still do.
+
+- A remote `turn.steer` that the session cannot admit into a running turn (no run is live, or the run ends before taking it) and that then starts a run of its own is now an SDK run, like a queued `turn.prompt`. `AgentSession.isSdkRunActive` reads true for it, and its `agent_start`/`agent_end` frames carry the steer's `commandId`/`turnId`. Before, that run had no SDK correlation and read as local. A steer admitted into a running turn joins it as before, without taking over its SDK correlation.
+
+- `/clear`, `/new`, `/drop` and `/exit` (also `/quit`, and forms like `/clear:`) no longer wait behind an input extension that is still processing an earlier message. They used to hang until that call returned or timed out, so `/clear` could not cancel a pending `ooo interview` answer. Input the command would not consume, such as `/clear note`, still goes as a prompt in its turn, and so does a `/clear` that an input extension rewrites into an ordinary message. Messages still waiting on that call when the conversation moves to another branch, whether by `/clear`, by an SDK or remote context clear, or by tree navigation, are no longer sent there: they skip input extensions and are handed back with a warning. This includes messages typed after selecting the first message of a conversation in the tree.
+
+- A session owner sidecar no longer records a transcript path that is a symlink: the header check before recording opens the transcript without following symlinks, as every other transcript read does, so a sidecar sweep never acts on a link instead of the transcript.
+
+- A session append that fails without writing no longer leaves side effects behind. This covers a refusal by the managed transcript's expected-identity fence, a refusal because another process owns the session, and any other failure that rolls the entry back. After such a failure, `getSessionMessageEntryId` returns the message's previous id, or none, instead of an id that never reached the transcript, and a pending session-title regeneration is no longer cancelled. When the append was refused before writing, the session's entry, leaf and label revision counters also return to their values before the attempt. An append whose write may have landed still keeps its entry, entry id and side effects.
+
+- A context clear or `/new` that fails before it takes effect no longer leaves queued steering, follow-up or hidden next-turn messages in place after reporting them to SDK clients as removed. Those messages used to run on the next turn without their SDK owner; they are now dropped at the moment they are reported removed.
+
+- Images pasted into the composer now reach the model with `/skill:<name> ... [image N]` commands and with the queued follow-up shortcut (Alt+Enter on Linux, Alt+Q on macOS and Windows by default). The skill dispatcher used to send only the text, so the model answered that the attached image was not visible. A prompt whose `[image N]` placeholder has no pasted image behind it (for example a message restored to the editor after Esc) now stays in the composer with a warning instead of being sent as bare text.
+- An input extension that returns only `images` (without `text`) now has its replacement applied. The runner used to drop it, so the original image reached the model.
+- The queued follow-up shortcut now runs input extensions before sending, so a replaced or redacted image is what reaches the model. With an active `/btw` side chat it keeps the draft and warns instead of sending only the `[image N]` placeholder.
+- `[image N]` text inside a `source="..."` path is no longer read as a placeholder when validating a submission.
+- A message restored from the queue no longer silently picks up a newer pending image through its `[image N]` placeholder; the pending attachments are dropped with a warning so the image is attached again.
+- Alt+Enter keeps a newer draft or image typed while an input extension is running, and applies input extensions before queueing during compaction.
+- An input extension that filters or redacts an image in place (mutating the event array and returning it) now also applies to `/skill:<name> ... [image N]` messages, so the original image no longer reaches the model.
+- A prompt or skill command that names an `[image N]` with no attached image stays in the composer with a warning. Shell (`!`) and eval (`$`) commands are local, so a literal `[image N]` in them still runs.
+- Pressing Enter while an Alt+Enter follow-up is still waiting on input extensions no longer sends the same draft a second time, and pasted text with many `source="..."` annotations is classified in linear time.
+- An Alt+Enter follow-up that is still waiting on input extensions when the session changes (for example New Session) is dropped instead of being delivered into the new session, and it no longer touches the new session's composer.
+- The duplicate-submit guard for a pending Alt+Enter follow-up is scoped to its own session, so after New Session the same text can be submitted in the successor session without waiting for the old extension call to finish.
+- Enter and the queued follow-up shortcut now stop a skill submission whose session ended while the skill was being prepared, so its pasted images no longer reach the successor session.
+- Pressing Esc while a queued follow-up is still waiting on input extensions now cancels it and leaves the draft in the editor, instead of starting a new run once the extension finishes.
+- Input extensions run in submission order for Enter and the queued follow-up shortcut, so a message sent while an earlier follow-up is still waiting on its extension is no longer delivered ahead of it. Clearing the composer on purpose (double Esc or Ctrl+C) also cancels a follow-up that is still waiting.
+- Enter now refuses an `[image N]` with no attached image before an input extension runs, so an extension that handles the input can no longer consume the draft without the missing-image warning. Input extensions keep their submission order per session, including after switching to another session and back.
+- A follow-up cancelled by Esc, Ctrl+C or double Esc while it waits on input extensions no longer blocks sending the same or a new message in that session; the cancelled one is dropped when its extension settles.
+- A message prepared while the history tree is navigated to another branch is refused with its draft handed back, instead of being added to the newly selected branch. A skill command with images submitted with the queue shortcut while a shell or eval command runs stays in the composer instead of reaching the model as a literal slash command.
+- A `/btw` command that names an image placeholder with no attached image, or that carries an attached image, now keeps the draft and the attachment with a warning instead of opening a text-only side chat. Images sent with a skill command are each introduced by their `[image N]` label, so args that reference them out of order (`compare [image 2] to [image 1]`) still match the right picture.
+- A Bash-prefixed inline skill command (`! /skill:name ... [image N]`) is checked for missing images like any model-bound prompt. Queued follow-up claims are tracked per session, so returning to a session while its follow-up is still being prepared cannot send the same draft twice. A queued follow-up that was cancelled before its turn no longer runs input extensions. A skill follow-up refused after a branch change hands both its text and its pasted images back to the composer.
+- An interrupt in another session no longer cancels a queued follow-up that is still waiting on input extensions in the session the user returned to.
+
+- A strict session close that throws after its transcript writer closed (for example during disposal) now releases the session's ownership claims, as a close with an unknown outcome already did; before, the claim stayed held until the process exited, so terminals were refused the session. A close that throws before the writer closed keeps the claims, because that writer can still write until a retry closes it.
+
+- `AgentSession.isSdkRunActive` stays true when a TTSR rule interrupts a run that a remote client's steer joined, and the session resumes it. Before, the resume read as local when the run had no SDK token of its own, such as a run the embedding started.
+
+- The write tool's streaming preview no longer leaves a blank gap in the middle of the screen when the call finishes. It showed up to 12 lines plus an extra "earlier lines" row while streaming and then shrank to the 6-line result preview. Both now use the same 6-line budget, and the earlier-line count moved into the `… (N earlier lines, streaming)` footer.
+
+## [0.22.3] - 2026-11-28
+
+### Added
+
+- Session history now records which stored credential produced each assistant response. Assistant messages produced by a provider response (successful, provider error, aborted after streaming began, and streaming partials) carry `credentialId`, the opaque row id of the stored credential whose key was sent, so usage can be attributed per account, including when a usage limit moves the turn from one account to another. Messages served by a runtime `--api-key`, a models.yml key, an environment variable, or a fallback resolver have no `credentialId`. Older session files without the field load unchanged. Failures raised before or instead of a provider response (transport exceptions, aborts before the first event, local run failures) stay unattributed.
+
+- The SDK exports `SessionHeldError` (with `code: "session_held"`, `sessionId` and `holder`, the holder's surface and pid), which the session factories and `createAgentSession` throw under `session.ownership.mode: enforce`, and `probeSessionOwners`, which reports for each session id whether another live process holds it, without taking anything. `createAgentSession` takes an `owner: { surface }` option, the name other processes see while it holds the session it creates (default `sdk`).
+
+- With `session.ownership.mode: enforce` (now the default), the held-session warning now offers **Continue here** when the session is held by a host the broker launched, for example a session started from Gajae Mobile, Telegram or `gjc acp`. It closes that host between turns and opens the session in this terminal; attached clients re-attach to the terminal, and an ACP client's next prompt runs there without `session/load`. A host that is running a turn refuses with "The session is running a turn; try again when it finishes." and the warning shows again. Continue here is offered at `gjc --resume <id or path>`, in the `gjc --resume` picker and in `/resume`; never when the holder is another terminal or the app, and not at `gjc --resume <id>` for a session from another folder, which can only be forked here.
+
+### Changed
+
+- The Bash tool now reads its inline output retention from dedicated settings, `tools.bashOutputTailBytes` (default 1 KB) and `tools.bashOutputHeadBytes` (default 0, tail only), instead of overloading the shared `tools.artifactTailBytes` / `tools.artifactHeadBytes` keys. The shared keys previously showed a 20 KB default in `/settings` and `gjc config get` while Bash silently used 1 KB unless the key was physically present in `config.yml`, so re-selecting the displayed default changed Bash behavior. The shared keys no longer affect Bash output anywhere: Bash results carry their retention policy, so the Bash capture window, the threshold spill, and the inline-size backstop all shape a Bash excerpt from the Bash keys — including Bash output returned through `recipe` — and the backstop caps head and tail independently inside the shared `tools.maxInlineResultBytes` size cap instead of letting the cap widen a 1 KB tail. **Migration:** any `tools.artifactTailBytes` / `tools.artifactHeadBytes` value you set for Bash — whether it widened output or restricted it (for example `0` or another value below 1 KB) — must be copied to `tools.bashOutputTailBytes` / `tools.bashOutputHeadBytes`; otherwise Bash returns to its 1 KB tail-only default after upgrading. The shared keys keep governing every other tool's spill.
+
+- Under `session.ownership.mode: enforce`, a turn a session host refuses because another process now holds the session reaches remote clients as `live_session`, the code the broker already returns for a held session, with the operator message and `holder: { surface, pid }`, instead of `internal`. This covers `turn.prompt`, `turn.follow_up`, `turn.abort_and_prompt` and `skill.invoke`, and the turn's `turn.prompt_status` / `turn.result` record. ACP keeps JSON-RPC `-32603` and now carries `data.code: "live_session"` and `data.holder`.
+
+- Every interactive session now writes its session directly, in every `session.ownership.mode` and whether or not gjc could take the session's lock (for example on Windows, after a lock timeout, or when the filesystem has no locks). The shared-publication path that let two terminals write one session as separate branches is no longer used. In `observe` and `off`, star, tree summary (branch with summary), Move Session and `/drop` now work after the first message instead of being refused as "Shared session mutation requires transaction admission".
+- Two processes writing the same session no longer branch it. With the default `enforce`, the second one gets the held-session warning, as before. In `observe` or `off`, where gjc could not take the session's lock (Windows, a filesystem without locks, a lock timeout), or with a writer gjc cannot see (an older gjc), there is no warning: the process whose copy of the transcript is out of date stops saving with "Another process changed this session's transcript, so this process stopped saving to it" before its next write. To continue in the stopped terminal, reopen the session with `/resume`, which loads the other process's entries, or fork it from another terminal with `gjc --fork`. If the change is only noticed after this process's entry was written, the write is reported as uncertain rather than refused: the entry is kept in this process, it may already be in the transcript, and this process saves nothing more until the session is reopened.
+- This check covers sessions opened from gjc's own session storage (by id, the picker, `/resume`). A session opened by path (`--resume <file>`) or kept in a `--session-dir` has no such check: two processes below `enforce` writing it both append to the file.
+
+- Session ownership now defaults to `enforce` (`session.ownership.mode`): only one gjc process writes a session at a time. What you will see:
+  - A second terminal that resumes a session another terminal has open (`gjc --resume <id>`, the `--resume` picker, `/resume`) shows a warning naming the holder, with **Fork into a new session** and **Cancel**.
+  - Picking up on a PC a session started from a phone or a bot (Gajae Mobile, Telegram, `gjc acp`, `gjc sdk`) while its broker-launched host is still running shows the warning with **Continue here**, which moves the session to this terminal between turns.
+  - `gjc -p --resume <id>` of a held session exits 1 and names the holder before any model call. So does `gjc -p --continue` when the most recent session is held, for example a script run while a TUI has that session open; in a terminal, `gjc --continue` and `autoResume` start a new session instead and say why.
+  - Starring or deleting a held session in the picker is refused, and a broker `session.delete` of a held session answers `live_session`.
+  - ACP `session/load`, `gjc sdk session send` and the notification daemons still attach to the process that holds the session, and their prompts run there.
+- To opt out, set `session.ownership.mode` to `observe` (claims and counts, never refuses) or `off` (no claims) in the global config, for example `gjc config set session.ownership.mode observe`, and restart running gjc processes; a long-lived SDK embedding reads the config once and also needs a restart. `GJC_SESSION_OWNERSHIP=observe|off` in your shell lowers the mode only for processes started from that shell: hosts the broker launches (ACP, `gjc sdk`, daemon sessions) take the broker's environment, so use the config file for them. On Windows there is no native lock yet, so claims fail open there and nothing is refused. See `docs/session.md`.
+
+- With `session.ownership.mode: enforce` (now the default), gjc no longer opens a session that another process holds for writing, and refuses before anything is written to it. `gjc -p --resume <id>` and `gjc -p --continue` print the holder and a `gjc -p --fork <id>` command on stderr and exit non-zero, before any model call; without a terminal, an interactive `gjc --resume <id>` refuses the same way. `gjc --continue` in the TUI and `autoResume` (also with `-p`) start a new session instead and say why. `SessionManager.open`, `openExistingStrict`, `continueRecent` and `createAgentSession` throw an error with `code: "session_held"` that names the holder. A fork never refuses its source, an owners directory that fails its safety checks refuses the session, and remote clients (ACP `session/load`, `gjc sdk`) still attach to the holder. Each refusal rereads `config.yml`, so `gjc config set session.ownership.mode off` (or `observe`) stops refusals in running processes at once; a file that names no mode, or cannot be read, keeps them. `observe` and `off` behave as before.
+
+- With `session.ownership.mode: enforce` (now the default), resuming a session that another process holds for writing now shows a warning that names the holder, for example "another terminal (pid 4242)", and offers **Fork into a new session** or **Cancel**, instead of refusing. Fork copies the conversation into a new session in this folder, leaving the original untouched, and continues there. This covers `gjc --resume <id or path>` (the warning comes before the "different project" question, which Fork also answers), the bare `gjc --resume` picker (rows held elsewhere are marked, for example `• in terminal`, and Cancel returns to the list), and `/resume` in the TUI (Cancel keeps the current session). Without a terminal, `gjc --resume` still refuses as before. A switch an embedding requests (`AgentSession.switchSession`) onto a held session, and `SessionManager.setSessionFile` onto one, now throw `SessionHeldError` before any event. The printed `gjc --fork` command now repeats a transcript path, quoted for the shell, or adds `--session-dir`, so it finds the same session. `observe` and `off` behave as before.
+
+- In every ownership mode, an ACP prompt on a session whose host is gone, including one closed on purpose between turns (for example with `gjc sdk session close`), now resumes the session instead of failing. Resume reuses the endpoint of whatever process now holds the session, and launches a host only if nobody holds it. This matches what ACP already does after it loses its connection to a host.
+
+- Each gjc process that opens a session for writing now takes a claim on it (`session.ownership.mode`, which defaults to `enforce`; see the entry on the default), and a session that another process already holds is counted as a conflict. Under `observe`, nothing is refused and no warning is shown (the log records it): both processes keep working exactly as before, with one exception: a fork of a session held elsewhere whose transcript is still in the legacy location reads it in place instead of migrating it. `gjc session owners` lists the sessions held right now, and `gjc stats --summary` / `gjc stats --json` show the counts (`claim_taken`, `claim_conflict`, `held_at_exit`, and others) once processes exit cleanly. A claim that cannot lock fails open: on Windows, which has no native lock yet, every claim does (sessions open without a claim, `gjc session owners` stays empty, and each attempt counts `fail_open`), and a lock timeout, for example on a stalled network filesystem, skips that one claim. Writes after a fail-open claim are not counted as `session_write_without_claim`. To turn it off, run `gjc config set session.ownership.mode off`, which writes the global config; an unreadable config counts as `off` and is retried on the next open. `GJC_SESSION_OWNERSHIP=off` in your shell lowers the mode for processes started from that shell only: it cannot raise the mode, a project `.env` cannot set it, and hosts launched by the SDK broker (ACP, `gjc sdk`, daemon sessions) take the broker's environment, not your shell's, so use `config.yml` for them. Restart running gjc processes after changing the mode: a running TUI keeps claiming under the mode it started with, even on Linux, where it hot-reloads other settings. See `docs/session.md`.
+- `gjc doctor` now warns about session owner sidecars only above 100,000 (was 10,000). Sidecar pruning is not implemented yet: one empty sidecar per session ever opened accumulates. They are harmless; do not delete them by hand while gjc runs.
+
+- A session opened without its ownership claim (another process held it, or the lock timed out or failed) is claimed again when a turn starts, with backoff. Under `observe`, the re-attempt runs beside the turn, so a turn never waits on the lock. A terminal that opened a session while, for example, a session host held it becomes the session's owner at a prompt after that host exits, and `gjc session owners` then lists it. A re-attempt that finds the same outcome again is not counted again in the ownership counters.
+- Under `enforce`, a held or failed claim is re-attempted at every turn. A turn on a session another process now holds is not started. The TUI shows the held-session warning with Fork and Cancel and puts the message back in the editor, and `-p` and the SDK get `SessionHeldError`. After that, other writes to the session from this process (a title, a rename, a compaction, an extension's or SDK append) are refused with `SessionHeldError` too, until a background re-attempt finds the holder gone. A claim that fails refuses the turn and other writes, as at open. A re-attempt that times out lets that turn run unclaimed, with a warning.
+
+- With `session.ownership.mode: enforce`, an interactive session whose process holds the session alone now writes it directly. It no longer goes through the shared-publication path that exists for two terminals writing one session. After the first message, star, tree summary (branch with summary), Move Session and `/drop` work again; previously they were refused as "Shared session mutation requires transaction admission".
+- `/drop` and Move Session refuse a session that another process changed after this process last wrote it, with "Another process changed this session's transcript". The other process could be one running with session ownership `off`, or an older gjc. The refusal comes before anything is switched, moved or deleted, and the transcript is kept.
+
+### Removed
+
+- Removed the optional macOS community app install offer from the installer and `gjc update`.
+
+### Fixed
+
+- `gjc acp` no longer fails at startup with "Unsupported under SDK-backed ACP: --continue" when `autoResume` is on and the working directory has a previous session with history. The ACP process now keeps only an in-memory session, so it never opens, or holds, the directory's newest session; ACP sessions still run in broker-launched hosts or attach to the process that owns them.
+- `gjc acp --resume <session>` and `gjc acp --fork <session>` are rejected as unsupported before anything is opened or forked. Previously the session was opened, or the fork created, first, and then the launch failed.
+
+- `gjc acp` sessions now append the user-level `~/.gjc/agent/APPEND_SYSTEM.md` to the system prompt, matching the CLI.
+
+- `gjc auth-broker logout <provider>` now reports `FAILED` and exits with code 1 when the broker database cannot be written, instead of printing `Logged out of <provider>` while the credentials stay active. A missing provider argument is reported the same way.
+- When invalidating GitHub Copilot credentials after an authentication failure cannot be written, the session logs a warning and finishes post-turn handling; the credential stays stored.
+- Switching a provider from a stored API key to an environment variable now reports the refused disable when the credential store cannot write, instead of a later "kept N credentials" error.
+
+- Under `session.ownership.mode: enforce`, the broker's `session.delete` (ACP `session/delete`, `gjc sdk`) no longer deletes a session another process holds without a live index row, such as a `gjc -p` run or an embedding. It refuses with `live_session`, the code a live row already gets, naming the holder, before any cleanup starts, and the holder keeps its transcript. A claim that cannot be checked refuses with `unavailable`. `observe` deletes as before.
+- A `session.delete` refused before it changed anything (a live or held session, or `unavailable`) is no longer stored as a final result: a retry with the same idempotency key runs again, and a pending cleanup that was refused keeps its receipt and resumes under the same key.
+
+- A broker `session.resume` (ACP `session/load`, Telegram `/session_resume`, `gjc sdk session raw global --op session.resume`) of a session another gjc process holds now waits for that process's SDK endpoint instead of launching a second session host.
+  - **When it applies:** an interactive TUI holds the session before its endpoint is published, while it starts and right after `/resume` switches to the session. Before, resume either refused (`endpoint_stale` for a TUI's startup row) or launched a host that became a second writer.
+  - **How long:** at most 2 seconds under `observe` and 8 seconds under `session.ownership.mode: enforce` (the default), and never longer than the request's readiness timeout. The wait counts from when the broker received the request, so resumes queued on one session don't add their waits up. If the endpoint appears in time, resume reuses it, as it already did for a TUI whose endpoint was live.
+  - **When no endpoint appears under `observe`:** resume never refuses and goes on as before ownership. Beside an embedding such as the desktop app, it launches a host, which counts the conflict. A TUI started with `GJC_SDK_DISABLE=1` gets the old `endpoint_stale` answer, with no launch.
+  - **When no endpoint appears under `enforce`:** resume refuses with `live_session`, a message naming the holder (`another terminal (pid N)`), and a `holder` field with its surface and pid. A launched host whose own claim is refused reports the same `live_session` outcome instead of `spawn_failed`.
+  - **Clients:** ACP adds `holder` to the error's `data` and no longer wraps this refusal as an MCP startup failure. `gjc sdk session` adds the `lifecycle_session_held` diagnostic when the broker names a holder. Telegram shows the message.
+  - **Unchanged:** a session nobody holds is launched as before, and `session.create` and `session.fork` don't change.
+  - **Changing the mode:** the broker rereads `session.ownership.mode` at the probe and at every poll, so `gjc config set session.ownership.mode off` (no wait) or `observe` (no refusal) reaches a running broker at once, even mid-wait. A raise reaches the broker only after a restart, but hosts it launches read the mode when they start.
+  - **Retrying:** a retry once the holder is ready needs a new request key, because the broker replays a finished request's answer for the same key.
+
+- Browser headless launch no longer creates unhandled EBUSY rejections on Windows when puppeteer's temp profile cleanup fails. gjc now creates the userDataDir itself before launch and passes it to puppeteer, preventing puppeteer from attempting to remove it. If launch fails or Chrome exits, gjc cleans up the profile dir with EBUSY tolerance using the existing removeOwnedWarmupDir pattern.
+
+- A message typed while auto-compaction runs before an idle prompt is now delivered after compaction ends. Before this fix it could stay forever as a `Steer:` chip. Session event subscribers inherited the admission context of the prompt that triggered compaction, so the replay was refused as same-session reentrancy whenever that prompt was still in preflight. The message was put back in the compaction queue and never retried.
+
+- Compiled `gjc` binaries no longer hard-code `NODE_ENV=development`; release builds now skip development/test-only session snapshot freezing, context cloning, and dev diagnostics, and honor the runtime `NODE_ENV` for `.env` layer selection.
+
+- Completing a goal no longer logs `[Unhandled Rejection] Error: Active tool selection was superseded before it could be applied` when the turn-end handler and the next input prompt both start the completed-goal exit. The later tool restore superseded the earlier one; both callers now share a single exit.
+
+- Managed session inventory (resume picker, `--continue`, session lists and SDK candidate listing) now skips dot-prefixed `.jsonl` files, as explicit session directories already did, so the hidden staging copy that memory-guard checkpoint restore writes (`.<session-id>.memory-guard.<uuid>.jsonl`) is never listed or resumed in place of the original session.
+
+- Language servers no longer keep every document a session ever touched open. Before gjc opens another document it sends `didClose` for documents no gjc operation has used for 5 minutes, and a document whose file was deleted is closed when it is next refreshed. tsserver then unloads the projects of packages the session stopped working in; working across six packages of this repository ended at 2684 MB instead of 3341 MB.
+
+- Stopping a language server now follows the LSP shutdown sequence: after the `shutdown` response gjc sends the `exit` notification and lets the server terminate itself, and only signals its process group if it is still running after the 5-second deadline. Previously the server was always killed with SIGTERM right after `shutdown`.
+
+- A persistent `monitor` whose command exits cleanly after printing at least one line reports the exit in one monitor notification ("exited (code 0)") instead of also waking the agent with a background-job completion notice. The exit rides on the final line when that line is still undelivered; otherwise it is added to the next turn without waking the agent. The old completion notice arrived after the final answer and produced an extra "already handled" reply (#7993). Failures, timeouts, monitors that printed nothing, monitors whose line notification the session rejected, and ACP clients that defer agent-initiated turns still get the completion notice.
+- A shared session custom message (such as a monitor exit report or a TTSR reminder) whose transcript append was refused because the transcript was relocated before the write is now written again to the relocated transcript instead of failing, as long as the session identity is unchanged.
+
+- Under `session.ownership.mode: enforce`, starring, unstarring or deleting a session in the `--resume` picker or the TUI's `/resume` picker no longer rewrites or removes a transcript another gjc process has open. The picker shows `Can't star this session: it is open in another terminal (pid N).` (or `delete`), and the holder keeps working on an intact transcript. `SessionManager.dropSession` and `SessionManager.deleteManagedCandidate` refuse the same way.
+  - Each write claims the session only while it runs, then releases it. A session the same process already holds, such as the current one, is never refused.
+  - Under `observe`, these writes go ahead as before, and the conflict is logged and counted as `claim_conflict`. `off` makes no lock call.
+
+- Under `session.ownership.mode: enforce`, `gjc --resume`, the session picker and `/resume` now offer Continue here when a remote client's resume reached the broker first and the launched session host has claimed the session but not yet published its endpoint. This happens, for example, when Gajae Mobile opens `gjc --resume <id>` in a new tmux window and sends `session/load` at the same time. Before, the warning offered only Fork and Cancel.
+  - **The wait:** the warning waits up to 8 seconds for that host to publish, and says "Waiting for the session host…" meanwhile: a line before the warning at launch, in the picker under the list, and in the status line for `/resume`. It shows as soon as the host publishes an endpoint.
+  - **Cancelling:** Escape or Ctrl+C in the picker, and quitting during `/resume`, stop the wait.
+  - **When the host lets go first:** a session nobody holds any more opens as an unheld one would. A session another process took meanwhile gets the warning for that process.
+  - **Unchanged:** a session held by a terminal, the app or an embedding shows the warning at once.
+
+- An ACP prompt sent after its session host closed between turns, before the Router attached the session's new owner, failed with "SDK session attachment is stale." or was abandoned as "host closed (replaced)". It now re-attaches the session through the broker and runs there. If the new owner is not ready yet (a terminal still starting), that one prompt fails as before and the session stays loaded; the next prompt or attachment recovers it without `session/load`. If the saved session is gone, the session reports `session_closed` with the advice to load it again with `session/load`. Temporary sessions keep their own recovery.
+- When an idle ACP session's endpoint moved to another process (a terminal that took it over), ACP kept the old host's lifecycle ownership and providers: `session/close` then tried to close the terminal's session. ACP now re-attaches such a session through the broker, so it learns the new host's provenance.
+- Under `enforce`, a broker `session.resume` arriving while a terminal takes a session over (its generation-0 row live, the claim not yet taken) refused at once. It now waits for the terminal's endpoint, as it does for a held claim.
+
+- One session ownership lock timeout (for example on a stalled network filesystem) no longer turns claims off for the rest of the process. It skips that one claim, and the next claim tries again. Before, a terminal or session host whose claim timed out once kept writing its session unclaimed for its whole life, so other processes could not see it as the session's writer.
+
+- Starring the current session from the session picker no longer adopts transcript entries that another process appended after this process last wrote them. Previously, the next full rewrite (such as a compaction or a pruning pass) could then drop those entries. The star is now refused with "Another process changed this session's transcript", and the transcript is left unchanged.
+- A full transcript rewrite no longer adopts an append that another process made right after the rewrite landed. Previously, the next rewrite could drop that append. The session now stops saving with the same refusal and keeps the other process's entries.
+
+- Every history transition (`/new`, `/resume`, `/fork`, branching, handoff, and tree navigation) now saves `!`/`$` command results from the previous turn to the session they were typed in, exactly once, before it switches. Before, a result still being saved through the shared session lease when the switch started could land in the new transcript and the new conversation context, or be lost. A result still waiting to be saved was appended to the next session by `/new`'s first prompt, and dropped without a notice by `/resume`. A result whose own save was already refused keeps its "Could not save" notice and is dropped without a retry. Results queued behind an earlier refusal are still attempted once. While another writer keeps holding the session lease, saving them adds at most one lock-wait budget (about 5 s) per kind of result (`!` and `$`). Results of a kind whose save was refused during the switch are not attempted again. Any result a switch cannot save shows a "Could not save" notice; none is dropped without one.
+
+- An SDK turn that hits an interrupting TTSR rule (for example `interruptMode: "tool-only"`) now settles with the resumed run's outcome. Before this fix it was reported as `cancelled` with no receipt, even though the agent kept working and finished normally. The TTSR resume now continues the SDK prompt the same way overflow retry and auto-retry do: it holds the interrupted terminal and inherits the run's SDK owner. A resume that never runs still publishes the original cancelled terminal ([#8094](https://github.com/Yeachan-Heo/gajae-code/issues/8094)).
+
+- gjc now fails with a clear operator error instead of a raw stack trace when the home directory or config directory is not writable during startup. The error message names the GJC_CONFIG_DIR environment variable as an override option.
+
+- A background job result that arrives while the agent is working is now added to the running turn at its next tool step, instead of waiting until the turn is about to end. Previously the result was held until the final answer and then forced an extra iteration, which showed up as a separate trailing reply after the turn looked finished (#7993). Owned completions of a terminal-aborted turn and folded job receipts keep the previous end-of-turn and idle delivery, and an aborted, folding, or transitioning turn never receives a result at a tool step.
+
 ## [0.22.2] - 2026-11-25
 
 ### Added

@@ -1,3 +1,4 @@
+import { $credentialEnv } from "@gajae-code/utils";
 import { getOpenAICodexTransportDetails, type OpenAICodexTransportDetails } from "./providers/openai-codex-responses";
 import type { Api, Model, Provider, ProviderSessionState } from "./types";
 
@@ -48,6 +49,12 @@ export function getProviderDetails(context: ProviderDetailsContext): ProviderDet
 		fields.push({ label: "Transport", value: formatCodexTransport(codexDetails) });
 		fields.push({ label: "WebSocket", value: formatCodexWebSocket(codexDetails) });
 		fields.push({ label: "Reuse", value: formatCodexReuse(codexDetails, context.sessionId) });
+	}
+
+	if (context.model.api === "antigravity-acp") {
+		const isAgentMode = $credentialEnv("GJC_AGY_MODE")?.trim().toLowerCase() === "agent";
+		fields.push({ label: "Transport", value: "ACP (stdio)" });
+		fields.push({ label: "Mode", value: isAgentMode ? "agent (Antigravity native)" : "bridge (GJC tools)" });
 	}
 
 	return {

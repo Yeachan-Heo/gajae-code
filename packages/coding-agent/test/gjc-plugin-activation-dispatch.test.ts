@@ -9,6 +9,8 @@ import {
 	resolveSubskillActivationForSkillInvocation,
 	toActiveSubskillEntry,
 } from "../src/extensibility/gjc-plugins";
+import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
+import { ensureWorkflowSkillActivationSeed } from "../src/hooks/skill-state";
 import { applyHandoffToActiveState, syncSkillActiveState } from "../src/skill-state/active-state";
 
 const fixturesRoot = path.join(import.meta.dir, "fixtures", "gjc-plugins");
@@ -75,6 +77,24 @@ describe("GJC sub-skill activation dispatch", () => {
 		expect(result.activeSubskillsToPersist[0]!.toolPaths.length).toBeGreaterThan(0);
 	});
 
+	test("strips a leading or trailing sub-skill flag without leaving an edge separator", async () => {
+		const cwd = await tempProjectWithFixture("valid-skill-plugin");
+		const cases: Array<[string, string]> = [
+			["--design --interactive", "--interactive"],
+			["--interactive --design", "--interactive"],
+			["--design\nrequirements.md", "requirements.md"],
+			["keep  spacing --design here", "keep  spacing here"],
+			["--design   --interactive", "--interactive"],
+			["--interactive \t --design", "--interactive"],
+			["keep --design   here", "keep here"],
+		];
+		for (const [args, cleaned] of cases) {
+			const result = await resolveSubskillActivationForSkillInvocation({ cwd, skillName: "ralplan", args });
+			expect(result.activation?.activationArg).toBe("design");
+			expect(result.cleanedArgs).toBe(cleaned);
+		}
+	});
+
 	test("resolves a workflow flag to the whole same-plugin activation pack", async () => {
 		const cwd = await tempProjectWithFixture("combined-pack");
 
@@ -104,6 +124,7 @@ describe("GJC sub-skill activation dispatch", () => {
 		expect(result.activation).toBeDefined();
 
 		const sessionId = "activation-pack-session";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "ralplan" });
 		await syncSkillActiveState({
 			cwd,
 			sessionId,
@@ -133,6 +154,7 @@ describe("GJC sub-skill activation dispatch", () => {
 	test("keeps agent-bound active sub-skills visible after workflow handoff", async () => {
 		const cwd = await tempProjectWithFixture("combined-pack");
 		const sessionId = "handoff-session";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "ralplan" });
 		const result = await resolveSubskillActivationForSkillInvocation({ cwd, skillName: "ralplan", args: "--design" });
 		expect(result.activation).toBeDefined();
 		const activeSubskills = result.activeSubskillsToPersist.map(toActiveSubskillEntry);
@@ -198,6 +220,7 @@ describe("GJC sub-skill activation dispatch", () => {
 		expect(result.activation).toBeDefined();
 
 		const sessionId = "active-subskill-writer-session";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "ralplan" });
 		await syncSkillActiveState({
 			cwd,
 			sessionId,
@@ -215,13 +238,11 @@ describe("GJC sub-skill activation dispatch", () => {
 			activationArg: "design",
 		});
 
-		await syncSkillActiveState({
+		const update = await runNativeStateCommand(
+			["write", "--mode", "ralplan", "--session-id", sessionId, "--input", '{"current_phase":"planner"}'],
 			cwd,
-			sessionId,
-			skill: "ralplan",
-			active: true,
-			phase: "planner",
-		});
+		);
+		expect(update.status, update.stderr).toBe(0);
 
 		const preserved = await readActiveSubskillsForParent({ cwd, sessionId, parent: "ralplan", phase: "planner" });
 		expect(preserved).toHaveLength(1);
@@ -242,5 +263,21 @@ describe("GJC sub-skill activation dispatch", () => {
 
 		const cleared = await readActiveSubskillsForParent({ cwd, sessionId, parent: "ralplan", phase: "planner" });
 		expect(cleared).toHaveLength(0);
+	});
+
+	test("escapes regex special chars in activation flag (issue #7314)", async () => {
+		const cwd = await tempProjectWithFixture("valid-skill-plugin");
+
+		// Test that flags with dots don't match unrelated tokens containing those chars
+		const result = await resolveSubskillActivationForSkillInvocation({
+			cwd,
+			skillName: "ralplan",
+			args: "keep --reviewXv1 and --design and --review.v1 more",
+		});
+
+		// Should only remove --design, not --reviewXv1 or any other unrelated tokens
+		expect(result.cleanedArgs).toBe("keep --reviewXv1 and and --review.v1 more");
+		expect(result.activation).toBeDefined();
+		expect(result.activation?.activationArg).toBe("design");
 	});
 });

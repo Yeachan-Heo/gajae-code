@@ -2,6 +2,133 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Added
+
+- Add an official `agy` CLI usage provider (`agy usage --json`) and optional `disabled` flag on `UsageLimit` so disabled quota windows are distinguished from 100% remaining. A bare `agy` command is resolved on the operator's `PATH`, never a project-loaded one, and broker-backed stores keep the last `agy` usage result across restarts.
+
+- `exposesCredential` and `credentialSecrets` (moved from the coding agent) and `AuthStorage.credentialRowExposedBy`, which checks a display value against a stored row's API key or OAuth access and refresh token as held, not as redacted in `exportSnapshot()`.
+
+- Bundle GPT-6.3 Astra on verified OpenAI, Codex, OpenCode Zen, OpenRouter, Kilo, Vercel AI Gateway, and Cloudflare AI Gateway catalog routes. OpenAI documents a 1,050,000-token context window, 128,000 maximum output, and low through max reasoning effort. Standard and long-context pricing follow https://developers.openai.com/api/docs/models/gpt-6.3-astra.
+- Make GPT-6.3 Astra the first Codex catalog suggestion while retaining GPT-6.2 models. Audio and video are not advertised because the model input schema supports only text and images; Pro and Ultrafast are not supported by GPT-6.3 Astra.
+
+- Added bounded, cancellable, in-memory model-cache snapshots for offline preflight consumers. Snapshot reads never open SQLite on the source path or migrate its schema; active journals and unsupported schemas return explicit unavailable results.
+
+### Changed
+
+- Updated the official ACP SDK (`@agentclientprotocol/sdk`) from 1.3.0 to 2.x for the Devin and Antigravity providers.
+- When the Devin or Antigravity CLI prints a line that is not JSON on stdout, gjc now also answers it with a JSON-RPC error, as the protocol describes. It used to only log the line.
+
+- Provide narrow runtime exports for agent execution without loading the entire AI package.
+
+### Fixed
+
+- `SqliteAuthCredentialStore.open` now closes the database when schema setup fails (for example on a read-only database), instead of leaving the file open for the rest of the process (#8074).
+
+- Devin starts a fresh ACP process on the next turn after a cancelled or timed-out session handshake instead of waiting on the same unanswered request (#8374).
+
+- Return JSON-RPC `-32601` (`Method not found`) instead of empty success responses when a Devin or Antigravity ACP agent sends unsupported `fs/*` or `terminal/*` client requests (#8375).
+
+- A Devin or Antigravity CLI killed by a signal is now reported with the signal and its stderr, and the next Devin turn starts a new CLI. Devin used to lose both.
+
+- Removed the stale early return in bundled catalog hydration (`applyBundledCompatDefaults`) that skipped `applyGeneratedModelPolicies()` (pricing, thinking refresh, name scrubbing, and non-negative cost sanitization) for Anthropic/Bedrock Fable and Mythos rows lacking `compat.toolChoiceSupport`.
+
+- The provider auth catalog marks `glm-zcode` sign-in `manualCodeOnly`: it has no loopback callback and finishes only when the user pastes the `zcode://` code, so SDK clients no longer describe it as finishing on its own (#8265).
+
+- The provider auth catalog marks `google-ai-ultra` as `desktopHidden`: Google approves one OAuth client per app and the desktop app has none of its own, so a client that honours the flag does not offer a sign-in that could only fail there. The terminal sign-in is unchanged.
+
+- Drops malformed function_call arguments from Responses replay that wedge sessions with 400 JSON parse errors (port omp f059bc8b18)
+- Removes Gemini-unsupported minP and repetitionPenalty parameters from Google provider transports (port omp 96a5a29baf)
+
+- Venice DeepSeek turns that leak a wrapperless `_i` invocation followed by a `path`, `code`, `input`, or other named parameter now end as `venice_deepseek_malformed_tool_call` and get the existing one-shot retry. Detection previously required the next parameter to be `command`, so edit/read/REPL calls leaked as plain text and the turn ended silently with no tool run.
+- A wrapperless `_i` example quoted in a Markdown code span or fenced block (for any following parameter name, including `command`) now stays visible text instead of being classified as a malformed call. Its literal parameter closes are kept as written.
+
+### Security
+
+- The Antigravity provider keeps an operator's `GJC_AGY_PERMISSION_MODE=deny` when the project `.env` declares the same value or a dynamic one, instead of falling back to `allow`.
+
+- The Devin provider no longer passes loader settings from a project `.env` (such as `NODE_OPTIONS` or `PYTHONPATH`) to the Devin CLI, for turns and model discovery alike, matching the Antigravity provider.
+- A project `.env` can no longer loosen the Devin CLI's own `DEVIN_PERMISSION_MODE`. When the project declares it, Devin starts in `normal` mode unless the launching shell exports a different value.
+
+### Documentation
+
+- Document `agy login` and `agy login --no-browser` (for SSH and headless sessions) in the `agy` external auth hint and Antigravity ACP provider guide.
+
+### Performance
+
+- Hydrated bundled `packages/ai` provider catalogs in a single per-provider `applyGeneratedModelPolicies()` batch instead of running redundant `enrichModelThinking()` pre-passes and per-model single-element array allocations, and eliminated duplicate model-id/URL/compat evaluations during thinking policy resolution.
+
+## [0.22.5] - 2026-12-07
+
+### Added
+
+- `markThinkingPrefixInvalidated`, `isThinkingPrefixInvalidated` and `carryThinkingPrefixInvalidated` let a caller flag an assistant message whose thinking was signed over a conversation prefix that was replaced. The Anthropic provider drops native thinking and redacted thinking from flagged messages when building the request, unless the endpoint never signs thinking (DeepSeek, Z.AI). Other providers and unflagged messages are converted exactly as before.
+
+## [0.22.4] - 2026-12-04
+
+### Added
+
+- Official `antigravity-acp` provider (`agy`) backed by `agy acp` stdio with a default Inverted MCP Tool-Yield ACP Bridge (`"bridge"` mode) that strips Antigravity's built-in coding tools in an isolated temp agent workspace and exposes GJC's exact normalized `context.tools` over a 256-bit token-authenticated loopback HTTP MCP server (`127.0.0.1`), suspending `tools/call` responses so GJC owns every tool execution, hook, permission check, maintenance call, and KV-cache continuation, plus optional native `"agent"` mode (`GJC_AGY_MODE=agent`), live model/effort discovery via `fetchAntigravityAcpModels`, trusted operator env resolution (`$credentialEnv` / project-dotenv denial), model-specific context windows (including 512K for `gemini-4-neon`), and runtime `usage_update` context-window reporting.
+- ACP `RequestError.data` details are preserved in stream errors, and quota (`Third-party quota reached ... Resets in <duration>`), rate-limit, 5xx, and auth failures now carry typed `errorStatus`/`transportFailure` so retry and model-fallback policy can classify them.
+
+- `AuthStorage.setApiKeyUnlessSignedIn` stores a pasted API key (replacing the provider's API-key rows) unless the provider has an active sign-in. The local SQLite store (`replaceApiKeysIfNoSignIn`) checks and writes in one immediate transaction; a broker-backed store cannot order the check with another client's sign-in, so it refuses.
+- `AuthStorage.resolveStoredApiKeys` resolves every stored `!command` API key of a provider once, so `getStoredApiKeyUsability` is known for each row.
+- `AuthStorage.underCredentialWriteLock` runs a synchronous section while no credential write can commit (the local SQLite store's write lock, `withWriteLock`); a store without one runs it directly.
+- `AuthStorage.reloadFresh` reloads after asking a broker-backed store for a fresh snapshot, and `AuthStorage.snapshotBacked` reports whether the store is one.
+
+- Added `AuthStorage.importCredentialIfProviderEmpty`, which imports a credential only when the provider has no credential row at all, checked in the same store transaction as the insert. Auth brokers serve it as `POST /v1/credential/if-provider-empty`; against an older broker it throws `CredentialImportUnsupportedError` rather than using the identity-updating if-absent route.
+
+- Added a provider authentication catalog (`getProviderAuthDescriptor`, `listProviderAuthDescriptors`) that states for every supported provider its display name, category and registration methods: sign-in kind, whether a stored key is used (and whether it replaces signed-in accounts), key environment variables, endpoint fields, external credential guidance and keyless local servers.
+- Added `validateProviderApiKey`, which checks a key against the same models endpoint the provider's login flow uses and reports a failure as a `ProviderApiKeyCheckError` with a `reason` (`rejected`, `unreachable`, `timeout`, `bad-response`) and the HTTP status, never the provider's response text.
+
+### Changed
+
+- `iterateWithIdleTimeout` now uses a single lazy deadline watchdog timer and a single stream-lifetime `AbortSignal` listener instead of allocating per-item `setTimeout`, `clearTimeout`, `addEventListener`, and `Promise.race` wrappers, preserving first-event, keepalive, slow-consumer, and 32-bit timer ceiling semantics.
+
+- Model discovery requests to a loopback host (Ollama and Ollama Cloud `/api/tags` and `/api/show`, vLLM and SGLang `/v1/models`, and the default transports of `fetchOpenAICompatibleModels` and the Gemini, Antigravity and Codex discovery helpers) connect directly instead of through `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, so a discovery bearer never reaches a proxy. `fetchDiscovery` from `utils/loopback-transport` is that transport; other hosts keep the proxy-aware `fetch`. Loopback discovery does not follow redirects: a 3xx answer is a discovery failure.
+- The direct loopback transport also takes `*.localhost` hosts (only when their DNS answer and the connected peer are loopback; otherwise the request fails) and decodes gzip, deflate and br response bodies, dropping `Content-Encoding`/`Content-Length`, as `fetch` does.
+
+- Login instructions and prompts no longer name terminal-only commands (`/login anthropic --manual`, `/login`), and the OpenCode key prompt no longer calls an OpenCode Go key an OpenCode Zen key.
+- Added `listEnvApiKeyNames`, which lists every environment variable a provider's key may come from without reading any value.
+- Login prompts now carry a `kind` (`secret`, `email`, `code`, `url` or `text`) so a UI can choose the right field for the answer.
+
+### Removed
+
+- Removed google-antigravity provider support. All google-antigravity models, discovery logic, and provider registration have been removed. Users should migrate to google-gemini-cli for Gemini API access.
+
+### Fixed
+
+- Keep locally malformed API keys distinct from unreachable providers in `validateProviderApiKey`, without echoing the key or changing remote failure reasons.
+
+- `isUsageLimitError` treats `quota reached` messages (e.g. Antigravity `Third-party quota reached`) as persistent usage limits.
+
+- `AuthStorage.getApiKey` now checks a scope's unavailable hard-pin marker before an `apiKeyEnv` config override consults the stored `api_key` pool, matching `peekApiKey`. A provider whose pinned account is unavailable can no longer be answered by a different stored account; runtime and literal config keys still outrank the marker (#8012).
+
+- The Anthropic provider retry loop no longer replays a request whose error carries `x-should-retry: false`. The SDK already stopped on that header, but `isProviderRetryableError` ignored it, so one turn could re-upload the same request several times (#7917).
+
+- An Anthropic `error` event on an HTTP-200 stream now keeps the response headers, so `x-should-retry: false` on that response also stops the provider retry loop. The header now also stops the loop's transient-envelope retries (#7917).
+
+## [0.22.3] - 2026-11-28
+
+### Added
+
+- `AssistantMessage.credentialId` records the stored credential row that authenticated the request producing the message. `streamSimple` stamps `StreamOptions.credentialId` on every partial, the `done` or `error` message, and the stream result once the provider has answered (an event after `start`, completion, or an error carrying an HTTP status in `errorStatus` or `transportFailure.status`, or a structured provider diagnostic, currently minted by the Anthropic adapter); a failure before any response, such as a transport exception or an abort before the first event, stays unattributed, and a failed response carrying none of these facts (for example a stream-level failure after HTTP 200 before any content) can stay unattributed too; an auth retry that returns an `AuthRetryCredential` with its own `credentialId` attributes the retried response to that row, while a bare replacement key leaves the field unset. The value is the opaque, non-secret row id only, and it is never set for external, env, or pi-native gateway keys. Attribution is best-effort and never fails a request whose message object rejects the write. An attributed request now aborts its provider request and closes the provider stream (running its `onConsumerClose` cleanup) when the consumer stops iterating early; the auth-retry path and the custom API forwarder used with `onStreamCreated` now close the provider stream the same way. `EventStream.closeConsumers()` stops every iterator of a stream as if its consumer had returned early. `pi-native-client` never sends a `credentialId` to the gateway, neither the request option nor the field on prior assistant messages in the context. `stripCredentialIds(messages)` removes the field from assistant messages before a context leaves the process. The id is recorded for attribution only and does not change what thinking is replayed; the provider decides what a thinking signature is valid for.
+
+### Fixed
+
+- Anthropic `429 credits_required` ("Usage credits are required for this model.") is now treated as account-level usage exhaustion: it is no longer retried on the same account and triggers rotation to another stored credential, including during auto-compaction.
+
+- `SqliteAuthCredentialStore.deleteAuthCredential` and `deleteAuthCredentialsForProvider` now throw when the SQLite write fails instead of swallowing the error, so a credential that is still active on disk is no longer reported as removed. `AuthStorage.disableCredentialById`, `remove()`, and `logout()` change memory, selectors, and `credential_disabled` events only after the write succeeds.
+- `tryDisableAuthCredentialIfMatches` and `tryDisableAuthCredentialIfRevision` return `false` only when no active row matched; a database error now throws instead of looking like a lost compare-and-swap.
+- `deleteAuthCredential` no longer rewrites a row that is already disabled; the row keeps its first disabled cause and revision.
+- When disabling a credential after a definitive OAuth refresh failure cannot be written, the original authentication error is raised, the credential stays in memory, and it is blocked in this process for five minutes so other sessions move to another credential instead of replaying the failed refresh.
+- Deduplication keeps a duplicate credential whose delete failed, per row. A remote auth-broker store is no longer asked to delete duplicates it serves (its synchronous delete can only throw); the client keeps the rows the broker sends.
+- The auth broker answers `POST /v1/credential/:id/disable` with 500 instead of `200 { ok: true }` (or 404 for a revision-checked disable) when its store cannot write, and the background refresher logs a failed disable and retries on the next sweep.
+- `pi-ai logout` exits non-zero without printing a success line when the logout cannot be written.
+
+- A legacy OpenAI Codex credential that learns its ChatGPT workspace on refresh now keeps the workspace name of the duplicate login row it replaces (the same applies to an Anthropic refresh that omits the organization name). Codex refresh does not return the workspace name, so the surviving row used to lose its `email (workspace name)` label and `org:<name>` matching until the next login, and a request that performed that refresh itself could fail to return the refreshed key.
+
 ## [0.22.2] - 2026-11-25
 
 ### Fixed

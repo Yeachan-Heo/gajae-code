@@ -1,5 +1,16 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { exportedEnvValue, startupEnvValue } from "@gajae-code/utils/exported-env";
+import { trustedExportedPath } from "./tmux-path-provenance";
+
+export {
+	GJC_TMUX_TRUSTED_PATH_ENV,
+	tmuxPanePathProvenanceEnvironment,
+	tmuxTrustedPathEnvironment,
+} from "./tmux-path-provenance";
+
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { ResolvedTmuxBinary } from "./psmux-detect";
 import { resolveGjcTmuxBinary } from "./psmux-detect";
 import { GJC_DIR } from "./session-layout";
@@ -35,7 +46,6 @@ export const GJC_TMUX_OWNER_SERVER_KEY_OPTION = "@gjc-owner-server-key";
 
 export const GJC_TMUX_VERSION_OPTION = "@gjc-version";
 export const GJC_PSMUX_PROFILE_FORCE_ENV = "GJC_PSMUX_PROFILE_FORCE";
-
 /**
  * tmux lets a client write UTF-8 only when it was started with `-u`, runs inside tmux
  * (`$TMUX`), or the first set of LC_ALL/LC_CTYPE/LANG names UTF-8. Any other client gets
@@ -50,8 +60,222 @@ export const GJC_PSMUX_PROFILE_FORCE_ENV = "GJC_PSMUX_PROFILE_FORCE";
  */
 const NATIVE_TMUX_UTF8_CLIENT_FLAG = "-u";
 
-export function tmuxClientFlags(isPsmux: boolean): string[] {
-	return isPsmux ? [] : [NATIVE_TMUX_UTF8_CLIENT_FLAG];
+export function tmuxClientFlags(isPsmux: boolean, env?: NodeJS.ProcessEnv): string[] {
+	return isPsmux ? [] : [NATIVE_TMUX_UTF8_CLIENT_FLAG, ...tmuxSocketFlags(env)];
+}
+
+/** The socket path in `$TMUX` (`<socket path>,<server PID>,<session number>`); the path can contain commas. */
+export function tmuxSocketPath(env: NodeJS.ProcessEnv): string | undefined {
+	const value = env.TMUX;
+	return (value && (/^(.*),\d+,\d+$/s.exec(value)?.[1] ?? value.split(",")[0])) || undefined;
+}
+
+/**
+ * tmux itself ends the path in `$TMUX` at the first comma, so a path that contains one reaches
+ * its server only as an explicit `-S`.
+ */
+export function tmuxSocketFlags(env: NodeJS.ProcessEnv | undefined): string[] {
+	const socket = env && tmuxSocketPath(env);
+	return socket?.includes(",") ? ["-S", socket] : [];
+}
+
+/**
+ * `env` as this terminal gjc gives it to a tmux command that can start the server. The server
+ * keeps it for every later session, also in other projects, so the values this process read from
+ * `.env` files are left out: the gjc in a pane reads the files that apply to it. The variables
+ * that choose the server stay, because every command of a launch must reach the same one.
+ */
+export function tmuxServerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const inherited: NodeJS.ProcessEnv = gjcChildInheritedEnv(env);
+	// The broker keeps PATH for executable lookup. A tmux server outlives this project;
+	// resolve its launch commands separately instead of retaining a dotenv-only PATH.
+	const exportedPath = trustedExportedPath();
+	for (const name of Object.keys(inherited)) {
+		if ((process.platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
+		if (exportedPath === null) {
+			const project = startupProjectEnvSnapshot();
+			if (project.dynamic.has("PATH")) {
+				const loadedProjectPath = Object.entries(project.loadedValues ?? {}).find(
+					([key]) => key.toUpperCase() === "PATH",
+				)?.[1];
+				// An absent/empty shell PATH lets Bun install the project's expanded dynamic PATH;
+				// never persist that project-derived value in a shared server environment.
+				if (!inherited[name]?.trim()) {
+					delete inherited[name];
+					continue;
+				}
+				if (inherited[name] === loadedProjectPath) {
+					// A genuine shell PATH can expand to the same value as a dynamic project
+					// declaration; ask the original environment before discarding it.
+					const shellPath = startupEnvValue("PATH");
+					if (shellPath !== null && !shellPath?.trim()) {
+						delete inherited[name];
+						continue;
+					}
+					if (typeof shellPath === "string") inherited[name] = shellPath;
+					continue;
+				}
+				// A nonempty inherited value that differs from the project's came from the shell.
+				continue;
+			}
+			// A different static declaration cannot have supplied the shell's PATH.
+			if (project.values.PATH !== inherited[name]) continue;
+			// A shell PATH can equal a static project declaration; ask the original
+			// environment before discarding the inherited value.
+			const shellPath = startupEnvValue("PATH");
+			if (shellPath !== null && !shellPath?.trim()) {
+				delete inherited[name];
+				continue;
+			}
+			if (typeof shellPath === "string") inherited[name] = shellPath;
+			continue;
+		}
+		if (exportedPath?.trim()) inherited[name] = exportedPath;
+		else delete inherited[name];
+	}
+	for (const name of ["TMUX", "TMUX_TMPDIR"]) if (env[name] !== undefined) inherited[name] = env[name];
+	return inherited;
+}
+
+export function tmuxPathValue(
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (env.PATH !== undefined) return env.PATH;
+	if (platform === "win32") {
+		for (const name of Object.keys(env)) if (name.toUpperCase() === "PATH") return env[name];
+	}
+	return undefined;
+}
+
+function isBunVirtualPath(value: string): boolean {
+	return /\$bunfs|~BUN|%7EBUN/.test(value);
+}
+
+function currentGjcInvocation(platform: NodeJS.Platform, cwd: string): string[] | undefined {
+	const pathModule = platform === "win32" ? path.win32 : path.posix;
+	const isRealAbsolutePath = (value: string | undefined): value is string => {
+		const normalized = value?.trim();
+		if (!normalized || isBunVirtualPath(normalized)) return false;
+		return pathModule.isAbsolute(normalized) || path.isAbsolute(normalized);
+	};
+	const isGjcExecutable = (value: string | undefined): value is string =>
+		isRealAbsolutePath(value) && /^gjc(?:[._-]|$)/i.test(pathModule.basename(value.trim()));
+
+	const runtime = process.argv[0]?.trim();
+	const entrypoint = process.argv[1]?.trim();
+	if (entrypoint && !isBunVirtualPath(entrypoint) && /\.(?:[cm]?[jt]s)$/i.test(entrypoint)) {
+		const executable = isRealAbsolutePath(runtime)
+			? runtime
+			: isRealAbsolutePath(process.execPath)
+				? process.execPath.trim()
+				: undefined;
+		if (!executable) return undefined;
+		const resolvedEntrypoint = pathModule.isAbsolute(entrypoint) ? entrypoint : pathModule.resolve(cwd, entrypoint);
+		return [executable, resolvedEntrypoint];
+	}
+
+	const executable =
+		(isGjcExecutable(entrypoint) ? entrypoint : undefined) ??
+		(isGjcExecutable(runtime) ? runtime : undefined) ??
+		(isGjcExecutable(process.execPath) ? process.execPath.trim() : undefined);
+	return executable ? [executable] : undefined;
+}
+
+/**
+ * The pane command for `gjc`, resolved from the server's saved PATH or the
+ * launching shell's exported PATH. A bare name whose lookup could hit the
+ * pane's inherited project-only PATH is replaced by this process's own absolute
+ * invocation instead of letting the shell choose the executable.
+ */
+export function tmuxPaneGjcExecutable(
+	env: NodeJS.ProcessEnv,
+	server: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+	cwd: string,
+	options: { requireAbsolute?: boolean } = {},
+): string[] {
+	const resolved = tmuxLaunchExecutable("gjc", env, server);
+	if (path.isAbsolute(resolved) || (platform === "win32" && path.win32.isAbsolute(resolved))) return [resolved];
+	if (!options.requireAbsolute && !tmuxPathValue(env, platform)?.trim()) return [resolved];
+	return currentGjcInvocation(platform, cwd) ?? [resolved];
+}
+
+/**
+ * Resolve an executable from the launching shell's exported PATH or an explicit absolute pin.
+ * A project-loaded PATH and a live server's saved PATH are never executable-search authority.
+ */
+export function tmuxTrustedExecutable(
+	command: string,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (path.isAbsolute(command) || (platform === "win32" && path.win32.isAbsolute(command))) return command;
+	if (!tmuxPathValue(env, platform)?.trim()) return command;
+	const exportedPath = trustedExportedPath()?.trim();
+	if (!exportedPath) return command;
+	return Bun.which(command, { PATH: exportedPath }) ?? command;
+}
+
+/**
+ * The environment for a tmux client executable: every other value stays, but PATH is the
+ * launching shell's verified exported PATH (or absent), never a project-loaded PATH.
+ */
+export function tmuxClientEnvironment(
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+	const exportedPath = trustedExportedPath();
+	const trustedPath =
+		typeof exportedPath === "string"
+			? exportedPath.trim()
+				? exportedPath
+				: undefined
+			: exportedPath === undefined
+				? undefined
+				: tmuxPathValue(tmuxServerEnvironment(env), platform);
+	const next = { ...env };
+	let key = platform === "win32" ? "Path" : "PATH";
+	for (const name of Object.keys(next)) {
+		if ((platform === "win32" ? name.toUpperCase() : name) !== "PATH") continue;
+		key = name;
+		delete next[name];
+	}
+	if (trustedPath !== undefined) next[key] = trustedPath;
+	return next;
+}
+
+/** Resolve before Bun or the pane shell switches to the server's environment. */
+export function tmuxLaunchExecutable(command: string, env: NodeJS.ProcessEnv, server: NodeJS.ProcessEnv): string {
+	if (path.isAbsolute(command)) return command;
+	const envPath = tmuxPathValue(env)?.trim();
+	const serverPath = tmuxPathValue(server)?.trim();
+	// A saved server PATH is authoritative for its command. Otherwise only resolve when the
+	// caller participates in executable lookup and the launching shell exported a PATH: a
+	// project's `.env` PATH must not select a launch helper or a reused server's executable.
+	const exportedPath = envPath ? trustedExportedPath()?.trim() : undefined;
+	const trustedPath = serverPath || exportedPath;
+	if (!trustedPath) return command;
+	return Bun.which(command, { PATH: trustedPath }) ?? command;
+}
+
+/**
+ * The `BUN_ENV` and `NODE_ENV` of the launching shell that `tmuxServerEnvironment` leaves out because
+ * the project's `.env` sets them too, for the command of the pane. They select which `.env.<mode>`
+ * files are read, so the gjc in the pane needs them when it starts.
+ */
+export function tmuxPaneModeEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
+	const server = tmuxServerEnvironment(env);
+	const modes: Record<string, string> = {};
+	for (const name of ["BUN_ENV", "NODE_ENV"]) {
+		const value = env[name];
+		if (value === undefined || server[name] !== undefined) continue;
+		// `value` may be the project's alone. Where the shell's own cannot be read, as on Windows,
+		// none is passed on, and the pane selects its files as if the shell had not set it.
+		const exported = exportedEnvValue(name);
+		if (exported !== undefined && exported !== null) modes[name] = exported;
+	}
+	return modes;
 }
 
 export interface GjcTmuxProfileCommand {
@@ -100,8 +324,20 @@ export function resolveGjcTmuxCommand(
 	return resolveGjcTmuxBinary({ env, platform }).command;
 }
 
-export type { PsmuxProbe, ResolvedTmuxBinary, ResolveGjcTmuxBinaryOptions } from "./psmux-detect";
-export { clearPsmuxDetectionCache, detectPsmux, probePsmux, resolveGjcTmuxBinary } from "./psmux-detect";
+export type {
+	PsmuxProbe,
+	ResolvedGjcTmuxBinary,
+	ResolvedTmuxBinary,
+	ResolveGjcTmuxBinaryOptions,
+} from "./psmux-detect";
+export {
+	clearPsmuxDetectionCache,
+	detectPsmux,
+	probePsmux,
+	resolveGjcTmuxBinary,
+	resolveGjcTmuxBinaryWithPath,
+	resolveGjcTmuxExecutablePath,
+} from "./psmux-detect";
 
 /**
  * Build the exact-session target for tmux *option* commands

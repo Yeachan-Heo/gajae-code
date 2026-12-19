@@ -9,6 +9,45 @@ beforeAll(async () => {
 });
 
 describe("QueuePaneComponent", () => {
+	for (const component of ["pane", "selector"] as const) {
+		it(`${component} suppresses pending-row move controls and explains rejected key presses`, () => {
+			const entries = [
+				{
+					id: "followUp:1",
+					text: "first",
+					mode: "followUp" as const,
+					label: "Waiting for model switch",
+					moveDisabledReason: "Cannot move a submission before queue admission",
+				},
+				{
+					id: "followUp:2",
+					text: "second",
+					mode: "followUp" as const,
+					label: "Waiting for model switch",
+					moveDisabledReason: "Cannot move a submission before queue admission",
+				},
+			];
+			const moved: string[] = [];
+			const onMove = (entry: { id: string }) => moved.push(entry.id);
+			const pane =
+				component === "pane"
+					? new QueuePaneComponent(entries, { onSelect: () => {}, onDelete: () => {}, onMove, onClose: () => {} })
+					: new QueuedMessageSelectorComponent(
+							entries,
+							() => {},
+							() => {},
+							onMove,
+							() => {},
+						);
+			expect(pane.render(180).join("\n")).not.toContain("Down move");
+			for (const key of ["\x1b[1;5B", "\x1b[1;6B", "\x1b[1;3B", "\x1b[1;5A", "\x1b[1;6A"]) pane.handleInput(key);
+			expect(moved).toEqual([]);
+			const rendered = pane.render(180).join("\n");
+			expect(rendered).toContain("Cannot move a submission before queue admission");
+			expect(rendered.indexOf("first")).toBeLessThan(rendered.indexOf("second"));
+		});
+	}
+
 	it("renders Darwin controls and forwards selection, edit, remove, move, and close", () => {
 		const deleted: string[] = [];
 		const edited: string[] = [];

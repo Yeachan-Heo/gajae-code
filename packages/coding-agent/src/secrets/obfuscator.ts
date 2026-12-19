@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
+import type { AgentMessage } from "@gajae-code/agent-core";
 import type {
 	ImageContent,
 	Message,
@@ -7,7 +8,12 @@ import type {
 	ThinkingContent,
 	ToolCall,
 } from "@gajae-code/ai/core";
-import { type SessionContext, transferSessionMessageIdentity } from "../session/session-manager";
+import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
+import {
+	getSessionMessageEntryId,
+	type SessionContext,
+	transferSessionMessageIdentity,
+} from "../session/session-manager";
 import { compileSecretRegex } from "./regex";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -233,7 +239,46 @@ export class SecretObfuscator {
 		return this.#hasAny;
 	}
 
-	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace. */
+	/** @internal Git can show just one line of a multiline secret, even in a hunk heading. */
+	createGitRedactor() {
+		// Git controls paths, diagnostics and status as well as diff lines. Never
+		// run a general backtracking expression on any of them. Only allow a
+		// short nonempty literal with optional anchors and no regex operators.
+		if (
+			this.#regexEntries.some(
+				({ regex }) =>
+					regex.ignoreCase || regex.source.length > 256 || !/^\^?[a-zA-Z0-9 _:-]+\$?$/.test(regex.source),
+			)
+		) {
+			return Object.assign(() => "[Git evidence withheld]", { withholdDiff: true, withholdWorkspace: true });
+		}
+		const fragments = new Set<string>();
+		// Git adds status columns, path prefixes and rename separators. A match
+		// anchored to the original filename need not match the decorated text.
+		// The allowlist above guarantees a single nonempty literal per pattern.
+		for (const { regex } of this.#regexEntries) {
+			if (regex.sticky || regex.source.startsWith("^") || regex.source.endsWith("$")) {
+				fragments.add(regex.source.replace(/^\^|\$$/g, ""));
+			}
+		}
+		for (const keys of [this.#plainMappings.keys(), this.#replaceMappings.keys()]) {
+			for (const secret of keys) {
+				if (!/[\r\n]/.test(secret)) continue;
+				for (const line of secret.split(/[\r\n]+/)) {
+					if (line) fragments.add(line);
+				}
+			}
+		}
+		const lines = [...fragments].sort((a, b) => b.length - a.length);
+		const redact = (text: string) => {
+			let masked = this.obfuscate(text);
+			for (const line of lines) masked = masked.replaceAll(line, "[redacted]");
+			return masked;
+		};
+		return Object.assign(redact, { withholdDiff: false, withholdWorkspace: false });
+	}
+
+	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace mode. */
 	obfuscate(text: string): string {
 		if (!this.#hasAny) return text;
 		let result = this.#obfuscatePlainMappings(text);
@@ -389,7 +434,10 @@ export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Messag
 
 function obfuscateOutboundMessage(obfuscator: SecretObfuscator, msg: Message): Message {
 	const content = obfuscateMessageContent(obfuscator, msg);
-	return content === msg.content ? msg : ({ ...msg, content } as typeof msg);
+	if (content === msg.content) return msg;
+	const copy = { ...msg, content } as typeof msg;
+	carryThinkingPrefixInvalidated(msg, copy);
+	return copy;
 }
 
 function obfuscateMessageContent(obfuscator: SecretObfuscator, msg: Message): Message["content"] {
@@ -457,6 +505,10 @@ function escapeRegex(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Keep the wire tag type-checked without loading the fresh-audit runtime from this module.
+const RESTART_SEED_TYPE: typeof import("../fresh-audit/evidence").FRESH_AUDIT_RESTART_MESSAGE_TYPE =
+	"fresh-audit-restart";
+
 /** Deep-walk an object, transforming all string values. */
 function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 	if (typeof obj === "string") {
@@ -472,10 +524,20 @@ function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 		return (changed ? result : obj) as unknown as T;
 	}
 	if (obj !== null && typeof obj === "object") {
+		const record = obj as Record<string, unknown>;
+		// A projected seed was authorized in this exact masked form. File/tool data that
+		// happens to contain the same role and type has no session message identity.
+		if (
+			(record.role === "custom" || record.role === "hookMessage") &&
+			record.customType === RESTART_SEED_TYPE &&
+			getSessionMessageEntryId(record as unknown as AgentMessage) !== undefined
+		) {
+			return obj;
+		}
 		let changed = false;
 		const result: Record<string, unknown> = {};
-		for (const key of Object.keys(obj)) {
-			const value = (obj as Record<string, unknown>)[key];
+		for (const key of Object.keys(record)) {
+			const value = record[key];
 			const transformed = deepWalkStrings(value, transform);
 			if (transformed !== value) changed = true;
 			result[key] = transformed;

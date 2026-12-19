@@ -6,7 +6,6 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deflateSync } from "node:zlib";
-import type { AgentSideConnection } from "@agentclientprotocol/sdk";
 import {
 	Agent,
 	type AgentTerminalOwnerContext,
@@ -65,6 +64,7 @@ async function firePreflightAccept(options?: {
 
 import { watchSessionHostBrokerLiveness } from "../src/commands/sdk";
 import { createAcpReverseConnection } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { ExtensionUiController } from "../src/modes/controllers/extension-ui-controller";
 import { buildAskGateAnswerSchema as buildDeepInterviewAskGateAnswerSchema } from "../src/modes/shared/agent-wire/deep-interview-gate";
 import {
@@ -85,12 +85,13 @@ import { sessionHostAttachedClients, sessionHostWorkLeaseActive } from "../src/s
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { formatPromptSettlementDiagnostic, PresentationArbiter } from "../src/sdk/bus";
 import { getTelegramFileSink } from "../src/sdk/bus/attachment-registry";
+import { getNotificationConfig } from "../src/sdk/bus/config";
 import {
 	createReconciliationStore,
 	type ReconciliationStoreDocument,
 	reconciliationStorePath,
 } from "../src/sdk/bus/reconciliation-store";
-import type { NotificationSessionController } from "../src/sdk/bus/session-control";
+import { NotificationSessionController } from "../src/sdk/bus/session-control";
 import { SdkClient } from "../src/sdk/client";
 import {
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
@@ -886,7 +887,9 @@ test("a blocked Telegram ownership race preserves the canonical endpoint and wit
 		expect.objectContaining({
 			sessionId,
 			locator: { cwd: path.resolve(cwd), worktreeRoot: null, stateRoot },
-			endpointMtimeMs: fs.statSync(defaultEndpoint).mtimeMs,
+			// The index derives it from the nanosecond mtime; `stat.mtimeMs` can differ in the last
+			// digit of the double (#8423), so expect the same computation.
+			endpointMtimeMs: Number(fs.statSync(defaultEndpoint, { bigint: true }).mtimeNs) / 1_000_000,
 			lifecycleRequestId,
 		}),
 	);
@@ -2213,6 +2216,172 @@ test("startup records identity before an early lifecycle event and publishes it 
 	}
 	await handlers.get("session_shutdown")!({ type: "session_shutdown" }, sessionContext);
 });
+
+for (const [key, value] of [
+	["GJC_NOTIFICATIONS", "0"],
+	["GJC_NOTIFY", "off"],
+	["GJC_NOTIFY", "0"],
+	["GJC_NOTIFY", "false"],
+] as const) {
+	for (const lifecycle of [false, true]) {
+		const kind = lifecycle ? "lifecycle" : "ordinary";
+		test(`${key}=${value}: ${kind} SDK live and replay identity without delivery`, async () => {
+			const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-opt-out-"));
+			dirs.push(cwd);
+			const sessionId = `opt-out-${Date.now()}`;
+			const ctx = context(cwd, sessionId);
+			const settings = isolatedNotificationSettings(cwd, {
+				"notifications.enabled": true,
+				"notifications.telegram.enabled": true,
+				"notifications.telegram.botToken": "123456:token",
+				"notifications.telegram.chatId": "42",
+			});
+			const previousNotify = process.env.GJC_NOTIFY;
+			restoreEnv.push(() => {
+				if (previousNotify === undefined) delete process.env.GJC_NOTIFY;
+				else process.env.GJC_NOTIFY = previousNotify;
+			});
+			delete process.env.GJC_NOTIFY;
+			process.env.GJC_NOTIFICATIONS = "1";
+			process.env[key] = value;
+			const capability = lifecycle ? new SdkStartupCapability(undefined, "immediate", sessionId) : undefined;
+			let ensures = 0;
+			const handlers = start(
+				ctx,
+				settings,
+				undefined,
+				false,
+				undefined,
+				capability ? { startupCapability: capability, lifecycleRequired: true } : undefined,
+				false,
+				async () => {
+					ensures++;
+					return "attached";
+				},
+			);
+			const push = spyOn(NotificationServer.prototype, "pushFrame");
+			try {
+				await handlers.get("session_start")!({ type: "session_start" }, ctx);
+				if (capability) await expect(capability.promise).resolves.toEqual({ status: "started" });
+				const file = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+				await waitFor(() => fs.existsSync(file), "SDK endpoint");
+				const endpoint = JSON.parse(fs.readFileSync(file, "utf8")) as { url: string; token: string };
+				const frames: Record<string, unknown>[] = [];
+				const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+				sockets.push(socket);
+				socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+				await awaitSocketOpen(socket);
+				socket.send(JSON.stringify({ type: "event_replay", id: "opt-out", sinceSeq: 0 }));
+				await waitFor(() => frames.some(frame => frame.id === "opt-out"), "identity replay");
+				const replay = frames.find(frame => frame.id === "opt-out")!;
+				expect(replay).toMatchObject({ ok: true, type: "event_replay_result" });
+				const events = replay.events as Array<{ payload?: { type?: string } }>;
+				const expected = lifecycle ? [expect.objectContaining({ type: "identity_header", sessionId })] : [];
+				const replayed = events.map(event => event.payload);
+				expect(replayed.filter(payload => payload?.type === "identity_header")).toEqual(expected);
+				const live = push.mock.calls.map(([frame]) => JSON.parse(frame));
+				expect(live.filter(frame => frame.type === "identity_header")).toEqual(expected);
+				expect(ensures).toBe(0);
+				expect(getAskAnswerSource(sessionId)).toBeUndefined();
+			} finally {
+				push.mockRestore();
+				await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+			}
+		}, 30_000);
+	}
+}
+
+test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or a same-ID copy", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-notify-new-"));
+	dirs.push(cwd);
+	process.env.GJC_NOTIFICATIONS = "0";
+	const settings = isolatedNotificationSettings(cwd, {
+		"notifications.enabled": true,
+		"notifications.telegram.enabled": true,
+		"notifications.telegram.botToken": "123456:token",
+		"notifications.telegram.chatId": "42",
+	});
+	const controller = new NotificationSessionController({
+		eligible: true,
+		getConfig: () => getNotificationConfig(settings),
+	});
+	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const first = `notify-first-${Date.now()}`;
+	const next = `notify-next-${Date.now()}`;
+	let activeId = first;
+	const original = path.join(cwd, `${first}.jsonl`);
+	const copy = path.join(cwd, `copy-${first}.jsonl`);
+	let activeFile = original;
+	const base = context(cwd, first);
+	const ctx = {
+		...base,
+		sessionManager: {
+			...(base.sessionManager as object),
+			getSessionId: () => activeId,
+			getSessionFile: () => activeFile,
+			getSessionName: () => (activeFile === copy ? "Private copy" : activeId === first ? "Original" : "New session"),
+			getCwd: () => cwd,
+		},
+		ui: { notify: () => {} },
+	};
+	const handlers = start(
+		ctx,
+		settings,
+		undefined,
+		false,
+		commands,
+		undefined,
+		false,
+		async () => "attached",
+		controller,
+	);
+	const push = spyOn(NotificationServer.prototype, "pushFrame");
+	const titles = () =>
+		push.mock.calls
+			.map(([frame]) => JSON.parse(frame))
+			.filter(frame => frame.type === "identity_header")
+			.map(frame => frame.title);
+	try {
+		await handlers.get("session_start")!({ type: "session_start" }, ctx);
+		expect(titles()).toEqual([]);
+		const notify = commands.get("notify")!;
+		await notify.handler("on", ctx);
+		expect((await controller.reconcileCurrentSession(ctx)).status.running).toBe(true);
+		expect(titles()).toEqual(["Original"]);
+		activeFile = copy;
+		await handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "resume", previousSessionFile: original },
+			ctx,
+		);
+		expect(controller.query(ctx)).toMatchObject({ genericEligibilitySource: "hard_opt_out", running: false });
+		expect(getAskAnswerSource(first)).toBeUndefined();
+		// Allow the 250ms session-name observer to sample the unconsented copy.
+		await Bun.sleep(500);
+		expect(titles()).toEqual(["Original"]);
+		activeFile = original;
+		await handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "resume", previousSessionFile: copy },
+			ctx,
+		);
+		expect(controller.query(ctx).running).toBe(true);
+		activeId = next;
+		activeFile = path.join(cwd, `${next}.jsonl`);
+		await handlers.get("session_switch")!({ type: "session_switch", reason: "new" }, ctx);
+		expect(controller.query(ctx)).toMatchObject({
+			genericSessionEnabled: false,
+			genericEligibilitySource: "hard_opt_out",
+			running: false,
+		});
+		expect(getAskAnswerSource(next)).toBeUndefined();
+		expect(titles()).toEqual(["Original"]);
+		await notify.handler("on", ctx);
+		expect(controller.query(ctx).genericSessionEnabled).toBe(true);
+		await waitFor(() => titles().includes("New session"), "opted-in session title");
+	} finally {
+		push.mockRestore();
+		await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+	}
+}, 30_000);
 
 test("serializes concurrent /notify on across overlapping replacement startups", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-notify-startup-"));
@@ -9441,7 +9610,7 @@ test("ACP permission attachment normalizes decisions through the registered prov
 			else signal?.addEventListener("abort", observeAbort, { once: true });
 			return await promise;
 		},
-	} as unknown as AgentSideConnection;
+	} as unknown as AcpClientPeer;
 	const client = new SdkClient(endpoint.url, endpoint.token);
 	const routedFrame = (frame: Record<string, unknown>): Record<string, unknown> => ({
 		...frame,
@@ -11562,6 +11731,61 @@ test("PresentationArbiter terminalizes a queued direct control with explicit non
 	expect(publications).toHaveLength(1);
 });
 
+test("PresentationArbiter queues an SDK-only durable gate with no native presentation as an unpublished direct control", async () => {
+	const store = new MemoryGateStore();
+	const emitter = new BrokerWorkflowGateEmitter("sdk-only-unpublished-gate", store, { advance: async () => {} });
+	const publications: string[] = [];
+	const arbiter = new PresentationArbiter(
+		{
+			registerArbitratedAsk(json: string) {
+				const action = JSON.parse(json) as { id: string };
+				publications.push(action.id);
+				return { actionId: action.id, registrationEpoch: publications.length };
+			},
+			retireIfUnclaimed: () => ({ status: "retired" as const }),
+		} as never,
+		() => false,
+	);
+	// No listener retains a native presentation; the durable gate is still listed
+	// through Q12 (listPendingGates / listWorkflowGateQueryRecords).
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	const pending = emitter.listPendingGates!();
+	expect(pending).toHaveLength(1);
+	const gateId = pending[0]!.gate_id;
+	expect(publications).toHaveLength(0);
+
+	const prepared = arbiter.prepareDirectControl(gateId);
+	expect(prepared).toEqual({ status: "queued", ordinal: 0, terminalProof: "not_published" });
+	if (prepared.status !== "queued" || prepared.terminalProof !== "not_published")
+		throw new Error("Expected an explicitly unpublished direct control");
+
+	// A rejected direct answer leaves the durable gate pending and answerable.
+	arbiter.finishDirectControl(gateId, prepared, "rejected");
+	const retried = arbiter.prepareDirectControl(gateId);
+	expect(retried).toEqual({ status: "queued", ordinal: 0, terminalProof: "not_published" });
+	if (retried.status !== "queued" || retried.terminalProof !== "not_published")
+		throw new Error("Expected a retryable unpublished direct control");
+
+	// The durable terminalization seam remains the authority on resolution.
+	expect(emitter.prepareTerminalization!(gateId, retried.terminalProof)).toBe(true);
+	await expect(
+		emitter.resolveGate!({ gate_id: gateId, answer: "approve", idempotency_key: gateId }),
+	).resolves.toMatchObject({ status: "accepted" });
+	await expect(continuation).resolves.toBe("approve");
+	arbiter.finishDirectControl(gateId, retried, "accepted");
+	expect(store.get(gateId)).toMatchObject({
+		status: "accepted",
+		terminalized: true,
+		terminalProof: "not_published",
+		advanced: true,
+	});
+	expect(publications).toHaveLength(0);
+});
+
 test("PresentationArbiter defers suspended gates, direct controls, and stale source leases", () => {
 	const publications: string[] = [];
 	const arbiter = new PresentationArbiter(
@@ -11737,6 +11961,64 @@ test("PresentationArbiter fences deferred direct-control completions across same
 		arbiter.activateDeferred(2);
 		expect(publications).toHaveLength(2);
 		const replacementActionId = publications[1]!.id as string;
+		expect(arbiter.presentationFor(replacementActionId)?.question).toBe("replacement source");
+
+		const replacementPrepared = arbiter.prepareDirectControl("same-gate");
+		expect(replacementPrepared).toEqual({ status: "retired", ordinal: 0 });
+		if (replacementPrepared.status !== "retired") throw new Error("Expected replacement to remain answerable");
+		arbiter.finishDirectControl("same-gate", replacementPrepared, "accepted");
+		expect(arbiter.presentationFor(replacementActionId)).toBeUndefined();
+	}
+
+	// An SDK-only gate has no presentation identity to bind to; a source rebind
+	// must still fence its completion from a same-ID replacement.
+	for (const outcome of ["accepted", "unknown"] as const) {
+		const publications: Array<Record<string, unknown>> = [];
+		const arbiter = new PresentationArbiter(
+			{
+				registerArbitratedAsk(json: string) {
+					const action = JSON.parse(json) as Record<string, unknown>;
+					publications.push(action);
+					return { actionId: action.id as string, registrationEpoch: publications.length };
+				},
+				retireIfUnclaimed: () => ({ status: "retired" as const }),
+			} as never,
+			() => false,
+		);
+		const presentation = (question: string) => ({
+			gateId: "same-gate",
+			workflowGateId: "same-gate",
+			sessionId: "session",
+			question,
+			options: ["approve"],
+			controls: [],
+			multi: false,
+			allowEmpty: false,
+			selectedOptions: [],
+		});
+
+		const oldPrepared = arbiter.prepareDirectControl("same-gate");
+		expect(oldPrepared).toEqual({ status: "queued", ordinal: 0, terminalProof: "not_published" });
+		if (oldPrepared.status !== "queued") throw new Error("Expected an unpublished direct-control lease");
+
+		const oldResolution = Promise.withResolvers<typeof outcome>();
+		const oldFinished = Promise.withResolvers<void>();
+		void oldResolution.promise.then(result => {
+			arbiter.finishDirectControl("same-gate", oldPrepared, result);
+			oldFinished.resolve();
+		});
+		arbiter.setPublicationSuspended(true);
+		arbiter.dispose();
+		arbiter.retain(presentation("replacement source"), { publish: false, sourceEpoch: 2 });
+		oldResolution.resolve(outcome);
+		await oldFinished.promise;
+
+		// The stale completion cannot consume or remove the replacement.
+		expect(publications).toHaveLength(0);
+		arbiter.setPublicationSuspended(false);
+		arbiter.activateDeferred(2);
+		expect(publications).toHaveLength(1);
+		const replacementActionId = publications[0]!.id as string;
 		expect(arbiter.presentationFor(replacementActionId)?.question).toBe("replacement source");
 
 		const replacementPrepared = arbiter.prepareDirectControl("same-gate");

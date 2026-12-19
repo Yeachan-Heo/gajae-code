@@ -229,6 +229,10 @@ function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<str
 		updated.swiftlint = { ...updated.swiftlint, createClient: SwiftLintClient.create };
 	}
 
+	if (updated.gopls) {
+		updated.gopls = { ...updated.gopls, isGopls: true };
+	}
+
 	if (updated.omnisharp?.args) {
 		const args = updated.omnisharp.args.map(arg => (arg === PID_TOKEN ? String(process.pid) : arg));
 		updated.omnisharp = { ...updated.omnisharp, args };

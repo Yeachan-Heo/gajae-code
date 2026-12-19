@@ -15,6 +15,7 @@ function nativeChatDaemon(): NativeChatDaemonBindings {
 }
 
 import { isEnoent } from "@gajae-code/utils/fs-error";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { Settings } from "../../config/settings";
 import type {
 	BuiltInDaemonController,
@@ -142,10 +143,13 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 87 rejects inbound commands and actions whose author is
  * not in the configured actor allowlist, so a pre-upgrade owner cannot keep
  * accepting every non-bot guild member.
+ * Discord generation 95 / Slack generation 102 start the daemon outside the project and
+ * without the `.env` of the session that starts it, so a pre-upgrade owner cannot keep passing
+ * those values to the SDK broker it starts.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 93,
-	slack: 100,
+	discord: 96,
+	slack: 103,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
@@ -975,11 +979,16 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		const { command, args } = buildChatDaemonSpawnArgs({
 			kind: this.kind,
 			ownerId,
-			agentDir: this.settings.getAgentDir(),
+			agentDir: path.resolve(this.settings.getAgentDir()),
 			execPath: this.deps.execPath,
 		});
 		if (!this.effectivelyEnabled() || this.identity() !== identity) return false;
-		(this.deps.spawn ?? ((command, args, opts) => childProcessSpawn(command, args, opts)))(command, args, {
+		// Every repository shares the daemon. In the starting project's directory it would load that `.env` itself.
+		(
+			this.deps.spawn ??
+			((command, args, opts) =>
+				childProcessSpawn(command, args, { ...opts, cwd: paths.dir, env: gjcChildInheritedEnv() }))
+		)(command, args, {
 			detached: true,
 			stdio: "ignore",
 		}).unref?.();

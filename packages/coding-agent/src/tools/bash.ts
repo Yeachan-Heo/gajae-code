@@ -3,10 +3,12 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Component } from "@gajae-code/tui";
 import { getKeybindings, ImageProtocol, TERMINAL, Text, visibleWidth } from "@gajae-code/tui";
-import { getProjectDir, isEnoent, logger, prompt } from "@gajae-code/utils";
+import { getProjectDir, getTrustedHomeDir, isEnoent, logger, prompt } from "@gajae-code/utils";
+import { projectSafeSpawnEnv, stripProjectSpawnHooks } from "@gajae-code/utils/shell-config";
 import * as z from "zod/v4";
 import { AsyncJobManager, type FoldReason } from "../async";
 import { type BashArtifactSaveResult, type BashResult, executeBash } from "../exec/bash-executor";
+import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { buildGjcRuntimeSessionEnv } from "../gjc-runtime/goal-mode-request";
 import {
@@ -75,6 +77,7 @@ import { applyBashFixups } from "./bash-command-fixup";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import { checkBashInterception } from "./bash-interceptor";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
+import { applyBrushWindowsPath, checkRecursiveDeletion } from "./bash-rm-guard";
 import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-skill-urls";
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
@@ -559,9 +562,20 @@ const bashSchemaBase = z.object({
 	activity: optionalBashActivity,
 });
 
-const bashSchemaWithAsync = bashSchemaBase.extend({
-	async: z.boolean().describe("run in background").optional(),
-});
+const bashSchemaWithAsync = bashSchemaBase
+	.extend({
+		async: z.boolean().describe("run in background").optional(),
+		await: z
+			.boolean()
+			.optional()
+			.describe(
+				"Wait without model polling for all awaited jobs; requires async:true. End the turn after launching.",
+			),
+	})
+	.refine(input => !input.await || input.async === true, {
+		message: "await:true requires async:true",
+		path: ["await"],
+	});
 
 type BashToolSchema = typeof bashSchemaBase | typeof bashSchemaWithAsync;
 
@@ -572,6 +586,7 @@ export interface BashToolInput {
 	cwd?: string;
 
 	async?: boolean;
+	await?: boolean;
 	pty?: boolean;
 	/** Accepted activity declaration, mirrored into {@link BashToolDetails.activity}. */
 	activity?: BashActivityDeclaration;
@@ -1081,7 +1096,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (options.foldReason === "steer") lines.push(steerFoldReasonLine(jobId));
 		lines.push("Result will be delivered automatically when complete.");
 		lines.push(
-			`You can use \`job\` to poll until complete, but prefer to continue with another task in the meanwhile if it's not blocking.`,
+			"When launched with await:true, end the turn instead of polling; otherwise continue independent work or inspect with job.",
 		);
 		return {
 			content: [{ type: "text", text: lines.join("\n") }],
@@ -1094,6 +1109,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 
 	#startManagedBashJob(options: {
+		await?: boolean;
 		command: string;
 		commandCwd: string;
 		timeoutMs: number;
@@ -1177,7 +1193,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								headBytes,
 								oneShot: true,
 								ignoreShellPrefix: this.#isolateRestrictedShell(),
-								disableShellSnapshot: this.#isolateRestrictedShell(),
+								disableShellSnapshot: true,
 								onChunk: chunk => {
 									tailBuffer.append(chunk);
 									latestText = tailBuffer.text();
@@ -1218,6 +1234,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				await: options.await,
 				onProgress: async (text, details) => {
 					latestText = text;
 					await options.onUpdate?.({
@@ -1366,12 +1383,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	async #prepareBashExecution(
 		input: { command: string; env?: Record<string, string>; timeout?: number; cwd?: string },
 		ctx?: AgentToolContext,
+		interactive = false,
+		clientTerminalEligible = false,
 	): Promise<{
 		command: string;
 		commandCwd: string;
 		resolvedEnv: Record<string, string>;
 		unsetEnv: string[];
 		directMasterSpawn: boolean;
+		requiresFreshShell: boolean;
 		requestedTimeoutSec: number;
 		timeoutSec: number;
 		timeoutMs: number;
@@ -1477,7 +1497,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const internalUrlOptions: InternalUrlExpansionOptions = {
 			skills: this.session.skills ?? [],
 			internalRouter: InternalUrlRouter.instance(),
-			localOptions: {
+			localOptions: this.session.getLocalProtocolOptions?.() ?? {
+				getAgentDir: () => this.session.getSessionAgentDir?.() ?? this.session.settings.getAgentDir(),
 				getArtifactsDir: this.session.getArtifactsDir,
 				isManagedDestination: this.session.isManagedSessionDestination,
 				getSessionId: this.session.getSessionId,
@@ -1523,6 +1544,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Check both spellings so cwd normalization or URL expansion cannot turn a
 		// command that contained shell syntax into a privileged one.
 		const directMasterSpawn = isStrictDirectSdkSpawnCommand(rawCommand) && isStrictDirectSdkSpawnCommand(command);
+		const clientBridge =
+			clientTerminalEligible && this.session.bashRestrictionProfile !== "read-only"
+				? this.session.getClientBridge?.()
+				: undefined;
+		const clientTerminalActive = Boolean(
+			!directMasterSpawn && clientBridge?.capabilities.terminal && clientBridge.createTerminal,
+		);
 		const masterCapability = directMasterSpawn ? this.session.getMasterBashCapability?.() : undefined;
 		// Master ownership is lineage identity, not session identity: it travels
 		// under its own variable on every bash env so a master-owned child can
@@ -1573,6 +1601,55 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (this.session.bashRestrictionProfile === "read-only" || (allowedPrefixes?.length ?? 0) > 0) {
 			await assertCwdInsideWorkspace(this.session.cwd, commandCwd);
+		}
+		// Issue #8338: refuse recursive deletion of the filesystem root, the home
+		// directory, the session root, or a parent of the working directory.
+		// Variables expand from the environment the command will run with.
+		const inheritedEnv = projectSafeSpawnEnv();
+		const shellConfig = this.session.settings.getShellConfig();
+		const guardEnv: Record<string, string | undefined> = {
+			...inheritedEnv,
+			...stripProjectSpawnHooks({ ...shellConfig.env }),
+		};
+		// Match executeBash: inherited lifecycle markers are scrubbed, and the
+		// native command overlay applies explicit values after inherited unsets.
+		delete guardEnv.GJC_LIFECYCLE_REQUEST_ID;
+		for (const name of unsetEnv) delete guardEnv[name];
+		// On Windows, Brush's non-PTY shell setup translates MSYS entries and appends
+		// Git exec directories before the per-command environment is applied.
+		if (process.platform === "win32" && !interactive) {
+			let basePath: string | undefined;
+			for (const [key, value] of Object.entries(guardEnv)) {
+				if (key.toUpperCase() === "PATH" && value !== undefined) basePath = value;
+			}
+			const setupPath = applyBrushWindowsPath(basePath ?? "");
+			if (setupPath !== (basePath ?? "")) {
+				for (const key of Object.keys(guardEnv)) {
+					if (key.toUpperCase() === "PATH") delete guardEnv[key];
+				}
+				if (setupPath !== "" || basePath !== undefined) guardEnv.PATH = setupPath;
+			}
+		}
+		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
+		const recursiveDeletion = checkRecursiveDeletion(command, {
+			shell: shellConfig.shell,
+			// Non-PTY execution runs Brush Bash mode rather than launching the configured shell.
+			brushBash: !interactive,
+			prefix: interactive || this.#isolateRestrictedShell() || directMasterSpawn ? undefined : shellConfig.prefix,
+			// The PTY path launches the configured shell as a login shell, whose startup
+			// files can reassign CDPATH or redefine commands after this environment is captured.
+			loginShell: interactive,
+			// An ACP client terminal executes with its own home directory and platform,
+			// which this process cannot verify from the server-side roots.
+			remoteTerminal: clientTerminalActive,
+			cwd: commandCwd,
+			sessionRoot: this.session.cwd,
+			home: getTrustedHomeDir(),
+			inheritedHome: inheritedEnv.HOME,
+			env: guardEnv,
+		});
+		if (recursiveDeletion.block) {
+			throw new ToolError(recursiveDeletion.reason ?? "Blocked: recursive deletion of a protected directory.");
 		}
 		// Issue #5039: refuse tmux write verbs whose target resolves to this
 		// agent's own tmux pane — such bytes forge a human `user` turn in the
@@ -1629,6 +1706,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			resolvedEnv,
 			unsetEnv,
 			directMasterSpawn,
+			requiresFreshShell: recursiveDeletion.requiresFreshShell === true,
 			requestedTimeoutSec,
 			timeoutSec,
 			timeoutMs,
@@ -1716,7 +1794,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * through the agent's existing background-task delivery path.
 	 */
 	async startMonitorJob(
-		input: { command: string; cwd?: string; timeout?: number; env?: Record<string, string> },
+		input: { command: string; cwd?: string; timeout?: number; env?: Record<string, string>; await?: boolean },
 		opts: {
 			ownerId?: string;
 			label?: string;
@@ -1808,7 +1886,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						headBytes,
 						oneShot: true,
 						ignoreShellPrefix: this.#isolateRestrictedShell() || prepared.directMasterSpawn,
-						disableShellSnapshot: this.#isolateRestrictedShell() || prepared.directMasterSpawn,
+						disableShellSnapshot: true,
 						onChunk: chunk => {
 							tailBuffer.append(chunk);
 							void reportProgress(tailBuffer.text(), {
@@ -1834,7 +1912,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					throw error instanceof Error ? error : new Error(String(error));
 				}
 			},
-			{ ownerId, metadata: { monitor: true }, lifecycle: opts.lifecycle },
+			{ ownerId, await: input.await, metadata: { monitor: true }, lifecycle: opts.lifecycle },
 		);
 		// Monitor jobs are exact owned background work of the turn that started
 		// them: register the five-tuple so scope:"owned" terminal abort stops the
@@ -1858,6 +1936,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			cwd,
 
 			async: asyncRequested = false,
+			await: awaitRequested = false,
 			pty = false,
 			activity,
 		}: BashToolInput,
@@ -1865,6 +1944,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
+		if (awaitRequested && !asyncRequested) throw new ToolError("await:true requires async:true.");
+
 		if (asyncRequested && !this.#asyncEnabled) {
 			throw new ToolError("Async bash execution is disabled. Enable async.enabled to use async mode.");
 		}
@@ -1880,9 +1961,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		const artifactPublication = this.session.captureArtifactPublication?.();
+		const ptyUi = !asyncRequested && canUseInteractiveBashPty(pty, ctx) ? ctx?.ui : undefined;
 		const prepared = await this.#prepareBashExecution(
 			{ command: rawCommand, env: rawEnv, timeout: rawTimeout, cwd },
 			ctx,
+			Boolean(ptyUi),
+			!asyncRequested && !pty,
 		);
 		const {
 			command,
@@ -1890,6 +1974,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			resolvedEnv,
 			unsetEnv,
 			directMasterSpawn,
+			requiresFreshShell,
 			requestedTimeoutSec,
 			timeoutSec,
 			timeoutMs,
@@ -1920,6 +2005,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw new ToolError("Async job manager unavailable for this session.");
 			}
 			const job = this.#startManagedBashJob({
+				await: awaitRequested,
 				command,
 				commandCwd,
 				timeoutMs,
@@ -2745,12 +2831,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const artifactPublisher = createBashArtifactPublisher(artifactPublication);
 
-		const interactiveUi =
-			this.session.bashRestrictionProfile === "read-only" || directMasterSpawn
-				? undefined
-				: canUseInteractiveBashPty(pty, ctx)
-					? ctx?.ui
-					: undefined;
+		const interactiveUi = directMasterSpawn ? undefined : ptyUi;
 		const ptyAdmission = interactiveUi && ownedManager ? ownedManager.reserveCapacity() : undefined;
 		// A PTY command is foldable too: the runner owns the session, so the fold
 		// registers a job that delivers the run's real outcome after the foreground
@@ -2937,7 +3018,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cwd: commandCwd,
 					settings: this.session.settings,
 					sessionKey: this.session.getSessionId?.() ?? undefined,
-					oneShot: this.session.bashRestrictionProfile === "read-only" || directMasterSpawn,
+					oneShot: this.session.bashRestrictionProfile === "read-only" || directMasterSpawn || requiresFreshShell,
 					timeout: timeoutMs,
 					signal,
 					env: resolvedEnv,
@@ -2950,7 +3031,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onRawChunk: chunk => awaitingInput.push(chunk),
 					onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
-					disableShellSnapshot: this.#isolateRestrictedShell() || directMasterSpawn,
+					// Even an ordinary command name could be a destructive snapshot alias.
+					disableShellSnapshot: true,
 				}).finally(() => awaitingInput.dispose());
 		ptyFoldUnregister?.();
 		// Folded: the foreground was settled by the fold, so return the background
@@ -3153,21 +3235,31 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 		renderCall(args: TArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 			const renderArgs = toBashRenderArgs(args, config);
 			const title = config.resolveTitle(args, options);
-			if (!config.compactCommand) {
-				const cmdText = formatBashCommand(renderArgs);
-				const text = renderStatusLine({ icon: "pending", title, description: cmdText }, uiTheme);
-				return new Text(text, 0, 0);
-			}
-
-			const header = renderStatusLine({ icon: "pending", title }, uiTheme);
-			const projectCommand = createBashCommandProjector(formatBashCommandLines(renderArgs, uiTheme), uiTheme);
+			const commandLines = formatBashCommandLines(renderArgs, uiTheme);
+			const projectCommand = config.compactCommand ? createBashCommandProjector(commandLines, uiTheme) : undefined;
+			const outputBlock = new CachedOutputBlock();
 			const renderOptions = options as RenderResultOptions & { renderContext?: BashRenderContext };
 			return {
 				render: (width: number): string[] => {
 					const expanded = renderOptions.renderContext?.expanded ?? renderOptions.expanded;
-					return [header, ...projectCommand.render(width, expanded).lines];
+					const lines = projectCommand
+						? projectCommand.render(getOutputBlockContentWidth(width, uiTheme), expanded).lines
+						: commandLines;
+					const header = renderStatusLine({ icon: "pending", title }, uiTheme);
+					return outputBlock.render(
+						{
+							header,
+							state: "running",
+							sections: [{ lines }, { label: uiTheme.fg("toolTitle", "Output"), lines: [] }],
+							width,
+						},
+						uiTheme,
+					);
 				},
-				invalidate: () => projectCommand.invalidate(),
+				invalidate: () => {
+					outputBlock.invalidate();
+					projectCommand?.invalidate();
+				},
 			};
 		},
 
@@ -3186,9 +3278,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			const projectCommand =
 				config.compactCommand && cmdLines ? createBashCommandProjector(cmdLines, uiTheme) : undefined;
 			const isError = result.isError === true;
-			const icon = options.isPartial ? "pending" : isError ? "error" : "success";
-			const title = config.resolveTitle(args, options);
-			const header = renderStatusLine({ icon, title }, uiTheme);
 			const details = result.details;
 			const outputBlock = new CachedOutputBlock();
 
@@ -3196,6 +3285,9 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 				render: (width: number): string[] => {
 					// REACTIVE: read mutable options at render time
 					const { renderContext } = options;
+					const icon = options.isPartial ? "pending" : isError ? "error" : "success";
+					const title = config.resolveTitle(args, options);
+					const header = renderStatusLine({ icon, title }, uiTheme);
 					const expanded = renderContext?.expanded ?? options.expanded;
 					const previewLines = renderContext?.previewLines ?? BASH_DEFAULT_PREVIEW_LINES;
 					const commandLines =
@@ -3267,7 +3359,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					return outputBlock.render(
 						{
 							header,
-							state: options.isPartial ? "pending" : isError ? "error" : "success",
+							state: options.isPartial ? "running" : isError ? "error" : "success",
 							sections: [
 								{ lines: commandLines },
 								{ label: uiTheme.fg("toolTitle", "Output"), lines: outputLines },

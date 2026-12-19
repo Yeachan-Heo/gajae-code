@@ -84,6 +84,45 @@ function baseContext(): Context {
 	};
 }
 
+describe("OpenCode Go Kimi K3.1 Pro effort contract", () => {
+	it.each([Effort.Minimal, Effort.Medium, Effort.XHigh])("rejects unsupported %s before dispatch", async effort => {
+		let requests = 0;
+		global.fetch = Object.assign(
+			async () => {
+				requests++;
+				return createSuccessfulCompletionResponse();
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const result = await streamOpenAICompletions(
+			getBundledModel<"openai-completions">("opencode-go", "kimi-k3.1-pro"),
+			baseContext(),
+			{ apiKey: "test-key", reasoning: effort },
+		).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain(`Thinking effort ${effort} is not supported`);
+		expect(requests).toBe(0);
+	});
+
+	it.each([Effort.Low, Effort.High, Effort.Max])("serializes supported %s unchanged", async effort => {
+		let body: Record<string, unknown> | undefined;
+		global.fetch = Object.assign(
+			async (_input: string | URL | Request, init?: RequestInit) => {
+				body = JSON.parse(String(init?.body));
+				return createSuccessfulCompletionResponse();
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const result = await streamOpenAICompletions(
+			getBundledModel<"openai-completions">("opencode-go", "kimi-k3.1-pro"),
+			baseContext(),
+			{ apiKey: "test-key", reasoning: effort },
+		).result();
+		expect(result.stopReason).toBe("stop");
+		expect(body?.reasoning_effort).toBe(effort);
+	});
+});
+
 // #827
 describe("reasoning models avoid incompatible forced tool_choice", () => {
 	/**

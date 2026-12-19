@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { INTENT_FIELD } from "@gajae-code/agent-core";
 import { calculatePromptTokens } from "@gajae-code/agent-core/compaction/compaction";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
@@ -6,6 +7,10 @@ import { type Component, Loader, TERMINAL, Text } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { settings } from "../../config/settings";
+import {
+	captureFreshAuditTransitionIdentity,
+	matchesFreshAuditTransitionIdentity,
+} from "../../fresh-audit/seed-transition";
 import { AssistantMessageComponent } from "../../modes/components/assistant-message";
 import {
 	ReadToolGroupComponent,
@@ -141,6 +146,11 @@ interface AssistantTextPresentation {
 	cancel: () => void;
 }
 
+interface RestartCleanupResume {
+	targetFile: string;
+	showWarning?: () => void;
+}
+
 export class EventController {
 	#lastReadGroup: ReadToolGroupComponent | undefined = undefined;
 	#lastThinkingCount = 0;
@@ -159,6 +169,8 @@ export class EventController {
 	#visibleTranscriptChanged = false;
 	#handlingEvent = false;
 	#eventQueue: Promise<void> = Promise.resolve();
+	#restartCleanupResume: RestartCleanupResume | undefined;
+	#restartCleanupWarningEpoch = 0;
 	#disposed = false;
 	#assistantTextSuspended = false;
 	#sessionPresentationEpoch = 0;
@@ -408,21 +420,61 @@ export class EventController {
 		});
 	}
 
+	/** Hold the switch's receipt warning until its transcript is rebuilt. */
+	deferRestartCleanupWarningForResume(targetFile: string): (rebuilt: boolean) => void {
+		const resume: RestartCleanupResume = { targetFile: path.resolve(targetFile) };
+		this.#restartCleanupResume = resume;
+		return rebuilt => {
+			if (this.#restartCleanupResume !== resume) return;
+			this.#restartCleanupResume = undefined;
+			if (!rebuilt) return;
+			// A same-file reopen can retain both the identity generation and the warning text.
+			this.#restartCleanupWarningEpoch++;
+			resume.showWarning?.();
+		};
+	}
+
 	handleEvent(event: AgentSessionEvent): Promise<void> {
-		const dispatch = this.#eventQueue.then(() => this.#dispatchEvent(event));
+		let isCurrent: (() => boolean) | undefined;
+		if (event.type === "notice" && event.level === "warning" && event.source === "restart-cleanup") {
+			const session = this.ctx.session;
+			const identity = captureFreshAuditTransitionIdentity(this.ctx.sessionManager);
+			const isCurrentWarning = () =>
+				!this.#disposed &&
+				!this.ctx.isStopped?.() &&
+				this.ctx.session === session &&
+				matchesFreshAuditTransitionIdentity(this.ctx.sessionManager, identity) &&
+				session.restartCleanupWarning === event.message;
+			const resume = this.#restartCleanupResume;
+			// Claim before queueing: the queue could otherwise render on either side of the rebuild.
+			if (resume && identity.sessionFile && path.resolve(identity.sessionFile) === resume.targetFile) {
+				resume.showWarning = () => {
+					if (isCurrentWarning()) this.ctx.showWarning(event.message);
+				};
+				return Promise.resolve();
+			}
+			const epoch = this.#restartCleanupWarningEpoch;
+			isCurrent = () => epoch === this.#restartCleanupWarningEpoch && isCurrentWarning();
+		}
+		const dispatch = this.#eventQueue.then(() => this.#dispatchEvent(event, isCurrent));
 		this.#eventQueue = dispatch.catch(() => {});
 		return dispatch;
 	}
 
-	async #dispatchEvent(event: AgentSessionEvent): Promise<void> {
+	async #dispatchEvent(event: AgentSessionEvent, isCurrent?: () => boolean): Promise<void> {
 		if (this.#disposed) return;
 		if (this.ctx.isStopped?.()) return;
 		if (!this.ctx.isInitialized) await this.ctx.init();
-		if (this.#disposed || this.ctx.isStopped?.()) return;
+		if (this.#disposed || this.ctx.isStopped?.() || isCurrent?.() === false) return;
 		this.#visibleTranscriptChanged = false;
 		this.#handlingEvent = true;
 		try {
-			this.ctx.statusLine.invalidate();
+			// Streaming deltas cannot switch git branches; preserve StatusLine's 1s TTL
+			// branch cache across message_update / tool_execution_update deltas while
+			// invalidating on lifecycle and tool-completion boundaries.
+			if (event.type !== "message_update" && event.type !== "tool_execution_update") {
+				this.ctx.statusLine.invalidate();
+			}
 			this.ctx.updateEditorTopBorder();
 			const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;
 			await run(event);
@@ -466,7 +518,8 @@ export class EventController {
 			? computeIrcSplitWidths(this.ctx.ui.terminal?.columns ?? 0).rightWidth
 			: 0;
 		const beforeToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
-		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible);
+		const anchorEntryId = this.ctx.sessionManager.getLeafId() ?? undefined;
+		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible, anchorEntryId);
 		const evictedInlineRemoved = this.#cleanupIrcObservationIds(this.ctx.ircLedger.drainEvictedObservationIds());
 		if (!record) return;
 		const signature = `irc:${record.observationId}`;
@@ -638,7 +691,10 @@ export class EventController {
 		}
 	}
 
-	reconcileIrcExpiryTimers(componentsByObservationId: Map<string, readonly Component[]>): void {
+	reconcileIrcExpiryTimers(
+		componentsByObservationId: Map<string, readonly Component[]>,
+		transcriptOnlyObservationIds: Iterable<string> = [],
+	): void {
 		this.clearIrcExpiryTimers();
 		this.#renderedIrcComponents.clear();
 		const now = Date.now();
@@ -666,6 +722,8 @@ export class EventController {
 				componentsByObservationId.delete(record.observationId);
 			}
 		}
+		for (const observationId of transcriptOnlyObservationIds)
+			this.#renderedCustomMessages.add(`irc:${observationId}`);
 	}
 
 	/**
@@ -721,7 +779,8 @@ export class EventController {
 	}
 
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
-		const message = event.source ? `${event.source}: ${event.message}` : event.message;
+		const message =
+			event.source && event.source !== "restart-cleanup" ? `${event.source}: ${event.message}` : event.message;
 		if (event.level === "error") {
 			this.ctx.showError(message);
 		} else if (event.level === "warning") {
@@ -812,7 +871,6 @@ export class EventController {
 							showImages: settings.get("terminal.showImages"),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
-							hashlineAutoDropPureInsertDuplicates: settings.get("edit.hashlineAutoDropPureInsertDuplicates"),
 							onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 						},
 						tool,
@@ -935,7 +993,6 @@ export class EventController {
 					showImages: settings.get("terminal.showImages"),
 					editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 					editAllowFuzzy: settings.get("edit.fuzzyMatch"),
-					hashlineAutoDropPureInsertDuplicates: settings.get("edit.hashlineAutoDropPureInsertDuplicates"),
 					onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 				},
 				tool,
@@ -1105,9 +1162,7 @@ export class EventController {
 		this.#cancelIdleCompaction();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.autoCompactionEscapeHandler = this.ctx.editor.onEscape;
-		this.ctx.editor.onEscape = () => {
-			this.ctx.session.abortCompaction();
-		};
+		// Keep InputController's full user-interrupt handler during maintenance.
 		clearInteractiveActivityIndicator(this.ctx);
 		const reasonText =
 			event.reason === "overflow" ? "Context overflow detected, " : event.reason === "idle" ? "Idle " : "";
@@ -1177,6 +1232,8 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
+		// Esc replaces the restored batch. Submissions accepted during cancellation
+		// belong to the replacement and still need a drain when maintenance ends.
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		if (this.ctx.isStopped?.()) return;
 		syncInteractiveActivityIndicator(this.ctx);
@@ -1311,6 +1368,15 @@ export class EventController {
 			void this.ctx.session.runIdleCompaction();
 		}, timeoutMs);
 		this.#idleCompactionTimer.unref?.();
+	}
+
+	/** Rearm idle compaction after a live idle setting changes. */
+	refreshIdleCompactionTimer(): void {
+		if (this.ctx.session.isStreaming) {
+			this.#cancelIdleCompaction();
+			return;
+		}
+		this.#scheduleIdleCompaction();
 	}
 
 	#currentContextTokens(): number {

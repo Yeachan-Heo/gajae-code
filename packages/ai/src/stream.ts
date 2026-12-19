@@ -28,15 +28,17 @@ function markManagedAttemptValidated<T extends object>(options: T): T {
 }
 
 import { CustomApiRegistry, resolveCustomApi } from "./api-registry";
-import type { Effort } from "./model-thinking";
 import {
+	Effort,
 	getMiniMaxThinkingMode,
+	isMiniMaxM4AnthropicModel,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	requireSupportedEffort,
 } from "./model-thinking";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import type { AntigravityAcpOptions } from "./providers/antigravity-acp";
 import {
 	hasAwsInstanceProfileCredentialSource,
 	hasResolvableAwsProfileSource,
@@ -47,7 +49,7 @@ import type { CursorOptions } from "./providers/cursor";
 import type { DevinAcpOptions } from "./providers/devin-acp";
 import type { GoogleOptions } from "./providers/google";
 import { getVertexCredentialSource, isValidVertexLocation } from "./providers/google-auth";
-import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
+import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroCodeWhispererOptions } from "./providers/kiro-codewhisperer";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -58,12 +60,12 @@ import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 // the dynamically imported inner stream into it.
 import {
 	streamAnthropic,
+	streamAntigravityAcp,
 	streamAzureOpenAIResponses,
 	streamBedrock,
 	streamCursor,
 	streamDevinAcp,
 	streamGoogle,
-	streamGoogleGeminiCli,
 	streamGoogleVertex,
 	streamKiroCodeWhisperer,
 	streamOllama,
@@ -101,11 +103,12 @@ function isBuiltInApi(api: Api): boolean {
 		case "anthropic-messages":
 		case "bedrock-converse-stream":
 		case "google-generative-ai":
-		case "google-gemini-cli":
+		case "google-interactions":
 		case "google-vertex":
 		case "ollama-chat":
 		case "cursor-agent":
 		case "devin-acp":
+		case "antigravity-acp":
 		case "kiro-codewhisperer-stream":
 			return true;
 		default:
@@ -164,6 +167,8 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 	parallel: "PARALLEL_API_KEY",
 	kagi: "KAGI_API_KEY",
 	keenable: "KEENABLE_API_KEY",
+	specstream: "SPECSTREAM_API_KEY",
+	sofya: "SOFYA_API_KEY",
 	// Kiro API keys use the ksk_ prefix; preserve the AWS bearer fallback for OAuth.
 	kiro: () => {
 		const apiKey = $credentialEnv("KIRO_API_KEY");
@@ -603,6 +608,14 @@ export function stream<TApi extends Api>(
 	} else if (model.api === "devin-acp") {
 		// Devin authenticates through its own CLI, so there is no GJC API key to resolve.
 		return streamDevinAcp(model as Model<"devin-acp">, context, (options || {}) as DevinAcpOptions, onStreamCreated);
+	} else if (model.api === "antigravity-acp") {
+		// Antigravity CLI authenticates through `agy` / `agy acp --login` (or env), so no GJC key is needed.
+		return streamAntigravityAcp(
+			model as Model<"antigravity-acp">,
+			context,
+			(options || {}) as AntigravityAcpOptions,
+			onStreamCreated,
+		);
 	}
 
 	const apiKey =
@@ -666,11 +679,17 @@ export function stream<TApi extends Api>(
 		case "google-generative-ai":
 			return streamGoogle(model as Model<"google-generative-ai">, context, adapterProviderOptions, onStreamCreated);
 
-		case "google-gemini-cli":
-			return streamGoogleGeminiCli(
-				model as Model<"google-gemini-cli">,
-				context,
-				adapterProviderOptions as GoogleGeminiCliOptions,
+		case "google-interactions":
+			return streamFromLazyImport(
+				async () => {
+					const { streamGoogleInteractions } = await import("./providers/google-interactions");
+					return streamGoogleInteractions(
+						model as Model<"google-interactions">,
+						context,
+						adapterProviderOptions as GoogleInteractionsOptions,
+					);
+				},
+				options?.signal,
 				onStreamCreated,
 			);
 
@@ -1074,6 +1093,11 @@ function dispatchStreamSimple<TApi extends Api>(
 		const providerOptions = mapOptionsForApi(model, options, undefined);
 		const events = stream(model, context, providerOptions, options?.onStreamCreated);
 		return events;
+	} else if (model.api === "antigravity-acp") {
+		// Antigravity CLI owns its credentials (`agy`); no GJC API key is required.
+		const providerOptions = mapOptionsForApi(model, options, undefined);
+		const events = stream(model, context, providerOptions, options?.onStreamCreated);
+		return events;
 	}
 
 	const apiKey = options?.apiKey || getEnvApiKey(model.provider, options?.endpointConfiguration);
@@ -1180,15 +1204,6 @@ export const ANTHROPIC_THINKING: Record<Effort, number> = {
 	max: 65536,
 };
 
-const GOOGLE_THINKING: Record<Effort, number> = {
-	minimal: 1024,
-	low: 4096,
-	medium: 8192,
-	high: 16384,
-	xhigh: 24575,
-	max: 24575,
-};
-
 const BEDROCK_CLAUDE_THINKING: Record<Effort, number> = {
 	minimal: 1024,
 	low: 2048,
@@ -1225,9 +1240,7 @@ export function mapAnthropicToolChoice(choice?: ToolChoice): AnthropicOptions["t
 	return undefined;
 }
 
-function mapGoogleToolChoice(
-	choice?: ToolChoice,
-): GoogleOptions["toolChoice"] | GoogleGeminiCliOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
+function mapGoogleToolChoice(choice?: ToolChoice): GoogleOptions["toolChoice"] | GoogleVertexOptions["toolChoice"] {
 	if (!choice) return undefined;
 	if (typeof choice === "string") {
 		if (choice === "required") return "any";
@@ -1310,6 +1323,7 @@ function mapOptionsForApi<TApi extends Api>(
 		providerSessionId: options?.providerSessionId,
 		providerSessionState: options?.providerSessionState,
 		devinAcp: options?.devinAcp,
+		antigravityAcp: options?.antigravityAcp,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onStreamCreated: options?.onStreamCreated,
@@ -1324,6 +1338,7 @@ function mapOptionsForApi<TApi extends Api>(
 	switch (model.api) {
 		case "anthropic-messages": {
 			const miniMaxMode = getMiniMaxThinkingMode(model);
+			const miniMaxM4 = isMiniMaxM4AnthropicModel(model);
 			if (miniMaxMode) {
 				return castApi<"anthropic-messages">({
 					...base,
@@ -1334,7 +1349,13 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 			// Explicitly disable thinking when reasoning is not specified or model doesn't support it
-			const reasoning = options?.disableReasoning ? undefined : options?.reasoning;
+			const reasoning = miniMaxM4
+				? options?.disableReasoning
+					? model.thinking?.minLevel
+					: (options?.reasoning ?? model.thinking?.defaultLevel ?? Effort.Max)
+				: options?.disableReasoning
+					? undefined
+					: options?.reasoning;
 			if (!reasoning || !model.reasoning) {
 				return castApi<"anthropic-messages">({
 					...base,
@@ -1536,7 +1557,7 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 
-			return castApi<"google-gemini-cli">({
+			return castApi<"google-generative-ai">({
 				...base,
 				thinking: {
 					enabled: true,
@@ -1546,60 +1567,18 @@ function mapOptionsForApi<TApi extends Api>(
 			});
 		}
 
-		case "google-gemini-cli": {
+		case "google-interactions": {
+			// The Interactions API takes the effort name itself as `thinking_level`; omitting it keeps the
+			// model's default level.
 			const reasoning = options?.reasoning;
-			if (!reasoning || !model.reasoning) {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: { enabled: false },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
-
-			const effort = requireSupportedEffort(model, reasoning);
-
-			// Gemini 3+ models use thinkingLevel instead of thinkingBudget
-			if (model.thinking?.mode === "google-level") {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: {
-						enabled: true,
-						level: mapEffortToGoogleThinkingLevel(model, effort),
-					},
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
-
-			let thinkingBudget = options.thinkingBudgets?.[effort] ?? GOOGLE_THINKING[effort];
-
-			// Caller's maxTokens is the desired output; add thinking budget on top,
-			// capped at the model limit. `base.maxTokens` is already resolver-sanitized,
-			// so only a finite positive model cap participates (malformed metadata
-			// cannot reintroduce NaN into the wire budget).
-			const modelCap =
-				Number.isSafeInteger(model.maxTokens) && model.maxTokens > 0 ? model.maxTokens : base.maxTokens;
-			const maxTokens = Math.min((base.maxTokens || 0) + thinkingBudget, modelCap);
-
-			// If not enough room for thinking + output, reduce thinking budget
-			if (maxTokens <= thinkingBudget) {
-				thinkingBudget = Math.max(0, maxTokens - MIN_OUTPUT_TOKENS);
-			}
-
-			// If thinking budget is too low, disable thinking
-			if (thinkingBudget <= 0) {
-				return castApi<"google-gemini-cli">({
-					...base,
-					thinking: { enabled: false },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			} else {
-				return castApi<"google-gemini-cli">({
-					...base,
-					maxTokens,
-					thinking: { enabled: true, budgetTokens: thinkingBudget },
-					toolChoice: mapGoogleToolChoice(options?.toolChoice),
-				});
-			}
+			return castApi<"google-interactions">({
+				...base,
+				...(reasoning &&
+					model.reasoning && {
+						thinkingLevel: requireSupportedEffort(model, reasoning) as GoogleInteractionsOptions["thinkingLevel"],
+					}),
+				toolChoice: mapGoogleToolChoice(options?.toolChoice) as GoogleInteractionsOptions["toolChoice"],
+			});
 		}
 
 		case "google-vertex": {
@@ -1658,6 +1637,12 @@ function mapOptionsForApi<TApi extends Api>(
 		case "devin-acp":
 			return castApi<"devin-acp">({
 				...base,
+			});
+
+		case "antigravity-acp":
+			return castApi<"antigravity-acp">({
+				...base,
+				reasoning: options?.disableReasoning ? undefined : options?.reasoning,
 			});
 
 		case "kiro-codewhisperer-stream":

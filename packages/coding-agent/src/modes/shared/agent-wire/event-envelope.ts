@@ -20,6 +20,10 @@ import {
 	type AgentWireEventType,
 	type AgentWireFrameEnvelope,
 	type AgentWireFrameType,
+	type AgentWireNonMessageUpdateEventPayload,
+	type AgentWireTurnStreamCompactAssistantMessageEvent,
+	type AgentWireTurnStreamCompactEventPayload,
+	type AgentWireTurnStreamCompactMessageShell,
 } from "./event-contract";
 
 export const AGENT_WIRE_COMPACT_MESSAGE_UPDATE_CHECKPOINT_INTERVAL = 32;
@@ -141,6 +145,54 @@ export function toAgentWireEventFrame(
 /** Build the rich event payload (renderer-facing) for an `AgentSessionEvent`. */
 export function toAgentWireEventPayload(event: AgentSessionEvent): AgentWireEventPayload {
 	return { event_type: agentSessionEventType(event), event };
+}
+
+function compactMessageShell(
+	message: Extract<AgentSessionEvent, { type: "message_update" }>["message"],
+): AgentWireTurnStreamCompactMessageShell | null | undefined {
+	const record = recordObject(message);
+	if (!record) return message === null ? null : undefined;
+	const shell: AgentWireTurnStreamCompactMessageShell = { content: [] };
+	if ("role" in record) shell.role = record.role;
+	if (typeof record.id === "string") shell.id = record.id;
+	if (typeof record.messageId === "string") shell.messageId = record.messageId;
+	if (typeof record.timestamp === "number") shell.timestamp = record.timestamp;
+	return shell;
+}
+
+function compactAssistantMessageEvent(
+	assistantMessageEvent: Extract<AgentSessionEvent, { type: "message_update" }>["assistantMessageEvent"],
+): AgentWireTurnStreamCompactAssistantMessageEvent {
+	const record = recordObject(assistantMessageEvent);
+	if (!record || !Object.hasOwn(record, "partial")) return assistantMessageEvent;
+	const { partial: _partial, ...withoutPartial } = record;
+	return withoutPartial as AgentWireTurnStreamCompactAssistantMessageEvent;
+}
+
+/**
+ * Build a compact streaming event payload for opt-in `turn_stream_compact_v1` connections.
+ *
+ * Only `message_update` changes shape: `event.message` becomes a minimal shell
+ * (`{ content: [], role?, id?, messageId?, timestamp? }`) and duplicate
+ * `assistantMessageEvent.partial` snapshots are omitted. Terminal `done.message`,
+ * `error.error`, `reasoning_summary_end.content`, and all other events (including
+ * `message_end` and `tool_execution_*`) remain intact without mutating the source event.
+ */
+export function toCompactTurnStreamEventPayload(event: AgentSessionEvent): AgentWireTurnStreamCompactEventPayload {
+	if (event.type !== "message_update") {
+		return {
+			event_type: agentSessionEventType(event) as Exclude<AgentWireEventType, "message_update">,
+			event,
+		} satisfies AgentWireNonMessageUpdateEventPayload;
+	}
+	return {
+		event_type: "message_update",
+		event: {
+			type: "message_update",
+			message: compactMessageShell(event.message),
+			assistantMessageEvent: compactAssistantMessageEvent(event.assistantMessageEvent),
+		},
+	};
 }
 export function sanitizeAssistantMessageEventForCompact(
 	assistantMessageEvent: Extract<AgentSessionEvent, { type: "message_update" }>["assistantMessageEvent"],

@@ -3,8 +3,9 @@ import { scheduler } from "node:timers/promises";
 // Google's structured metadata uses Go duration strings, including abbreviated durations like `30m`.
 const GOOGLE_RPC_RESET_DELAY_PATTERN =
 	/"quotaResetDelay"\s*:\s*"((?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)(ms|s))?)"/i;
-// "reset after 1h2m3s" / "10m15s" / "39s"
-const QUOTA_RESET_PATTERN = /reset after (?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i;
+// "reset after 1h2m3s" / "Resets in 2h5m54s" / "reset in 500ms"
+const QUOTA_RESET_PATTERN =
+	/\bresets?\s+(?:after|in)\s+((?:\d+(?:\.\d+)?h)?(?:\d+(?:\.\d+)?m(?!s))?(?:\d+(?:\.\d+)?(?:ms|s))?)(?![a-z0-9])/i;
 // "Please retry in 250ms" / "Please retry in 12s"
 const PLEASE_RETRY_PATTERN = /Please retry in ([0-9.]+)(ms|s)/i;
 // JSON field: "retryDelay": "34.074824224s"
@@ -51,7 +52,7 @@ function parseGoDuration(durationStr: string): number | undefined {
  *  - `x-ratelimit-reset-after` (seconds)
  *
  * Body patterns:
- *  - `Your quota will reset after 18h31m10s` / `10m15s` / `39s`
+ *  - `Your quota will reset after 18h31m10s` / `10m15s` / `39s`, and `Resets in 2h5m54s`
  *  - `Please retry in 250ms` / `Please retry in 12s`
  *  - `"retryDelay": "34.074824224s"` (JSON error detail field)
  *  - `try again in 250ms` / `try again in 12s` / `try again in 12sec`
@@ -94,14 +95,9 @@ export function extractRetryHint(source: Response | Headers | null | undefined, 
 	}
 
 	const quotaMatch = QUOTA_RESET_PATTERN.exec(body);
-	if (quotaMatch) {
-		const hours = quotaMatch[1] ? Number.parseInt(quotaMatch[1], 10) : 0;
-		const minutes = quotaMatch[2] ? Number.parseInt(quotaMatch[2], 10) : 0;
-		const seconds = Number.parseFloat(quotaMatch[3]!);
-		if (!Number.isNaN(seconds)) {
-			const totalMs = ((hours * 60 + minutes) * 60 + seconds) * 1000;
-			if (totalMs > 0) return totalMs;
-		}
+	if (quotaMatch?.[1]) {
+		const parsed = parseGoDuration(quotaMatch[1]);
+		if (parsed !== undefined && parsed > 0) return parsed;
 	}
 	for (const pattern of [PLEASE_RETRY_PATTERN, RETRY_DELAY_FIELD_PATTERN, TRY_AGAIN_PATTERN]) {
 		const match = pattern.exec(body);

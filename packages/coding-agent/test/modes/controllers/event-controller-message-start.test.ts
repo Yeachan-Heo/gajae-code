@@ -41,6 +41,7 @@ function createContext(options: {
 	const updatePendingMessagesDisplay = vi.fn();
 	const refreshTranscriptViewer = vi.fn();
 	const ctx = {
+		sessionManager: { getLeafId: () => null, getBranch: () => [] },
 		isInitialized: true,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),
@@ -274,6 +275,7 @@ function createIrcContext() {
 	const chatContainer = new Container();
 	const requestRender = vi.fn();
 	const ctx = {
+		sessionManager: { getLeafId: () => null, getBranch: () => [] },
 		isInitialized: true,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),

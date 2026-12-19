@@ -2,6 +2,73 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Added
+
+- Cooperative pause checkpoints can identify runtime dependency suspension with `pauseReason: "awaited_jobs"`, without aborting tools or conflating the hold with a manually paused task.
+
+- Compaction, turn-prefix and handoff summarization failures now throw `SummarizationProviderError`, which keeps the existing `<stage> failed: <reason>` message and also carries the provider-reported `errorStatus` and the revalidated `providerDiagnostic` (#8216).
+
+### Changed
+
+- Avoid loading the default model catalog for injected models and skip unnecessary conversion keys for the built-in role filter.
+- Avoid cloning already-published callback updates when no listener is attached, while preserving managed staging and live listener changes.
+
+- Avoid copying previously verified inherited message digests when a child supplies its full conversation history.
+
+- Reuse immutable inherited messages when synchronizing child-only histories, including after child compaction.
+- Drain steering and follow-up queues without copying the pending backlog on each dequeue.
+
+- Avoid loading unrelated provider and model management modules from the core Agent execution path.
+
+- Reduce per-turn serialization for single text blocks and tool results. Avoid allocating a normalized message array when the provider requires no changes.
+
+- Reuse the previous prompt's digest prefix when messages are appended without changing reported prompt hashes.
+
+- Reduce allocations when checking plain text against an inherited snapshot while retaining full serialization for accessors and metadata.
+
+- Avoid serializing plain user text for conversion cache checks and share immutable message vectors between seeded histories.
+
+- Reuse prompt digest storage across turns and shrink it when the history is compacted.
+
+### Fixed
+
+- Compaction preparation re-expands a trailing OpenAI remote compaction the active model cannot replay instead of retaining it and losing history when switching models (#7923)
+
+- Optimizes OpenAI compaction history builder call-id tracking to avoid O(N^2) rescans of input (port omp 53917fc382)
+- Preserves informative tool results in branch summaries for abandoned-branch observations during tree navigation (port omp 644a20638b)
+
+- Record the user's language in compaction, split-turn and handoff summaries, so the resumed agent keeps answering in it after the user's own messages have been summarized away.
+- Keep the previous summary as the history of a split turn with no new history, instead of replacing it with "No prior history.", so its goals and recorded user language survive.
+
+### Performance
+
+- Deduplicate redundant managed assistant shell clones, event snapshots, and duplicate JSON/clone-surface byte walks across streaming delta frames in `packages/agent/src/agent-loop.ts` using per-transaction string byte caching and WeakMap-tracked detached shells, while preserving event-time isolation, transient Unicode escape evidence stripping, and untrusted-DAG getter accounting.
+
+## [0.22.5] - 2026-12-07
+
+### Fixed
+
+- The append-only context log keeps the flag that marks turns kept after a compaction when it copies messages, so the provider still leaves their thinking out of the first request after the compaction.
+
+- Compaction and branch summaries keep the provider-published reasoning summary of OpenAI Responses turns (thinking blocks marked with summary or mixed provenance, `summaryText` only), so a tool call whose only rationale was that summary no longer loses it. Raw, unmarked, and redacted reasoning stay out, and so does Anthropic thinking, including its summarized display (#8204).
+- A compaction summary stored before the #8204 fix no longer resends a copied `[Assistant thinking]: ...` part: the labelled line and everything after it, to the end of that summary, are dropped from the outbound copy used as the next compaction's previous summary and from the summary context of later turns, because nothing marks where copied reasoning ends. Notes written after the label in such an old summary go too; summaries without the label are unchanged. The stored summary is not rewritten.
+
+## [0.22.4] - 2026-12-04
+
+### Fixed
+
+- Compaction, turn-prefix, and branch summaries no longer paste assistant thinking blocks (including redacted ones) into the summarization request. The serialized transcript carried every thinking block verbatim as `[Assistant thinking]: ...`, and the resume preamble described the summary as another model's thinking process, so Anthropic rejected post-compaction requests with `Refusal (reasoning_extraction)`. The serializer now omits thinking content, and the preamble frames the summary as the compacted earlier part of this conversation (#8204).
+
+## [0.22.3] - 2026-11-28
+
+### Added
+
+- `getApiKey` may return a `ResolvedApiKey` (`{ apiKey, credentialId }`) instead of a bare string. The agent loop forwards `credentialId` to the stream so the resulting assistant message names the stored credential row that served it. A bare string and the static `apiKey` fallback remain unattributed. A turn aborted after streaming began keeps the partial's `credentialId`. `streamProxy` strips `credentialId` from prior assistant messages before posting the context to the proxy server.
+
+- `AgentLoopConfig.getStepBoundaryMessages` and `Agent.setStepBoundaryMessageProvider()` deliver queued asynchronous messages into the current turn after a completed tool step. The loop polls only after steering, abort, and pause checks and only when it would call the model again anyway, so the hook never interrupts running tools, never bypasses a pause, and never adds a model call. The `Agent` skips the provider while steering admission is fenced or the run is aborted.
+
 ## [0.22.2] - 2026-11-25
 
 ## [0.22.1] - 2026-11-24

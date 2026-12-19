@@ -14,7 +14,15 @@ import type {
 	ConfiguredCredentialPreference,
 	CredentialRankingMode,
 } from "@gajae-code/ai/core";
-import { $credentialEnv, getAgentDbPath, getAgentDir, getConfigRootDir, isEnoent, logger } from "@gajae-code/utils";
+import {
+	$credentialEnv,
+	getAgentDbPath,
+	getAgentDir,
+	getConfigRootDir,
+	isEnoent,
+	logger,
+	resolveExistingEquivalentPath,
+} from "@gajae-code/utils";
 import { YAML } from "bun";
 import { readSecureTokenFile } from "./secure-token-file";
 
@@ -272,6 +280,24 @@ function readCredentialPreferences(
 	return result;
 }
 
+function localCredentialStoreIdentity(dbPath: string): string {
+	// SQLite may create several missing profile directories beneath an existing alias.
+	const absolute = path.resolve(dbPath);
+	let candidate = absolute;
+	while (true) {
+		const resolved = resolveExistingEquivalentPath(candidate);
+		if (resolved) return `local:${path.join(resolved, path.relative(candidate, absolute))}`;
+		const parent = path.dirname(candidate);
+		if (parent === candidate) return `local:${absolute}`;
+		candidate = parent;
+	}
+}
+
+/** Only resolve the active store. A persisted alias may now point at an unrelated database. */
+export function parseCredentialStoreIdentity(value: unknown): string | undefined {
+	return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
 interface GlobalStartupAuthYaml {
 	auth: Record<string, unknown> | undefined;
 	credentialPinStoreIdentity: string | undefined;
@@ -343,11 +369,7 @@ async function readGlobalStartupAuthYaml(agentDir: string): Promise<GlobalStartu
 	}
 	const credentialPins = readCredentialPins(auth, configPath);
 	const credentialPreferences = readCredentialPreferences(auth, configPath);
-	const rawCredentialPinStoreIdentity = auth.credentialPinStoreIdentity;
-	const credentialPinStoreIdentity =
-		typeof rawCredentialPinStoreIdentity === "string" && rawCredentialPinStoreIdentity.trim().length > 0
-			? rawCredentialPinStoreIdentity.trim()
-			: undefined;
+	const credentialPinStoreIdentity = parseCredentialStoreIdentity(auth.credentialPinStoreIdentity);
 	return { auth, credentialPinStoreIdentity, credentialPins, credentialPreferences };
 }
 
@@ -399,7 +421,7 @@ export async function resolveStartupAuthConfig(agentDir: string = getAgentDir())
 		broker: resolvedBroker,
 		credentialStoreIdentity: resolvedBroker
 			? `broker:${resolvedBroker.url}`
-			: `local:${path.resolve(getAgentDbPath(agentDir))}`,
+			: localCredentialStoreIdentity(getAgentDbPath(agentDir)),
 		...(credentialPinStoreIdentity ? { credentialPinStoreIdentity } : {}),
 		credentialRankingMode: rankingMode,
 		credentialPins,

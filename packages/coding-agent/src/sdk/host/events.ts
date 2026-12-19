@@ -37,10 +37,41 @@ const REDACTED_REPLAY_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 const outboundRedactBySession = new Map<string, boolean>();
+const streamsBySession = new Map<string, Set<WeakRef<SessionEventStream>>>();
+const streamCleanupRegistry = new FinalizationRegistry<{ sessionId: string; ref: WeakRef<SessionEventStream> }>(
+	({ sessionId, ref }) => {
+		const streams = streamsBySession.get(sessionId);
+		if (!streams) return;
+		streams.delete(ref);
+		if (streams.size === 0) streamsBySession.delete(sessionId);
+	},
+);
 
 /** Notification policy refresh records the live redaction bit for one session ring. */
 export function setSessionOutboundRedact(sessionId: string, enabled: boolean): void {
 	outboundRedactBySession.set(sessionId, enabled);
+}
+
+/**
+ * Clear the process-wide outbound redaction entry for a session once no host owns it.
+ * Any still-live `SessionEventStream` already bound to that session latches active redaction
+ * locally before the map entry is deleted so retained streams cannot replay withheld frames.
+ */
+export function clearSessionOutboundRedact(sessionId: string): void {
+	const activeRedact = outboundRedactBySession.get(sessionId);
+	const streams = streamsBySession.get(sessionId);
+	if (streams) {
+		for (const ref of streams) {
+			const stream = ref.deref();
+			if (!stream) {
+				streams.delete(ref);
+				continue;
+			}
+			if (activeRedact === true) stream.latchOutboundRedact();
+		}
+		if (streams.size === 0) streamsBySession.delete(sessionId);
+	}
+	outboundRedactBySession.delete(sessionId);
 }
 
 function frameSessionId(frame: SdkFrame): string | undefined {
@@ -90,6 +121,14 @@ export class SessionEventStream {
 	setOutboundRedact(enabled: boolean): void {
 		this.#outboundRedact = enabled;
 		if (this.#sessionId !== undefined) outboundRedactBySession.set(this.#sessionId, enabled);
+	}
+
+	/**
+	 * Snapshot active session redaction onto this stream without writing back to
+	 * `outboundRedactBySession`, keeping stopped or retained streams fail-closed.
+	 */
+	latchOutboundRedact(): void {
+		if (this.#replayRedact()) this.#outboundRedact = true;
 	}
 
 	/**
@@ -161,7 +200,17 @@ export class SessionEventStream {
 
 	#noteSession(frame: SdkFrame): void {
 		if (this.#sessionId !== undefined) return;
-		this.#sessionId = frameSessionId(frame);
+		const sessionId = frameSessionId(frame);
+		if (sessionId === undefined) return;
+		this.#sessionId = sessionId;
+		let streams = streamsBySession.get(sessionId);
+		if (!streams) {
+			streams = new Set();
+			streamsBySession.set(sessionId, streams);
+		}
+		const ref = new WeakRef(this);
+		streams.add(ref);
+		streamCleanupRegistry.register(this, { sessionId, ref });
 	}
 
 	#noteConfigRedact(frame: SdkFrame): void {

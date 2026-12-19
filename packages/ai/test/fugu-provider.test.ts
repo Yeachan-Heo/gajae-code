@@ -66,15 +66,20 @@ describe("Sakana Fugu provider support", () => {
 		const store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
 		try {
 			const authStorage = new AuthStorage(store);
-			await authStorage.login("fugu", {
-				onAuth: info => {
-					expect(info.url).toBe("https://console.sakana.ai/api-keys");
+			const baseUrl = "https://api.sakana.ai/v1";
+			await authStorage.login(
+				"fugu",
+				{
+					onAuth: info => {
+						expect(info.url).toBe("https://console.sakana.ai/api-keys");
+					},
+					onPrompt: async prompt => {
+						expect(prompt.message).toContain("Sakana Fugu");
+						return " fish-test-key ";
+					},
 				},
-				onPrompt: async prompt => {
-					expect(prompt.message).toContain("Sakana Fugu");
-					return " fish-test-key ";
-				},
-			});
+				{ baseUrl },
+			);
 
 			expect(global.fetch).toHaveBeenCalledWith(
 				"https://api.sakana.ai/v1/models",
@@ -83,7 +88,8 @@ describe("Sakana Fugu provider support", () => {
 					headers: { Authorization: "Bearer fish-test-key" },
 				}),
 			);
-			expect(await authStorage.getApiKey("fugu")).toBe("fish-test-key");
+			expect(store.listAuthCredentials("fugu")[0]?.credential.origin).toBe("https://api.sakana.ai");
+			expect(await authStorage.getApiKey("fugu", undefined, { baseUrl })).toBe("fish-test-key");
 		} finally {
 			store.close();
 			await fs.rm(tempDir, { recursive: true, force: true });

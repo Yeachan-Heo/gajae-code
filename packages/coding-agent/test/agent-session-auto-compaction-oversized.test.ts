@@ -3,13 +3,14 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent } from "@gajae-code/agent-core";
 import * as compactionModule from "@gajae-code/agent-core/compaction";
+import { SummarizationProviderError } from "@gajae-code/agent-core/compaction";
 import { getBundledModel, type Model } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { TempDir } from "@gajae-code/utils";
+import { logger, TempDir } from "@gajae-code/utils";
 import { assistantMsg, userMsg } from "./utilities";
 
 describe("AgentSession oversized auto-maintenance guard", () => {
@@ -120,6 +121,90 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 			willRetry: false,
 			errorMessage: expect.stringContaining("previous unchanged maintenance request exceeded"),
 		});
+	});
+
+	it("does not latch the skip when one candidate overflowed but another failed differently", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey(fallback.provider, "test-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("multi-candidate");
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValueOnce(new Error("prompt is too long: 213462 tokens > 200000 maximum"))
+			.mockRejectedValue(new Error("upstream gateway returned 502"));
+
+		await session.runIdleCompaction();
+		const callsAfterFirstRun = compactSpy.mock.calls.length;
+		await session.runIdleCompaction();
+
+		// The 502 fallback could recover, so the unchanged request is tried again on both candidates.
+		expect(callsAfterFirstRun).toBe(2);
+		expect(compactSpy).toHaveBeenCalledTimes(4);
+	});
+
+	it("withholds every candidate's configured key from the aggregated compaction failure", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey("anthropic", "ABCD-EFGH-IJKL-MNOP");
+		authStorage.setRuntimeApiKey(fallback.provider, "wxyz-plain-letters");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("echoed-keys");
+		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") events.push(event);
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, _model, apiKey) => {
+			throw new Error(`upstream gateway returned 502\n${apiKey}\nretry later`);
+		});
+
+		await session.runIdleCompaction();
+
+		const errorMessage = events.at(-1)?.errorMessage ?? "";
+		expect(errorMessage).toContain("2 compaction candidates failed");
+		expect(errorMessage).toContain("upstream gateway returned 502 [credential details withheld]");
+		for (const secret of ["ABCD", "MNOP", "wxyz", "plain-letters"]) expect(errorMessage).not.toContain(secret);
+	});
+
+	it("withholds the failed candidate's key from the fallback substitution notice", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey("anthropic", "ABCD-EFGH-IJKL-MNOP");
+		authStorage.setRuntimeApiKey(fallback.provider, "fallback-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("notice-key");
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "compaction-recovery" && event.message)
+				notices.push(event.message);
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, _model, apiKey) => {
+			throw new Error(`upstream gateway returned 502\n${apiKey}\n\u202Eretry later`);
+		});
+
+		await session.runIdleCompaction();
+
+		expect(notices.length).toBeGreaterThan(0);
+		for (const notice of notices) {
+			for (const secret of ["ABCD", "MNOP"]) expect(notice).not.toContain(secret);
+			expect(notice).toContain("upstream gateway returned 502 [credential details withheld]");
+		}
+	});
+
+	it("latches the skip when every candidate overflowed", async () => {
+		const fallback = getBundledModel("openai-codex", "gpt-5.4-mini");
+		if (!fallback) throw new Error("Expected bundled fallback model to exist");
+		authStorage.setRuntimeApiKey(fallback.provider, "test-key");
+		session.settings.setModelRole("default", `${fallback.provider}/${fallback.id}`);
+		appendConversation("all-overflow");
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValue(new Error("prompt is too long: 213462 tokens > 200000 maximum"));
+
+		await session.runIdleCompaction();
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
 
 	it("allows a new oversized maintenance attempt after the conversation changes", async () => {
@@ -294,5 +379,97 @@ describe("AgentSession oversized auto-maintenance guard", () => {
 		expect(waitSpy).toHaveBeenCalled();
 		expect(events).toHaveLength(1);
 		expect(events[0]).toMatchObject({ willRetry: false });
+	});
+	it("logs each failed candidate's structured status and provider diagnostic even when the displayed aggregate masks it", async () => {
+		appendConversation("masked candidate failure");
+		const events: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") events.push(event);
+		});
+		// A multi-line provider error: the display scrubber replaces the whole reason
+		// with a placeholder, so the log is the only place the cause survives.
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(
+			new SummarizationProviderError("Summarization", {
+				errorMessage:
+					'400 {"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks cannot be modified"}}\nrequest-id: req_1',
+				errorStatus: 400,
+				providerDiagnostic: {
+					category: "invalid_request",
+					httpStatus: 400,
+					code: "invalid_request_error",
+					evidence: "structured_code",
+				},
+			}),
+		);
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		await session.runIdleCompaction();
+
+		expect(events).toHaveLength(1);
+		const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
+		expect(candidateLogs).toHaveLength(1);
+		expect(candidateLogs[0]![1]).toEqual({
+			model: `${session.model!.provider}/${session.model!.id}`,
+			category: "provider_error",
+			status: 400,
+			providerCategory: "invalid_request",
+			providerCode: "invalid_request_error",
+		});
+	});
+
+	it("keeps the structured status when the provider message carries no status", async () => {
+		appendConversation("prose-only candidate failure");
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(
+			new SummarizationProviderError("Summarization", {
+				errorMessage: "You have hit your ChatGPT usage limit. Try again later.",
+				errorStatus: 429,
+			}),
+		);
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		await session.runIdleCompaction();
+
+		const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
+		expect(candidateLogs.length).toBeGreaterThan(0);
+		expect(candidateLogs[0]![1]).toMatchObject({ status: 429 });
+	});
+
+	it("never logs provider-controlled text from a candidate failure", async () => {
+		appendConversation("sensitive candidate failure");
+		const apiKey = "sk-ant-api03-echoedEchoedEchoedEchoed";
+		// An unknown error-shaped token and a forged diagnostic field must not reach the log.
+		const forged = Object.assign(
+			new Error(
+				`401 {"type":"error","error":{"type":"private_project_name_error","message":"invalid key for customer jane.doe@example.com"}}\nx-api-key: ${apiKey}\nAuthorization: Basic dXNlcjpodW50ZXIy\n{"password":"hunter2"}`,
+			),
+			{ providerDiagnostic: { category: "auth", code: "private_project_name_error", evidence: "structured_code" } },
+		);
+		const typed = new SummarizationProviderError("Summarization", {
+			errorMessage: forged.message,
+			errorStatus: 401,
+			providerDiagnostic: { category: "auth", code: "private_project_name_error", evidence: "structured_code" },
+		});
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		for (const failure of [forged, typed]) {
+			vi.spyOn(compactionModule, "compact").mockRejectedValue(failure);
+			warnSpy.mockClear();
+			appendConversation(`sensitive ${failure.name}`);
+			await session.runIdleCompaction();
+
+			const candidateLogs = warnSpy.mock.calls.filter(([message]) => message === "Auto-compaction candidate failed");
+			expect(candidateLogs).toHaveLength(1);
+			const logged = JSON.stringify(candidateLogs[0]![1]);
+			for (const secret of [
+				apiKey,
+				"dXNlcjpodW50ZXIy",
+				"hunter2",
+				"jane.doe@example.com",
+				"invalid key",
+				"private_project_name_error",
+			]) {
+				expect(logged).not.toContain(secret);
+			}
+		}
 	});
 });

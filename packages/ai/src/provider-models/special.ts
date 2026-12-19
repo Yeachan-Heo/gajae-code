@@ -56,6 +56,42 @@ export function devinModelManagerOptions(config: DevinModelManagerConfig = {}): 
 }
 
 // ---------------------------------------------------------------------------
+// Antigravity CLI (`agy` over ACP)
+// ---------------------------------------------------------------------------
+
+/**
+ * Lazy handle to the Antigravity ACP provider module so `@agentclientprotocol/sdk`
+ * stays out of the startup import graph until discovery actually runs.
+ */
+interface AgyAcpDiscoveryModule {
+	fetchAntigravityAcpModels: (config?: {
+		cliPath?: string;
+		cliArgs?: readonly string[];
+		cwd?: string;
+	}) => Promise<Model<"antigravity-acp">[] | null>;
+}
+
+const agyAcpDiscovery = once(() => require("../providers/antigravity-acp") as AgyAcpDiscoveryModule);
+
+export interface AgyModelManagerConfig {
+	cliPath?: string;
+	cliArgs?: readonly string[];
+	cwd?: string;
+}
+
+/**
+ * Antigravity CLI models come from `agy acp` `session/new` (`configOptions` +
+ * `models.availableModels`). Discovery fails closed to `null` when `agy` is
+ * missing or unauthenticated.
+ */
+export function agyModelManagerOptions(config: AgyModelManagerConfig = {}): ModelManagerOptions<"antigravity-acp"> {
+	return {
+		providerId: "agy",
+		fetchDynamicModels: () => agyAcpDiscovery().fetchAntigravityAcpModels(config),
+	};
+}
+
+// ---------------------------------------------------------------------------
 // OpenAI code provider
 // ---------------------------------------------------------------------------
 

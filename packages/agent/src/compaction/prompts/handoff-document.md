@@ -19,6 +19,7 @@ Use exactly this structure:
 [What the user is trying to accomplish]
 
 ## Constraints & Preferences
+- User language: [Language the user writes in, or asked to be answered in, e.g. "Korean". NEVER omit this line.]
 - [Any constraints, preferences, or requirements mentioned]
 
 ## Progress

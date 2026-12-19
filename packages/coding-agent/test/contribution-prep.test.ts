@@ -453,6 +453,7 @@ describe("contribution prep", () => {
 			const awsFilename = `aws-${SYNTHETIC_AWS_ACCESS_KEY_ID}.txt`;
 			const transcriptToken = "ghu_abcdefghijklmnopqrstuvwxyz123456";
 			const instructionsToken = "ghr_abcdefghijklmnopqrstuvwxyz123456";
+			const specstreamKey = "opaque-specstream-value-12345";
 			await Bun.write(
 				path.join(tempDir.path(), "tracked.txt"),
 				`changed ghs_abcdefghijklmnopqrstuvwxyz123456 github_pat_11ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz1234567890 ${SYNTHETIC_AWS_TEMPORARY_KEY_ID} SecretAccessKey=${SYNTHETIC_AWS_SECRET_ACCESS_KEY}\n`,
@@ -460,6 +461,7 @@ describe("contribution prep", () => {
 			await Bun.write(path.join(tempDir.path(), tokenFilename), "untracked");
 			await Bun.write(path.join(tempDir.path(), awsFilename), "untracked");
 			const messages: AgentMessage[] = [
+				{ role: "user", content: `export SPECSTREAM_API_KEY=${specstreamKey}`, timestamp: 0 },
 				{
 					role: "user",
 					content: JSON.stringify({
@@ -557,6 +559,7 @@ describe("contribution prep", () => {
 			expect(transcriptPath).toBeTruthy();
 			const transcript = await Bun.file(path.join(result.artifactDir, transcriptPath ?? "")).text();
 			expect(transcript).toContain("[REDACTED_AUTH_HEADER]");
+			expect(transcript).toContain("SPECSTREAM_API_KEY=[REDACTED_SECRET]");
 			expect(transcript).toContain("[REDACTED_PRIVATE_ENDPOINT]");
 			expect(transcript).not.toContain(transcriptToken);
 			expect(transcript).not.toContain(SYNTHETIC_AWS_SESSION_TOKEN);
@@ -581,6 +584,7 @@ describe("contribution prep", () => {
 			for (const outboundPath of outboundPaths) {
 				const outboundText = await Bun.file(outboundPath).text();
 				for (const secret of [
+					specstreamKey,
 					SYNTHETIC_AWS_ACCESS_KEY_ID,
 					SYNTHETIC_AWS_TEMPORARY_KEY_ID,
 					SYNTHETIC_AWS_SECRET_ACCESS_KEY,
@@ -622,6 +626,11 @@ describe("contribution prep", () => {
 		expect(prompt).toContain("Manifest: manifest.json");
 		expect(prompt).not.toContain("/tmp/context");
 		expect(prompt).toContain("file pointers");
+		expect(prompt).toContain("unstaged tracked changes");
+		expect(prompt).toContain("failure on base");
+		expect(prompt).toContain("independent fresh-context AI review");
+		expect(prompt).toContain("original request, complete diff");
+		expect(prompt).toContain("mark review pending");
 		expect(prompt).toContain("Do not create GitHub issues");
 	});
 

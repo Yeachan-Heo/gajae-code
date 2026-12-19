@@ -28,7 +28,7 @@ export * from "./extensibility/extensions";
 export * from "./extensibility/skills";
 // Slash commands
 export { type FileSlashCommand, loadSlashCommands as discoverSlashCommands } from "./extensibility/slash-commands";
-export * from "./hashline";
+export * from "./fresh-audit";
 export type * from "./lsp";
 // Main entry point
 export * from "./main";
@@ -46,6 +46,7 @@ export type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 export * from "./session/agent-session";
 // Auth and model registry
 export * from "./session/auth-storage";
+export { ContextClearDeliveryError } from "./session/context-clear";
 export * from "./session/messages";
 export * from "./session/session-dump-format";
 export * from "./session/session-manager";

@@ -34,6 +34,23 @@
 
 `tasks[].description` is UI-only. `tasks[].assignment` is the actual per-task instruction.
 
+`tasks[].await` is an optional boolean, default false, independently selectable in a
+mixed batch. When subsequent work depends on results, mark the dependent items true
+and end the turn instead of polling. Successfully admitted items join the same
+session/owner barrier as awaited bash and monitors; failed admission creates no wait.
+All terminal outcomes release dependencies, including cancellation and failure.
+Paused or queued children remain unsettled. User input is never held. Existing jobs
+cannot be enrolled retroactively.
+
+ACP v1 supports `await: true` during an active held prompt because that prompt
+can deliver the results even when autonomous turns are disabled. Deferred-turn
+and child hosts without an active result-delivery owner reject `await: true`.
+
+Raw SDK callers can request the same behavior for a single `turn.prompt` or
+`skill.invoke` by setting `holdAwaitedJobs: true` in the control input. This keeps
+the invocation open and suspends its prompt deadline during dependency waits.
+Omit the field for the normal pause between turns.
+
 ### Working in another repository
 
 `tasks[].repositoryBinding` is a checked identity, not a destination or an authorization
@@ -124,7 +141,7 @@ Artifacts and side channels:
 4. Async path:
    - allocate unique output ids with `AgentOutputManager.allocateBatch(...)`
    - create one async job per task through `session.asyncJobManager.register(...)`
-   - limit concurrent job bodies with `Semaphore(task.maxConcurrency)` from `packages/coding-agent/src/task/parallel.ts`
+   - admit job bodies through the session tree's `SessionTaskPool` (`packages/coding-agent/src/task/task-pool.ts`) at the launching session's `taskDepth`
    - each job body calls `#executeSync(...)` with a one-task batch and the preallocated id
    - `onUpdate(...)` emits aggregate `progress` snapshots and `details.async`
 5. Sync path (`#executeSync(...)`) rediscovers agents from disk via `discoverAgents(...)`, so runtime resolution can differ from the earlier prompt description.
@@ -240,7 +257,7 @@ With autorouting disabled, model resolution is byte-for-byte unchanged.
 - Prompt text says ids should be `≤32` chars, but the runtime schema allows 48; this mismatch is real.
 - Async/full sync parallelism both use `task.maxConcurrency` from settings:
   - sync path: `mapWithConcurrencyLimit(...)`
-  - async path: `Semaphore(...)` around job bodies
+  - async path: `SessionTaskPool`, shared by the whole session tree, with one `task.maxConcurrency` budget per nesting level (children never wait on ancestor permits, so the tree runs at most `task.maxConcurrency × (task.maxRecursionDepth + 1)` async tasks); resumed tasks acquire at their original depth
 - Recursion depth gate: `task.maxRecursionDepth` from settings; `packages/coding-agent/src/tools/descriptors.ts` hides the `task` tool at or beyond the limit, and `runSubprocess(...)` also strips child `task` access at max depth.
 - Final inline summary preview per task uses `fullOutputThreshold = 5000` chars in `packages/coding-agent/src/task/index.ts`; longer outputs are summarized while `agent://<id>` points to the full artifact.
 

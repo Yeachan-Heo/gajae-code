@@ -494,3 +494,41 @@ describe("fetchWithRetry honors x-should-retry: false", () => {
 		expect(calls).toBe(3);
 	});
 });
+
+describe("extractRetryHint - 'Resets in' durations", () => {
+	it("parses Antigravity third-party quota message", () => {
+		expect(
+			extractRetryHint(
+				undefined,
+				"Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 2h5m54s.",
+			),
+		).toBe(7_554_000);
+	});
+
+	it.each([
+		["Resets in 2h5m", 7_500_000],
+		["Resets in 30m", 1_800_000],
+		["reset in 500ms", 500],
+		["Your quota will reset after 18h31m10s", 66_670_000],
+	])("parses %s", (text, expected) => {
+		expect(extractRetryHint(undefined, text)).toBe(expected);
+	});
+
+	it.each(["resets in March", "reset in 5min", "reset in 5 days"])("ignores %s", text => {
+		expect(extractRetryHint(undefined, text)).toBeUndefined();
+	});
+
+	it("returns an over-cap quota 429 without retrying", async () => {
+		let calls = 0;
+		const response = await fetchWithRetry("https://example.invalid/quota", {
+			fetch: async () => {
+				calls += 1;
+				return new Response("Third-party quota reached. Resets in 2h5m54s.", { status: 429 });
+			},
+			maxAttempts: 3,
+			maxDelayMs: 60_000,
+		});
+		expect(response.status).toBe(429);
+		expect(calls).toBe(1);
+	});
+});

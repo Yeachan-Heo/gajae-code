@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import { CredentialImportUnsupportedError } from "@gajae-code/ai/core";
+import { CredentialImportUnsupportedError, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -12,6 +12,7 @@ import {
 	AuthorizationControls,
 	type AuthorizationImportCandidate,
 } from "@gajae-code/coding-agent/sdk/authorization-controls";
+import { clearPersistentPinForRemovedRows } from "@gajae-code/coding-agent/session/account-inventory";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -19,6 +20,7 @@ import {
 	type CredentialDiscoveryResult,
 	discoverExternalCredentials,
 } from "@gajae-code/coding-agent/setup/credential-import";
+import { logger } from "@gajae-code/utils";
 import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
 import { SECURE_LOCAL_OPERATIONS } from "../src/sdk/protocol/client-control-contracts";
 import { findOperation } from "../src/sdk/protocol/operation-registry";
@@ -136,6 +138,22 @@ describe("SDK secure-local account and import controls", () => {
 		expect(auth.get("anthropic")).toMatchObject({ access: "secret-remote-access" });
 	});
 
+	it("reports whether logout cleared a pin for the supplied store", async () => {
+		await auth.set("anthropic", oauth("pinned@example.com", "test-access"));
+		const inventory = auth.listCredentialInventory("anthropic");
+		const ids = inventory.map(row => row.id);
+		const pins = { anthropic: `id:${ids[0]}` };
+		await setPins(session.settings, pins, "local:active");
+		expect(await clearPersistentPinForRemovedRows(session.settings, "anthropic", inventory, ids)).toBe(false);
+		expect(session.settings.get("auth.credentialPins")).toEqual(pins);
+		expect(
+			await clearPersistentPinForRemovedRows(session.settings, "anthropic", inventory, ids, {
+				activeStoreIdentity: "local:active",
+			}),
+		).toBe(true);
+		expect(session.settings.get("auth.credentialPins")).toEqual({});
+	});
+
 	it("clears a numeric pin only when it was persisted for the active credential store", async () => {
 		const settings = Settings.isolated();
 		const pinned = new AgentSession({
@@ -196,6 +214,55 @@ describe("SDK secure-local account and import controls", () => {
 			await controls.execute("auth.accounts.remove", { provider: "anthropic", accountId: account.id }),
 		).toMatchObject({ removed: true });
 		expect(auth.get("anthropic")).toBeUndefined();
+	});
+
+	it("reports a committed removal and warns if settings cleanup then fails", async () => {
+		await auth.set("anthropic", oauth("removed@example.com", "test-access"));
+		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		const commit = session.settings.commitAtomicBatchWithCurrent.bind(session.settings);
+		using _release = spyOn(session.settings, "commitAtomicBatchWithCurrent").mockImplementationOnce(async build => {
+			await commit(build);
+			throw new Error("Failed to release file lock: missing.");
+		});
+		using warning = spyOn(logger, "warn").mockImplementation(() => {});
+
+		expect(
+			await controls.execute("auth.accounts.remove", { provider: "anthropic", accountId: account.id }),
+		).toMatchObject({
+			removed: true,
+			catalogRefreshed: true,
+		});
+		expect(auth.listCredentialInventory("anthropic")).toEqual([]);
+		expect(warning).toHaveBeenCalledWith("SDK account removed but settings cleanup failed");
+	});
+
+	it("reports a deletion conflict after clearing the pin and allows a fresh attempt", async () => {
+		const email = "concurrent@example.com";
+		await auth.set("anthropic", oauth(email, "initial-access"));
+		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		const input = { provider: "anthropic", accountId: account.id };
+		await setPins(session.settings, { anthropic: `email:${email}` });
+
+		const other = await SqliteAuthCredentialStore.open(path.join(dir, "auth.db"));
+		try {
+			const remove = auth.removeAuthCredentialsHard.bind(auth);
+			using _change = spyOn(auth, "removeAuthCredentialsHard").mockImplementationOnce((provider, targets) => {
+				other.upsertAuthCredentialForProvider(provider, oauth(email, "updated-access"));
+				return remove(provider, targets);
+			});
+			await expect(controls.execute("auth.accounts.remove", input)).rejects.toThrow(
+				"Authorization operation failed",
+			);
+			expect(session.settings.get("auth.credentialPins")).toEqual({});
+			expect(other.listAuthCredentials("anthropic")).toMatchObject([
+				{ id: Number(account.id), credential: { access: "updated-access" } },
+			]);
+
+			expect(await controls.execute("auth.accounts.remove", input)).toMatchObject({ removed: true });
+			expect(other.listCredentialInventory("anthropic")).toEqual([]);
+		} finally {
+			other.close();
+		}
 	});
 
 	it("reports import as unsupported where the store cannot refuse an update atomically", async () => {
@@ -401,16 +468,111 @@ describe("SDK secure-local account and import controls", () => {
 	});
 
 	it("labels a sign-in without an email or organization generically, not by an internal id", async () => {
-		await auth.set("google-gemini-cli", {
+		await auth.set("google", {
 			type: "oauth",
 			access: "secret-gemini-access",
 			refresh: "secret-gemini-refresh",
 			expires: FUTURE,
 			projectId: "internal-project-1234",
 		});
-		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "google-gemini-cli" }));
+		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "google" }));
 		expect(account?.label).toBe("Signed-in account");
 	});
+
+	it("never labels an account or import candidate with that credential's own token", async () => {
+		// Access tokens are upper case and refresh tokens lower case, so no 8-character run is shared and
+		// each row's label is caught by the token it actually carries.
+		const access = "ACCESS.JWT.CODEX.0123456789";
+		const refresh = "rt_refresh_codex_9876543210";
+		// Identity metadata is copied from another tool's file, so it can hold the token itself.
+		await auth.set("openai-codex", [
+			{ type: "oauth", access, refresh, expires: FUTURE, email: access },
+			// The refresh token alone: the account snapshot redacts it, so this needs the stored row.
+			{
+				type: "oauth",
+				access: `${access}.TWO`,
+				refresh: `${refresh}_two`,
+				expires: FUTURE,
+				email: `id-${refresh}_two`,
+			},
+			{
+				type: "oauth",
+				access: `${access}.THREE`,
+				refresh: `${refresh}_three`,
+				expires: FUTURE,
+				email: "person@example.com",
+			},
+			// No email, and an organization carrying part of the row's refresh token.
+			{
+				type: "oauth",
+				access: `${access}.FOUR`,
+				refresh: `${refresh}_four`,
+				expires: FUTURE,
+				organizationName: `org ${refresh.slice(3, 15)}`,
+			},
+		]);
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "openai-codex" }));
+		expect(listed.map(account => account.label)).toEqual([
+			"Signed-in account",
+			"Signed-in account",
+			"person@example.com",
+			"Signed-in account",
+		]);
+
+		const codexHome = path.join(dir, "codex-home");
+		await fs.mkdir(codexHome);
+		await Bun.write(
+			path.join(codexHome, "auth.json"),
+			JSON.stringify({ tokens: { access_token: access, refresh_token: refresh, account_id: access } }),
+		);
+		await controls.close();
+		controls = new AuthorizationControls(session, {
+			discoverCredentials: signal =>
+				discoverExternalCredentials({ homeDir: dir, codexHome, env: {}, platform: "linux", signal }),
+		});
+		const [candidate] = (await controls.execute("auth.import.discover", {})) as AuthorizationImportCandidate[];
+		expect(candidate?.provider).toBe("openai-codex");
+		expect(candidate?.label).not.toContain(access.slice(0, 12));
+		expect(JSON.stringify(candidate)).not.toContain("JWT.CODEX");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"skips a FIFO credential source without holding discovery busy",
+		async () => {
+			const codexHome = path.join(dir, "codex-fifo");
+			await fs.mkdir(codexHome);
+			expect(Bun.spawnSync(["mkfifo", path.join(codexHome, "auth.json")]).exitCode).toBe(0);
+			await controls.close();
+			controls = new AuthorizationControls(session, {
+				discoverMs: 2_000,
+				discoverCredentials: signal =>
+					discoverExternalCredentials({
+						homeDir: dir,
+						codexHome,
+						env: {},
+						platform: "linux",
+						kiroCliDatabasePath: path.join(dir, "absent.sqlite3"),
+						signal,
+					}),
+			});
+			// Opening a FIFO for reading waits for a writer; discovery must not.
+			expect(await controls.execute("auth.import.discover", {})).toEqual([]);
+			expect(await controls.execute("auth.import.discover", {})).toEqual([]);
+			const result = await discoverExternalCredentials({
+				homeDir: dir,
+				codexHome,
+				env: {},
+				platform: "linux",
+				kiroCliDatabasePath: path.join(dir, "absent.sqlite3"),
+			});
+			expect(result.skipped).toContainEqual({
+				origin: "codex-file",
+				source: "Codex CLI ($CODEX_HOME/auth.json)",
+				reason: "credential file is not a regular file",
+			});
+		},
+		10_000,
+	);
 
 	it("refuses account and import mutations beside an active flow", async () => {
 		await auth.set("anthropic", { type: "api_key", key: "sk-ant-busy-key-123456" });

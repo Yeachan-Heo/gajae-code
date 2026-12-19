@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import * as fssync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -6,7 +6,11 @@ import * as path from "node:path";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { sanitizeImportedString } from "../session-import/redact";
-import { syncSkillActiveState } from "../skill-state/active-state";
+import {
+	projectionRecordDigest,
+	type SyncSkillActiveStateOptions,
+	syncSkillActiveState,
+} from "../skill-state/active-state";
 import { buildRalplanHudSummary } from "../skill-state/workflow-hud";
 import { WORKFLOW_STATE_VERSION } from "../skill-state/workflow-state-contract";
 import { repo } from "../utils/git";
@@ -33,19 +37,19 @@ import {
 	RepositoryBindingError,
 } from "./repository-binding";
 import { GJC_RALPLAN_ARTIFACT_ENV, isRestrictedRoleAgentBash } from "./restricted-role-agent-bash";
-import { gjcRoot, modeStatePath, sessionIdFromDirName, sessionPlansDir } from "./session-layout";
+import { activeEntryPath, gjcRoot, modeStatePath, sessionIdFromDirName, sessionPlansDir } from "./session-layout";
 import { resolveGjcSessionForWrite, writeSessionActivityMarker } from "./session-resolution";
 import { migrateWorkflowState } from "./state-migrations";
-import { runNativeStateCommand } from "./state-runtime";
+import { ralplanClearSourceDigest, reserveRalplanRunDirectory, runNativeStateCommand } from "./state-runtime";
 import {
 	type AppendJsonlIdempotentOptions,
 	type AppendJsonlIdempotentResult,
 	appendJsonl,
-	detectWorkflowEnvelopeIntegrityMismatch,
 	isSamePathIdentity,
 	physicalPathIdentity,
 	readExistingStateForMutation,
 	withWorkflowStateLock,
+	workflowEnvelopeChecksumStatus,
 	writeArtifact,
 	writeTextAtomic,
 	writeWorkflowEnvelopeAtomic,
@@ -741,16 +745,6 @@ function pad2(value: number): string {
 	return value.toString().padStart(2, "0");
 }
 
-function defaultRunId(now: Date = new Date()): string {
-	const yyyy = now.getUTCFullYear().toString().padStart(4, "0");
-	const mm = (now.getUTCMonth() + 1).toString().padStart(2, "0");
-	const dd = now.getUTCDate().toString().padStart(2, "0");
-	const hh = now.getUTCHours().toString().padStart(2, "0");
-	const min = now.getUTCMinutes().toString().padStart(2, "0");
-	const suffix = randomBytes(2).toString("hex");
-	return `${yyyy}-${mm}-${dd}-${hh}${min}-${suffix}`;
-}
-
 /* --------------------------- target worktree root --------------------------- */
 
 /**
@@ -933,6 +927,7 @@ interface ResolvedArtifactArgs {
 	stage: RalplanStage;
 	stageN: number;
 	runId: string;
+	selection: ArtifactRunSelection;
 	artifact: string;
 	sessionId: string;
 	json: boolean;
@@ -942,20 +937,124 @@ function ralplanStatePath(cwd: string, sessionId: string): string {
 	return modeStatePath(cwd, sessionId, "ralplan");
 }
 
-async function readActiveRunId(cwd: string, sessionId: string): Promise<string | undefined> {
+async function readArtifactRunState(cwd: string, sessionId: string): Promise<Record<string, unknown>> {
 	const statePath = ralplanStatePath(cwd, sessionId);
 	const existingRead = await readExistingStateForMutation(statePath);
-	if (existingRead.kind === "absent") return undefined;
+	if (existingRead.kind === "absent") return {};
 	if (existingRead.kind === "corrupt") {
 		throw new RalplanCommandError(
 			2,
 			`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to overwrite ${statePath}`,
 		);
 	}
-	const candidate = typeof existingRead.value.run_id === "string" ? existingRead.value.run_id.trim() : "";
-	if (!candidate) return undefined;
-	assertSafePathComponent(candidate, "run-id");
-	return candidate;
+	return existingRead.value;
+}
+
+function artifactStateRunId(state: Record<string, unknown>): string | undefined {
+	return typeof state.run_id === "string" ? state.run_id.trim() || undefined : undefined;
+}
+
+interface ArtifactRunSelection {
+	runId?: string;
+	generation?: string;
+	active: unknown;
+	phase: unknown;
+	clearFrom?: string;
+}
+
+function artifactRunSelection(state: Record<string, unknown>): ArtifactRunSelection {
+	return {
+		runId: artifactStateRunId(state),
+		generation: typeof state.ralplan_generation === "string" ? state.ralplan_generation : undefined,
+		active: state.active,
+		phase: state.current_phase,
+		clearFrom: ralplanClearSourceDigest(state),
+	};
+}
+
+function matchesArtifactRunSelection(state: Record<string, unknown>, captured: ArtifactRunSelection): boolean {
+	const current = artifactRunSelection(state);
+	return (
+		current.runId === captured.runId &&
+		current.generation === captured.generation &&
+		current.active === captured.active &&
+		current.phase === captured.phase &&
+		current.clearFrom === captured.clearFrom
+	);
+}
+
+// Architect and Critic select the same run before either publishes. Only the
+// complementary lane's immediate transition may advance that selection.
+function publishedParallelReview(state: Record<string, unknown>, resolved: ResolvedArtifactArgs): boolean {
+	// The intent check or a revision can be the last persisted stage before fan-out.
+	// Bind to the selected generation, not the name of that preceding stage.
+	if (resolved.stageN !== 1) return false;
+	const peer = resolved.stage === "architect" ? "critic" : resolved.stage === "critic" ? "architect" : undefined;
+	const { selection } = resolved;
+	const proof = state.stage_projection_from as Record<string, unknown> | undefined;
+	return (
+		peer !== undefined &&
+		selection.active === true &&
+		state.active === true &&
+		selection.runId === resolved.runId &&
+		state.run_id === resolved.runId &&
+		state.session_id === resolved.sessionId &&
+		typeof selection.generation === "string" &&
+		proof?.previous_generation === selection.generation &&
+		proof.generation === state.ralplan_generation &&
+		proof.stage === peer &&
+		state.current_phase === peer &&
+		proof.stage_n === resolved.stageN &&
+		workflowEnvelopeChecksumStatus(state) === "match"
+	);
+}
+
+/** Recheck selection under the mode lock, just before any nonduplicate mutation. */
+async function assertWritableArtifactRun(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	state: Record<string, unknown>,
+): Promise<void> {
+	if (!matchesArtifactRunSelection(state, resolved.selection) && !publishedParallelReview(state, resolved)) {
+		throw new RalplanCommandError(2, "Ralplan run changed before artifact publication; retry with the current run");
+	}
+	const current = artifactStateRunId(state);
+	if (current === resolved.runId) {
+		if (ralplanClearSourceDigest(state) !== undefined) {
+			throw new RalplanCommandError(2, "cannot write a new artifact for a retired Ralplan run in a locked phase");
+		}
+		return;
+	}
+	const runDir = path.join(sessionPlansDir(cwd, resolved.sessionId), "ralplan", resolved.runId);
+	try {
+		const stat = await fs.lstat(runDir);
+		// Only legacy state-loss recovery can continue with existing artifacts.
+		// A generation-bearing unbound mode is a distinct activation. An empty
+		// directory is a seed reservation, not legacy artifact authority.
+		if (
+			current === undefined &&
+			resolved.selection.generation === undefined &&
+			resolved.selection.clearFrom === undefined &&
+			stat.isDirectory()
+		) {
+			if ((await fs.readdir(runDir)).length > 0) return;
+		}
+	} catch (error) {
+		if (getErrorCode(error) === "ENOENT") return;
+		throw error;
+	}
+	throw new RalplanCommandError(2, `cannot reselect historical Ralplan run ${resolved.runId}; use a fresh run ID`);
+}
+
+function canRepairArtifactRetry(state: Record<string, unknown>, resolved: ResolvedArtifactArgs): boolean {
+	const current = artifactStateRunId(state);
+	return (
+		matchesArtifactRunSelection(state, resolved.selection) &&
+		ralplanClearSourceDigest(state) === undefined &&
+		(Object.keys(state).length === 0 ||
+			(current === resolved.runId &&
+				(resolved.stage !== "final" || (state.active === true && state.current_phase === "final"))))
+	);
 }
 
 /**
@@ -1043,66 +1142,109 @@ function advanceCurrentPhase(existingPhase: unknown, stage: RalplanStage): strin
 	return stage;
 }
 
-async function persistActiveRunId(cwd: string, sessionId: string, runId: string, stage: RalplanStage): Promise<void> {
-	const statePath = ralplanStatePath(cwd, sessionId);
-	return await withWorkflowStateLock(
-		statePath,
-		async () => {
-			const existingRead = await readExistingStateForMutation(statePath);
-			if (existingRead.kind === "corrupt") {
-				throw new RalplanCommandError(
-					2,
-					`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to overwrite ${statePath}`,
-				);
-			}
-			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
+async function bindStagePredecessor(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	existing: Record<string, unknown>,
+	generation: string,
+	sha256: string,
+): Promise<void> {
+	delete existing.stage_projection_from;
+	const { sessionId, runId, stage, stageN } = resolved;
+	if (
+		existing.active !== true ||
+		(existing.run_id !== undefined && existing.run_id !== runId) ||
+		typeof existing.ralplan_generation !== "string"
+	)
+		return;
+	const predecessor = await readExistingStateForMutation(activeEntryPath(cwd, sessionId, "ralplan"));
+	if (
+		predecessor.kind !== "valid" ||
+		predecessor.value.active !== true ||
+		predecessor.value.skill !== "ralplan" ||
+		predecessor.value.session_id !== sessionId ||
+		predecessor.value.ralplan_generation !== existing.ralplan_generation
+	)
+		return;
+	existing.stage_projection_from = {
+		generation,
+		previous_generation: existing.ralplan_generation,
+		stage,
+		stage_n: stageN,
+		artifact_sha256: sha256,
+		entry_sha256: projectionRecordDigest(predecessor.value),
+	};
+}
 
-			// A new run_id is a fresh run, not a stray write on the prior run: never inherit a
-			// previous run's terminal/locked phase (which would start the new run already
-			// "complete"/"handoff" and disarm the Stop hook). PHASE_LOCK only guards same-run writes.
-			const isNewRun = existing.run_id !== runId;
-			const nextPhase = isNewRun ? stage : advanceCurrentPhase(existing.current_phase, stage);
-			if (isNewRun) {
-				// State writes shallow-merge, so clear both HUD verdict sources at the run boundary.
-				delete existing.verdict;
-				for (const key of Object.keys(existing)) {
-					if (key.startsWith("last_review_verdict")) delete existing[key];
-				}
-				delete existing.planning_stuck;
-				delete existing.auto_handoff;
-				// Initial run establishment retains the incoming handoff; only a replacement run severs it.
-				if (existing.run_id !== undefined) {
-					delete existing.handoff_from;
-					delete existing.handoff_at;
-					delete existing.upstream_handoff_at;
-				}
-				delete existing.final_admission_phase_transition;
-			}
-			if (
-				existing.run_id === runId &&
-				existing.version === WORKFLOW_STATE_VERSION &&
-				existing.current_phase === nextPhase &&
-				(existing.active === true || getSkillManifest("ralplan").phaseLock.includes(nextPhase))
-			) {
-				return;
-			}
-			existing.run_id = runId;
-			if (typeof existing.skill !== "string") existing.skill = "ralplan";
-			// A successful persist means ralplan is actively writing this run's artifacts, so always
-			// re-assert active. Fallback-only init left active:false after a clear (#644, sibling of #638).
-			existing.active = true;
-			existing.current_phase = nextPhase;
-			existing = migrateWorkflowState(existing, "ralplan").state;
-			existing.updated_at = new Date().toISOString();
-			await writeWorkflowEnvelopeAtomic(statePath, existing, {
-				cwd,
-				lockHeld: true,
-				receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan persist-run-id", sessionId },
-				audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
-			});
-		},
-		{ cwd },
-	);
+async function persistActiveRunId(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	sha256: string,
+): Promise<string | undefined> {
+	const { sessionId, runId, stage } = resolved;
+	const statePath = ralplanStatePath(cwd, sessionId);
+	let existing = await readArtifactRunState(cwd, sessionId);
+	await assertWritableArtifactRun(cwd, resolved, existing);
+	await reserveRalplanRunDirectory(cwd, sessionId, runId, true);
+
+	// A new run_id is a fresh run, not a stray write on the prior run: never inherit a
+	// previous run's terminal/locked phase (which would start the new run already
+	// "complete"/"handoff" and disarm the Stop hook). PHASE_LOCK only guards same-run writes.
+	const isNewRun = existing.run_id !== runId;
+	const nextPhase = isNewRun ? stage : advanceCurrentPhase(existing.current_phase, stage);
+	if (isNewRun) {
+		// State writes shallow-merge, so clear both HUD verdict sources at the run boundary.
+		delete existing.verdict;
+		for (const key of Object.keys(existing)) {
+			if (key.startsWith("last_review_verdict")) delete existing[key];
+		}
+		delete existing.planning_stuck;
+		delete existing.auto_handoff;
+		// Initial run establishment retains the incoming handoff; only a replacement run severs it.
+		if (existing.run_id !== undefined) {
+			delete existing.handoff_from;
+			delete existing.handoff_at;
+			delete existing.upstream_handoff_at;
+		}
+		delete existing.final_admission_phase_transition;
+		delete existing.ralplan_clear_from_sha256;
+	}
+	if (
+		existing.run_id === runId &&
+		existing.version === WORKFLOW_STATE_VERSION &&
+		existing.current_phase === nextPhase
+	) {
+		const receipt = existing.receipt as { owner?: unknown } | undefined;
+		// Claim a provisional hook seed before publishing its first artifact. Normal
+		// same-phase native writes only restamp the projection, not the mode.
+		if (
+			existing.active === true &&
+			existing.session_id === sessionId &&
+			typeof existing.ralplan_generation === "string" &&
+			receipt?.owner !== "gjc-hook"
+		)
+			return existing.ralplan_generation;
+		if (existing.active !== true && getSkillManifest("ralplan").phaseLock.includes(nextPhase)) return undefined;
+	}
+	const generation = randomUUID();
+	await bindStagePredecessor(cwd, resolved, existing, generation, sha256);
+	existing.run_id = runId;
+	existing.session_id = sessionId;
+	if (typeof existing.skill !== "string") existing.skill = "ralplan";
+	// A successful persist means ralplan is actively writing this run's artifacts, so always
+	// re-assert active. Fallback-only init left active:false after a clear (#644, sibling of #638).
+	existing.active = true;
+	existing.current_phase = nextPhase;
+	existing = migrateWorkflowState(existing, "ralplan").state;
+	existing.updated_at = new Date().toISOString();
+	existing.ralplan_generation = generation;
+	await writeWorkflowEnvelopeAtomic(statePath, existing, {
+		cwd,
+		lockHeld: true,
+		receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan persist-run-id", sessionId },
+		audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
+	});
+	return generation;
 }
 
 /* ---------------------- persisted role-agent run-state --------------------- */
@@ -1331,40 +1473,35 @@ async function applyPersistedRoleStateUpdate(
 	expectedActiveRunId?: string,
 ): Promise<boolean> {
 	const statePath = ralplanStatePath(cwd, sessionId);
-	return await withWorkflowStateLock(
-		statePath,
-		async () => {
-			const existingRead = await readExistingStateForMutation(statePath);
-			if (existingRead.kind === "corrupt") {
-				throw new RalplanCommandError(
-					2,
-					`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to overwrite ${statePath}`,
-				);
-			}
-			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
-			if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
-			Object.assign(existing, persistedRoleStatePayload(update));
-			if (typeof existing.skill !== "string") existing.skill = "ralplan";
-			if (typeof existing.active !== "boolean") existing.active = true;
-			if (typeof existing.current_phase !== "string") existing.current_phase = "planner";
-			existing = migrateWorkflowState(existing, "ralplan").state;
-			existing.updated_at = new Date().toISOString();
-			await writeWorkflowEnvelopeAtomic(statePath, existing, {
-				cwd,
-				lockHeld: true,
-				receipt: {
-					cwd,
-					skill: "ralplan",
-					owner: "gjc-runtime",
-					command: `gjc ralplan ${update.role}-state`,
-					sessionId,
-				},
-				audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
-			});
-			return true;
+	const existingRead = await readExistingStateForMutation(statePath);
+	if (existingRead.kind === "corrupt") {
+		throw new RalplanCommandError(
+			2,
+			`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to overwrite ${statePath}`,
+		);
+	}
+	let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
+	if (ralplanClearSourceDigest(existing) !== undefined) return false;
+	if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
+	Object.assign(existing, persistedRoleStatePayload(update));
+	if (typeof existing.skill !== "string") existing.skill = "ralplan";
+	if (typeof existing.active !== "boolean") existing.active = true;
+	if (typeof existing.current_phase !== "string") existing.current_phase = "planner";
+	existing = migrateWorkflowState(existing, "ralplan").state;
+	existing.updated_at = new Date().toISOString();
+	await writeWorkflowEnvelopeAtomic(statePath, existing, {
+		cwd,
+		lockHeld: true,
+		receipt: {
+			cwd,
+			skill: "ralplan",
+			owner: "gjc-runtime",
+			command: `gjc ralplan ${update.role}-state`,
+			sessionId,
 		},
-		{ cwd },
-	);
+		audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
+	});
+	return true;
 }
 
 /** Merge a lane's self-reported verdict into the same-session ralplan run state, optionally only for its active run. */
@@ -1375,38 +1512,33 @@ async function applyLaneVerdictUpdate(
 	expectedActiveRunId?: string,
 ): Promise<boolean> {
 	const statePath = ralplanStatePath(cwd, sessionId);
-	return await withWorkflowStateLock(
-		statePath,
-		async () => {
-			const existingRead = await readExistingStateForMutation(statePath);
-			if (existingRead.kind === "corrupt") {
-				throw new RalplanCommandError(
-					2,
-					`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to overwrite ${statePath}`,
-				);
-			}
-			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
-			if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
-			Object.assign(existing, {
-				last_review_verdict: update.verdict,
-				last_review_verdict_lane: update.lane,
-				last_review_verdict_stage_n: update.stageN,
-			});
-			if (typeof existing.skill !== "string") existing.skill = "ralplan";
-			if (typeof existing.active !== "boolean") existing.active = true;
-			if (typeof existing.current_phase !== "string") existing.current_phase = "planner";
-			existing = migrateWorkflowState(existing, "ralplan").state;
-			existing.updated_at = new Date().toISOString();
-			await writeWorkflowEnvelopeAtomic(statePath, existing, {
-				cwd,
-				lockHeld: true,
-				receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan lane-verdict", sessionId },
-				audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
-			});
-			return true;
-		},
-		{ cwd },
-	);
+	const existingRead = await readExistingStateForMutation(statePath);
+	if (existingRead.kind === "corrupt") {
+		throw new RalplanCommandError(
+			2,
+			`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to overwrite ${statePath}`,
+		);
+	}
+	let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
+	if (ralplanClearSourceDigest(existing) !== undefined) return false;
+	if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
+	Object.assign(existing, {
+		last_review_verdict: update.verdict,
+		last_review_verdict_lane: update.lane,
+		last_review_verdict_stage_n: update.stageN,
+	});
+	if (typeof existing.skill !== "string") existing.skill = "ralplan";
+	if (typeof existing.active !== "boolean") existing.active = true;
+	if (typeof existing.current_phase !== "string") existing.current_phase = "planner";
+	existing = migrateWorkflowState(existing, "ralplan").state;
+	existing.updated_at = new Date().toISOString();
+	await writeWorkflowEnvelopeAtomic(statePath, existing, {
+		cwd,
+		lockHeld: true,
+		receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan lane-verdict", sessionId },
+		audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
+	});
+	return true;
 }
 function ralplanPlanningStuckIndexKey(entry: unknown): string | undefined {
 	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
@@ -1414,13 +1546,12 @@ function ralplanPlanningStuckIndexKey(entry: unknown): string | undefined {
 	return record.planning_stuck === true ? "planning_stuck" : undefined;
 }
 
-async function recordRalplanPlanningStuck(
-	cwd: string,
-	sessionId: string,
-	runId: string,
-	reason: string,
-): Promise<void> {
+async function recordRalplanPlanningStuck(cwd: string, resolved: ResolvedArtifactArgs, reason: string): Promise<void> {
+	const { sessionId, runId } = resolved;
 	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	const statePath = ralplanStatePath(cwd, sessionId);
+	let existing = await readArtifactRunState(cwd, sessionId);
+	await assertWritableArtifactRun(cwd, resolved, existing);
 	await appendRalplanIndexIdempotent(
 		path.join(runDir, "index.jsonl"),
 		{
@@ -1432,36 +1563,20 @@ async function recordRalplanPlanningStuck(
 		},
 		{
 			cwd,
-			audit: {
-				category: "ledger",
-				verb: "append",
-				owner: "gjc-runtime",
-				skill: "ralplan",
-				sessionId,
-			},
+			audit: { category: "ledger", verb: "append", owner: "gjc-runtime", skill: "ralplan", sessionId },
 			key: ralplanPlanningStuckIndexKey,
 		},
 	);
-	const statePath = ralplanStatePath(cwd, sessionId);
-	await withWorkflowStateLock(
-		statePath,
-		async () => {
-			const existingRead = await readExistingStateForMutation(statePath);
-			if (existingRead.kind === "corrupt") return;
-			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
-			if (existing.run_id !== runId) return;
-			existing.planning_stuck = { marker: PLANNING_STUCK_MARKER, reason };
-			existing = migrateWorkflowState(existing, "ralplan").state;
-			existing.updated_at = new Date().toISOString();
-			await writeWorkflowEnvelopeAtomic(statePath, existing, {
-				cwd,
-				lockHeld: true,
-				receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan planning-stuck", sessionId },
-				audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
-			});
-		},
-		{ cwd },
-	);
+	if (existing.run_id !== runId) return;
+	existing.planning_stuck = { marker: PLANNING_STUCK_MARKER, reason };
+	existing = migrateWorkflowState(existing, "ralplan").state;
+	existing.updated_at = new Date().toISOString();
+	await writeWorkflowEnvelopeAtomic(statePath, existing, {
+		cwd,
+		lockHeld: true,
+		receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan planning-stuck", sessionId },
+		audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
+	});
 }
 
 async function readRalplanFinalAdmission(
@@ -1509,168 +1624,154 @@ async function persistRalplanFinalAdmission(
 	publication: { id: string; sha256: string },
 ): Promise<void> {
 	const statePath = ralplanStatePath(cwd, sessionId);
-	await withWorkflowStateLock(
-		statePath,
-		async () => {
-			const existingRead = await readExistingStateForMutation(statePath);
-			if (existingRead.kind === "corrupt") {
-				throw new RalplanCommandError(
-					2,
-					`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to record final admission`,
-				);
-			}
-			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
-			if (existing.run_id !== runId) return;
-			const phase = typeof existing.current_phase === "string" ? existing.current_phase.trim() : "";
-			if (getSkillManifest("ralplan").phaseLock.includes(phase) && (phase !== "final" || existing.active === false))
-				return;
-			const pending =
-				existing.final_publication_pending &&
-				typeof existing.final_publication_pending === "object" &&
-				!Array.isArray(existing.final_publication_pending)
-					? (existing.final_publication_pending as Record<string, unknown>)
-					: undefined;
-			if (
-				pending?.publication_id !== publication.id ||
-				pending.final_sha256 !== publication.sha256 ||
-				pending.run_id !== runId
-			)
-				throw new RalplanCommandError(2, "final publication was superseded by a concurrent writer");
-			const index = await loadRalplanIndexForCap(cwd, sessionId, runId);
-			let lastFinalSha: string | undefined;
-			for (const line of index.rawText?.split(/\r?\n/) ?? []) {
-				if (!line.trim()) continue;
-				try {
-					const row = JSON.parse(line) as Record<string, unknown>;
-					if (row.stage === "final" && typeof row.sha256 === "string") lastFinalSha = row.sha256;
-				} catch {
-					throw new RalplanCommandError(2, "final publication index is malformed");
-				}
-			}
-			if (lastFinalSha !== publication.sha256)
-				throw new RalplanCommandError(2, "final publication index does not match the active writer");
-			const currentAdmission = parseRalplanFinalAdmission(existing.auto_handoff);
-			const receipt =
-				existing.receipt && typeof existing.receipt === "object" && !Array.isArray(existing.receipt)
-					? (existing.receipt as Record<string, unknown>)
-					: undefined;
-			const checksum =
-				receipt?.content_sha256 &&
-				typeof receipt.content_sha256 === "object" &&
-				!Array.isArray(receipt.content_sha256)
-					? (receipt.content_sha256 as Record<string, unknown>)
-					: undefined;
-			if (
-				currentAdmission &&
-				existing.final_publication_pending === undefined &&
-				JSON.stringify(currentAdmission) === JSON.stringify(admission) &&
-				receipt?.skill === "ralplan" &&
-				receipt.owner === "gjc-runtime" &&
-				receipt.command === "gjc ralplan final-admission" &&
-				checksum?.algorithm === "sha256" &&
-				typeof checksum.value === "string" &&
-				/^[0-9a-f]{64}$/.test(checksum.value) &&
-				(await isSamePathIdentity(checksum.covered_path, statePath)) &&
-				typeof checksum.computed_at === "string" &&
-				checksum.computed_at.trim() !== "" &&
-				!(await detectWorkflowEnvelopeIntegrityMismatch(statePath))
-			) {
-				return;
-			}
-			existing.auto_handoff = admission;
-			delete existing.final_publication_pending;
-			existing = migrateWorkflowState(existing, "ralplan").state;
-			existing.updated_at = new Date().toISOString();
-			await writeWorkflowEnvelopeAtomic(statePath, existing, {
-				cwd,
-				lockHeld: true,
-				receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan final-admission", sessionId },
-				audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
-			});
-		},
-		{ cwd },
-	);
+	const existingRead = await readExistingStateForMutation(statePath);
+	if (existingRead.kind === "corrupt") {
+		throw new RalplanCommandError(
+			2,
+			`existing ralplan state is corrupt or tampered (${existingRead.error}); refusing to record final admission`,
+		);
+	}
+	let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
+	if (existing.run_id !== runId) return;
+	const phase = typeof existing.current_phase === "string" ? existing.current_phase.trim() : "";
+	if (getSkillManifest("ralplan").phaseLock.includes(phase) && (phase !== "final" || existing.active === false))
+		return;
+	const pending =
+		existing.final_publication_pending &&
+		typeof existing.final_publication_pending === "object" &&
+		!Array.isArray(existing.final_publication_pending)
+			? (existing.final_publication_pending as Record<string, unknown>)
+			: undefined;
+	if (
+		pending?.publication_id !== publication.id ||
+		pending.final_sha256 !== publication.sha256 ||
+		pending.run_id !== runId
+	)
+		throw new RalplanCommandError(2, "final publication was superseded by a concurrent writer");
+	const index = await loadRalplanIndexForCap(cwd, sessionId, runId);
+	let lastFinalSha: string | undefined;
+	for (const line of index.rawText?.split(/\r?\n/) ?? []) {
+		if (!line.trim()) continue;
+		try {
+			const row = JSON.parse(line) as Record<string, unknown>;
+			if (row.stage === "final" && typeof row.sha256 === "string") lastFinalSha = row.sha256;
+		} catch {
+			throw new RalplanCommandError(2, "final publication index is malformed");
+		}
+	}
+	if (lastFinalSha !== publication.sha256)
+		throw new RalplanCommandError(2, "final publication index does not match the active writer");
+	existing.auto_handoff = admission;
+	delete existing.final_publication_pending;
+	existing = migrateWorkflowState(existing, "ralplan").state;
+	existing.updated_at = new Date().toISOString();
+	await writeWorkflowEnvelopeAtomic(statePath, existing, {
+		cwd,
+		lockHeld: true,
+		receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan final-admission", sessionId },
+		audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
+	});
 }
 
 async function markRalplanFinalPublicationPending(
 	cwd: string,
-	sessionId: string,
-	runId: string,
+	resolved: ResolvedArtifactArgs,
 	publication: { id: string; sha256: string },
-	recovery = false,
-): Promise<boolean> {
+	recoveryAdmission?: RalplanAutoHandoffResolution,
+): Promise<boolean | "already-admitted"> {
+	const { sessionId, runId } = resolved;
 	const statePath = ralplanStatePath(cwd, sessionId);
-	return await withWorkflowStateLock(
-		statePath,
-		async () => {
-			const existingRead = await readExistingStateForMutation(statePath);
-			if (existingRead.kind === "corrupt")
-				throw new RalplanCommandError(2, `existing ralplan state is corrupt or tampered (${existingRead.error})`);
-			let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
-			const phase = typeof existing.current_phase === "string" ? existing.current_phase.trim() : "";
-			// Active final is publication/approval, not a terminal lifecycle despite its stage phase lock.
-			const phaseLocked =
-				getSkillManifest("ralplan").phaseLock.includes(phase) && (phase !== "final" || existing.active === false);
-			if (recovery) {
-				// A receipt lookup may repair its current projection, never select a historical run.
-				if (phaseLocked || (existingRead.kind === "valid" && existing.run_id !== runId)) return false;
-				const pending = existing.final_publication_pending;
-				if (
-					pending !== undefined &&
-					(!pending ||
-						typeof pending !== "object" ||
-						Array.isArray(pending) ||
-						(pending as Record<string, unknown>).run_id !== runId ||
-						(pending as Record<string, unknown>).final_sha256 !== publication.sha256)
-				)
-					return false;
-				const index = await loadRalplanIndexForCap(cwd, sessionId, runId);
-				let lastFinalSha: unknown;
-				for (const line of index.rawText?.split(/\r?\n/) ?? []) {
-					if (!line.trim()) continue;
-					const row = JSON.parse(line) as Record<string, unknown>;
-					if (row.stage === "final") lastFinalSha = row.sha256;
-				}
-				if (lastFinalSha !== publication.sha256) return false;
-			} else if (existing.run_id === runId && phaseLocked) {
-				throw new RalplanCommandError(2, "cannot publish a new final after the Ralplan run reached a locked phase");
-			}
-			if (existing.run_id !== runId) {
-				delete existing.planning_stuck;
-				delete existing.auto_handoff;
-				// A first final may establish the run directly after a planning handoff.
-				if (existing.run_id !== undefined) {
-					delete existing.handoff_from;
-					delete existing.handoff_at;
-					delete existing.upstream_handoff_at;
-				}
-				delete existing.final_admission_phase_transition;
-			}
-			existing.skill = "ralplan";
-			existing.version = WORKFLOW_STATE_VERSION;
-			existing.session_id = sessionId;
-			existing.run_id = runId;
-			existing.active = true;
-			existing.current_phase = "final";
-			const startedAt = new Date().toISOString();
-			existing.updated_at = startedAt;
-			existing.final_publication_pending = {
-				run_id: runId,
-				publication_id: publication.id,
-				final_sha256: publication.sha256,
-				started_at: startedAt,
-			};
-			existing = migrateWorkflowState(existing, "ralplan").state;
-			await writeWorkflowEnvelopeAtomic(statePath, existing, {
-				cwd,
-				lockHeld: true,
-				receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan final-pending", sessionId },
-				audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
-			});
-			return true;
-		},
-		{ cwd },
-	);
+	const existingRead = await readExistingStateForMutation(statePath);
+	if (existingRead.kind === "corrupt")
+		throw new RalplanCommandError(2, `existing ralplan state is corrupt or tampered (${existingRead.error})`);
+	let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
+	const phase = typeof existing.current_phase === "string" ? existing.current_phase.trim() : "";
+	// Active final is publication/approval, not a terminal lifecycle despite its stage phase lock.
+	const phaseLocked =
+		getSkillManifest("ralplan").phaseLock.includes(phase) && (phase !== "final" || existing.active === false);
+	if (recoveryAdmission) {
+		// An authenticated ledger can restore admission for the current final, not
+		// reopen a later activation of the same run or replace a retirement record.
+		if (!canRepairArtifactRetry(existing, resolved)) return false;
+		if (phaseLocked || (existingRead.kind === "valid" && existing.run_id !== runId)) return false;
+		const pending = existing.final_publication_pending as Record<string, unknown> | undefined;
+		if (
+			pending !== undefined &&
+			(!pending ||
+				typeof pending !== "object" ||
+				Array.isArray(pending) ||
+				pending.run_id !== runId ||
+				pending.final_sha256 !== publication.sha256 ||
+				(pending.stage_n !== undefined && pending.stage_n !== resolved.stageN))
+		)
+			return false;
+		const index = await loadRalplanIndexForCap(cwd, sessionId, runId);
+		let lastFinal: Record<string, unknown> | undefined;
+		for (const line of index.rawText?.split(/\r?\n/) ?? []) {
+			if (!line.trim()) continue;
+			const row = JSON.parse(line) as Record<string, unknown>;
+			if (row.stage === "final") lastFinal = row;
+		}
+		if (lastFinal?.sha256 !== publication.sha256 || lastFinal.stage_n !== resolved.stageN) return false;
+		const receipt = existing.receipt as
+			| { owner?: unknown; command?: unknown; content_sha256?: { covered_path?: unknown } }
+			| undefined;
+		if (
+			pending === undefined &&
+			receipt?.owner === "gjc-runtime" &&
+			receipt.command === "gjc ralplan final-admission" &&
+			JSON.stringify(parseRalplanFinalAdmission(existing.auto_handoff)) === JSON.stringify(recoveryAdmission) &&
+			workflowEnvelopeChecksumStatus(existing) === "match" &&
+			(await isSamePathIdentity(receipt.content_sha256?.covered_path, statePath))
+		) {
+			return "already-admitted";
+		}
+	} else {
+		await assertWritableArtifactRun(cwd, resolved, existing);
+		if (existing.run_id === runId && phaseLocked) {
+			throw new RalplanCommandError(2, "cannot publish a new final after the Ralplan run reached a locked phase");
+		}
+		await reserveRalplanRunDirectory(cwd, sessionId, runId, true);
+		await bindStagePredecessor(cwd, resolved, existing, publication.id, publication.sha256);
+	}
+	if (existing.run_id !== runId) {
+		delete existing.planning_stuck;
+		delete existing.auto_handoff;
+		// A first final may establish the run directly after a planning handoff.
+		if (existing.run_id !== undefined) {
+			delete existing.handoff_from;
+			delete existing.handoff_at;
+			delete existing.upstream_handoff_at;
+		}
+		delete existing.final_admission_phase_transition;
+		delete existing.ralplan_clear_from_sha256;
+	}
+	existing.skill = "ralplan";
+	existing.version = WORKFLOW_STATE_VERSION;
+	existing.session_id = sessionId;
+	existing.run_id = runId;
+	existing.active = true;
+	existing.current_phase = "final";
+	if (!recoveryAdmission || typeof existing.ralplan_generation !== "string") {
+		existing.ralplan_generation = publication.id;
+	}
+	const startedAt = new Date().toISOString();
+	existing.updated_at = startedAt;
+	existing.final_publication_pending = {
+		run_id: runId,
+		stage_n: resolved.stageN,
+		publication_id: publication.id,
+		final_sha256: publication.sha256,
+		started_at: startedAt,
+	};
+	existing = migrateWorkflowState(existing, "ralplan").state;
+	await writeWorkflowEnvelopeAtomic(statePath, existing, {
+		cwd,
+		lockHeld: true,
+		receipt: { cwd, skill: "ralplan", owner: "gjc-runtime", command: "gjc ralplan final-pending", sessionId },
+		audit: { category: "state", verb: "write", owner: "gjc-runtime", skill: "ralplan", sessionId },
+	});
+	return true;
 }
 
 async function findExistingRalplanRunOwners(cwd: string, runId: string): Promise<string[]> {
@@ -1740,7 +1841,7 @@ async function resolveArtifactArgs(
 	args: readonly string[],
 	cwd: string,
 	artifactBaseCwd: string = cwd,
-	options: { confineArtifactRoot?: string } = {},
+	options: { confineArtifactRoot?: string; beforeStateLock?: (sessionId: string) => Promise<void> } = {},
 ): Promise<ResolvedArtifactArgs> {
 	const stage = flagValue(args, "--stage");
 	if (!stage) throw new RalplanCommandError(2, "--stage is required for ralplan --write");
@@ -1766,14 +1867,32 @@ async function resolveArtifactArgs(
 
 	const sessionId = await resolveArtifactSessionId(args, cwd, explicitRunId);
 	assertSafePathComponent(sessionId, "session-id");
-	const sessionIdRaw = sessionId;
-
-	// Precedence for run_id:
-	//   1. explicit --run-id flag
-	//   2. existing run_id field in the resolved owner session's ralplan state
-	//   3. resolved owner session id
-	//   4. freshly generated default run id
-	const runId = explicitRunId || (await readActiveRunId(cwd, sessionId)) || sessionIdRaw || defaultRunId();
+	if (options.beforeStateLock) await options.beforeStateLock(sessionId);
+	const { selection, runId } = await withWorkflowStateLock(
+		ralplanStatePath(cwd, sessionId),
+		async () => {
+			const selection = artifactRunSelection(await readArtifactRunState(cwd, sessionId));
+			if (!explicitRunId && selection.clearFrom !== undefined) {
+				throw new RalplanCommandError(
+					2,
+					"cannot write an implicit artifact for a retired Ralplan run; start a new task",
+				);
+			}
+			let runId = explicitRunId || selection.runId || sessionId;
+			if (!explicitRunId && !selection.runId && selection.generation !== undefined) {
+				// Keep the default name for a fresh workspace, but never use it
+				// to adopt artifacts belonging to an earlier generation.
+				try {
+					await fs.lstat(path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId));
+					runId = randomUUID();
+				} catch (error) {
+					if (getErrorCode(error) !== "ENOENT") throw error;
+				}
+			}
+			return { selection, runId };
+		},
+		{ cwd },
+	);
 	assertSafePathComponent(runId, "run-id");
 
 	const artifact =
@@ -1785,7 +1904,15 @@ async function resolveArtifactArgs(
 	if (artifact === "") {
 		throw new RalplanCommandError(2, "artifact content is empty");
 	}
-	return { stage: stage as RalplanStage, stageN, runId, artifact, sessionId, json: hasFlag(args, "--json") };
+	return {
+		stage: stage as RalplanStage,
+		stageN,
+		runId,
+		selection,
+		artifact,
+		sessionId,
+		json: hasFlag(args, "--json"),
+	};
 }
 
 interface PersistedArtifact {
@@ -2069,6 +2196,21 @@ async function findOnDiskStageArtifact(
 	}
 }
 
+async function readVerifiedFinalArtifact(
+	stageN: number,
+	stageArtifact: Pick<OnDiskStageArtifact, "path" | "sha256">,
+): Promise<Buffer> {
+	const stageContent = await fs.readFile(stageArtifact.path);
+	const stageSha256 = createHash("sha256").update(stageContent).digest("hex");
+	if (stageSha256 !== stageArtifact.sha256) {
+		throw new RalplanCommandError(
+			2,
+			`refusing to deduplicate ralplan final stage ${stageN}: stage artifact sha256 mismatch at ${stageArtifact.path} (ledger sha256=${stageArtifact.sha256}, artifact sha256=${stageSha256}).`,
+		);
+	}
+	return stageContent;
+}
+
 /** Ensure a deduplicated final stage still has its byte-identical pending-approval copy. */
 async function ensureFinalPendingApproval(
 	cwd: string,
@@ -2081,14 +2223,8 @@ async function ensureFinalPendingApproval(
 		resolved.runId,
 		"pending-approval.md",
 	);
-	const stageContent = await fs.readFile(stageArtifact.path);
-	const stageSha256 = createHash("sha256").update(stageContent).digest("hex");
-	if (stageSha256 !== stageArtifact.sha256) {
-		throw new RalplanCommandError(
-			2,
-			`refusing to deduplicate ralplan final stage ${resolved.stageN}: stage artifact sha256 mismatch at ${stageArtifact.path} (ledger sha256=${stageArtifact.sha256}, artifact sha256=${stageSha256}).`,
-		);
-	}
+	const stageContent = await readVerifiedFinalArtifact(resolved.stageN, stageArtifact);
+	const stageSha256 = stageArtifact.sha256;
 
 	let pendingContent: Buffer;
 	try {
@@ -2205,6 +2341,9 @@ async function readRalplanLastReviewVerdict(cwd: string, sessionId: string): Pro
 async function syncRalplanHud(options: {
 	cwd: string;
 	sessionId: string;
+	generation?: string;
+	modeLockHeld?: true;
+	repairProjection?: SyncSkillActiveStateOptions["repairProjection"];
 	stage: string;
 	pendingApproval: boolean;
 	iteration?: number;
@@ -2212,19 +2351,84 @@ async function syncRalplanHud(options: {
 	reviewPassBudget?: number;
 	latestSummary?: string;
 }): Promise<void> {
+	if (!options.generation) return;
 	try {
+		// Builds may run outside the mode-state lock. The publisher checks the generation
+		// supplied by the writer under that lock, not whichever run happens to be active now.
 		await syncSkillActiveState({
 			cwd: options.cwd,
 			skill: "ralplan",
-			active: !options.pendingApproval || options.stage === "final",
+			active: true,
 			phase: options.stage,
 			sessionId: options.sessionId,
 			source: "gjc-ralplan-native",
 			hud: await buildRalplanHud(options),
+			ralplanGeneration: options.generation,
+			ralplanModeLockHeld: options.modeLockHeld,
+			repairProjection: options.repairProjection,
 		});
 	} catch {
 		// HUD sync is best-effort and must not change command semantics.
 	}
+}
+
+async function repairRalplanFinalReplay(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	mode: Record<string, unknown>,
+	sha256: string,
+	admission: RalplanAutoHandoffResolution,
+): Promise<void> {
+	const publication = { id: randomUUID(), sha256 };
+	const { sessionId, runId } = resolved;
+	const marked = await markRalplanFinalPublicationPending(cwd, resolved, publication, admission);
+	if (!marked) return;
+	if (marked === true) await persistRalplanFinalAdmission(cwd, sessionId, runId, admission, publication);
+	await repairStageProjection(cwd, resolved, mode, sha256);
+}
+
+async function repairStageProjection(
+	cwd: string,
+	resolved: ResolvedArtifactArgs,
+	mode: Record<string, unknown>,
+	sha256: string,
+): Promise<void> {
+	const { sessionId, stageN, runId, stage } = resolved;
+	// Validate the mode as read before recovery rewrites its admission receipt.
+	const generation = mode.ralplan_generation;
+	const proof = mode.stage_projection_from as Record<string, unknown> | undefined;
+	if (
+		mode.active !== true ||
+		mode.run_id !== runId ||
+		mode.current_phase !== stage ||
+		mode.session_id !== sessionId ||
+		typeof generation !== "string" ||
+		proof?.generation !== generation ||
+		proof.stage !== stage ||
+		proof.stage_n !== stageN ||
+		proof.artifact_sha256 !== sha256 ||
+		typeof proof.entry_sha256 !== "string" ||
+		workflowEnvelopeChecksumStatus(mode) !== "match"
+	) {
+		return;
+	}
+
+	await syncRalplanHud({
+		cwd,
+		sessionId,
+		generation,
+		modeLockHeld: true,
+		stage,
+		runId,
+		pendingApproval: stage === "final",
+		iteration: stageN,
+		latestSummary: `persisted ${stage} stage ${stageN}`,
+		repairProjection: {
+			// Absence could mean that a successor already removed the entry.
+			allowMissing: false,
+			predecessorSha256: proof.entry_sha256,
+		},
+	});
 }
 
 async function buildRalplanHud(options: {
@@ -2422,7 +2626,6 @@ async function handleArtifactWrite(
 	args: readonly string[],
 	cwd: string,
 	agentDir?: string,
-	finalPublicationLockHeld = false,
 ): Promise<RalplanCommandResult> {
 	// #4693: explicit --worktree-root binds every persistence root to the selected
 	// canonical worktree; the invocation cwd survives only for --artifact input
@@ -2432,18 +2635,36 @@ async function handleArtifactWrite(
 	if (target.explicit) await assertExplicitTargetGjcNotSymlinked(persistCwd);
 	const resolved = await resolveArtifactArgs(args, persistCwd, cwd, {
 		confineArtifactRoot: target.explicit ? cwd : undefined,
+		beforeStateLock: async sessionId => {
+			if (target.explicit) {
+				await enforceRalplanRepositoryBinding(persistCwd, sessionId, { exactWorktreeRoot: true });
+			}
+		},
 	});
-	if (resolved.stage === "final" && !finalPublicationLockHeld) {
-		const publicationLockPath = path.join(
-			sessionPlansDir(persistCwd, resolved.sessionId),
-			"ralplan",
-			resolved.runId,
-			"final-publication",
-		);
-		return await withWorkflowStateLock(publicationLockPath, () => handleArtifactWrite(args, cwd, agentDir, true), {
-			cwd: persistCwd,
-		});
+	// The state lock creates its parent `.gjc` tree, so explicit-target ownership
+	// must fail closed before the lock is acquired; otherwise a linked worktree
+	// receives an empty fragmented `.gjc` even though the write is rejected.
+	// The in-lock enforcement below still re-checks binding authority.
+	if (target.explicit) {
+		await enforceRalplanRepositoryBinding(persistCwd, resolved.sessionId, { exactWorktreeRoot: true });
 	}
+	return withWorkflowStateLock(
+		ralplanStatePath(persistCwd, resolved.sessionId),
+		() => writeResolvedArtifact(args, cwd, target, resolved, agentDir),
+		{ cwd: persistCwd },
+	);
+}
+
+/** Keep mode ownership through stage, index, pending approval, and projection publication. */
+async function writeResolvedArtifact(
+	args: readonly string[],
+	cwd: string,
+	target: RalplanTargetRoot,
+	resolved: ResolvedArtifactArgs,
+	agentDir?: string,
+): Promise<RalplanCommandResult> {
+	const persistCwd = target.root;
+	const mode = await readArtifactRunState(persistCwd, resolved.sessionId);
 	const persistedRoleState = parsePersistedRoleStateArgs(args, resolved.stage);
 	const laneVerdict = parseLaneVerdictArgs(args, resolved.stage, resolved.stageN);
 	// Fail closed before stage persistence / path writes when cwd drifted to a sibling repo.
@@ -2496,6 +2717,10 @@ async function handleArtifactWrite(
 			);
 		}
 		if (resolved.stage === "final") {
+			if (!canRepairArtifactRetry(mode, resolved)) {
+				await readVerifiedFinalArtifact(resolved.stageN, existingArtifact);
+				return buildDeduplicatedResult(resolved, existingArtifact, sha256, persistCwd, repositoryBinding);
+			}
 			await ensureFinalPendingApproval(persistCwd, resolved, existingArtifact);
 			await appendRalplanIndexIdempotent(
 				path.join(sessionPlansDir(persistCwd, resolved.sessionId), "ralplan", resolved.runId, "index.jsonl"),
@@ -2524,25 +2749,16 @@ async function handleArtifactWrite(
 			// crash in the gap, before returning the deduplicated receipt.
 			if (existingArtifact.autoHandoff) {
 				const planningStuck = await readRalplanPlanningStuck(persistCwd, resolved.sessionId, resolved.runId);
-				const publication = { id: randomUUID(), sha256: existingArtifact.sha256 };
-				if (
-					await markRalplanFinalPublicationPending(
-						persistCwd,
-						resolved.sessionId,
-						resolved.runId,
-						publication,
-						true,
-					)
-				) {
-					await persistRalplanFinalAdmission(
-						persistCwd,
-						resolved.sessionId,
-						resolved.runId,
-						applyRalplanPlanningStuckOverride(existingArtifact.autoHandoff, planningStuck),
-						publication,
-					);
-				}
+				await repairRalplanFinalReplay(
+					persistCwd,
+					resolved,
+					mode,
+					sha256,
+					applyRalplanPlanningStuckOverride(existingArtifact.autoHandoff, planningStuck),
+				);
 			}
+		} else if (canRepairArtifactRetry(mode, resolved)) {
+			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
 		return await buildDeduplicatedResult(resolved, existingArtifact, sha256, persistCwd, repositoryBinding);
 	}
@@ -2558,6 +2774,16 @@ async function handleArtifactWrite(
 				`refusing to overwrite ralplan ${resolved.stage} stage ${resolved.stageN} at ${onDiskArtifact.path}: an artifact with different content already exists (existing sha256=${onDiskArtifact.sha256}, new sha256=${sha256}). Use a new --stage_n to record another pass.`,
 			);
 		}
+		if (!canRepairArtifactRetry(mode, resolved)) {
+			const createdAt = (await fs.stat(onDiskArtifact.path)).mtime.toISOString();
+			return buildDeduplicatedResult(
+				resolved,
+				{ ...onDiskArtifact, createdAt },
+				sha256,
+				persistCwd,
+				repositoryBinding,
+			);
+		}
 		if (resolved.stage === "final") await ensureFinalPendingApproval(persistCwd, resolved, onDiskArtifact);
 		const repairedArtifact = await repairMissingStageArtifactLedger(
 			persistCwd,
@@ -2566,24 +2792,9 @@ async function handleArtifactWrite(
 			resolved.stage === "final" ? unavailableRalplanFinalAdmission() : undefined,
 		);
 		if (resolved.stage === "final") {
-			const recoveryPublication = { id: randomUUID(), sha256 };
-			if (
-				await markRalplanFinalPublicationPending(
-					persistCwd,
-					resolved.sessionId,
-					resolved.runId,
-					recoveryPublication,
-					true,
-				)
-			) {
-				await persistRalplanFinalAdmission(
-					persistCwd,
-					resolved.sessionId,
-					resolved.runId,
-					unavailableRalplanFinalAdmission(),
-					recoveryPublication,
-				);
-			}
+			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, unavailableRalplanFinalAdmission());
+		} else {
+			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
 		let appliedPersistedRoleState: PersistedRoleStateUpdate | undefined;
 		if (
@@ -2613,10 +2824,7 @@ async function handleArtifactWrite(
 	// On-disk opener artifacts floor the count so a wiped/truncated/malformed index.jsonl cannot
 	// under-count and fail open after prior planner/revision writes.
 	//
-	// Gate evaluation, artifact write, and ledger append are sequential within one
-	// `gjc ralplan --write` invocation. This is NOT exclusive across processes: no
-	// run-scoped lock or CAS admission exists, intentionally matching #3165's
-	// check-then-persist exposure.
+	// The mode lock keeps retirement from splitting gate evaluation and publication.
 	const [onDiskOpeners, onDiskLaneArtifacts, iterationLimit, laneLimit] = await Promise.all([
 		countRalplanOnDiskOpeners(persistCwd, resolved.sessionId, resolved.runId),
 		countRalplanOnDiskLaneArtifacts(persistCwd, resolved.sessionId, resolved.runId),
@@ -2630,7 +2838,7 @@ async function handleArtifactWrite(
 		iterationFloor: onDiskOpeners,
 	});
 	if (!capDecision.allowed) {
-		await recordRalplanPlanningStuck(persistCwd, resolved.sessionId, resolved.runId, capDecision.reason);
+		await recordRalplanPlanningStuck(persistCwd, resolved, capDecision.reason);
 		return buildPlanningStuckResult({
 			json: resolved.json,
 			stage: resolved.stage,
@@ -2647,7 +2855,7 @@ async function handleArtifactWrite(
 		onDiskLaneCounts: onDiskLaneArtifacts,
 	});
 	if (!laneBudgetDecision.allowed) {
-		await recordRalplanPlanningStuck(persistCwd, resolved.sessionId, resolved.runId, laneBudgetDecision.reason);
+		await recordRalplanPlanningStuck(persistCwd, resolved, laneBudgetDecision.reason);
 		return buildLaneBudgetStuckResult({
 			json: resolved.json,
 			stage: resolved.stage,
@@ -2669,16 +2877,16 @@ async function handleArtifactWrite(
 			planningStuck: await readRalplanPlanningStuck(persistCwd, resolved.sessionId, resolved.runId),
 		});
 		finalPublication = { id: randomUUID(), sha256 };
-		await markRalplanFinalPublicationPending(persistCwd, resolved.sessionId, resolved.runId, finalPublication);
+		await markRalplanFinalPublicationPending(persistCwd, resolved, finalPublication);
 	}
 	// Keep run-state `current_phase` coherent with the stage being persisted.
-	await persistActiveRunId(persistCwd, resolved.sessionId, resolved.runId, resolved.stage);
+	const generation = finalPublication?.id ?? (await persistActiveRunId(persistCwd, resolved, sha256));
 	const persisted = await persistArtifact(resolved, persistCwd, content, sha256, autoHandoff);
 	if (persistedRoleState) {
-		await applyPersistedRoleStateUpdate(persistCwd, resolved.sessionId, persistedRoleState);
+		await applyPersistedRoleStateUpdate(persistCwd, resolved.sessionId, persistedRoleState, resolved.runId);
 	}
 	if (laneVerdict) {
-		await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict);
+		await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId);
 	}
 	if (autoHandoff) {
 		await persistRalplanFinalAdmission(
@@ -2696,6 +2904,8 @@ async function handleArtifactWrite(
 	await syncRalplanHud({
 		cwd: persistCwd,
 		sessionId: resolved.sessionId,
+		generation,
+		modeLockHeld: true,
 		stage: persisted.stage,
 		runId: persisted.runId,
 		pendingApproval: persisted.stage === "final",
@@ -2862,7 +3072,7 @@ async function seedRalplanState(
 	cwd: string,
 	resolved: ConsensusHandoffArgs,
 	explicitTarget = false,
-): Promise<{ statePath: string; runId: string; repositoryBinding: RepositoryBinding }> {
+): Promise<{ statePath: string; runId: string; generation: string; repositoryBinding: RepositoryBinding }> {
 	const statePath = ralplanStatePath(cwd, resolved.sessionId);
 	return withWorkflowStateLock(
 		statePath,
@@ -2877,7 +3087,21 @@ async function seedRalplanState(
 				existingStateRead.kind === "valid" && typeof existingStateRead.value.run_id === "string"
 					? existingStateRead.value.run_id.trim() || undefined
 					: undefined;
-			const runId = existingRunId ?? resolved.sessionId ?? defaultRunId();
+			const generation = randomUUID();
+			let runId = existingRunId ?? resolved.sessionId;
+			if (existingStateRead.kind === "valid" && existingStateRead.value.active === false) {
+				// An inactive envelope still names its historical artifacts. Do not resume that run.
+				runId = generation;
+			} else if (!existingRunId) {
+				// No authoritative run identity: only use the default name if nothing has claimed it before.
+				const runDir = path.join(sessionPlansDir(cwd, resolved.sessionId), "ralplan", resolved.sessionId);
+				try {
+					await fs.lstat(runDir);
+					runId = generation;
+				} catch (error) {
+					if (getErrorCode(error) !== "ENOENT") throw error;
+				}
+			}
 			assertSafePathComponent(runId, "run-id");
 			const now = new Date().toISOString();
 			const repositoryBinding = existingRunId
@@ -2892,6 +3116,7 @@ async function seedRalplanState(
 				interactive: resolved.interactive,
 				task: resolved.task,
 				run_id: runId,
+				ralplan_generation: generation,
 				updated_at: now,
 				repository_binding: repositoryBinding,
 			};
@@ -2903,6 +3128,7 @@ async function seedRalplanState(
 			if (resolved.architectKind) payload.architect_kind = resolved.architectKind;
 			if (resolved.criticKind) payload.critic_kind = resolved.criticKind;
 			if (resolved.sessionId) payload.session_id = resolved.sessionId;
+			await reserveRalplanRunDirectory(cwd, resolved.sessionId, runId, runId === existingRunId);
 			await writeWorkflowEnvelopeAtomic(statePath, payload, {
 				cwd,
 				lockHeld: true,
@@ -2922,7 +3148,7 @@ async function seedRalplanState(
 				},
 			});
 			await writeSessionActivityMarker(cwd, resolved.sessionId, { writer: "ralplan-runtime", path: statePath });
-			return { statePath, runId, repositoryBinding };
+			return { statePath, runId, generation, repositoryBinding };
 		},
 		{ cwd },
 	);
@@ -2937,11 +3163,16 @@ async function handleConsensusHandoff(args: readonly string[], cwd: string): Pro
 	if (!resolved.task) {
 		throw new RalplanCommandError(2, 'gjc ralplan requires a task description, e.g. `gjc ralplan "<task>"`.');
 	}
-	const { statePath, runId, repositoryBinding } = await seedRalplanState(target.root, resolved, target.explicit);
+	const { statePath, runId, generation, repositoryBinding } = await seedRalplanState(
+		target.root,
+		resolved,
+		target.explicit,
+	);
 	const mode = resolved.deliberate ? "deliberate" : "short";
 	await syncRalplanHud({
 		cwd: target.root,
 		sessionId: resolved.sessionId,
+		generation,
 		stage: "planner",
 		runId,
 		pendingApproval: false,

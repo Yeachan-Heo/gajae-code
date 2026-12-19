@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { Model } from "@gajae-code/ai";
+import { ContextClearDeliveryError } from "@gajae-code/coding-agent";
 import { generateTierChains } from "@gajae-code/coding-agent/config/autorouting-generator";
 import { CURATED_TIER_MAP } from "@gajae-code/coding-agent/config/autorouting-tier-map";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -83,6 +84,22 @@ function createClearTuiRuntime() {
 		setText,
 	};
 }
+
+describe("removed /sessions slash command", () => {
+	it("is neither registered nor advertised by builtin command catalogs", () => {
+		expect(lookupBuiltinSlashCommand("sessions")).toBeUndefined();
+		for (const commands of [
+			BUILTIN_SLASH_COMMANDS_INTERNAL,
+			BUILTIN_SLASH_COMMAND_DEFS,
+			BUILTIN_SLASH_COMMANDS,
+			ACP_BUILTIN_SLASH_COMMANDS,
+			getBuiltinSlashCommandsForSession(false),
+			getBuiltinSlashCommandsForSession(true),
+		]) {
+			expect(commands.map(command => command.name)).not.toContain("sessions");
+		}
+	});
+});
 
 describe("isSessionResetSlashCommand", () => {
 	it("matches the reset built-ins and their aliases as the dispatcher parses them", () => {
@@ -508,6 +525,41 @@ describe("builtin /changelog slash command", () => {
 });
 
 describe("builtin /clear slash command", () => {
+	it("reports a preserved session before a count-only delivery warning in text mode", async () => {
+		const detail = "private IRC exchange body and storage path /private/session.jsonl";
+		const clearContext = vi.fn(async () => {
+			throw new ContextClearDeliveryError([new Error(detail)], `Could not save 1 IRC exchange. ${detail}`);
+		});
+		const output = vi.fn();
+		const runtime = {
+			session: { sessionId: "preserved-session-id", clearContext },
+			output,
+		} as unknown as AcpBuiltinCommandRuntime;
+
+		expect(await executeAcpBuiltinSlashCommand("/clear", runtime)).toEqual({ consumed: true });
+		expect(clearContext).toHaveBeenCalledTimes(1);
+		expect(output.mock.calls).toEqual([
+			["Context cleared. Session preserved: preserved-session-id"],
+			["Warning: Could not save 1 IRC exchange."],
+		]);
+	});
+
+	it("propagates unrelated clear failures without claiming success in text mode", async () => {
+		const failure = new Error("context clear failed before committing");
+		const clearContext = vi.fn(async () => {
+			throw failure;
+		});
+		const output = vi.fn();
+		const runtime = {
+			session: { sessionId: "preserved-session-id", clearContext },
+			output,
+		} as unknown as AcpBuiltinCommandRuntime;
+
+		await expect(executeAcpBuiltinSlashCommand("/clear", runtime)).rejects.toBe(failure);
+		expect(clearContext).toHaveBeenCalledTimes(1);
+		expect(output).not.toHaveBeenCalled();
+	});
+
 	it("dispatches to context clear without starting the /new flow", async () => {
 		const { runtime, handleContextClearCommand, setText } = createClearTuiRuntime();
 

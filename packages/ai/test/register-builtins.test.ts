@@ -277,7 +277,7 @@ describe("resolveLazyStreamFirstEventFallbackMs", () => {
 	it("prefers a configured wrapper fallback over the provider default", () => {
 		expect(resolveLazyStreamFirstEventFallbackMs("alibaba-token-plan", 42_000)).toBe(42_000);
 		expect(resolveLazyStreamFirstEventFallbackMs("kimi-code", 42_000)).toBe(42_000);
-		expect(resolveLazyStreamFirstEventFallbackMs("google-gemini-cli", 300_000)).toBe(300_000);
+		expect(resolveLazyStreamFirstEventFallbackMs("kiro", 300_000)).toBe(300_000);
 	});
 });
 

@@ -1,0 +1,2 @@
+#!/usr/bin/env bun
+import "../../../ai/test/fixtures/agy-acp-agent";

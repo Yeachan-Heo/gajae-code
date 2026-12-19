@@ -2,7 +2,7 @@ import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "@gajae-code/ai";
 import * as z from "zod/v4";
 import type { Api, FetchImpl, Model, Provider } from "../../types";
 import { toNumber } from "../../utils";
-import { isLoopbackHost } from "../loopback-transport";
+import { fetchDiscovery, isLoopbackHost } from "../loopback-transport";
 
 export type { LoopbackDirectFetchInit } from "../loopback-transport";
 export { fetchLoopbackDirect } from "../loopback-transport";
@@ -204,7 +204,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		requestHeaders.Authorization = `Bearer ${options.apiKey}`;
 	}
 
-	const fetchImpl = options.fetch ?? globalThis.fetch;
+	const fetchImpl = options.fetch ?? fetchDiscovery;
 	let response: Response;
 	try {
 		response = await fetchImpl(buildModelsUrl(baseUrl), {

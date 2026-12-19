@@ -125,3 +125,15 @@ describe("isUsageLimitError", () => {
 		expect(isUsageLimitError("rate limit exhausted, retry after 5 seconds")).toBe(false);
 	});
 });
+
+describe("third-party quota reached", () => {
+	const message =
+		"Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 2h5m54s.";
+	it("is a persistent usage limit", () => {
+		expect(isUsageLimitError(message)).toBe(true);
+		expect(isUsageLimitError("quota_reached")).toBe(true);
+	});
+	it("is QUOTA_EXHAUSTED", () => {
+		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
+	});
+});

@@ -94,7 +94,7 @@ function createControllerContext(
 				previousModel: this.model,
 				previousThinkingLevel: this.thinkingLevel,
 				previousThinkingLevelMutationRevision: 0,
-				previousEditMode: "hashline",
+				previousEditMode: "replace",
 				signal,
 			};
 		},
@@ -127,6 +127,7 @@ function createControllerContext(
 		getActiveModelProfile: vi.fn(() => activeProfile),
 		modelRegistry: {
 			refresh: vi.fn(async () => {}),
+			getCredentialBaseUrl: () => "https://api.example.test",
 			authStorage: {
 				login: vi.fn(async () => {}),
 				listCredentialInventory: vi.fn(() => []),

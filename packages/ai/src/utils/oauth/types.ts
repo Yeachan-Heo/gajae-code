@@ -1,3 +1,5 @@
+import type { EcPrivateJwk } from "./google-ai-ultra";
+
 export type OAuthCredentials = {
 	refresh: string;
 	access: string;
@@ -17,10 +19,15 @@ export type OAuthCredentials = {
 	organizationId?: string;
 	/** Display name of {@link organizationId}. */
 	organizationName?: string;
+	/** DPoP private key (EC P-256 JWK) the tokens are bound to; required to refresh (Google AI Ultra). */
+	dpopKey?: EcPrivateJwk;
+	/** Latest DPoP nonce issued by the token endpoint. */
+	dpopNonce?: string;
 };
 
 export type OAuthProvider =
 	| "kiro"
+	| "google-ai-ultra"
 	| "alibaba-token-plan"
 	| "anthropic"
 	| "bizrouter"
@@ -34,8 +41,6 @@ export type OAuthProvider =
 	| "firepass"
 	| "fugu"
 	| "github-copilot"
-	| "google-gemini-cli"
-	| "google-antigravity"
 	| "gitlab-duo"
 	| "huggingface"
 	| "kimi-code"

@@ -522,18 +522,20 @@ export function visibleWidthRaw(str: string): number {
 
 	let tabCount = 0;
 	let isPureAscii = true;
+	let hasNonAscii = false;
 	for (let i = 0; i < str.length; i++) {
 		const code = str.charCodeAt(i);
 		if (code === 9) {
 			tabCount += 1;
 		} else if (code < 0x20 || code > 0x7e) {
 			isPureAscii = false;
+			if (code > 0x7f) hasNonAscii = true;
 		}
 	}
 	if (isPureAscii) {
 		return str.length + tabCount * (getCachedTabWidth() - 1);
 	}
-	const normalized = normalizeForWidth(str);
+	const normalized = hasNonAscii ? normalizeForWidth(str) : str;
 	const text = tabCount === 0 ? normalized : normalized.replaceAll("\t", " ".repeat(getCachedTabWidth()));
 	return nativeTuiUtils().visibleWidth(text, getCachedTabWidth());
 }
@@ -560,6 +562,18 @@ export function visibleWidthsNative(lines: readonly string[]): number[] {
 export function visibleWidths(lines: readonly string[]): number[] {
 	if (!renderMetrics.enabled) return visibleWidthsNative(lines);
 	return recordTextHelper("text.visibleWidths", () => visibleWidthsNative(lines));
+}
+
+/** @internal Batch the scalar visibleWidth contract, including NFC and tab expansion. */
+export function emittedLineWidths(lines: readonly string[]): number[] {
+	if (lines.length < 2 || renderMetrics.enabled) return lines.map(visibleWidth);
+	if (lines.every(isPrintableAscii)) return lines.map(line => line.length);
+	const tabWidth = getCachedTabWidth();
+	const prepared = lines.map(line => {
+		const normalized = /[\x80-\uffff]/.test(line) ? normalizeForWidth(line) : line;
+		return normalized.includes("\t") ? normalized.replaceAll("\t", padding(tabWidth)) : normalized;
+	});
+	return nativeTuiUtils().visibleWidths(prepared, tabWidth);
 }
 
 const THAI_LAO_AM_REGEX = /[\u0e33\u0eb3]/;

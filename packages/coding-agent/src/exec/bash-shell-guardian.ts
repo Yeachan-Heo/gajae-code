@@ -9,6 +9,15 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import packageJson from "../../package.json" with { type: "json" };
+import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "../sdk/broker/launch-environment-provenance";
+import { isSdkInternalRuntimeImagePresent, resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
+import {
+	openSessionIdReader,
+	type ReleasedProcess,
+	selectReleasedPids,
+	signalOwnedProcessAlone,
+} from "./bash-shell-release";
 import { BASH_SHELL_SUPERVISOR_ARG, type BashShellWorkerRequest } from "./bash-shell-worker-protocol";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
@@ -396,32 +405,402 @@ function supervisorArgv(): string[] {
 }
 
 /**
+ * The broker launch shapes `ensure.ts` spawns. The strict shape is the anti-forgery gate:
+ * arbitrary commands with a broker-shaped argv tail do not parse.
+ */
+export type SdkBrokerLaunchShape =
+	| { kind: "compiled"; executable: string; agentDir: string; launchEnvProvenanceStdin?: true }
+	| {
+			kind: "source";
+			executable: string;
+			config: string;
+			cli: string;
+			agentDir: string;
+			launchEnvProvenanceStdin?: true;
+	  };
+
+export function parseSdkBrokerLaunchArgs(args: readonly string[]): SdkBrokerLaunchShape | undefined {
+	if (args.length === 5 || args.length === 6) {
+		const [executable, sdk, action, flag, agentDir, marker] = args;
+		if (!executable || sdk !== "sdk" || action !== "broker-internal" || flag !== "--agent-dir" || !agentDir)
+			return undefined;
+		if (marker !== undefined && marker !== BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG) return undefined;
+		return {
+			kind: "compiled",
+			executable,
+			agentDir,
+			...(marker === undefined ? {} : { launchEnvProvenanceStdin: true }),
+		};
+	}
+	if (args.length === 8 || args.length === 9) {
+		const [executable, noEnvFile, configArg, cli, sdk, action, flag, agentDir, marker] = args;
+		if (
+			!executable ||
+			noEnvFile !== "--no-env-file" ||
+			!configArg?.startsWith("--config=") ||
+			configArg.length <= "--config=".length ||
+			!cli ||
+			sdk !== "sdk" ||
+			action !== "broker-internal" ||
+			flag !== "--agent-dir" ||
+			!agentDir
+		)
+			return undefined;
+		if (marker !== undefined && marker !== BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG) return undefined;
+		return {
+			kind: "source",
+			executable,
+			config: configArg.slice("--config=".length),
+			cli,
+			agentDir,
+			...(marker === undefined ? {} : { launchEnvProvenanceStdin: true }),
+		};
+	}
+	return undefined;
+}
+
+/**
  * Agent dir of a shared SDK broker launch argv (`... sdk broker-internal --agent-dir <dir>`),
  * the only shape `ensure.ts` spawns. The argv only says where to look; the published
  * discovery record decides whether the process is that broker.
  */
 export function sdkBrokerAgentDirFromArgs(args: readonly string[]): string | undefined {
-	const index = args.lastIndexOf("broker-internal");
-	if (index < 1 || args[index - 1] !== "sdk" || args[index + 1] !== "--agent-dir") return undefined;
-	if (args.length !== index + 3) return undefined;
-	return args[index + 2] || undefined;
+	return parseSdkBrokerLaunchArgs(args)?.agentDir;
 }
+
+// DYLD variables that can inject code at startup. These are distinct from DYLD_PRINT_LIBRARIES
+// and similar diagnostics, which cannot load code but only control logging/tracing behavior.
+const DYLD_INJECTION_VARIABLES = new Set([
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
+	"DYLD_FRAMEWORK_PATH",
+	"DYLD_FALLBACK_LIBRARY_PATH",
+	"DYLD_FALLBACK_FRAMEWORK_PATH",
+	"DYLD_VERSIONED_LIBRARY_PATH",
+	"DYLD_VERSIONED_FRAMEWORK_PATH",
+	"DYLD_ROOT_PATH",
+	"DYLD_IMAGE_SUFFIX",
+	"DYLD_SHARED_CACHE_DIR",
+	"DYLD_SHARED_REGION",
+]);
+// Node/Bun options that execute or load attacker-chosen code. Benign options such as
+// `--no-warnings` do not inject code and remain acceptable.
+const CODE_LOADING_NODE_OPTION = /^(?:--(?:require|import|loader|experimental-loader|preload)(?:=|$)|-r(?:\S|$))/;
+
+function hasCodeLoadingNodeOptions(value: string): boolean {
+	return value
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean)
+		.some(token => CODE_LOADING_NODE_OPTION.test(token.replace(/^["']|["']$/g, "")));
+}
+
+/**
+ * Whether a process environment carries a startup-code injection variable. Entries are
+ * structured `NAME=VALUE` strings (NUL-delimited `/proc/<pid>/environ` on Linux, decoded
+ * `KERN_PROCARGS2` entries on Darwin), so assignment-like text inside a benign value is
+ * never mistaken for a variable. `LD_PRELOAD` and `LD_AUDIT` are inert on Darwin (dyld
+ * uses the `DYLD_*` controls); `NODE_OPTIONS` is rejected only when it carries a
+ * code-loading option. Malformed entries fail closed.
+ */
+export function hasBrokerStartupInjection(
+	entries: readonly string[],
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	for (const entry of entries) {
+		const equals = entry.indexOf("=");
+		if (equals <= 0) return true;
+		const name = entry.slice(0, equals);
+		if (name === "BUN_OPTIONS" || DYLD_INJECTION_VARIABLES.has(name)) return true;
+		if (platform !== "darwin" && (name === "LD_PRELOAD" || name === "LD_AUDIT")) return true;
+		if (name === "NODE_OPTIONS" && hasCodeLoadingNodeOptions(entry.slice(equals + 1))) return true;
+	}
+	return false;
+}
+
+const DARWIN_CTL_KERN = 1;
+const DARWIN_KERN_ARGMAX = 8;
+const DARWIN_KERN_PROCARGS2 = 49;
+const MAX_DARWIN_ARGMAX_BYTES = 16 * 1024 * 1024;
+const processEnvironmentDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function decodeUtf8Entry(bytes: Uint8Array, start: number, end: number): string | undefined {
+	try {
+		return processEnvironmentDecoder.decode(bytes.subarray(start, end));
+	} catch {
+		return undefined;
+	}
+}
+
+function findNulByte(bytes: Uint8Array, start: number): number {
+	for (let index = start; index < bytes.byteLength; index++) {
+		if (bytes[index] === 0) return index;
+	}
+	return -1;
+}
+
+/**
+ * Decode the environment entries from a Darwin `KERN_PROCARGS2` buffer. The layout is
+ * `argc`, executable path, zero padding, `argc` argv strings, then NUL-delimited
+ * environment entries. XNU pads the end of `envp` with zero bytes before appending its
+ * separate `applev` strings, so the first empty entry terminates `envp`; the remaining
+ * `applev` suffix is validated and discarded rather than mistaken for environment.
+ * Truncated, malformed, or invalid UTF-8 buffers return undefined so callers fail closed.
+ */
+export function decodeDarwinProcessEnvironment(bytes: Uint8Array, argmax: number): string[] | undefined {
+	if (!Number.isSafeInteger(argmax) || argmax < 4 || bytes.byteLength >= argmax || bytes.byteLength < 4)
+		return undefined;
+	const argc = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(0, true);
+	if (argc < 1 || argc > 100_000) return undefined;
+	let cursor = 4;
+	const pathEnd = findNulByte(bytes, cursor);
+	if (pathEnd <= cursor || decodeUtf8Entry(bytes, cursor, pathEnd) === undefined) return undefined;
+	cursor = pathEnd + 1;
+	while (cursor < bytes.byteLength && bytes[cursor] === 0) cursor++;
+	if (cursor >= bytes.byteLength) return undefined;
+	for (let index = 0; index < argc; index++) {
+		const end = findNulByte(bytes, cursor);
+		if (end <= cursor || decodeUtf8Entry(bytes, cursor, end) === undefined) return undefined;
+		cursor = end + 1;
+	}
+	const entries: string[] = [];
+	while (cursor < bytes.byteLength) {
+		const end = findNulByte(bytes, cursor);
+		if (end < 0) return undefined;
+		if (end === cursor) {
+			return decodeDarwinAppleVector(bytes, cursor) ? entries : undefined;
+		}
+		const entry = decodeUtf8Entry(bytes, cursor, end);
+		if (entry === undefined) return undefined;
+		entries.push(entry);
+		cursor = end + 1;
+	}
+	return entries;
+}
+
+/**
+ * XNU aligns the combined argv+envp area with zero bytes and appends its own
+ * `applev` strings. Validate that suffix as NUL-delimited UTF-8 strings plus
+ * optional trailing alignment padding, never returning it as environment.
+ */
+function decodeDarwinAppleVector(bytes: Uint8Array, start: number): boolean {
+	let cursor = start;
+	while (cursor < bytes.byteLength && bytes[cursor] === 0) cursor++;
+	while (cursor < bytes.byteLength) {
+		const end = findNulByte(bytes, cursor);
+		if (end < 0) return false;
+		if (end === cursor) {
+			for (let index = cursor; index < bytes.byteLength; index++) {
+				if (bytes[index] !== 0) return false;
+			}
+			return true;
+		}
+		if (decodeUtf8Entry(bytes, cursor, end) === undefined) return false;
+		cursor = end + 1;
+	}
+	return true;
+}
+
+function readDarwinProcessEnvironment(pid: number): string[] | undefined {
+	if (process.platform !== "darwin" || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fff_ffff) return undefined;
+	try {
+		const library = dlopen("/usr/lib/libSystem.B.dylib", {
+			sysctl: {
+				args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64],
+				returns: FFIType.i32,
+			},
+		});
+		try {
+			const maxMib = new Int32Array([DARWIN_CTL_KERN, DARWIN_KERN_ARGMAX]);
+			const maxBytes = new Uint8Array(4);
+			const maxLength = new BigUint64Array([4n]);
+			if (library.symbols.sysctl(ptr(maxMib), maxMib.length, ptr(maxBytes), ptr(maxLength), null, 0) !== 0)
+				return undefined;
+			if (maxLength[0] !== 4n) return undefined;
+			const argmax = new DataView(maxBytes.buffer, maxBytes.byteOffset, maxBytes.byteLength).getInt32(0, true);
+			if (!Number.isSafeInteger(argmax) || argmax < 4 || argmax > MAX_DARWIN_ARGMAX_BYTES) return undefined;
+			const buffer = new Uint8Array(argmax);
+			const length = new BigUint64Array([BigInt(argmax)]);
+			const mib = new Int32Array([DARWIN_CTL_KERN, DARWIN_KERN_PROCARGS2, pid]);
+			if (library.symbols.sysctl(ptr(mib), mib.length, ptr(buffer), ptr(length), null, 0) !== 0) return undefined;
+			const returnedLength = Number(length[0]);
+			if (!Number.isSafeInteger(returnedLength) || returnedLength <= 0 || returnedLength > buffer.byteLength)
+				return undefined;
+			return decodeDarwinProcessEnvironment(buffer.subarray(0, returnedLength), argmax);
+		} finally {
+			library.close();
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether the broker at `pid` started without startup-code injection. Reads structured
+ * environment entries (`/proc/<pid>/environ` on Linux, `KERN_PROCARGS2` on Darwin). Fails
+ * closed: an unreadable or malformed environment is treated as injected.
+ */
+export async function brokerEnvironmentMatches(pid: number): Promise<boolean> {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	let entries: string[] | undefined;
+	try {
+		if (process.platform === "linux") {
+			const environment = await fs.readFile(`/proc/${pid}/environ`, "utf8");
+			entries = environment.split("\0").filter(entry => entry.length > 0);
+		} else if (process.platform === "darwin") {
+			entries = readDarwinProcessEnvironment(pid);
+		} else {
+			return false;
+		}
+	} catch {
+		return false;
+	}
+	if (!entries) return false;
+	return !hasBrokerStartupInjection(entries, process.platform);
+}
+
+export type SparedSdkBrokerDiscovery = {
+	pid: number;
+	incarnation: string;
+	packageGeneration?: string;
+	runtime?: string;
+};
 
 export type SparedSdkBrokerDeps = {
 	/** Published broker identity for an agent dir, read fresh; null when none is published. */
-	readDiscovery: (agentDir: string) => Promise<{ pid: number; incarnation: string } | null>;
+	readDiscovery: (agentDir: string) => Promise<SparedSdkBrokerDiscovery | null>;
+	/** Exact executable and arguments that this runtime uses to launch the broker. */
+	expectedBrokerArgv: (agentDir: string) => readonly string[] | undefined;
+	/** Whether the kernel reports this pid and incarnation executing the expected command. */
+	executableMatches: (pid: number, incarnation: string, command: string) => boolean;
+	/** Verify that the broker's environment is safe from startup-code injection. */
+	environMatches: (pid: number) => Promise<boolean>;
 	/** Pids descended from a pid by unique-id ancestry, including the pid itself. */
 	lineage: (pid: number) => Set<number> | undefined;
 	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
 	incarnationOf: (pid: number) => string | undefined;
+	/** Package generation of this installation; required to spare a broker from another runtime. */
+	expectedPackageGeneration?: string;
+	/** Whether a foreign broker's published runtime image is still present on disk. */
+	runtimeImagePresent?: (file: string) => Promise<boolean>;
+	/** Verify a foreign launch's binary or source assets independently of writable discovery. */
+	foreignBrokerProvenance?: (shape: SdkBrokerLaunchShape, expectedGeneration: string) => Promise<boolean>;
 };
 
+const BROKER_SOURCE_MARKER_CONTENT = "gjc-sdk-broker-internal-source-marker-2178";
+const BROKER_SOURCE_MARKER_FILE = "internal-source-marker-2178.txt";
+const BROKER_SOURCE_CONFIG_FILE = "internal-source.bunfig.toml";
+const MAX_COMPILED_PROVENANCE_SCAN_BYTES = 512 * 1024 * 1024;
+const PROVENANCE_SCAN_CHUNK_BYTES = 8 * 1024 * 1024;
+
+function isValidForeignBrokerLaunchShape(shape: SdkBrokerLaunchShape): boolean {
+	if (!path.isAbsolute(shape.executable)) return false;
+	if (shape.kind === "compiled") return true;
+	if (!path.isAbsolute(shape.cli) || !path.isAbsolute(shape.config)) return false;
+	if (path.basename(shape.cli) !== "cli.ts") return false;
+	const expectedConfig = path.resolve(path.dirname(shape.cli), "sdk", "broker", BROKER_SOURCE_CONFIG_FILE);
+	return path.resolve(shape.config) === expectedConfig;
+}
+
+async function realRegularFile(file: string): Promise<string | undefined> {
+	try {
+		const real = await fs.realpath(file);
+		const stats = await fs.stat(real);
+		return stats.isFile() ? real : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function containedPath(parent: string, candidate: string): boolean {
+	const relative = path.relative(parent, candidate);
+	return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+async function verifyCompiledBrokerBinary(file: string): Promise<boolean> {
+	const real = await realRegularFile(file);
+	if (!real) return false;
+	let size: number;
+	try {
+		size = (await fs.stat(real)).size;
+	} catch {
+		return false;
+	}
+	if (size <= 0 || size > MAX_COMPILED_PROVENANCE_SCAN_BYTES) return false;
+	const needle = Buffer.from(BROKER_SOURCE_MARKER_CONTENT);
+	const binary = Bun.file(real);
+	let carry = Buffer.alloc(0);
+	try {
+		for (let offset = 0; offset < size; offset += PROVENANCE_SCAN_CHUNK_BYTES) {
+			const length = Math.min(PROVENANCE_SCAN_CHUNK_BYTES, size - offset);
+			const chunk = Buffer.from(await binary.slice(offset, offset + length).arrayBuffer());
+			const combined = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+			if (combined.indexOf(needle) >= 0) return true;
+			carry = combined.subarray(Math.max(0, combined.length - needle.length + 1));
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
 /**
- * Pids cleanup must not kill: every owned process that is the published shared SDK
- * broker for its agent dir (same pid and incarnation as the discovery record), plus
- * the broker's descendants (its session hosts). The broker is a machine-wide daemon
- * that a guarded command may only have happened to start. A reused pid has a
- * different incarnation, so it does not match and is still killed.
+ * Independently establish that a foreign-runtime broker candidate is a real gjc
+ * installation of the expected package version, rather than a forged argv or a
+ * writable discovery record: source launches must resolve to a contained package
+ * tree with the product manifest, config, CLI, and marker; compiled launches must
+ * embed the product's internal source marker.
+ */
+export async function verifyForeignBrokerLaunch(
+	shape: SdkBrokerLaunchShape,
+	expectedGeneration: string,
+): Promise<boolean> {
+	if (!expectedGeneration || !isValidForeignBrokerLaunchShape(shape)) return false;
+	if (shape.kind === "source") return verifySourceBrokerAssets(shape, expectedGeneration);
+	return verifyCompiledBrokerBinary(shape.executable);
+}
+
+async function verifySourceBrokerAssets(
+	shape: Extract<SdkBrokerLaunchShape, { kind: "source" }>,
+	expectedGeneration: string,
+): Promise<boolean> {
+	const cli = await realRegularFile(shape.cli);
+	const config = await realRegularFile(shape.config);
+	if (!cli || !config) return false;
+	if (path.basename(cli) !== "cli.ts") return false;
+	const sourceDir = path.dirname(cli);
+	const packageDir = path.dirname(sourceDir);
+	const brokerDir = path.join(sourceDir, "sdk", "broker");
+	const expectedConfig = path.join(brokerDir, BROKER_SOURCE_CONFIG_FILE);
+	const marker = await realRegularFile(path.join(brokerDir, BROKER_SOURCE_MARKER_FILE));
+	if (!marker) return false;
+	if (path.resolve(config) !== path.resolve(expectedConfig)) return false;
+	if (!containedPath(packageDir, cli) || !containedPath(packageDir, config) || !containedPath(brokerDir, marker))
+		return false;
+	try {
+		const manifest = JSON.parse(await fs.readFile(path.join(packageDir, "package.json"), "utf8")) as {
+			name?: unknown;
+			version?: unknown;
+		};
+		if (manifest.name !== "@gajae-code/coding-agent" || manifest.version !== expectedGeneration) return false;
+		return (await fs.readFile(marker, "utf8")).trim() === BROKER_SOURCE_MARKER_CONTENT;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Spare an owned broker and its descendants only when it is a genuine, reusable gjc
+ * broker for its agent dir.
+ *
+ * A broker launched by this installation must have the exact spawn argv and be the
+ * executable the kernel reports at that pid and incarnation. A broker launched by
+ * another installation of the same package generation is spared only when clients can
+ * reuse it under the broker reuse contract (matching generation, runtime image present)
+ * and its launch shape, kernel executable identity, startup environment, contained
+ * binary/source assets, discovery identity, and stable incarnation all verify. This
+ * keeps Darwin cleanup aligned with cross-install broker reuse; forged or unverified
+ * launches are still reaped.
  */
 export async function findSparedSdkBrokerPids(
 	owned: Iterable<Pick<NativeProcess, "pid" | "incarnation" | "args">>,
@@ -435,11 +814,45 @@ export async function findSparedSdkBrokerPids(
 		} catch {
 			continue;
 		}
-		const agentDir = sdkBrokerAgentDirFromArgs(args);
-		if (!agentDir) continue;
-		const discovery = await Promise.resolve()
-			.then(() => deps.readDiscovery(agentDir))
-			.catch(() => null);
+		const shape = parseSdkBrokerLaunchArgs(args);
+		if (!shape) continue;
+		const { agentDir } = shape;
+		const expected = deps.expectedBrokerArgv(agentDir);
+		if (!expected?.length) continue;
+		const expectedPrefixMatches =
+			expected.length <= args.length && expected.every((arg, index) => arg === args[index]);
+		const exactOwn =
+			expectedPrefixMatches &&
+			(args.length === expected.length ||
+				(args.length === expected.length + 1 && shape.launchEnvProvenanceStdin === true));
+		const readDiscovery = () =>
+			Promise.resolve()
+				.then(() => deps.readDiscovery(agentDir))
+				.catch(() => null);
+		let discovery: SparedSdkBrokerDiscovery | null;
+		if (exactOwn) {
+			if (!deps.executableMatches(processRef.pid, processRef.incarnation, expected[0]!)) continue;
+			if (!(await deps.environMatches(processRef.pid))) continue;
+			discovery = await readDiscovery();
+		} else {
+			if (!isValidForeignBrokerLaunchShape(shape)) continue;
+			const expectedGeneration = deps.expectedPackageGeneration;
+			const runtimeImagePresent = deps.runtimeImagePresent;
+			const foreignBrokerProvenance = deps.foreignBrokerProvenance;
+			if (!expectedGeneration || !runtimeImagePresent || !foreignBrokerProvenance) continue;
+			discovery = await readDiscovery();
+			if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
+			if (typeof discovery.packageGeneration !== "string" || discovery.packageGeneration !== expectedGeneration)
+				continue;
+			const runtime = discovery.runtime;
+			if (runtime !== undefined && (typeof runtime !== "string" || !path.isAbsolute(runtime))) continue;
+			const executable = runtime ?? shape.executable;
+			if (path.resolve(shape.executable) !== path.resolve(executable)) continue;
+			if (!(await runtimeImagePresent(executable))) continue;
+			if (!deps.executableMatches(processRef.pid, processRef.incarnation, executable)) continue;
+			if (!(await deps.environMatches(processRef.pid))) continue;
+			if (!(await foreignBrokerProvenance(shape, expectedGeneration))) continue;
+		}
 		if (discovery?.pid !== processRef.pid || discovery.incarnation !== processRef.incarnation) continue;
 		// The lineage walk reads the root by bare pid, so only trust it if the broker
 		// still holds the same incarnation afterwards.
@@ -478,46 +891,12 @@ export async function findSparedSdkBrokerPidsBounded(
 	}
 }
 
-/** Process operations {@link signalOwnedProcessAlone} needs, injectable for tests. */
-export type SignalOwnedProcessDeps = {
-	/** Current kernel incarnation of a pid, or undefined when it is gone or unreadable. */
-	incarnationOf: (pid: number) => string | undefined;
-	/** Raw signal by pid; throws when delivery fails. */
-	killPid: (pid: number, signal: NodeJS.Signals) => void;
-};
-
-/**
- * SIGKILL one owned process without touching its descendants, and only while `pid`
- * still names the incarnation that was recorded as owned.
- *
- * The only caller is darwin cleanup when a broker is spared. Darwin has no atomic
- * "signal iff start time matches" primitive, so `signalRoot` fails closed there
- * today; it is tried first so this picks up an identity-bound signal if the platform
- * ever gains one. The fallback re-reads the incarnation right before a raw `kill(2)`.
- * That is the same check-then-kill race the native `killTree` accepts per node on
- * darwin (slightly wider here because of the JS and napi hop), and narrower than
- * `killTree`'s unchecked process-group signal, which this path replaces. The
- * `signalRoot` rule against raw-pid fallback covers broker retirement, where failing
- * closed just spares the broker; here failing closed would leak an owned process.
- * Returns whether a signal was delivered.
- */
-export function signalOwnedProcessAlone(
-	owned: Pick<NativeProcess, "pid" | "incarnation" | "signalRoot">,
-	deps: SignalOwnedProcessDeps,
-): boolean {
-	try {
-		if (owned.signalRoot(9)) return true;
-	} catch {}
-	if (deps.incarnationOf(owned.pid) !== owned.incarnation) return false;
-	try {
-		deps.killPid(owned.pid, "SIGKILL");
-		return true;
-	} catch {
-		return false;
-	}
+function expectedBrokerPackageGeneration(): string | undefined {
+	const version = (packageJson as { version?: unknown }).version;
+	return typeof version === "string" && version.length > 0 ? version : undefined;
 }
 
-async function readPublishedSdkBroker(agentDir: string): Promise<{ pid: number; incarnation: string } | null> {
+async function readPublishedSdkBroker(agentDir: string): Promise<SparedSdkBrokerDiscovery | null> {
 	// Loaded lazily so guardian startup does not pull in the SDK discovery modules; it
 	// only runs at cleanup when an owned process has the broker launch argv.
 	const { readBrokerDiscovery } = await import("../sdk/broker/discovery");
@@ -557,6 +936,13 @@ export async function runBashShellGuardian(): Promise<void> {
 			throw new Error("Darwin guardian ancestry registration failed.");
 		}
 	}
+	const sessionReader = openSessionIdReader();
+	if (!sessionReader) {
+		darwinTracker?.close();
+		await ledger.close();
+		await fs.rm(ownershipFilePath, { force: true });
+		throw new Error("Process session lookup is unavailable.");
+	}
 	const [executable, ...args] = supervisorArgv();
 	const supervisor = childProcess.spawn(executable!, args, {
 		detached: process.platform !== "win32",
@@ -566,21 +952,44 @@ export async function runBashShellGuardian(): Promise<void> {
 		stdio: ["pipe", "inherit", "inherit"],
 		windowsHide: true,
 	});
+	const releasedProcesses = new Map<string, ReleasedProcess>();
+	let protocolToken: string | undefined;
+	const forwardRequest = async (line: string): Promise<void> => {
+		let request: BashShellWorkerRequest | undefined;
+		try {
+			request = JSON.parse(line) as BashShellWorkerRequest;
+		} catch {}
+		let forwarded = line;
+		if (request?.type === "init") {
+			protocolToken ??= request.token;
+			forwarded = JSON.stringify({
+				...request,
+				ownershipLedger: { path: ownershipFilePath, token: ledgerToken },
+			});
+		} else if (request?.type === "release") {
+			if (!protocolToken || request.token !== protocolToken) return;
+			if (!(await releaseRunProcesses())) {
+				retireSupervisor();
+				return;
+			}
+			forwarded = JSON.stringify({
+				type: "release",
+				token: request.token,
+				processes: [...releasedProcesses.values()],
+			});
+		}
+		if (supervisor.stdin.writable) supervisor.stdin.write(`${forwarded}\n`);
+	};
+	// Requests are forwarded strictly in order: a release must resolve against the
+	// processes of the run that just completed, before any later run can start.
+	let forwarding = Promise.resolve();
 	const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 	input.on("line", line => {
-		let forwarded = line;
-		try {
-			const request = JSON.parse(line) as BashShellWorkerRequest;
-			if (request.type === "init") {
-				forwarded = JSON.stringify({
-					...request,
-					ownershipLedger: { path: ownershipFilePath, token: ledgerToken },
-				});
-			}
-		} catch {}
-		if (supervisor.stdin.writable) supervisor.stdin.write(`${forwarded}\n`);
+		// A failed forward would otherwise skip every later line; the protocol cannot
+		// continue past a lost request, so retire the supervisor instead.
+		forwarding = forwarding.then(() => forwardRequest(line)).catch(() => retireSupervisor());
 	});
-	input.once("close", () => supervisor.stdin.end());
+	input.once("close", () => void forwarding.then(() => supervisor.stdin.end()));
 	let cleaning: Promise<void> | undefined;
 	let ledgerBuffer = "";
 	let pendingLedgerLines: string[] = [];
@@ -625,6 +1034,61 @@ export async function runBashShellGuardian(): Promise<void> {
 		});
 		return ownershipScan;
 	};
+	const retireSupervisor = (): void => {
+		if (supervisor.exitCode !== null || supervisor.signalCode !== null) return;
+		if (supervisor.pid) {
+			try {
+				process.kill(-supervisor.pid, "SIGKILL");
+			} catch {}
+		}
+		supervisor.kill("SIGKILL");
+	};
+	const retainGuardianDescendants = (): void => {
+		const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
+		const pending = Process.fromPid(process.pid)?.children() ?? [];
+		while (pending.length > 0) {
+			const processRef = pending.pop()!;
+			retainOwnedProcess(ownedProcesses, processRef);
+			pending.push(...processRef.children());
+		}
+	};
+	const incarnationOf = (pid: number): string | undefined => {
+		const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
+		return Process.fromPid(pid)?.incarnation;
+	};
+	/** Owned pids in a session that a live released process is a member of. */
+	const releasedPids = (): Set<number> =>
+		// The detached supervisor leads the shell's session; without its pid nothing can be told apart from it.
+		releasedProcesses.size === 0 || !supervisor.pid
+			? new Set()
+			: selectReleasedPids(ownedProcesses.values(), releasedProcesses.values(), supervisor.pid, {
+					sessionIdOf: pid => sessionReader.sessionIdOf(pid),
+					incarnationOf,
+				});
+	/**
+	 * Release every live owned process after a run completed normally, pinned to its
+	 * incarnation. Cleanup then spares the members of any session one of them is alive
+	 * in when it runs (see `selectReleasedPids`), whether the process detached before
+	 * the run completed or afterwards; a process still in the shell's session then is
+	 * killed. Released processes that have since exited are dropped.
+	 */
+	const releaseRunProcesses = async (): Promise<boolean> => {
+		if (cleaning) return true;
+		try {
+			retainGuardianDescendants();
+			if (!(await scanOwnership())) return false;
+			for (const [key, released] of releasedProcesses) {
+				if (incarnationOf(released.pid) !== released.incarnation) releasedProcesses.delete(key);
+			}
+			for (const [key, owned] of ownedProcesses) {
+				if (owned.pid === supervisor.pid || incarnationOf(owned.pid) !== owned.incarnation) continue;
+				releasedProcesses.set(key, { pid: owned.pid, incarnation: owned.incarnation });
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	};
 	let periodicScanActive = false;
 	let periodicScanRequested = false;
 	const runPeriodicScan = (): void => {
@@ -635,13 +1099,7 @@ export async function runBashShellGuardian(): Promise<void> {
 		periodicScanActive = true;
 		void scanOwnership()
 			.then(ok => {
-				if (ok || supervisor.exitCode !== null || supervisor.signalCode !== null) return;
-				if (supervisor.pid) {
-					try {
-						process.kill(-supervisor.pid, "SIGKILL");
-					} catch {}
-				}
-				supervisor.kill("SIGKILL");
+				if (!ok) retireSupervisor();
 			})
 			.finally(() => {
 				periodicScanActive = false;
@@ -681,30 +1139,39 @@ export async function runBashShellGuardian(): Promise<void> {
 			for (let wave = 0; wave < 3; wave++) {
 				await Bun.sleep(wave === 0 ? 5 : 25);
 				const { Process } = require("@gajae-code/natives") as NativeProcessBindings;
-				const guardian = Process.fromPid(process.pid);
-				const pending = guardian?.children() ?? [];
-				while (pending.length > 0) {
-					const processRef = pending.pop()!;
-					retainOwnedProcess(ownedProcesses, processRef);
-					pending.push(...processRef.children());
-				}
+				retainGuardianDescendants();
 				trackingOk = (await scanOwnership()) && trackingOk;
-				const spared = darwinTracker
-					? await findSparedSdkBrokerPidsBounded(ownedProcesses.values(), {
-							readDiscovery: readPublishedSdkBroker,
-							lineage: pid => darwinTracker.lineage(pid),
-							incarnationOf: pid => Process.fromPid(pid)?.incarnation,
-						})
-					: undefined;
+				const spared = releasedPids();
+				if (darwinTracker) {
+					const brokers = await findSparedSdkBrokerPidsBounded(ownedProcesses.values(), {
+						readDiscovery: readPublishedSdkBroker,
+						expectedBrokerArgv: agentDir => {
+							const command = resolveSdkInternalSpawnCommand("broker-internal");
+							return [command.file, ...command.args, "--agent-dir", agentDir];
+						},
+						executableMatches: (pid, incarnation, command) =>
+							Process.fromPath(command).some(
+								candidate => candidate.pid === pid && candidate.incarnation === incarnation,
+							),
+						environMatches: brokerEnvironmentMatches,
+						expectedPackageGeneration: expectedBrokerPackageGeneration(),
+						runtimeImagePresent: isSdkInternalRuntimeImagePresent,
+						foreignBrokerProvenance: verifyForeignBrokerLaunch,
+						lineage: pid => darwinTracker.lineage(pid),
+						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
+					});
+					for (const pid of brokers) spared.add(pid);
+				}
 				for (const owned of ownedProcesses.values()) {
-					if (spared?.has(owned.pid)) continue;
-					if (!spared?.size) {
+					if (spared.has(owned.pid)) continue;
+					if (spared.size === 0) {
 						owned.killTree(9);
 						continue;
 					}
 					// killTree walks ppid descendants, so on a non-spared ancestor (for example
-					// the darwin launch trampoline) it would still reach the spared broker.
-					// Darwin ownership already lists every descendant, so signal each one alone.
+					// the darwin launch trampoline) it would still reach a spared process.
+					// Ownership already lists every descendant (darwin unique-id ancestry, the
+					// Linux subreaper walk above), so signal each one alone.
 					signalOwnedProcessAlone(owned, {
 						incarnationOf: pid => Process.fromPid(pid)?.incarnation,
 						killPid: (pid, signal) => process.kill(pid, signal),
@@ -712,6 +1179,7 @@ export async function runBashShellGuardian(): Promise<void> {
 				}
 			}
 			darwinTracker?.close();
+			sessionReader.close();
 			await ledger.close();
 			await fs.rm(ownershipFilePath, { force: true });
 			if (!trackingOk) throw new Error("Shell ownership tracking failed.");

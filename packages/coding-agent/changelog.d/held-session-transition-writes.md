@@ -1,7 +1,0 @@
-### Fixed
-
-- Under the default `session.ownership.mode: enforce`, `/compact`, `/clear`, automatic compaction and a tree move with a branch summary no longer write to a session that another process took over after a turn found it held. Before, these wrote beside the holder, and a session opened by path or kept in a `--session-dir` got both processes' entries. `/compact` and `/clear` are now refused with the held-session message before the summarization model runs or the context is reset. Automatic compaction, including the `handoff` strategy, does not run on such a session and shows a notice. An explicit `/handoff`, `/new`, fork or branch into a new session still works.
-- On such a session, an MCP server control (connect, disconnect, suspend, resume, reconnect) and an active-tool change that records an MCP selection are refused before they change the server or the tool set. Before, the change was applied and only its save was refused.
-- `/drop` of a session another process holds is refused before it switches. Before, it started a new session, could not delete the held one, and reported the session as dropped.
-- Remote clients get `live_session` with the holder for `compaction.run`, `context.clear`, `tools.active.set`, `mcp.suspend`, `mcp.resume` and `mcp.reconnect`.
-- A message sent with the follow-up shortcut, while a response streams, or as a skill command now comes back to the editor when the session is open in another process, as a normally sent message already did, instead of being lost.

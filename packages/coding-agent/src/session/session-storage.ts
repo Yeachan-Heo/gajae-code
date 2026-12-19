@@ -213,9 +213,90 @@ function prepareAppendLockTarget(transcriptPath: string): AppendLockTarget {
 	};
 }
 
+/**
+ * Take the cross-process append lock every serialized writer of `transcriptPath` takes for
+ * each write, so a caller can replace the transcript with no append landing in between.
+ * Returns undefined when `storage` has no exclusive locks; throws when the wait runs out.
+ */
+export function acquireTranscriptAppendLockSync(
+	storage: SessionStorage,
+	transcriptPath: string,
+): SessionStorageExclusiveLock | undefined {
+	if (!storage.acquireExclusiveLockSync) return undefined;
+	const target = prepareAppendLockTarget(transcriptPath);
+	assertAppendLockTargetUnchanged(target);
+	const deadline = Date.now() + 5_000;
+	for (;;) {
+		const handle = storage.acquireExclusiveLockSync(target.lockPath);
+		if (handle) {
+			try {
+				assertAppendLockTargetUnchanged(target);
+			} catch (error) {
+				handle.releaseSync();
+				throw error;
+			}
+			return handle;
+		}
+		if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+	}
+}
+
 export interface SessionStorageExactReplacementExpectation {
 	readonly stat: SessionStorageStat;
 	readonly sha256: string;
+}
+
+/**
+ * The exact replacement committed its successor at the canonical path, but a
+ * post-publication step (directory durability fsync or retained-cleanup
+ * confirmation) failed. Unlike a refusal, the destination already holds the
+ * staged successor; callers must reconcile that published state instead of
+ * treating it as another writer's change.
+ */
+export class SessionStorageExactReplacementCommittedError extends Error {
+	readonly code: string;
+	readonly destinationPath: string;
+	readonly successorStat: SessionStorageStat;
+	readonly successorSha256: string;
+	readonly detachedPath: string | undefined;
+	readonly retainedSuccessorPath: string | undefined;
+	readonly retainedPlaceholderPath: string | undefined;
+	readonly retainedUnknownPath: string | undefined;
+
+	constructor(
+		code: string,
+		destinationPath: string,
+		successorStat: SessionStorageStat,
+		successorSha256: string,
+		outcome: Pick<
+			native.NativeExactUnlinkResult,
+			"detachedPath" | "retainedSuccessorPath" | "retainedPlaceholderPath" | "retainedUnknownPath"
+		>,
+		options?: { cause?: unknown },
+	) {
+		super(`session_exact_replacement_committed:${code}`, options);
+		this.name = "SessionStorageExactReplacementCommittedError";
+		this.code = code;
+		this.destinationPath = destinationPath;
+		this.successorStat = successorStat;
+		this.successorSha256 = successorSha256;
+		this.detachedPath = outcome.detachedPath ?? undefined;
+		this.retainedSuccessorPath = outcome.retainedSuccessorPath ?? undefined;
+		this.retainedPlaceholderPath = outcome.retainedPlaceholderPath ?? undefined;
+		this.retainedUnknownPath = outcome.retainedUnknownPath ?? undefined;
+	}
+}
+/**
+ * The native exact replacement refused at its destination lock before mutating
+ * anything: another writer held the destination inode past its bounded wait.
+ * This is retryable, not an identity change.
+ */
+export class SessionStorageExactReplacementBusyError extends Error {
+	constructor(readonly destinationPath: string) {
+		super("destination_busy");
+		this.name = "SessionStorageExactReplacementBusyError";
+	}
 }
 function normalizeBufferedWriterCapacity(value: number | undefined): number {
 	const capacity = value ?? SESSION_STORAGE_BUFFERED_WRITER_DEFAULT_BYTES;
@@ -354,6 +435,26 @@ export interface SessionStorageWriter {
 	fsyncSync?(): void;
 	/** Descriptor-bound identity captured from the still-open writer after fsync. */
 	statSync?(): SessionStorageStat;
+	/**
+	 * The file as this writer's last failed serialized operation left it. Captured while the
+	 * cross-process append lock was held, or from the pre-operation descriptor stat when lock
+	 * setup itself failed before the transcript was touched.
+	 */
+	failedWriteStat?(): SessionStorageStat | undefined;
+	/**
+	 * The transcript descriptor immediately before the failed operation, captured under the
+	 * append lock when it was held (or the pre-lock descriptor when setup failed). A repair may
+	 * only trust {@link failedWriteStat} as its own bytes when this matches its last known view.
+	 */
+	failedWriteBaseStat?(): SessionStorageStat | undefined;
+	/** Whether the failed operation held the append lock through its write or fsync. */
+	failedWriteUnderLock?(): boolean;
+	/** Digest of the file as the failed serialized operation left it, when captured under the lock. */
+	failedWriteSha256?(): string | undefined;
+	/** The transcript descriptor the last serialized operation started from, captured under the lock. */
+	lastWriteBaseStat?(): SessionStorageStat | undefined;
+	/** The transcript descriptor the last serialized operation ended with, captured before lock release. */
+	lastWriteStat?(): SessionStorageStat | undefined;
 	close(): Promise<void>;
 	/**
 	 * Synchronously close the underlying descriptor. The certainty-aware close
@@ -966,6 +1067,56 @@ function fsyncDirectorySync(pathname: string): void {
 	}
 }
 
+/**
+ * Verify the destination already holds the exact staged successor after a native
+ * exchange whose post-publication accounting failed. Identity, size, mtime and
+ * content digest must all match the staged source captured before the call.
+ */
+function verifyPublishedExactReplacement(
+	destinationPath: string,
+	sourceStat: fs.BigIntStats,
+	sourceSha256: string,
+): SessionStorageStat | undefined {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(destinationPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+		const before = fs.fstatSync(fd, { bigint: true });
+		if (
+			!before.isFile() ||
+			before.dev !== sourceStat.dev ||
+			before.ino !== sourceStat.ino ||
+			before.size !== sourceStat.size ||
+			before.mtimeNs !== sourceStat.mtimeNs
+		)
+			return undefined;
+		const hash = createHash("sha256");
+		const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
+		for (;;) {
+			const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
+			if (count === 0) break;
+			hash.update(chunk.subarray(0, count));
+		}
+		const after = fs.fstatSync(fd, { bigint: true });
+		if (
+			!after.isFile() ||
+			after.dev !== before.dev ||
+			after.ino !== before.ino ||
+			after.size !== before.size ||
+			after.mtimeNs !== before.mtimeNs ||
+			hash.digest("hex") !== sourceSha256
+		)
+			return undefined;
+		const named = fs.lstatSync(destinationPath, { bigint: true });
+		if (!named.isFile() || named.isSymbolicLink() || named.dev !== before.dev || named.ino !== before.ino)
+			return undefined;
+		return statFromNode(after);
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+}
+
 /** Best-effort identity-checked removal of one of our own staged temp names. */
 function unlinkOwnedStagedSync(stagingPath: string, expected: { dev: bigint; ino: bigint }): void {
 	let fd: number | undefined;
@@ -1021,6 +1172,39 @@ function sameDescriptorIdentity(left: SessionStorageStat, right: SessionStorageS
 		left.mtimeNs === right.mtimeNs &&
 		left.ctimeNs === right.ctimeNs
 	);
+}
+
+function isDiskFullStorageError(error: unknown): boolean {
+	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
+		const code = (current as NodeJS.ErrnoException).code;
+		if (code === "ENOSPC" || code === "EDQUOT" || current.message === "no_space") return true;
+		current = current.cause;
+	}
+	return false;
+}
+
+/** Hash the file as a failed write left it, only if it is still the same descriptor state. */
+function hashFailedWriteFile(pathname: string, expected: SessionStorageStat): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+		const before = statFromNode(fs.fstatSync(fd, { bigint: true }));
+		if (!sameDescriptorIdentity(before, expected)) return undefined;
+		const hash = createHash("sha256");
+		const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
+		for (;;) {
+			const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
+			if (count === 0) break;
+			hash.update(chunk.subarray(0, count));
+		}
+		const after = statFromNode(fs.fstatSync(fd, { bigint: true }));
+		if (!sameDescriptorIdentity(after, before)) return undefined;
+		return hash.digest("hex");
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
 }
 
 /** Physically observed commit-marker state; corrupt JSON is still `present`. */
@@ -1281,6 +1465,13 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#appendLock: ((path: string) => SessionStorageExclusiveLock | undefined) | undefined;
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
+	#descriptorLockHeld = false;
+	#failedWriteStat: SessionStorageStat | undefined;
+	#failedWriteBaseStat: SessionStorageStat | undefined;
+	#failedWriteUnderLock = false;
+	#failedWriteSha256: string | undefined;
+	#lastWriteBaseStat: SessionStorageStat | undefined;
+	#lastWriteStat: SessionStorageStat | undefined;
 
 	#bufferSize: number | undefined;
 	#buffer: Buffer | undefined;
@@ -1359,30 +1550,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 
 	#writeToKernel(bytes: Uint8Array): void {
 		const buffer = this.#asBuffer(bytes);
-		let failure: unknown;
-		if (this.#appendLock && this.#appendLockTarget !== undefined && !this.#appendLockHandle) {
-			const target = this.#appendLockTarget;
-			assertAppendLockTargetUnchanged(target);
-			const deadline = Date.now() + 5_000;
-			for (;;) {
-				const handle = this.#appendLock(target.lockPath);
-				if (handle) {
-					// A swap between the check above and acquisition would leave this lock in a
-					// namespace other writers no longer see; release it and fail closed.
-					try {
-						assertAppendLockTargetUnchanged(target);
-					} catch (error) {
-						handle.releaseSync();
-						throw error;
-					}
-					this.#appendLockHandle = handle;
-					break;
-				}
-				if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
-				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
-			}
-		}
-		try {
+		this.#withAppendLockSync(() => {
 			let offset = 0;
 			while (offset < buffer.byteLength) {
 				this.#writeCalls++;
@@ -1391,8 +1559,108 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				offset += written;
 				this.#bytesWritten += written;
 			}
+		});
+	}
+
+	/**
+	 * Run one serialized operation under the cross-process append lock. A failure captures the
+	 * transcript identity as the operation left it: from the descriptor while the lock is still
+	 * held after a write or fsync failure, or the pre-operation descriptor stat when lock setup
+	 * itself failed before the transcript was touched.
+	 */
+	#withAppendLockSync<T>(operation: () => T): T {
+		if (this.#appendLockHandle || this.#descriptorLockHeld) return operation();
+		this.#failedWriteStat = undefined;
+		this.#failedWriteBaseStat = undefined;
+		this.#failedWriteUnderLock = false;
+		this.#failedWriteSha256 = undefined;
+		this.#lastWriteBaseStat = undefined;
+		this.#lastWriteStat = undefined;
+		let preLockStat: SessionStorageStat | undefined;
+		try {
+			preLockStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+		} catch {
+			preLockStat = undefined;
+		}
+		const appendLock = this.#appendLock;
+		const target = appendLock && this.#appendLockTarget ? this.#appendLockTarget : undefined;
+		let lockReady = false;
+		try {
+			if (target && appendLock) {
+				assertAppendLockTargetUnchanged(target);
+				const deadline = Date.now() + 5_000;
+				for (;;) {
+					const handle = appendLock(target.lockPath);
+					if (handle) {
+						// A swap between the check above and acquisition would leave this lock in a
+						// namespace other writers no longer see; release it and fail closed.
+						try {
+							assertAppendLockTargetUnchanged(target);
+						} catch (error) {
+							handle.releaseSync();
+							throw error;
+						}
+						this.#appendLockHandle = handle;
+						break;
+					}
+					if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
+					Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+				}
+			}
+			// A cross-runtime writer may use another lock namespace (for example a
+			// different trusted home) or none at all. Native replacement holds an
+			// exclusive flock on the destination inode through validation and exchange;
+			// take the same inode lock on this writer's descriptor before path validation
+			// so an append cannot land on the old inode after exchange.
+			this.#acquireDescriptorLockSync();
+			// A full-disk repair (or any other atomic replacement) renames a new file into
+			// place. Appending through this writer's old descriptor would succeed into a
+			// detached inode while the visible transcript misses the record, so verify under
+			// the lock that the descriptor still names the transcript path's file.
+			this.#assertDescriptorMatchesTranscriptPath();
+			// Capture the base under the lock: this is the serialized transcript the operation
+			// starts from, not a snapshot another writer may already have moved past.
+			let operationBaseStat = preLockStat;
+			try {
+				operationBaseStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+			} catch {
+				// Keep the pre-lock descriptor stat.
+			}
+			this.#lastWriteBaseStat = operationBaseStat;
+			lockReady = true;
+			try {
+				const result = operation();
+				// Still under the lock: no serialized writer has appended since this operation, so
+				// this stat names only this process's own bytes and may become the known view.
+				try {
+					this.#lastWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+				} catch {
+					this.#lastWriteStat = undefined;
+				}
+				return result;
+			} catch (error) {
+				// Still under the lock: no serialized writer has appended since this operation.
+				this.#failedWriteBaseStat = operationBaseStat;
+				this.#failedWriteUnderLock = true;
+				try {
+					this.#failedWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+				} catch {
+					this.#failedWriteStat = operationBaseStat;
+				}
+				if (this.#failedWriteStat && isDiskFullStorageError(error)) {
+					this.#failedWriteSha256 = hashFailedWriteFile(this.#path, this.#failedWriteStat);
+				}
+				throw error;
+			}
 		} catch (error) {
-			failure = error;
+			if (!lockReady) {
+				// Lock setup failed before the transcript was touched. Report the pre-operation
+				// descriptor, but the caller must still tie trust to its own last known view.
+				this.#failedWriteBaseStat = preLockStat;
+				this.#failedWriteStat = preLockStat;
+				this.#failedWriteUnderLock = false;
+			}
+			throw error;
 		} finally {
 			if (this.#appendLockHandle) {
 				const appendLockHandle = this.#appendLockHandle;
@@ -1406,8 +1674,48 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 					}
 				}
 			}
+			this.#releaseDescriptorLockSync();
 		}
-		if (failure !== undefined) throw failure;
+	}
+
+	#acquireDescriptorLockSync(): void {
+		const lock = nativeSessionStorage().flockExclusiveFd;
+		if (typeof lock !== "function") return;
+		const result = lock(this.#fd, 5_000);
+		if (result === "") {
+			this.#descriptorLockHeld = true;
+			return;
+		}
+		if (result === "unsupported") return;
+		if (result === "busy") throw new Error("transcript_busy");
+		throw new Error(`session_transcript_inode_lock_failed:${result}`);
+	}
+
+	#releaseDescriptorLockSync(): void {
+		if (!this.#descriptorLockHeld) return;
+		this.#descriptorLockHeld = false;
+		const unlock = nativeSessionStorage().flockUnlockFd;
+		if (typeof unlock !== "function") return;
+		try {
+			unlock(this.#fd);
+		} catch {
+			// The descriptor's close still releases the advisory lock.
+		}
+	}
+
+	/** Fail closed when the open descriptor no longer names the current transcript path. */
+	#assertDescriptorMatchesTranscriptPath(): void {
+		let pathStat: fs.BigIntStats;
+		let descriptorStat: fs.BigIntStats;
+		try {
+			pathStat = fs.lstatSync(this.#path, { bigint: true });
+			descriptorStat = fs.fstatSync(this.#fd, { bigint: true });
+		} catch (error) {
+			throw new Error("session_transcript_descriptor_stale", { cause: error });
+		}
+		if (!pathStat.isFile() || pathStat.dev !== descriptorStat.dev || pathStat.ino !== descriptorStat.ino) {
+			throw new Error("session_transcript_descriptor_stale");
+		}
 	}
 
 	#flushPending(): void {
@@ -1469,9 +1777,11 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	fsyncSync(): void {
 		this.#assertOpen();
 		try {
-			this.#flushPending();
-			fs.fsyncSync(this.#fd);
-			secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
+			this.#withAppendLockSync(() => {
+				this.#flushPending();
+				fs.fsyncSync(this.#fd);
+				secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
+			});
 		} catch (err) {
 			throw this.#recordError(err);
 		}
@@ -1480,6 +1790,30 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	statSync(): SessionStorageStat {
 		this.#assertOpen();
 		return statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+	}
+
+	failedWriteStat(): SessionStorageStat | undefined {
+		return this.#failedWriteStat;
+	}
+
+	failedWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#failedWriteBaseStat;
+	}
+
+	failedWriteUnderLock(): boolean {
+		return this.#failedWriteUnderLock;
+	}
+
+	failedWriteSha256(): string | undefined {
+		return this.#failedWriteSha256;
+	}
+
+	lastWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#lastWriteBaseStat;
+	}
+
+	lastWriteStat(): SessionStorageStat | undefined {
+		return this.#lastWriteStat;
 	}
 
 	async fsync(): Promise<void> {
@@ -1495,7 +1829,13 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		let flushError: Error | undefined;
 		if (!this.#error) {
 			try {
-				this.#flushPending();
+				if (this.#bufferedBytes > 0) {
+					this.#withAppendLockSync(() => {
+						this.#flushPending();
+					});
+				} else {
+					this.#flushPending();
+				}
 			} catch (err) {
 				flushError = this.#recordError(err);
 			}
@@ -1911,6 +2251,9 @@ function parseSessionStorageLockOwner(bytes: Buffer): SessionStorageLockOwner | 
 	}
 }
 
+const APPEND_LOCK_ENTRY =
+	/^gjc-[a-f0-9]{64}\.append-lock(?:\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.owner\.tmp)?$/;
+
 function exactRemoveSessionStorageLockPathResult(
 	lockPath: string,
 	expected: fs.BigIntStats,
@@ -1920,7 +2263,23 @@ function exactRemoveSessionStorageLockPathResult(
 	try {
 		const parent = fs.lstatSync(path.dirname(lockPath), { bigint: true });
 		if (!parent.isDirectory() || parent.isSymbolicLink()) return { ok: false, code: "parent_mismatch" };
+		let reclaimLock = false;
+		if (
+			process.platform !== "win32" &&
+			!allowHardLink &&
+			expected.nlink === 1n &&
+			APPEND_LOCK_ENTRY.test(path.basename(lockPath))
+		) {
+			try {
+				reclaimLock =
+					path.dirname(lockPath) ===
+					path.join(canonicalPathSync(getTrustedHomeDir()), ".gjc", "runtime", "append-locks");
+			} catch {
+				// Home resolution is optional for cleanup, never for deciding lock ownership.
+			}
+		}
 		return nativeSessionStorage().exactUnlink(lockPath, {
+			reclaimLock,
 			dev: expected.dev,
 			ino: expected.ino,
 			nlink: expected.nlink,
@@ -2327,6 +2686,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				return false;
 			fs.closeSync(fd);
 			fd = undefined;
+			const sourceSha256 = hash.digest("hex");
 			const outcome = nativeSessionStorage().exactReplacePath(
 				sourcePath,
 				destinationPath,
@@ -2338,7 +2698,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					parentIno: parent.ino,
 					size: before.size,
 					mtimeNs: before.mtimeNs,
-					sha256: hash.digest("hex"),
+					sha256: sourceSha256,
 				},
 				{
 					dev: expected.stat.dev,
@@ -2351,8 +2711,46 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					sha256: expected.sha256,
 				},
 			);
-			if (!outcome.ok) return false;
-			fsyncDirectorySync(dir);
+			if (!outcome.ok && outcome.code === "destination_busy")
+				throw new SessionStorageExactReplacementBusyError(destinationPath);
+			if (outcome.ok) {
+				try {
+					fsyncDirectorySync(dir);
+				} catch (error) {
+					const published = verifyPublishedExactReplacement(destinationPath, before, sourceSha256);
+					if (!published) throw error;
+					throw new SessionStorageExactReplacementCommittedError(
+						outcome.code ?? "durability_failed",
+						destinationPath,
+						published,
+						sourceSha256,
+						outcome,
+						{ cause: error },
+					);
+				}
+				return true;
+			}
+			const published = verifyPublishedExactReplacement(destinationPath, before, sourceSha256);
+			if (!published) return false;
+			let durabilityError: unknown;
+			try {
+				fsyncDirectorySync(dir);
+			} catch (error) {
+				durabilityError = error;
+			}
+			// A post-exchange identity mismatch with a detached path means the old
+			// destination inode changed (for example an uncoordinated append landed on
+			// it); keep that evidence visible instead of treating it as a clean success.
+			const detachedPredecessorChanged = outcome.code === "identity_mismatch" && outcome.detachedPath !== undefined;
+			if (durabilityError !== undefined || detachedPredecessorChanged)
+				throw new SessionStorageExactReplacementCommittedError(
+					outcome.code ?? "durability_failed",
+					destinationPath,
+					published,
+					sourceSha256,
+					outcome,
+					durabilityError === undefined ? undefined : { cause: durabilityError },
+				);
 			return true;
 		} finally {
 			if (fd !== undefined) fs.closeSync(fd);

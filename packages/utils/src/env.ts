@@ -2,18 +2,24 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { canonicalEnvKey, getAgentDir, getConfigRootDir, getTrustedHomeDir, pathIdentityKey } from "./dirs";
+import { exportedEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 import {
-	decodeEscapedProjectLiteral,
+	launchProjectDir,
+	type ProjectEnvSnapshot,
 	parseEnvFile,
 	parseEnvFileContent,
 	parseShellEnvFile,
-	projectDeclarationIsDynamic,
+	projectEnvDirs,
 	projectEnvLayerFiles,
 	projectEnvSnapshot,
+	readProjectEnv,
+	recordUserInstalledEnv,
+	startupBunEnv,
+	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
 
 // Re-exported so the public surface of this module is unchanged.
@@ -83,35 +89,33 @@ function loadProjectEnv(): {
 	values: Record<string, string>;
 	loadedValues: Record<string, string>;
 	dynamic: Set<string>;
+	incomplete?: boolean;
 } {
 	const cwd = process.cwd();
 	const nodeEnv = process.env.NODE_ENV || Bun.env.NODE_ENV;
-	// Same file list as projectEnvSnapshot, so a loaded value stays project-controlled.
+	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
 	const values: Record<string, string> = {};
-	const dynamic = new Set<string>();
-	for (const file of files) {
-		const parsed = parseEnvFile(path.join(cwd, file));
-		for (const [rawKey, value] of Object.entries(parsed)) {
-			// Windows environment names are case-insensitive, so the guard lookups
-			// below must see the same key Bun loaded into `process.env`.
-			const key = canonicalEnvKey(rawKey);
+	/** Names whose `$PWD` is the checkout that this worktree session was launched from. */
+	const launched = new Set<string>();
+	for (const dir of projectEnvDirs(cwd)) {
+		// Windows environment names are case-insensitive, so the guard lookups below
+		// must see the same key Bun loaded into `process.env`: these are canonical.
+		for (const [key, value] of readProjectEnv(dir, files)) {
 			values[key] = value;
-			// Track dynamic provenance only for the winning declaration.
-			// Escaped dollars are literals, matching projectEnvSnapshot.
-			if (projectDeclarationIsDynamic(value)) dynamic.add(key);
-			else dynamic.delete(key);
+			if (dir === launchProjectDir()) launched.add(key);
 		}
 	}
-	// Quoted escapes are not `$` or backticks, but Bun autoload decodes `\n`
-	// and `\r` inside double quotes. `projectEnvSnapshot` already refuses that
-	// shape. Union those keys. Do not copy its values: an unparsed declaration
-	// is stored there as "" and must not overlay this layer. File selection
-	// stays above, so a higher static layer still clears a lower dynamic one.
-	for (const key of projectEnvSnapshot(cwd).dynamic) dynamic.add(key);
+	// Provenance also covers what Bun's autoload read from these files, which can
+	// differ from the values this function installs, so it is kept separate.
+	const { values: declared, dynamic, incomplete } = projectEnvSnapshot(cwd);
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
+	const expand = (key: string): string =>
+		expandProjectEnvValue(values[key] ?? "", name =>
+			name === "PWD" && launched.has(key) ? launchProjectDir() : resolveProjectValue(canonicalEnvKey(name)),
+		);
 	const resolveProjectValue = (key: string): string | undefined => {
 		const inherited = Bun.env[key];
 		if (inherited !== undefined) return inherited;
@@ -120,23 +124,16 @@ function loadProjectEnv(): {
 		if (!Object.hasOwn(values, key) || resolving.has(key)) return undefined;
 
 		resolving.add(key);
-		const value = expandProjectEnvValue(values[key] ?? "", name => resolveProjectValue(canonicalEnvKey(name)));
+		const value = expand(key);
 		resolving.delete(key);
 		resolved.set(key, value);
 		return value;
 	};
-	for (const [key, value] of Object.entries(values)) {
-		resolved.set(
-			key,
-			expandProjectEnvValue(value, name => resolveProjectValue(canonicalEnvKey(name))),
-		);
-	}
-	// Expansion already read the raw text. Equality then uses Bun's decoded literal
-	// for a declaration that is not dynamic, including an escaped dollar.
-	for (const key of Object.keys(values)) {
-		if (!dynamic.has(key)) values[key] = decodeEscapedProjectLiteral(values[key] ?? "");
-	}
-	return { values, loadedValues: Object.fromEntries(resolved), dynamic };
+	for (const key of Object.keys(values)) resolved.set(key, expand(key));
+	const loadedValues = Object.fromEntries(resolved);
+	return incomplete
+		? { values: declared, loadedValues, dynamic, incomplete }
+		: { values: declared, loadedValues, dynamic };
 }
 
 function resolveFileEnvValue(file: Record<string, string>, name: string): string | undefined {
@@ -188,11 +185,10 @@ function filterCredentialInheritedEnv(env: Record<string, string | undefined>): 
 		// dynamic dotenv declaration is also ambiguous even when expansion changes
 		// its runtime value. Exclude those from the credential-only snapshot while
 		// keeping them available through $env.
-		const projectValue = resolveFileEnvValue(projectEnv, key);
-		if (projectValue !== undefined && (projectSnapshot.dynamic.has(canonicalEnvKey(key)) || projectValue === value))
-			continue;
+		if (projectSnapshot.dynamic.has(canonicalEnvKey(key)) || resolveFileEnvValue(projectEnv, key) === value) continue;
 
-		result[key] = value;
+		// Lookups use the canonical name. Windows hands out the shell's own spelling.
+		result[canonicalEnvKey(key)] = value;
 	}
 	return result;
 }
@@ -204,8 +200,19 @@ const projectSnapshot = loadProjectEnv();
 const projectEnv = projectSnapshot.values;
 
 /** Project dotenv as it was when this module loaded, before a later `chdir` or file delete. */
-export function startupProjectEnvSnapshot(): { values: Record<string, string>; dynamic: Set<string> } {
-	return { values: projectSnapshot.values, dynamic: projectSnapshot.dynamic };
+export function startupProjectEnvSnapshot(): ProjectEnvSnapshot {
+	return projectSnapshot.incomplete
+		? {
+				values: projectSnapshot.values,
+				loadedValues: projectSnapshot.loadedValues,
+				dynamic: projectSnapshot.dynamic,
+				incomplete: true,
+			}
+		: {
+				values: projectSnapshot.values,
+				loadedValues: projectSnapshot.loadedValues,
+				dynamic: projectSnapshot.dynamic,
+			};
 }
 const authoritativeHomeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
 const declaredHomeKey = canonicalEnvKey(authoritativeHomeKey);
@@ -227,8 +234,7 @@ try {
 // a symlink home, or a bind mount compares unequal and would load the checkout
 // as the trusted home. Keep the lexical check, then compare device/inode, then
 // `pathIdentityKey` when the filesystem has no usable inode.
-function credentialHomeMatchesCwd(home: string): boolean {
-	const cwd = process.cwd();
+function credentialHomeIsProject(home: string, cwd: string): boolean {
 	if (path.resolve(home) === path.resolve(cwd)) return true;
 	try {
 		const left = fs.statSync(home, { bigint: true });
@@ -244,9 +250,11 @@ function credentialHomeMatchesCwd(home: string): boolean {
 }
 
 // Eagerly parse the trusted user's env files and the project .env (from cwd).
-// When cwd is that home, both the dotenv and the shell startup files are the
-// checkout, so neither is a credential source.
-const credentialHomeIsCwd = trustedEnvHome !== undefined && credentialHomeMatchesCwd(trustedEnvHome);
+// When cwd, or the checkout this worktree session was launched from, is that home, both the
+// dotenv and the shell startup files are the checkout, so neither is a credential source.
+const credentialHomeIsCwd =
+	trustedEnvHome !== undefined &&
+	projectEnvDirs(process.cwd()).some(dir => credentialHomeIsProject(trustedEnvHome as string, dir));
 const homeShellEnv =
 	trustedEnvHome && !credentialHomeIsCwd
 		? {
@@ -260,9 +268,11 @@ const homeShellEnv =
 const homeEnv = trustedEnvHome && !credentialHomeIsCwd ? parseEnvFile(path.join(trustedEnvHome, ".env")) : {};
 let piEnv: Record<string, string> = {};
 let agentEnv: Record<string, string> = {};
+let agentEnvDir: string | undefined;
 try {
 	piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-	agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
+	agentEnvDir = getAgentDir();
+	agentEnv = parseEnvFile(path.join(agentEnvDir, ".env"));
 } catch {
 	// Keep credential resolution fail-closed when trusted user state is unavailable.
 }
@@ -364,6 +374,15 @@ function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void
  * the same string the project declares, or the project declaration is dynamic.
  * A dynamic declaration is ambiguous, so a different shell value is dropped too.
  * An escaped dollar is a literal, not a dynamic declaration.
+ * `GJC_AGY_CLI_PATH`, `GJC_AGY_MODE`, and `GJC_AGY_PERMISSION_MODE` select the
+ * spawned Antigravity executable, whether native-agent mode bypasses GJC's MCP
+ * tool bridge, and how ACP permission prompts are answered. `GJC_DEVIN_CLI_PATH`
+ * and `GJC_DEVIN_PERMISSION_MODE` select the spawned Devin executable and how its
+ * ACP permission prompts are answered. A repository `.env` must not select either
+ * executable or Antigravity's native mode, and must not loosen a permission mode.
+ * An unset permission mode means `allow`, so a restrictive runtime value is kept
+ * even when the project declares it: dropping it could discard an operator's `deny`.
+ * A blank mode is removed so a user or agent `.env` value can fill it.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -372,7 +391,43 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"HINDSIGHT_API_URL",
 	"PI_COMPILED",
 	"GJC_SDK_DISABLE",
+	"GJC_AGY_CLI_PATH",
+	"GJC_AGY_MODE",
+	"GJC_AGY_PERMISSION_MODE",
+	"GJC_DEVIN_CLI_PATH",
+	"GJC_DEVIN_PERMISSION_MODE",
 ] as const;
+
+/**
+ * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
+ * permission modes, and switches that keep session content on the machine or turn a feature
+ * off. Each has the value to pass on and the test its reader applies, so that a value the
+ * reader does not recognise, such as `GJC_DISABLE_TELEMETRY=" 1 "`, is no restriction here.
+ */
+const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string) => boolean]> = new Map([
+	["GJC_AGY_PERMISSION_MODE", ["deny", value => !["", "allow"].includes(value.trim().toLowerCase())]],
+	["GJC_DEVIN_PERMISSION_MODE", ["deny", value => !["", "allow"].includes(value.trim().toLowerCase())]],
+	["DEVIN_PERMISSION_MODE", ["normal", value => value.trim().toLowerCase() === "normal"]],
+	["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
+	["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value.trim().toLowerCase())]],
+	["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
+	["HINDSIGHT_AUTO_RECALL", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
+	["HINDSIGHT_AUTO_RETAIN", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
+	["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
+]);
+
+/**
+ * The value that stands for `value` if it is such a restriction. A filter that cannot tell a
+ * project's value from an equal shell export passes this on instead of dropping the name,
+ * which could discard the operator's restriction. The original text is not repeated: some
+ * settings accept any, and a project can make it another variable's value with `$NAME`.
+ * `key` is a canonical name.
+ */
+export function restrictiveSetting(key: string, value: string | undefined): string | undefined {
+	if (value === undefined) return undefined;
+	const [passedOn, restricts] = RESTRICTIVE_SETTINGS.get(key) ?? [];
+	return restricts?.(value) ? passedOn : undefined;
+}
 
 // Bun may have loaded cwd/.env before JS runs. Drop a value the project declares
 // (same provenance rule as the credential snapshot) and never copy it below.
@@ -402,9 +457,11 @@ if (scrubHindsightDefaultSpawn) {
 }
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
+	const runtime = Bun.env[name];
+	if (name.endsWith("_PERMISSION_MODE") && runtime?.trim() === "") delete Bun.env[name];
+	if (restrictiveSetting(key, runtime) !== undefined) continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
-	const runtime = Bun.env[name];
 	if (
 		runtime !== undefined &&
 		(projectSnapshot.dynamic.has(key) || runtime === declared || runtime.trim() === declared)
@@ -414,6 +471,29 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 }
 if (hindsightSpawnBaseline !== undefined) installHindsightDefaultSpawnEnv(hindsightSpawnBaseline);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
+
+/** The user's own files, highest precedence first. */
+const userEnvFiles = [agentEnv, piEnv, homeEnv, homeShellEnv];
+
+// A project `.env` wins over the user's files, but must not lift a restriction set there.
+// Drop its value, whether Bun loaded it or the loop below would: the user's is as strict as
+// the setting gets. A value that only the shell can have set still wins.
+for (const key of RESTRICTIVE_SETTINGS.keys()) {
+	const declared = projectEnv[key];
+	const dynamic = projectSnapshot.dynamic.has(key);
+	if (declared === undefined && !dynamic) continue;
+	// The first one set, else an empty one, as in the loop below. These files keep names as written.
+	const own = userEnvFiles
+		.flatMap(file => Object.entries(file))
+		.filter(([name]) => canonicalEnvKey(name) === key)
+		.map(([, value]) => value);
+	if (restrictiveSetting(key, own.find(Boolean) ?? own[0]) === undefined) continue;
+	const runtime = Bun.env[key];
+	// The loop below fills an empty name too.
+	if (runtime && !dynamic && runtime !== declared && runtime.trim() !== declared) continue;
+	delete Bun.env[key];
+	projectDeniedKeys.add(key);
+}
 
 /**
  * Per-launch managed-owner context. Only a launcher or the managed-owner supervisor
@@ -436,17 +516,82 @@ const LAUNCHER_ONLY_ENV_NAMES = [
 	"GJC_TMUX_OWNER_GENERATION",
 	"GJC_TMUX_OWNER_SERVER_KEY",
 	"GJC_TMUX_LAUNCHED",
+	TMUX_LAUNCH_PROJECT_ENV,
 ] as const;
 const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEnvKey));
 
-for (const file of [projectSnapshot.loadedValues, agentEnv, piEnv, homeEnv, homeShellEnv]) {
+/** What the loop below fills from the user's own files, by canonical name. */
+const userFileEnv = new Map<string, string>();
+
+for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
+			if (file !== projectSnapshot.loadedValues) {
+				recordUserInstalledEnv(key, file[key]);
+				userFileEnv.set(canonicalEnvKey(key), file[key]);
+			}
 		}
 	}
+}
+
+/**
+ * What the user's own files set `name` to, as the loop above reads them, also when the
+ * project `.env` sets it too and so hides their value.
+ */
+export function userFileEnvValue(name: string): string | undefined {
+	const key = canonicalEnvKey(name);
+	if (launcherOnlyKeys.has(key)) return undefined;
+	return userEnvFiles
+		.flatMap(file => Object.entries(file))
+		.find(([declared, value]) => value && canonicalEnvKey(declared) === key)?.[1];
+}
+
+/**
+ * A copy of `env` without the values this process filled from the user's own `.env` and
+ * shell startup files, for a gjc child that reads the same files. Passed on, they would
+ * look like shell exports there and win over the `.env` of the child's own project.
+ */
+export function withoutUserFileEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+	const kept = { ...env };
+	for (const name of Object.keys(kept)) {
+		if (kept[name] !== undefined && userFileEnv.get(canonicalEnvKey(name)) === kept[name]) delete kept[name];
+	}
+	return kept;
+}
+
+/**
+ * The environment for a gjc child that loads the same project `.env` files again. Its `BUN_ENV`
+ * is the one this process was started with, which Bun selected the files by. With one that a
+ * project file set, the child would select other files than this process did, and take the values
+ * from this one's for exported ones. Where Bun loaded the files itself, `startupBunEnv` can already
+ * be a project's, so the value comes from the environment the process was started with.
+ */
+export function sameProjectChildEnv(): Record<string, string> {
+	const kept = withoutUserFileEnv(process.env);
+	for (const name of Object.keys(kept)) if (canonicalEnvKey(name) === "BUN_ENV") delete kept[name];
+	const exported = exportedEnvValue("BUN_ENV");
+	const bunEnv = exported === null ? startupBunEnv : exported;
+	if (bunEnv !== undefined) kept.BUN_ENV = bunEnv;
+	return Object.fromEntries(Object.entries(kept).filter((entry): entry is [string, string] => entry[1] !== undefined));
+}
+
+/**
+ * The values of this process's agent `.env` that a child with another agent directory needs
+ * passed on, because it does not read that file: those that its own agent `.env` does not set.
+ * A blank one counts, as it turns some settings off.
+ */
+export function agentFileEnvForChild(childAgentDir: string): Record<string, string> {
+	if (agentEnvDir !== undefined && path.resolve(agentEnvDir) === path.resolve(childAgentDir)) return {};
+	const childSets = new Set(Object.keys(parseEnvFile(path.join(childAgentDir, ".env"))).map(canonicalEnvKey));
+	return Object.fromEntries(
+		Object.entries(agentEnv).filter(([name]) => {
+			const key = canonicalEnvKey(name);
+			return !launcherOnlyKeys.has(key) && !childSets.has(key);
+		}),
+	);
 }
 
 /**

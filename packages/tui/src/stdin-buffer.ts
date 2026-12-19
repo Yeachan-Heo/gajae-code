@@ -43,6 +43,12 @@ const PROBE_FRAGMENT_MAX_BYTES = 256;
 const PROBE_ESCAPE_HOLD_MAX_MS = 150;
 const PROBE_REPLY_WINDOW_MS = 2500;
 
+const PROBE_OSC_PREFIX_PATTERN = /^\x1b\][^\x07\x1b]*$/;
+const PROBE_CSI_PREFIX_PATTERN = /^\x1b\[\??[\d;]*$/;
+const SGR_MOUSE_SEQUENCE_PATTERN = /^\x1b\[<\d+;\d+;\d+[Mm]$/;
+const UNMODIFIED_KITTY_PRINTABLE_PATTERN = /^\x1b\[(\d+)(?::\d*)?(?::\d+)?u$/;
+const ESCAPE_RUN_PATTERN = /^\x1b{2,}$/;
+
 /**
  * True when the buffer is an escape sequence that only a terminal reply can
  * complete: an OSC without its BEL/ST terminator (OSC 11 background color) or a
@@ -50,9 +56,9 @@ const PROBE_REPLY_WINDOW_MS = 2500;
  * SGR mouse prefixes are excluded; they have their own quarantine.
  */
 function isIncompleteProbeReplyPrefix(buffer: string): boolean {
-	if (buffer.length > PROBE_FRAGMENT_MAX_BYTES) return false;
-	if (/^\x1b\][^\x07\x1b]*$/.test(buffer)) return true;
-	return /^\x1b\[\??[\d;]*$/.test(buffer);
+	if (buffer.length > PROBE_FRAGMENT_MAX_BYTES || buffer.charCodeAt(0) !== 0x1b) return false;
+	if (PROBE_OSC_PREFIX_PATTERN.test(buffer)) return true;
+	return PROBE_CSI_PREFIX_PATTERN.test(buffer);
 }
 
 /**
@@ -83,7 +89,15 @@ function isRawMultilineBurst(text: string): boolean {
 
 /** True for complete SGR mouse CSI reports. These remain control input, never text. */
 export function isSgrMouseSequence(sequence: string): boolean {
-	return /^\x1b\[<\d+;\d+;\d+[Mm]$/.test(sequence);
+	if (
+		sequence.length < 9 ||
+		sequence.charCodeAt(0) !== 0x1b ||
+		sequence.charCodeAt(1) !== 0x5b ||
+		sequence.charCodeAt(2) !== 0x3c
+	) {
+		return false;
+	}
+	return SGR_MOUSE_SEQUENCE_PATTERN.test(sequence);
 }
 
 /** True when a buffered sequence begins an SGR mouse report, valid or not. */
@@ -294,7 +308,15 @@ function isCompleteApcSequence(data: string): "complete" | "incomplete" {
  * Split accumulated buffer into complete sequences
  */
 function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | undefined {
-	const match = sequence.match(/^\x1b\[(\d+)(?::\d*)?(?::\d+)?u$/);
+	if (
+		sequence.length < 4 ||
+		sequence.charCodeAt(0) !== 0x1b ||
+		sequence.charCodeAt(1) !== 0x5b ||
+		sequence.charCodeAt(sequence.length - 1) !== 0x75
+	) {
+		return undefined;
+	}
+	const match = UNMODIFIED_KITTY_PRINTABLE_PATTERN.exec(sequence);
 	if (!match) return undefined;
 
 	const codepoint = parseInt(match[1]!, 10);
@@ -321,7 +343,8 @@ function continuesAsStringTerminator(remaining: string, index: number): boolean 
  * continuation must split the run first.
  */
 function splitResolvedEscapeRun(buffer: string): string[] {
-	return /^\x1b{2,}$/.test(buffer) ? buffer.split("") : [buffer];
+	if (buffer.length < 2 || buffer.charCodeAt(0) !== 0x1b) return [buffer];
+	return ESCAPE_RUN_PATTERN.test(buffer) ? buffer.split("") : [buffer];
 }
 
 /**

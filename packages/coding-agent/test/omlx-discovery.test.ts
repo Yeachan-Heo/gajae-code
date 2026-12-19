@@ -7,6 +7,9 @@ import { hookFetch, Snowflake } from "@gajae-code/utils";
 import { kNoAuth } from "../src/config/model-auth";
 import { ModelRegistry } from "../src/config/model-registry";
 import { AuthStorage } from "../src/session/auth-storage";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
+
+routeDiscoveryThroughGlobalFetch();
 
 describe("ModelRegistry oMLX Discovery", () => {
 	let tempDir: string;

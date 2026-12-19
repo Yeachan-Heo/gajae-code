@@ -16,8 +16,9 @@ Show the retained output buffer for one or more background jobs without waiting.
 - Prefer `tail` over polling when you only need to peek at progress, so the conversation can continue without flooding the TUI.
 
 ## `poll: [id, …]`
-Block until the specified jobs finish or the wait window (~30 s, not configurable) elapses.
-- Use when you are genuinely blocked on a result and have no other work to do.
+Observe until any watched running job finishes or the configured `async.pollWaitDuration` window elapses (default 30 seconds; choices 5s, 10s, 30s, 1m, 5m). This is not an all-job barrier.
+- When your next step depends on newly launched work, set `await:true` on async bash, monitor, or the individual task items, then end the turn. The runtime waits for all awaited outcomes without model polling, including while a goal or todo is active.
+- Use poll to inspect already-running jobs or intervene; it cannot retroactively enroll work in the await barrier.
 - Returns the current snapshot when the timer elapses; running jobs remain running.
 - Completed jobs include their final output in the returned snapshot.
 - A new user message ends the wait immediately (no grace window, same as `subagent` await): the call returns the current snapshot plus a `Job await interrupted by a new user message` line. The jobs keep running and still deliver their results automatically, so handle the message next instead of re-polling.

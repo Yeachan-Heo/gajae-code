@@ -71,6 +71,7 @@ function resolveBaseUrl(): string {
 /** Find Kimi search credentials from environment or AuthStorage. */
 async function findApiKey(
 	authStorage: AuthStorage,
+	baseUrl: string,
 	sessionId: string | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<string | null> {
@@ -79,17 +80,18 @@ async function findApiKey(
 	if (envKey) return envKey;
 
 	return (
-		(await authStorage.getApiKey("moonshot", sessionId, { signal })) ??
-		(await authStorage.getApiKey("kimi-code", sessionId, { signal })) ??
+		(await authStorage.getApiKey("moonshot", sessionId, { signal, baseUrl })) ??
+		(await authStorage.getApiKey("kimi-code", sessionId, { signal, baseUrl })) ??
 		null
 	);
 }
 
 async function callKimiSearch(
+	baseUrl: string,
 	apiKey: string,
 	params: { query: string; limit: number; includeContent: boolean; signal?: AbortSignal },
 ): Promise<{ response: KimiSearchResponse; requestId?: string }> {
-	const response = await fetch(resolveBaseUrl(), {
+	const response = await fetch(baseUrl, {
 		method: "POST",
 		headers: {
 			Accept: "application/json",
@@ -123,7 +125,8 @@ async function callKimiSearch(
 
 /** Execute Kimi web search. */
 export async function searchKimi(params: KimiSearchParams): Promise<SearchResponse> {
-	const apiKey = await findApiKey(params.authStorage, params.sessionId, params.signal);
+	const baseUrl = resolveBaseUrl();
+	const apiKey = await findApiKey(params.authStorage, baseUrl, params.sessionId, params.signal);
 	if (!apiKey) {
 		throw new Error(
 			"Kimi search credentials not found. Set MOONSHOT_SEARCH_API_KEY, KIMI_SEARCH_API_KEY, MOONSHOT_API_KEY, or login with 'gjc /login moonshot'.",
@@ -131,7 +134,7 @@ export async function searchKimi(params: KimiSearchParams): Promise<SearchRespon
 	}
 
 	const limit = clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
-	const { response, requestId } = await callKimiSearch(apiKey, {
+	const { response, requestId } = await callKimiSearch(baseUrl, apiKey, {
 		query: params.query,
 		limit,
 		includeContent: params.include_content ?? false,

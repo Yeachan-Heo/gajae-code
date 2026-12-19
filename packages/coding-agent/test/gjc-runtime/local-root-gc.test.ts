@@ -1,15 +1,18 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getLocalRootsDir } from "@gajae-code/utils";
 import type { GcContext } from "../../src/gjc-runtime/gc-runtime";
+import { initializeLocalRoot, resolveLocalRoot, resolveLocalUrlToPath } from "../../src/internal-urls/local-protocol";
 import { localRootsGcAdapter } from "../../src/internal-urls/local-root-gc";
+import { writeFileAtomically } from "../../src/tools/atomic-file-write";
 
 /**
- * `resolveLocalRoot` gives every session its own `<tmp>/gjc-local/<session-id>`
- * directory and seeds it with a migration marker. Nothing removed them, so a
- * machine accumulated one per session forever — mostly marker-only, because most
- * sessions never write a `local://` file.
+ * `resolveLocalRoot` gives every session its own persistent agent-state
+ * `local/<session-id>` directory and seeds it with a migration marker. Marker-only
+ * roots are collectible after a grace window; roots with data remain available.
  *
  * Eligibility is deliberately narrow: marker-only **and** past a grace window.
  * A directory holding real content is never touched, and a session that just
@@ -24,12 +27,12 @@ const tempDirs: string[] = [];
 function makeTmpRoot(): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-local-gc-test-"));
 	tempDirs.push(dir);
-	fs.mkdirSync(path.join(dir, "gjc-local"), { recursive: true });
+	fs.mkdirSync(getLocalRootsDir(dir), { recursive: true });
 	return dir;
 }
 
-function seedRoot(tmpRoot: string, id: string, opts: { extra?: string; ageMs?: number } = {}): string {
-	const dir = path.join(tmpRoot, "gjc-local", id);
+function seedRoot(agentDir: string, id: string, opts: { extra?: string; ageMs?: number } = {}): string {
+	const dir = path.join(getLocalRootsDir(agentDir), id);
 	fs.mkdirSync(dir, { recursive: true });
 	fs.writeFileSync(path.join(dir, MARKER), "absent\n");
 	if (opts.extra) fs.writeFileSync(path.join(dir, opts.extra), "payload");
@@ -40,12 +43,13 @@ function seedRoot(tmpRoot: string, id: string, opts: { extra?: string; ageMs?: n
 	return dir;
 }
 
-function ctxFor(tmpRoot: string): GcContext {
+function ctxFor(agentDir: string): GcContext {
 	return {
 		probe: (() => "dead") as unknown as GcContext["probe"],
 		force: false,
-		env: { ...process.env, TMPDIR: tmpRoot },
+		env: process.env,
 		cwd: process.cwd(),
+		agentDir,
 	};
 }
 
@@ -122,5 +126,104 @@ describe("local root GC", () => {
 		expect(byId.get("a-stale")?.removable).toBe(true);
 		expect(byId.get("b-fresh")?.removable).toBe(false);
 		expect(byId.get("c-used")?.removable).toBe(false);
+	});
+
+	it("rejects a symlinked candidate without removing the linked marker", async () => {
+		if (process.platform === "win32") return;
+		const tmpRoot = makeTmpRoot();
+		const outside = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-local-gc-outside-"));
+		tempDirs.push(outside);
+		const target = path.join(outside, "target");
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, MARKER), "absent\n");
+		const when = new Date(Date.now() - PAST_GRACE_MS);
+		fs.utimesSync(target, when, when);
+		const candidate = path.join(getLocalRootsDir(tmpRoot), "symlink-candidate");
+		fs.symlinkSync(target, candidate);
+
+		const collect = await localRootsGcAdapter.collect(ctxFor(tmpRoot));
+		expect(collect.errors).toEqual([]);
+		const record = collect.records.find(entry => entry.id === "symlink-candidate");
+		expect(record?.status).toBe("not_directory");
+		expect(record?.stale).toBe(false);
+		expect(record?.removable).toBe(false);
+		if (record) expect((await localRootsGcAdapter.prune(record, ctxFor(tmpRoot))).removed).toBe(false);
+		expect(fs.lstatSync(candidate).isSymbolicLink()).toBe(true);
+		expect(fs.readFileSync(path.join(target, MARKER), "utf8")).toBe("absent\n");
+	});
+
+	it("rejects a candidate swapped for a symlink between collect and prune", async () => {
+		if (process.platform === "win32") return;
+		const tmpRoot = makeTmpRoot();
+		const outside = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-local-gc-swap-"));
+		tempDirs.push(outside);
+		const target = path.join(outside, "target");
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, MARKER), "absent\n");
+		const when = new Date(Date.now() - PAST_GRACE_MS);
+		fs.utimesSync(target, when, when);
+		const dir = seedRoot(tmpRoot, "swapped-session", { ageMs: PAST_GRACE_MS });
+		const [record] = (await localRootsGcAdapter.collect(ctxFor(tmpRoot))).records;
+		expect(record.removable).toBe(true);
+		fs.rmSync(dir, { recursive: true, force: true });
+		fs.symlinkSync(target, dir);
+
+		const outcome = await localRootsGcAdapter.prune(record, ctxFor(tmpRoot));
+		expect(outcome.removed).toBe(false);
+		expect(outcome.skipped).toContain("not_directory");
+		expect(fs.lstatSync(dir).isSymbolicLink()).toBe(true);
+		expect(fs.readFileSync(path.join(target, MARKER), "utf8")).toBe("absent\n");
+	});
+
+	it("preserves a file published after prune's final classification", async () => {
+		const tmpRoot = makeTmpRoot();
+		const dir = seedRoot(tmpRoot, "publication-race", { ageMs: PAST_GRACE_MS });
+		const [record] = (await localRootsGcAdapter.collect(ctxFor(tmpRoot))).records;
+		const originalStat = fsAsync.stat;
+		const stat = spyOn(fsAsync, "stat").mockImplementation((async (target: fs.PathLike) => {
+			const result = await originalStat(target);
+			if (target === dir) {
+				// The classifier already observed an empty, aged root. Publish before
+				// deletion starts, without changing the stat it will act on.
+				fs.writeFileSync(path.join(dir, "published.txt"), "retained payload");
+			}
+			return result;
+		}) as typeof fsAsync.stat);
+		try {
+			const outcome = await localRootsGcAdapter.prune(record, ctxFor(tmpRoot));
+			expect(outcome.removed).toBe(false);
+			expect(fs.readFileSync(path.join(dir, "published.txt"), "utf8")).toBe("retained payload");
+		} finally {
+			stat.mockRestore();
+		}
+	});
+
+	it("reinitializes and rebinds a managed root pruned before an in-flight write publishes", async () => {
+		const agentDir = makeTmpRoot();
+		fs.chmodSync(getLocalRootsDir(agentDir), 0o700);
+		const sessionId = `pruned-writer-${crypto.randomUUID()}`;
+		const options = {
+			getAgentDir: () => agentDir,
+			getSessionId: () => sessionId,
+			isManagedDestination: () => true,
+		};
+		const localRoot = resolveLocalRoot(options);
+		await initializeLocalRoot(options);
+		expect(fs.readFileSync(path.join(localRoot, MARKER), "utf8")).toBe("absent\n");
+		const when = new Date(Date.now() - PAST_GRACE_MS);
+		fs.utimesSync(localRoot, when, when);
+		const [record] = (await localRootsGcAdapter.collect(ctxFor(agentDir))).records;
+		expect(record.status).toBe("marker_only");
+		expect(record.removable).toBe(true);
+		expect((await localRootsGcAdapter.prune(record, ctxFor(agentDir))).removed).toBe(true);
+		expect(fs.existsSync(localRoot)).toBe(false);
+
+		const destination = path.join(localRoot, "late.txt");
+		await writeFileAtomically(destination, "late payload", { localProtocolOptions: options });
+		expect(fs.readFileSync(destination, "utf8")).toBe("late payload");
+		expect(fs.readFileSync(path.join(localRoot, MARKER), "utf8")).toBe("absent\n");
+		expect(resolveLocalUrlToPath("local://late.txt", options)).toBe(destination);
+		const after = (await localRootsGcAdapter.collect(ctxFor(agentDir))).records.find(entry => entry.id === sessionId);
+		expect(after?.status).toBe("in_use");
 	});
 });

@@ -33,17 +33,44 @@ const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 
+const NON_ASCII_PATTERN = /[^\x00-\x7f]/;
+
+function isAsciiText(str: string): boolean {
+	if (str.length === 0) return true;
+	if (str.length === 1) return str.charCodeAt(0) <= 0x7f;
+	return !NON_ASCII_PATTERN.test(str);
+}
+
 function sanitizeLoadedText(text: string): string {
 	// Normalize CRLF/CR → LF, then strip C0 control chars except \n.
-	return replaceTabs(text.replace(/\r\n?/g, "\n"))
-		.replace(/[\x00-\x09\x0b-\x1f]/g, "")
-		.normalize("NFC");
+	const cleaned = replaceTabs(text.replace(/\r\n?/g, "\n")).replace(/[\x00-\x09\x0b-\x1f]/g, "");
+	return isAsciiText(cleaned) ? cleaned : cleaned.normalize("NFC");
 }
 
 function insertTextNfcAt(line: string, cursorCol: number, text: string): { line: string; cursorCol: number } {
+	if (isAsciiText(text) && isAsciiText(line)) {
+		if (cursorCol >= line.length) {
+			return {
+				line: line + text,
+				cursorCol: line.length + text.length,
+			};
+		}
+		const before = line.slice(0, cursorCol);
+		const after = line.slice(cursorCol);
+		return {
+			line: before + text + after,
+			cursorCol: before.length + text.length,
+		};
+	}
 	const before = line.slice(0, cursorCol);
 	const after = line.slice(cursorCol);
-	const beforeWithInsert = (before + text).normalize("NFC");
+	const beforeWithInsert = isAsciiText(text) && isAsciiText(before) ? before + text : (before + text).normalize("NFC");
+	if (after.length === 0 || isAsciiText(after)) {
+		return {
+			line: beforeWithInsert + after,
+			cursorCol: beforeWithInsert.length,
+		};
+	}
 	return {
 		line: (beforeWithInsert + after).normalize("NFC"),
 		cursorCol: beforeWithInsert.length,
@@ -354,14 +381,22 @@ interface LayoutLine {
 	cursorPos?: number;
 }
 
-interface LayoutCacheKey {
+interface LayoutCache {
 	docVersion: number;
 	contentWidth: number;
-	optionsKey: string;
-}
-
-interface LayoutCache {
-	key: LayoutCacheKey;
+	borderVisible: boolean;
+	borderStyle: EditorBorderStyle;
+	closedBorderBox: boolean;
+	inputPrefix: string | undefined;
+	inputPrefixWidth: number;
+	placeholder: string | undefined;
+	promptGutter: string | undefined;
+	useTerminalCursor: boolean;
+	cursorOverride: string | undefined;
+	cursorOverrideWidth: number | undefined;
+	autocompleteState: "regular" | "force" | null;
+	autocompletePrefix: string;
+	autocompleteHint: string | undefined;
 	cursorLine: number;
 	cursorCol: number;
 	lines: LayoutLine[];
@@ -397,6 +432,18 @@ interface HistoryStorage {
 }
 
 type HistoryCursorAnchor = "start" | "end";
+
+interface HistoryDraft {
+	text: string;
+	owner: object;
+	restore: () => void;
+}
+
+interface HistoryDraftSlot extends HistoryDraft {
+	capture: (text: string) => HistoryDraft | undefined;
+	clear: () => void;
+	displaced?: boolean;
+}
 
 /** Test-only performance counters for advisory baseline tests. */
 export const __editorPerfCounters = {
@@ -477,6 +524,9 @@ export class Editor implements Component, Focusable {
 
 	// Prompt history for up/down navigation
 	#history: string[] = [];
+	// One temporary entry ahead of ordinary history, never serialized or merged by text.
+	#historyDraft?: HistoryDraftSlot;
+	#currentDraft?: HistoryDraft;
 	#historyIndex: number = -1; // -1 = not browsing, 0 = most recent, 1 = older, etc.
 	#historyStorage?: HistoryStorage;
 	#historyStorageLoader?: () => Promise<HistoryStorage | undefined>;
@@ -651,7 +701,8 @@ export class Editor implements Component, Focusable {
 			if (merged.length >= 100) break;
 		}
 		this.#history = merged;
-		this.#historyIndex = -1;
+		// Loading older entries leaves the temporary entry at index zero.
+		if (!this.#historyDraft) this.#historyIndex = -1;
 	}
 
 	setHistoryStorageLoader(loader: (() => Promise<HistoryStorage | undefined>) | undefined): void {
@@ -669,6 +720,32 @@ export class Editor implements Component, Focusable {
 		return this.#historyStorageLoad;
 	}
 
+	setHistoryDraft(draft: HistoryDraftSlot): void {
+		// Editing exits history but retains the attachment owner. Refresh the recalled
+		// entry on refusal and keep the draft displaced by Up one Down away.
+		if (this.#currentDraft && this.#historyDraft?.owner === draft.owner) {
+			this.#historyDraft = draft;
+			this.#historyIndex = 0;
+			return;
+		}
+		this.#historyDraft = draft;
+		this.#currentDraft = undefined;
+		this.#historyIndex = -1;
+	}
+
+	consumeHistoryDraft(owner: object): void {
+		if (this.#historyDraft?.owner !== owner) return;
+		// Enter resets browsing before acceptance. Keep a different draft reachable by Down,
+		// or by Up if the user has already started another message.
+		const current = this.#currentDraft;
+		this.#historyDraft =
+			current && (current.owner !== owner || current.text !== this.#historyDraft.text)
+				? { ...this.#historyDraft, ...current, displaced: true }
+				: undefined;
+		this.#currentDraft = undefined;
+		this.#historyIndex = -1;
+	}
+
 	/**
 	 * Add a prompt to history for up/down arrow navigation.
 	 * Called after successful submission.
@@ -676,6 +753,7 @@ export class Editor implements Component, Focusable {
 	addToHistory(text: string): void {
 		const trimmed = text.trim();
 		if (!trimmed) return;
+		if (this.#historyDraft) this.#historyIndex = -1;
 		// Don't add consecutive duplicates
 		if (this.#history.length > 0 && this.#history[0] === trimmed) return;
 		this.#history.unshift(trimmed);
@@ -717,23 +795,30 @@ export class Editor implements Component, Focusable {
 
 	#navigateHistory(direction: 1 | -1): void {
 		this.#resetKillSequence();
-		if (this.#history.length === 0) {
+		const draft = this.#historyDraft;
+		const offset = draft ? 1 : 0;
+		const previousIndex = this.#historyIndex;
+		const newIndex = previousIndex - direction; // Up(-1) increases index, Down(1) decreases
+		if (newIndex >= offset && this.#history.length === 0) {
 			void this.#ensureHistoryStorage().then(storage => {
+				if (this.#historyDraft !== draft || this.#historyIndex !== previousIndex) return;
 				if (storage && this.#history.length > 0) this.#navigateHistory(direction);
 				this.invalidate();
 			});
 			return;
 		}
-		const newIndex = this.#historyIndex - direction; // Up(-1) increases index, Down(1) decreases
-		if (newIndex < -1 || newIndex >= this.#history.length) return;
-		this.#historyIndex = newIndex;
-		if (this.#historyIndex === -1) {
-			// Returned to "current" state - clear editor
-			this.#setTextInternal("", "end");
-		} else {
-			const cursorAnchor: HistoryCursorAnchor = direction === -1 ? "start" : "end";
-			this.#setTextInternal(this.#history[this.#historyIndex] || "", cursorAnchor);
+		if (newIndex < -1 || newIndex >= this.#history.length + offset) return;
+		if (draft && this.#historyIndex === -1) {
+			this.#currentDraft = draft.capture(this.getText());
 		}
+		this.#historyIndex = newIndex;
+		const entry = newIndex === -1 ? this.#currentDraft : newIndex === 0 ? draft : undefined;
+		// Restore associated state before onChange observes the replacement text.
+		if (entry) entry.restore();
+		else draft?.clear();
+		if (newIndex === -1) this.#currentDraft = undefined;
+		const text = entry?.text ?? this.#history[newIndex - offset] ?? "";
+		this.#setTextInternal(text, direction === -1 ? "start" : "end");
 	}
 	/** Internal setText that doesn't reset history state - used by navigateHistory */
 	#setTextInternal(text: string, cursorAnchor: HistoryCursorAnchor = "end"): void {
@@ -1230,6 +1315,12 @@ export class Editor implements Component, Focusable {
 			return;
 		}
 
+		// A visible popup owns cancellation even when undo or Tab shares the key.
+		if (this.isShowingAutocomplete() && Editor.isAutocompleteCancelKey(data)) {
+			this.#cancelAutocomplete(true);
+			return;
+		}
+
 		// Undo
 		if (kb.matches(data, "tui.editor.undo")) {
 			this.#applyUndo();
@@ -1242,13 +1333,8 @@ export class Editor implements Component, Focusable {
 
 		// Handle autocomplete special keys first (but don't block other input)
 		if (this.#autocompleteState && this.#autocompleteList) {
-			// Escape - cancel autocomplete
-			if (kb.matches(data, "tui.select.cancel")) {
-				this.#cancelAutocomplete(true);
-				return;
-			}
 			// Let the autocomplete list handle navigation and selection
-			else if (
+			if (
 				kb.matches(data, "tui.select.up") ||
 				kb.matches(data, "tui.select.down") ||
 				kb.matches(data, "tui.select.pageUp") ||
@@ -1530,7 +1616,7 @@ export class Editor implements Component, Focusable {
 			// Up - history navigation or cursor movement
 			if (this.#isEditorEmpty()) {
 				this.#navigateHistory(-1); // Start browsing history
-			} else if (this.#historyIndex > -1 && this.#isOnFirstVisualLine()) {
+			} else if ((this.#historyIndex > -1 || this.#historyDraft) && this.#isOnFirstVisualLine()) {
 				this.#navigateHistory(-1); // Navigate to older history entry
 			} else if (this.#isOnFirstVisualLine()) {
 				// Already at top - jump to start of line
@@ -1542,6 +1628,16 @@ export class Editor implements Component, Focusable {
 			// Down - history navigation or cursor movement
 			if (this.#historyIndex > -1 && this.#isOnLastVisualLine()) {
 				this.#navigateHistory(1); // Navigate to newer history entry or clear
+			} else if (
+				this.#historyIndex === -1 &&
+				this.#historyDraft?.displaced &&
+				this.#isEditorEmpty() &&
+				!this.#historyDraft.capture("")
+			) {
+				const draft = this.#historyDraft;
+				this.#historyDraft = undefined;
+				draft.restore();
+				this.#setTextInternal(draft.text, "end");
 			} else if (this.#isOnLastVisualLine()) {
 				// Already at bottom - jump to end of line
 				this.#moveToLineEnd();
@@ -1614,26 +1710,24 @@ export class Editor implements Component, Focusable {
 		return this.#wrappedLineCache.length;
 	}
 
-	#makeLayoutCacheKey(contentWidth: number): LayoutCacheKey {
-		return {
-			docVersion: this.#docVersion,
-			contentWidth,
-			optionsKey: JSON.stringify({
-				borderVisible: this.#borderVisible,
-				borderStyle: this.#borderStyle,
-				closedBorderBox: this.#closedBorderBox,
-				inputPrefix: this.#inputPrefix,
-				inputPrefixWidth: this.#inputPrefixWidth,
-				placeholder: this.#placeholder,
-				promptGutter: this.#promptGutter,
-				useTerminalCursor: this.#useTerminalCursor,
-				cursorOverride: this.cursorOverride,
-				cursorOverrideWidth: this.cursorOverrideWidth,
-				autocompleteState: this.#autocompleteState,
-				autocompletePrefix: this.#autocompletePrefix,
-				autocompleteHint: this.#autocompleteList?.getSelectedItem()?.hint,
-			}),
-		};
+	#matchesLayoutCache(cache: LayoutCache, contentWidth: number, autocompleteHint: string | undefined): boolean {
+		return (
+			cache.docVersion === this.#docVersion &&
+			cache.contentWidth === contentWidth &&
+			cache.borderVisible === this.#borderVisible &&
+			cache.borderStyle === this.#borderStyle &&
+			cache.closedBorderBox === this.#closedBorderBox &&
+			cache.inputPrefix === this.#inputPrefix &&
+			cache.inputPrefixWidth === this.#inputPrefixWidth &&
+			cache.placeholder === this.#placeholder &&
+			cache.promptGutter === this.#promptGutter &&
+			cache.useTerminalCursor === this.#useTerminalCursor &&
+			cache.cursorOverride === this.cursorOverride &&
+			cache.cursorOverrideWidth === this.cursorOverrideWidth &&
+			cache.autocompleteState === this.#autocompleteState &&
+			cache.autocompletePrefix === this.#autocompletePrefix &&
+			cache.autocompleteHint === autocompleteHint
+		);
 	}
 
 	#layoutLine(text: string, logicalLine: number, hasCursor: boolean, cursorPos?: number): LayoutLine {
@@ -1725,10 +1819,6 @@ export class Editor implements Component, Focusable {
 		return layoutLines;
 	}
 
-	#sameLayoutCacheKey(a: LayoutCacheKey, b: LayoutCacheKey): boolean {
-		return a.docVersion === b.docVersion && a.contentWidth === b.contentWidth && a.optionsKey === b.optionsKey;
-	}
-
 	#replaceCachedLogicalLine(cache: LayoutCache, lineIndex: number, contentWidth: number): void {
 		const start = cache.lineStarts[lineIndex] ?? cache.lines.length;
 		const oldCount = cache.lineCounts[lineIndex] ?? 0;
@@ -1758,9 +1848,9 @@ export class Editor implements Component, Focusable {
 	#layoutText(contentWidth: number): LayoutLine[] {
 		this.#trimLogicalLayoutCache();
 		__editorPerfCounters.layoutTextInvocations += 1;
-		const key = this.#makeLayoutCacheKey(contentWidth);
+		const autocompleteHint = this.#autocompleteList?.getSelectedItem()?.hint;
 		const cached = this.#layoutCache;
-		if (cached && this.#sameLayoutCacheKey(cached.key, key)) {
+		if (cached && this.#matchesLayoutCache(cached, contentWidth, autocompleteHint)) {
 			if (cached.cursorLine === this.#state.cursorLine && cached.cursorCol === this.#state.cursorCol) {
 				return cached.lines;
 			}
@@ -1787,7 +1877,21 @@ export class Editor implements Component, Focusable {
 
 		this.#wrappedLineCache.length = this.#state.lines.length;
 		this.#layoutCache = {
-			key,
+			docVersion: this.#docVersion,
+			contentWidth,
+			borderVisible: this.#borderVisible,
+			borderStyle: this.#borderStyle,
+			closedBorderBox: this.#closedBorderBox,
+			inputPrefix: this.#inputPrefix,
+			inputPrefixWidth: this.#inputPrefixWidth,
+			placeholder: this.#placeholder,
+			promptGutter: this.#promptGutter,
+			useTerminalCursor: this.#useTerminalCursor,
+			cursorOverride: this.cursorOverride,
+			cursorOverrideWidth: this.cursorOverrideWidth,
+			autocompleteState: this.#autocompleteState,
+			autocompletePrefix: this.#autocompletePrefix,
+			autocompleteHint,
 			cursorLine: this.#state.cursorLine,
 			cursorCol: this.#state.cursorCol,
 			lines: layoutLines,
@@ -2013,6 +2117,12 @@ export class Editor implements Component, Focusable {
 				} else if (this.#isInSlashTokenContext()) {
 					this.#tryTriggerAutocomplete();
 				}
+			}
+			// Skill slash commands have a literal colon delimiter. Trigger at the
+			// delimiter itself so inline `/skill:` suggestions appear before a name
+			// character is typed.
+			else if (char === ":" && this.#getSlashTokenBeforeCursor()?.toLowerCase().startsWith("/skill:") === true) {
+				this.#tryTriggerAutocomplete();
 			}
 			// Auto-trigger for "@" file reference (fuzzy search)
 			else if (char === "@") {
@@ -2370,7 +2480,11 @@ export class Editor implements Component, Focusable {
 
 	#recordUndoState(): void {
 		if (this.#suspendUndo) return;
-		this.#undoStack.push(structuredClone(this.#state));
+		this.#undoStack.push({
+			lines: [...this.#state.lines],
+			cursorLine: this.#state.cursorLine,
+			cursorCol: this.#state.cursorCol,
+		});
 		this.#bumpDocumentVersion();
 	}
 
@@ -3147,6 +3261,11 @@ https://github.com/EsotericSoftware/spine-runtimes/actions/runs/19536643416/job/
 		if (notifyCancel && wasAutocompleting) {
 			this.onAutocompleteCancel?.();
 		}
+	}
+
+	/** Ctrl+C belongs to the app even when it is also bound to selection cancellation. */
+	static isAutocompleteCancelKey(data: string): boolean {
+		return !matchesKey(data, "ctrl+c") && getKeybindings().matches(data, "tui.select.cancel");
 	}
 
 	isShowingAutocomplete(): boolean {

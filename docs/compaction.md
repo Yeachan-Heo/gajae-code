@@ -192,14 +192,16 @@ Final stored summary is merged as:
 <turn prefix summary>
 ```
 
+When the split turn directly follows a previous compaction, `messagesToSummarize` is empty and the previous summary is the whole history. The turn prefix is then merged into that summary with `compaction-update-summary.md`, in one request, and the stored summary is the merged result without a `Turn Context` section. Appending the prefix to the previous summary instead would grow the stored summary by one section each time a long turn is compacted again.
+
 ### Summary generation
 
 `compact(...)` builds summaries from serialized conversation text:
 
 1. Convert messages via `convertToLlm()`.
-2. Serialize with `serializeConversation()`.
+2. Serialize with `serializeConversation()`. Thinking and redacted thinking stay out; the one exception is the provider-published reasoning summary (`summaryText` only) of an OpenAI Responses thinking block marked with `summary` or `mixed` provenance, sent as `[Assistant reasoning summary]: ...`. Anthropic thinking stays out even with summarized display.
 3. Wrap in `<conversation>...</conversation>`.
-4. Optionally include `<previous-summary>...</previous-summary>`.
+4. Optionally include `<previous-summary>...</previous-summary>`. A summary stored before #8204 can carry a copied `[Assistant thinking]: ...` part; everything from its label to the end of that summary is dropped from this outbound copy and from the summary context of later turns, and the stored summary is not rewritten.
 5. Optionally inject hook context as `<additional-context>` list.
 6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
 
@@ -211,11 +213,16 @@ Prompt selection:
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
 
+The first-compaction, iterative, split-turn and handoff formats each record the user's language: a `User language:` line under `Constraints & Preferences`, or a `User Language` section in the split-turn prefix summary. A summary replaces the user's own messages, so this line is what the system prompt's `<response-language>` rule reads once no user message is left in context. It sits below `## Goal` because the display summary is the first paragraph of the stored summary.
+
+A split turn that directly follows a compaction is merged into the previous summary, whose format preserves the recorded language, so it survives when the turn prefix has no user-written message. Summaries written before this line existed record no language; the system prompt then falls back to the user's words the summary quotes, or the agent's earlier replies in view.
+
 Remote summarization modes:
 
-- If `compaction.remoteEndpoint` is set and remote compaction is enabled, local summary generation POSTs:
+- If `compaction.remoteEndpoint` is set and remote compaction is enabled, local summary generation POSTs the legacy shape:
   - `{ systemPrompt, prompt }`
-- Expects JSON containing at least `{ summary }`.
+  - Set `compaction.remoteEndpointMaxTokens` to `true` only when the endpoint accepts the optional output cap; the request then also includes `maxTokens`, the maximum summary output tokens the endpoint should return. Legacy endpoints that reject unknown fields keep working with the default `false`.
+- Expects JSON containing at least `{ summary }`. The client bounds the summary to the model output budget, including a restored recorded language line, instead of failing compaction or persisting an oversized summary.
 - For OpenAI/OpenAI code provider models, compaction first tries the provider-native `/responses/compact` endpoint when remote compaction is enabled. It preserves provider replacement history in `preserveData.openaiRemoteCompaction` and falls back to local summarization if that native request fails.
 
 ### Handoff generation
@@ -380,6 +387,7 @@ From `settings-schema.ts`:
 - `compaction.autoContinue` = `true` (gated on unfinished work; see above)
 - `compaction.remoteEnabled` = `true`
 - `compaction.remoteEndpoint` = `undefined`
+- `compaction.remoteEndpointMaxTokens` = `false`
 - `compaction.thresholdPercent` = `-1` and `compaction.thresholdTokens` = `-1`; when no positive override is set and adaptive mode is disabled, the default auto-compaction threshold is `min(contextWindow - max(15% of contextWindow, reserveTokens), 300,000)`. While opt-in context promotion is active, the promoted model uses its uncapped reserve-based threshold to benefit from the larger context window.
 - `compaction.adaptive.enabled` = `false`
 - `compaction.adaptive.baseThresholdPercent` = `85`, `compaction.adaptive.aggression` = `0.15`, `compaction.adaptive.turnWindow` = `15` minutes, and `compaction.adaptive.minThresholdPercent` = `50`; when enabled, the adaptive base replaces the sentinel reserve-based percentage and is lowered only for sustained high-context, high-call-rate sessions

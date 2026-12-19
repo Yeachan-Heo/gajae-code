@@ -1,6 +1,8 @@
-import { Readability } from "@mozilla/readability";
+import type * as ReadabilityModule from "@mozilla/readability";
 import { parseHtmlLazy } from "../../utils/linkedom";
 import { htmlToBasicMarkdown } from "../../web/scrapers/html-to-markdown";
+
+let readabilityImport: Promise<typeof ReadabilityModule> | undefined;
 
 export type ReadableFormat = "text" | "markdown";
 
@@ -31,6 +33,8 @@ export async function extractReadableFromHtml(
 	url: string,
 	format: ReadableFormat,
 ): Promise<ReadableResult | null> {
+	readabilityImport ??= import("@mozilla/readability");
+	const { Readability } = await readabilityImport;
 	const { document } = await parseHtmlLazy(html);
 
 	// --- Primary: Readability article extraction ---

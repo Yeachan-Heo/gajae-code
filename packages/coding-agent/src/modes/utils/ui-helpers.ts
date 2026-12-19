@@ -19,10 +19,11 @@ import {
 import { SkillMessageComponent } from "../../modes/components/skill-message";
 import { ToolExecutionComponent } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
+import { restorePreflightDraft } from "../../modes/controllers/input-controller";
 import { theme } from "../../modes/theme/theme";
 import {
 	type CompactionQueuedMessage,
-	type ComposerSubmissionOptions,
+	type CompactionQueueOptions,
 	canApplyComposerSubmission,
 	type InteractiveModeContext,
 	type IrcArrivalSnapshot,
@@ -31,7 +32,9 @@ import {
 import { BTW_HANDOFF_MESSAGE_TYPE, type BtwHandoffDetails } from "../../session/btw-contract";
 import {
 	type CustomMessage,
+	createSkillPromptEnvelope,
 	isSilentAbort,
+	isTranscriptOnlyIrcMessage,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 } from "../../session/messages";
@@ -230,11 +233,6 @@ export function argsWithPartialJson(args: unknown, partialJson: unknown): unknow
 	return renderArgs;
 }
 
-type QueuedMessages = {
-	steering: string[];
-	followUp: string[];
-};
-
 const CHAT_CHILD_CAP = 400;
 const CHAT_COLLAPSE_BATCH_SIZE = 300;
 
@@ -392,7 +390,7 @@ export function trimChatChildren(ctx: InteractiveModeContext): void {
 }
 
 export class UiHelpers {
-	#compactionFlushRetryScheduled = false;
+	#compactionFlushRetryBatch: CompactionQueuedMessage[] | undefined;
 	#renderedIrcInlineComponents = new Map<string, readonly Component[]>();
 	#viewportAnchorOccurrences = new WeakMap<object, { base: string; epoch: number; id: string }>();
 	#nextViewportAnchorOccurrence = new Map<string, number>();
@@ -756,7 +754,7 @@ export class UiHelpers {
 	renderSessionContext(
 		sessionContext: SessionContext,
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
-	): void {
+	): Set<string> {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
@@ -770,6 +768,7 @@ export class UiHelpers {
 		const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 		const deferredMessages: AgentMessage[] = [];
 		const persistedIrcObservationIds = new Set<string>();
+		const transcriptOnlyIrcObservationIds = new Set<string>();
 		const now = Date.now();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
@@ -781,8 +780,13 @@ export class UiHelpers {
 			}
 			if (message.role === "custom" && isIrcCustomType(message.customType)) {
 				const parsed = parseIrcMessage(message);
-				if (parsed) {
+				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
+					if (message.display && isTranscriptOnlyIrcMessage(message)) {
+						this.addRebuiltIrcObservationToChat(parsed);
+						transcriptOnlyIrcObservationIds.add(parsed.observationId);
+						continue;
+					}
 					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (
 						record &&
@@ -870,7 +874,6 @@ export class UiHelpers {
 							showImages: settings.get("terminal.showImages"),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
-							hashlineAutoDropPureInsertDuplicates: settings.get("edit.hashlineAutoDropPureInsertDuplicates"),
 						},
 						tool,
 						this.ctx.ui,
@@ -948,6 +951,9 @@ export class UiHelpers {
 		for (const message of deferredMessages) {
 			this.ctx.addMessageToChat(message, options);
 		}
+
+		const currentBranchEntryIds = new Set<string>(this.ctx.sessionManager.getBranch().map(entry => entry.id));
+
 		for (const record of this.ctx.ircLedger.getInlineProjection(now)) {
 			if (
 				persistedIrcObservationIds.has(record.observationId) ||
@@ -955,11 +961,16 @@ export class UiHelpers {
 			) {
 				continue;
 			}
+			// The ledger spans the whole runtime; an observation made on another branch
+			// stays in the IRC sidebar instead of flooding this branch's transcript.
+			if (record.anchorEntryId !== undefined && !currentBranchEntryIds.has(record.anchorEntryId)) continue;
+
 			this.#renderedIrcInlineComponents.set(record.observationId, this.addRebuiltIrcObservationToChat(record));
 		}
 
 		this.ctx.pendingTools.clear();
 		this.ctx.ui.requestRender();
+		return transcriptOnlyIrcObservationIds;
 	}
 
 	renderInitialMessages(prebuiltContext?: SessionContext, options: RenderInitialMessagesOptions = {}): void {
@@ -1092,11 +1103,11 @@ export class UiHelpers {
 		for (const component of this.#detachPendingMessages(() => true)) {
 			this.ctx.pendingMessagesContainer.addChild(component);
 		}
-		const queuedMessages = this.ctx.session.getQueuedMessages() as QueuedMessages;
+		const queuedMessages = this.ctx.session.getQueuedMessageEntries();
 
 		const steeringMessages: Array<{ message: string; label: string }> = [];
-		for (const message of queuedMessages.steering) {
-			steeringMessages.push({ message, label: "Steer" });
+		for (const entry of queuedMessages) {
+			if (entry.mode === "steer") steeringMessages.push({ message: entry.text, label: entry.label });
 		}
 		for (const entry of this.ctx.compactionQueuedMessages as CompactionQueuedMessage[]) {
 			if (entry.mode === "steer") {
@@ -1105,8 +1116,8 @@ export class UiHelpers {
 		}
 
 		const followUpMessages: Array<{ message: string; label: string }> = [];
-		for (const message of queuedMessages.followUp) {
-			followUpMessages.push({ message, label: "Queued" });
+		for (const entry of queuedMessages) {
+			if (entry.mode === "followUp") followUpMessages.push({ message: entry.text, label: entry.label });
 		}
 		for (const entry of this.ctx.compactionQueuedMessages as CompactionQueuedMessage[]) {
 			if (entry.mode === "followUp") {
@@ -1129,8 +1140,12 @@ export class UiHelpers {
 		}
 	}
 
-	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: ComposerSubmissionOptions): void {
+	queueCompactionMessage(text: string, mode: "steer" | "followUp", options?: CompactionQueueOptions): void {
 		const entry: CompactionQueuedMessage = { text, mode };
+		if (options?.inputRewritten) entry.inputRewritten = true;
+		if (options?.originalText !== undefined && options.originalText !== text) {
+			entry.originalText = options.originalText;
+		}
 		// A composer steer keeps the same one-per-poll delivery it would have had
 		// without compaction: the mark has to survive the park/replay round trip.
 		if (mode === "steer") {
@@ -1140,6 +1155,11 @@ export class UiHelpers {
 			entry.followUpQueuePolicy = "sequential";
 		}
 		this.ctx.compactionQueuedMessages.push(entry);
+		// Esc may have replaced the batch after the end event. Give the new
+		// input its own watcher, without inheriting the cancelled turn's retry.
+		if (this.#compactionFlushRetryBatch && this.#compactionFlushRetryBatch !== this.ctx.compactionQueuedMessages) {
+			void this.flushCompactionQueue();
+		}
 		if (canApplyComposerSubmission(options, this.ctx.editor)) {
 			this.ctx.editor.addToHistory(text);
 			this.ctx.editor.setText("");
@@ -1165,45 +1185,72 @@ export class UiHelpers {
 		return message.steerQueuePolicy ?? "sequential";
 	}
 
-	async #deliverQueuedSkillMessage(message: CompactionQueuedMessage): Promise<boolean> {
+	async #deliverQueuedMessage(
+		message: CompactionQueuedMessage,
+		canDispatch: () => boolean,
+		cancelSkill: (remaining: string | undefined) => void,
+	): Promise<void> {
 		const invocations = parseSkillInvocations(message.text, this.ctx.skillCommands ?? new Map());
 		if (invocations.length === 0) {
-			return false;
+			return this.#deliverQueuedNonSkillMessage(message);
 		}
 
+		const cancelFrom = (index: number) => {
+			if (!canDispatch()) return;
+			if (index === 0) return cancelSkill(message.originalText ?? message.text);
+			if (index === invocations.length) return cancelSkill(undefined);
+			const original = message.originalText && parseSkillInvocations(message.originalText, this.ctx.skillCommands);
+			const source = original && original.length === invocations.length ? original : invocations;
+			cancelSkill(
+				source
+					.slice(index)
+					.map(item => `/${item.commandName} ${item.args}`.trimEnd())
+					.join("\n"),
+			);
+		};
+		const session = this.ctx.session;
 		for (let index = 0; index < invocations.length; index += 1) {
+			if (!canDispatch()) return;
 			const invocation = invocations[index];
 			if (!invocation) continue;
 
+			// Abort advances the prompt generation synchronously. Scope this check to
+			// loading: dispatch itself can legitimately start a new prompt generation.
+			const generation = session.transcriptPromptGeneration;
+			const stillLoading = () => {
+				if (!canDispatch()) return false;
+				if (session.transcriptPromptGeneration === generation) return true;
+				cancelFrom(index);
+				return false;
+			};
+			const handleLoadFailure = (error: unknown) => {
+				if (stillLoading()) throw error;
+			};
+			const origin = { cwd: this.ctx.sessionManager.getCwd(), sessionId: session.sessionId };
 			const activationResult = await resolveSubskillActivationForSkillInvocation({
-				cwd: this.ctx.sessionManager.getCwd(),
-				sessionId: this.ctx.session.sessionId,
+				...origin,
 				skillName: invocation.skill.name,
 				args: invocation.args,
-			});
+			}).catch(handleLoadFailure);
+			if (!activationResult || !stillLoading()) return;
 			const built = await buildSkillPromptMessage(invocation.skill, activationResult.cleanedArgs, {
 				subskillActivation: activationResult.activation,
 				subskillActivationSet: activationResult.activeSubskillsToPersist,
-				cwd: this.ctx.sessionManager.getCwd(),
-				sessionId: this.ctx.session.sessionId,
-			});
-			const details: SkillPromptDetails = built.details;
+				...origin,
+			}).catch(handleLoadFailure);
+			if (!built || !stillLoading()) return;
+			const details = built.details;
 			const displayText = `/${invocation.commandName}${activationResult.cleanedArgs ? ` ${activationResult.cleanedArgs}` : ""}`;
 
-			if (this.ctx.session.isStreaming) {
-				const tag = this.ctx.session.enqueueCustomMessageDisplay(displayText, message.mode);
+			if (session.isStreaming) {
+				const tag = session.enqueueCustomMessageDisplay(displayText, message.mode);
 				details.__pendingDisplayTag = tag;
 			}
 
 			const isLast = index === invocations.length - 1;
-			if (!this.ctx.session.isStreaming && !isLast) {
-				await this.ctx.session.sendCustomMessage({
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details,
-					attribution: "user",
-				});
+			const skillPrompt = createSkillPromptEnvelope(built.message, details, !message.inputRewritten);
+			if (!session.isStreaming && !isLast) {
+				await session.sendCustomMessage(skillPrompt);
 				continue;
 			}
 
@@ -1217,31 +1264,32 @@ export class UiHelpers {
 							streamingBehavior: message.mode,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 						};
-			await this.ctx.session.promptCustomMessage(
-				{
-					customType: SKILL_PROMPT_MESSAGE_TYPE,
-					content: built.message,
-					display: true,
-					details,
-					attribution: "user",
-				},
-				promptOptions,
-			);
+			// An idle skill starts its own preflight. Only its acceptance transfers ownership.
+			let accepted = false;
+			try {
+				await session.promptCustomMessage(skillPrompt, {
+					...promptOptions,
+					onPreflightAccepted: () => {
+						accepted = true;
+					},
+				});
+			} catch (error) {
+				if (!(error instanceof Error && error.name === "PromptPreflightCancelledError")) throw error;
+				cancelFrom(accepted ? index + 1 : index);
+				return;
+			}
 		}
 
-		if (this.ctx.session.isStreaming) {
+		if (canDispatch() && session.isStreaming) {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.ui.requestRender();
 		}
-
-		return true;
 	}
-	async #deliverQueuedMessage(message: CompactionQueuedMessage): Promise<void> {
-		if (await this.#deliverQueuedSkillMessage(message)) {
-			return;
-		}
+
+	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
-			await this.ctx.session.prompt(message.text);
+			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
@@ -1250,7 +1298,12 @@ export class UiHelpers {
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
+						...(message.inputRewritten ? { inputRewritten: true } : {}),
 						streamingBehavior: "steer",
+						onPendingSubmissionChange: () => {
+							this.ctx.updatePendingMessagesDisplay();
+							this.ctx.ui.requestRender();
+						},
 						steerQueuePolicy: this.#compactionSteerQueuePolicy(message),
 					}),
 		);
@@ -1276,18 +1329,25 @@ export class UiHelpers {
 	}
 
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
+		// An input extension can still append to this batch between the end
+		// event and maintenance actually clearing, even if it is empty now.
 		if (this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning) {
-			if (!this.#compactionFlushRetryScheduled) {
-				this.#compactionFlushRetryScheduled = true;
+			if (this.#compactionFlushRetryBatch !== this.ctx.compactionQueuedMessages) {
+				const queuedBatch = this.ctx.compactionQueuedMessages;
+				this.#compactionFlushRetryBatch = queuedBatch;
 				void (async () => {
 					while (
-						this.ctx.session.isCompacting ||
-						this.ctx.session.isBashRunning ||
-						this.ctx.session.isEvalRunning
+						// Keep the end-event marker through an empty replacement until
+						// maintenance clears or a new submission takes ownership.
+						this.#compactionFlushRetryBatch === queuedBatch &&
+						(this.ctx.session.isCompacting || this.ctx.session.isBashRunning || this.ctx.session.isEvalRunning)
 					) {
 						await Bun.sleep(50);
 					}
-					this.#compactionFlushRetryScheduled = false;
+					if (this.#compactionFlushRetryBatch === queuedBatch) this.#compactionFlushRetryBatch = undefined;
+					// Restoring input on Esc replaces the queue. A delayed flush belongs
+					// only to its original batch, never to a later submission.
+					if (this.ctx.compactionQueuedMessages !== queuedBatch) return;
 					await this.flushCompactionQueue(options);
 				})();
 			}
@@ -1301,8 +1361,48 @@ export class UiHelpers {
 		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
 		this.ctx.updatePendingMessagesDisplay();
 
+		// Track all session queue entries admitted by this flush (including steers admitted by preCommands
+		// and the fire-and-forget first prompt, even if the prompt fails asynchronously). On failure, only
+		// these tracked entries are removed; independent submissions (from other threads, extensions, or
+		// code paths not in the flush pipeline) are preserved via AsyncLocalStorage ownership semantics.
+		const ownedByFlush = new Set<AgentMessage>();
+		const session = this.ctx.session;
+		const submittedSessionId = this.ctx.sessionManager?.getSessionId();
+		const submittedBranch = this.ctx.sessionManager?.getBranchGeneration();
+		const ownsSession = () =>
+			this.ctx.session === session &&
+			this.ctx.sessionManager?.getSessionId() === submittedSessionId &&
+			this.ctx.sessionManager?.getBranchGeneration() === submittedBranch;
+		let restored = false;
+		const canDispatch = () => !restored && ownsSession();
+		const returnUnsent = (unsent: CompactionQueuedMessage[]) => {
+			if (!canDispatch()) return;
+			restored = true;
+			if (!unsent.length) return;
+			restorePreflightDraft(this.ctx, {
+				text: unsent.map(message => message.originalText ?? message.text).join("\n\n"),
+			});
+			this.ctx.updateEditorBorderColor();
+			this.ctx.ui.requestRender();
+		};
+		const deliver = async (message: CompactionQueuedMessage): Promise<void> => {
+			if (!canDispatch()) return;
+			await session.collectQueuedMessages(ownedByFlush, () =>
+				this.#deliverQueuedMessage(message, canDispatch, remaining => {
+					const tail = queuedMessages.slice(queuedMessages.indexOf(message) + 1);
+					returnUnsent(remaining === undefined ? tail : [{ ...message, originalText: remaining }, ...tail]);
+				}),
+			);
+		};
+
 		const restoreQueue = (error: unknown) => {
-			this.ctx.session.clearQueue();
+			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once to avoid
+			// duplicate removals or stale state mutations. The owned set captures all messages admitted
+			// during collectQueuedMessages contexts, including those admitted after synchronous return but
+			// within the same async call chain (e.g., a steer admitted during prompt resolution).
+			if (!canDispatch()) return;
+			restored = true;
+			session.dropQueuedUserInput(ownedByFlush);
 			this.ctx.compactionQueuedMessages = queuedMessages;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
@@ -1316,7 +1416,7 @@ export class UiHelpers {
 		try {
 			if (options?.willRetry) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message);
+					await deliver(message);
 				}
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -1331,7 +1431,7 @@ export class UiHelpers {
 			}
 			if (firstPromptIndex === -1) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message);
+					await deliver(message);
 				}
 				return;
 			}
@@ -1341,11 +1441,12 @@ export class UiHelpers {
 			const rest = queuedMessages.slice(firstPromptIndex + 1);
 
 			for (const message of preCommands) {
-				// preCommands are all slash commands; #deliverQueuedMessage handles
+				// preCommands are all slash commands; #deliverQueuedNonSkillMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message);
+				await deliver(message);
 			}
+			if (!canDispatch()) return;
 
 			// Pass streamingBehavior so that if the session is still streaming when
 			// compaction-end fires (race window between isStreaming flipping false and
@@ -1371,13 +1472,50 @@ export class UiHelpers {
 							streamingBehavior: "steer" as const,
 							steerQueuePolicy: this.#compactionSteerQueuePolicy(firstPrompt),
 						};
-			const promptPromise = this.ctx.session.prompt(firstPrompt.text, firstPromptOptions).catch((error: unknown) => {
-				disposeFirstPrompt();
-				restoreQueue(error);
-			});
+			// An idle drain can start another preflight. Keep the remainder unsent until
+			// admission: Esc cannot drain this local snapshot or interrupt skill building.
+			const needsAdmission =
+				rest.length > 0 &&
+				(!this.ctx.session.isStreaming || rest.some(message => this.#hasSkillInvocations(message.text)));
+			const admission = needsAdmission ? Promise.withResolvers<void>() : undefined;
+			let accepted = false;
+			const promptPromise = this.ctx.session
+				.collectQueuedMessages(ownedByFlush, () =>
+					this.ctx.session.prompt(firstPrompt.text, {
+						...firstPromptOptions,
+						...(firstPrompt.inputRewritten ? { inputRewritten: true } : {}),
+						onPreflightAccepted: () => {
+							accepted = true;
+							admission?.resolve();
+						},
+					}),
+				)
+				.catch((error: unknown) => {
+					disposeFirstPrompt();
+					if (error instanceof Error && error.name === "PromptPreflightCancelledError") {
+						if (!accepted) returnUnsent(admission ? [firstPrompt, ...rest] : [firstPrompt]);
+						return;
+					}
+					restoreQueue(error);
+				});
 
+			if (admission) {
+				await Promise.race([admission.promise, promptPromise]);
+				if (!canDispatch()) return;
+			}
 			for (const message of rest) {
-				await this.#deliverQueuedMessage(message);
+				await deliver(message);
+				// The first prompt failed while the rest was still being delivered: the whole batch is
+				// back in the compaction queue, so take back all entries owned by the failed flush. At this point,
+				// ownedByFlush contains entries from preCommands, the first prompt (including any steer), and any
+				// rest messages delivered so far. Independent submissions queued outside of collectQueuedMessages
+				// contexts are not in the set and are preserved on the queue.
+				if (!canDispatch()) {
+					if (ownsSession() && this.ctx.compactionQueuedMessages === queuedMessages) {
+						session.dropQueuedUserInput(ownedByFlush);
+					}
+					return;
+				}
 			}
 			this.ctx.updatePendingMessagesDisplay();
 			void promptPromise;

@@ -8,18 +8,19 @@
  * - `SqliteAuthCredentialStore`: concrete SQLite-backed implementation
  */
 import { Database, type Statement } from "bun:sqlite";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDbPath, logger } from "@gajae-code/utils";
+import { credentialSecrets, exposesCredential } from "./credential-exposure";
 import { checkOpenCodexStatus } from "./providers/openai-opencodex-responses";
 import { getEnvApiKey } from "./stream";
 import type { Provider } from "./types";
 import {
 	type CredentialRankingStrategy,
-	resolveAntigravityQuotaPool,
+	type UsageCredential as ProviderUsageCredential,
 	UsageAuthenticationError,
-	type UsageCredential,
 	type UsageFetchContext,
 	type UsageFetchParams,
 	type UsageLimit,
@@ -27,7 +28,7 @@ import {
 	type UsageProvider,
 	type UsageReport,
 } from "./usage";
-
+import { isHeaderCompatibleStoredApiKey } from "./utils/api-key-compat";
 import {
 	getOAuthApiKey,
 	getOAuthProvider,
@@ -56,6 +57,7 @@ import { isSqliteError } from "./utils/sqlite-errors";
 export type ApiKeyCredential = {
 	type: "api_key";
 	key: string;
+	origin?: string;
 };
 
 /**
@@ -176,11 +178,32 @@ export function assertMCPOAuthBindingTransportAdmitted(
 
 export type OAuthCredential = {
 	type: "oauth";
+	origin?: string;
 	/** Present only for credentials created by runtime MCP OAuth. */
 	mcpBinding?: MCPOAuthBinding;
 } & OAuthCredentials;
 
 export type AuthCredential = ApiKeyCredential | OAuthCredential;
+
+function requireCredentialOrigin(baseUrl: string): string {
+	const origin = resolveCanonicalHttpUrl(baseUrl)?.origin;
+	if (!origin) throw new Error("Credential binding requires a valid HTTP(S) base URL");
+	return origin;
+}
+
+/** Bind only on an explicit save, never on first use of an existing row. */
+export function bindCredentialToOrigin<T extends AuthCredential>(
+	credential: T,
+	baseUrl: string,
+): T & { origin: string } {
+	return { ...credential, origin: requireCredentialOrigin(baseUrl) };
+}
+
+/** Only absent bindings retain legacy behavior. Never normalize malformed stored metadata into a match. */
+export function credentialMatchesOrigin(credential: AuthCredential, baseUrl?: string): boolean {
+	if (credential.origin === undefined) return true;
+	return typeof baseUrl === "string" && credential.origin === resolveCanonicalHttpUrl(baseUrl)?.origin;
+}
 
 export type UsageLimitMarkResult =
 	| {
@@ -470,6 +493,17 @@ export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh"> & {
 	refresh: RemoteRefreshSentinel;
 };
 
+/**
+ * Wire projection of a stored credential for broker clients. The broker keeps the secrets it
+ * refreshes with: the refresh token becomes {@link REMOTE_REFRESH_SENTINEL}, and a DPoP-bound
+ * login's private key and nonce are not sent.
+ */
+function toSnapshotCredential(credential: AuthCredential): SnapshotCredential {
+	if (credential.type === "api_key") return credential;
+	const { dpopKey: _dpopKey, dpopNonce: _dpopNonce, ...rest } = credential;
+	return { ...rest, refresh: REMOTE_REFRESH_SENTINEL };
+}
+
 /** Discriminated credential payload as published by the broker. */
 export type SnapshotCredential = ApiKeyCredential | RemoteOAuthCredential;
 
@@ -497,6 +531,9 @@ export interface AuthCredentialIfAbsentResult {
 	provider: string;
 	entries: StoredAuthCredential[];
 }
+
+/** Outcome of a store's conditional API-key replacement: refused while a sign-in is present. */
+export type ConditionalApiKeyReplaceResult = { replaced: true; entries: StoredAuthCredential[] } | { replaced: false };
 
 export interface AuthCredentialIfAbsentSnapshotResult {
 	inserted: boolean;
@@ -598,6 +635,17 @@ export interface AuthCredentialStore {
 	 * atomically; never updates a row. Absent on remote stores and stores that cannot do this.
 	 */
 	insertAuthCredentialIfProviderEmpty?(provider: string, credential: AuthCredential): AuthCredentialIfAbsentResult;
+	/**
+	 * Replace the provider's credentials with one API key unless an active non-API-key credential
+	 * (a sign-in) exists, checked and written atomically. Absent on remote stores.
+	 */
+	replaceApiKeysIfNoSignIn?(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult;
+	/**
+	 * Run `fn` synchronously holding the store's write lock (an immediate transaction that writes
+	 * nothing), so no credential write from any process commits while it runs; an exception from
+	 * `fn` propagates. Absent on remote stores.
+	 */
+	withWriteLock?<T>(fn: () => T): T;
 	/** Soft-deletes every active row of `provider`. Throws when the write fails; a remote store always throws. */
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void;
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
@@ -628,6 +676,7 @@ export interface AuthCredentialStore {
 		credential: OAuthCredential,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<OAuthCredentials>;
 	/** Broker-backed MCP refresh using the broker's stored token endpoint and refresh secret. */
 	refreshMCPOAuthCredential?(
@@ -641,8 +690,11 @@ export interface AuthCredentialStore {
 	 * local provider dial. SQLite-backed stores use this to prevent another
 	 * process from replaying a rotating refresh token between a pre-read and
 	 * the provider request. A supplied `expectedRevision` also lets a forced
-	 * broker refresh adopt a fresh row changed since the client's snapshot. The
-	 * supplied clock is advanced by any time spent waiting for the immediate
+	 * broker refresh adopt a fresh row changed since the client's snapshot. For
+	 * rejected-token refreshes, adoption requires the current access token to
+	 * differ from `rejectedAccessToken`; a waiting rejected-token refresh also
+	 * persists its intent for the current token before yielding to a peer lease.
+	 * The supplied clock is advanced by any time spent waiting for the immediate
 	 * write reservation.
 	 */
 	claimOAuthRefreshLease?(
@@ -653,9 +705,12 @@ export interface AuthCredentialStore {
 		nowMs: number,
 		leaseMs: number,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): OAuthRefreshLeaseClaim;
 	/** Atomically persists a successful claimed refresh and releases its lease. */
 	completeOAuthRefreshLease?(lease: OAuthRefreshLease, credential: OAuthCredential): boolean;
+	/** Persist rejected-token refresh intent before dialing; survives uncertain completion and restart. */
+	markRejectedOAuthRefreshAttempt?(lease: OAuthRefreshLease): void;
 	/** Releases an uncompleted refresh lease owned by this process. */
 	releaseOAuthRefreshLease?(lease: OAuthRefreshLease): void;
 
@@ -863,8 +918,9 @@ export type AuthStorageOptions = {
 	 * - coding-agent injects its resolveConfigValue (supports "!command" syntax via pi-natives)
 	 * - Default: checks environment variable first, then treats as literal
 	 * `cacheScope` changes whenever the provider credential configuration changes.
+	 * `provider` is the storage provider whose stored API key is being resolved.
 	 */
-	configValueResolver?: (config: string, cacheScope?: string) => Promise<string | undefined>;
+	configValueResolver?: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	/**
 	 * Optional callback fired when AuthStorage automatically disables a
 	 * credential because something detected it as no longer usable — today
@@ -888,6 +944,7 @@ export type AuthStorageOptions = {
 		credential: OAuthCredential,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	) => Promise<OAuthCredentials>;
 	/**
 	 * Human-readable description of the credential store backing this
@@ -934,23 +991,16 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 interface UsageProviderDescriptor {
 	id: Provider;
 	supports?: UsageProvider["supports"];
-	load: () => Promise<UsageProvider>;
+	load: () => UsageProvider;
 }
 
-function memoizeUsageProvider(loader: () => UsageProvider): () => Promise<UsageProvider> {
-	let promise: Promise<UsageProvider> | undefined;
-	return () => {
-		promise ??= Promise.resolve().then(loader);
-		return promise;
-	};
+function memoizeUsageProvider(loader: () => UsageProvider): () => UsageProvider {
+	let provider: UsageProvider | undefined;
+	return () => (provider ??= loader());
 }
 
 function supportsOAuthUsage(params: UsageFetchParams): boolean {
 	return params.credential.type === "oauth";
-}
-
-function supportsGoogleGeminiCliUsage(params: UsageFetchParams): boolean {
-	return params.credential.type === "oauth" && Boolean(params.credential.accessToken);
 }
 
 function supportsGithubCopilotUsage(params: UsageFetchParams): boolean {
@@ -988,23 +1038,7 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 			return module.kimiUsageProvider;
 		}),
 	},
-	{
-		id: "google-antigravity",
-		supports: supportsProvider("google-antigravity"),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/google-antigravity") as { antigravityUsageProvider: UsageProvider };
-			return module.antigravityUsageProvider;
-		}),
-	},
-	{
-		id: "google-gemini-cli",
-		supports: (params: UsageFetchParams) =>
-			params.provider === "google-gemini-cli" && supportsGoogleGeminiCliUsage(params),
-		load: memoizeUsageProvider(() => {
-			const module = require("./usage/gemini") as { googleGeminiCliUsageProvider: UsageProvider };
-			return module.googleGeminiCliUsageProvider;
-		}),
-	},
+
 	{
 		id: "anthropic",
 		supports: (params: UsageFetchParams) => params.provider === "anthropic" && supportsOAuthUsage(params),
@@ -1037,6 +1071,14 @@ const DEFAULT_USAGE_PROVIDER_DESCRIPTORS: readonly UsageProviderDescriptor[] = [
 			return module.grokCliUsageProvider;
 		}),
 	},
+	{
+		id: "agy",
+		supports: supportsProvider("agy"),
+		load: memoizeUsageProvider(() => {
+			const module = require("./usage/agy") as { agyUsageProvider: UsageProvider };
+			return module.agyUsageProvider;
+		}),
+	},
 ];
 
 const DEFAULT_USAGE_PROVIDER_DESCRIPTOR_BY_ID = new Map<Provider, UsageProviderDescriptor>(
@@ -1052,7 +1094,8 @@ function resolveDefaultUsageProvider(provider: Provider): UsageProvider | undefi
 	const lazyProvider: UsageProvider = {
 		id: descriptor.id,
 		supports: descriptor.supports,
-		fetchUsage: (params, ctx) => descriptor.load().then(loaded => loaded.fetchUsage(params, ctx)),
+		resolveUsageBaseUrl: params => descriptor.load().resolveUsageBaseUrl?.(params),
+		fetchUsage: async (params, ctx) => descriptor.load().fetchUsage(params, ctx),
 	};
 	DEFAULT_USAGE_PROVIDER_CACHE.set(provider, lazyProvider);
 	return lazyProvider;
@@ -1113,42 +1156,6 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 30 * 24 * 60 * 60 * 1000 },
 		} satisfies CredentialRankingStrategy,
 	],
-	[
-		"google-antigravity",
-		{
-			findWindowLimits(report) {
-				const isUntouchedFiveHour = (limit: UsageLimit): boolean => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					const used = limit.amount.usedFraction;
-					return windowId === "5h" && typeof used === "number" && Number.isFinite(used) && used === 0;
-				};
-				const fiveHour = report.limits.find(
-					limit => (limit.window?.id ?? limit.scope.windowId)?.toLowerCase() === "5h",
-				);
-				const weekly = report.limits.find(limit => {
-					const windowId = (limit.window?.id ?? limit.scope.windowId)?.toLowerCase();
-					return windowId === "7d" || windowId === "weekly";
-				});
-				const fallback = report.limits[0];
-				const primary = fiveHour ?? weekly ?? fallback;
-				const secondary = weekly ?? fiveHour ?? fallback;
-				// An untouched 5h window in Antigravity reports a sliding `now + 5h`
-				// horizon rather than an active countdown; strip `resetsAt` from that
-				// unstarted horizon so `earliest-reset` drains accounts with actively
-				// ticking windows before starting a fresh account's 5h timer.
-				const normalizeHorizon = (limit: UsageLimit | undefined): UsageLimit | undefined => {
-					if (!limit || !isUntouchedFiveHour(limit) || !limit.window?.resetsAt) return limit;
-					const { resetsAt: _slidingResetAt, ...restWindow } = limit.window;
-					return { ...limit, window: restWindow };
-				};
-				return {
-					primary: normalizeHorizon(primary),
-					secondary: normalizeHorizon(secondary),
-				};
-			},
-			windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
-		} satisfies CredentialRankingStrategy,
-	],
 ]);
 
 const USAGE_CACHE_PREFIX = "usage_cache:";
@@ -1162,7 +1169,7 @@ const USAGE_CACHE_PREFIX = "usage_cache:";
  * per-model labels and pool nothing.
  */
 // openai-codex 2: reports carry the ChatGPT workspace id as `orgId`, so cached reports without it are not reused.
-const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "google-antigravity": 2, "openai-codex": 2 };
+const USAGE_REPORT_SCHEMA_VERSIONS: Readonly<Record<string, number>> = { "openai-codex": 2 };
 
 function usageReportSchemaTag(provider: string): string {
 	const version = USAGE_REPORT_SCHEMA_VERSIONS[provider];
@@ -1234,12 +1241,6 @@ const OAUTH_REFRESH_SKEW_MS = 60_000;
  */
 const MAX_PENDING_DISABLED_EVENTS = 32;
 /**
- * Cap on the buffered OAuth warning backlog held while no handler is attached.
- * OAuth warnings (e.g., account suspension risk) are critical for SDK consumers,
- * so this is bounded to prevent unbounded memory growth in edge cases.
- */
-const MAX_PENDING_OAUTH_WARNING_EVENTS = 16;
-/**
  * Cap on how many times an OAuth resolution may reload the credential store and
  * re-resolve after a failed refresh. Each retry exists to recover from a peer
  * process rotating (or replacing) the row under us, which is a bounded event:
@@ -1269,7 +1270,11 @@ const OAUTH_REFRESH_FAILURE_REPLAY_GUARD_MS = 30_000;
  * persist from this shape so an adopted binding or identity is never
  * reconstructed from a stale snapshot.
  */
-type RefreshedOAuthCredentials = OAuthCredentials & { mcpBinding?: MCPOAuthBinding; persistedByLease?: boolean };
+type RefreshedOAuthCredentials = OAuthCredentials & {
+	origin?: string;
+	mcpBinding?: MCPOAuthBinding;
+	persistedByLease?: boolean;
+};
 
 /**
  * Side-table mapping a refresh failure to the refresh token that was actually
@@ -1309,11 +1314,36 @@ interface UsageCache {
 	cleanup?(): void;
 }
 
+type UsageCredential = ProviderUsageCredential & { origin?: string };
+
 type UsageRequestDescriptor = {
 	provider: Provider;
 	credential: UsageCredential;
 	baseUrl?: string;
 };
+
+// Broker polls and gateway checks may have no model URL. Pin the adapter's destination before refresh or fetch.
+function pinUsageDestination(
+	provider: UsageProvider,
+	credential: AuthCredential,
+	request: UsageRequestDescriptor,
+): boolean {
+	if (credential.origin === undefined) return true;
+	const destination = provider.resolveUsageBaseUrl ? provider.resolveUsageBaseUrl(request) : request.baseUrl;
+	// Public Copilot OAuth uses GitHub's API for usage, never as an inference authority.
+	if (
+		request.provider === "github-copilot" &&
+		provider.id === "github-copilot" &&
+		credential.type === "oauth" &&
+		credential.origin === "https://api.githubcopilot.com" &&
+		!credential.enterpriseUrl
+	) {
+		if (request.baseUrl !== undefined && !credentialMatchesOrigin(credential, request.baseUrl)) return false;
+		if (destination !== "https://api.github.com") return false;
+	} else if (!credentialMatchesOrigin(credential, destination)) return false;
+	request.baseUrl = destination;
+	return true;
+}
 
 export type AuthApiKeyOptions = {
 	baseUrl?: string;
@@ -1390,6 +1420,14 @@ export function formatOAuthIdentityLabel(
 
 type OAuthResolutionResult = { apiKey: string; credential: OAuthCredential; credentialRowId: number };
 
+/** Identity captured alongside the provider-adapted key, never re-read from a mutable row. */
+export interface ResolvedOAuthCredential {
+	provider: string;
+	apiKey: string;
+	id: number;
+	access: string;
+}
+
 /**
  * Refreshed OAuth access plus identity metadata returned by
  * {@link AuthStorage.getOAuthAccess}. Callers that authenticate via a bearer
@@ -1412,6 +1450,14 @@ export interface InvalidateCredentialMatchingOptions {
 	owner?: object;
 }
 
+export type RefreshRejectedOAuthCredentialOptions = AuthApiKeyOptions & {
+	sessionId?: string;
+	/** Optional row identity and snapshot of the rejected token to avoid apiKey mismatch.
+	 * When provided, refresh is attempted only if the stored row still holds the same access token.
+	 */
+	rejectedCredentialId?: { id: number; access: string };
+};
+
 function isAbortSignalOption(
 	value: InvalidateCredentialMatchingOptions | AbortSignal | undefined,
 ): value is AbortSignal {
@@ -1420,6 +1466,7 @@ function isAbortSignalOption(
 
 const HEALTH_CACHE_PREFIX = "account_health:v1:local:row:";
 const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
+const SOURCE_USAGE_CACHE_PREFIX = "account_usage:v1:source:";
 const PRESENTATION_RETENTION_MS = 24 * 60 * 60_000;
 
 function safeUsageReport(report: UsageReport): SafeUsageReport {
@@ -1563,6 +1610,7 @@ function oauthNonTokenFieldsEqual(left: OAuthCredential, right: OAuthCredential)
 		left.profileArn === right.profileArn &&
 		left.organizationId === right.organizationId &&
 		left.organizationName === right.organizationName &&
+		left.origin === right.origin &&
 		left.mcpBinding?.resourceOrigin === right.mcpBinding?.resourceOrigin &&
 		left.mcpBinding?.tokenEndpoint === right.mcpBinding?.tokenEndpoint
 	);
@@ -1571,7 +1619,7 @@ function oauthNonTokenFieldsEqual(left: OAuthCredential, right: OAuthCredential)
 function authCredentialEquals(left: AuthCredential, right: AuthCredential): boolean {
 	if (left.type !== right.type) return false;
 	if (left.type === "api_key") {
-		return right.type === "api_key" && left.key === right.key;
+		return right.type === "api_key" && left.key === right.key && left.origin === right.origin;
 	}
 	if (right.type !== "oauth") return false;
 	return (
@@ -1766,6 +1814,8 @@ export class AuthStorage {
 	#providerRoundRobinIndex: Map<string, number> = new Map();
 	/** Tracks the last used credential per provider for a session (used for rate-limit switching). */
 	#sessionLastCredential: Map<string, Map<string, { type: AuthCredential["type"]; index: number }>> = new Map();
+	/** Explicit soft switches, independent of automatic routing and token rotation. */
+	#sessionCredentialSwitchGenerations = new Map<string, Map<string, number>>();
 	/** Maps provider:type -> credentialIndex -> blockedUntilMs for temporary backoff. */
 	#credentialBackoff: Map<string, Map<number, CredentialBackoffEntry[]>> = new Map();
 	#usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
@@ -1788,7 +1838,7 @@ export class AuthStorage {
 	#sharedProviderConfigurationGenerations = new Map<string, number>();
 	#fallbackGeneration = 0;
 	#store: AuthCredentialStore;
-	#configValueResolver: (config: string, cacheScope?: string) => Promise<string | undefined>;
+	#configValueResolver: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	#resolvedStoredApiKeyValues: Map<string, Map<string, { fingerprint: string; usable: boolean }>> = new Map();
 	#storedApiKeyResolutionInFlight: Map<string, Map<string, Promise<string | undefined>>> = new Map();
 	#refreshOAuthCredentialOverride?: AuthStorageOptions["refreshOAuthCredential"];
@@ -1822,12 +1872,26 @@ export class AuthStorage {
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#oauthRefreshInFlight: Map<number, Promise<AuthCredentialSnapshotEntry>> = new Map();
 	#oauthCredentialRefreshInFlight: Map<number, Promise<RefreshedOAuthCredentials>> = new Map();
-	#oauthRefreshLeaseHolders = new Map<string, number>();
+	#oauthRefreshLeaseHolders = new Map<number, { lease: OAuthRefreshLease; count: number; marked: boolean }>();
+
+	#markActiveRejectedRefresh(id: number): void {
+		const active = this.#oauthRefreshLeaseHolders.get(id);
+		if (!active || active.marked) return;
+		this.#store.markRejectedOAuthRefreshAttempt?.(active.lease);
+		active.marked = true;
+	}
 	/**
 	 * Locally failed refresh attempts keyed by `${credentialId}:${refreshToken}`.
 	 * See {@link OAUTH_REFRESH_FAILURE_REPLAY_GUARD_MS}.
 	 */
 	#recentOAuthRefreshFailures = new Map<string, { expiresAt: number; error: unknown }>();
+	/**
+	 * Access tokens a provider rejected before their local expiry, keyed by row id.
+	 * Set only for the duration of {@link AuthStorage.refreshRejectedOAuthCredential};
+	 * a selection whose row still holds that exact token treats it as expired.
+	 */
+	#rejectedOAuthAccessTokens = new Map<number, string>();
+	#oauthResolutionCapture = new AsyncLocalStorage<{ credential?: ResolvedOAuthCredential }>();
 	#oauthRefreshLeaseOwner = crypto.randomUUID();
 
 	#closed = false;
@@ -1904,6 +1968,7 @@ export class AuthStorage {
 		this.#sessionCredentialAutoMasks.clear();
 		this.#sessionCredentialUnavailable.clear();
 		this.#sessionLastCredential.clear();
+		this.#sessionCredentialSwitchGenerations.clear();
 		this.#store.close();
 	}
 
@@ -2283,6 +2348,7 @@ export class AuthStorage {
 		this.#sessionCredentialSelectors.delete(scope);
 		this.#sessionCredentialAutoMasks.delete(scope);
 		this.#sessionCredentialUnavailable.delete(scope);
+		this.#sessionCredentialSwitchGenerations.delete(scope);
 		for (const [provider, sessions] of this.#sessionLastCredential) {
 			if (!sessions.delete(scope)) continue;
 			if (sessions.size === 0) this.#sessionLastCredential.delete(provider);
@@ -2497,6 +2563,20 @@ export class AuthStorage {
 		return this.#store.listCredentialInventory?.(provider) ?? [];
 	}
 
+	/**
+	 * Whether `value` (an inventory row's email or organization) carries a secret of stored row
+	 * `rowId`: its API key, or its OAuth access or refresh token. Checked against the credential held
+	 * here, not {@link exportSnapshot}, which replaces every refresh token with
+	 * {@link REMOTE_REFRESH_SENTINEL}. A refresh token this process never holds (a broker-backed
+	 * store) cannot be checked, so only what is held counts.
+	 */
+	credentialRowExposedBy(provider: string, rowId: number, value: string): boolean {
+		const stored = this.#getStoredCredentials(provider).find(entry => entry.id === rowId);
+		if (!stored) return false;
+		const secrets = credentialSecrets(stored.credential).filter(secret => secret !== REMOTE_REFRESH_SENTINEL);
+		return exposesCredential(value, secrets);
+	}
+
 	/** Return local credential hard-removal action targets, including disabled rows. */
 	listCredentialRemovalTargets(provider?: string): CredentialRemovalTarget[] {
 		return this.#store.listCredentialRemovalTargets?.(provider) ?? [];
@@ -2691,6 +2771,13 @@ export class AuthStorage {
 		return this.#getStoredCredentials(storageProvider)[session.index]?.id;
 	}
 
+	/** Fence asynchronous work against explicit soft account switches, including switch-away-and-back. */
+	getSessionCredentialSwitchGeneration(provider: string, sessionId?: string): number {
+		return sessionId
+			? (this.#sessionCredentialSwitchGenerations.get(sessionId)?.get(resolveOAuthStorageProvider(provider)) ?? 0)
+			: 0;
+	}
+
 	/** Return the stored OAuth row pinned by a credential selector without resolving tokens. */
 	getSelectedOAuthCredentialRowId(
 		provider: string,
@@ -2713,6 +2800,23 @@ export class AuthStorage {
 		const selected = this.#findCredentialBySelector(provider, preferredSelector);
 		if (selected?.credential.type !== "oauth" || !this.isCredentialAvailable(provider, selected.id)) return undefined;
 		return selected.id;
+	}
+
+	/**
+	 * Get the stored OAuth credential by row ID, returning the access token and refresh token.
+	 * Returns `undefined` if the row does not exist, is not an OAuth credential, or is unavailable.
+	 */
+	getOAuthCredentialByRowId(provider: string, rowId: number): { access: string; refresh: string } | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const credentials = this.#getStoredCredentials(storageProvider);
+		const entry = credentials.find(e => e.id === rowId);
+		if (entry?.credential.type === "oauth") {
+			return {
+				access: entry.credential.access,
+				refresh: entry.credential.refresh,
+			};
+		}
+		return undefined;
 	}
 
 	/** Return the stored API-key row pinned by a credential selector without resolving values. */
@@ -2850,6 +2954,9 @@ export class AuthStorage {
 			);
 		}
 		this.#recordSessionCredential(storageProvider, sessionId, "oauth", matched.index);
+		const generations = this.#sessionCredentialSwitchGenerations.get(sessionId) ?? new Map<string, number>();
+		generations.set(storageProvider, this.getSessionCredentialSwitchGeneration(storageProvider, sessionId) + 1);
+		this.#sessionCredentialSwitchGenerations.set(sessionId, generations);
 		this.#bumpGeneration("switch-session-credential");
 	}
 
@@ -3086,6 +3193,32 @@ export class AuthStorage {
 	async reload(): Promise<void> {
 		await this.#store.waitForReady?.();
 		this.#reloadCredentialRowsFromStore();
+	}
+
+	/**
+	 * Reload credentials after asking a snapshot-backed store (the credential broker) for a fresh
+	 * snapshot, so rows another client already stored are seen. For a local store this is `reload()`.
+	 */
+	async reloadFresh(): Promise<void> {
+		await this.#store.refreshSnapshot?.();
+		await this.reload();
+	}
+
+	/**
+	 * Whether the store answers from a snapshot (the credential broker): a key another client stores
+	 * becomes visible only later, and no read or write here is ordered with that client's writes.
+	 */
+	get snapshotBacked(): boolean {
+		return this.#store.refreshSnapshot !== undefined;
+	}
+
+	/**
+	 * Run `fn` synchronously while no credential write can commit, from this or any other process
+	 * sharing the local store (its write lock). A store without one (a broker) runs `fn` directly.
+	 * `fn` must not await; credential reads inside it see every committed row.
+	 */
+	underCredentialWriteLock<T>(fn: () => T): T {
+		return this.#store.withWriteLock ? this.#store.withWriteLock(fn) : fn();
 	}
 
 	/**
@@ -3375,10 +3508,6 @@ export class AuthStorage {
 		}
 		let blockedUntil: number | undefined;
 		const wanted = modelId?.trim().toLowerCase();
-		const isAntigravity = providerKey.startsWith("google-antigravity:");
-		const wantedPool = wanted && isAntigravity ? resolveAntigravityQuotaPool(wanted) : undefined;
-		const hasExactEntryForWanted =
-			wanted !== undefined && live.some(entry => entry.modelId?.toLowerCase() === wanted);
 		// A recorded scope may name a model or a model-family tier, so match a tier
 		// against the requested model id the same way limit scoping does.
 		const entryApplies = (entryModel: string): boolean => {
@@ -3386,9 +3515,6 @@ export class AuthStorage {
 			const scope = entryModel.toLowerCase();
 			if (scope === wanted) return true;
 			if (MODEL_FAMILY_TIERS.has(scope) && wanted.includes(scope)) return true;
-			if (wantedPool !== undefined && !hasExactEntryForWanted) {
-				return resolveAntigravityQuotaPool(scope) === wantedPool;
-			}
 			return false;
 		};
 		for (const entry of live) {
@@ -3902,7 +4028,7 @@ export class AuthStorage {
 		const entries = this.#getStoredCredentials(provider);
 		if (index < 0 || index >= entries.length) return credential;
 		const target = entries[index];
-		if (expectedId !== undefined && target.id !== expectedId) {
+		if ((expectedId !== undefined && target.id !== expectedId) || target.credential.origin !== credential.origin) {
 			throw new Error("Credential authority changed during refresh");
 		}
 		let named = this.#withDuplicateOrganizationName(provider, entries, target.id, credential);
@@ -4152,25 +4278,6 @@ export class AuthStorage {
 		}
 	}
 
-	#emitOAuthWarning(event: OAuthWarningEvent): void {
-		if (this.#oauthWarningListeners.size === 0) {
-			// No subscribers — buffer for later replay. Cap the backlog so a process that runs
-			// without subscribers for a long time can't grow memory unboundedly; drop oldest
-			// under pressure.
-			if (this.#pendingOAuthWarningEvents.length >= MAX_PENDING_OAUTH_WARNING_EVENTS) {
-				this.#pendingOAuthWarningEvents.shift();
-			}
-			this.#pendingOAuthWarningEvents.push(event);
-			return;
-		}
-		// Snapshot before iteration so a listener that subscribes/unsubscribes during fan-out
-		// can't observe a partially-mutated set or receive an event it just registered for.
-		const listeners = [...this.#oauthWarningListeners];
-		for (const listener of listeners) {
-			this.#invokeOAuthWarningListener(listener, event);
-		}
-	}
-
 	#invokeOAuthWarningListener(
 		listener: (event: OAuthWarningEvent) => void | Promise<void>,
 		event: OAuthWarningEvent,
@@ -4212,11 +4319,48 @@ export class AuthStorage {
 		this.#resetProviderAssignments(storageProvider);
 	}
 
+	/**
+	 * Store a pasted API key, replacing the provider's API-key rows, unless the provider has an
+	 * active sign-in (non-API-key credential); returns `false` and changes nothing in that case.
+	 * A local store decides and writes in one transaction. A store without that operation (the
+	 * broker) cannot order the decision with a sign-in another client commits, so it is refused.
+	 */
+	async setApiKeyUnlessSignedIn(provider: string, key: string, baseUrl?: string): Promise<boolean> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const credential: ApiKeyCredential =
+			baseUrl === undefined ? { type: "api_key", key } : bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
+		if (this.#store.replaceApiKeysIfNoSignIn && !this.#store.replaceAuthCredentialsRemote) {
+			const result = this.#store.replaceApiKeysIfNoSignIn(storageProvider, credential);
+			if (!result.replaced) {
+				this.#reloadCredentialRowsFromStore();
+				return false;
+			}
+			this.#setStoredCredentials(
+				storageProvider,
+				result.entries.map(record => ({ id: record.id, credential: record.credential, revision: record.revision })),
+			);
+			this.#resetProviderAssignments(storageProvider);
+			return true;
+		}
+		throw new Error("This credential store cannot store an API key only when no sign-in exists.");
+	}
+
+	/**
+	 * Resolve every stored `!command` API key of the provider once (running the commands), so
+	 * {@link getStoredApiKeyUsability} is known for each row. Literal keys need no resolution.
+	 */
+	async resolveStoredApiKeys(provider: string, baseUrl?: string): Promise<void> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		for (const entry of this.#getStoredCredentials(storageProvider)) {
+			if (entry.credential.type !== "api_key" || !entry.credential.key.startsWith("!")) continue;
+			await this.#resolveStoredApiKey(storageProvider, entry.credential, baseUrl).catch(() => undefined);
+		}
+	}
+
 	#toSnapshotEntries(provider: string, stored: StoredAuthCredential[]): AuthCredentialSnapshotEntry[] {
 		return stored.map(entry => {
 			const persisted = entry.credential;
-			const redacted: SnapshotCredential =
-				persisted.type === "api_key" ? persisted : { ...persisted, refresh: REMOTE_REFRESH_SENTINEL };
+			const redacted = toSnapshotCredential(persisted);
 			return {
 				id: entry.id,
 				provider: entry.provider,
@@ -4360,12 +4504,24 @@ export class AuthStorage {
 	 * Check if any form of auth is configured for a provider.
 	 * Unlike getApiKey(), this doesn't refresh OAuth tokens.
 	 */
-	#hasConfiguredAuth(storageProvider: string, owner?: object): boolean {
+	#hasConfiguredAuth(
+		storageProvider: string,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> & { configOverridePresent?: boolean },
+		selected?: AuthCredential,
+	): boolean {
+		const owner = options?.owner;
 		if (this.hasRuntimeApiKey(storageProvider)) return true;
-		if (this.#hasConfigOverride(storageProvider, owner)) return true;
-		if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
+		if (options?.configOverridePresent ?? this.#hasConfigOverride(storageProvider, owner)) return true;
+		// Omitted means inventory; an explicitly unknown destination cannot use bound rows.
+		if (options && "baseUrl" in options) {
+			if (selected) return credentialMatchesOrigin(selected, options.baseUrl);
+			if (
+				this.#getCredentialsForProvider(storageProvider).some(row => credentialMatchesOrigin(row, options.baseUrl))
+			)
+				return true;
+		} else if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
 		if (getEnvApiKey(storageProvider)) return true;
-		if (this.#resolveFallback(storageProvider, owner)) return true;
+		if (options?.configOverridePresent ?? this.#resolveFallback(storageProvider, owner)) return true;
 		return false;
 	}
 
@@ -4387,18 +4543,26 @@ export class AuthStorage {
 		return false;
 	}
 
-	hasAuth(provider: string, sessionId?: string, options?: Pick<AuthApiKeyOptions, "owner">): boolean {
+	hasAuth(
+		provider: string,
+		sessionId?: string,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> & {
+			/** Current override presence for passive reads, instead of the installed snapshot. */
+			configOverridePresent?: boolean;
+		},
+	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		let selected: AuthCredential | undefined;
 		try {
-			this.#resolveSelectedStoredCredential(
+			selected = this.#resolveSelectedStoredCredential(
 				storageProvider,
 				options?.owner ? { owner: options.owner } : undefined,
 				sessionId,
-			);
+			)?.credential;
 		} catch {
 			return false;
 		}
-		return this.#hasConfiguredAuth(storageProvider, options?.owner);
+		return this.#hasConfiguredAuth(storageProvider, options, selected);
 	}
 
 	/**
@@ -4436,17 +4600,28 @@ export class AuthStorage {
 		return undefined;
 	}
 
-	/** Check whether configured auth is usable without resolving credentials or refreshing OAuth. */
+	/**
+	 * Check whether configured auth is usable without resolving credentials or refreshing OAuth.
+	 * With `baseUrl` present in the options, even as undefined, a stored row counts only when it is
+	 * usable and applies to that address, as in `hasAuth`; omitted, every stored row counts.
+	 */
 	hasUsableAuth(
 		provider: string,
-		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector"> & { sessionId?: string },
+		options?: Pick<AuthApiKeyOptions, "owner" | "credentialSelector" | "baseUrl"> & {
+			sessionId?: string;
+			/** Current override presence for passive reads, instead of the installed snapshot. */
+			configOverridePresent?: boolean;
+		},
 	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		const atOrigin = (credential: AuthCredential): boolean =>
+			!(options && "baseUrl" in options) || credentialMatchesOrigin(credential, options.baseUrl);
 		try {
 			const selectedCredential = this.#resolveSelectedStoredCredential(storageProvider, options, options?.sessionId);
 			if (this.hasRuntimeApiKey(storageProvider)) return true;
-			if (this.#hasConfigOverride(storageProvider, options?.owner)) return true;
+			if (options?.configOverridePresent ?? this.#hasConfigOverride(storageProvider, options?.owner)) return true;
 			if (selectedCredential) {
+				if (!atOrigin(selectedCredential.credential)) return false;
 				if (selectedCredential.credential.type === "api_key") {
 					return (
 						!this.#isCredentialBlocked(
@@ -4466,7 +4641,7 @@ export class AuthStorage {
 			let hasUnblockedApiKey = false;
 			let hasUsableApiKey = false;
 			for (const [index, credential] of credentials.entries()) {
-				if (credential.type !== "api_key") continue;
+				if (credential.type !== "api_key" || !atOrigin(credential)) continue;
 				hasStoredApiKey = true;
 				if (this.#isCredentialBlocked(this.#getProviderTypeKey(storageProvider, credential.type), index)) continue;
 				hasUnblockedApiKey = true;
@@ -4478,6 +4653,7 @@ export class AuthStorage {
 				this.#getCredentialsForProvider(storageProvider).some(
 					(credential, index) =>
 						credential.type === "oauth" &&
+						atOrigin(credential) &&
 						!this.#isCredentialBlocked(this.#getProviderTypeKey(storageProvider, credential.type), index),
 				)
 			) {
@@ -4486,7 +4662,11 @@ export class AuthStorage {
 		} catch {
 			return false;
 		}
-		return Boolean(getEnvApiKey(storageProvider) || this.#resolveFallback(storageProvider, options?.owner));
+		// The registry's fallback also reads the installed config snapshot.
+		return Boolean(
+			getEnvApiKey(storageProvider) ||
+				(options?.configOverridePresent ?? this.#resolveFallback(storageProvider, options?.owner)),
+		);
 	}
 
 	/**
@@ -4502,17 +4682,20 @@ export class AuthStorage {
 	getOAuthCredential(
 		provider: string,
 		sessionId?: string,
-		options?: Pick<AuthApiKeyOptions, "owner">,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
 	): OAuthCredential | undefined {
 		const selected = this.#resolveSelectedStoredCredential(
 			resolveOAuthStorageProvider(provider),
 			options?.owner ? { owner: options.owner } : undefined,
 			sessionId,
 		);
-		if (selected?.credential.type === "oauth") return selected.credential;
+		if (selected?.credential.type === "oauth") {
+			return credentialMatchesOrigin(selected.credential, options?.baseUrl) ? selected.credential : undefined;
+		}
 		if (selected) return undefined;
 		return this.#getCredentialsForProvider(provider).find(
-			(credential): credential is OAuthCredential => credential.type === "oauth",
+			(credential): credential is OAuthCredential =>
+				credential.type === "oauth" && credentialMatchesOrigin(credential, options?.baseUrl),
 		);
 	}
 
@@ -4598,21 +4781,26 @@ export class AuthStorage {
 			/** onPrompt is required for some providers (github-copilot, OpenAI code provider) */
 			onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 		},
-		options: OAuthLoginOptions = {},
+		options: OAuthLoginOptions & { baseUrl: string },
 	): Promise<void> {
+		// This is only a status check; it never saves credentials.
+		if (provider === "opencodex") {
+			await checkOpenCodexStatus(ctrl.onProgress);
+			return;
+		}
+		// Capture the approved API destination before any provider callback runs.
+		const baseUrl = options?.baseUrl;
+		if (typeof baseUrl !== "string") throw new Error("Sign-in requires an approved API base URL");
+		const binding = { origin: requireCredentialOrigin(baseUrl) };
 		let credentials: OAuthCredentials;
 		const saveApiKeyCredential = async (apiKey: string): Promise<void> => {
-			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey };
+			const newCredential: ApiKeyCredential = { type: "api_key", key: apiKey, ...binding };
 			await this.set(provider, newCredential);
 		};
 		const manualCodeInput = () =>
 			ctrl.onPrompt({ message: "Paste the authorization code (or full redirect URL):", kind: "code" });
 
 		switch (provider) {
-			case "opencodex": {
-				await checkOpenCodexStatus(ctrl.onProgress);
-				return;
-			}
 			case "anthropic": {
 				const { loginAnthropic } = await import("./utils/oauth/anthropic");
 				credentials = await loginAnthropic(
@@ -4640,47 +4828,7 @@ export class AuthStorage {
 				});
 				break;
 			}
-			case "google-gemini-cli": {
-				const warningMessage =
-					"⚠️  WARNING: Google may suspend accounts using Gemini subscription OAuth through third-party clients like this one. Consider using the Google provider (google) or Vertex AI (google-vertex) for direct API key authentication instead to avoid account suspension risk.";
-				// Emit warning via both event system (for SDK consumers without callbacks) and onProgress callback (for CLI/UI).
-				// IMPORTANT: Emit BEFORE calling login function to surface warning before OAuth URL is generated.
-				this.#emitOAuthWarning({ provider, message: warningMessage });
-				ctrl.onProgress?.(warningMessage);
-				// Require explicit confirmation before proceeding with OAuth.
-				if (ctrl.onConfirmWarning) {
-					// SDK path: use the dedicated confirmation callback
-					const confirmed = await ctrl.onConfirmWarning({ provider, message: warningMessage });
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				} else if (ctrl.onPrompt) {
-					// CLI/TUI path: use onPrompt to get explicit confirmation
-					const answer = await ctrl.onPrompt({
-						message: `${warningMessage}\n\nContinue with Gemini CLI OAuth authorization? (yes/no)`,
-						allowEmpty: false,
-						kind: "text",
-					});
-					const confirmed = /^(yes|y)$/i.test(answer);
-					if (!confirmed) {
-						throw new Error("OAuth authorization was declined by user");
-					}
-				}
-				const { loginGeminiCli } = await import("./utils/oauth/google-gemini-cli");
-				credentials = await loginGeminiCli({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
-				});
-				break;
-			}
-			case "google-antigravity": {
-				const { loginAntigravity } = await import("./utils/oauth/google-antigravity");
-				credentials = await loginAntigravity({
-					...ctrl,
-					onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
-				});
-				break;
-			}
+
 			case "openai-codex": {
 				const { loginOpenAICodex } = await import("./utils/oauth/openai-codex");
 				credentials = await loginOpenAICodex({
@@ -4693,7 +4841,7 @@ export class AuthStorage {
 				// Device/headless flow — stores credentials under "OpenAI code provider" so the
 				// provider can pick them up without a separate provider configuration.
 				const deviceCredentials = await loginOpenAICodexDevice(ctrl);
-				const newCredential: OAuthCredential = { type: "oauth", ...deviceCredentials };
+				const newCredential: OAuthCredential = { type: "oauth", ...deviceCredentials, ...binding };
 				await this.#upsertOAuthCredential("openai-codex", newCredential);
 				return;
 			}
@@ -5018,7 +5166,7 @@ export class AuthStorage {
 				break;
 			}
 		}
-		const newCredential: OAuthCredential = { type: "oauth", ...credentials };
+		const newCredential: OAuthCredential = { type: "oauth", ...credentials, ...binding };
 		if (provider === "xai") {
 			const existingOAuthCredentials = this.#getCredentialsForProvider(provider).filter(
 				(credential): credential is OAuthCredential => credential.type === "oauth",
@@ -5044,6 +5192,7 @@ export class AuthStorage {
 	#buildUsageCredential(credential: OAuthCredential): UsageCredential {
 		return {
 			type: "oauth",
+			origin: credential.origin,
 			accessToken: credential.access,
 			refreshToken: credential.refresh,
 			expiresAt: credential.expires,
@@ -5129,6 +5278,7 @@ export class AuthStorage {
 		return {
 			type: "oauth",
 			access: credential.accessToken,
+			origin: credential.origin,
 			refresh: credential.refreshToken,
 			expires: credential.expiresAt,
 			accountId: credential.accountId,
@@ -5139,6 +5289,8 @@ export class AuthStorage {
 			organizationId: credential.organizationId,
 			organizationName: credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: credential.dpopNonce,
 		};
 	}
 
@@ -5156,6 +5308,8 @@ export class AuthStorage {
 			organizationId: refreshed.organizationId ?? credential.organizationId,
 			organizationName: refreshed.organizationName ?? credential.organizationName,
 			mcpBinding: credential.mcpBinding,
+			dpopKey: credential.dpopKey,
+			dpopNonce: refreshed.dpopNonce ?? credential.dpopNonce,
 		};
 	}
 
@@ -5167,7 +5321,7 @@ export class AuthStorage {
 	#findStoredCredentialIdForUsageCredential(provider: Provider, previous: UsageCredential): number | undefined {
 		const entries = this.#getStoredCredentials(provider);
 		const match = entries.find(entry => {
-			if (entry.credential.type !== "oauth") return false;
+			if (entry.credential.type !== "oauth" || entry.credential.origin !== previous.origin) return false;
 			if (previous.refreshToken && entry.credential.refresh === previous.refreshToken) return true;
 			if (previous.accessToken && entry.credential.access === previous.accessToken) return true;
 			return (
@@ -5189,7 +5343,7 @@ export class AuthStorage {
 	): void {
 		const entries = this.#getStoredCredentials(provider);
 		const index = entries.findIndex(entry => {
-			if (entry.credential.type !== "oauth") return false;
+			if (entry.credential.type !== "oauth" || entry.credential.origin !== previous.origin) return false;
 			if (previous.refreshToken && entry.credential.refresh === previous.refreshToken) return true;
 			if (previous.accessToken && entry.credential.access === previous.accessToken) return true;
 			return (
@@ -5209,6 +5363,7 @@ export class AuthStorage {
 			{
 				type: "oauth",
 				access: next.accessToken ?? existing.access,
+				origin: existing.origin,
 				refresh: next.refreshToken ?? existing.refresh,
 				expires: next.expiresAt ?? existing.expires,
 				accountId: next.accountId,
@@ -5219,6 +5374,8 @@ export class AuthStorage {
 				organizationId: next.organizationId ?? existing.organizationId,
 				organizationName: next.organizationName ?? existing.organizationName,
 				mcpBinding: next.mcpBinding ?? existing.mcpBinding,
+				dpopKey: next.dpopKey ?? existing.dpopKey,
+				dpopNonce: next.dpopNonce ?? existing.dpopNonce,
 			},
 			persist,
 		);
@@ -5537,6 +5694,13 @@ export class AuthStorage {
 			}
 
 			if (entries.length === 0) {
+				if (providerId === "agy" && options?.provider === "agy") {
+					const request = this.#buildUsageRequest(provider, { type: "api_key", apiKey: "" }, baseUrl);
+					if (!providerImpl.supports || providerImpl.supports(request)) {
+						requests.push(request);
+					}
+					continue;
+				}
 				const runtimeKey = this.#runtimeOverrides.get(providerId);
 				const envKey = getEnvApiKey(providerId);
 				const apiKey = runtimeKey ?? envKey;
@@ -5554,6 +5718,7 @@ export class AuthStorage {
 						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl)
 						: this.#buildUsageRequestForOauth(provider, credential, baseUrl);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				if (!pinUsageDestination(providerImpl, credential, request)) continue;
 				requests.push(request);
 			}
 		}
@@ -5717,7 +5882,7 @@ export class AuthStorage {
 	 * tiers are treated as model scoping: `scope.tier` also carries plans
 	 * (Codex/Copilot) and quota tiers (Gemini), which apply to every model.
 	 */
-	#limitAppliesToModel(limit: UsageLimit, modelId?: string, allLimits?: readonly UsageLimit[]): boolean {
+	#limitAppliesToModel(limit: UsageLimit, modelId?: string, _allLimits?: readonly UsageLimit[]): boolean {
 		const wanted = modelId?.trim();
 		// Without a requested model, every limit applies: callers that do not know
 		// the model keep today's conservative "any exhausted limit blocks".
@@ -5726,17 +5891,6 @@ export class AuthStorage {
 		const scopedModel = limit.scope?.modelId?.trim();
 		if (scopedModel) {
 			if (wantedLower === scopedModel.toLowerCase()) return true;
-			if (limit.scope?.provider === "google-antigravity") {
-				const hasExactModelInReport = allLimits?.some(
-					entry => entry.scope?.modelId?.trim().toLowerCase() === wantedLower,
-				);
-				if (!hasExactModelInReport) {
-					const wantedPool = resolveAntigravityQuotaPool(wanted);
-					if (wantedPool !== undefined && wantedPool === resolveAntigravityQuotaPool(scopedModel)) {
-						return true;
-					}
-				}
-			}
 			return false;
 		}
 		const tier = limit.scope?.tier?.trim().toLowerCase();
@@ -5819,6 +5973,7 @@ export class AuthStorage {
 		credential: OAuthCredential,
 		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
 	): Promise<UsageReport | null> {
+		if (!credentialMatchesOrigin(credential, options?.baseUrl)) return null;
 		// Store-level hook (e.g. `RemoteAuthCredentialStore`) is authoritative
 		// when present: the broker already aggregates usage from a less-throttled
 		// IP, and falling back to the local per-credential fetch would defeat the
@@ -6133,6 +6288,82 @@ export class AuthStorage {
 		);
 	}
 
+	peekCachedUsageForSource(provider: string, source: "env" | "config" | "runtime"): CachedUsageReport | undefined {
+		const raw = this.#store.getCache(`${SOURCE_USAGE_CACHE_PREFIX}${provider}:${source}`);
+		if (!raw) return undefined;
+		try {
+			const parsed = JSON.parse(raw) as {
+				report?: UsageReport;
+				fetchedAt?: number;
+				freshUntil?: number;
+				retainUntil?: number;
+			};
+			const now = Date.now();
+			if (!parsed.report || !parsed.retainUntil || parsed.retainUntil <= now) return undefined;
+			const freshUntil = parsed.freshUntil ?? 0;
+			return {
+				report: parsed.report,
+				fetchedAt: parsed.fetchedAt ?? parsed.report.fetchedAt ?? 0,
+				freshUntil,
+				retainUntil: parsed.retainUntil,
+				freshness: freshUntil > now ? "fresh" : "stale-last-good",
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	recordUsageForSource(provider: string, source: "env" | "config" | "runtime", report: UsageReport): void {
+		const now = Date.now();
+		const freshUntil = now + 15 * 60_000;
+		const retainUntil = now + 24 * 60 * 60_000;
+		const storedReport: UsageReport = {
+			provider: report.provider,
+			fetchedAt: report.fetchedAt ?? now,
+			limits: report.limits,
+			...(report.metadata ? { metadata: report.metadata } : {}),
+		};
+		this.#store.setCache(
+			`${SOURCE_USAGE_CACHE_PREFIX}${resolveOAuthStorageProvider(provider)}:${source}`,
+			JSON.stringify({ report: storedReport, fetchedAt: storedReport.fetchedAt, freshUntil, retainUntil }),
+			Math.floor(retainUntil / 1000),
+		);
+	}
+
+	/** Explicit usage probe for external credentialless CLI providers such as `agy`. */
+	async checkExternalCliProviderUsage(
+		provider: Provider,
+		signal?: AbortSignal,
+	): Promise<{ provider: string; ok: boolean | null; reason?: string; report?: UsageReport }> {
+		const providerImpl = this.#usageProviderResolver?.(provider);
+		if (!providerImpl) {
+			return { provider, ok: null, reason: "External CLI usage provider is unavailable" };
+		}
+		try {
+			const report = await providerImpl.fetchUsage(
+				{ provider, credential: { type: "api_key", apiKey: "" }, signal },
+				{ fetch: globalThis.fetch, logger: this.#usageLogger },
+			);
+			if (!report) {
+				return { provider, ok: null, reason: "CLI usage unavailable" };
+			}
+			const sanitized: UsageReport = {
+				provider: report.provider,
+				fetchedAt: report.fetchedAt,
+				limits: report.limits,
+				...(report.metadata ? { metadata: report.metadata } : {}),
+			};
+			this.recordUsageForSource(provider, "runtime", sanitized);
+			return { provider, ok: true, report: sanitized };
+		} catch (error) {
+			return {
+				provider,
+				ok: false,
+				reason: scrubHealthReason(error instanceof Error ? error.message : String(error)),
+			};
+		}
+	}
+
 	#recordCredentialHealth(provider: Provider, credentialId: number, health: CachedCredentialHealth): void {
 		if (health.status !== "unknown") this.#store.recordCredentialHealth?.(provider, credentialId, health);
 		if (health.status === "unknown" || !health.retainUntil) return;
@@ -6227,6 +6458,11 @@ export class AuthStorage {
 				cred.type === "api_key"
 					? this.#buildUsageRequest(row.provider as Provider, { type: "api_key", apiKey: cred.key }, baseUrl)
 					: this.#buildUsageRequestForOauth(row.provider as Provider, cred, baseUrl);
+			if (!pinUsageDestination(providerImpl, cred, initialRequest)) {
+				base.reason = "credential origin does not match the probe destination";
+				results.push(base);
+				continue;
+			}
 
 			if (providerImpl.supports && !providerImpl.supports(initialRequest)) {
 				base.reason = `usage probe does not support ${cred.type} credentials for ${row.provider}`;
@@ -6726,6 +6962,7 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions,
 		reloadsUsed = 0,
 	): Promise<OAuthResolutionResult | undefined> {
+		const switchGeneration = this.getSessionCredentialSwitchGeneration(provider, sessionId);
 		const unavailableSelector =
 			sessionId && !options?.credentialSelector
 				? this.#sessionCredentialUnavailable.get(sessionId)?.get(resolveOAuthStorageProvider(provider))
@@ -6757,7 +6994,7 @@ export class AuthStorage {
 					}
 				: undefined;
 		if (selectedCredential && !selectedOAuthCredential) return undefined;
-		const credentials = selectedOAuthCredential
+		const pool = selectedOAuthCredential
 			? [selectedOAuthCredential]
 			: this.#getStoredCredentials(provider)
 					.filter(
@@ -6771,6 +7008,7 @@ export class AuthStorage {
 						revision: entry.revision,
 					}));
 
+		const credentials = pool.filter(entry => credentialMatchesOrigin(entry.credential, options?.baseUrl));
 		if (credentials.length === 0) return undefined;
 
 		const providerKey = this.#getProviderTypeKey(provider, "oauth");
@@ -6836,6 +7074,7 @@ export class AuthStorage {
 		await Promise.all(
 			candidates.map(async candidate => {
 				if (!this.#reconcileOAuthCredentialSelection(provider, candidate.selection)) return;
+				if (!credentialMatchesOrigin(candidate.selection.credential, options?.baseUrl)) return;
 				if (Date.now() + OAUTH_REFRESH_SKEW_MS < candidate.selection.credential.expires) return;
 				const latestCredential = candidate.selection.credential;
 				if (latestCredential?.type === "oauth" && Date.now() + OAUTH_REFRESH_SKEW_MS < latestCredential.expires) {
@@ -6884,6 +7123,7 @@ export class AuthStorage {
 					prefetchedUsage: candidate.usage,
 					usagePrechecked: candidate.usageChecked,
 				},
+				switchGeneration,
 				reloadsUsed,
 				sessionSelector,
 			);
@@ -6903,6 +7143,7 @@ export class AuthStorage {
 					prefetchedUsage: fallback.usage,
 					usagePrechecked: fallback.usageChecked,
 				},
+				switchGeneration,
 				reloadsUsed,
 				sessionSelector,
 			);
@@ -6922,7 +7163,11 @@ export class AuthStorage {
 	): Promise<RefreshedOAuthCredentials> {
 		if (credentialId !== undefined) {
 			const existing = this.#oauthCredentialRefreshInFlight.get(credentialId);
-			if (existing) return raceCredentialRefreshWithSignal(existing, signal);
+			if (existing) {
+				const result = await raceCredentialRefreshWithSignal(existing, signal);
+				if (result.origin !== credential.origin) throw new Error("Credential origin changed during refresh");
+				return result;
+			}
 		}
 		if (!force && Date.now() + OAUTH_REFRESH_SKEW_MS < credential.expires) return credential;
 		if (credentialId === undefined) {
@@ -6966,18 +7211,18 @@ export class AuthStorage {
 		let refreshLeaseCompleted = false;
 		const decrementRefreshLeaseHolder = (): void => {
 			if (!refreshLease) return;
-			const key = String(refreshLease.credentialId);
+			const key = refreshLease.credentialId;
 			const holders = this.#oauthRefreshLeaseHolders.get(key);
-			if (holders === undefined || holders <= 1) {
+			if (holders === undefined || holders.count <= 1) {
 				this.#oauthRefreshLeaseHolders.delete(key);
 			} else {
-				this.#oauthRefreshLeaseHolders.set(key, holders - 1);
+				holders.count--;
 			}
 		};
 		const releaseRefreshLease = (): void => {
 			if (!refreshLease || refreshLeaseCompleted) return;
 			refreshLeaseCompleted = true;
-			const holders = this.#oauthRefreshLeaseHolders.get(String(refreshLease.credentialId)) ?? 1;
+			const holders = this.#oauthRefreshLeaseHolders.get(refreshLease.credentialId)?.count ?? 1;
 			decrementRefreshLeaseHolder();
 			if (holders > 1) return;
 			try {
@@ -6998,7 +7243,14 @@ export class AuthStorage {
 		const storeRefresh = this.#store.refreshOAuthCredential?.bind(this.#store);
 		const overrideRefresh = this.#refreshOAuthCredentialOverride ?? storeRefresh;
 		if (overrideRefresh && credentialId !== undefined) {
-			refreshPromise = overrideRefresh(provider, credentialId, credential, signal, expectedRevision);
+			refreshPromise = overrideRefresh(
+				provider,
+				credentialId,
+				credential,
+				signal,
+				expectedRevision,
+				this.#rejectedOAuthAccessTokens.get(credentialId),
+			);
 		} else {
 			// Stale-snapshot guard: before replaying our in-memory refresh token
 			// upstream, re-read the persisted row. With several gjc processes
@@ -7034,6 +7286,7 @@ export class AuthStorage {
 								Date.now(),
 								OAUTH_REFRESH_LEASE_MS,
 								expectedRevision,
+								this.#rejectedOAuthAccessTokens.get(credentialId),
 							);
 						} catch (error) {
 							releaseRefreshLease();
@@ -7042,14 +7295,23 @@ export class AuthStorage {
 						if (claim.kind === "missing") throw new Error("OAuth refresh credential disappeared");
 
 						if (claim.kind === "claimed") {
-							credential = claim.credential;
 							refreshLease = claim.lease;
-							const key = String(claim.lease.credentialId);
-							this.#oauthRefreshLeaseHolders.set(key, (this.#oauthRefreshLeaseHolders.get(key) ?? 0) + 1);
+							const key = claim.lease.credentialId;
+							const holders = this.#oauthRefreshLeaseHolders.get(key);
+							if (holders) holders.count++;
+							else this.#oauthRefreshLeaseHolders.set(key, { lease: claim.lease, count: 1, marked: false });
+							if (claim.credential.origin !== credential.origin) {
+								releaseRefreshLease();
+								throw new Error("Credential origin changed during refresh");
+							}
+							credential = claim.credential;
 							break;
 						}
 						if (claim.kind === "adopted") {
+							if (claim.credential.origin !== credential.origin)
+								throw new Error("Credential origin changed during refresh");
 							return {
+								origin: claim.credential.origin,
 								access: claim.credential.access,
 								refresh: claim.credential.refresh,
 								expires: claim.credential.expires,
@@ -7061,6 +7323,8 @@ export class AuthStorage {
 								organizationId: claim.credential.organizationId,
 								organizationName: claim.credential.organizationName,
 								mcpBinding: claim.credential.mcpBinding,
+								dpopKey: claim.credential.dpopKey,
+								dpopNonce: claim.credential.dpopNonce,
 								persistedByLease: true,
 							};
 						}
@@ -7075,6 +7339,8 @@ export class AuthStorage {
 						.find(row => row.id === credentialId);
 					const persisted = persistedRow?.credential;
 					if (persisted?.type === "oauth") {
+						if (persisted.origin !== credential.origin)
+							throw new Error("Credential origin changed during refresh");
 						const fresh = Date.now() + OAUTH_REFRESH_SKEW_MS < persisted.expires;
 						if (expectedRevision !== undefined && persistedRow?.revision !== expectedRevision && fresh) {
 							return { ...persisted, persistedByLease: true };
@@ -7100,6 +7366,14 @@ export class AuthStorage {
 				if (memo && memo.expiresAt > Date.now()) {
 					releaseRefreshLease();
 					throw memo.error;
+				}
+			}
+			if (refreshLease && this.#rejectedOAuthAccessTokens.has(refreshLease.credentialId)) {
+				try {
+					this.#markActiveRejectedRefresh(refreshLease.credentialId);
+				} catch (error) {
+					releaseRefreshLease();
+					throw error;
 				}
 			}
 			localDial = true;
@@ -7161,7 +7435,7 @@ export class AuthStorage {
 			if (this.#refreshOAuthCredentialOverride && this.#store.refreshSnapshot) {
 				await this.#store.refreshSnapshot();
 				const accepted = this.#store.listAuthCredentials(provider).find(row => row.id === credentialId)?.credential;
-				if (accepted?.type !== "oauth") {
+				if (accepted?.type !== "oauth" || accepted.origin !== credential.origin) {
 					throw new Error("Credential authority changed during refresh");
 				}
 				effectiveRefreshed = accepted;
@@ -7175,6 +7449,7 @@ export class AuthStorage {
 			// tokens with stale identity.
 			const authority: RefreshedOAuthCredentials = {
 				...effectiveRefreshed,
+				origin: credential.origin,
 				accountId: effectiveRefreshed.accountId ?? credential.accountId,
 				email: effectiveRefreshed.email ?? credential.email,
 				projectId: effectiveRefreshed.projectId ?? credential.projectId,
@@ -7246,6 +7521,7 @@ export class AuthStorage {
 		options: AuthApiKeyOptions | undefined,
 	): Promise<boolean> {
 		if (!this.#reconcileOAuthCredentialSelection(provider, selection)) return false;
+		if (!credentialMatchesOrigin(selection.credential, options?.baseUrl)) return false;
 		const prepare = this.#store.prepareForRequest?.bind(this.#store);
 		if (!prepare) return true;
 		const stored = this.#getStoredCredentials(provider);
@@ -7262,7 +7538,8 @@ export class AuthStorage {
 		const latestIndex = latestRows.findIndex(row => row.id === selection.id);
 		if (latestIndex === -1) return false;
 		const latest = latestRows[latestIndex];
-		if (latest?.credential.type !== "oauth") return false;
+		if (latest?.credential.type !== "oauth" || !credentialMatchesOrigin(latest.credential, options?.baseUrl))
+			return false;
 		selection.index = latestIndex;
 		selection.credential = latest.credential;
 		selection.revision = latest.revision;
@@ -7282,6 +7559,7 @@ export class AuthStorage {
 			prefetchedUsage?: UsageReport | null;
 			usagePrechecked?: boolean;
 		},
+		switchGeneration: number,
 		reloadsUsed = 0,
 		sessionSelector?: AuthCredentialSelector,
 	): Promise<OAuthResolutionResult | undefined> {
@@ -7324,17 +7602,30 @@ export class AuthStorage {
 
 		try {
 			if (!this.#reconcileOAuthCredentialSelection(provider, selection)) return undefined;
+			if (!credentialMatchesOrigin(selection.credential, options?.baseUrl)) return undefined;
 			const selectionCredentialId = selection.id;
 			let result: { newCredentials: OAuthCredentials; apiKey: string } | null;
 			// The refresh result carries the effective (possibly guard-adopted)
 			// credential's binding; `updated` must persist it or the next refresh
 			// of an MCP-bound row would dial the plain provider endpoint.
 			let refreshedAuthority: RefreshedOAuthCredentials;
+			// A provider rejected this exact access token before its local expiry:
+			// invalidate only this request's snapshot so the refresh below dials
+			// upstream. Lease adoption and the replay guard stay in effect, so a
+			// peer that already rotated the row is adopted instead of re-refreshed.
+			const rejectedAccess =
+				selectionCredentialId === undefined
+					? undefined
+					: this.#rejectedOAuthAccessTokens.get(selectionCredentialId);
+			const refreshInput =
+				rejectedAccess !== undefined && rejectedAccess === selection.credential.access
+					? { ...selection.credential, expires: 0 }
+					: selection.credential;
 			const customProvider = getOAuthProvider(provider);
 			if (customProvider) {
 				const refreshedCredentials = await this.#refreshOAuthCredential(
 					provider,
-					selection.credential,
+					refreshInput,
 					selectionCredentialId,
 					options?.signal,
 				);
@@ -7351,7 +7642,7 @@ export class AuthStorage {
 				// auth failure and soft-disable a still-valid credential.
 				const refreshedCredentials = await this.#refreshOAuthCredential(
 					provider,
-					selection.credential,
+					refreshInput,
 					selectionCredentialId,
 					options?.signal,
 				);
@@ -7375,6 +7666,9 @@ export class AuthStorage {
 				organizationId: result.newCredentials.organizationId ?? selection.credential.organizationId,
 				organizationName: result.newCredentials.organizationName ?? selection.credential.organizationName,
 				mcpBinding: refreshedAuthority.mcpBinding,
+				origin: refreshedAuthority.origin,
+				dpopKey: refreshedAuthority.dpopKey ?? selection.credential.dpopKey,
+				dpopNonce: refreshedAuthority.dpopNonce ?? selection.credential.dpopNonce,
 			};
 			const updated = this.#replaceCredentialAt(
 				provider,
@@ -7406,7 +7700,12 @@ export class AuthStorage {
 				}
 			}
 			if (!this.#reconcileOAuthCredentialSelection(provider, selection)) return undefined;
-			if (!authCredentialEquals(selection.credential, updated)) return undefined;
+			if (
+				!credentialMatchesOrigin(updated, options?.baseUrl) ||
+				!authCredentialEquals(selection.credential, updated)
+			) {
+				return undefined;
+			}
 			// A peer may have rotated the row after this refresh's lease committed; `updated` is then the stored row
 			// and the key must come from its tokens, not from this refresh's snapshot. A stored row that is already
 			// expired, or whose key cannot be derived, is left to the next resolution, which refreshes it normally;
@@ -7431,7 +7730,11 @@ export class AuthStorage {
 					return undefined;
 				}
 			}
-			this.#recordSessionCredential(provider, sessionId, "oauth", selection.index);
+			// A refresh may finish after /credential selected another account. Persist the
+			// refreshed token, but never restore the old session selection over that choice.
+			if (this.getSessionCredentialSwitchGeneration(provider, sessionId) === switchGeneration) {
+				this.#recordSessionCredential(provider, sessionId, "oauth", selection.index);
+			}
 			return { apiKey, credential: updated, credentialRowId: selection.id };
 		} catch (error) {
 			if (options?.signal?.aborted) throw error;
@@ -7637,7 +7940,13 @@ export class AuthStorage {
 		return undefined;
 	}
 
-	async #resolveStoredApiKey(provider: string, key: string): Promise<string | undefined> {
+	async #resolveStoredApiKey(
+		provider: string,
+		credential: ApiKeyCredential,
+		baseUrl?: string,
+	): Promise<string | undefined> {
+		if (!credentialMatchesOrigin(credential, baseUrl)) return undefined;
+		const { key } = credential;
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const configurationGeneration = this.#getSharedProviderConfigurationGeneration(storageProvider);
 		const resolutions =
@@ -7673,7 +7982,13 @@ export class AuthStorage {
 		};
 		void (async () => {
 			try {
-				const value = await this.#configValueResolver(key, String(configurationGeneration));
+				const resolved = await this.#configValueResolver(key, String(configurationGeneration), storageProvider);
+				const value =
+					resolved !== undefined &&
+					resolved.trim().length > 0 &&
+					isHeaderCompatibleStoredApiKey(storageProvider, resolved)
+						? resolved
+						: undefined;
 				const published = publish(value);
 				// A retired generation must not return a value it could no longer publish.
 				resolve(published ? value : undefined);
@@ -7693,8 +8008,11 @@ export class AuthStorage {
 		return promise;
 	}
 	#storedApiKeyUsability(provider: string, key: string): boolean | undefined {
-		if (!key.startsWith("!")) return true;
-		return this.#resolvedStoredApiKeyValues.get(resolveOAuthStorageProvider(provider))?.get(key)?.usable;
+		if (key.startsWith("!")) {
+			return this.#resolvedStoredApiKeyValues.get(resolveOAuthStorageProvider(provider))?.get(key)?.usable;
+		}
+		const effective = process.env[key] || key;
+		return effective.trim().length > 0 && isHeaderCompatibleStoredApiKey(provider, effective);
 	}
 
 	#hasUsableResolvedStoredApiKey(provider: string, key: string): boolean {
@@ -7725,15 +8043,20 @@ export class AuthStorage {
 			// Env-sourced (`apiKeyEnv`) override: same precedence as getApiKey —
 			// a stored api_key credential from `auth login` wins, stored OAuth
 			// still yields to the indirection.
-			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(provider, selectedCredential, undefined);
+			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
+				provider,
+				selectedCredential,
+				options?.baseUrl,
+			);
 			return storedApiKey ?? configKey;
 		}
 		if (selectedCredential?.credential.type === "api_key") {
-			return this.#resolveStoredApiKey(provider, selectedCredential.credential.key);
+			return this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
 		}
 
 		// Return current OAuth access token only if it is not already expired.
 		if (selectedCredential?.credential.type === "oauth") {
+			if (!credentialMatchesOrigin(selectedCredential.credential, options?.baseUrl)) return undefined;
 			const expiresAt = selectedCredential.credential.expires;
 			if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
 				if (provider === "kiro") {
@@ -7762,11 +8085,13 @@ export class AuthStorage {
 			const apiKeySelection = this.#selectApiKeyCredential(provider, undefined, attemptedApiKeyIndices);
 			if (!apiKeySelection) break;
 			attemptedApiKeyIndices.add(apiKeySelection.index);
-			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential.key);
+			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 			if (resolved) return resolved;
 		}
 
-		const oauthSelection = this.#selectCredentialByType(provider, "oauth");
+		const oauthSelection = this.#selectCredentialByType(provider, "oauth", undefined, credential =>
+			credentialMatchesOrigin(credential, options?.baseUrl),
+		);
 		if (oauthSelection) {
 			const expiresAt = oauthSelection.credential.expires;
 			if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
@@ -7806,6 +8131,28 @@ export class AuthStorage {
 	 */
 	async getApiKey(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined> {
 		return this.#resolveApiKey(provider, sessionId, options);
+	}
+
+	/** Capture only OAuth resolutions belonging to this dispatch's async call chain. */
+	async captureOAuthCredential<T>(resolve: () => Promise<T>): Promise<{
+		result: T;
+		credential: ResolvedOAuthCredential | undefined;
+	}> {
+		const capture: { credential?: ResolvedOAuthCredential } = {};
+		const result = await this.#oauthResolutionCapture.run(capture, resolve);
+		return { result, credential: capture.credential };
+	}
+
+	#captureOAuthResolution(provider: string, resolved: OAuthResolutionResult): void {
+		const capture = this.#oauthResolutionCapture.getStore();
+		if (capture) {
+			capture.credential = {
+				provider,
+				apiKey: resolved.apiKey,
+				id: resolved.credentialRowId,
+				access: resolved.credential.access,
+			};
+		}
 	}
 
 	/**
@@ -7859,6 +8206,7 @@ export class AuthStorage {
 			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
 				provider,
 				selectedCredential,
+				options?.baseUrl,
 				sessionId,
 				onCredentialRowResolved,
 			);
@@ -7868,8 +8216,9 @@ export class AuthStorage {
 		this.#assertSessionCredentialAvailable(provider, sessionId, options);
 
 		if (selectedCredential?.credential.type === "api_key") {
+			if (!credentialMatchesOrigin(selectedCredential.credential, options?.baseUrl)) return undefined;
 			this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
-			const apiKey = await this.#resolveStoredApiKey(provider, selectedCredential.credential.key);
+			const apiKey = await this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
 			if (apiKey) onCredentialRowResolved?.(selectedCredential.id);
 			return apiKey;
 		}
@@ -7879,6 +8228,7 @@ export class AuthStorage {
 			const oauthResolved = await this.#resolveOAuthSelection(provider, sessionId, options);
 			oauthAttempted = true;
 			if (oauthResolved) {
+				this.#captureOAuthResolution(provider, oauthResolved);
 				onCredentialRowResolved?.(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
@@ -7890,7 +8240,7 @@ export class AuthStorage {
 				const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices);
 				if (!apiKeySelection) break;
 				attemptedApiKeyIndices.add(apiKeySelection.index);
-				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential.key);
+				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
 					onCredentialRowResolved?.(apiKeySelection.id);
@@ -7902,6 +8252,7 @@ export class AuthStorage {
 		if (!oauthAttempted) {
 			const oauthResolved = await this.#resolveOAuthSelection(provider, sessionId, options);
 			if (oauthResolved) {
+				this.#captureOAuthResolution(provider, oauthResolved);
 				onCredentialRowResolved?.(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
@@ -7912,7 +8263,7 @@ export class AuthStorage {
 				const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices, true);
 				if (!apiKeySelection) break;
 				attemptedApiKeyIndices.add(apiKeySelection.index);
-				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential.key);
+				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
 					onCredentialRowResolved?.(apiKeySelection.id);
@@ -7952,11 +8303,12 @@ export class AuthStorage {
 	async #resolveStoredApiKeyOverEnvConfig(
 		provider: string,
 		selectedCredential: ({ index: number } & StoredCredential) | undefined,
+		baseUrl?: string,
 		sessionId?: string,
 		onCredentialRowResolved?: (rowId: number) => void,
 	): Promise<string | undefined> {
 		if (selectedCredential?.credential.type === "api_key") {
-			const resolved = await this.#resolveStoredApiKey(provider, selectedCredential.credential.key);
+			const resolved = await this.#resolveStoredApiKey(provider, selectedCredential.credential, baseUrl);
 			if (resolved) {
 				this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
 				onCredentialRowResolved?.(selectedCredential.id);
@@ -7969,7 +8321,7 @@ export class AuthStorage {
 			const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices);
 			if (!apiKeySelection) return undefined;
 			attemptedApiKeyIndices.add(apiKeySelection.index);
-			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential.key);
+			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, baseUrl);
 			if (resolved) {
 				this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
 				onCredentialRowResolved?.(apiKeySelection.id);
@@ -8024,8 +8376,14 @@ export class AuthStorage {
 
 	async #credentialMatchesApiKey(provider: string, credential: AuthCredential, apiKey: string): Promise<boolean> {
 		if (credential.type === "api_key") {
+			// Row matching has no destination. Only compare a bound literal, never resolve indirections.
+			if (credential.origin !== undefined) {
+				return (
+					!credential.key.startsWith("!") && process.env[credential.key] === undefined && credential.key === apiKey
+				);
+			}
 			const generation = this.#getSharedProviderConfigurationGeneration(provider);
-			const resolved = await this.#configValueResolver(credential.key, String(generation));
+			const resolved = await this.#configValueResolver(credential.key, String(generation), provider);
 			return generation === this.#getSharedProviderConfigurationGeneration(provider) && resolved === apiKey;
 		}
 		if (credential.access === apiKey) return true;
@@ -8086,6 +8444,87 @@ export class AuthStorage {
 		return true;
 	}
 
+	/**
+	 * Refresh the stored OAuth row whose access token a provider just rejected as
+	 * expired or invalid (HTTP 401) even though its recorded expiry is still in the
+	 * future. Expiry-driven refresh never fires for such a token, so without this
+	 * the same rejected token is resent until its local expiry passes.
+	 *
+	 * The refresh runs through the normal selection path for this session: the row
+	 * lease, peer-rotation adoption, and the replay guard all apply, and a
+	 * definitive refresh failure (`invalid_grant`, revoked grant) disables the row
+	 * exactly as an expiry-driven refresh failure would. Transient failures only
+	 * temp-block it.
+	 *
+	 * When `options.rejectedCredentialId` is provided, uses that row identity directly,
+	 * bypassing apiKey matching. This avoids mismatches with provider-adapted OAuth
+	 * request keys that do not reverse-match their stored raw access token. The refresh
+	 * proceeds only if the stored row still holds the same access token snapshot.
+	 *
+	 * Returns `true` when the matched row now holds a different access token.
+	 * API-key rows and keys that match no stored OAuth row return `false` without
+	 * touching any state.
+	 */
+	async refreshRejectedOAuthCredential(
+		provider: string,
+		apiKey: string,
+		options: RefreshRejectedOAuthCredentialOptions = {},
+	): Promise<boolean> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		let rejected: { id: number; access: string; refresh: string } | undefined;
+
+		// Use the provided credential identity and snapshot if available, avoiding
+		// apiKey matching for custom OAuth credentials with provider-adapted keys.
+		if (options.rejectedCredentialId) {
+			const { id, access } = options.rejectedCredentialId;
+			const stored = this.#getStoredCredentials(storageProvider).find(entry => entry.id === id);
+			if (stored?.credential.type === "oauth" && stored.credential.access === access) {
+				rejected = { id, access, refresh: stored.credential.refresh };
+			}
+		} else {
+			// Fall back to apiKey matching for callers that don't provide credential identity.
+			for (const entry of this.#getStoredCredentials(storageProvider)) {
+				if (entry.credential.type !== "oauth") continue;
+				if (await this.#credentialMatchesApiKey(storageProvider, entry.credential, apiKey)) {
+					rejected = { id: entry.id, access: entry.credential.access, refresh: entry.credential.refresh };
+					break;
+				}
+			}
+		}
+		if (!rejected) return false;
+
+		const { sessionId, ...apiKeyOptions } = options;
+		this.#rejectedOAuthAccessTokens.set(rejected.id, rejected.access);
+		try {
+			this.#markActiveRejectedRefresh(rejected.id);
+			await this.#resolveOAuthSelection(storageProvider, sessionId, {
+				...apiKeyOptions,
+				credentialSelector: { kind: "id", value: String(rejected.id) },
+			});
+		} catch (error) {
+			if (options.signal?.aborted) throw error;
+			if (isSqliteError(error)) throw error;
+			// Log transient refresh failures at warn level to surface issues above debug.
+			// Definitive failures (invalid_grant, revoked) are surfaced through the
+			// existing disable event.
+			logger.warn("Refresh of a rejected OAuth access token failed", {
+				provider: storageProvider,
+				credentialId: rejected.id,
+				error: scrubHealthReason(error, [
+					rejected.access,
+					rejected.refresh,
+					getAttemptedRefreshToken(error) ?? rejected.refresh,
+				]),
+			});
+		} finally {
+			if (this.#rejectedOAuthAccessTokens.get(rejected.id) === rejected.access) {
+				this.#rejectedOAuthAccessTokens.delete(rejected.id);
+			}
+		}
+		const current = this.#getStoredCredentials(storageProvider).find(entry => entry.id === rejected.id);
+		return current?.credential.type === "oauth" && current.credential.access !== rejected.access;
+	}
+
 	// ─── Auth Broker integration ────────────────────────────────────────────
 
 	/**
@@ -8101,8 +8540,7 @@ export class AuthStorage {
 		for (const [provider, stored] of this.#data) {
 			for (const entry of stored) {
 				const credential = entry.credential;
-				const redacted: SnapshotCredential =
-					credential.type === "api_key" ? credential : { ...credential, refresh: REMOTE_REFRESH_SENTINEL };
+				const redacted = toSnapshotCredential(credential);
 				entries.push({
 					id: entry.id,
 					provider,
@@ -8127,18 +8565,29 @@ export class AuthStorage {
 		signal?: AbortSignal,
 		mcpClient: MCPOAuthRefreshClient = {},
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<AuthCredentialSnapshotEntry> {
 		const existing = this.#oauthRefreshInFlight.get(id);
-		if (existing) return raceCredentialRefreshWithSignal(existing, signal);
+		if (existing) {
+			if (rejectedAccessToken !== undefined) {
+				// The owner may already be dialing, or still waiting for its lease.
+				// Keep the intent until the owner settles even if this waiter aborts.
+				this.#rejectedOAuthAccessTokens.set(id, rejectedAccessToken);
+				this.#markActiveRejectedRefresh(id);
+			}
+			return raceCredentialRefreshWithSignal(existing, signal);
+		}
 
 		const promise = (async () => {
 			this.#bumpGeneration("credential-refresh-start");
+			if (rejectedAccessToken !== undefined) this.#rejectedOAuthAccessTokens.set(id, rejectedAccessToken);
 			try {
 				return await this.#forceRefreshCredentialByIdUnshared(id, signal, mcpClient, expectedRevision);
 			} catch (error) {
 				this.#bumpGeneration("credential-refresh-failure");
 				throw error;
 			} finally {
+				this.#rejectedOAuthAccessTokens.delete(id);
 				this.#oauthRefreshInFlight.delete(id);
 			}
 		})();
@@ -8258,13 +8707,16 @@ export class AuthStorage {
 				organizationId: refreshed.organizationId ?? target.credential.organizationId,
 				organizationName: refreshed.organizationName ?? target.credential.organizationName,
 				mcpBinding: refreshed.mcpBinding,
+				origin: target.credential.origin,
+				dpopKey: refreshed.dpopKey ?? target.credential.dpopKey,
+				dpopNonce: refreshed.dpopNonce ?? target.credential.dpopNonce,
 			};
 			const stored = this.#replaceCredentialAt(provider, index, updated, !refreshed.persistedByLease, id);
 			const persisted = this.#store.listAuthCredentials(provider).find(entry => entry.id === id);
 			return {
 				id,
 				provider,
-				credential: { ...stored, refresh: REMOTE_REFRESH_SENTINEL },
+				credential: toSnapshotCredential(stored),
 				identityKey: resolveCredentialIdentityKey(provider, stored),
 				...(persisted?.revision === undefined ? {} : { revision: persisted.revision }),
 			};
@@ -8420,7 +8872,7 @@ function serializeCredential(provider: string, credential: AuthCredential): Seri
 	if (credential.type === "api_key") {
 		return {
 			credentialType: "api_key",
-			data: JSON.stringify({ key: credential.key }),
+			data: JSON.stringify({ key: credential.key, origin: credential.origin }),
 			identityKey: null,
 		};
 	}
@@ -8448,7 +8900,8 @@ function deserializeCredential(row: AuthRow): AuthCredential | null {
 	if (row.credential_type === "api_key") {
 		const data = parsed as Record<string, unknown>;
 		if (typeof data.key === "string") {
-			return { type: "api_key", key: data.key };
+			if (data.origin !== undefined && typeof data.origin !== "string") return null;
+			return { type: "api_key", key: data.key, ...(data.origin !== undefined && { origin: data.origin }) };
 		}
 	}
 	if (row.credential_type === "oauth") {
@@ -8722,7 +9175,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Ignore chmod failures (e.g., Windows)
 		}
 
-		return new SqliteAuthCredentialStore(db);
+		try {
+			return new SqliteAuthCredentialStore(db);
+		} catch (error) {
+			// Schema setup failed (e.g. a read-only database): release the handle so the
+			// file is not left open for the rest of the process.
+			db.close();
+			throw error;
+		}
 	}
 
 	#initializeSchema(): void {
@@ -8751,10 +9211,32 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				expires_at INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS idx_oauth_refresh_leases_expires ON oauth_refresh_leases(expires_at);
+			CREATE TABLE IF NOT EXISTS oauth_rejected_refresh_attempts (
+				credential_id INTEGER PRIMARY KEY,
+				token_fingerprint TEXT NOT NULL
+			);
+			-- Enforce the fence for already-running base-version SQLite claimers,
+			-- which do not read the marker. Known-outcome completion needs no lease write.
+			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_insert
+			BEFORE INSERT ON oauth_refresh_leases
+			WHEN EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+			BEGIN
+				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+			END;
+			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_update
+			BEFORE UPDATE ON oauth_refresh_leases
+			WHEN (NEW.expires_at > OLD.expires_at OR NEW.owner != OLD.owner OR NEW.token_fingerprint != OLD.token_fingerprint)
+			AND EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+			BEGIN
+				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+			END;
 		`);
 
 		if (!this.#authCredentialsTableExists()) {
 			this.#createAuthCredentialsTable();
+			this.#createOAuthRefreshCompletionTrigger();
 			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
 			return;
 		}
@@ -8771,6 +9253,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 
 		this.#createAuthCredentialIndexes();
+		this.#createOAuthRefreshCompletionTrigger();
 		this.#backfillCredentialIdentityKeys();
 		if (shouldWriteSchemaVersion) {
 			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
@@ -8829,6 +9312,40 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 		`);
 		this.#createAuthCredentialIndexes();
+	}
+
+	#createOAuthRefreshCompletionTrigger(): void {
+		// Base-version owners complete a refresh by updating auth_credentials and
+		// deleting their lease in one transaction. That update is a known success,
+		// so retire the matching marker even when the refresh token is unchanged.
+		// Uncertain releases only delete the lease and keep the marker for the fence.
+		this.#db.run(`
+			CREATE TRIGGER IF NOT EXISTS retire_oauth_rejected_refresh_attempt_on_complete
+			AFTER UPDATE OF data ON auth_credentials
+			WHEN NEW.credential_type = 'oauth'
+				AND EXISTS (
+					SELECT 1 FROM oauth_refresh_leases l
+					JOIN oauth_rejected_refresh_attempts m
+						ON m.credential_id = l.credential_id
+						AND m.token_fingerprint = l.token_fingerprint
+					WHERE l.credential_id = NEW.id
+				)
+				AND CASE
+					WHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (
+						json_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')
+						OR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')
+						OR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')
+					)
+					ELSE 0
+				END
+			BEGIN
+				DELETE FROM oauth_rejected_refresh_attempts
+				WHERE credential_id = NEW.id
+					AND token_fingerprint = (
+						SELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id
+					);
+			END;
+		`);
 	}
 
 	#createAuthCredentialIndexes(): void {
@@ -9037,6 +9554,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ?", statement => {
 					statement.run(target.id);
 				});
+				this.#withStatement("DELETE FROM oauth_rejected_refresh_attempts WHERE credential_id = ?", statement => {
+					statement.run(target.id);
+				});
 				this.#withStatement("DELETE FROM cache WHERE key = ?", statement => {
 					statement.run(`${HEALTH_CACHE_PREFIX}${target.id}`);
 				});
@@ -9056,9 +9576,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		nowMs: number,
 		leaseMs: number,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): OAuthRefreshLeaseClaim {
 		const enteredAtMs = Date.now();
-		const claim = this.#db.transaction((): OAuthRefreshLeaseClaim => {
+		const claim = this.#db.transaction((): OAuthRefreshLeaseClaim | null => {
 			const effectiveNowMs = nowMs + Math.max(0, Date.now() - enteredAtMs);
 			const row = this.#withStatement(
 				"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
@@ -9066,24 +9587,53 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			const credential = row ? deserializeCredential(row) : null;
 			if (credential?.type !== "oauth") return { kind: "missing" };
-			if (
-				expectedRevision !== undefined &&
-				row?.revision !== expectedRevision &&
-				effectiveNowMs + OAUTH_REFRESH_SKEW_MS < credential.expires
-			) {
+			const tokenFingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
+			const fresh = effectiveNowMs + OAUTH_REFRESH_SKEW_MS < credential.expires;
+			const rejectedAccessChanged = rejectedAccessToken !== undefined && credential.access !== rejectedAccessToken;
+			if (fresh && rejectedAccessChanged) {
+				// A peer already rotated the rejected token (possibly without rotating
+				// the refresh token). Clear waiter intent recorded for this token now
+				// that the row holds a different fresh access token.
+				this.#clearRejectedOAuthRefreshAttempt(credentialId, tokenFingerprint);
 				return { kind: "adopted", credential };
 			}
-			if (
-				!force &&
-				credential.refresh !== expectedRefresh &&
-				effectiveNowMs + OAUTH_REFRESH_SKEW_MS < credential.expires
-			) {
+			const canAdoptRejected = rejectedAccessToken === undefined || rejectedAccessChanged;
+			if (fresh && expectedRevision !== undefined && row?.revision !== expectedRevision && canAdoptRejected) {
+				return { kind: "adopted", credential };
+			}
+			if (fresh && !force && credential.refresh !== expectedRefresh && canAdoptRejected) {
 				return { kind: "adopted", credential };
 			}
 			const active = this.#withStatement(
-				"SELECT owner, expires_at FROM oauth_refresh_leases WHERE credential_id = ?",
-				statement => statement.get(credentialId) as { owner?: string; expires_at?: number } | undefined,
+				"SELECT owner, expires_at, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
+				statement =>
+					statement.get(credentialId) as
+						| { owner: string; expires_at: number; token_fingerprint: string }
+						| undefined,
 			);
+			const indeterminate = this.#withStatement(
+				"SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?",
+				statement => statement.get(credentialId) as { token_fingerprint: string } | undefined,
+			);
+			// A live peer can still commit a known outcome. Once its lease expires,
+			// neither restart nor force may replay a token whose outcome is unknown.
+			if (
+				// Legacy owners left only the lease after interruption. Expiry
+				// does not prove that the provider never consumed this token.
+				(active?.token_fingerprint === tokenFingerprint && active.expires_at <= effectiveNowMs) ||
+				(indeterminate?.token_fingerprint === tokenFingerprint &&
+					!(
+						active?.owner !== owner &&
+						typeof active?.expires_at === "number" &&
+						active.expires_at > effectiveNowMs
+					))
+			) {
+				// Commit the marker before surfacing the rejection so a base-version
+				// claimer cannot delete this lease and replay the token by inserting a
+				// new one without a matching marker.
+				this.#persistRejectedOAuthRefreshAttempt(credentialId, tokenFingerprint);
+				return null;
+			}
 			if (typeof active?.expires_at === "number" && active.expires_at > effectiveNowMs) {
 				if (active.owner === owner) {
 					this.#withStatement(
@@ -9093,12 +9643,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					return {
 						kind: "claimed",
 						credential,
-						lease: {
-							credentialId,
-							owner,
-							tokenFingerprint: crypto.createHash("sha256").update(credential.refresh).digest("hex"),
-						},
+						lease: { credentialId, owner, tokenFingerprint },
 					};
+				}
+				if (rejectedAccessToken !== undefined && active.token_fingerprint === tokenFingerprint) {
+					// Persist rejected-refresh intent atomically with observing the peer
+					// lease, before yielding. If the owner later releases without a
+					// known successful outcome, the next claim sees this marker and
+					// refuses to replay the same refresh token. A peer lease for a
+					// different token cannot have attempted this replacement token, so
+					// wait for it to settle without fencing the replacement.
+					this.#persistRejectedOAuthRefreshAttempt(credentialId, tokenFingerprint);
 				}
 				return { kind: "busy", expiresAt: active.expires_at };
 			}
@@ -9106,25 +9661,60 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ?", statement => {
 				statement.run(credentialId);
 			});
-			const tokenFingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
 			this.#withStatement(
 				"INSERT INTO oauth_refresh_leases (credential_id, owner, token_fingerprint, expires_at) VALUES (?, ?, ?, ?)",
 				statement => statement.run(credentialId, owner, tokenFingerprint, effectiveNowMs + leaseMs),
 			);
 			return { kind: "claimed", credential, lease: { credentialId, owner, tokenFingerprint } };
 		});
-		return claim.immediate();
+		const result = claim.immediate();
+		if (result === null) {
+			throw new Error("OAuth refresh outcome is indeterminate; sign in again before reusing this credential");
+		}
+		return result;
+	}
+
+	#persistRejectedOAuthRefreshAttempt(credentialId: number, tokenFingerprint: string): void {
+		const existing = this.#withStatement(
+			"SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?",
+			statement => statement.get(credentialId) as { token_fingerprint: string } | undefined,
+		);
+		if (existing?.token_fingerprint === tokenFingerprint) return;
+		this.#withStatement(
+			`INSERT INTO oauth_rejected_refresh_attempts (credential_id, token_fingerprint)
+			 VALUES (?, ?)
+			 ON CONFLICT(credential_id) DO UPDATE SET token_fingerprint = excluded.token_fingerprint`,
+			statement => statement.run(credentialId, tokenFingerprint),
+		);
+	}
+
+	#clearRejectedOAuthRefreshAttempt(credentialId: number, tokenFingerprint: string): void {
+		this.#withStatement(
+			"DELETE FROM oauth_rejected_refresh_attempts WHERE credential_id = ? AND token_fingerprint = ?",
+			statement => {
+				statement.run(credentialId, tokenFingerprint);
+			},
+		);
+	}
+
+	markRejectedOAuthRefreshAttempt(lease: OAuthRefreshLease): void {
+		const mark = this.#db.transaction(() => {
+			const leaseRow = this.#withStatement(
+				"SELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ? AND owner = ? AND token_fingerprint = ?",
+				statement =>
+					statement.get(lease.credentialId, lease.owner, lease.tokenFingerprint) as
+						| { token_fingerprint: string }
+						| undefined,
+			);
+			if (leaseRow?.token_fingerprint !== lease.tokenFingerprint) {
+				throw new Error("OAuth refresh outcome is indeterminate; sign in again before reusing this credential");
+			}
+			this.#persistRejectedOAuthRefreshAttempt(lease.credentialId, lease.tokenFingerprint);
+		});
+		mark.immediate();
 	}
 
 	completeOAuthRefreshLease(lease: OAuthRefreshLease, credential: OAuthCredential): boolean {
-		const serialized = serializeCredential(
-			this.#withStatement(
-				"SELECT provider FROM auth_credentials WHERE id = ?",
-				statement => statement.get(lease.credentialId) as { provider?: string } | undefined,
-			)?.provider ?? "",
-			credential,
-		);
-		if (!serialized) return false;
 		const complete = this.#db.transaction(() => {
 			const leaseRow = this.#withStatement(
 				"SELECT owner, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
@@ -9133,18 +9723,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			if (leaseRow?.owner !== lease.owner || leaseRow.token_fingerprint !== lease.tokenFingerprint) return false;
 			const row = this.#withStatement(
-				"SELECT data FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
-				statement => statement.get(lease.credentialId) as { data?: string } | undefined,
+				"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
+				statement => statement.get(lease.credentialId) as AuthRow | undefined,
 			);
-			if (
-				!row ||
-				crypto
-					.createHash("sha256")
-					.update((JSON.parse(row.data ?? "{}") as { refresh?: string }).refresh ?? "")
-					.digest("hex") !== lease.tokenFingerprint
-			)
-				return false;
+			if (!row) return false;
+			// Re-signing in can change the approved destination without rotating the refresh token.
+			const current = deserializeCredential(row);
+			if (current?.type !== "oauth" || current.origin !== credential.origin) return false;
+			if (typeof current.refresh !== "string") return false;
+			if (crypto.createHash("sha256").update(current.refresh).digest("hex") !== lease.tokenFingerprint) return false;
+			const serialized = serializeCredential(row.provider, credential);
+			if (!serialized) return false;
 			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, lease.credentialId);
+			this.#withStatement("DELETE FROM oauth_rejected_refresh_attempts WHERE credential_id = ?", statement => {
+				statement.run(lease.credentialId);
+			});
 			this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ? AND owner = ?", statement => {
 				statement.run(lease.credentialId, lease.owner);
 			});
@@ -9160,60 +9753,88 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	replaceAuthCredentialsForProvider(provider: string, credentials: AuthCredential[]): StoredAuthCredential[] {
-		const replace = this.#db.transaction((providerName: string, items: AuthCredential[]) => {
-			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
-			const existing = existingRows.map(row => ({
-				id: row.id,
-				credential: deserializeCredential(row),
-				identityKey: resolveRowCredentialIdentityKey(providerName, row),
-				revision: row.revision,
-			}));
-
-			const result: StoredAuthCredential[] = [];
-			const matchedExistingIds = new Set<number>();
-
-			for (const credential of items) {
-				const serialized = serializeCredential(providerName, credential);
-				if (!serialized) continue;
-				const match = existing.find(
-					entry =>
-						!matchedExistingIds.has(entry.id) &&
-						matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
-				);
-				if (match) {
-					matchedExistingIds.add(match.id);
-					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
-					result.push({
-						id: match.id,
-						provider: providerName,
-						credential,
-						disabledCause: null,
-						revision: match.revision + 1,
-					});
-				} else {
-					const row = this.#insertStmt.get(
-						providerName,
-						serialized.credentialType,
-						serialized.data,
-						serialized.identityKey,
-					) as { id?: number } | undefined;
-					if (row?.id) {
-						result.push({ id: row.id, provider: providerName, credential, disabledCause: null, revision: 1 });
-					}
-				}
-			}
-
-			for (const row of existing) {
-				if (!matchedExistingIds.has(row.id)) {
-					this.#deleteStmt.run("replaced by newer credential", row.id);
-				}
-			}
-
-			return result;
-		});
-
+		const replace = this.#db.transaction((providerName: string, items: AuthCredential[]) =>
+			this.#replaceRows(providerName, items),
+		);
 		const result = replace.immediate(provider, credentials);
 		this.#purgeSupersededDisabledRows(provider, result);
+		return result;
+	}
+
+	/**
+	 * Replace the provider's credentials with one API key unless it has an active non-API-key
+	 * credential (a sign-in). The check and the replacement share one immediate transaction, so a
+	 * sign-in another writer commits first turns this into `{ replaced: false }` and nothing changes.
+	 */
+	withWriteLock<T>(fn: () => T): T {
+		return this.#db.transaction(fn).immediate();
+	}
+
+	replaceApiKeysIfNoSignIn(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult {
+		const replace = this.#db.transaction((providerName: string, item: ApiKeyCredential) => {
+			const active = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+			if (active.some(row => row.credential_type !== "api_key")) return undefined;
+			return this.#replaceRows(providerName, [item]);
+		});
+		const result = replace.immediate(provider, credential);
+		if (!result) return { replaced: false };
+		this.#purgeSupersededDisabledRows(provider, result);
+		return { replaced: true, entries: result };
+	}
+
+	/** Replace-all body shared by the immediate transactions above; must run inside one. */
+	#replaceRows(providerName: string, items: AuthCredential[]): StoredAuthCredential[] {
+		const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+		const existing = existingRows.map(row => ({
+			id: row.id,
+			credential: deserializeCredential(row),
+			identityKey: resolveRowCredentialIdentityKey(providerName, row),
+			revision: row.revision,
+		}));
+
+		const result: StoredAuthCredential[] = [];
+		const matchedExistingIds = new Set<number>();
+
+		for (const credential of items) {
+			const serialized = serializeCredential(providerName, credential);
+			if (!serialized) continue;
+			const match = existing.find(
+				entry =>
+					!matchedExistingIds.has(entry.id) &&
+					matchesReplacementCredential(providerName, entry.credential, entry.identityKey, credential),
+			);
+			if (match) {
+				if (match.credential?.origin !== undefined && credential.origin === undefined) {
+					throw new Error("Replacing a bound credential requires an approved API base URL");
+				}
+				matchedExistingIds.add(match.id);
+				this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
+				result.push({
+					id: match.id,
+					provider: providerName,
+					credential,
+					disabledCause: null,
+					revision: match.revision + 1,
+				});
+			} else {
+				const row = this.#insertStmt.get(
+					providerName,
+					serialized.credentialType,
+					serialized.data,
+					serialized.identityKey,
+				) as { id?: number } | undefined;
+				if (row?.id) {
+					result.push({ id: row.id, provider: providerName, credential, disabledCause: null, revision: 1 });
+				}
+			}
+		}
+
+		for (const row of existing) {
+			if (!matchedExistingIds.has(row.id)) {
+				this.#deleteStmt.run("replaced by newer credential", row.id);
+			}
+		}
+
 		return result;
 	}
 
@@ -9231,6 +9852,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			let targetId: number | null = null;
 			for (const row of existing) {
 				if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+				if (row.credential?.origin !== undefined && item.origin === undefined) {
+					throw new Error("Replacing a bound credential requires an approved API base URL");
+				}
 				if (targetId === null) {
 					targetId = row.id;
 					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
@@ -9307,6 +9931,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					let targetId: number | null = null;
 					for (const row of existing) {
 						if (!matchesReplacementCredential(providerName, row.credential, row.identityKey, item)) continue;
+						// Duplicate imports cannot remove or redirect an existing approval.
+						if (row.credential.origin !== undefined && row.credential.origin !== item.origin) continue;
 						if (targetId === null) {
 							targetId = row.id;
 							this.#updateStmt.run(record.credentialType, record.data, record.identityKey, row.id);
@@ -9584,11 +10210,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/**
 	 * Get OAuth credentials for a provider.
 	 */
-	getOAuth(provider: string): OAuthCredentials | null {
+	getOAuth(provider: string, baseUrl?: string): OAuthCredentials | null {
 		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
 		for (const row of rows) {
 			const credential = deserializeCredential(row);
-			if (credential && credential.type === "oauth") {
+			if (credential?.type === "oauth" && credentialMatchesOrigin(credential, baseUrl)) {
 				const { type: _type, ...oauth } = credential;
 				return oauth as OAuthCredentials;
 			}
@@ -9607,11 +10233,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/**
 	 * Get API key for a provider.
 	 */
-	getApiKey(provider: string): string | null {
+	getApiKey(provider: string, baseUrl?: string): string | null {
 		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
 		for (const row of rows) {
 			const credential = deserializeCredential(row);
-			if (credential && credential.type === "api_key") {
+			if (credential?.type === "api_key" && credentialMatchesOrigin(credential, baseUrl)) {
 				return credential.key;
 			}
 		}

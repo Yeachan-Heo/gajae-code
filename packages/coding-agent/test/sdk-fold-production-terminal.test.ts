@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import type { AgentSideConnection, ClientCapabilities } from "@agentclientprotocol/sdk";
+import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import { createMockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import { createAcpClientBridge } from "../src/modes/acp/acp-client-bridge";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { type CreateAgentSessionResult, createAgentSession } from "../src/sdk";
 import { AuthStorage } from "../src/session/auth-storage";
 import type { ClientBridgeTerminalHandle } from "../src/session/client-bridge";
@@ -131,7 +132,7 @@ describe("SDK production ACP fold path", () => {
 				kill: terminal.kill,
 				release: terminal.release,
 			}),
-		} as unknown as AgentSideConnection;
+		} as unknown as AcpClientPeer;
 		const bridge = createAcpClientBridge(connection, created.session.sessionId, {
 			terminal: true,
 		} as ClientCapabilities);

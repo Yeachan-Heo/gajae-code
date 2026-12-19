@@ -169,7 +169,12 @@ describe.if(supported)("session owner sidecar pruning", () => {
 			expect(await pruneSessionOwnerSidecars({ markGraceMs: 0 })).toBe(0);
 			const result = await pruneFileLock(ownersPath("boxed", ".session-owner"), 0, undefined, 2_000, 0);
 			expect(result.status).toBe(FileLockPruneStatus.InUse);
-			expect(["nested_pid_namespace", "non_local_filesystem", "file_server_running"]).toContain(result.code ?? "");
+			expect([
+				"nested_pid_namespace",
+				"non_local_filesystem",
+				"file_server_running",
+				"proc_hides_processes",
+			]).toContain(result.code ?? "");
 			expect(await mode("boxed")).toBe(0o600);
 			expect(await exists(ownersPath("boxed", ".session-owner"))).toBe(true);
 		},

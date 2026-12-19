@@ -192,4 +192,23 @@ describe("SSE exact-limit CR streaming", () => {
 		abort.abort();
 		expect(await next).toEqual({ value: undefined, done: true });
 	});
+
+	it("preserves exact-limit CR/LF boundary state across an empty intervening chunk", async () => {
+		const events = await Array.fromAsync(
+			readSseEvents(
+				stream([encoder.encode("data: a\r\r"), new Uint8Array(0), encoder.encode("data: b\r\r")]),
+				undefined,
+				{ maxEventBytes: 9 },
+			),
+		);
+		expect(events.map(e => e.data)).toEqual(["a", "b"]);
+
+		await expect(
+			Array.fromAsync(
+				readSseEvents(stream([encoder.encode("data: a\r\r"), new Uint8Array(0), encoder.encode("\n")]), undefined, {
+					maxEventBytes: 9,
+				}),
+			),
+		).rejects.toThrow("SSE event exceeds size limit");
+	});
 });

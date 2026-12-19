@@ -40,10 +40,10 @@
 							"bedrock-converse-stream",
 							"google-generative-ai",
 							"google-vertex",
-							"google-gemini-cli",
 							"ollama-chat",
 							"cursor-agent",
 							"devin-acp",
+							"antigravity-acp",
 							"kiro-codewhisperer-stream"
 						]
 					},
@@ -294,6 +294,13 @@
 									]
 								}
 							},
+							"catalogFormat": {
+								"type": "string",
+								"enum": [
+									"impact-relay",
+									"kunavo"
+								]
+							},
 							"modelsDevProvider": {
 								"type": "string",
 								"minLength": 1
@@ -386,10 +393,10 @@
 										"bedrock-converse-stream",
 										"google-generative-ai",
 										"google-vertex",
-										"google-gemini-cli",
 										"ollama-chat",
 										"cursor-agent",
 										"devin-acp",
+										"antigravity-acp",
 										"kiro-codewhisperer-stream"
 									]
 								},

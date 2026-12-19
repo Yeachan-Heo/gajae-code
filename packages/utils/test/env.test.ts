@@ -839,3 +839,48 @@ describe("$pickenvpos", () => {
 		expect($pickenvpos([GJC_NAME, PI_NAME], 100)).toBe(3);
 	});
 });
+
+describe("startupProjectEnvSnapshot", () => {
+	it("preserves incomplete when a startup dotenv layer is non-regular, even after chdir", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-startup-snapshot-"));
+		tempDirs.push(root);
+		const projectDir = path.join(root, "project");
+		const worktreeDir = path.join(root, "worktree");
+		fs.mkdirSync(projectDir, { recursive: true });
+		fs.mkdirSync(worktreeDir, { recursive: true });
+		fs.writeFileSync(path.join(projectDir, ".env"), "KEPT=1\n");
+		// A directory at `.env.local` is non-regular across platforms and marks the layer incomplete.
+		fs.mkdirSync(path.join(projectDir, ".env.local"));
+
+		const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/env.ts")).href;
+		runEnvIsolationScript(
+			[
+				`import { startupProjectEnvSnapshot } from ${JSON.stringify(moduleUrl)};`,
+				`process.chdir(${JSON.stringify(worktreeDir)});`,
+				"const snapshot = startupProjectEnvSnapshot();",
+				'if (snapshot.values.KEPT !== "1") throw new Error("unexpected KEPT: " + String(snapshot.values.KEPT));',
+				'if (snapshot.incomplete !== true) throw new Error("expected incomplete=true, got " + String(snapshot.incomplete));',
+			].join("\n"),
+			{ NODE_ENV: "development" },
+			projectDir,
+		);
+	});
+
+	it("leaves incomplete unset when all startup dotenv layers are readable", () => {
+		const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-startup-complete-"));
+		tempDirs.push(projectDir);
+		fs.writeFileSync(path.join(projectDir, ".env"), "KEPT=1\n");
+
+		const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/env.ts")).href;
+		runEnvIsolationScript(
+			[
+				`import { startupProjectEnvSnapshot } from ${JSON.stringify(moduleUrl)};`,
+				"const snapshot = startupProjectEnvSnapshot();",
+				'if (snapshot.values.KEPT !== "1") throw new Error("unexpected KEPT: " + String(snapshot.values.KEPT));',
+				'if ("incomplete" in snapshot) throw new Error("expected no incomplete flag, got " + JSON.stringify(snapshot));',
+			].join("\n"),
+			{ NODE_ENV: "development" },
+			projectDir,
+		);
+	});
+});

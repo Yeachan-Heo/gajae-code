@@ -4,9 +4,7 @@
 
 import * as os from "node:os";
 import type { AgentTool } from "@gajae-code/agent-core";
-import { $env, getGpuCachePath, getProjectDir, hasFsCode, isEnoent, logger, prompt } from "@gajae-code/utils";
-import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { $ } from "bun";
+import { $env, getProjectDir, hasFsCode, isEnoent, logger, prompt } from "@gajae-code/utils";
 import { contextFileCapability } from "./capability/context-file";
 import { systemPromptCapability } from "./capability/system-prompt";
 import type { SkillsSettings } from "./config/settings";
@@ -128,15 +126,6 @@ function firstNonEmpty(...values: (string | undefined | null)[]): string | null 
 	return null;
 }
 
-function parseWmicTable(output: string, header: string): string | null {
-	const lines = output
-		.split("\n")
-		.map(line => line.trim())
-		.filter(Boolean);
-	const filtered = lines.filter(line => line.toLowerCase() !== header.toLowerCase());
-	return filtered[0] ?? null;
-}
-
 const SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000;
 const SYSTEM_PROMPT_PREP_DEADLINE_TICK_MS = 100;
 
@@ -171,58 +160,6 @@ export async function waitForResponsiveBudget(
 	return !signal?.aborted;
 }
 
-async function getGpuModel(): Promise<string | null> {
-	switch (process.platform) {
-		case "win32": {
-			const output = await $`wmic path win32_VideoController get name`
-				.env(projectSafeSpawnEnv())
-				.quiet()
-				.text()
-				.catch(() => null);
-			return output ? parseWmicTable(output, "Name") : null;
-		}
-		case "linux": {
-			const output = await $`lspci`
-				.env(projectSafeSpawnEnv())
-				.quiet()
-				.text()
-				.catch(() => null);
-			if (!output) return null;
-			const gpus: Array<{ name: string; priority: number }> = [];
-			for (const line of output.split("\n")) {
-				if (!/(VGA|3D|Display)/i.test(line)) continue;
-				const parts = line.split(":");
-				const name = parts.length > 1 ? parts.slice(1).join(":").trim() : line.trim();
-				const nameLower = name.toLowerCase();
-				// Skip BMC/server management adapters
-				if (/aspeed|matrox g200|mgag200/i.test(name)) continue;
-				// Prioritize discrete GPUs
-				let priority = 0;
-				if (
-					nameLower.includes("nvidia") ||
-					nameLower.includes("geforce") ||
-					nameLower.includes("quadro") ||
-					nameLower.includes("rtx")
-				) {
-					priority = 3;
-				} else if (nameLower.includes("amd") || nameLower.includes("radeon") || nameLower.includes("rx ")) {
-					priority = 3;
-				} else if (nameLower.includes("intel")) {
-					priority = 1;
-				} else {
-					priority = 2;
-				}
-				gpus.push({ name, priority });
-			}
-			if (gpus.length === 0) return null;
-			gpus.sort((a, b) => b.priority - a.priority);
-			return gpus[0].name;
-		}
-		default:
-			return null;
-	}
-}
-
 function getTerminalName(): string | undefined {
 	const termProgram = Bun.env.TERM_PROGRAM;
 	const termProgramVersion = Bun.env.TERM_PROGRAM_VERSION;
@@ -236,58 +173,12 @@ function getTerminalName(): string | undefined {
 	return term ?? undefined;
 }
 
-/** Cached system info structure */
-interface GpuCache {
-	gpu: string;
-}
-
-function getSystemInfoCachePath(): string {
-	return getGpuCachePath();
-}
-
-async function loadGpuCache(): Promise<GpuCache | null> {
-	try {
-		const cachePath = getSystemInfoCachePath();
-		const content = await Bun.file(cachePath).json();
-		return content as GpuCache;
-	} catch {
-		return null;
-	}
-}
-
-async function saveGpuCache(info: GpuCache): Promise<void> {
-	try {
-		const cachePath = getSystemInfoCachePath();
-		await Bun.write(cachePath, JSON.stringify(info, null, "\t"));
-	} catch {
-		// Silently ignore cache write failures
-	}
-}
-
-async function getCachedGpu(): Promise<string | undefined> {
-	const cached = await logger.time("getCachedGpu:loadGpuCache", loadGpuCache);
-	if (cached) return cached.gpu;
-	const gpu = await logger.time("getCachedGpu:getGpuModel", getGpuModel);
-	if (gpu) {
-		await logger.time("getCachedGpu:saveGpuCache", saveGpuCache, { gpu });
-	}
-	return gpu ?? undefined;
-}
-async function getEnvironmentInfo(): Promise<Array<{ label: string; value: string }>> {
-	const gpu = await getCachedGpu();
-	let cpuModel: string | undefined;
-	try {
-		cpuModel = os.cpus()[0]?.model;
-	} catch {
-		cpuModel = undefined;
-	}
+function getEnvironmentInfo(): Array<{ label: string; value: string }> {
 	const entries: Array<{ label: string; value: string | undefined }> = [
 		{ label: "OS", value: `${os.platform()} ${os.release()}` },
 		{ label: "Distro", value: os.type() },
 		{ label: "Kernel", value: os.version() },
 		{ label: "Arch", value: os.arch() },
-		{ label: "CPU", value: cpuModel },
-		{ label: "GPU", value: gpu },
 		{ label: "Terminal", value: getTerminalName() },
 	];
 	return entries.filter((e): e is { label: string; value: string } => !!e.value);
@@ -817,7 +708,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 
 	// project-prompt.md interpolates this list with noEscape. Clip, encode, then
 	// frame so a terminal identity cannot close the workstation or project block.
-	const environment = (await logger.time("getEnvironmentInfo", getEnvironmentInfo)).map(entry => ({
+	const environment = getEnvironmentInfo().map(entry => ({
 		label: entry.label,
 		value: frameWorkstationValue(entry.value),
 	}));

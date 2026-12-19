@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import { PromptDeadlineManager } from "../src/sdk/prompt-deadline-manager";
 import { failedPromptOutcome } from "../src/sdk/prompt-failure";
 
@@ -113,6 +113,36 @@ function fakeReconciliation(): {
 }
 
 describe("PromptDeadlineManager expiry reconciliation (#4668)", () => {
+	test("awaited wait suspends both deadlines and resumes their active-time budget", async () => {
+		vi.useFakeTimers();
+		let now = 0;
+		const { reconciliation, state } = fakeReconciliation();
+		const manager = new PromptDeadlineManager({
+			reconciliation: reconciliation as never,
+			getLeaseMs: () => 100,
+			getMaxMs: () => 200,
+			now: () => now,
+		});
+		const correlation = { commandId: "held", turnId: "held" };
+		try {
+			manager.onAccepted(correlation);
+			manager.setAwaitedJobsWaiting?.(correlation, true);
+			now = 10_000;
+			vi.advanceTimersByTime(10_000);
+			await Promise.resolve();
+			expect(state.finalizeCalls).toBe(0);
+			expect(manager.has(correlation)).toBe(true);
+			manager.setAwaitedJobsWaiting?.(correlation, false);
+			expect(manager.deadlineAt(correlation)).toBe(10_100);
+			now = 10_050;
+			manager.onProgress(correlation);
+			expect(manager.deadlineAt(correlation)).toBe(10_150);
+		} finally {
+			manager.clearAll();
+			vi.useRealTimers();
+		}
+	});
+
 	test("does not flush when another terminal outcome wins the claim", async () => {
 		const { reconciliation } = fakeReconciliation();
 		let flushes = 0;

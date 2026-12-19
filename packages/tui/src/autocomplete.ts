@@ -7,8 +7,15 @@ import { getProjectDir, sanitizeDisplayLine } from "@gajae-code/utils";
 type NativeFuzzyFind = typeof fuzzyFindFn;
 let nativeFuzzyFind: NativeFuzzyFind | undefined;
 let nativeFuzzyFindLoad: Promise<NativeFuzzyFind> | undefined;
+let nativeFuzzyFindOverride: NativeFuzzyFind | undefined;
+
+/** @internal Exported for tests. */
+export function setAutocompleteFuzzyFindForTests(finder: NativeFuzzyFind | undefined): void {
+	nativeFuzzyFindOverride = finder;
+}
 
 async function fuzzyFindNative(): Promise<NativeFuzzyFind> {
+	if (nativeFuzzyFindOverride) return nativeFuzzyFindOverride;
 	if (nativeFuzzyFind) return nativeFuzzyFind;
 	nativeFuzzyFindLoad ??= Promise.resolve(
 		(require("@gajae-code/natives") as { fuzzyFind: NativeFuzzyFind }).fuzzyFind,
@@ -19,11 +26,29 @@ async function fuzzyFindNative(): Promise<NativeFuzzyFind> {
 const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
 const MAX_AUTOCOMPLETE_SUGGESTIONS = 100;
 
+/**
+ * Without a deadline the native walk follows symlinks at unbounded depth and never returns.
+ */
+const AT_FUZZY_TIMEOUT_MS = 1_500;
+
+/**
+ * Settle `work` by an absolute deadline even if a native walker is stuck in a
+ * syscall or sorting and cannot observe its own cancellation heartbeat.
+ */
+function settleByDeadline<T>(work: Promise<T>, deadlineAt: number, fallback: () => T): Promise<T> {
+	const remainingMs = deadlineAt - Date.now();
+	if (remainingMs <= 0) return Promise.resolve(fallback());
+	const { promise: timeout, resolve } = Promise.withResolvers<T>();
+	const timer = setTimeout(() => resolve(fallback()), remainingMs);
+	return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
 function isAbsolutePathLike(value: string): boolean {
 	return path.isAbsolute(value) || path.win32.isAbsolute(value);
 }
 
-function buildAutocompleteFuzzyDiscoveryProfile(
+/** @internal Exported for tests. */
+export function buildAutocompleteFuzzyDiscoveryProfile(
 	query: string,
 	basePath: string,
 ): {
@@ -33,6 +58,7 @@ function buildAutocompleteFuzzyDiscoveryProfile(
 	hidden: boolean;
 	gitignore: boolean;
 	cache: boolean;
+	timeoutMs: number;
 } {
 	return {
 		query,
@@ -41,6 +67,7 @@ function buildAutocompleteFuzzyDiscoveryProfile(
 		hidden: true,
 		gitignore: true,
 		cache: true,
+		timeoutMs: AT_FUZZY_TIMEOUT_MS,
 	};
 }
 
@@ -238,8 +265,17 @@ function normalizeSlashCommandText(value: string): string {
 		.trim()
 		.replace(/\s+/g, " ");
 }
+
+/**
+ * Find the start position of an open code span/fence that contains the end of the text.
+ * Matches the runtime parser logic from skills.ts:
+ * - Fenced code blocks start with 3+ backticks at line start
+ * - Inline code spans use matching backtick run lengths
+ * - Longer closing fences are valid
+ * - Non-matching backtick runs inside a span are literal text
+ */
 function findOpenInlineCodeSpanStart(text: string): number | null {
-	let openDelimiter: number | null = null;
+	const delimiterStack: Array<[length: number, isAtLineStart: boolean, position: number]> = [];
 
 	for (let i = 0; i < text.length; ) {
 		if (text[i] !== "`") {
@@ -249,21 +285,165 @@ function findOpenInlineCodeSpanStart(text: string): number | null {
 
 		let runEnd = i + 1;
 		while (text[runEnd] === "`") runEnd += 1;
-		if (runEnd - i !== 1) {
+		const runLength = runEnd - i;
+
+		let backslashCount = 0;
+		for (let j = i - 1; j >= 0 && text[j] === "\\"; j -= 1) backslashCount += 1;
+		const isEscaped = backslashCount % 2 === 1;
+
+		if (isEscaped) {
 			i = runEnd;
 			continue;
 		}
 
-		let backslashCount = 0;
-		for (let j = i - 1; j >= 0 && text[j] === "\\"; j -= 1) backslashCount += 1;
-		if (backslashCount % 2 === 0) openDelimiter = openDelimiter === null ? i : null;
+		const isAtLineStart = i === 0 || text[i - 1] === "\n";
+
+		// Handle fenced code blocks (3+ backticks at line start)
+		if (isAtLineStart && runLength >= 3) {
+			const top = delimiterStack[delimiterStack.length - 1];
+			if (top?.[1] && runLength >= top[0]) {
+				// Closing fence: length must be >= opener (per CommonMark)
+				// and only whitespace may follow on the line
+				let closingFenceValid = true;
+				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
+					if (text[j] !== " " && text[j] !== "\t" && !(text[j] === "\r" && text[j + 1] === "\n")) {
+						closingFenceValid = false;
+						break;
+					}
+				}
+				if (closingFenceValid) delimiterStack.pop();
+			} else if (delimiterStack.length === 0 || !delimiterStack[delimiterStack.length - 1]?.[1]) {
+				// Opening fence (only if not already inside another fence)
+				delimiterStack.push([runLength, true, i]);
+			}
+			i = runEnd;
+			continue;
+		}
+
+		// Handle inline code spans (all backticks except 3+ at line start)
+		// Don't open new inline spans inside fenced blocks
+		const insideFence = delimiterStack.length > 0 && delimiterStack[delimiterStack.length - 1]?.[1];
+		if (insideFence) {
+			i = runEnd;
+			continue;
+		}
+
+		// Check for closing inline code span with matching length
+		if (delimiterStack.length > 0) {
+			const [openLength, openIsAtLineStart] = delimiterStack[delimiterStack.length - 1]!;
+			if (!openIsAtLineStart && openLength === runLength) {
+				delimiterStack.pop();
+				i = runEnd;
+				continue;
+			}
+			// Non-matching run inside a span: treat as literal text, not a delimiter
+		} else {
+			// Opening inline code span
+			delimiterStack.push([runLength, false, i]);
+		}
+
 		i = runEnd;
 	}
 
-	return openDelimiter;
+	// If there's an open delimiter at the end of the text, return its position
+	const top = delimiterStack[delimiterStack.length - 1];
+	return top ? top[2] : null;
 }
+
+/**
+ * Check if a position is inside a code span/fence.
+ * Matches the runtime parser logic from skills.ts:
+ * - Fenced code blocks start with 3+ backticks at line start
+ * - Inline code spans use matching backtick run lengths
+ * - Longer closing fences are valid
+ * - Non-matching backtick runs inside a span are literal text
+ */
+function isPositionInsideCodeSpan(text: string, position: number): boolean {
+	const delimiterStack: Array<[length: number, isAtLineStart: boolean, delimiter: string]> = [];
+	let indent = 0;
+	let indentationOnly = true;
+
+	for (let i = 0; i < position && i < text.length; ) {
+		const ch = text[i];
+		const isAtLineStart = indentationOnly && indent <= 3;
+		if (ch === "\n") {
+			indent = 0;
+			indentationOnly = true;
+		} else if (ch === " " && indentationOnly) {
+			indent += 1;
+		} else {
+			indentationOnly = false;
+		}
+		if (ch !== "`" && ch !== "~") {
+			i += 1;
+			continue;
+		}
+
+		let runEnd = i + 1;
+		while (text[runEnd] === ch) runEnd += 1;
+		const runLength = runEnd - i;
+
+		let backslashCount = 0;
+		for (let j = i - 1; j >= 0 && text[j] === "\\"; j -= 1) backslashCount += 1;
+		const isEscaped = backslashCount % 2 === 1;
+
+		if (isEscaped) {
+			i = runEnd;
+			continue;
+		}
+
+		// Fences accept backticks or tildes after at most three spaces.
+		if (isAtLineStart && runLength >= 3) {
+			const top = delimiterStack[delimiterStack.length - 1];
+			if (top?.[1] && top[2] === ch && runLength >= top[0]) {
+				// Closing fence: length must be >= opener (per CommonMark)
+				// and only whitespace may follow on the line
+				let closingFenceValid = true;
+				for (let j = runEnd; j < text.length && text[j] !== "\n"; j++) {
+					if (text[j] !== " " && text[j] !== "\t" && !(text[j] === "\r" && text[j + 1] === "\n")) {
+						closingFenceValid = false;
+						break;
+					}
+				}
+				if (closingFenceValid) delimiterStack.pop();
+			} else if (delimiterStack.length === 0 || !delimiterStack[delimiterStack.length - 1]?.[1]) {
+				// Opening fence (only if not already inside another fence)
+				delimiterStack.push([runLength, true, ch]);
+			}
+			i = runEnd;
+			continue;
+		}
+
+		// Handle inline code spans (all backticks except 3+ at line start)
+		// Don't open new inline spans inside fenced blocks
+		const insideFence = delimiterStack.length > 0 && delimiterStack[delimiterStack.length - 1]?.[1];
+		if (insideFence || ch !== "`") {
+			i = runEnd;
+			continue;
+		}
+
+		// Check for closing inline code span with matching length
+		if (delimiterStack.length > 0) {
+			const [openLength, openIsAtLineStart] = delimiterStack[delimiterStack.length - 1]!;
+			if (!openIsAtLineStart && openLength === runLength) {
+				delimiterStack.pop();
+				i = runEnd;
+				continue;
+			}
+			// Non-matching run inside a span: treat as literal text, not a delimiter
+		} else {
+			// Opening inline code span
+			delimiterStack.push([runLength, false, ch]);
+		}
+
+		i = runEnd;
+	}
+
+	return delimiterStack.length > 0;
+}
+
 export function isInsideInlineCodeSpan(text: string): boolean {
-	return findOpenInlineCodeSpanStart(text) !== null;
+	return isPositionInsideCodeSpan(text, text.length);
 }
 
 export function hasInlineCodeDelimiter(text: string): boolean {
@@ -283,6 +463,12 @@ export function extractSlashCommandTokenPrefix(text: string): string | null {
 	if (isInsideInlineCodeSpan(text.slice(0, tokenStart))) return null;
 	return tokenStart === 0 || isSkillSlashCommandToken(token) ? token : null;
 }
+
+function getSkillSlashCommandPrefix(text: string): string | null {
+	const token = extractSlashCommandTokenPrefix(text);
+	return token?.toLowerCase().startsWith("/skill:") ? token : null;
+}
+
 export function isSlashCommandPromptStart(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
 	return lines.slice(0, cursorLine).every(line => line.trim() === "") && textBeforeCursor.trimStart().startsWith("/");
 }
@@ -372,12 +558,15 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		return "name" in cmd ? cmd.name : cmd.value;
 	}
 
-	#getSlashCommandNameSuggestions(prefix: string): AutocompleteItem[] {
+	#getSlashCommandNameSuggestions(
+		prefix: string,
+		commands: (SlashCommand | AutocompleteItem)[] = this.#commands,
+	): AutocompleteItem[] {
 		const lowerPrefix = prefix.toLowerCase();
 		const normalizedPrefix = normalizeFuzzyText(prefix);
 		if (prefix.length > 0 && normalizedPrefix.length === 0) return [];
 
-		return this.#commands
+		return commands
 			.filter(cmd => {
 				const name = this.#getCommandName(cmd);
 				if (!name) return false;
@@ -481,6 +670,22 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			};
 		}
 
+		const promptBeforeCursor = [...lines.slice(0, cursorLine), textBeforeCursor].join("\n");
+		const skillPrefix = getSkillSlashCommandPrefix(promptBeforeCursor);
+		if (skillPrefix) {
+			const skillCommands = this.#commands.filter(command =>
+				this.#getCommandName(command).toLowerCase().startsWith("skill:"),
+			);
+			const matches = this.#getSlashCommandNameSuggestions(skillPrefix.slice(1), skillCommands);
+			if (matches.length === 0) return null;
+
+			return {
+				items: matches,
+				kind: "slash-command",
+				prefix: skillPrefix,
+			};
+		}
+
 		const pathMatch = this.#extractPathPrefix(textBeforeCursor, false);
 
 		// Check for file paths - triggered by Tab or if we detect a path pattern
@@ -522,9 +727,12 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const beforePrefix = currentLine.slice(0, cursorCol - prefix.length);
 		const afterCursor = currentLine.slice(cursorCol);
 
-		// Slash commands are completed only at the start of the prompt.
+		// Plain slash commands and skill invocations are completed only at the start of the prompt.
 		const isSlashCommand = prefix.startsWith("/") && !prefix.slice(1).includes("/") && beforePrefix.trim() === "";
-		if (isSlashCommand) {
+		// Skill command completions should not match file path prefixes ending with "."/
+		// (review P3: distinguish file suggestions from skill-command suggestions).
+		const isSkillSlashCommand = /^\/skill:/i.test(prefix) && !prefix.endsWith("/");
+		if (isSlashCommand || isSkillSlashCommand) {
 			// This is a command name completion
 			const newLine = `${beforePrefix}/${item.value} ${afterCursor}`;
 			const newLines = [...lines];
@@ -877,56 +1085,73 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		}
 	}
 
-	async #getFuzzyFileSuggestions(query: string, options: { isQuotedPrefix: boolean }): Promise<AutocompleteItem[]> {
-		try {
-			const scopedQuery = await this.#resolveScopedFuzzyQuery(query);
-			if (query.includes("/") && !scopedQuery) {
+	async #getFuzzyFileSuggestions(
+		query: string,
+		options: { isQuotedPrefix: boolean },
+		deadlineAt: number = Date.now() + AT_FUZZY_TIMEOUT_MS,
+	): Promise<AutocompleteItem[]> {
+		const collect = async (): Promise<AutocompleteItem[]> => {
+			try {
+				const scopedQuery = await this.#resolveScopedFuzzyQuery(query);
+				if (query.includes("/") && !scopedQuery) {
+					return [];
+				}
+				if (deadlineAt <= Date.now()) return [];
+				const searchPath = scopedQuery?.baseDir ?? this.#basePath;
+				const fuzzyQuery = scopedQuery?.query ?? query;
+				const profile = buildAutocompleteFuzzyDiscoveryProfile(fuzzyQuery, searchPath);
+				const finder = await fuzzyFindNative();
+				const result = await finder({
+					...profile,
+					timeoutMs: Math.max(1, Math.min(profile.timeoutMs, deadlineAt - Date.now())),
+				});
+				const normalizedQuery = normalizeFuzzyText(fuzzyQuery);
+				const filteredMatches = result.matches.filter(entry => {
+					const p = entry.path.endsWith("/") ? entry.path.slice(0, -1) : entry.path;
+					const normalized = p.replaceAll("\\", "/");
+					if (/(^|\/)\.git(\/|$)/.test(normalized)) {
+						return false;
+					}
+					return normalizedQuery.length === 0 || fuzzyMatch(normalizedQuery, normalizeFuzzyText(normalized));
+				});
+				const topEntries = filteredMatches.slice(0, 20);
+				const suggestions: AutocompleteItem[] = [];
+				for (const { path: entryPath, isDirectory } of topEntries) {
+					const pathWithoutSlash = isDirectory ? entryPath.slice(0, -1) : entryPath;
+					const displayPath = scopedQuery
+						? this.#scopedPathForDisplay(scopedQuery.displayBase, pathWithoutSlash)
+						: pathWithoutSlash;
+					const entryName = path.basename(pathWithoutSlash);
+					const completionPath = isDirectory ? `${displayPath}/` : displayPath;
+					const value = buildCompletionValue(completionPath, {
+						isDirectory,
+						isAtPrefix: true,
+						isQuotedPrefix: options.isQuotedPrefix,
+					});
+					suggestions.push({
+						value,
+						label: `${fileAutocompleteDisplay(entryName)}${isDirectory ? "/" : ""}`,
+						description: fileAutocompleteDisplay(displayPath),
+					});
+				}
+				return suggestions;
+			} catch {
 				return [];
 			}
-			const searchPath = scopedQuery?.baseDir ?? this.#basePath;
-			const fuzzyQuery = scopedQuery?.query ?? query;
-			const result = await (await fuzzyFindNative())(buildAutocompleteFuzzyDiscoveryProfile(fuzzyQuery, searchPath));
-			const normalizedQuery = normalizeFuzzyText(fuzzyQuery);
-			const filteredMatches = result.matches.filter(entry => {
-				const p = entry.path.endsWith("/") ? entry.path.slice(0, -1) : entry.path;
-				const normalized = p.replaceAll("\\", "/");
-				if (/(^|\/)\.git(\/|$)/.test(normalized)) {
-					return false;
-				}
-				return normalizedQuery.length === 0 || fuzzyMatch(normalizedQuery, normalizeFuzzyText(normalized));
-			});
-			const topEntries = filteredMatches.slice(0, 20);
-			const suggestions: AutocompleteItem[] = [];
-			for (const { path: entryPath, isDirectory } of topEntries) {
-				const pathWithoutSlash = isDirectory ? entryPath.slice(0, -1) : entryPath;
-				const displayPath = scopedQuery
-					? this.#scopedPathForDisplay(scopedQuery.displayBase, pathWithoutSlash)
-					: pathWithoutSlash;
-				const entryName = path.basename(pathWithoutSlash);
-				const completionPath = isDirectory ? `${displayPath}/` : displayPath;
-				const value = buildCompletionValue(completionPath, {
-					isDirectory,
-					isAtPrefix: true,
-					isQuotedPrefix: options.isQuotedPrefix,
-				});
-				suggestions.push({
-					value,
-					label: `${fileAutocompleteDisplay(entryName)}${isDirectory ? "/" : ""}`,
-					description: fileAutocompleteDisplay(displayPath),
-				});
-			}
-			return suggestions;
-		} catch {
-			return [];
-		}
+		};
+		return await settleByDeadline(collect(), deadlineAt, () => []);
 	}
 
 	async #getAtFileSuggestions(atPrefix: string): Promise<AutocompleteItem[]> {
-		const prefixSuggestions = await this.#getFileSuggestions(atPrefix);
+		const deadlineAt = Date.now() + AT_FUZZY_TIMEOUT_MS;
 		const { rawPrefix, isQuotedPrefix } = parsePathPrefix(atPrefix);
-		if (rawPrefix.length === 0) return prefixSuggestions.slice(0, MAX_AUTOCOMPLETE_SUGGESTIONS);
+		const prefixPromise = this.#getFileSuggestions(atPrefix);
+		if (rawPrefix.length === 0) return (await prefixPromise).slice(0, MAX_AUTOCOMPLETE_SUGGESTIONS);
 
-		const fuzzySuggestions = await this.#getFuzzyFileSuggestions(rawPrefix, { isQuotedPrefix });
+		const [prefixSuggestions, fuzzySuggestions] = await Promise.all([
+			prefixPromise,
+			this.#getFuzzyFileSuggestions(rawPrefix, { isQuotedPrefix }, deadlineAt),
+		]);
 		const seen = new Set(fuzzySuggestions.map(item => item.value));
 		return [
 			...fuzzySuggestions,
@@ -1013,6 +1238,15 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		return command.getInlineHint(argumentText);
 	}
 	trySyncSlashCompletion(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null {
+		const skillPrefix = getSkillSlashCommandPrefix(textBeforeCursor);
+		if (skillPrefix) {
+			const skillCommands = this.#commands.filter(command =>
+				this.#getCommandName(command).toLowerCase().startsWith("skill:"),
+			);
+			const matches = this.#getSlashCommandNameSuggestions(skillPrefix.slice(1), skillCommands);
+			return matches.length === 0 ? null : { items: matches, prefix: skillPrefix };
+		}
+
 		const commandText = textBeforeCursor.trimStart();
 		if (!commandText.startsWith("/")) return null;
 		if (commandText.length <= 1) return null; // Bare "/" alone, don't auto-complete

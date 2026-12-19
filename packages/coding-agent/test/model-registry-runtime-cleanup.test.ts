@@ -64,6 +64,42 @@ describe("ModelRegistry runtime source cleanup", () => {
 		expect(getCustomApi("custom-runtime-cleanup-api")).toBeUndefined();
 	});
 
+	test("clearSourceRegistrations restores bundled models a runtime override rebound", () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		// `minimax-cn` ships bundled models but is not a KNOWN_PROVIDERS id.
+		const bundledCount = registry.getAll().filter(model => model.provider === "minimax-cn").length;
+		expect(bundledCount).toBeGreaterThan(0);
+
+		registry.registerProvider("minimax-cn", { headers: { "X-Runtime": "1" } }, sourceId);
+		registry.clearSourceRegistrations(sourceId);
+
+		const restored = registry.getAll().filter(model => model.provider === "minimax-cn");
+		expect(restored).toHaveLength(bundledCount);
+		expect(restored.some(model => model.headers?.["X-Runtime"] !== undefined)).toBe(false);
+	});
+
+	test("clearSourceRegistrations drops selector circuits for the removed provider only", () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		registry.registerProvider(
+			"runtime-provider",
+			{
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "custom-runtime-cleanup-api",
+				streamSimple,
+				models: [baseModel],
+			},
+			sourceId,
+		);
+		registry.openSelectorCircuit("runtime-provider/runtime-model", 60_000, 60_000);
+		registry.openSelectorCircuit("other-provider/model", 60_000, 60_000);
+
+		registry.clearSourceRegistrations(sourceId);
+
+		expect(registry.isSelectorCircuitOpen("runtime-provider/runtime-model")).toBe(false);
+		expect(registry.isSelectorCircuitOpen("other-provider/model")).toBe(true);
+	});
+
 	test("shared AuthStorage keeps registry config and fallback ownership isolated", async () => {
 		const secondModelsJsonPath = path.join(tempDir, "models-second.json");
 		await Bun.write(

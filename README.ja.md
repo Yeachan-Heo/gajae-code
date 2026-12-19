@@ -22,6 +22,12 @@
 </p>
 
 <p align="center">
+ <a href="https://www.star-history.com/yeachan-heo/gajae-code">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /></picture>
+ </a>
+</p>
+
+<p align="center">
   <a href="https://github.com/devswha/gajae-code-app"><kbd><strong>🖥️ Gajae-Code App（非推奨）</strong></kbd></a>
   <br/>
   <sub>非推奨: このコミュニティ製サードパーティーアプリはメンテナンスされていません（最終リリース v2.0.0-beta.20、2026-09-25）。アプリ内アップデーターと同梱 SDK が古いため、新規インストールはしないでください。</sub>
@@ -178,7 +184,7 @@ API キーのプロバイダ、ローカルランタイム（Ollama、LM Studio�
 
 通知機能は既定で無効です。有効にしたセッションでエージェントが判断を必要とすると、Telegram に通知が届き、どこからでも答えられます:
 
-- **Coordinator/lifecycle セッション用フォーラムトピック** — ライブ/確定出力、コンテキスト更新、画像添付、インラインボタン、自由テキスト返信、入力中インジケータ。
+- **セッションごとのフォーラムトピック** — ライブ/確定出力、コンテキスト更新、画像添付、インラインボタン、自由テキスト返信、入力中インジケータ。
 - **設定は一度だけ** — 実行中セッションの `/settings` → Notifications から、またはヘッドレスで `gjc notify setup|status|health|test|recovery`。トークンは入力時にマスクされ、以後表示されません。
 - **`gjc daemon`** は同じ GJC の agent ディレクトリ内で Telegram の long-poll 所有者を 1 つ管理し、後続セッションをそのローカルデーモンに接続します。同じ bot token を使う別プロセスや別ホストの poller との競合は防げず、Telegram 409 が発生する場合があります。
 - Discord と Slack への配信も同梱。汎用の `action_needed`/`reply` プロトコルにより、どんな bot やモバイルアプリでもターミナルスクレイピングなしで回答を返せます。

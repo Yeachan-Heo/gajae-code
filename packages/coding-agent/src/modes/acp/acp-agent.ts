@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import {
-	type Agent,
-	type AgentSideConnection,
 	type AuthenticateRequest,
 	type AuthenticateResponse,
 	type AuthMethod,
@@ -34,9 +32,10 @@ import {
 	type SetSessionConfigOptionResponse,
 	type SetSessionModeRequest,
 	type SetSessionModeResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { getAgentDir, logger } from "@gajae-code/utils";
 import packageJson from "../../../package.json" with { type: "json" };
+import { parseSkillInvocations } from "../../extensibility/skill-invocations";
 import { PROJECT_PROGRESS_SNAPSHOT_SCHEMA, type ProjectProgressSnapshot } from "../../progress/progress-contract";
 import { PROGRESS_COMMAND_ACP_DESCRIPTION, renderProgressSnapshot } from "../../progress/render-progress";
 import {
@@ -77,11 +76,13 @@ import { findOperatorMessage } from "../../session/operator-error-message";
 import { sessionOwnerHolderSummary } from "../../session/session-owner-holder";
 import { MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 import { resolveAcpAbortScope } from "./abort-scope";
+import { ACP_EXTENSION_METHODS, type AcpAgentHandlers, type AcpClientPeer } from "./acp-connection";
 import {
 	type AgentSessionEvent,
 	buildToolCallStartUpdate,
 	mapAgentSessionEventToAcpSessionUpdates,
 	mapAgentWireEventPayloadToAcpSessionUpdates,
+	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { resolveAcpPermissionMode } from "./permission-mode";
 import { AcpPromptImageStaging } from "./prompt-image-staging";
@@ -235,6 +236,8 @@ interface PromptWaiter {
 	awaitingProviderPreflight: boolean;
 	/** Cancels the armed inactivity watchdog; re-armed by prompt-owned frames. */
 	cancelWatchdog?: () => void;
+	/** The owning prompt is parked at its explicit dependency checkpoint. */
+	awaitedJobsWaiting?: boolean;
 	/** What the host is observably doing — a tool running, a model call unanswered — and the bound that follows from it. */
 	activity: PromptActivity;
 	/** True once a prompt-owned progress frame (agent_start / message / tool) was observed; gates first-turn retries. */
@@ -314,6 +317,8 @@ type SessionRecord = {
 	inboundSequence: number;
 	/** Updated at ingress so a prompt acknowledgement can distinguish a steer from a fresh turn. */
 	busy: boolean;
+	/** Shared only while a complete, current skill catalog snapshot is being fetched. */
+	inlineSkillDiscovery?: Promise<{ skills: unknown; commands: Map<string, { name: string }> }>;
 	/** Last SDK activity state; ACP prompt settlement can precede the SDK's idle publication. */
 	sdkIdle: boolean;
 	backgroundBusy: boolean;
@@ -341,6 +346,8 @@ type SessionRecord = {
 	/** Bounded set of correlations already settled; they stay closed for publication. */
 	settledPromptCorrelations: PromptCorrelation[];
 	authFailure?: string;
+	/** Counts session-state rewrites of `authFailure`; a credential recheck that began before one is stale. */
+	authRevision?: number;
 	/** Replayable startup notice captured before ACP bootstrap; emitted once after the session id is known. */
 	routingInactiveNotice?: string;
 	activePrompt?: PromptWaiter;
@@ -604,6 +611,47 @@ export function acpAvailableCommandsFromSkills(query: unknown): AvailableCommand
 		});
 	}
 	return [...commands.values()];
+}
+
+function acpSkillCommandMap(query: unknown): Map<string, { name: string }> {
+	const skills = new Map<string, { name: string }>();
+	for (const command of acpAvailableCommandsFromSkills(query)) {
+		if (!command.name.startsWith("skill:")) continue;
+		const name = command.name.slice("skill:".length);
+		skills.set(command.name, { name });
+	}
+	return skills;
+}
+
+const MAX_SKILL_COMMAND_PAGES = 100;
+
+async function collectInlineSkillCatalog(
+	adapter: Pick<AcpSdkAdapter, "query">,
+): Promise<{ skills: unknown; commands: Map<string, { name: string }> }> {
+	const items: unknown[] = [];
+	const seenCursors = new Set<string>();
+	let cursor: string | undefined;
+	for (let pageCount = 0; pageCount < MAX_SKILL_COMMAND_PAGES; pageCount++) {
+		const page = queryPage(await adapter.query("skill.list/state", {}, cursor));
+		if (!page) throw new AcpSdkAdapterError("protocol_error", "skill.list/state returned no page.");
+		if (!Array.isArray(page.items))
+			throw new AcpSdkAdapterError("protocol_error", "skill.list/state returned a malformed page.");
+		items.push(...page.items);
+		if (page.complete === true) {
+			const skills = { page: { items, complete: true } };
+			return { skills, commands: acpSkillCommandMap(skills) };
+		}
+		if (typeof page.continuationCursor !== "string" || page.continuationCursor.length === 0)
+			throw new AcpSdkAdapterError(
+				"protocol_error",
+				"skill.list/state page is incomplete without a continuation cursor.",
+			);
+		if (seenCursors.has(page.continuationCursor))
+			throw new AcpSdkAdapterError("protocol_error", "skill.list/state repeated a continuation cursor.");
+		seenCursors.add(page.continuationCursor);
+		cursor = page.continuationCursor;
+	}
+	throw new AcpSdkAdapterError("protocol_error", "skill.list/state exceeded the page budget.");
 }
 
 function hasCorrelation(correlation: PromptCorrelation): boolean {
@@ -1320,6 +1368,17 @@ function configValues(query: unknown): Map<string, string> {
 	return values;
 }
 
+/** Older reusable hosts omit this default-enabled setting; explicit false still disables it. */
+function isInlineSkillDiscoveryEnabled(configQuery: unknown): boolean {
+	const setting = configValues(configQuery).get("enableSkillCommands");
+	return setting === undefined || setting === "true";
+}
+
+/** Cheap pre-check so prompts without a `/skill:` token never pay for config or skill queries. */
+function hasInlineSkillTokenCandidate(text: string, multipleBlocks: boolean): boolean {
+	return (multipleBlocks || !text.startsWith("/")) && /(?:^|\s)\/skill:\S/i.test(text);
+}
+
 /**
  * Recover a session-scoped preset only when the host's current model carries
  * the synthetic profile namespace. A plain `modelPreset` value may be the
@@ -1347,6 +1406,14 @@ function modelPresetConfigOptions(query: unknown, current: string): { value: str
 	if (current === ACP_CUSTOM_MODEL_PRESET) options.set(ACP_CUSTOM_MODEL_PRESET, "Custom (current model)");
 	else if (!options.has(current)) options.set(current, current);
 	return [...options].map(([value, name]) => ({ value, name }));
+}
+
+function hasCatalogModelProfile(query: unknown, profileId: string): boolean {
+	for (const item of pageItems(query)) {
+		const profile = object(item);
+		if (profile && typeof profile.id === "string" && profile.id === profileId) return true;
+	}
+	return false;
 }
 
 function modelConfigOptions(
@@ -1599,12 +1666,22 @@ export function acpSessionStateFromConfig(
 	};
 }
 
-/** Recognize a canonical ACP skill command only when it is the complete, single text prompt. */
-export function acpSkillInvocation(blocks: PromptRequest["prompt"]): { name: string; args: string } | undefined {
-	if (blocks.length !== 1 || blocks[0]?.type !== "text") return undefined;
-	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(blocks[0].text.trim());
-	if (!match?.[1]) return undefined;
-	return { name: match[1], args: match[2]?.trim() ?? "" };
+/** Recognize a complete ACP skill command or a single known inline skill token. */
+export function acpSkillInvocation(
+	blocks: PromptRequest["prompt"],
+	inlineSkills?: ReadonlyMap<string, { name: string }>,
+): { name: string; args: string } | undefined {
+	if (!blocks.every(block => block.type === "text")) return undefined;
+	const rawText = blocks.map(block => block.text).join("\n");
+	const text = rawText.trim();
+	const match = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/.exec(text);
+	if (blocks.length === 1 && match?.[1]) return { name: match[1], args: match[2]?.trim() ?? "" };
+	if ((blocks.length === 1 && text.startsWith("/")) || !inlineSkills) return undefined;
+	const invocations = parseSkillInvocations(rawText, inlineSkills);
+	if (invocations.length !== 1) return undefined;
+	const invocation = invocations[0];
+	if (!invocation) return undefined;
+	return { name: invocation.skill.name, args: invocation.args };
 }
 
 /**
@@ -1778,7 +1855,15 @@ export function acpProviderRegistrations(
 	];
 }
 
-export function createAcpReverseConnection(connection: AgentSideConnection, sessionId: string): AcpReverseConnection {
+const ACP_PERMISSION_OPTION_KINDS: ReadonlySet<string> = new Set([
+	"allow_once",
+	"allow_always",
+	"reject_once",
+	"reject_always",
+]);
+const MAX_ACP_PERMISSION_COMMENT_CHARS = 4096;
+
+export function createAcpReverseConnection(connection: AcpClientPeer, sessionId: string): AcpReverseConnection {
 	const methods: Record<string, string> = {
 		request: "session/request_permission",
 		"permission.request": "session/request_permission",
@@ -1815,8 +1900,27 @@ export function createAcpReverseConnection(connection: AgentSideConnection, sess
 			if (name === "session/request_permission" && response) {
 				const decision = object(response.outcome) ?? response;
 				if (decision.outcome === "cancelled") return { outcome: "cancelled" };
-				if (decision.outcome === "selected" && typeof decision.optionId === "string")
-					return { outcome: "selected", optionId: decision.optionId };
+				if (decision.outcome === "selected" && typeof decision.optionId === "string") {
+					const decisionMeta = object(decision._meta);
+					const responseMeta = object(response._meta);
+					const rawComment =
+						typeof decision.comment === "string"
+							? decision.comment
+							: typeof decisionMeta?.comment === "string"
+								? decisionMeta.comment
+								: typeof responseMeta?.comment === "string"
+									? responseMeta.comment
+									: undefined;
+					const comment = rawComment?.slice(0, MAX_ACP_PERMISSION_COMMENT_CHARS);
+					return {
+						outcome: "selected",
+						optionId: decision.optionId,
+						...(typeof decision.kind === "string" && ACP_PERMISSION_OPTION_KINDS.has(decision.kind)
+							? { kind: decision.kind }
+							: {}),
+						...(comment === undefined ? {} : { comment }),
+					};
+				}
 			}
 			return result;
 		},
@@ -1842,14 +1946,20 @@ export async function applyAcpStartupOptions(
 	if (options?.thinkingLevel) await adapter.control("thinking.set", { level: options.thinkingLevel });
 }
 
+type SessionStateCatalog = {
+	mode: "preset" | "model";
+	modelCatalog: unknown;
+	activeProviders: ReadonlySet<string> | undefined;
+};
+
 /**
  * ACP is a pure SDK client. Session processes are created and resumed by the
  * broker, while all per-session operations use that session's authenticated SDK
  * endpoint. This class deliberately imports neither AgentSession nor any local
  * runtime host component.
  */
-export class AcpAgent implements Agent {
-	readonly #connection: AgentSideConnection;
+export class AcpAgent implements AcpAgentHandlers {
+	readonly #connection: AcpClientPeer;
 	readonly #agentDir: string;
 	readonly #router: SessionRouter;
 	readonly #pendingRouterAdapters = new Map<string, AcpSdkAdapter>();
@@ -1912,7 +2022,7 @@ export class AcpAgent implements Agent {
 	#disposePromise: Promise<void> | undefined;
 
 	constructor(
-		connection: AgentSideConnection,
+		connection: AcpClientPeer,
 		options?:
 			| {
 					agentDir?: string;
@@ -1930,6 +2040,9 @@ export class AcpAgent implements Agent {
 			// Receive turns the attached host runs for another owner (a terminal-typed
 			// turn) while still counting as demand for a broker-launched host.
 			turnStream: true,
+			// ACP maps streaming deltas from assistantMessageEvent + final message_end;
+			// omit cumulative message snapshots on intermediate message_update frames.
+			compactTurnStream: true,
 			attachFilter: sessionId =>
 				this.#sessions.has(sessionId) ||
 				this.#pendingRouterAdapters.has(sessionId) ||
@@ -2137,6 +2250,9 @@ export class AcpAgent implements Agent {
 	}
 
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+		// gjc announces no session cursors, and a fork at an unknown one must not copy the whole session.
+		if (params.cursorId != null)
+			throw new AcpSdkAdapterError("invalid_input", "ACP session cursors are not supported.");
 		const mcpServers = this.#mcpServers(params);
 		this.#assertAbsoluteCwd(params.cwd);
 		this.#assertNoAdditionalDirectories(params.additionalDirectories);
@@ -2365,52 +2481,70 @@ export class AcpAgent implements Agent {
 
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		if (typeof params.value !== "string")
-			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
+			throw new AcpSdkAdapterError("invalid_input", `Unsupported boolean ACP config option: ${params.configId}`);
+		let state: Pick<NewSessionResponse, "configOptions" | "modes"> | undefined;
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
 				await this.setSessionMode({ sessionId: params.sessionId, modeId: params.value });
 				break;
 			case MODEL_CONFIG_ID:
 				{
-					const config = await this.#adapter(params.sessionId).query("config.list/get");
+					const adapter = this.#adapter(params.sessionId);
+					const config = await adapter.query("config.list/get");
 					const activePreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
 					if (activePreset === undefined) {
-						await this.#adapter(params.sessionId).setModel(params.value);
+						await adapter.setModel(params.value);
 					} else if (params.value !== ACP_CUSTOM_MODEL_PRESET) {
-						await this.#adapter(params.sessionId).control("model.profile.set", { id: params.value });
+						// Custom profile IDs may contain `/`, so check the host profile catalog
+						// before routing a slash-bearing selector away from `model.profile.set`.
+						let routeToConcreteModel = false;
+						if (params.value.includes("/") && params.value !== activePreset) {
+							const profiles = await adapter.query("models.profiles.list");
+							routeToConcreteModel = !hasCatalogModelProfile(profiles, params.value);
+						}
+						if (routeToConcreteModel) {
+							await adapter.setModel(params.value);
+						} else {
+							await adapter.control("model.profile.set", { id: params.value });
+						}
 					}
 				}
 				break;
 			case THINKING_CONFIG_ID:
 				{
-					const before = await this.#sessionState(params.sessionId);
-					const thinkingOption = before.configOptions?.find(option => option.id === THINKING_CONFIG_ID);
+					const before = await this.#resolveSessionState(params.sessionId);
+					const thinkingOption = before.state.configOptions?.find(option => option.id === THINKING_CONFIG_ID);
 					if (
 						thinkingOption?.type !== "select" ||
 						!thinkingOption.options.some(option => "value" in option && option.value === params.value)
 					)
-						throw new Error(`Unsupported thinking level: ${params.value}`);
+						throw new AcpSdkAdapterError("invalid_input", `Unsupported thinking level: ${params.value}`);
 					await this.#adapter(params.sessionId).control("thinking.set", { level: params.value });
-					const after = await this.#sessionState(params.sessionId);
-					const currentValue = after.configOptions?.find(option => option.id === THINKING_CONFIG_ID)?.currentValue;
+					const after = await this.#resolveSessionState(params.sessionId, false, before.catalog);
+					const currentValue = after.state.configOptions?.find(
+						option => option.id === THINKING_CONFIG_ID,
+					)?.currentValue;
 					if (currentValue !== params.value)
-						throw new Error(
+						throw new AcpSdkAdapterError(
+							"unavailable",
 							`Thinking level was not applied: requested ${params.value}, current ${currentValue ?? "unknown"}`,
 						);
+					state = after.state;
 				}
 				break;
 			default: {
 				const operation = ACP_CONFIG_CONTROL_OPERATIONS[params.configId];
-				if (!operation) throw new Error(`Unknown ACP config option: ${params.configId}`);
+				if (!operation)
+					throw new AcpSdkAdapterError("invalid_input", `Unknown ACP config option: ${params.configId}`);
 				await this.#adapter(params.sessionId).control(operation, { mode: params.value });
 			}
 		}
-		const state = await this.#sessionState(params.sessionId);
+		const finalState = state ?? (await this.#sessionState(params.sessionId));
 		await this.#publishSessionUpdate(params.sessionId, {
 			sessionId: params.sessionId,
-			update: { sessionUpdate: "config_option_update", configOptions: state.configOptions ?? [] },
+			update: { sessionUpdate: "config_option_update", configOptions: finalState.configOptions ?? [] },
 		});
-		return { configOptions: state.configOptions ?? [] };
+		return { configOptions: finalState.configOptions ?? [] };
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
@@ -2600,12 +2734,21 @@ export class AcpAgent implements Agent {
 	): Promise<PromptResponse> {
 		const record = this.#sessions.get(params.sessionId);
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+		const text = params.prompt.every(block => block.type === "text")
+			? params.prompt.map(block => block.text).join("\n")
+			: undefined;
+		// The host's enableSkillCommands setting is read under admission ownership below (review P2).
+		const needsInlineSkillDiscovery =
+			text !== undefined && hasInlineSkillTokenCandidate(text, params.prompt.length > 1);
+		const discoveryAdapter = record.adapter;
+		let inlineSkillCommands: Map<string, { name: string }> | undefined;
 		let admissionReservation: PromptAdmissionReservation | undefined;
 		if (record.pendingPromptAdmission)
 			throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
 		const activePrompt = record.activePrompt;
 		if (activePrompt) {
 			const cancellationPending =
+				activePrompt.awaitedJobsWaiting === true ||
 				record.cancelRequested ||
 				activePrompt.cancelAttempt !== undefined ||
 				activePrompt.cancelAcknowledged === true;
@@ -2614,20 +2757,74 @@ export class AcpAgent implements Agent {
 			const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
 			admissionReservation = { wake, woken };
 			record.pendingPromptAdmission = admissionReservation;
+		} else if (needsInlineSkillDiscovery) {
+			// The first turn while the authorized retry is still pending must not be stolen by
+			// a competing prompt's discovery (review P1, issue #5574).
+			if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
+				throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
+			const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
+			admissionReservation = { localCommand: true, wake, woken };
+			record.pendingPromptAdmission = admissionReservation;
 		}
 		try {
 			if (admissionReservation) {
-				const settled = await this.#waitForPromptSettlement(activePrompt as PromptWaiter, admissionReservation);
-				const settlement = admissionReservation.settlement;
-				if (settlement?.kind === "rejected") throw settlement.error;
-				if (settlement?.kind === "cancelled" || admissionReservation.cancelled) return { stopReason: "cancelled" };
-				if (!settled) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
-				await this.#drainPromptPublicationTails(params.sessionId);
-				if (admissionReservation.settlement?.kind === "rejected") throw admissionReservation.settlement.error;
-				if (admissionReservation.settlement?.kind === "cancelled" || admissionReservation.cancelled)
-					return { stopReason: "cancelled" };
+				if (activePrompt) {
+					if (activePrompt.awaitedJobsWaiting) {
+						await this.#cancel({ sessionId: params.sessionId, _meta: { gjc: { abortScope: "turn" } } }, true);
+					}
+					const settled = await this.#waitForPromptSettlement(activePrompt, admissionReservation);
+					const settlement = admissionReservation.settlement;
+					if (settlement?.kind === "rejected") throw settlement.error;
+					if (settlement?.kind === "cancelled" || admissionReservation.cancelled)
+						return { stopReason: "cancelled" };
+					if (!settled) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
+					await this.#drainPromptPublicationTails(params.sessionId);
+					if (admissionReservation.settlement?.kind === "rejected") throw admissionReservation.settlement.error;
+					if (admissionReservation.settlement?.kind === "cancelled" || admissionReservation.cancelled)
+						return { stopReason: "cancelled" };
+				}
 			}
-			return await this.#submitPromptCore(params, echoUserMessage, retryReservation, admissionReservation);
+			if (needsInlineSkillDiscovery) {
+				const discoveryReservation = admissionReservation;
+				if (!discoveryReservation) throw new Error("Inline skill discovery requires prompt admission ownership.");
+				// Discovery runs before a host turn exists, even when this prompt first waited
+				// for a cancelled predecessor to settle.
+				discoveryReservation.localCommand = true;
+				// Config is optional for skill-capable hosts; only an explicit false disables discovery.
+				const discovery = discoveryAdapter
+					.query("config.list/get")
+					.catch(() => undefined)
+					.then(config =>
+						isInlineSkillDiscoveryEnabled(config)
+							? this.#discoverInlineSkillCommands(record, discoveryAdapter)
+							: undefined,
+					);
+				void discovery.catch(() => undefined);
+				const result = await Promise.race([
+					discovery.then(
+						value => ({ value }),
+						() => ({ unavailable: true as const }),
+					),
+					discoveryReservation.woken.then(() => ({ cancelled: true as const })),
+				]);
+				const settlement = discoveryReservation.settlement;
+				if (settlement?.kind === "rejected") throw settlement.error;
+				if (settlement?.kind === "cancelled" || discoveryReservation.cancelled || "cancelled" in result)
+					return { stopReason: "cancelled" };
+				if ("value" in result) inlineSkillCommands = result.value?.commands;
+				if (this.#sessions.get(params.sessionId) !== record || record.adapter !== discoveryAdapter)
+					throw new AcpSdkAdapterError(
+						"conflict",
+						"ACP session attachment changed during inline skill discovery; retry the prompt.",
+					);
+			}
+			return await this.#submitPromptCore(
+				params,
+				echoUserMessage,
+				retryReservation,
+				admissionReservation,
+				inlineSkillCommands,
+			);
 		} finally {
 			if (record.pendingPromptAdmission === admissionReservation) record.pendingPromptAdmission = undefined;
 		}
@@ -2689,6 +2886,7 @@ export class AcpAgent implements Agent {
 		echoUserMessage: boolean,
 		retryReservation?: FirstPromptRetryReservation,
 		admissionReservation?: PromptAdmissionReservation,
+		inlineSkillCommands?: Map<string, { name: string }>,
 	): Promise<PromptResponse> {
 		const admissionSettlement = admissionReservation?.settlement;
 		if (admissionSettlement?.kind === "rejected") throw admissionSettlement.error;
@@ -2699,15 +2897,41 @@ export class AcpAgent implements Agent {
 		// A first-turn retry holds the session across its backoff gap. Any prompt that is not the
 		// retry owner is rejected here, before any state mutation or dispatch, so it cannot steal
 		// the first turn while the authorized retry is still pending (review P1, issue #5574).
-		if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
-			throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
-		if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
-		if (record.uncertainAbortOwner)
-			throw new AcpSdkAdapterError(
-				"conflict",
-				"ACP session is still awaiting the uncertainly aborted turn's terminal.",
-			);
-		if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+		const rejectIfSessionOwned = (): void => {
+			if (record.pendingFirstPromptRetry && record.pendingFirstPromptRetry !== retryReservation)
+				throw new AcpSdkAdapterError("conflict", "ACP session is retrying its first prompt.");
+			if (record.activePrompt) throw new AcpSdkAdapterError("conflict", "ACP session already has an active prompt.");
+			if (record.uncertainAbortOwner)
+				throw new AcpSdkAdapterError(
+					"conflict",
+					"ACP session is still awaiting the uncertainly aborted turn's terminal.",
+				);
+		};
+		rejectIfSessionOwned();
+		if (record.authFailure) {
+			// The recheck awaits the host, so this prompt owns admission for its whole duration: a
+			// concurrent prompt, `/progress` or teardown meets the ordinary reservation instead of a
+			// window. A reservation the caller already holds covers it.
+			let recheckReservation = admissionReservation;
+			if (!recheckReservation) {
+				const { promise: woken, resolve: wake } = Promise.withResolvers<void>();
+				recheckReservation = { wake, woken };
+				record.pendingPromptAdmission = recheckReservation;
+			}
+			try {
+				await this.#revalidateAuthFailure(record);
+				// A close during the recheck removed this record while its adapter can stay live.
+				if (this.#sessions.get(params.sessionId) !== record)
+					throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${params.sessionId}`);
+				const settlement = recheckReservation.settlement;
+				if (settlement?.kind === "rejected") throw settlement.error;
+				if (settlement?.kind === "cancelled" || recheckReservation.cancelled) return { stopReason: "cancelled" };
+				if (record.authFailure) throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
+			} finally {
+				if (recheckReservation !== admissionReservation && record.pendingPromptAdmission === recheckReservation)
+					record.pendingPromptAdmission = undefined;
+			}
+		}
 		if (this.#retiredPromptAcknowledgements.has(params.sessionId))
 			throw new AcpSdkAdapterError(
 				"conflict",
@@ -2724,7 +2948,7 @@ export class AcpAgent implements Agent {
 			);
 
 		const payload = acpPromptPayload(params.prompt);
-		const skillInvocation = acpSkillInvocation(params.prompt);
+		const skillInvocation = acpSkillInvocation(params.prompt, inlineSkillCommands);
 		const clientRef = randomUUID();
 		if (!skillInvocation) {
 			const promptError = validateRequiredPromptText("turn.prompt", {
@@ -2762,7 +2986,7 @@ export class AcpAgent implements Agent {
 				JSON.stringify({
 					type: "control_request",
 					operation: skillInvocation ? "skill.invoke" : "turn.prompt",
-					input: { ...input, clientRef },
+					input: { ...input, clientRef, holdAwaitedJobs: true },
 					// AcpSdkAdapter.control passes `confirm: false` to SdkClient, which serializes
 					// the field even though it is not part of the skill input payload.
 					...(skillInvocation ? { confirm: false } : {}),
@@ -2951,7 +3175,11 @@ export class AcpAgent implements Agent {
 				if (waiter.settled || record.activePrompt !== waiter) return await response;
 				const submit = async (): Promise<unknown> =>
 					skillInvocation
-						? await promptAdapter.control("skill.invoke", { ...skillInvocation, clientRef })
+						? await promptAdapter.control("skill.invoke", {
+								...skillInvocation,
+								clientRef,
+								holdAwaitedJobs: true,
+							})
 						: stagedImages
 							? await stagedImages.submit(
 									promptAdapter,
@@ -3282,6 +3510,10 @@ export class AcpAgent implements Agent {
 	}
 
 	async cancel(params: CancelNotification): Promise<void> {
+		return await this.#cancel(params);
+	}
+
+	async #cancel(params: CancelNotification, preserveSuccessorAdmission = false): Promise<void> {
 		const record = this.#sessions.get(params.sessionId);
 		// A session re-attaching in place is still there: cancel whatever prompt it carries once it settles.
 		const reattaching = record ? undefined : this.#reattachingSessions.get(params.sessionId);
@@ -3294,7 +3526,7 @@ export class AcpAgent implements Agent {
 		// mid-cancel (e.g. preflight `busy`) can still settle as `cancelled`.
 		record.cancelRequested = true;
 		const localCommand = !record.activePrompt && record.pendingPromptAdmission?.localCommand === true;
-		this.#settlePendingPromptAdmission(record, { kind: "cancelled" });
+		if (!preserveSuccessorAdmission) this.#settlePendingPromptAdmission(record, { kind: "cancelled" });
 		// C04 terminal abort: an external client cancel stops the current turn
 		// (`scope:"turn"`, the default, matching the SDK `turn.abort` default and
 		// other ACP clients' cancel behavior). A client that also wants exact owned
@@ -3564,22 +3796,20 @@ export class AcpAgent implements Agent {
 		// An unrecognized extension method is a protocol failure, not an application
 		// result: it must reach the client as JSON-RPC -32601 rather than a resolved
 		// payload. Recognized `_gjc/*` methods keep their `{ok:false}` result contract.
-		if (
-			method !== "session/set_model" &&
-			method !== "_gjc/sdk/global" &&
-			method !== "_gjc/sdk/control" &&
-			method !== "_gjc/sdk/query"
-		)
-			throw RequestError.methodNotFound(method);
+		if (!ACP_EXTENSION_METHODS.includes(method)) throw RequestError.methodNotFound(method);
+		// Standard ACP request: failures must reject so the connection boundary maps
+		// them to JSON-RPC errors rather than resolving to the `_gjc/sdk/*` `{ ok: false }` envelope.
+		if (method === "session/set_model") {
+			const input = object(params);
+			if (!input) throw new AcpSdkAdapterError("invalid_input", "params must be an object.");
+			const sessionId = typeof input.sessionId === "string" ? input.sessionId : undefined;
+			const modelId = typeof input.modelId === "string" ? input.modelId : undefined;
+			if (!sessionId) throw new AcpSdkAdapterError("invalid_input", "sessionId is required.");
+			if (!modelId) throw new AcpSdkAdapterError("invalid_input", "modelId is required.");
+			await this.setSessionConfigOption({ sessionId, configId: MODEL_CONFIG_ID, value: modelId });
+			return {};
+		}
 		try {
-			if (method === "session/set_model") {
-				const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-				const modelId = typeof params.modelId === "string" ? params.modelId : undefined;
-				if (!sessionId) throw new AcpSdkAdapterError("invalid_input", "sessionId is required.");
-				if (!modelId) throw new AcpSdkAdapterError("invalid_input", "modelId is required.");
-				await this.setSessionConfigOption({ sessionId, configId: MODEL_CONFIG_ID, value: modelId });
-				return {};
-			}
 			if (method === "_gjc/sdk/global") {
 				const result = await (await this.#brokerAdapter()).handle(method, params);
 				return object(result) ?? {};
@@ -3681,7 +3911,6 @@ export class AcpAgent implements Agent {
 		return true;
 	}
 
-	async extNotification(_method: string, _params: JsonObject): Promise<void> {}
 	get signal(): AbortSignal {
 		return this.#connection.signal;
 	}
@@ -4722,7 +4951,14 @@ export class AcpAgent implements Agent {
 		try {
 			await this.#attachExisting(id, cwd, mcpServers);
 			const current = this.#sessions.get(id);
-			if (current) void this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
+			if (current) {
+				void this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
+				void this.#publishAvailableCommands(id, current.adapter).catch(error =>
+					logger.warn(`ACP session ${id} could not republish commands after transport recovery`, {
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			}
 		} catch (attachError) {
 			logger.warn(`ACP session ${id} auto-reattach after transport loss failed: ${String(attachError)}`);
 			// A close, delete or disposal that started meanwhile now owns the session: it is not a
@@ -5206,6 +5442,7 @@ export class AcpAgent implements Agent {
 	#armPromptWatchdog(id: string, record: SessionRecord, waiter: PromptWaiter): void {
 		if (waiter.settled || record.statusRecovery === waiter) return;
 		waiter.cancelWatchdog?.();
+		if (waiter.awaitedJobsWaiting && !this.#promptTransportGone(id, record)) return;
 		// No frame can still arrive once the transport is known to be gone, so waiting out
 		// the full bound would only add dead time to an outcome that is already decided.
 		const delayMs = this.#promptTransportGone(id, record) ? 0 : waiter.activity.inactivityBoundMs;
@@ -5243,6 +5480,8 @@ export class AcpAgent implements Agent {
 
 	#observePromptActivity(waiter: PromptWaiter, frame: JsonObject): void {
 		const event = receivedSdkEvent(frame)?.event;
+		if (event?.type === "notice" && event.source === "awaited-jobs-wait") waiter.awaitedJobsWaiting = true;
+		if (event?.type === "notice" && event.source === "awaited-jobs-resume") waiter.awaitedJobsWaiting = false;
 		waiter.lastFrameAt = this.#promptWatchdogClock.now();
 		waiter.lastFrameType =
 			typeof event?.type === "string" ? event.type : typeof frame.type === "string" ? frame.type : "unknown";
@@ -6320,22 +6559,91 @@ export class AcpAgent implements Agent {
 		// Budget exhausted: proceed without model. The model option may be missing from the response.
 	}
 
+	/**
+	 * The host reports `available: false` only when the active preset has no usable provider
+	 * credentials; a field the host could not determine is omitted and never rejects.
+	 */
+	#presetAuthFailure(
+		config: unknown,
+		modelCatalog: unknown,
+		modelPreset: string | undefined,
+	): { preset: string; message: string } | undefined {
+		if (modelPreset === undefined) return undefined;
+		const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
+		const activeProfile = pageItems(modelCatalog)
+			.map(item => object(item))
+			.find(item => item?.id === activePreset);
+		if (!activePreset || activeProfile?.available !== false) return undefined;
+		return {
+			preset: activePreset,
+			message:
+				`Model preset "${activePreset}" has no usable provider credentials. ` +
+				"Authenticate the required provider in Gajae Code or select an available preset before prompting.",
+		};
+	}
+
+	/**
+	 * Asks the host again before a prompt is refused for credentials: the failure recorded at
+	 * load time can be stale once credentials appear, and the host runs the turn regardless.
+	 * An unanswered query keeps the recorded failure.
+	 */
+	async #revalidateAuthFailure(record: SessionRecord): Promise<void> {
+		const revision = record.authRevision ?? 0;
+		try {
+			const config = await record.adapter.query("config.list/get");
+			const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
+			if (modelPreset === undefined) {
+				if ((record.authRevision ?? 0) === revision) record.authFailure = undefined;
+				return;
+			}
+			const profiles = await record.adapter.query("models.profiles.list");
+			// A session-state refresh during the queries (a profile switch) already wrote the
+			// answer for the profile that is active now; this answer describes an older one.
+			if ((record.authRevision ?? 0) !== revision) return;
+			record.authFailure = this.#presetAuthFailure(config, profiles, modelPreset)?.message;
+		} catch {
+			// Keep the failure recorded at load time.
+		}
+	}
+
 	async #sessionState(
 		id: string,
 		rejectUnavailableStartupPreset = false,
 	): Promise<Pick<NewSessionResponse, "configOptions" | "modes">> {
+		const { state } = await this.#resolveSessionState(id, rejectUnavailableStartupPreset);
+		return state;
+	}
+
+	async #resolveSessionState(
+		id: string,
+		rejectUnavailableStartupPreset = false,
+		preloadedCatalog?: SessionStateCatalog,
+	): Promise<{
+		state: Pick<NewSessionResponse, "configOptions" | "modes">;
+		catalog: SessionStateCatalog;
+	}> {
 		const record = this.#sessions.get(id);
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${id}`);
 		const config = await record.adapter.query("config.list/get");
 		const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
-		const sessionCatalog = await (modelPreset === undefined
-			? collectModelCatalogAndActiveProviders(record.adapter)
-			: record.adapter
-					.query("models.profiles.list")
-					.then((profiles): { modelCatalog: unknown; activeProviders: undefined } => ({
-						modelCatalog: profiles,
-						activeProviders: undefined,
-					})));
+		const mode: "preset" | "model" = modelPreset === undefined ? "model" : "preset";
+		let sessionCatalog: SessionStateCatalog;
+		if (preloadedCatalog && preloadedCatalog.mode === mode) {
+			sessionCatalog = preloadedCatalog;
+		} else if (modelPreset === undefined) {
+			const catalog = await collectModelCatalogAndActiveProviders(record.adapter);
+			sessionCatalog = {
+				mode: "model",
+				...catalog,
+			};
+		} else {
+			const profiles = await record.adapter.query("models.profiles.list");
+			sessionCatalog = {
+				mode: "preset",
+				modelCatalog: profiles,
+				activeProviders: undefined,
+			};
+		}
 		// Only an older session host that rejects `providers.list/active` with
 		// `operation_not_session_owned` falls back to the full catalog;
 		// operational failures fail closed so the active-provider contract is not
@@ -6343,26 +6651,48 @@ export class AcpAgent implements Agent {
 		const modelCatalog = sessionCatalog.modelCatalog;
 		const activeProviders = sessionCatalog.activeProviders;
 		record.authFailure = undefined;
-		if (modelPreset !== undefined) {
-			const activePreset = configValues(config).get(MODEL_PRESET_CONFIG_KEY);
-			const activeProfile = pageItems(modelCatalog)
-				.map(item => object(item))
-				.find(item => item?.id === activePreset);
-			if (activePreset && activeProfile?.available === false) {
-				record.authFailure =
-					`Model preset "${activePreset}" has no usable provider credentials. ` +
-					"Authenticate the required provider in Gajae Code or select an available preset before prompting.";
-				if (rejectUnavailableStartupPreset && activePreset === modelPreset)
-					throw new AcpSdkAdapterError("authentication_failed", record.authFailure);
-			}
+		record.authRevision = (record.authRevision ?? 0) + 1;
+		const failure = this.#presetAuthFailure(config, modelCatalog, modelPreset);
+		if (failure) {
+			record.authFailure = failure.message;
+			if (rejectUnavailableStartupPreset && failure.preset === modelPreset)
+				throw new AcpSdkAdapterError("authentication_failed", failure.message);
 		}
-		return acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders);
+		return {
+			state: acpSessionStateFromConfig(config, modelCatalog, modelPreset, activeProviders),
+			catalog: sessionCatalog,
+		};
+	}
+
+	#discoverInlineSkillCommands(
+		record: SessionRecord,
+		adapter: AcpSdkAdapter,
+	): Promise<{
+		skills: unknown;
+		commands: Map<string, { name: string }>;
+	}> {
+		if (record.inlineSkillDiscovery) return record.inlineSkillDiscovery;
+		const discovery = collectInlineSkillCatalog(adapter);
+		record.inlineSkillDiscovery = discovery;
+		void discovery.then(
+			() => {
+				if (record.inlineSkillDiscovery === discovery) record.inlineSkillDiscovery = undefined;
+			},
+			() => {
+				if (record.inlineSkillDiscovery === discovery) record.inlineSkillDiscovery = undefined;
+			},
+		);
+		return discovery;
 	}
 
 	async #publishAvailableCommands(id: string, adapter: AcpSdkAdapter): Promise<void> {
 		let skills: unknown;
+		const record = this.#sessions.get(id);
 		try {
-			skills = await adapter.query("skill.list/state");
+			skills =
+				record?.adapter === adapter
+					? (await this.#discoverInlineSkillCommands(record, adapter)).skills
+					: (await collectInlineSkillCatalog(adapter)).skills;
 		} catch {
 			// Builtins remain useful when an older SDK host cannot expose skill state.
 		}
@@ -6681,7 +7011,7 @@ export class AcpAgent implements Agent {
 							typeof block.id === "string" &&
 							typeof block.name === "string"
 						) {
-							const args = block.arguments ?? {};
+							const { args } = normalizeReplayToolArguments(block.arguments);
 							replayTools.set(block.id, { name: block.name, args });
 							await this.#publishSessionUpdate(
 								id,

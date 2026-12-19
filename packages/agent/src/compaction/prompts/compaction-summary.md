@@ -8,6 +8,7 @@ You MUST use this format (sections can be omitted if not applicable):
 [User goals; list multiple if session covers different tasks.]
 
 ## Constraints & Preferences
+- User language: [Language of the user's own messages, or the one they asked to be answered in, e.g. "Korean". Ignore system reminders and other injected text. NEVER omit this line.]
 - [Constraints or requirements mentioned]
 
 ## Progress

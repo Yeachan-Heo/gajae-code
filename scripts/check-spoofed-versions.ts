@@ -71,12 +71,7 @@ const checks: VersionCheck[] = [
 		sourcePattern: /CLAUDE_CODE_BASELINE_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
 		fetchLatest: () => fetchLatestClaudeCodeVersion(fetch, USER_AGENT),
 	},
-	{
-		name: "Gemini CLI",
-		file: "packages/ai/src/providers/google-gemini-headers.ts",
-		sourcePattern: /DEFAULT_GEMINI_CLI_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
-		fetchLatest: () => fetchLatestGitHubRelease("google-gemini/gemini-cli"),
-	},
+
 ];
 
 async function run() {

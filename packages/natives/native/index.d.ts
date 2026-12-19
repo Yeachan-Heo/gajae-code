@@ -51,7 +51,6 @@ export declare class ComputerController {
   keypress(expectedEpoch: number | undefined | null, keys: Array<string>): void
   wait(expectedEpoch: number | undefined | null, ms: number): void
 }
-
 /**
  * Incrementally ingests old/new text and computes an exact line diff on a
  * worker thread once both sides finish.
@@ -207,7 +206,7 @@ export declare class NotificationServer {
    * `state_root` (when given) is where the endpoint discovery file is written
    * (e.g. `<repo>/.gjc/state`). `resolver_available` defaults to `true`.
    */
-  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null)
+  constructor(sessionId: string, token: string, stateRoot?: string | undefined | null, resolverAvailable?: boolean | undefined | null, idleReleaseV1?: boolean | undefined | null)
   /** Register the reply callback. Must be called before [`Self::start`]. */
   onReply(callback: (err: null | Error, reply: ReplyEvent) => void): void
   /**
@@ -683,6 +682,12 @@ export declare function __gjcInstallTokioRuntime(): void
 export declare function __piNativesPublishOutcomeV1(): void
 
 /**
+ * Distinguishes mark-before-remove pruning from the same-signature one-pass
+ * API.
+ */
+export declare function __piNativesTwoPassPruneV1(): void
+
+/**
  * Version sentinel — exists solely so the JS loader can prove at load time
  * that the `.node` file on disk is from the same package release as the
  * `index.js` ESM wrapper invoking it.
@@ -700,7 +705,7 @@ export declare function __piNativesPublishOutcomeV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_22_2(): void
+export declare function __piNativesV0_23_0(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1103,7 +1108,7 @@ export interface DiffChange {
  * `diffArrays` semantics (exact code-unit equality, empty lines preserved),
  * returning only run lengths.
  *
- * Callers that map line numbers — like hashline recovery — need the counts,
+ * Callers that map line numbers need the counts,
  * not another copy of the text.
  */
 export declare function diffLineRuns(oldText: string, newText: string): Array<DiffRun>
@@ -1467,8 +1472,9 @@ export interface FileLockPruneResult {
   /**
    * Present only for `in_use` (why it may be in use: `open_elsewhere`,
    * `nested_pid_namespace`, `non_local_filesystem`, `file_server_running`,
-   * `process_list_unreadable`, `process_unreadable`, `descriptor_unreadable`
-   * or `gjc_unreadable`), `unavailable`, `timed_out` and `failed`.
+   * `proc_hides_processes`, `process_list_unreadable`, `process_unreadable`,
+   * `descriptor_unreadable` or `gjc_unreadable`), `unavailable`, `timed_out`
+   * and `failed`.
    */
   code?: string
   message?: string
@@ -1521,6 +1527,32 @@ export declare enum FileType {
   /** Symbolic link. */
   Symlink = 3
 }
+
+/**
+ * Take an exclusive POSIX `flock` on an already-open descriptor.
+ *
+ * Waits at most `timeout_ms` for another holder. This is the inode-level fence
+ * shared by plain transcript appends and [`exact_replace_path`]'s destination
+ * lock, independent of any per-home lock namespace. Returns `""` on success,
+ * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
+ * `"unsupported"` on platforms with no advisory flock.
+ */
+export declare function flockExclusiveFd(fd: number, timeoutMs: number): string
+
+/**
+ * Release the exclusive `flock` taken by [`flock_exclusive_fd`]. Returns `""`
+ * on success or `"io_error"` if the kernel rejected the unlock.
+ */
+export declare function flockUnlockFd(fd: number): string
+
+/**
+ * Flush a directory entry change (creation, rename, or unlink) to durable
+ * storage.
+ *
+ * On Windows this calls `FlushFileBuffers` on a directory handle,
+ * which Node's `FileHandle.sync` cannot provide for directories.
+ */
+export declare function flushDirectoryEntryPath(path: string): NativeExactUnlinkResult
 
 /** Fuzzy file path search for autocomplete. */
 export declare function fuzzyFind(options: FuzzyFindOptions): Promise<FuzzyFindResult>
@@ -1756,8 +1788,6 @@ export interface GrepResult {
   limitReached?: boolean
 }
 
-export declare function h06FormatHashLines(text: string, startLine?: number | undefined | null): string
-
 /**
  * Quick check if content matches a pattern.
  *
@@ -1771,6 +1801,20 @@ export declare function h06FormatHashLines(text: string, startLine?: number | un
  * True if any match exists; false on no match.
  */
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
+
+/** One environment entry passed to [`spawn_hidden_process`]. */
+export interface HiddenProcessEnvEntry {
+  key: string
+  value: string
+}
+
+/** Exit outcome reported when a hidden-console child ends. */
+export interface HiddenProcessExit {
+  /** Exit code, or `null` when the process ended on a POSIX signal. */
+  code?: number
+  /** POSIX signal name, if any. Always `null` on Windows. */
+  signal?: string
+}
 
 /**
  * Highlight code and return ANSI-colored lines.
@@ -2034,6 +2078,9 @@ export declare enum KeyEventType {
   /** Key release event. */
   Release = 3
 }
+
+/** Terminates a process started by [`spawn_hidden_process`]. */
+export declare function killHiddenProcess(pid: number): boolean
 
 /** Observable counters for the internal known-good N-API frame lane. */
 export interface KnownGoodFrameStats {
@@ -2391,6 +2438,8 @@ export interface NativeExactFileIdentity {
    * surplus alias while preserving the live transcript link.
    */
   requireHardLink?: boolean
+  /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
+  reclaimLock?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
@@ -2835,9 +2884,10 @@ export interface ProcessWaitOptions {
  * - while this host runs a file server that could serve its files to another
  *   host (`file_server_running`): a process named `nfsd`, `smbd`, `ksmbd` (or
  *   a `ksmbd:` thread), `afpd`, `ganesha.nfsd` or `AppleFileServer`, or the
- *   in-kernel NFS server reporting threads. A process list that cannot be
- *   read, or a `/proc` mounted to hide processes (`hidepid=` other than
- *   `0`/`off`, or `subset=pid`), answers `process_list_unreadable`.
+ *   in-kernel NFS server reporting threads. A process list that cannot be read
+ *   answers `process_list_unreadable`; a `/proc` mounted to hide processes
+ *   (`hidepid=` other than `0`/`off`, or `subset=pid`) answers
+ *   `proc_hides_processes`.
  *
  * `timeoutMs` bounds the caller's wait (default 2000, clamped to 1-60000).
  */
@@ -3261,6 +3311,17 @@ export declare function snapshotDirectoryTree(path: string): NativeDirectoryTree
  * Enumeration stops at the first non-dot child; no child is opened or read.
  */
 export declare function snapshotEmptyDirectory(path: string): NativeDirectoryTreeResult
+
+/**
+ * Spawns `exe` with a hidden console (Windows) and no Bun job ownership.
+ *
+ * `env`, when present, replaces the inherited environment. Standard input,
+ * output and error are connected to the null device. The returned pid is the
+ * spawned process itself; `on_exit` receives its exit status once it
+ * terminates. The console is a real hidden console inherited by console
+ * descendants, not a windowless `CREATE_NO_WINDOW` console.
+ */
+export declare function spawnHiddenProcess(exe: string, args: Array<string>, cwd: string | undefined | null, env: Array<HiddenProcessEnvEntry> | undefined | null, onExit: ((error: Error | null, exit: HiddenProcessExit) => void)): number
 
 /**
  * Unified-diff hunks with jsdiff

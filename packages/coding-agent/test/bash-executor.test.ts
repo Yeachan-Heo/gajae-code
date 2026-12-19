@@ -23,6 +23,7 @@ import {
 	parseOwnershipRecord,
 	retainOwnedProcess,
 } from "@gajae-code/coding-agent/exec/bash-shell-guardian";
+import { selectReleasedPids } from "@gajae-code/coding-agent/exec/bash-shell-release";
 import {
 	createUtf8LineDecoder,
 	parseAuthenticatedWorkerResponse,
@@ -34,7 +35,13 @@ import type { Shell } from "@gajae-code/natives";
 import * as piNatives from "@gajae-code/natives";
 import { $ } from "bun";
 import { safeRmSync } from "../../../scripts/safe-cleanup";
+import { parseLinuxProcState } from "../src/gjc-runtime/linux-proc";
+import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { ensureBroker } from "../src/sdk/broker/ensure";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import { resolveSdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
+import { SessionIndex } from "../src/sdk/broker/session-index";
+import { SdkClient } from "../src/sdk/client";
 
 const BACKGROUND_COMPLETION_RACE_MS = 750;
 // Direct executor callers retain the shared 20 KiB head alongside the 50 KiB tail.
@@ -159,6 +166,35 @@ describe("executeBash", () => {
 		const result = extendOwnedDarwinAncestry(known, candidates);
 		expect(result).toEqual([42, 43]);
 		expect(known).toEqual(new Set([100n, 500n, 600n]));
+	});
+
+	it("spares only members of a session a live released process is still in", () => {
+		const SHELL_SESSION = 100;
+		// pid -> [session, incarnation]; a missing pid is gone.
+		const live = new Map<number, [number, string]>([
+			[700, [700, "daemon"]], // released, leads its own session
+			[701, [700, "worker"]], // started later in that session
+			[702, [SHELL_SESSION, "job"]], // released, but still in the shell's session
+			[800, [800, "reused"]], // a later run reused a released pid for a new session
+			[801, [800, "leak"]],
+			[901, [900, "orphan"]], // its session's released leader has exited
+		]);
+		const probe = {
+			sessionIdOf: (pid: number) => live.get(pid)?.[0] ?? -1,
+			incarnationOf: (pid: number) => live.get(pid)?.[1],
+		};
+		const candidates = [...live].map(([pid, [, incarnation]]) => ({ pid, incarnation }));
+		const released = [
+			{ pid: 700, incarnation: "daemon" },
+			{ pid: 702, incarnation: "job" },
+			{ pid: 800, incarnation: "original" },
+			{ pid: 900, incarnation: "leader" },
+		];
+		expect(selectReleasedPids(candidates, released, SHELL_SESSION, probe)).toEqual(new Set([700, 701]));
+		// A candidate whose pid now names another incarnation is not spared.
+		expect(selectReleasedPids([{ pid: 701, incarnation: "previous" }], released, SHELL_SESSION, probe)).toEqual(
+			new Set(),
+		);
 	});
 	let tempDir: string;
 
@@ -1214,96 +1250,177 @@ describe("executeBash", () => {
 		}
 	});
 
-	it("spares the published SDK broker and its session hosts but reaps other detached descendants (#7998)", async () => {
+	// A normally completed run releases every session it detached into, so the broker
+	// identity rule only decides anything for a run that is cancelled (#7998's
+	// cancelled watcher job). Sparing requires the genuine broker launch, so this starts
+	// a real broker through ensureBroker inside the guarded command.
+	it("spares the published SDK broker and its session hosts but reaps other detached descendants of a cancelled run (#7998)", async () => {
 		if (process.platform !== "darwin") return;
 		const agentDir = path.join(tempDir, "agent");
-		const brokerFile = path.join(tempDir, "broker.pid");
-		const hostFile = path.join(tempDir, "host.pid");
 		const strayFile = path.join(tempDir, "stray.pid");
-		const discoveryFile = path.join(agentDir, "sdk", "broker.json");
-		fs.mkdirSync(path.dirname(discoveryFile), { recursive: true });
-		// Detaches like the real broker launch (fork, setsid, reparent to launchd) and
-		// forks a long-lived child standing in for a session host.
-		const daemon = (pidFile: string, childFile?: string) =>
-			`import os,time\nif os.fork(): os._exit(0)\nos.setsid()\nos.closerange(3, 256)\n` +
-			(childFile
-				? `if os.fork() == 0:\n  open(${JSON.stringify(childFile)}, "w").write(str(os.getpid())); time.sleep(60); os._exit(0)\n`
-				: "") +
-			`open(${JSON.stringify(pidFile)}, "w").write(str(os.getpid()))\ntime.sleep(60)\n`;
-		const brokerArgs = `sdk broker-internal --agent-dir ${$.escape(agentDir)}`;
+		const readyFile = path.join(tempDir, "ready");
+		const ensurePath = path.join(import.meta.dir, "../src/sdk/broker/ensure.ts");
+		const starter = `import { ensureBroker } from ${JSON.stringify(ensurePath)}; await ensureBroker({ agentDir: ${JSON.stringify(agentDir)} });`;
+		const stray = `import os,time\nif os.fork(): os._exit(0)\nos.setsid()\nos.closerange(3, 256)\nopen(${JSON.stringify(strayFile)}, "w").write(str(os.getpid()))\ntime.sleep(60)\n`;
 		const command = [
-			`python3 -c ${$.escape(daemon(brokerFile, hostFile))} ${brokerArgs} </dev/null >/dev/null 2>&1 &`,
-			`python3 -c ${$.escape(daemon(strayFile))} </dev/null >/dev/null 2>&1 &`,
-			`while [ ! -s ${$.escape(discoveryFile)} ] || [ ! -s ${$.escape(hostFile)} ] || [ ! -s ${$.escape(strayFile)} ]; do sleep 0.01; done`,
+			`python3 -c ${$.escape(stray)} </dev/null >/dev/null 2>&1 &`,
+			`${$.escape(process.execPath)} --no-env-file -e ${$.escape(starter)} </dev/null >/dev/null 2>&1 &`,
+			`while [ ! -s ${$.escape(readyFile)} ]; do sleep 0.01; done`,
+			"sleep 30",
 		].join("\n");
-		const readPid = async (file: string): Promise<number> => {
-			for (let attempt = 0; attempt < 500; attempt++) {
-				const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-				if (text) return Number.parseInt(text, 10);
-				await Bun.sleep(10);
-			}
-			throw new Error(`no pid in ${file}`);
-		};
-		const isAlive = (pid: number): boolean => {
-			try {
-				process.kill(pid, 0);
-				return true;
-			} catch {
-				return false;
-			}
-		};
 		const shell = new IsolatedShell();
-		const survivors: number[] = [];
+		const controller = new AbortController();
+		let client: SdkClient | undefined;
+		let brokerIdentity: { pid: number; incarnation: string } | undefined;
+		let hostIdentity: { pid: number; incarnation: string } | undefined;
+		let sessionId: string | undefined;
 		try {
-			const run = shell.run({ command, cwd: tempDir, timeoutMs: 10_000 });
-			const brokerPid = await readPid(brokerFile);
-			survivors.push(brokerPid);
-			const incarnation = processIncarnation(brokerPid);
-			expect(incarnation).toBeDefined();
-			fs.writeFileSync(
-				discoveryFile,
-				JSON.stringify({
-					version: 1,
-					protocolVersion: 3,
-					packageGeneration: "test",
-					host: "127.0.0.1",
-					port: 45_678,
-					url: "ws://127.0.0.1:45678",
-					token: "test-token",
-					pid: brokerPid,
-					incarnation,
-					heartbeatAt: Date.now(),
-				}),
-			);
-			expect(await run).toMatchObject({ exitCode: 0, cancelled: false });
-			const hostPid = await readPid(hostFile);
-			survivors.push(hostPid);
-			const strayPid = await readPid(strayFile);
-			await shell.close();
-			let strayAlive = true;
-			for (let attempt = 0; attempt < 100 && strayAlive; attempt++) {
-				strayAlive = isAlive(strayPid);
-				if (strayAlive) await Bun.sleep(20);
+			const run = shell.run({ command, cwd: tempDir, timeoutMs: 50_000, signal: controller.signal });
+			let discovery = await readBrokerDiscovery(agentDir);
+			for (let attempt = 0; attempt < 1_000 && !discovery; attempt++) {
+				await Bun.sleep(20);
+				discovery = await readBrokerDiscovery(agentDir);
 			}
-			expect(strayAlive).toBe(false);
-			expect(isAlive(brokerPid)).toBe(true);
-			expect(processIncarnation(brokerPid)).toBe(incarnation);
-			expect(isAlive(hostPid)).toBe(true);
+			if (!discovery) throw new Error("The guarded command did not publish a broker.");
+			brokerIdentity = { pid: discovery.pid, incarnation: discovery.incarnation };
+			const brokerCommand = resolveSdkInternalSpawnCommand("broker-internal");
+			expect(piNatives.Process.fromPid(discovery.pid)?.args()).toEqual([
+				brokerCommand.file,
+				...brokerCommand.args,
+				"--agent-dir",
+				agentDir,
+			]);
+			client = await SdkClient.connect(discovery.url, discovery.token, { timeoutMs: 25_000, reconnectAttempts: 0 });
+			const created = (await client.global(
+				"session.create",
+				{ cwd: tempDir, readinessTimeoutMs: 20_000 },
+				{ idempotencyKey: "guardian-session-create" },
+			)) as { result: { sessionId: string } };
+			sessionId = created.result.sessionId;
+			const index = await new SessionIndex(agentDir).open();
+			const host = index.listSessionIdentities().find(row => row.sessionId === sessionId && row.live);
+			if (!host?.processIncarnation)
+				throw new Error("The genuine session host did not publish its process identity.");
+			hostIdentity = { pid: host.pid, incarnation: host.processIncarnation };
+			expect(piNatives.Process.fromPid(host.pid)?.ppid).toBe(discovery.pid);
+			for (let attempt = 0; attempt < 1_000 && !fs.existsSync(strayFile); attempt++) await Bun.sleep(20);
+			const strayPid = Number.parseInt(fs.readFileSync(strayFile, "utf8"), 10);
+			expect(Number.isSafeInteger(strayPid)).toBe(true);
+			await Bun.write(readyFile, "1");
+			await Bun.sleep(50);
+			controller.abort();
+			expect(await run).toMatchObject({ cancelled: true });
+			await shell.close();
+			for (let attempt = 0; attempt < 100 && processIncarnation(strayPid); attempt++) await Bun.sleep(20);
+			expect(processIncarnation(strayPid)).toBeUndefined();
+			expect(processIncarnation(discovery.pid)).toBe(discovery.incarnation);
+			expect(processIncarnation(host.pid)).toBe(host.processIncarnation);
+			expect(await client.global("broker.status")).toMatchObject({ ok: true });
 		} finally {
 			await shell.close();
-			for (const file of [hostFile, strayFile]) {
-				const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-				if (text) survivors.push(Number.parseInt(text, 10));
+			if (client && sessionId) {
+				await client
+					.global("session.close", { sessionId }, { idempotencyKey: "guardian-session-close" })
+					.catch(() => {});
 			}
-			for (const pid of survivors) {
-				try {
-					process.kill(pid, "SIGKILL");
-				} catch {}
+			await client?.close();
+			for (const identity of [hostIdentity, brokerIdentity]) {
+				if (!identity) continue;
+				const reference = piNatives.Process.fromPid(identity.pid);
+				if (reference?.incarnation === identity.incarnation) reference.killTree(9);
 			}
 		}
-	});
+	}, 60_000);
 
-	it("reaps a broker-shaped descendant that is not the published broker (#7998)", async () => {
+	it("spares a verified foreign-install broker that a client reuses across a cancelled run", async () => {
+		if (process.platform !== "darwin") return;
+		const agentDir = path.join(tempDir, "agent");
+		const packageRoot = path.join(import.meta.dir, "..");
+		const foreignInstall = path.join(tempDir, "foreign-install");
+		fs.symlinkSync(packageRoot, foreignInstall, "dir");
+		const foreignSource = path.join(foreignInstall, "src");
+		const foreignCli = path.join(foreignSource, "cli.ts");
+		const foreignConfig = path.join(foreignSource, "sdk", "broker", "internal-source.bunfig.toml");
+		const foreignBrokerDir = path.join(foreignSource, "sdk", "broker");
+		const bunExecutable = fs.realpathSync(process.execPath);
+		const starterFile = path.join(tempDir, "start-foreign-broker.mjs");
+		await Bun.write(
+			starterFile,
+			[
+				`import { spawn } from "node:child_process";`,
+				`const env = { ...process.env };`,
+				`for (const name of Object.keys(env)) {`,
+				`  if (/^(?:GJC_SESSION_|GJC_COORDINATOR_|GJC_MANAGED_OWNER_|GJC_TMUX_OWNER_|GJC_MASTER_|GJC_STATE_ROOT$|TMUX$|BUN_OPTIONS$)/.test(name)) delete env[name];`,
+				`}`,
+				`const child = spawn(${JSON.stringify(bunExecutable)}, [`,
+				`  "--no-env-file",`,
+				`  ${JSON.stringify(`--config=${foreignConfig}`)},`,
+				`  ${JSON.stringify(foreignCli)},`,
+				`  "sdk", "broker-internal", "--agent-dir", ${JSON.stringify(agentDir)},`,
+				`], { detached: true, stdio: "ignore", env, cwd: ${JSON.stringify(foreignBrokerDir)} });`,
+				`child.unref();`,
+			].join("\n"),
+		);
+		const command = `${$.escape(bunExecutable)} ${$.escape(starterFile)} </dev/null >/dev/null 2>&1 &\nsleep 30`;
+		const shell = new IsolatedShell();
+		const controller = new AbortController();
+		let client: SdkClient | undefined;
+		let brokerIdentity: { pid: number; incarnation: string } | undefined;
+		let hostIdentity: { pid: number; incarnation: string } | undefined;
+		let sessionId: string | undefined;
+		try {
+			const run = shell.run({ command, cwd: tempDir, timeoutMs: 50_000, signal: controller.signal });
+			let discovery = await readBrokerDiscovery(agentDir);
+			for (let attempt = 0; attempt < 1_000 && !discovery; attempt++) {
+				await Bun.sleep(20);
+				discovery = await readBrokerDiscovery(agentDir);
+			}
+			if (!discovery) throw new Error("The guarded command did not publish the foreign broker.");
+			brokerIdentity = { pid: discovery.pid, incarnation: discovery.incarnation };
+			const foreignArgs = piNatives.Process.fromPid(discovery.pid)?.args();
+			expect(foreignArgs?.[0]).toBe(bunExecutable);
+			expect(foreignArgs?.[2]).toBe(`--config=${foreignConfig}`);
+			expect(foreignArgs?.[3]).toBe(foreignCli);
+			// A local client's ensureBroker must reuse this same-version foreign broker.
+			const reused = await ensureBroker({ agentDir });
+			expect(reused.ownerId).toBe(discovery.ownerId);
+			expect(reused.pid).toBe(discovery.pid);
+			client = await SdkClient.connect(reused.url, reused.token, { timeoutMs: 25_000, reconnectAttempts: 0 });
+			const created = (await client.global(
+				"session.create",
+				{ cwd: tempDir, readinessTimeoutMs: 20_000 },
+				{ idempotencyKey: "guardian-foreign-session-create" },
+			)) as { result: { sessionId: string } };
+			sessionId = created.result.sessionId;
+			const index = await new SessionIndex(agentDir).open();
+			const host = index.listSessionIdentities().find(row => row.sessionId === sessionId && row.live);
+			if (!host?.processIncarnation)
+				throw new Error("The foreign broker's session host did not publish its process identity.");
+			hostIdentity = { pid: host.pid, incarnation: host.processIncarnation };
+			await Bun.sleep(50);
+			controller.abort();
+			expect(await run).toMatchObject({ cancelled: true });
+			await shell.close();
+			expect(processIncarnation(discovery.pid)).toBe(discovery.incarnation);
+			expect(processIncarnation(host.pid)).toBe(host.processIncarnation);
+			expect(await client.global("broker.status")).toMatchObject({ ok: true });
+		} finally {
+			await shell.close();
+			if (client && sessionId) {
+				await client
+					.global("session.close", { sessionId }, { idempotencyKey: "guardian-foreign-session-close" })
+					.catch(() => {});
+			}
+			await client?.close();
+			for (const identity of [hostIdentity, brokerIdentity]) {
+				if (!identity) continue;
+				const reference = piNatives.Process.fromPid(identity.pid);
+				if (reference?.incarnation === identity.incarnation) reference.killTree(9);
+			}
+		}
+	}, 60_000);
+
+	it("reaps a broker-shaped descendant of a cancelled run that is not the published broker (#7998)", async () => {
 		if (process.platform !== "darwin") return;
 		const agentDir = path.join(tempDir, "agent");
 		const brokerFile = path.join(tempDir, "impostor.pid");
@@ -1326,14 +1443,30 @@ describe("executeBash", () => {
 		);
 		const code = `import os,time\nif os.fork(): os._exit(0)\nos.setsid()\nos.closerange(3, 256)\nopen(${JSON.stringify(brokerFile)}, "w").write(str(os.getpid()))\ntime.sleep(60)\n`;
 		const shell = new IsolatedShell();
+		const controller = new AbortController();
 		let impostorPid: number | undefined;
 		try {
-			const result = await shell.run({
-				command: `python3 -c ${$.escape(code)} sdk broker-internal --agent-dir ${$.escape(agentDir)} </dev/null >/dev/null 2>&1 &\nwhile [ ! -s ${$.escape(brokerFile)} ]; do sleep 0.01; done`,
+			const run = shell.run({
+				command: `python3 -c ${$.escape(code)} sdk broker-internal --agent-dir ${$.escape(agentDir)} </dev/null >/dev/null 2>&1 &\nwhile [ ! -s ${$.escape(brokerFile)} ]; do sleep 0.01; done\nsleep 30`,
 				cwd: tempDir,
 				timeoutMs: 10_000,
+				signal: controller.signal,
 			});
-			expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+			// Bounded: a shell that settles first (the child failed before publishing) fails
+			// the test now instead of leaving it pending.
+			let settled = false;
+			void run.finally(() => {
+				settled = true;
+			});
+			const deadline = Date.now() + 5_000;
+			while (!fs.existsSync(brokerFile) || fs.statSync(brokerFile).size === 0) {
+				if (settled)
+					throw new Error(`shell settled before the impostor published its pid: ${JSON.stringify(await run)}`);
+				if (Date.now() > deadline) throw new Error("impostor did not publish its pid within 5s");
+				await Bun.sleep(10);
+			}
+			controller.abort();
+			expect(await run).toMatchObject({ cancelled: true });
 			impostorPid = Number.parseInt(fs.readFileSync(brokerFile, "utf8"), 10);
 			await shell.close();
 			let alive = true;
@@ -1591,6 +1724,216 @@ describe("executeBash", () => {
 		expect(pid).toBeGreaterThan(0);
 		expect(() => process.kill(pid, 0)).not.toThrow();
 		expect(() => process.kill(pid, "SIGKILL")).not.toThrow();
+	});
+
+	describe("sessions a command detaches into", () => {
+		// Mirrors `git commit` -> `git gc --auto` -> detached repack: the middle process
+		// works for DETACH_DELAY_SECONDS (longer than the guardian's 100ms ownership
+		// scan, so it is always tracked), then forks a `setsid()` daemon and exits.
+		const DETACH_DELAY_SECONDS = "0.3";
+		const DAEMONIZE_SCRIPT = [
+			"import os, sys, time",
+			"pid_file, delay = sys.argv[1], float(sys.argv[2])",
+			"if os.fork() == 0:",
+			"    time.sleep(delay)",
+			"    if os.fork() == 0:",
+			"        os.setsid()",
+			"        open(pid_file + '.tmp', 'w').write(str(os.getpid()))",
+			"        os.rename(pid_file + '.tmp', pid_file)",
+			"        time.sleep(30)",
+			"        os._exit(0)",
+			"    while not os.path.exists(pid_file):",
+			"        time.sleep(0.01)",
+			"    os._exit(0)",
+			"os.wait()",
+		].join("\n");
+		const LATE_DETACH_SCRIPT = [
+			"import os, sys, time",
+			"if os.fork() == 0:",
+			"    time.sleep(0.3)",
+			"    os.setsid()",
+			"    open(sys.argv[1] + '.tmp', 'w').write(str(os.getpid()))",
+			"    os.rename(sys.argv[1] + '.tmp', sys.argv[1])",
+			"    time.sleep(30)",
+			"    os._exit(0)",
+		].join("\n");
+		const MIXED_SESSION_SCRIPT = [
+			"import os, sys, time",
+			"r, w = os.pipe()",
+			"child = os.fork()",
+			"if child == 0:",
+			"    os.setsid()",
+			"    os.write(w, b'1')",
+			"    time.sleep(30)",
+			"    os._exit(0)",
+			"os.read(r, 1)",
+			"open(sys.argv[1] + '.tmp', 'w').write(f'{os.getpid()} {child}')",
+			"os.rename(sys.argv[1] + '.tmp', sys.argv[1])",
+			"time.sleep(30)",
+		].join("\n");
+		const daemonized: number[] = [];
+
+		const daemonizeCommand = (pidFile: string): string => {
+			const script = path.join(tempDir, "daemonize.py");
+			fs.writeFileSync(script, DAEMONIZE_SCRIPT);
+			return `python3 ${JSON.stringify(script)} ${JSON.stringify(pidFile)} ${DETACH_DELAY_SECONDS}`;
+		};
+		const readDaemonPid = (pidFile: string): number => {
+			const pid = Number.parseInt(fs.readFileSync(pidFile, "utf8"), 10);
+			daemonized.push(pid);
+			return pid;
+		};
+		// A killed daemon can linger as a zombie until its reaper collects it; that is dead.
+		const isAlive = (pid: number): boolean => {
+			try {
+				process.kill(pid, 0);
+			} catch {
+				return false;
+			}
+			if (process.platform !== "linux") return true;
+			try {
+				return parseLinuxProcState(fs.readFileSync(`/proc/${pid}/stat`, "utf8")) !== "Z";
+			} catch {
+				return false;
+			}
+		};
+		const waitForExit = async (pid: number): Promise<boolean> => {
+			for (let attempt = 0; attempt < 150 && isAlive(pid); attempt++) await Bun.sleep(20);
+			return !isAlive(pid);
+		};
+
+		afterEach(() => {
+			for (const pid of daemonized.splice(0)) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {}
+			}
+		});
+
+		it("keeps a session a normally completed one-shot command detached into", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "one-shot-daemon.pid");
+			const result = await executeBash(daemonizeCommand(pidFile), { cwd: tempDir, timeout: 10_000, oneShot: true });
+			expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+			const daemon = readDaemonPid(pidFile);
+			// executeBash awaits the one-shot shell's close, so its cleanup has already run.
+			await Bun.sleep(300);
+			expect(isAlive(daemon)).toBe(true);
+		}, 20_000);
+
+		it("keeps a released session through persistent shell disposal", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "persistent-daemon.pid");
+			const result = await executeBash(daemonizeCommand(pidFile), {
+				cwd: tempDir,
+				timeout: 10_000,
+				sessionKey: "released-session-dispose",
+			});
+			expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+			const daemon = readDaemonPid(pidFile);
+			await disposeAllShellSessions();
+			await Bun.sleep(300);
+			expect(isAlive(daemon)).toBe(true);
+		}, 20_000);
+
+		it("keeps a released session when a later command kills the shell runtime", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "runtime-death-daemon.pid");
+			const shell = new IsolatedShell();
+			try {
+				expect(
+					await shell.run({ command: daemonizeCommand(pidFile), cwd: tempDir, timeoutMs: 10_000 }),
+				).toMatchObject({
+					exitCode: 0,
+					cancelled: false,
+				});
+				const daemon = readDaemonPid(pidFile);
+				// The runtime dying makes the supervisor reap everything it adopted.
+				const killed = await shell.run({ command: "kill -KILL $$", cwd: tempDir, timeoutMs: 10_000 });
+				expect(killed.signal).toBe("SIGKILL");
+				await shell.close();
+				await Bun.sleep(300);
+				expect(isAlive(daemon)).toBe(true);
+			} finally {
+				await shell.close();
+			}
+		}, 20_000);
+
+		it("keeps a descendant that detaches after its command completed, before the shell closes", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "late-detach-daemon.pid");
+			// The command returns at once; its child is still in the shell's session when the
+			// run completes and only calls setsid() afterwards.
+			const script = path.join(tempDir, "late-detach.py");
+			fs.writeFileSync(script, LATE_DETACH_SCRIPT);
+			const shell = new IsolatedShell();
+			try {
+				const command = `python3 ${JSON.stringify(script)} ${JSON.stringify(pidFile)}`;
+				expect(await shell.run({ command, cwd: tempDir, timeoutMs: 10_000 })).toMatchObject({
+					exitCode: 0,
+					cancelled: false,
+				});
+				for (let attempt = 0; attempt < 150 && !fs.existsSync(pidFile); attempt++) await Bun.sleep(20);
+				const daemon = readDaemonPid(pidFile);
+				await shell.close();
+				await Bun.sleep(300);
+				expect(isAlive(daemon)).toBe(true);
+			} finally {
+				await shell.close();
+			}
+		}, 20_000);
+
+		it("keeps a released daemon whose parent stayed in the shell session", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "mixed-session.pid");
+			const script = path.join(tempDir, "mixed-session.py");
+			fs.writeFileSync(script, MIXED_SESSION_SCRIPT);
+			const shell = new IsolatedShell();
+			try {
+				// The parent is a background job that stays in the shell's session; only its
+				// child detached. Reaping the parent must not reach the released child.
+				const command = `python3 ${JSON.stringify(script)} ${JSON.stringify(pidFile)} & while [ ! -s ${JSON.stringify(pidFile)} ]; do sleep 0.01; done`;
+				expect(await shell.run({ command, cwd: tempDir, timeoutMs: 10_000 })).toMatchObject({
+					exitCode: 0,
+					cancelled: false,
+				});
+				const [parent, daemon] = fs.readFileSync(pidFile, "utf8").split(" ").map(Number);
+				daemonized.push(parent!, daemon!);
+				// The runtime dying leaves the parent alive for the supervisor to adopt and reap.
+				const killed = await shell.run({ command: "kill -KILL $$", cwd: tempDir, timeoutMs: 10_000 });
+				expect(killed.signal).toBe("SIGKILL");
+				await shell.close();
+				expect(await waitForExit(parent!)).toBe(true);
+				expect(isAlive(daemon!)).toBe(true);
+			} finally {
+				await shell.close();
+			}
+		}, 20_000);
+
+		it("reaps a detached session when the command times out", async () => {
+			if (process.platform === "win32") return;
+			const pidFile = path.join(tempDir, "timeout-daemon.pid");
+			const result = await executeBash(`${daemonizeCommand(pidFile)}; sleep 30`, {
+				cwd: tempDir,
+				timeout: 2_000,
+				oneShot: true,
+			});
+			expect(result.cancelled).toBe(true);
+			expect(await waitForExit(readDaemonPid(pidFile))).toBe(true);
+		}, 20_000);
+
+		it("reaps a background job that stayed in the shell session", async () => {
+			if (process.platform === "win32") return;
+			const result = await executeBash('python3 -c "import time; time.sleep(30)" & echo $!', {
+				cwd: tempDir,
+				timeout: 5_000,
+				oneShot: true,
+			});
+			const job = Number.parseInt(result.output.trim(), 10);
+			daemonized.push(job);
+			expect(job).toBeGreaterThan(0);
+			expect(await waitForExit(job)).toBe(true);
+		}, 20_000);
 	});
 
 	it("times out commands", async () => {

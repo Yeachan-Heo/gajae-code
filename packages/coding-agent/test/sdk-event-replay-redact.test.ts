@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { lcg32 } from "../../utils/test/helpers/prng";
-import { SessionEventStream, SessionSdkHost, setSessionOutboundRedact } from "../src/sdk/host";
+import {
+	clearSessionOutboundRedact,
+	SessionEventStream,
+	SessionSdkHost,
+	setSessionOutboundRedact,
+} from "../src/sdk/host";
 
 const MARKER = "PLAINTEXT_REPLAY_MARKER";
 const REDACTED_KINDS = [
@@ -162,6 +167,295 @@ describe("session event replay redaction", () => {
 		} finally {
 			host.events.setOutboundRedact(false);
 			await host.stop();
+		}
+	});
+
+	test("stopping a host clears session outbound redaction so a later host does not inherit stale state", async () => {
+		const sessionId = "rehosted-clear-redact";
+		const makeHost = () =>
+			new SessionSdkHost({
+				sessionId,
+				stateRoot: `/tmp/${sessionId}`,
+				token: "token",
+				sendFrame: () => "written",
+				onFrame: () => () => {},
+			});
+		const first = makeHost();
+		await first.start();
+		first.events.setOutboundRedact(true);
+		first.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+		expect(first.events.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+		await first.stop();
+
+		const second = makeHost();
+		await second.start();
+		try {
+			second.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+			expect(second.events.replay(0).events.map(event => event.kind)).toContain("turn_stream");
+		} finally {
+			await second.stop();
+		}
+	});
+
+	test("stopping one overlapping host preserves active redaction for its peer until the last host stops", async () => {
+		const sessionId = "overlapping-redact-hosts";
+		const makeHost = () =>
+			new SessionSdkHost({
+				sessionId,
+				stateRoot: `/tmp/${sessionId}`,
+				token: "token",
+				sendFrame: () => "written",
+				onFrame: () => () => {},
+			});
+		const first = makeHost();
+		const second = makeHost();
+		await first.start();
+		await second.start();
+		try {
+			setSessionOutboundRedact(sessionId, true);
+			second.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+			expect(second.events.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+
+			// Stopping the older host must not drop redaction while the surviving host is still active.
+			await first.stop();
+			expect(second.events.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+		} finally {
+			await second.stop();
+		}
+
+		// Once the last active host stops, a subsequent host starts unredacted.
+		const third = makeHost();
+		await third.start();
+		try {
+			third.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+			expect(third.events.replay(0).events.map(event => event.kind)).toContain("turn_stream");
+		} finally {
+			await third.stop();
+		}
+	});
+
+	test("slow broker unregister during stop does not clobber a replacement host's redaction", async () => {
+		const sessionId = "slow-unregister-redact";
+		const unregisterStarted = Promise.withResolvers<void>();
+		const releaseUnregister = Promise.withResolvers<void>();
+		const makeHost = () =>
+			new SessionSdkHost({
+				sessionId,
+				stateRoot: `/tmp/${sessionId}`,
+				token: "token",
+				sendFrame: () => "written",
+				onFrame: () => () => {},
+			});
+		const first = makeHost();
+		await first.start();
+		await first.registerWithBroker({
+			register: async () => {},
+			unregister: async () => {
+				unregisterStarted.resolve();
+				await releaseUnregister.promise;
+			},
+		});
+		first.events.setOutboundRedact(true);
+
+		const stoppingFirst = first.stop();
+		await unregisterStarted.promise;
+
+		const replacement = makeHost();
+		await replacement.start();
+		try {
+			setSessionOutboundRedact(sessionId, true);
+			replacement.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+			releaseUnregister.resolve();
+			await stoppingFirst;
+			expect(replacement.events.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+		} finally {
+			releaseUnregister.resolve();
+			await stoppingFirst;
+			await replacement.stop();
+		}
+	});
+
+	test("clearSessionOutboundRedact removes the session override while latching active redaction onto live streams", () => {
+		const sessionId = "direct-clear-redact";
+		const stream = new SessionEventStream();
+		stream.emit({ name: "session_ready", sessionId });
+		stream.emit({ kind: "turn_stream", payload: { text: MARKER } });
+		setSessionOutboundRedact(sessionId, true);
+		expect(stream.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+		clearSessionOutboundRedact(sessionId);
+		// Previously bound streams stay fail-closed once redaction was active; a fresh stream starts unredacted.
+		expect(stream.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+		const fresh = new SessionEventStream();
+		fresh.emit({ name: "session_ready", sessionId });
+		fresh.emit({ kind: "turn_stream", payload: { text: MARKER } });
+		expect(fresh.replay(0).events.map(event => event.kind)).toContain("turn_stream");
+	});
+
+	test("stopping an active host while a replacement awaits generation allocation preserves session redaction", async () => {
+		const sessionId = "pending-alloc-replacement-redact";
+		const allocStarted = Promise.withResolvers<void>();
+		const releaseAlloc = Promise.withResolvers<void>();
+
+		const first = new SessionSdkHost({
+			sessionId,
+			stateRoot: `/tmp/${sessionId}`,
+			token: "token",
+			sendFrame: () => "written",
+			onFrame: () => () => {},
+		});
+		await first.start();
+		setSessionOutboundRedact(sessionId, true);
+
+		const second = new SessionSdkHost({
+			sessionId,
+			stateRoot: `/tmp/${sessionId}`,
+			token: "token",
+			sendFrame: () => "written",
+			onFrame: () => () => {},
+			allocateEventGeneration: async (_sid, floor) => {
+				allocStarted.resolve();
+				await releaseAlloc.promise;
+				return floor;
+			},
+		});
+
+		const startingSecond = second.start();
+		await allocStarted.promise;
+
+		// Stopping `first` while `second` is still awaiting allocation must not clear redaction.
+		await first.stop();
+
+		releaseAlloc.resolve();
+		await startingSecond;
+		try {
+			second.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+			const kinds = second.events.replay(0).events.map(event => event.kind);
+			expect(kinds).not.toContain("turn_stream");
+			expect(JSON.stringify(second.events.replay(0).events)).not.toContain(MARKER);
+		} finally {
+			await second.stop();
+		}
+	});
+
+	test("failed replacement start after last active host stops releases ownership and clears session redaction", async () => {
+		const sessionId = "failed-replacement-start-redact";
+		const allocStarted = Promise.withResolvers<void>();
+		const releaseAlloc = Promise.withResolvers<void>();
+
+		const first = new SessionSdkHost({
+			sessionId,
+			stateRoot: `/tmp/${sessionId}`,
+			token: "token",
+			sendFrame: () => "written",
+			onFrame: () => () => {},
+		});
+		await first.start();
+		setSessionOutboundRedact(sessionId, true);
+
+		const failingSecond = new SessionSdkHost({
+			sessionId,
+			stateRoot: `/tmp/${sessionId}`,
+			token: "token",
+			sendFrame: () => "written",
+			onFrame: () => {
+				throw new Error("adapter subscribe failed");
+			},
+			allocateEventGeneration: async (_sid, floor) => {
+				allocStarted.resolve();
+				await releaseAlloc.promise;
+				return floor;
+			},
+		});
+
+		const startingSecond = failingSecond.start();
+		await allocStarted.promise;
+		await first.stop();
+		releaseAlloc.resolve();
+		await expect(startingSecond).rejects.toThrow("adapter subscribe failed");
+		// Stopping the failed host must be a no-op and never double-release.
+		expect(await failingSecond.stop()).toBe("already");
+
+		// Because no started or starting host remains, a subsequent host starts cleanly unredacted.
+		const third = new SessionSdkHost({
+			sessionId,
+			stateRoot: `/tmp/${sessionId}`,
+			token: "token",
+			sendFrame: () => "written",
+			onFrame: () => () => {},
+		});
+		await third.start();
+		try {
+			third.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+			expect(third.events.replay(0).events.map(event => event.kind)).toContain("turn_stream");
+		} finally {
+			await third.stop();
+		}
+	});
+
+	test("stopped host fences retained adapter callbacks without disposer and keeps stream replay redacted", async () => {
+		const sessionId = "retained-consumer-after-stop-redact";
+		let retainedOnFrame: ((connectionId: string, frame: Record<string, unknown>) => void) | undefined;
+		const sent: Array<Record<string, unknown>> = [];
+		let admittedAfterStop = 0;
+		let stopped = false;
+
+		const host = new SessionSdkHost({
+			sessionId,
+			stateRoot: `/tmp/${sessionId}`,
+			token: "token",
+			sendFrame: (_connectionId, frame) => {
+				sent.push(frame);
+				return "written";
+			},
+			onFrame: handler => {
+				retainedOnFrame = handler;
+				// Intentionally return undefined (no disposer), permitted by the public adapter contract.
+			},
+			onFrameAdmitted: () => {
+				if (stopped) admittedAfterStop += 1;
+			},
+		});
+		await host.start();
+
+		// Also attach a standalone SessionEventStream observing the same session policy.
+		const standalone = new SessionEventStream();
+		standalone.emit({ name: "session_ready", sessionId });
+		standalone.emit({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+
+		host.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+		host.emitEvent({ kind: "activity", payload: { type: "activity", state: "idle" } });
+		// Enable only via the session-wide policy (stream-local #outboundRedact starts false).
+		setSessionOutboundRedact(sessionId, true);
+
+		stopped = true;
+		await host.stop();
+
+		// 1. Invoking the retained callback after stop must be fenced (no replay response, no admission).
+		retainedOnFrame!("stale-client", { type: "event_replay", id: "after-stop", sinceSeq: 0 });
+		await Bun.sleep(0);
+		expect(sent).toEqual([]);
+		expect(admittedAfterStop).toBe(0);
+
+		// 2. Direct replay on the stopped host's stream and on the standalone stream must stay redacted.
+		expect(host.events.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+		expect(JSON.stringify(host.events.replay(0).events)).not.toContain(MARKER);
+		expect(standalone.replay(0).events.map(event => event.kind)).not.toContain("turn_stream");
+		expect(JSON.stringify(standalone.replay(0).events)).not.toContain(MARKER);
+
+		// 3. A brand-new host created after stop still starts cleanly unredacted.
+		const fresh = new SessionSdkHost({
+			sessionId,
+			stateRoot: `/tmp/${sessionId}`,
+			token: "token",
+			sendFrame: () => "written",
+			onFrame: () => () => {},
+		});
+		await fresh.start();
+		try {
+			fresh.emitEvent({ kind: "turn_stream", payload: { type: "turn_stream", text: MARKER } });
+			expect(fresh.events.replay(0).events.map(event => event.kind)).toContain("turn_stream");
+		} finally {
+			await fresh.stop();
 		}
 	});
 });

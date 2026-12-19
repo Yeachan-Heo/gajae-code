@@ -97,7 +97,7 @@ export class ModelProfileRegistryError extends Error {
 
 	constructor(requestedProfile?: string) {
 		super(
-			`The model profile registry is unavailable. Query ${MODEL_PROFILE_DISCOVERY_QUERY} after fixing models.yml.`,
+			`The model profile registry is unavailable. Query ${MODEL_PROFILE_DISCOVERY_QUERY} after fixing models.yml or the model preset registry.`,
 		);
 		this.name = "ModelProfileRegistryError";
 		const echoed = requestedProfile === undefined ? undefined : diagnosticProfileEcho(requestedProfile);
@@ -120,9 +120,11 @@ export function validateModelProfileName(
 	profiles: ReadonlyMap<string, unknown>,
 	registryError?: unknown,
 ): string {
-	if (registryError !== undefined) throw new ModelProfileRegistryError(profileName);
 	const resolved = resolveModelProfileName(profileName, profiles);
-	if (!profiles.has(resolved)) throw new UnknownModelProfileError(profileName, profiles);
+	if (!profiles.has(resolved)) {
+		if (registryError !== undefined) throw new ModelProfileRegistryError(profileName);
+		throw new UnknownModelProfileError(profileName, profiles);
+	}
 	return resolved;
 }
 
@@ -130,7 +132,7 @@ export function projectModelProfileCatalog(
 	profiles: ReadonlyMap<string, ModelProfileDefinition>,
 	registryError?: unknown,
 ): ModelProfileCatalogItem[] {
-	if (registryError !== undefined) throw new ModelProfileRegistryError();
+	if (registryError !== undefined && profiles.size === 0) throw new ModelProfileRegistryError();
 	return [...profiles.entries()]
 		.map(([id, definition]) => {
 			const providerGroup = getModelProfilePresentation(definition).providerGroup;

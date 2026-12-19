@@ -59,6 +59,17 @@ export function terminalWriterIsDead(): boolean {
 	return process.platform !== "win32" && !isBunTestRuntime() && Boolean(nativeWriter?.dead);
 }
 
+/**
+ * Bytes queued in the Unix native pump. Returns `undefined` on Windows and in
+ * the Bun test runtime so callers fall back to `process.stdout.writableLength`,
+ * and returns `0` before the first Unix write without eagerly loading the
+ * native addon.
+ */
+export function terminalWriterPendingBytes(): number | undefined {
+	if (process.platform === "win32" || isBunTestRuntime()) return undefined;
+	return nativeWriter ? nativeWriter.pending() : 0;
+}
+
 /** Flush queued terminal output at teardown without waiting indefinitely. */
 export function flushTerminalOutput(timeoutMs = 250): boolean {
 	if (process.platform === "win32" || isBunTestRuntime() || !nativeWriter) return true;

@@ -110,6 +110,19 @@ function createSelector(
 	);
 }
 
+test("R opens global roles from presets and Escape returns without a session assignment", async () => {
+	setThemeInstance(testTheme);
+	const select = vi.fn();
+	const picker = createSelector(select);
+	picker.handleInput("R");
+	await Bun.sleep(0);
+	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Auto: provider-a/default");
+	picker.handleInput("\x1b");
+	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Model presets");
+	expect(select).not.toHaveBeenCalled();
+	picker.dispose();
+});
+
 function createControllerContext(options: { missingCredentials?: boolean } = {}) {
 	const settings = Settings.isolated({
 		"task.agentModelOverrides": { executor: "provider-a/original-executor" },
@@ -201,7 +214,7 @@ function createControllerContext(options: { missingCredentials?: boolean } = {})
 				previousModel: this.model,
 				previousThinkingLevel: this.thinkingLevel,
 				previousThinkingLevelMutationRevision: 0,
-				previousEditMode: "hashline",
+				previousEditMode: "replace",
 				signal,
 			};
 		},

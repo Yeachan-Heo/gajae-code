@@ -34,25 +34,26 @@ describe("vLLM login", () => {
 		const store = await SqliteAuthCredentialStore.open(":memory:");
 		const authStorage = new AuthStorage(store);
 		let promptValue = "  first-vllm-key  ";
+		const baseUrl = "http://localhost:8000/v1";
 		const controller = {
 			onAuth: () => {},
 			onPrompt: async () => promptValue,
 		};
 
 		try {
-			await authStorage.login("vllm", controller);
-			expect(store.getApiKey("vllm")).toBe("first-vllm-key");
+			await authStorage.login("vllm", controller, { baseUrl });
+			expect(store.getApiKey("vllm", baseUrl)).toBe("first-vllm-key");
 
 			promptValue = " \t ";
-			await expect(authStorage.login("vllm", controller)).rejects.toThrow("vLLM API key is required");
-			expect(store.getApiKey("vllm")).toBe("first-vllm-key");
+			await expect(authStorage.login("vllm", controller, { baseUrl })).rejects.toThrow("vLLM API key is required");
+			expect(store.getApiKey("vllm", baseUrl)).toBe("first-vllm-key");
 
 			await authStorage.logout("vllm");
-			expect(store.getApiKey("vllm")).toBeNull();
+			expect(store.getApiKey("vllm", baseUrl)).toBeNull();
 
 			promptValue = "  second-vllm-key  ";
-			await authStorage.login("vllm", controller);
-			expect(store.getApiKey("vllm")).toBe("second-vllm-key");
+			await authStorage.login("vllm", controller, { baseUrl });
+			expect(store.getApiKey("vllm", baseUrl)).toBe("second-vllm-key");
 		} finally {
 			store.close();
 		}

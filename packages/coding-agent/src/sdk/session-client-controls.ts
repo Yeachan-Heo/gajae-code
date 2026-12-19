@@ -9,6 +9,7 @@ import {
 	SDK_PREFERENCE_OPERATIONS,
 	type SdkPreferenceControls,
 } from "./preference-controls";
+import { PROVIDER_SETUP_OPERATIONS, ProviderSetupControls } from "./provider-setup-controls";
 import type { CreateAgentSessionResult } from "./session";
 
 import { getSessionControlLifetime } from "./session-control-lifetime";
@@ -19,6 +20,7 @@ interface SessionControls {
 
 	preferences: SdkPreferenceControls;
 	authorization: AuthorizationControls;
+	providerSetup: ProviderSetupControls;
 	operator: SdkOperatorControls;
 	activity?: ActivityControls;
 	side: SideConversationControls;
@@ -48,6 +50,7 @@ export function getSdkClientControlOperations(session: AgentSession): readonly s
 		...SDK_PREFERENCE_OPERATIONS,
 		...AUTHORIZATION_CONTROL_OPERATIONS,
 		"auth.login",
+		...PROVIDER_SETUP_OPERATIONS,
 		"operator.execute",
 		"operator.read",
 		"operator.cancel",
@@ -125,6 +128,7 @@ export function getSessionClientControls(session: AgentSession): SessionControls
 			session.modelRegistry === registry,
 		retire: preserveAuthorization => retire(preserveAuthorization),
 		authorization: authorization ?? new AuthorizationControls(session),
+		providerSetup: new ProviderSetupControls(session),
 		operator: createSdkOperatorControls(session),
 		...(resources.get(session) ? { activity: new ActivityControls(resources.get(session)!) } : {}),
 		side: new SideConversationControls(session),
@@ -144,6 +148,7 @@ export function getSessionClientControls(session: AgentSession): SessionControls
 		entry.authorizationPreserved = preserveAuthorization;
 		entry.retired = true;
 		entry.preferences.dispose();
+		void entry.providerSetup.close().catch(() => {});
 		entry.operator.dispose();
 		entry.activity?.dispose();
 		entry.side.dispose();

@@ -1,7 +1,14 @@
 #!/usr/bin/env bun
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import * as readline from "node:readline";
+import { $pickCredentialEnv, getAgentDir, isEnoent, isRecord } from "@gajae-code/utils";
 import { AuthStorage, SqliteAuthCredentialStore } from "./auth-storage";
-import { getOAuthProviders } from "./utils/oauth";
+import { type GeneratedProvider, getBundledModels } from "./models";
+import { localInferenceDefaultBaseUrl } from "./provider-models/openai-compat";
+import { resolveOpenAIProviderBaseUrl } from "./providers/openai-base-url";
+import { CODEX_BASE_URL } from "./providers/openai-codex/constants";
+import { getOAuthProviders, resolveOAuthStorageProvider } from "./utils/oauth";
 import type { OAuthProvider } from "./utils/oauth/types";
 
 const PROVIDERS = getOAuthProviders();
@@ -56,7 +63,66 @@ function prompt(rl: readline.Interface, question: string): Promise<string> {
 	return promise;
 }
 
+function configuredProviderUrl(provider: string, agentDir: string): string | undefined {
+	// Only the agent's models.yml can redirect login, never a workspace file.
+	let text: string;
+	try {
+		text = readFileSync(join(agentDir, "models.yml"), "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	const config = Bun.YAML.parse(text);
+	if (!isRecord(config) || !isRecord(config.providers)) return undefined;
+	const entry = config.providers[provider];
+	if (!isRecord(entry) || !Object.hasOwn(entry, "baseUrl")) return undefined;
+	if (typeof entry.baseUrl !== "string") throw new Error(`Invalid models.yml baseUrl for ${provider}`);
+	return entry.baseUrl;
+}
+
+export function getCredentialBaseUrl(loginProvider: OAuthProvider, agentDir = getAgentDir()): string | undefined {
+	const provider = resolveOAuthStorageProvider(loginProvider);
+	// Search transports use fixed destinations independent of model configuration.
+	if (provider === "kagi") return "https://kagi.com";
+	if (provider === "parallel") return "https://api.parallel.ai";
+	if (provider === "perplexity") return "https://www.perplexity.ai";
+	if (provider === "tavily") return "https://api.tavily.com";
+
+	const key = `${provider.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase()}_BASE_URL`;
+	const configured = configuredProviderUrl(provider, agentDir) ?? $pickCredentialEnv(key);
+
+	// Discovery-only providers may have no models at first sign-in.
+	const urls =
+		configured !== undefined
+			? [configured]
+			: getBundledModels(provider as GeneratedProvider).map(model => {
+					if (provider === "openai" && model.baseUrl === "") return resolveOpenAIProviderBaseUrl("", "api_key");
+					return model.api === "openai-codex-responses" && model.baseUrl === "" ? CODEX_BASE_URL : model.baseUrl;
+				});
+	if (urls.length === 0) {
+		if (provider === "commandcode-goat") return "https://api.commandcode.ai/provider/v1";
+		if (provider === "lm-studio") return "http://127.0.0.1:1234/v1";
+		if (provider === "ollama") return "http://127.0.0.1:11434";
+		return localInferenceDefaultBaseUrl(provider);
+	}
+	const baseUrl = urls[0];
+	if (!baseUrl) return undefined;
+	const url = URL.parse(baseUrl);
+	if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return undefined;
+	for (const value of urls) {
+		const destination = URL.parse(value);
+		if (destination?.protocol !== url.protocol || destination.origin !== url.origin) return undefined;
+	}
+	return baseUrl;
+}
+
 async function login(provider: OAuthProvider): Promise<void> {
+	if (provider === "opencodex") {
+		const { checkOpenCodexStatus } = await import("./providers/openai-opencodex-responses");
+		return checkOpenCodexStatus(message => console.log(message));
+	}
+	const baseUrl = getCredentialBaseUrl(provider);
+	if (!baseUrl) throw new Error(`Cannot determine a unique HTTP(S) login destination for ${provider}`);
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const promptFn = (msg: string) => prompt(rl, `${msg} `);
 	const store = await SqliteAuthCredentialStore.open();
@@ -64,7 +130,7 @@ async function login(provider: OAuthProvider): Promise<void> {
 	await storage.reload();
 
 	try {
-		await storage.login(provider, {
+		const callbacks: Parameters<AuthStorage["login"]>[1] = {
 			onAuth(info) {
 				const { url, instructions } = info;
 				console.log(`\nOpen this URL in your browser:\n${url}`);
@@ -77,7 +143,8 @@ async function login(provider: OAuthProvider): Promise<void> {
 			onPrompt(p) {
 				return promptFn(`${p.message}${p.placeholder ? ` (${p.placeholder})` : ""}:`);
 			},
-		});
+		};
+		await storage.login(provider, callbacks, { baseUrl });
 		console.log(`\nCredentials saved to ~/.gjc/agent/agent.db`);
 	} finally {
 		store.close();
@@ -101,8 +168,6 @@ Commands:
 Providers:
   anthropic         Anthropic
   github-copilot    GitHub Copilot
-  google-gemini-cli Google Gemini CLI
-  google-antigravity Antigravity (Gemini 3, Anthropic, GPT-OSS)
   openai-codex      OpenAI code provider (ChatGPT Plus/Pro)
   commandcode-goat    Command Code GOAT (API key)
   kimi-code         Kimi Code
@@ -144,16 +209,16 @@ Examples:
 			} else {
 				console.log("Logged-in providers:\n");
 				for (const provider of providers) {
-					const oauth = storage.getOAuth(provider);
-					if (oauth) {
+					const rows = storage.listAuthCredentials(provider);
+					const oauth = rows.find(row => row.credential.type === "oauth")?.credential;
+					if (oauth?.type === "oauth") {
 						const expires = new Date(oauth.expires);
 						const expired = Date.now() >= oauth.expires;
 						const status = expired ? "(expired)" : `(expires ${expires.toLocaleString()})`;
 						console.log(`  ${provider.padEnd(20)} ${status}`);
 						continue;
 					}
-					const apiKey = storage.getApiKey(provider);
-					if (apiKey) {
+					if (rows.some(row => row.credential.type === "api_key")) {
 						console.log(`  ${provider.padEnd(20)} (api key)`);
 					}
 				}
@@ -206,9 +271,7 @@ Examples:
 				process.exit(1);
 			}
 
-			const oauth = storage.getOAuth(provider);
-			const apiKey = storage.getApiKey(provider);
-			if (!oauth && !apiKey) {
+			if (!storage.listProviders().includes(provider)) {
 				console.error(`Not logged in to ${provider}`);
 				process.exit(1);
 			}
@@ -263,7 +326,9 @@ Examples:
 	process.exit(1);
 }
 
-main().catch(err => {
-	console.error("Error:", err.message);
-	process.exit(1);
-});
+if (import.meta.main) {
+	main().catch(err => {
+		console.error("Error:", err.message);
+		process.exit(1);
+	});
+}

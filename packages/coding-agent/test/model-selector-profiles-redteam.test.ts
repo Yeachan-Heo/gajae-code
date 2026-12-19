@@ -177,7 +177,7 @@ function createControllerContext(options: { missingCredentials?: boolean } = {})
 				previousModel: this.model,
 				previousThinkingLevel: this.thinkingLevel,
 				previousThinkingLevelMutationRevision: 0,
-				previousEditMode: "hashline",
+				previousEditMode: "replace",
 				signal,
 			};
 		},
@@ -446,6 +446,9 @@ test("delete action restores the profile when post-delete notification fails", a
 			isFastForProvider: () => false,
 			isFastForSubagentProvider: () => false,
 			isFastModeActive: () => false,
+			isUltrafastActive: () => false,
+			isUltrafastForProvider: () => false,
+			isUltrafastForSubagentProvider: () => false,
 		},
 		statusLine: { invalidate: vi.fn() },
 		updateEditorBorderColor: vi.fn(),

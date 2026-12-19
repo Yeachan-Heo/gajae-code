@@ -250,12 +250,16 @@ describe("AuthStorage generation mutation inventory", () => {
 				authStorage => authStorage.clearConfigApiKeys(),
 			),
 			observeGeneration("set", undefined, authStorage => authStorage.set("set-provider", apiKey("set-key"))),
-			observeGeneration("login", undefined, authStorage =>
-				authStorage.login("opencode-go", {
-					onAuth: () => {},
-					onPrompt: async () => "login-key",
-				}),
-			),
+			observeGeneration("login", undefined, async authStorage => {
+				const baseUrl = "https://opencode.ai/zen/go/v1";
+				await authStorage.login(
+					"opencode-go",
+					{ onAuth: () => {}, onPrompt: async () => "login-key" },
+					{ baseUrl },
+				);
+				expect(authStorage.get("opencode-go")?.origin).toBe("https://opencode.ai");
+				expect(await authStorage.getApiKey("opencode-go", undefined, { baseUrl })).toBe("login-key");
+			}),
 			observeGeneration("importCredentialIfAbsent", undefined, async authStorage => {
 				await authStorage.importCredentialIfAbsent("import-provider", apiKey("import-key"));
 			}),

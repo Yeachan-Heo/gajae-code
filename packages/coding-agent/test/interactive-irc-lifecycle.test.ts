@@ -59,6 +59,8 @@ function createForkContext(branch: () => Promise<boolean>, committedFailure = fa
 			getSessionFile: () => sessionFile,
 			getSessionId: () => sessionFile,
 			getCwd: () => "/tmp",
+			getLeafId: () => null,
+			getBranch: () => [],
 		},
 		editor,
 		editorContainer,

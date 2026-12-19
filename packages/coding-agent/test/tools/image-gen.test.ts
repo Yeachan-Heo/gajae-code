@@ -61,16 +61,10 @@ afterEach(async () => {
 	}
 });
 
-function clearFallbackImageProviderEnv(): void {
-	delete Bun.env.OPENROUTER_API_KEY;
-	delete Bun.env.GEMINI_API_KEY;
-	delete Bun.env.GOOGLE_API_KEY;
-}
-
 const MAX_IMAGE_BYTES = 35 * 1024 * 1024;
 
 /** Create a mock Settings that returns the given selector for modelRoles.image */
-function makeMockSettings(imageRoleSelector: string | undefined): Settings {
+function makeMockSettings(imageRoleSelector: string | string[] | undefined): Settings {
 	return {
 		getModelRole: (role: string) => (role === "image" ? imageRoleSelector : undefined),
 		get: (() => undefined) as unknown as Settings["get"],
@@ -299,7 +293,13 @@ describe("imageGenTool", () => {
 				getSessionId: () => "test-session",
 			} as unknown as ReadonlySessionManager,
 			modelRegistry: makeMockRegistry(
-				{ getApiKey: async () => `header.${jwtPayload}.signature`, getApiKeyForProvider: async () => undefined },
+				{
+					getApiKey: async target => {
+						expect(target.baseUrl).toBe(baseUrl || "https://chatgpt.com/backend-api");
+						return `header.${jwtPayload}.signature`;
+					},
+					getApiKeyForProvider: async () => undefined,
+				},
 				[model],
 			),
 			model,
@@ -504,10 +504,13 @@ describe("imageGenTool", () => {
 		expect(captured.fetchCalls).toBe(0);
 	});
 
+	// Bun.env alone does not isolate the trusted user .env and shell sources.
+	function mockOpenAIBaseUrl(baseUrl?: string) {
+		vi.spyOn(piUtils, "$credentialEnv").mockImplementation(key => (key === "OPENAI_BASE_URL" ? baseUrl : undefined));
+	}
+
 	it("e2e writes OpenAI Responses image_generation WebP output to a temp file", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
-		// Settings/registry fixtures do not isolate the trusted user .env and shell sources.
-		vi.spyOn(piUtils, "$credentialEnv").mockReturnValue(undefined);
+		mockOpenAIBaseUrl();
 		let requestUrl: string | undefined;
 		let requestBody: unknown;
 
@@ -573,7 +576,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("uses OPENAI_BASE_URL for OpenAI image generation when active model still has the default OpenAI URL", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://openai-proxy.example.com/v1";
+		mockOpenAIBaseUrl("https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
 
 		const fetchMock: typeof fetch = (async (input: string | URL | Request) => {
@@ -620,7 +623,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("keeps OAuth OpenAI image generation on the default API base URL when OPENAI_BASE_URL is set", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://openai-proxy.example.com/v1";
+		mockOpenAIBaseUrl("https://openai-proxy.example.com/v1");
 		let requestUrl: string | undefined;
 
 		const fetchMock: typeof fetch = (async (input: string | URL | Request) => {
@@ -669,7 +672,7 @@ describe("imageGenTool", () => {
 		expect(requestUrl).toBe("https://api.openai.com/v1/responses");
 	});
 	it("posts bundled OpenAI GPT Image 2.6 models to the Images API", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		for (const id of ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"] as const) {
 			let requestUrl: string | undefined;
 			let requestBody: unknown;
@@ -743,7 +746,7 @@ describe("imageGenTool", () => {
 	}
 
 	function setupOpenAIImages(id: string, respond: () => Response) {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		const captured: { requestUrl?: string; requestBody?: unknown } = {};
 		const model = {
 			api: "openai-responses",
@@ -906,7 +909,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("posts bundled OpenAI GPT Image 2.6 edits to /v1/images/edits", async () => {
-		delete Bun.env.OPENAI_BASE_URL;
+		mockOpenAIBaseUrl();
 		const first = Buffer.from("image-bytes");
 		const second = Buffer.from("second-image");
 		let fetchCalls = 0;
@@ -975,7 +978,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("preserves query parameters from OPENAI_BASE_URL in image generation routes", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://proxy.example.com/v1?api-version=2024-10-21";
+		mockOpenAIBaseUrl("https://proxy.example.com/v1?api-version=2024-10-21");
 		let requestUrl: string | undefined;
 		const model = {
 			api: "openai-responses",
@@ -1016,7 +1019,7 @@ describe("imageGenTool", () => {
 	});
 
 	it("preserves query parameters from OPENAI_BASE_URL in image edit routes", async () => {
-		Bun.env.OPENAI_BASE_URL = "https://proxy.example.com/v1?api-version=2024-10-21";
+		mockOpenAIBaseUrl("https://proxy.example.com/v1?api-version=2024-10-21");
 		const imageBytes = Buffer.from("image-bytes");
 		let requestUrl: string | undefined;
 		const model = {
@@ -1114,277 +1117,6 @@ describe("imageGenTool", () => {
 		expect(result.details?.images[0]?.mimeType).toBe("image/webp");
 		// Verify conversation_id is NOT in the request headers
 		expect(captured.headers?.has("conversation_id")).toBe(false);
-	});
-});
-
-const ANTIGRAVITY_URL = "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse";
-
-function antigravitySseResponse(): Response {
-	const chunk = {
-		response: {
-			candidates: [
-				{
-					content: {
-						role: "model",
-						parts: [{ inlineData: { mimeType: "image/png", data: Buffer.from("fake-png").toString("base64") } }],
-					},
-				},
-			],
-		},
-	};
-	return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}
-
-const ANTIGRAVITY_MODEL = {
-	api: "google-gemini-cli",
-	provider: "google-antigravity",
-	id: "gemini-3-pro-image",
-	name: "Gemini 3 Pro Image (Antigravity)",
-	baseUrl: "https://daily-cloudcode-pa.sandbox.googleapis.com",
-	output: ["text", "image"],
-} as Model;
-
-function makeAntigravityCtx(modelRegistry: Partial<ModelRegistry>): CustomToolContext {
-	return {
-		sessionManager: {
-			getCwd: () => "/tmp",
-			getSessionId: () => "test-session",
-		} as unknown as ReadonlySessionManager,
-		modelRegistry: makeMockRegistry(modelRegistry, [ANTIGRAVITY_MODEL]),
-		model: ANTIGRAVITY_MODEL,
-		settings: makeMockSettings("google-antigravity/gemini-3-pro-image"),
-		isIdle: () => true,
-		hasQueuedMessages: () => false,
-		abort: () => {},
-	};
-}
-
-describe("imageGenTool selected image-role model", () => {
-	const models: Model[] = [
-		{ ...ANTIGRAVITY_MODEL, id: "gemini-3.1-flash-image" },
-		{
-			...ANTIGRAVITY_MODEL,
-			api: "google-generative-ai",
-			provider: "google",
-			id: "gemini-3.1-flash-image",
-		},
-		{ ...OPENROUTER_MODEL, id: "google/gemini-3.1-flash-image" },
-		{ ...OPENROUTER_MODEL, provider: "alibaba-token-plan", id: "wan2.7-image-pro" },
-	];
-
-	for (const model of models) {
-		it(`preserves ${model.provider}/${model.id} in the request and result`, async () => {
-			let requestUrl: string | undefined;
-			let requestedModel: string | undefined;
-			const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
-				requestUrl = String(input);
-				requestedModel = (JSON.parse(String(init?.body)) as { model?: string }).model;
-				return model.provider === "google-antigravity" ? antigravitySseResponse() : Response.json({});
-			}) as typeof fetch;
-			fetchMock.preconnect = originalFetch.preconnect;
-			global.fetch = fetchMock;
-
-			const ctx = makeAntigravityCtx({});
-			ctx.modelRegistry = makeMockRegistry(
-				{
-					getApiKey: async () => "test-image-key",
-					getApiKeyForProvider: async () => "test-image-key",
-					authStorage: {
-						getOAuthAccess: async () => ({ accessToken: "test-token", projectId: "test-project" }),
-					} as unknown as ModelRegistry["authStorage"],
-				},
-				[model],
-			);
-			ctx.settings = makeMockSettings(`${model.provider}/${model.id}`);
-			// The main conversation model must not override the dedicated image role.
-			ctx.model = OPENAI_MODEL;
-
-			const result = await imageGenTool.execute("selected-image-model", { subject: "a cat" }, undefined, ctx);
-			generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-			if (model.provider === "google") {
-				expect(requestUrl).toBe(
-					`https://generativelanguage.googleapis.com/v1beta/models/${model.id}:generateContent`,
-				);
-			} else {
-				expect(requestedModel).toBe(model.id);
-			}
-			expect(result.details?.model).toBe(model.id);
-		});
-	}
-});
-
-describe("imageGenTool antigravity provider", () => {
-	it("uses structured getOAuthAccess metadata (access token + projectId) for the request", async () => {
-		let requestUrl: string | undefined;
-		let authorization: string | undefined;
-		let requestBody: { project?: string } | undefined;
-
-		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-			requestUrl = input.toString();
-			authorization = new Headers(init?.headers).get("authorization") ?? undefined;
-			requestBody = JSON.parse(String(init?.body));
-			return antigravitySseResponse();
-		}) as unknown as typeof fetch;
-		fetchMock.preconnect = originalFetch.preconnect;
-		global.fetch = fetchMock;
-
-		const ctx = makeAntigravityCtx({
-			authStorage: {
-				getOAuthAccess: async () => ({ accessToken: "oauth-token", projectId: "project-1" }),
-			} as unknown as ModelRegistry["authStorage"],
-			getApiKeyForProvider: async () => {
-				throw new Error("getApiKeyForProvider should not be called when OAuth metadata is present");
-			},
-		});
-
-		const result = await imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(requestUrl).toBe(ANTIGRAVITY_URL);
-		expect(authorization).toBe("Bearer oauth-token");
-		expect(requestBody?.project).toBe("project-1");
-		expect(result.details?.provider).toBe("antigravity");
-		expect(result.details?.imageCount).toBe(1);
-	});
-
-	it("falls back to JSON-parsed getApiKeyForProvider credentials when OAuth access is absent", async () => {
-		let authorization: string | undefined;
-		let requestBody: { project?: string } | undefined;
-
-		const fetchMock: typeof fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-			authorization = new Headers(init?.headers).get("authorization") ?? undefined;
-			requestBody = JSON.parse(String(init?.body));
-			return antigravitySseResponse();
-		}) as unknown as typeof fetch;
-		fetchMock.preconnect = originalFetch.preconnect;
-		global.fetch = fetchMock;
-
-		const ctx = makeAntigravityCtx({
-			authStorage: {
-				getOAuthAccess: async () => undefined,
-			} as unknown as ModelRegistry["authStorage"],
-			getApiKeyForProvider: async () => JSON.stringify({ token: "json-token", projectId: "project-json" }),
-		});
-
-		const result = await imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(authorization).toBe("Bearer json-token");
-		expect(requestBody?.project).toBe("project-json");
-	});
-
-	it("does not register for malformed JSON credentials without a token field", async () => {
-		clearFallbackImageProviderEnv();
-
-		const modelRegistry = makeMockRegistry(
-			{
-				authStorage: {
-					getOAuthAccess: async () => undefined,
-				} as unknown as ModelRegistry["authStorage"],
-				getApiKeyForProvider: async () => JSON.stringify({ projectId: "project-without-token" }),
-			},
-			[ANTIGRAVITY_MODEL],
-		);
-		const settings = makeMockSettings("google-antigravity/gemini-3-pro-image");
-
-		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings);
-		// Tool registers because the model is resolvable; credential failure happens at execute time
-		expect(tools).toHaveLength(1);
-	});
-
-	it("accepts JSON credentials with accessToken and honors projectId", async () => {
-		let authorization: string | undefined;
-		let requestBody: { project?: string } | undefined;
-
-		const fetchMock: typeof fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-			authorization = new Headers(init?.headers).get("authorization") ?? undefined;
-			requestBody = JSON.parse(String(init?.body));
-			return antigravitySseResponse();
-		}) as unknown as typeof fetch;
-		fetchMock.preconnect = originalFetch.preconnect;
-		global.fetch = fetchMock;
-
-		const ctx = makeAntigravityCtx({
-			authStorage: {
-				getOAuthAccess: async () => undefined,
-			} as unknown as ModelRegistry["authStorage"],
-			getApiKeyForProvider: async () =>
-				JSON.stringify({ accessToken: "access-token-json", projectId: "project-access" }),
-		});
-
-		const result = await imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx);
-		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-
-		expect(authorization).toBe("Bearer access-token-json");
-		expect(requestBody?.project).toBe("project-access");
-		expect(result.details?.provider).toBe("antigravity");
-	});
-
-	it("registers OAuth access without projectId but fails loudly before fetch", async () => {
-		let fetchCalled = false;
-		const fetchMock: typeof fetch = (async () => {
-			fetchCalled = true;
-			return antigravitySseResponse();
-		}) as unknown as typeof fetch;
-		fetchMock.preconnect = originalFetch.preconnect;
-		global.fetch = fetchMock;
-
-		const modelRegistry = makeMockRegistry(
-			{
-				authStorage: {
-					getOAuthAccess: async () => ({ accessToken: "oauth-token-without-project" }),
-				} as unknown as ModelRegistry["authStorage"],
-				getApiKeyForProvider: async () => {
-					throw new Error("getApiKeyForProvider should not be called when OAuth access token is present");
-				},
-			},
-			[ANTIGRAVITY_MODEL],
-		);
-		const settings = makeMockSettings("google-antigravity/gemini-3-pro-image");
-
-		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings);
-		expect(tools).toHaveLength(1);
-
-		const ctx = makeAntigravityCtx(modelRegistry);
-		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
-			/projectId.*google-antigravity|google-antigravity.*projectId/s,
-		);
-		await expect(imageGenTool.execute("call-2", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(/login/);
-		expect(fetchCalled).toBe(false);
-	});
-
-	it("registers the tool for a raw-token-only credential but fails loudly without a projectId", async () => {
-		let fetchCalled = false;
-		const fetchMock: typeof fetch = (async () => {
-			fetchCalled = true;
-			return antigravitySseResponse();
-		}) as unknown as typeof fetch;
-		fetchMock.preconnect = originalFetch.preconnect;
-		global.fetch = fetchMock;
-
-		const modelRegistry = makeMockRegistry(
-			{
-				authStorage: {
-					getOAuthAccess: async () => undefined,
-				} as unknown as ModelRegistry["authStorage"],
-				getApiKeyForProvider: async () => "raw-token",
-			},
-			[ANTIGRAVITY_MODEL],
-		);
-		const settings = makeMockSettings("google-antigravity/gemini-3-pro-image");
-
-		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings);
-		expect(tools).toHaveLength(1);
-
-		const ctx = makeAntigravityCtx(modelRegistry);
-		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
-			/projectId.*google-antigravity|google-antigravity.*projectId/s,
-		);
-		await expect(imageGenTool.execute("call-2", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(/login/);
-		expect(fetchCalled).toBe(false);
 	});
 });
 
@@ -1660,6 +1392,32 @@ describe("imageGenTool image transport capability enforcement", () => {
 });
 
 describe("imageGenTool modelRoles.image resolution", () => {
+	it("surfaces HTTP 503 from the first available image role model without trying the second", async () => {
+		const getApiKey = vi.fn(async (_model: Model) => "test-image-key");
+		const getApiKeyForProvider = vi.fn(async () => "test-image-key");
+		const requests: Array<{ url: string; model: string }> = [];
+		const fetchMock: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push({ url: input.toString(), model: JSON.parse(String(init?.body)).model });
+			return new Response(JSON.stringify({ error: { message: "Image provider unavailable" } }), {
+				status: 503,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+		fetchMock.preconnect = originalFetch.preconnect;
+		global.fetch = fetchMock;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL, OPENAI_MODEL]);
+		ctx.settings = makeMockSettings(["openrouter/google/gemini-3-pro-image-preview", "openai/gpt-5.5"]);
+
+		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
+			"OpenRouter image request failed (503): Image provider unavailable",
+		);
+		expect(requests).toEqual([{ url: "https://openrouter.ai/api/v1/chat/completions", model: OPENROUTER_MODEL.id }]);
+		expect(getApiKey).toHaveBeenCalledTimes(1);
+		expect(getApiKey.mock.calls[0]?.[0]).toBe(OPENROUTER_MODEL);
+		expect(getApiKeyForProvider).not.toHaveBeenCalled();
+	});
+
 	it("fails closed when the tool context has no session settings", async () => {
 		const ctx: CustomToolContext = {
 			sessionManager: {
@@ -1702,5 +1460,33 @@ describe("imageGenTool modelRoles.image resolution", () => {
 		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
 			/No image model configured/,
 		);
+	});
+});
+
+describe("generate_image input paths", () => {
+	it.skipIf(process.platform === "win32")("refuses a FIFO input path instead of blocking", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "image-gen-special-"));
+		const fifo = path.join(dir, "input.png");
+		try {
+			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+			const work = imageGenTool
+				.execute("call-fifo", { subject: "a cat", input: [{ path: fifo }] }, undefined, makeOpenRouterCtx())
+				.then(
+					() => "OK" as const,
+					(error: unknown) => error,
+				);
+			const outcome = await Promise.race([work, Bun.sleep(1_500).then(() => "HUNG" as const)]);
+			if (outcome === "HUNG") {
+				// Release the blocked reader so the test process can exit.
+				try {
+					nodeFs.closeSync(nodeFs.openSync(fifo, nodeFs.constants.O_WRONLY | nodeFs.constants.O_NONBLOCK));
+				} catch {}
+				await work;
+			}
+			expect(outcome).toBeInstanceOf(Error);
+			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

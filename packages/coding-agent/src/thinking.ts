@@ -4,7 +4,7 @@ import {
 	type Effort,
 	getMiniMaxThinkingMode,
 	getSupportedEfforts,
-	isAnthropicThinkingAlwaysOn,
+	isAnthropicThinkingAlwaysOnModel,
 	THINKING_EFFORTS,
 } from "@gajae-code/ai/model-thinking";
 import type { Model } from "@gajae-code/ai/types";
@@ -57,7 +57,22 @@ export function toReasoningEffort(level: ThinkingLevel | undefined): Effort | un
  * thinking is omitted and reject an explicit disable, so Off would be shown but not applied.
  */
 export function modelSupportsThinkingOff(model: Model | undefined): boolean {
-	return model === undefined || !isAnthropicThinkingAlwaysOn(model.id);
+	return model === undefined || !isAnthropicThinkingAlwaysOnModel(model);
+}
+
+export function getSelectableThinkingLevels(model: Model): ThinkingLevel[] {
+	const levels: ThinkingLevel[] = modelSupportsThinkingOff(model) ? [ThinkingLevel.Off] : [];
+	let efforts: readonly string[];
+	try {
+		efforts = getSupportedEfforts(model);
+	} catch {
+		return levels;
+	}
+	for (const effort of efforts) {
+		const level = parseThinkingLevel(effort);
+		if (level && !levels.includes(level)) levels.push(level);
+	}
+	return levels;
 }
 
 /** Lowest real effort of an always-on model, which is what an Off request resolves to. */

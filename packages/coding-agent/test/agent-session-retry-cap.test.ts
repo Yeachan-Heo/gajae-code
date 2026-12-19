@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent } from "@gajae-code/agent-core";
 import { type AssistantMessage, getBundledModel, type Model } from "@gajae-code/ai";
+import { classifyGoogleInteractionsError } from "@gajae-code/ai/providers/google-interactions-errors";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE } from "@gajae-code/ai/utils/fallback-transport";
@@ -226,6 +227,67 @@ describe("AgentSession retry delay cap", () => {
 		expect(last.stopReason).toBe("stop");
 		expect(session.isStreaming).toBe(false);
 		expect(session.isRetrying).toBe(false);
+	});
+
+	it.each([
+		[
+			"daily quota",
+			JSON.stringify({
+				error: {
+					code: 429,
+					message: "You have reached today's request limit for this model.",
+					status: "RESOURCE_EXHAUSTED",
+				},
+			}),
+		],
+		[
+			"model not on the plan",
+			JSON.stringify({
+				error: {
+					code: 429,
+					message: "Rate limit exceeded for model gemini-x (limit: 0 requests per day)",
+					status: "RESOURCE_EXHAUSTED",
+				},
+			}),
+		],
+	] as const)("does not retry a Google AI Ultra %s error despite its 429 status", async (_label, body) => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const { message } = classifyGoogleInteractionsError({
+			status: 429,
+			headers: new Headers(),
+			body,
+			modelId: "gemini-x",
+		});
+		const mock = createMockModel({ responses: [{ throw: message }, { content: ["unexpected retry"] }] });
+		let attempts = 0;
+		const agent = new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (requestedModel, context, options) => {
+				attempts++;
+				return mock.stream(requestedModel, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxDelayMs": 100,
+		});
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStarts: AutoRetryStartEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStarts.push(event);
+		});
+
+		await session.prompt("Trigger the quota error");
+		await session.waitForIdle();
+
+		expect(attempts).toBe(1);
+		expect(retryStarts).toHaveLength(0);
+		expect(lastAssistant(session).stopReason).toBe("error");
 	});
 
 	it("still retries normally when the delay is under retry.maxDelayMs", async () => {

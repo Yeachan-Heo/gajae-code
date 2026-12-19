@@ -155,6 +155,11 @@ const controls = [
 	["C62", "model.select", "Select a concrete model with explicit session or global default scope."],
 	["C63", "model.profile.select", "Select a profile with explicit session or global default scope."],
 	["C64", "config.write", "Validate and write configuration with explicit session, global, or project scope."],
+	[
+		"C93",
+		"model.defaults.write",
+		"Atomically write global model role defaults, retry chains, cycle order, and the compaction token limit.",
+	],
 	["C65", "auth.start", "Start a secure-local provider authorization flow."],
 	["C66", "auth.answer", "Answer an exact secure-local authorization challenge."],
 	["C67", "auth.cancel", "Cancel an exact secure-local authorization flow."],
@@ -170,6 +175,17 @@ const controls = [
 		"C87",
 		"auth.import.apply",
 		"Import discovered credentials where a provider has none, through secure-local authority.",
+	],
+	["C90", "provider.preset.add", "Add a provider preset to models.yml through secure-local authority."],
+	[
+		"C91",
+		"provider.custom.add",
+		"Add a custom OpenAI- or Anthropic-compatible provider through secure-local authority.",
+	],
+	[
+		"C92",
+		"provider.endpoint.set",
+		"Write a provider's endpoint settings to models.yml through secure-local authority.",
 	],
 ] as const;
 
@@ -238,7 +254,11 @@ const queries = [
 	],
 	["Q33", "permission.requests.list", "Read the live session-owned pending external permission requests."],
 	["Q34", "ask.requests.list", "List pending ordinary interactive ask requests and their answer schemas."],
-	["Q35", "model.roles.get", "Observe configured and effective task-role models and their selection source."],
+	[
+		"Q35",
+		"model.roles.get",
+		"Observe task-role selections plus global model-role defaults, cycle order, and the compaction token limit.",
+	],
 	[
 		"Q36",
 		"auth.providers.status",
@@ -262,6 +282,16 @@ const queries = [
 		"auth.accounts.list",
 		"List one provider's stored accounts without credentials under secure-local authority.",
 	],
+	[
+		"Q55",
+		"provider.presets.list",
+		"List provider presets and their key and configuration state under secure-local authority.",
+	],
+	[
+		"Q56",
+		"provider.endpoint.get",
+		"Read a provider's endpoint settings and their sources under secure-local authority.",
+	],
 ] as const;
 
 const queryAliases: Readonly<Record<string, readonly string[]>> = {
@@ -278,7 +308,7 @@ const reverse = [
 ] as const;
 
 function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
-	if (["C38", "C65", "C66", "C67", "C68", "C84", "C85", "C86", "C87"].includes(id))
+	if (["C38", "C65", "C66", "C67", "C68", "C84", "C85", "C86", "C87", "C90", "C91", "C92"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -296,7 +326,25 @@ function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
 			acp: "prohibited",
 			daemonCli: "machine_only",
 		});
-	if (["C61", "C62", "C63", "C64", "C69", "C70", "C72", "C73", "C74", "C75", "C76", "C77", "C78", "C79"].includes(id))
+	if (
+		[
+			"C61",
+			"C62",
+			"C63",
+			"C64",
+			"C93",
+			"C69",
+			"C70",
+			"C72",
+			"C73",
+			"C74",
+			"C75",
+			"C76",
+			"C77",
+			"C78",
+			"C79",
+		].includes(id)
+	)
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -384,6 +432,21 @@ function controlErrors(id: string): string[] {
 	if (["C80", "C81"].includes(id))
 		return ["invalid_input", "resource_gone", "busy", "unknown_effect", "redaction_failed"];
 	if (["C82", "C83"].includes(id)) return ["invalid_input", "resource_gone", "busy"];
+	if (["C90", "C91", "C92"].includes(id))
+		return [
+			"invalid_input",
+			"busy",
+			"settings_locked",
+			"resource_gone",
+			"unavailable",
+			"already_exists",
+			"discovery_failed",
+			"signed_in_accounts",
+			"credential_required",
+			"credential_rebind_required",
+			"unsupported_endpoint",
+			"provider_setup_failed",
+		];
 	if (id === "C84")
 		return [
 			"invalid_input",
@@ -444,15 +507,24 @@ function controlErrors(id: string): string[] {
 		C21: ["invalid_request", "busy", "live_session"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
+		C65: ["invalid_request", "busy", "credential_origin_required"],
 		// A key the provider check rejects, or a check that could not run, is reported by fixed code.
-		C68: ["invalid_request", "busy", "invalid_key", "network", "timeout", "provider_unavailable"],
+		C68: [
+			"invalid_request",
+			"busy",
+			"invalid_key",
+			"network",
+			"timeout",
+			"provider_unavailable",
+			"credential_origin_required",
+		],
 		// An account in an auth broker's store is removed on the broker host, not through this control.
 		C85: ["invalid_request", "busy", "broker_managed"],
 		C39: ["provider_required", "registration_failed"],
 		C40: ["provider_required", "registration_failed"],
 		C42: ["unknown_tool", "required_tool", "revision_conflict", "live_session"],
 		C43: ["already_delivered", "resource_gone", "revision_conflict"],
-		C44: ["already_delivered", "invalid_position", "resource_gone"],
+		C44: ["already_delivered", "invalid_position", "queue_not_movable", "resource_gone"],
 		C45: ["already_delivered", "invalid_message", "resource_gone"],
 		C46: ["unknown_extension", "reload_failed", "revision_conflict"],
 		C47: ["busy", "clear_failed", "live_session"],
@@ -461,6 +533,7 @@ function controlErrors(id: string): string[] {
 		C50: ["nothing_to_retry", "busy"],
 		C51: ["retry_not_pending"],
 		C52: ["not_foldable", "already_backgrounded", "no_active_bash"],
+		C53: ["invalid_input", "authentication_failed", "unknown_provider", "busy"],
 		C54: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
 		C55: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
 		C56: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
@@ -477,6 +550,7 @@ function controlErrors(id: string): string[] {
 			"persistence_unavailable",
 			"preference_failed",
 		],
+		C93: ["invalid_input", "stale_preferences", "preference_busy", "persistence_unavailable", "preference_failed"],
 		C58: ["invalid_input", "provider_lease_conflict"],
 		C59: ["invalid_input", "resource_gone"],
 	};
@@ -501,7 +575,7 @@ function queryContinuityClass(id: string): QueryContinuityClass {
 }
 
 function queryDisposition(id: string): Record<Adapter, AdapterDisposition> {
-	if (["Q36", "Q37", "Q38", "Q50"].includes(id))
+	if (["Q36", "Q37", "Q38", "Q50", "Q55", "Q56"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
 			discord: "prohibited",
@@ -533,6 +607,7 @@ function queryErrors(id: string): string[] {
 		"response_too_large",
 	];
 	if (["Q36", "Q37", "Q38", "Q50"].includes(id)) return [...common, "operation_prohibited", "internal"];
+	if (["Q55", "Q56"].includes(id)) return [...common, "operation_prohibited", "internal", "provider_setup_failed"];
 	if (id === "Q39") return [...common, ...controlErrors("C69")];
 	if (["Q40", "Q41", "Q42"].includes(id)) return [...common, ...controlErrors("C72")];
 	if (id === "Q46") return [...common, "busy"];
@@ -589,6 +664,9 @@ export const OPERATIONS: readonly Operation[] = [
 								"C81",
 								"C82",
 								"C83",
+								"C90",
+								"C91",
+								"C92",
 							] as string[]
 						).includes(id)
 					? ("fast_lane" as const)

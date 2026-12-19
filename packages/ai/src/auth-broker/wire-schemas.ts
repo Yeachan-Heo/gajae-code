@@ -15,6 +15,7 @@ import {
 	isCanonicalMCPOAuthBinding,
 	isMCPOAuthBindingTransportAdmitted,
 	REMOTE_REFRESH_SENTINEL,
+	resolveMCPOAuthResourceOrigin,
 } from "../auth-storage";
 import { usageReportSchema } from "../usage";
 
@@ -34,10 +35,13 @@ export const mcpOAuthBindingSchema = z
 	.strict()
 	.refine(isCanonicalMCPOAuthBinding, { message: "MCP OAuth binding must use canonical HTTP(S) URLs" });
 
+const credentialOriginSchema = z.string().refine(origin => resolveMCPOAuthResourceOrigin(origin) === origin);
+
 /** Real OAuth credential (broker-side) — refresh token is the actual upstream value. */
 export const oauthCredentialSchema = z
 	.object({
 		type: z.literal("oauth"),
+		origin: credentialOriginSchema.optional(),
 		refresh: z
 			.string()
 			.min(1)
@@ -58,17 +62,24 @@ export const oauthCredentialSchema = z
 		organizationId: z.string().optional(),
 		organizationName: z.string().optional(),
 		mcpBinding: mcpOAuthBindingSchema.optional(),
+		/** P-256 private JWK of a DPoP-bound login (Google AI Ultra); accepted on writes only. */
+		dpopKey: z
+			.object({ kty: z.literal("EC"), crv: z.literal("P-256"), x: z.string(), y: z.string(), d: z.string() })
+			.strict()
+			.optional(),
+		dpopNonce: z.string().optional(),
 	})
 	.strict();
 
-/** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel. */
-export const remoteOauthCredentialSchema = oauthCredentialSchema.extend({
+/** OAuth credential as it appears in broker snapshots — refresh replaced with sentinel, DPoP state withheld. */
+export const remoteOauthCredentialSchema = oauthCredentialSchema.omit({ dpopKey: true, dpopNonce: true }).extend({
 	refresh: z.literal(REMOTE_REFRESH_SENTINEL),
 });
 
 export const apiKeyCredentialSchema = z
 	.object({
 		type: z.literal("api_key"),
+		origin: credentialOriginSchema.optional(),
 		key: z.string().min(1),
 	})
 	.strict();
@@ -227,6 +238,7 @@ export const credentialRefreshRequestSchema = z
 		clientId: z.string().optional(),
 		clientSecret: z.string().optional(),
 		expectedRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+		rejectedAccessToken: z.string().optional(),
 	})
 	.strict();
 
@@ -262,6 +274,15 @@ const credentialIfAbsentReasonSchema = z.enum([
 	"skipped-existing-fallback",
 	"skipped-invalid",
 ]);
+
+export const credentialReplaceRequestSchema = z
+	.object({
+		provider: z.string().min(1),
+		credentials: z.array(writableAuthCredentialSchema),
+	})
+	.strict();
+
+export const credentialReplaceResponseSchema = z.object({ ok: z.literal(true) }).strict();
 
 export const credentialUploadRequestSchema = z
 	.object({

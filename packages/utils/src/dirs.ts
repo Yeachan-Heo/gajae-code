@@ -843,13 +843,6 @@ export function getWorktreeDir(segment: string): string {
 	return path.join(getWorktreesDir(), segment);
 }
 
-/** Get the GPU cache path (~/.gjc/gpu_cache.json). */
-export function getGpuCachePath(): string {
-	const defaultAgentDir = path.join(dirs.trustedHome, dirs.configDirName, "agent");
-	if (path.resolve(dirs.agentDir) !== path.resolve(defaultAgentDir)) return path.join(dirs.agentDir, "gpu_cache.json");
-	return dirs.rootSubdir("gpu_cache.json", "cache");
-}
-
 /**
  * Get the GitHub view cache database path (~/.gjc/cache/github-cache.db).
  * Honors the `GJC_GITHUB_CACHE_DB` env var when set so tests can isolate the
@@ -948,6 +941,11 @@ export function getPromptsDir(agentDir?: string): string {
 /** Get the user-level Python modules directory (~/.gjc/agent/modules). */
 export function getAgentModulesDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "modules");
+}
+
+/** Get the per-user session-local roots directory under the agent state category. */
+export function getLocalRootsDir(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, "local", "state");
 }
 
 /** Get the memories directory (~/.gjc/agent/memories). */

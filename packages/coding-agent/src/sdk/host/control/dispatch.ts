@@ -266,6 +266,12 @@ function invokeAbort(
 		idempotencyKey,
 	);
 }
+// ACP and raw SDK callers share this per-invocation option. It requests a hold,
+// not permission to deliver results; the session still checks ownership.
+function requestsAwaitedHold(input: ControlInput): boolean {
+	return Object.hasOwn(input, "holdAwaitedJobs") && input.holdAwaitedJobs === true;
+}
+
 function invoke(
 	surface: ControlSurface,
 	operation: string,
@@ -276,7 +282,13 @@ function invoke(
 ): Promise<ControlValue> | ControlValue {
 	switch (operation) {
 		case "turn.prompt":
-			return surface.prompt(text(input), input.images, input.clientRef as string | undefined, input.stagedImages);
+			return surface.prompt(
+				text(input),
+				input.images,
+				input.clientRef as string | undefined,
+				input.stagedImages,
+				requestsAwaitedHold(input),
+			);
 		case "turn.image.begin":
 			if (!surface.imageBegin) invalidInput("Image uploads are not installed for this session.");
 			return surface.imageBegin(input);
@@ -331,6 +343,7 @@ function invoke(
 				text(input, "name"),
 				input.args,
 				typeof input.clientRef === "string" ? input.clientRef : undefined,
+				requestsAwaitedHold(input),
 			);
 		case "mode.plan.set":
 			return surface.setPlanMode(input.on as boolean);
@@ -339,6 +352,7 @@ function invoke(
 		case "todo.replace":
 			return surface.replaceTodo(input.items);
 		case "model.role.set":
+		case "model.defaults.write":
 		case "model.select":
 		case "model.profile.select":
 		case "config.write":
@@ -429,6 +443,12 @@ function invoke(
 			if (!surface.authorizationControl)
 				throw new TypedControlError("unavailable", "Authorization controls are unavailable.");
 			return surface.authorizationControl(operation, input);
+		case "provider.preset.add":
+		case "provider.custom.add":
+		case "provider.endpoint.set":
+			if (!surface.providerSetupControl)
+				throw new TypedControlError("unavailable", "Provider setup controls are unavailable.");
+			return surface.providerSetupControl(operation, input);
 		case "host_tools.register":
 			return surface.registerHostTools(input.defs);
 		case "host_uri.register":
@@ -714,18 +734,21 @@ export function dispatchControl(
 	// waits for that worker. Correlated steer admission remains deduplicated by
 	// the runtime reconciliation store, independently of this dispatch chain.
 	//
-	// An ask answer is the same kind of feedback: the turn waits for the pending
-	// ask, so an ordered control that waits for the turn (model.set during a run
-	// waits at the session admission boundary) would otherwise hold the chain
-	// while the turn waits for the answer queued behind it. The answer is
-	// addressed by ask id and the pending-ask registry refuses a stale id, so it
-	// needs no ordering against other controls. Unlike turn.steer it does not
-	// wait for a pending replacement barrier: a replacement queued behind that
-	// same control would hold the answer in the same way.
+	// An ask answer or workflow gate resolution is the same kind of feedback: the
+	// turn waits for the pending ask or workflow gate, so an ordered control that
+	// waits for the turn (model.set during a run waits at the session admission
+	// boundary) would otherwise hold the chain while the turn waits for the answer
+	// queued behind it. Each is addressed by request or gate id and the pending-ask
+	// registry / WorkflowGateBroker refuses stale or duplicate ids, so none needs
+	// ordering against other controls. Unlike turn.steer they do not wait for a
+	// pending replacement barrier: a replacement queued behind that same control
+	// would hold the answer in the same way.
 	return row.idempotency === "ordered" &&
 		row.sdkId !== "retry.now" &&
 		row.sdkId !== "turn.steer" &&
-		row.sdkId !== "ask.answer"
+		row.sdkId !== "ask.answer" &&
+		row.sdkId !== "workflow.gate_answer" &&
+		row.sdkId !== "workflow.plan_approve"
 		? serialize(surface, work)
 		: work();
 }

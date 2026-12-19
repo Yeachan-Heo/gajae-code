@@ -560,6 +560,20 @@ describe("SessionManager closeStrict retryable-close ownership", () => {
 		expect(outcome.kind).toBe("closed");
 	});
 
+	it("releases process cwd ownership when ordinary close joins strict close", async () => {
+		const manager = SessionManager.inMemory();
+		const successor = SessionManager.inMemory();
+		try {
+			expect(SessionManager.claimProcessCwdOwnership(manager)).toBe(true);
+			const [outcome] = await Promise.all([manager.closeStrict(), manager.close()]);
+			expect(outcome.kind).toBe("closed");
+			expect(SessionManager.claimProcessCwdOwnership(successor)).toBe(true);
+		} finally {
+			SessionManager.releaseProcessCwdOwnership(manager);
+			await successor.close();
+		}
+	});
+
 	it("retains ownership across a certified pre-dispatch failure and closes on retry", async () => {
 		const storage = new RetryableFirstCloseStorage();
 		const sm = SessionManager.create("/cwd", "/sessions", storage);
@@ -599,7 +613,9 @@ describe("SessionManager closeStrict retryable-close ownership", () => {
 		// `SessionStorageWriterRetryableCloseError` BEFORE dispatching the
 		// underlying close. The manager must surface the retryable failure
 		// (never manufacture `closed`) and RETAIN the writer.
+		const pending = sm.closeStrict();
 		const r1: SessionManagerCloseOutcome = await sm.flushAndCloseStrict();
+		expect(await pending).toEqual(r1);
 		expect(r1.kind).toBe("close_failed_retryable");
 		// The failure was certified pre-dispatch: no successful close ran.
 		expect(storage.closeAttempts).toBe(1);

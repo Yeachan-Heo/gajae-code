@@ -532,6 +532,23 @@ describe("AgentSession /btw isolation", () => {
 		expect(harness.model.calls[0]?.options?.sessionId).toStartWith("main-cache-affinity:btw:");
 	});
 
+	it("keeps provider session identity stable within a side conversation and distinct across scopes", async () => {
+		const harness = createHarness({ providerCacheSessionId: "main-cache-affinity" });
+		const scope = harness.session.createBtwConversationScope("btw test instruction");
+		for (const question of ["first", "follow-up"]) {
+			await harness.session.runEphemeralTurn({ purpose: "btw", turn: { question, scope } });
+		}
+		const other = harness.session.createBtwConversationScope("btw test instruction");
+		await harness.session.runEphemeralTurn({ purpose: "btw", turn: { question: "other", scope: other } });
+		expect(harness.model.calls.map(call => call.options?.providerSessionId)).toEqual([
+			scope.sideSessionId,
+			scope.sideSessionId,
+			other.sideSessionId,
+		]);
+		expect(other.sideSessionId).not.toBe(scope.sideSessionId);
+		expect(harness.session.agent.providerSessionId).toBe("main-cache-affinity");
+	});
+
 	it("reaches a unique side provider event while the main provider request remains active and unchanged", async () => {
 		const mainRelease = Promise.withResolvers<void>();
 		const mainStarted = Promise.withResolvers<AbortSignal | undefined>();

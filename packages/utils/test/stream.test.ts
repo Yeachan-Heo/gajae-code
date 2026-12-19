@@ -348,4 +348,84 @@ describe("readSseEvents", () => {
 		// Generous bound: the previous quadratic implementation needed >5s here.
 		expect(elapsed).toBeLessThan(2000);
 	});
+
+	it("strips leading UTF-8 BOM across chunk boundaries and ignores leading blank lines", async () => {
+		const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+		const stream = bytesStreamFromChunks([
+			bom.subarray(0, 2),
+			new Uint8Array([...bom.subarray(2), ...encoder.encode("data: bom-ok\n\n\n\ndata: after-blanks\n\n")]),
+		]);
+		const events = await collectAsync(readSseEvents(stream));
+		expect(events).toEqual([
+			{ event: null, data: "bom-ok", raw: ["data: bom-ok"] },
+			{ event: null, data: "after-blanks", raw: ["data: after-blanks"] },
+		]);
+	});
+
+	it("handles bare data/event field names, unknown fields, and empty chunks", async () => {
+		const stream = bytesStreamFromChunks([
+			new Uint8Array(0),
+			encoder.encode("id: 7\nretry: 100\nevent\ndata\ndata: tail\n\n"),
+			new Uint8Array(0),
+		]);
+		const events = await collectAsync(readSseEvents(stream));
+		expect(events).toEqual([
+			{
+				event: "",
+				data: "\ntail",
+				raw: ["id: 7", "retry: 100", "event", "data", "data: tail"],
+			},
+		]);
+	});
+
+	it("releases reader lock and cancels source on pre-aborted signal, mid-stream abort, and early break", async () => {
+		let preCancelled = false;
+		const preAborted = new AbortController();
+		preAborted.abort("pre-aborted");
+		const preStream = new ReadableStream<Uint8Array>({
+			start() {},
+			cancel() {
+				preCancelled = true;
+			},
+		});
+		expect(await collectAsync(readSseEvents(preStream, preAborted.signal))).toEqual([]);
+		expect(preCancelled).toBe(true);
+		expect(preStream.locked).toBe(false);
+
+		let midCancelled = false;
+		const midAbort = new AbortController();
+		const midStream = new ReadableStream<Uint8Array>({
+			start(c) {
+				c.enqueue(encoder.encode("data: partial"));
+			},
+			cancel() {
+				midCancelled = true;
+			},
+		});
+		const midGen = readSseEvents(midStream, midAbort.signal);
+		const pendingRead = midGen.next();
+		await Bun.sleep(10);
+		midAbort.abort("mid-abort");
+		expect(await pendingRead).toEqual({ value: undefined, done: true });
+		expect(midCancelled).toBe(true);
+		expect(midStream.locked).toBe(false);
+
+		let breakCancelled = false;
+		const breakStream = new ReadableStream<Uint8Array>({
+			start(c) {
+				c.enqueue(encoder.encode("data: one\n\ndata: two\n\n"));
+			},
+			cancel() {
+				breakCancelled = true;
+			},
+		});
+		const seen: string[] = [];
+		for await (const ev of readSseEvents(breakStream)) {
+			seen.push(ev.data);
+			break;
+		}
+		expect(seen).toEqual(["one"]);
+		expect(breakCancelled).toBe(true);
+		expect(breakStream.locked).toBe(false);
+	});
 });

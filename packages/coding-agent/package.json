@@ -1,7 +1,7 @@
 {
 	"type": "module",
 	"name": "@gajae-code/coding-agent",
-	"version": "0.22.2",
+	"version": "0.23.0",
 	"description": "Gajae Code CLI with read, bash, edit, write tools and session management",
 	"homepage": "https://gajae-code.com",
 	"author": "Yeachan-Heo and Gajae Code Contributors",
@@ -56,13 +56,14 @@
 	"dependencies": {
 		"@agentclientprotocol/sdk": "catalog:",
 		"@babel/parser": "catalog:",
-		"@mozilla/readability": "catalog:",
-		"@gajae-code/stats": "catalog:",
 		"@gajae-code/agent-core": "catalog:",
 		"@gajae-code/ai": "catalog:",
 		"@gajae-code/natives": "catalog:",
+		"@gajae-code/stats": "catalog:",
 		"@gajae-code/tui": "catalog:",
 		"@gajae-code/utils": "catalog:",
+		"@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+		"@mozilla/readability": "catalog:",
 		"@puppeteer/browsers": "catalog:",
 		"@types/turndown": "catalog:",
 		"@xterm/headless": "catalog:",
@@ -81,6 +82,7 @@
 		"marked": "catalog:",
 		"music-metadata": "11.14.0",
 		"puppeteer-core": "catalog:",
+		"quickjs-emscripten-core": "0.32.0",
 		"rss-parser": "3.13.0",
 		"turndown": "catalog:",
 		"turndown-plugin-gfm": "catalog:",
@@ -334,14 +336,6 @@
 		"./edit/modes/*": {
 			"types": "./src/edit/modes/*.ts",
 			"import": "./src/edit/modes/*.ts"
-		},
-		"./hashline": {
-			"types": "./src/hashline/index.ts",
-			"import": "./src/hashline/index.ts"
-		},
-		"./hashline/*": {
-			"types": "./src/hashline/*.ts",
-			"import": "./src/hashline/*.ts"
 		},
 		"./exec/*": {
 			"types": "./src/exec/*.ts",

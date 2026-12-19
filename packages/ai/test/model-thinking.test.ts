@@ -164,7 +164,7 @@ describe("model thinking metadata", () => {
 	});
 
 	it("exposes Alibaba DeepSeek V4.1 Flash, V4 Pro 0813, and GLM-5.3 efforts", () => {
-		for (const id of ["deepseek-v4.1-flash", "deepseek-v4-pro-0813"] as const) {
+		for (const id of ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "deepseek-v4-pro-0813"] as const) {
 			const model = createModel({
 				id,
 				api: "openai-completions",
