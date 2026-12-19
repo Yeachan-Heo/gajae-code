@@ -6,7 +6,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
-import type { ConfiguredModelChainEntry as SharedConfiguredModelChainEntry } from "@gajae-code/agent-core/compaction";
+import {
+	getAnthropicNativeCompactionProviderPayload,
+	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
+} from "@gajae-code/agent-core/compaction";
 import type {
 	ImageContent,
 	Message,
@@ -3796,6 +3799,8 @@ function projectSessionContext(
 
 	if (compaction) {
 		const providerPayload: ProviderPayload | undefined = (() => {
+			const anthropic = getAnthropicNativeCompactionProviderPayload(compaction.preserveData);
+			if (anthropic) return anthropic;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
 			if (!candidate || typeof candidate !== "object") return undefined;
 			const remote = candidate as { provider?: unknown; replacementHistory?: unknown };
@@ -3807,7 +3812,8 @@ function projectSessionContext(
 				items: remote.replacementHistory as Array<Record<string, unknown>>,
 			};
 		})();
-		const remoteReplacementHistory = providerPayload?.items;
+		const remoteReplacementHistory =
+			providerPayload?.type === "openaiResponsesHistory" ? providerPayload.items : undefined;
 
 		// Emit summary first
 		messages.push(

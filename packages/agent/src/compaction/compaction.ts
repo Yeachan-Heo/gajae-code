@@ -7,6 +7,7 @@
 
 import * as os from "node:os";
 import {
+	type AnthropicCompactionPayload,
 	type AssistantMessage,
 	clampThinkingLevelForModel,
 	Effort,
@@ -22,7 +23,12 @@ import { normalizeMessagesForProvider, normalizeTools } from "../agent-loop";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
-import { requestAnthropicNativeCompaction, shouldUseAnthropicNativeCompaction } from "./anthropic";
+import {
+	getAnthropicNativeCompactionProviderPayload,
+	requestAnthropicNativeCompaction,
+	shouldUseAnthropicNativeCompaction,
+	withAnthropicNativeCompactionPreserveData,
+} from "./anthropic";
 import type { CompactionEntry, SessionEntry } from "./entries";
 import { SummarizationProviderError } from "./errors";
 import {
@@ -2031,6 +2037,7 @@ export function prepareCompaction(
 			prevCompaction.tokensBefore,
 			prevCompaction.timestamp,
 			prevCompaction.shortSummary,
+			getAnthropicNativeCompactionProviderPayload(prevCompaction.preserveData),
 		);
 		const keptFrom = pathEntries.findIndex(entry => entry.id === prevCompaction.firstKeptEntryId);
 		for (let i = keptFrom; i >= 0 && i < prevCompactionIndex; i++) {
@@ -2148,7 +2155,10 @@ export async function compact(
 		onPayload: options?.onPayload,
 	};
 
-	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
+	let preserveData = withAnthropicNativeCompactionPreserveData(
+		withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined),
+		undefined,
+	);
 	if (settings.remoteEnabled !== false && shouldUseOpenAiRemoteCompaction(model)) {
 		const previousRemoteCompaction = getPreservedOpenAiRemoteCompactionData(previousPreserveData);
 		const remoteMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
@@ -2174,7 +2184,7 @@ export async function compact(
 						endpointConfiguration: summaryOptions.endpointConfiguration,
 					},
 				);
-				preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, remote);
+				preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 				summaryOptions.remoteCompactionFallbackHealth?.recordRemoteCompactionFallback({
 					kind: "success",
 					model: model.id,
@@ -2224,7 +2234,13 @@ export async function compact(
 	);
 
 	if (nativeSummary !== undefined) {
-		summary = nativeSummary;
+		summary = nativeSummary.summary;
+		if (nativeSummary.providerPayload) {
+			preserveData = withAnthropicNativeCompactionPreserveData(preserveData, {
+				provider: nativeSummary.providerPayload.provider,
+				block: nativeSummary.providerPayload.block,
+			});
+		}
 	} else if (isSplitTurn && turnPrefixMessages.length > 0 && messagesToSummarize.length === 0 && previousSummary) {
 		// The turn right after a compaction is being split, so the previous summary is the whole
 		// history. Fold the prefix into it through the update format: the result stays one bounded
@@ -2324,7 +2340,7 @@ async function tryAnthropicNativeSummary(
 	customInstructions: string | undefined,
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
-): Promise<string | undefined> {
+): Promise<{ summary: string; providerPayload?: AnthropicCompactionPayload } | undefined> {
 	const {
 		messagesToSummarize,
 		turnPrefixMessages,
@@ -2381,7 +2397,7 @@ async function tryAnthropicNativeSummary(
 			);
 		}
 		const { maxTokens } = budgets;
-		const summary = await requestAnthropicNativeCompaction(
+		const native = await requestAnthropicNativeCompaction(
 			model,
 			{
 				systemPrompt: options.systemPrompt,
@@ -2411,7 +2427,7 @@ async function tryAnthropicNativeSummary(
 			options.telemetry,
 		);
 		const boundedSummary = boundSummaryToOutputBudgetToTokens(
-			preserveRecordedUserLanguage(summary, previousSummary),
+			preserveRecordedUserLanguage(native.summary, previousSummary),
 			maxTokens,
 			"the native summary",
 		);
@@ -2420,7 +2436,9 @@ async function tryAnthropicNativeSummary(
 			model: model.id,
 			provider: model.provider,
 		});
-		return boundedSummary;
+		return native.providerPayload
+			? { summary: boundedSummary, providerPayload: native.providerPayload }
+			: { summary: boundedSummary };
 	} catch (err) {
 		if (signal?.aborted || isAbortError(err)) throw err;
 		const error = err instanceof Error ? err.message : String(err);

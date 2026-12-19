@@ -48,6 +48,7 @@ import { readProviderDiagnostic } from "../provider-diagnostic";
 import { isUsageLimitError } from "../rate-limit-utils";
 import { getEnvApiKey, OUTPUT_FALLBACK_BUFFER } from "../stream";
 import type {
+	AnthropicCompactionBlock,
 	Api,
 	AssistantMessage,
 	CacheRetention,
@@ -73,6 +74,9 @@ import type {
 } from "../types";
 import { resolveServiceTier } from "../types";
 import {
+	createAnthropicCompactionPayload,
+	getAnthropicCompactionPayload,
+	isAnthropicCompactionBlock,
 	isAnthropicOAuthToken,
 	isRecord,
 	normalizeSystemPrompts,
@@ -2512,6 +2516,8 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 	(async () => {
 		const startTime = Date.now();
 		let firstTokenTime: number | undefined;
+		const carriesAnthropicCompactionBlock =
+			getReplayableAnthropicCompactionBlock(context.messages, model) !== undefined;
 
 		const copilotDynamicHeaders =
 			model.provider === "github-copilot"
@@ -2564,7 +2570,10 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (wantsAnthropicPriority && !extraBetas.includes(fastModeBeta)) {
 					extraBetas.push(fastModeBeta);
 				}
-				if (options?.compaction && !extraBetas.includes(ANTHROPIC_COMPACTION_BETA)) {
+				if (
+					(options?.compaction || carriesAnthropicCompactionBlock) &&
+					!extraBetas.includes(ANTHROPIC_COMPACTION_BETA)
+				) {
 					extraBetas.push(ANTHROPIC_COMPACTION_BETA);
 				}
 
@@ -2699,6 +2708,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				);
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
+				}
+				// The compaction request exists to summarize the thinking it was sent. A
+				// payload hook may replace the request, so the signed blocks validated on
+				// the built conversion must still be present in the final wire payload.
+				if (options?.compaction) {
+					assertAnthropicCompactionRetainsSignedThinking(context.messages, nextParams.messages);
 				}
 				// Managed-mode CPA steering (issue #4338): a previous managed attempt of
 				// this exact turn recorded a corrective tool-name message. Apply it only
@@ -2862,7 +2877,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 						// the injected defaults. The built-client path already carries the
 						// beta in the client defaults and must not have a request-level
 						// header.
-						...(options?.client && options?.compaction
+						...(options?.client && (options?.compaction || carriesAnthropicCompactionBlock)
 							? { headers: { "anthropic-beta": injectedClientCompactionBetaHeader(options.client) } }
 							: {}),
 					},
@@ -3046,14 +3061,21 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								});
 							} else if (options?.compaction && isRecord(event.content_block)) {
 								// On-demand compaction streams its summary as one whole `compaction`
-								// block (no deltas). The signed block is not replayed; its readable
-								// summary becomes the response text.
+								// block (no deltas). Its readable summary becomes the response text; the
+								// completed signed block is preserved verbatim on the provider payload so
+								// later compatible requests can replay it unchanged.
 								const compactionBlock: Record<string, unknown> = event.content_block;
 								if (compactionBlock.type === "compaction" && typeof compactionBlock.content === "string") {
 									streamedReplayUnsafeContent = true;
 									// Proof for the caller: this response really compacted, even
 									// if a proxy echoes a plain end_turn stop reason.
 									output.compaction = true;
+									if (isAnthropicCompactionBlock(compactionBlock)) {
+										output.providerPayload = createAnthropicCompactionPayload(
+											model.provider,
+											structuredClone(compactionBlock),
+										);
+									}
 									const block: Block = { type: "text", text: compactionBlock.content, index: event.index };
 									output.content.push(block);
 									trackBlockByAnthropicIndex(event.index, block);
@@ -4253,7 +4275,8 @@ type AnthropicCacheParams = MessageCreateParamsStreaming & {
 type AnthropicCacheMode = "automatic" | "explicit" | "none";
 
 function isCacheableContentBlock(block: ContentBlockParam): boolean {
-	if (block.type === "thinking" || block.type === "redacted_thinking") return false;
+	const type = (block as { type?: unknown }).type;
+	if (type === "thinking" || type === "redacted_thinking" || type === "compaction") return false;
 	return block.type !== "text" || block.text.trim().length > 0;
 }
 
@@ -4412,6 +4435,60 @@ export function applyPromptCaching(
 
 export function normalizeCacheControlTtlOrdering(params: MessageCreateParamsStreaming): void {
 	validateCacheControls(params as AnthropicCacheParams);
+}
+
+function getReplayableAnthropicCompactionBlock(
+	messages: readonly Message[],
+	model: Model<"anthropic-messages">,
+): AnthropicCompactionBlock | undefined {
+	const first = messages[0];
+	if (!first || (first.role !== "user" && first.role !== "developer")) return undefined;
+	return getAnthropicCompactionPayload(first.providerPayload, model.provider)?.block;
+}
+
+/**
+ * Reject a compaction request whose final wire messages lost a signed thinking
+ * block the source history carried. Runs on the converted payload and again
+ * after a payload hook replacement so hook edits cannot summarize incomplete
+ * history.
+ */
+function assertAnthropicCompactionRetainsSignedThinking(source: readonly Message[], wireMessages: unknown): void {
+	const expected = new Map<string, number>();
+	for (const message of source) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type === "thinking" && block.thinkingSignature?.trim()) {
+				const key = `thinking:${block.thinkingSignature}`;
+				expected.set(key, (expected.get(key) ?? 0) + 1);
+			} else if (block.type === "redactedThinking" && block.data.trim()) {
+				const key = `redacted_thinking:${block.data}`;
+				expected.set(key, (expected.get(key) ?? 0) + 1);
+			}
+		}
+	}
+	if (expected.size === 0) return;
+	if (Array.isArray(wireMessages)) {
+		for (const message of wireMessages) {
+			if (!isRecord(message) || message.role !== "assistant" || !Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (!isRecord(block)) continue;
+				let key: string | undefined;
+				if (block.type === "thinking" && typeof block.signature === "string" && block.signature.trim()) {
+					key = `thinking:${block.signature}`;
+				} else if (block.type === "redacted_thinking" && typeof block.data === "string" && block.data.trim()) {
+					key = `redacted_thinking:${block.data}`;
+				}
+				if (!key) continue;
+				const remaining = expected.get(key);
+				if (remaining === undefined) continue;
+				if (remaining === 1) expected.delete(key);
+				else expected.set(key, remaining - 1);
+			}
+		}
+	}
+	if (expected.size > 0) {
+		throw new Error("Anthropic native compaction conversion dropped signed thinking blocks");
+	}
 }
 
 function countCacheControlBreakpoints(params: AnthropicCacheParams): number {
@@ -4615,22 +4692,7 @@ function buildParams(
 	// Both history normalization and final wire conversion can collapse adjacent
 	// thinking. A valid response to that shorter history would hide the loss.
 	if (options?.compaction) {
-		let missing = 0;
-		for (const message of context.messages) {
-			if (message.role !== "assistant") continue;
-			for (const block of message.content) {
-				if (block.type === "thinking" && block.thinkingSignature?.trim()) missing++;
-				if (block.type === "redactedThinking" && block.data.trim()) missing++;
-			}
-		}
-		for (const message of params.messages) {
-			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type === "thinking" && block.signature.trim()) missing--;
-				if (block.type === "redacted_thinking") missing--;
-			}
-		}
-		if (missing > 0) throw new Error("Anthropic native compaction conversion dropped signed thinking blocks");
+		assertAnthropicCompactionRetainsSignedThinking(context.messages, params.messages);
 	}
 
 	// Anthropic compares the latest assistant message against the turn it actually
@@ -4809,8 +4871,19 @@ export function convertAnthropicMessages(
 		dropPrefixInvalidatedThinking: !isNonSigningAnthropicEndpoint(model),
 	});
 
+	// A signed on-demand compaction block replaces the messages it summarizes and
+	// goes first in `messages`, exactly as the API returned it (signature intact).
+	const compactionBlock = getReplayableAnthropicCompactionBlock(transformedMessages, model);
+	if (compactionBlock) {
+		params.push({
+			role: "assistant",
+			content: [structuredClone(compactionBlock) as unknown as ContentBlockParam],
+		});
+	}
+
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
+		if (compactionBlock && i === 0) continue;
 
 		if (msg.role === "user" || msg.role === "developer") {
 			if (!msg.content) continue;

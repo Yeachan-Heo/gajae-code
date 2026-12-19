@@ -54,6 +54,11 @@ function assistantWithStrippedReasoning(provider = "mock"): AssistantMessage {
 	};
 }
 
+function openAiHistoryItems(message: AssistantMessage): Array<Record<string, unknown>> {
+	const payload = message.providerPayload;
+	return payload?.type === "openaiResponsesHistory" ? payload.items : [];
+}
+
 describe("agentLoop reasoning-content replay circuit breaker", () => {
 	it("strips unusable reasoning items and resends EXACTLY once", async () => {
 		const seeded = assistantWithStrippedReasoning();
@@ -82,7 +87,7 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 		// in place so a durable resume no longer carries the poison.
 		const payload = seeded.providerPayload;
 		expect(payload?.type).toBe("openaiResponsesHistory");
-		const reasoningItems = payload?.items.filter(i => i.type === "reasoning") ?? [];
+		const reasoningItems = openAiHistoryItems(seeded).filter(item => item.type === "reasoning");
 		expect(reasoningItems).toEqual([]);
 	});
 
@@ -136,7 +141,7 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 		expect(last.stopReason).toBe("error");
 		expect(last.errorMessage).toBe(REASONING_REPLAY_ERROR);
 		// Non-reasoning items are untouched.
-		expect(seededWithoutReasoning.providerPayload?.items.length).toBe(1);
+		expect(openAiHistoryItems(seededWithoutReasoning).length).toBe(1);
 	});
 
 	it("spends the repair budget only once even if the error recurs (budget=1)", async () => {
@@ -184,7 +189,7 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 		if (last.role !== "assistant") throw new Error("expected assistant");
 		expect(last.stopReason).toBe("error");
 		// The reasoning item is untouched for non-reasoning-content faults.
-		const reasoningItems = seeded.providerPayload?.items.filter(i => i.type === "reasoning") ?? [];
+		const reasoningItems = openAiHistoryItems(seeded).filter(item => item.type === "reasoning");
 		expect(reasoningItems.length).toBe(1);
 	});
 
@@ -221,7 +226,7 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 
 		expect(mock.calls.length).toBe(1);
 		// The valid reasoning item is preserved.
-		const reasoningItems = seeded.providerPayload?.items.filter(i => i.type === "reasoning") ?? [];
+		const reasoningItems = openAiHistoryItems(seeded).filter(item => item.type === "reasoning");
 		expect(reasoningItems.length).toBe(1);
 	});
 });

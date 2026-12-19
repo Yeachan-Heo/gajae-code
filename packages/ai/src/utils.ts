@@ -1,6 +1,12 @@
 import { $env } from "@gajae-code/utils";
 import type { ResponseInput } from "openai/resources/responses/responses";
-import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
+import type {
+	AnthropicCompactionBlock,
+	AnthropicCompactionPayload,
+	CacheRetention,
+	OpenAIResponsesHistoryPayload,
+	ProviderPayload,
+} from "./types";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
 
@@ -524,6 +530,35 @@ export function getOpenAIResponsesHistoryItems(
 	fallbackProvider?: string,
 ): Array<Record<string, unknown>> | undefined {
 	return getOpenAIResponsesHistoryPayload(providerPayload, currentProvider, fallbackProvider)?.items;
+}
+
+export function isAnthropicCompactionBlock(value: unknown): value is AnthropicCompactionBlock {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const block = value as Record<string, unknown>;
+	return (
+		block.type === "compaction" &&
+		typeof block.content === "string" &&
+		typeof block.signature === "string" &&
+		block.signature.trim().length > 0
+	);
+}
+
+export function createAnthropicCompactionPayload(
+	provider: string,
+	block: AnthropicCompactionBlock,
+): AnthropicCompactionPayload {
+	return { type: "anthropicCompaction", provider, block };
+}
+
+export function getAnthropicCompactionPayload(
+	providerPayload: ProviderPayload | undefined,
+	currentProvider: string,
+): AnthropicCompactionPayload | undefined {
+	if (providerPayload?.type !== "anthropicCompaction" || !isAnthropicCompactionBlock(providerPayload.block)) {
+		return undefined;
+	}
+	if (providerPayload.provider !== currentProvider) return undefined;
+	return providerPayload;
 }
 
 /**

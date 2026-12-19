@@ -904,7 +904,21 @@ export interface OpenAIResponsesHistoryPayload {
 	items: Array<Record<string, unknown>>;
 }
 
-export type ProviderPayload = OpenAIResponsesHistoryPayload;
+/** Signed Anthropic on-demand compaction block, preserved verbatim for replay. */
+export interface AnthropicCompactionBlock {
+	type: "compaction";
+	content: string;
+	signature: string;
+	[key: string]: unknown;
+}
+
+export interface AnthropicCompactionPayload {
+	type: "anthropicCompaction";
+	provider: string;
+	block: AnthropicCompactionBlock;
+}
+
+export type ProviderPayload = OpenAIResponsesHistoryPayload | AnthropicCompactionPayload;
 
 export interface UserMessage {
 	role: "user";

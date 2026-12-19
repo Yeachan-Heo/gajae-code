@@ -5,12 +5,15 @@
  * The request carries the conversation as the model saw it: the same message
  * conversion as a normal turn (signed thinking blocks unchanged), the live
  * system prompt, and the live tools. The API summarizes it server-side, earlier
- * thinking included, and returns one `compaction` block whose readable text
- * becomes the compaction summary. The signed block itself is not replayed on
- * later requests.
+ * thinking included, and returns one `compaction` block. Its readable text
+ * becomes the summary, while the full signed block is preserved in the
+ * compaction entry's provider payload and replayed unchanged (with the beta
+ * header) on later compatible Anthropic requests.
  */
 import {
 	ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS,
+	type AnthropicCompactionBlock,
+	type AnthropicCompactionPayload,
 	type AssistantMessage,
 	type Context,
 	isAnthropicThinkingSignatureInvalidError,
@@ -18,7 +21,52 @@ import {
 	type SimpleStreamOptions,
 	supportsAnthropicOnDemandCompaction,
 } from "@gajae-code/ai";
+import { getAnthropicCompactionPayload, isAnthropicCompactionBlock } from "@gajae-code/ai/utils";
+import { isRecord } from "@gajae-code/utils";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
+
+export const ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY = "anthropicNativeCompaction";
+
+export interface AnthropicNativeCompactionPreserveData {
+	provider: string;
+	block: AnthropicCompactionBlock;
+}
+
+/** Read the signed compaction block persisted on a compaction entry, if any. */
+export function getPreservedAnthropicNativeCompactionData(
+	preserveData: Record<string, unknown> | undefined,
+): AnthropicNativeCompactionPreserveData | undefined {
+	const candidate = preserveData?.[ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY];
+	if (!isRecord(candidate)) return undefined;
+	if (typeof candidate.provider !== "string" || candidate.provider.length === 0) return undefined;
+	if (!isAnthropicCompactionBlock(candidate.block)) return undefined;
+	return { provider: candidate.provider, block: candidate.block };
+}
+
+export function withAnthropicNativeCompactionPreserveData(
+	preserveData: Record<string, unknown> | undefined,
+	nativeCompaction: AnthropicNativeCompactionPreserveData | undefined,
+): Record<string, unknown> | undefined {
+	if (nativeCompaction) {
+		return {
+			...(preserveData ?? {}),
+			[ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY]: nativeCompaction,
+		};
+	}
+	if (!preserveData || !(ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY in preserveData)) {
+		return preserveData;
+	}
+	const { [ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY]: _removed, ...rest } = preserveData;
+	return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
+export function getAnthropicNativeCompactionProviderPayload(
+	preserveData: Record<string, unknown> | undefined,
+): AnthropicCompactionPayload | undefined {
+	const data = getPreservedAnthropicNativeCompactionData(preserveData);
+	if (!data) return undefined;
+	return { type: "anthropicCompaction", provider: data.provider, block: data.block };
+}
 
 /** First-party Anthropic Messages models documented to support on-demand compaction. */
 export function shouldUseAnthropicNativeCompaction(model: Model): boolean {
@@ -44,10 +92,11 @@ const REJECTED_THINKING_SIGNATURE_REASON =
 	"Anthropic rejected the compaction request: thinking signature rejected (HTTP 400); the local summary runs without thinking";
 
 /**
- * Request a server-side summary of `context`. Resolves to the summary text, or
- * throws with the reason when no usable summary came back (refusal, a plain
- * stop without compaction proof, empty text, max_tokens, tool_use, or an HTTP
- * error), so the caller can fall back to local summarization.
+ * Request a server-side summary of `context`. Resolves to the summary text and
+ * the signed compaction block (when the reply carried one), or throws with the
+ * reason when no usable summary came back (refusal, a plain stop without
+ * compaction proof, empty text, max_tokens, tool_use, or an HTTP error), so the
+ * caller can fall back to local summarization.
  */
 export async function requestAnthropicNativeCompaction(
 	model: Model,
@@ -55,7 +104,7 @@ export async function requestAnthropicNativeCompaction(
 	instructions: string,
 	options: SimpleStreamOptions,
 	telemetry?: AgentTelemetry,
-): Promise<string> {
+): Promise<{ summary: string; providerPayload?: AnthropicCompactionPayload }> {
 	if (instructions.trim().length === 0 || instructions.length > ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS) {
 		throw new Error(
 			`Anthropic native compaction instructions are ${instructions.length} characters (allowed 1-${ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS})`,
@@ -99,5 +148,6 @@ export async function requestAnthropicNativeCompaction(
 	if (!summary) {
 		throw new Error("Anthropic native compaction returned no summary text");
 	}
-	return summary;
+	const providerPayload = getAnthropicCompactionPayload(response.providerPayload, model.provider);
+	return providerPayload ? { summary, providerPayload } : { summary };
 }

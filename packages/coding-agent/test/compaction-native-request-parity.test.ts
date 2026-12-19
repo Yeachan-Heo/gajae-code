@@ -46,6 +46,7 @@ type WireBody = Record<string, unknown> & { messages: WireMessage[]; tools: Arra
 interface WireCall {
 	kind: "turn" | "compaction";
 	body: WireBody;
+	beta: string;
 }
 
 const SUMMARY = "## Goal\nRead the notes (native summary).";
@@ -196,7 +197,11 @@ describe("native compaction request equals the ordinary turn of the same session
 			const url = input instanceof Request ? input.url : String(input);
 			if (!url.includes("/v1/messages")) throw new Error(`unexpected request to ${url}`);
 			const body = decodeBody(init?.body);
-			calls.push({ kind: "compaction" in body ? "compaction" : "turn", body });
+			calls.push({
+				kind: "compaction" in body ? "compaction" : "turn",
+				body,
+				beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+			});
 			onWire?.();
 			const next = queue.shift();
 			if (!next) throw new Error("unexpected provider request");
@@ -387,6 +392,40 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(JSON.stringify(compaction.tools)).toContain("REDACTED TOOL");
 		expect(JSON.stringify(compaction.tools)).not.toContain("TOOL-SECRET-MARKER");
 		expect(result.summary).toContain("native summary");
+	});
+
+	it("falls back locally when before_provider_request strips signed thinking from the compaction payload", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const stripper: ExtensionFactory = pi => {
+			pi.on("before_provider_request", event => {
+				const payload = event.payload as {
+					messages?: Array<{ role?: string; content?: unknown }>;
+				} & Record<string, unknown>;
+				if (!("compaction" in payload)) return undefined;
+				return {
+					...payload,
+					messages: (payload.messages ?? []).map(message =>
+						message.role === "assistant" && Array.isArray(message.content)
+							? {
+									...message,
+									content: message.content.filter(block => (block as { type?: string }).type !== "thinking"),
+								}
+							: message,
+					),
+				};
+			});
+		};
+		const session = await openSession([stripper]);
+		await runTurns(session, { signed: true, reopened: true });
+		const before = calls.length;
+		const local = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+		queue.push(local, local, local);
+		const result = await session.compact();
+
+		expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+		expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
+		expect(result.summary).toContain("Local summary.");
+		expect(fallbackReasons(warn).some(reason => reason.includes("dropped signed thinking"))).toBe(true);
 	});
 
 	it("sends signed thinking and the intent field unchanged when the live conversation holds no request-scoped message", async () => {
@@ -808,6 +847,93 @@ describe("native compaction request equals the ordinary turn of the same session
 			expect(fallbackReasons(warn)).toEqual([TRANSFORM_REASON]);
 		});
 	}
+
+	it("leaves the summary to the local path when a transform rewrites the prefix only after seeing the retained suffix", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const SUFFIX_MARKER = "SUFFIX-DEPENDENT-MARKER";
+		const factory: ExtensionFactory = pi => {
+			pi.on("context", event => {
+				const serialized = JSON.stringify(event.messages);
+				if (!serialized.includes("Thanks.")) return;
+				return {
+					messages: event.messages.map(message => {
+						if (message.role !== "user" || !JSON.stringify(message.content).includes("Read notes.txt"))
+							return message;
+						return {
+							...message,
+							content: `${typeof message.content === "string" ? message.content : JSON.stringify(message.content)} [${SUFFIX_MARKER}]`,
+						};
+					}),
+				};
+			});
+		};
+		const session = await openSession([factory], 6);
+		const turns = turnResponses(false);
+		queue.push(turns.tool, turns.second, turns.third);
+		await session.prompt("Read notes.txt");
+		await session.waitForIdle();
+		setSystemTime(new Date(Date.now() + 10 * 60_000));
+		await session.prompt("What is the second line?");
+		await session.waitForIdle();
+		setSystemTime(new Date(Date.now() + 20 * 60_000));
+		queue.push(() => answerTurn(undefined, "Done."));
+		await session.prompt("Thanks.");
+		await session.waitForIdle();
+		const before = calls.length;
+		queue.push(localSummaryReply, localSummaryReply, localSummaryReply);
+		const result = await session.compact();
+
+		expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+		// The ordinary turn with the retained suffix carried the transform's rewrite.
+		expect(JSON.stringify(calls.slice(0, before))).toContain(SUFFIX_MARKER);
+		expect(JSON.stringify(calls.slice(before))).not.toContain(SUFFIX_MARKER);
+		expect(fallbackReasons(warn)).toEqual([TRANSFORM_REASON]);
+		expect(result.summary).toContain("Local summary.");
+	});
+
+	it("persists the signed compaction block and replays it first after reopening the session", async () => {
+		const session = await openSession();
+		await runTurnsThenCompaction(session);
+		const compactionEntry = session.sessionManager.getEntries().find(entry => entry.type === "compaction");
+		expect(
+			(compactionEntry as { preserveData?: Record<string, unknown> } | undefined)?.preserveData
+				?.anthropicNativeCompaction,
+		).toEqual({
+			provider: "anthropic",
+			block: { type: "compaction", content: SUMMARY, signature: "s" },
+		});
+
+		const liveSummary = session.agent.state.messages.find(message => message.role === "compactionSummary") as
+			| { providerPayload?: unknown }
+			| undefined;
+		expect(liveSummary?.providerPayload).toEqual({
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: SUMMARY, signature: "s" },
+		});
+
+		const reopened = session.sessionManager.buildSessionContext().messages;
+		const reopenedSummary = reopened.find(message => message.role === "compactionSummary") as
+			| { providerPayload?: unknown }
+			| undefined;
+		expect(reopenedSummary?.providerPayload).toEqual({
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: SUMMARY, signature: "s" },
+		});
+		session.agent.replaceMessages(reopened);
+
+		queue.push(() => answerTurn(undefined, "Next answer."));
+		await session.prompt("Next question.");
+		await session.waitForIdle();
+		const turn = calls.filter(call => call.kind === "turn").at(-1)!;
+		expect(turn.body.messages[0]).toEqual({
+			role: "assistant",
+			content: [{ type: "compaction", content: SUMMARY, signature: "s" }],
+		});
+		expect(turn.beta.split(",")).toContain("compact-2026-09-04");
+		expect("compaction" in turn.body).toBe(false);
+	});
 
 	type Loose = Record<string, unknown>;
 	const IN_PLACE_MARKER = "IN-PLACE-MARKER";

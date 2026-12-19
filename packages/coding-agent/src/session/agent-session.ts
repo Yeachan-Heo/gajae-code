@@ -32185,12 +32185,21 @@ export class AgentSession {
 			intentTracing: this.agent.intentTracing,
 			onPayload: this.#onPayload,
 			requestConvertToLlm: async (messages, signal) => {
+				// Ordinary turns hand the transform the complete live conversation, including the
+				// retained suffix. Run it on that full view (never on persisted scoped input), then
+				// verify the summarized prefix the native request would convert is still identical:
+				// a suffix-dependent rewrite of the prefix must fall back locally.
+				const liveSnapshot = structuredClone(this.agent.state.messages);
 				const { history, turnHistory, scopedTypes } = this.#nativeCompactionHistory(messages);
-				// A handler may rewrite persisted messages only when it sees request-scoped context.
-				// Check the ordinary turn prefix on isolated copies, never converting the scoped input.
-				const untouched = structuredClone(turnHistory);
-				const transformed = await this.#transformContext(structuredClone(turnHistory), signal);
-				if (!util.isDeepStrictEqual(transformed, untouched)) {
+				const summarizedPrefixLength = turnHistory.length;
+				const transformed = await this.#transformContext(structuredClone(liveSnapshot), signal);
+				if (
+					transformed.length !== liveSnapshot.length ||
+					!util.isDeepStrictEqual(
+						transformed.slice(0, summarizedPrefixLength),
+						liveSnapshot.slice(0, summarizedPrefixLength),
+					)
+				) {
 					throw new Error(
 						"An extension context transform changed the summarized history, so request-scoped content " +
 							"could reach the stored summary",

@@ -13,6 +13,7 @@ import {
 	createCompactionSummaryMessage,
 	createFileOps,
 	DEFAULT_COMPACTION_SETTINGS,
+	getAnthropicNativeCompactionProviderPayload,
 	prepareCompaction,
 	type RemoteCompactionFallbackHealthEvent,
 	type SessionEntry,
@@ -924,6 +925,93 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect("compaction" in wire.calls[0].body).toBe(false);
 		expect(JSON.stringify(wire.calls[0].body.messages)).toContain("<conversation>");
 		expect(result.summary).toContain("LOCAL SUMMARY");
+	});
+
+	it("persists the signed compaction block and replays it on the next native compaction", async () => {
+		let calls = 0;
+		using wire = hookAnthropic(() => compactionResponse(++calls === 1 ? "First summary." : "Second summary."));
+
+		const first = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+		});
+		expect(first.preserveData?.anthropicNativeCompaction).toEqual({
+			provider: "anthropic",
+			block: { type: "compaction", content: "First summary.", signature: "s" },
+		});
+
+		const providerPayload = getAnthropicNativeCompactionProviderPayload(first.preserveData);
+		expect(providerPayload).toEqual({
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: "First summary.", signature: "s" },
+		});
+		const second = await compact(
+			preparation({
+				previousSummary: first.summary,
+				previousSummaryMessage: createCompactionSummaryMessage(
+					first.summary,
+					first.tokensBefore,
+					"2026-12-01T10:00:00.000Z",
+					first.shortSummary,
+					providerPayload,
+				),
+				previousPreserveData: first.preserveData,
+			}),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS },
+		);
+
+		expect(wire.calls).toHaveLength(2);
+		const messages = wire.calls[1].body.messages as WireMessage[];
+		expect(messages[0]).toEqual({
+			role: "assistant",
+			content: [{ type: "compaction", content: "First summary.", signature: "s" }],
+		});
+		expect(wire.calls[1].beta.split(",")).toContain("compact-2026-09-04");
+		expect(second.preserveData?.anthropicNativeCompaction).toEqual({
+			provider: "anthropic",
+			block: { type: "compaction", content: "Second summary.", signature: "s" },
+		});
+	});
+
+	it("drops a previous signed compaction block when the next compaction falls back to local text", async () => {
+		let compactionRequests = 0;
+		using wire = hookAnthropic(call => {
+			if (!("compaction" in call.body)) return textResponse("Local summary.");
+			compactionRequests++;
+			return compactionRequests === 1 ? compactionResponse("First summary.") : textResponse("Plain answer.");
+		});
+
+		const first = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+			systemPrompt: SYSTEM_PROMPT,
+			tools: TOOLS,
+		});
+		const providerPayload = getAnthropicNativeCompactionProviderPayload(first.preserveData);
+		const second = await compact(
+			preparation({
+				previousSummary: first.summary,
+				previousSummaryMessage: createCompactionSummaryMessage(
+					first.summary,
+					first.tokensBefore,
+					"2026-12-01T10:00:00.000Z",
+					first.shortSummary,
+					providerPayload,
+				),
+				previousPreserveData: first.preserveData,
+			}),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS },
+		);
+
+		expect(second.summary).toContain("Local summary.");
+		expect(second.preserveData?.anthropicNativeCompaction).toBeUndefined();
 	});
 });
 
