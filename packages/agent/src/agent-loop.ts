@@ -38,6 +38,14 @@ import {
 } from "@gajae-code/ai/utils";
 import { copyProviderResolvedToolCall, isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import {
+	INTENT_FIELD,
+	type IntentFieldModel,
+	isIntentFieldDisabled,
+	LEGACY_INTENT_FIELD,
+	supportsIntentField,
+	toolParametersOwnIntentField,
+} from "@gajae-code/ai/utils/intent-field";
+import {
 	attachUnicodeEscapeEvidence,
 	type UnicodeEscapeEvidence,
 	unicodeEscapePathTag,
@@ -4309,7 +4317,7 @@ function buildConvertedContextCacheKeys(
 	context: AgentContext,
 	config: AgentLoopConfig,
 ): Pick<ConvertedContextCacheEntry, "messageHashes" | "modelKey" | "toolKey" | "intentTracing"> | undefined {
-	const intentTracing = !!config.intentTracing;
+	const intentTracing = resolveIntentInjection(config);
 	const messageHashes = messages.map(hashMessageContent);
 	const modelKey = stableCacheString(config.model);
 	const toolKey = stableCacheString(normalizeTools(context.tools, intentTracing) ?? []);
@@ -4415,11 +4423,41 @@ async function convertAndNormalizeMessages(
 	return normalizedMessages;
 }
 
-export const INTENT_FIELD = "_i";
+export {
+	INTENT_FIELD,
+	type IntentFieldModel,
+	isIntentFieldDisabled,
+	LEGACY_INTENT_FIELD,
+	supportsIntentField,
+	toolParametersOwnIntentField,
+};
+
+/** Whether this request should advertise the intent field to the active model. */
+function resolveIntentInjection(config: AgentLoopConfig): boolean {
+	return !!config.intentTracing && supportsIntentField(config.model) && !isIntentFieldDisabled();
+}
+
+const toolIntentOwnership = new WeakMap<AgentTool, boolean>();
+
+/** True when the tool's own schema declares an argument named like the intent field. */
+function toolOwnsIntentField(tool: AgentTool | undefined): boolean {
+	if (!tool) return false;
+	const cached = toolIntentOwnership.get(tool);
+	if (cached !== undefined) return cached;
+	const owned = toolParametersOwnIntentField(tool.parameters);
+	toolIntentOwnership.set(tool, owned);
+	return owned;
+}
 
 function injectIntentIntoSchema(schema: unknown, mode: "require" | "optional" = "optional"): unknown {
 	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return schema;
 	const schemaRecord = schema as Record<string, unknown>;
+	// Union-root schemas have no single properties bag. Adding `intent` beside
+	// `anyOf`/`oneOf` would advertise a root field that every additionalProperties:false
+	// branch rejects; leave the schema untouched instead of corrupting it.
+	if (Array.isArray(schemaRecord.anyOf) || Array.isArray(schemaRecord.oneOf) || Array.isArray(schemaRecord.allOf)) {
+		return schema;
+	}
 	const propertiesValue = schemaRecord.properties;
 	const properties =
 		propertiesValue && typeof propertiesValue === "object" && !Array.isArray(propertiesValue)
@@ -4430,32 +4468,30 @@ function injectIntentIntoSchema(schema: unknown, mode: "require" | "optional" = 
 		? requiredValue.filter((item): item is string => typeof item === "string")
 		: [];
 	if (INTENT_FIELD in properties) {
-		const { [INTENT_FIELD]: intentProp, ...rest } = properties;
-		const needsReorder = Object.keys(properties)[0] !== INTENT_FIELD;
 		const needsRequired = mode === "require" && !required.includes(INTENT_FIELD);
-		if (!needsReorder && !needsRequired) return schema;
+		if (!needsRequired) return schema;
 		return {
 			...schemaRecord,
-			...(needsReorder ? { properties: { [INTENT_FIELD]: intentProp, ...rest } } : {}),
-			...(needsRequired ? { required: [...required, INTENT_FIELD] } : {}),
+			required: [...required, INTENT_FIELD],
 		};
 	}
 	return {
 		...schemaRecord,
 		properties: {
+			...properties,
 			[INTENT_FIELD]: {
 				type: "string",
 			},
-			...properties,
 		},
 		...(mode === "require" ? { required: [...required, INTENT_FIELD] } : {}),
 	};
 }
 
 export function normalizeTools(tools: AgentContext["tools"], injectIntent: boolean): Context["tools"] {
-	injectIntent = injectIntent && Bun.env.PI_NO_INTENT !== "1";
+	injectIntent = injectIntent && !isIntentFieldDisabled();
 	return tools?.map(t => {
 		const intentMode = resolveIntentMode(t.intent);
+		const ownsIntent = toolOwnsIntentField(t);
 		let parameters: TSchema = t.parameters;
 		if (isZodSchema(parameters)) {
 			// Zod instances must never cross the provider boundary as-is: any
@@ -4468,10 +4504,10 @@ export function normalizeTools(tools: AgentContext["tools"], injectIntent: boole
 			// operator-facing sessions; canonical sub-sessions run it too.
 			const wired = zodToWireSchema(parameters);
 			parameters =
-				injectIntent && intentMode !== "omit"
+				injectIntent && intentMode !== "omit" && !ownsIntent
 					? (injectIntentIntoSchema(wired, intentMode) as TSchema)
 					: (wired as TSchema);
-		} else if (injectIntent && intentMode !== "omit") {
+		} else if (injectIntent && intentMode !== "omit" && !ownsIntent) {
 			parameters = injectIntentIntoSchema(parameters, intentMode) as TSchema;
 		}
 		const description = t.description ?? "";
@@ -5622,12 +5658,12 @@ async function streamAssistantResponse(
 	let llmContext: Context;
 	if (config.appendOnlyContext) {
 		config.appendOnlyContext.syncMessages(normalizedMessages);
-		llmContext = config.appendOnlyContext.build(context, { intentTracing: !!config.intentTracing });
+		llmContext = config.appendOnlyContext.build(context, { intentTracing: resolveIntentInjection(config) });
 	} else {
 		llmContext = {
 			systemPrompt: context.systemPrompt,
 			messages: normalizedMessages,
-			tools: normalizeTools(context.tools, !!config.intentTracing),
+			tools: normalizeTools(context.tools, resolveIntentInjection(config)),
 		};
 	}
 	if (recoveryMode) {
@@ -6271,10 +6307,10 @@ async function executeToolCalls(
 		toolInterruptPolicy = "abort_tools",
 		getToolContext,
 		transformToolCallArguments,
-		intentTracing,
 		beforeToolCall,
 		afterToolCall,
 	} = config;
+	const intentTracing = resolveIntentInjection(config);
 	const emittedToolResults: ToolResultMessage[] = [];
 	const toolCallInfos = getToolContext ? toolCalls.map(call => ({ id: call.id, name: call.name })) : undefined;
 	const batchId = getToolContext ? `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}` : "";
@@ -6490,7 +6526,7 @@ async function executeToolCalls(
 		record.toolCall = stripToolCallEvidence(record.toolCall);
 		const { toolCall, tool } = record;
 		let argsForExecution = toolCall.arguments as Record<string, unknown>;
-		if (intentTracing) {
+		if (intentTracing && !toolOwnsIntentField(tool)) {
 			const { intent, strippedArgs } = extractIntent(toolCall.arguments);
 			argsForExecution = strippedArgs;
 			if (intent) {

@@ -1029,7 +1029,7 @@ describe("message sync", () => {
 // ---------------------------------------------------------------------------
 
 describe("intent injection through build()", () => {
-	it("injects optional `_i` into tool schemas when intentTracing is true", () => {
+	it("injects optional `intent` into tool schemas when intentTracing is true", () => {
 		const mgr = new AppendOnlyContextManager();
 		const tool = makeTool("read", "Read", {
 			type: "object",
@@ -1041,11 +1041,11 @@ describe("intent injection through build()", () => {
 		const result = mgr.build(ctx, { intentTracing: true });
 		const params = result.tools?.[0]?.parameters as { properties?: Record<string, unknown>; required?: string[] };
 		expect(params?.properties).toBeDefined();
-		expect(params!.properties!._i).toBeDefined();
-		expect(params!.required ?? []).not.toContain("_i");
+		expect(params!.properties!.intent).toBeDefined();
+		expect(params!.required ?? []).not.toContain("intent");
 	});
 
-	it("omits `_i` when intentTracing is false", () => {
+	it("omits `intent` when intentTracing is false", () => {
 		const mgr = new AppendOnlyContextManager();
 		const tool = makeTool("read", "Read", {
 			type: "object",
@@ -1056,8 +1056,8 @@ describe("intent injection through build()", () => {
 
 		const result = mgr.build(ctx, { intentTracing: false });
 		const params = result.tools?.[0]?.parameters as { properties?: Record<string, unknown>; required?: string[] };
-		expect(params?.properties?._i).toBeUndefined();
-		expect(params?.required ?? []).not.toContain("_i");
+		expect(params?.properties?.intent).toBeUndefined();
+		expect(params?.required ?? []).not.toContain("intent");
 	});
 
 	it("intentTracing flip invalidates the fingerprint cache", () => {

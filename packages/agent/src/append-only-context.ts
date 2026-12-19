@@ -34,7 +34,7 @@ export interface StablePrefixSnapshot {
 
 /** Options threaded through `build()` so the snapshot reflects loop-time settings. */
 export interface BuildOptions {
-	/** Inject the `_i` intent field into tool schemas (must match agent-loop's normalizeTools). */
+	/** Inject the `intent` field into tool schemas (must match agent-loop's normalizeTools). */
 	intentTracing: boolean;
 }
 
@@ -71,9 +71,9 @@ export class StablePrefix {
 		// The snapshot tools were already normalized by `takeSnapshot()` at export
 		// time. Re-normalizing the cloned JSON would apply `normalizeTools` a
 		// second time, which is not idempotent: a tool whose `intent` policy is a
-		// function resolves as "omit" at export (no `_i` injected), but the
+		// function resolves as "omit" at export (no `intent` injected), but the
 		// function value is dropped by `cloneJson`, so a second pass resolves the
-		// missing field as "optional" and injects `_i` — changing `parameters` and
+		// missing field as "optional" and injects `intent` — changing `parameters` and
 		// diverging the recomputed fingerprint from the stored one. Verify against
 		// the stored tools as-is; the deep clone still keeps `toContext()` results
 		// isolated from later mutation.
