@@ -396,6 +396,7 @@ interface PreparedNewSessionState extends PreparedNewSession {
 	readonly fileEntries: FileEntry[];
 	readonly sessionName: string | undefined;
 	readonly titleSource: "auto" | "user" | undefined;
+	readonly titleHistoryPolicyTrusted: boolean;
 	residentFileEntries?: FileEntry[];
 	residentTextBlobStore?: BlobStore;
 	index?: PreparedSessionIndex;
@@ -427,6 +428,8 @@ const ARTIFACT_REFERENCE_KEYS = new Set([
 	"agentRef",
 	"agentRefs",
 ]);
+const MAX_TITLE_ACTIVE_BRANCH_SCAN_ENTRIES = 256;
+const MAX_TITLE_ACTIVE_BRANCH_COLD_ENTRIES = 64;
 /**
  * Trailing-selector grammar mirrored from `splitPathAndSel` / `splitInternalUrlSel` in
  * `src/tools/path-utils.ts`. It is duplicated rather than imported because `path-utils` pulls in
@@ -8327,6 +8330,7 @@ interface SessionManagerStateSnapshot {
 	sessionId: string;
 	sessionName: string | undefined;
 	titleSource: "auto" | "user" | undefined;
+	titleHistoryPolicyTrusted: boolean;
 	sessionFile: string | undefined;
 	managedPersistExpectedIdentity: ManagedFileIdentity | undefined;
 	flushed: boolean;
@@ -8709,6 +8713,8 @@ export class SessionManager {
 	#preparedNewSessions = new Set<PreparedNewSessionState>();
 	#sessionName: string | undefined;
 	#titleSource: "auto" | "user" | undefined;
+	/** False once the transcript is reopened or moved away from its summary-origin secret scope. */
+	#titleHistoryPolicyTrusted = true;
 	#sessionFileValue: string | undefined;
 	/**
 	 * The transcript path. Every change re-records it in the claimed session's sidecar (design §2.8),
@@ -9383,6 +9389,7 @@ export class SessionManager {
 		this.#headerExportRevision++;
 		this.#labelRevision++;
 		this.#replayMetadataRevision++;
+		invalidateSessionTitleGeneration(this);
 		this.#resetMaterializedCaches();
 	}
 
@@ -9711,6 +9718,7 @@ export class SessionManager {
 			snapshot.sessionFile !== issued.sessionFile ||
 			snapshot.sessionName !== issued.sessionName ||
 			snapshot.titleSource !== issued.titleSource ||
+			snapshot.titleHistoryPolicyTrusted !== issued.titleHistoryPolicyTrusted ||
 			snapshot.coldRestoreFile !== issued.coldRestoreFile ||
 			snapshot.adoptedArtifactManager !== issued.adoptedArtifactManager ||
 			snapshot.flushed !== issued.flushed ||
@@ -9761,6 +9769,7 @@ export class SessionManager {
 				sessionId: this.#sessionId,
 				sessionName: this.#sessionName,
 				titleSource: this.#titleSource,
+				titleHistoryPolicyTrusted: this.#titleHistoryPolicyTrusted,
 				sessionFile: this.#sessionFile,
 				flushed: this.#flushed,
 				ensuredOnDisk: this.#ensuredOnDisk,
@@ -9909,6 +9918,7 @@ export class SessionManager {
 				: undefined;
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
+			this.#titleHistoryPolicyTrusted = issued.titleHistoryPolicyTrusted;
 			this.#lazyReopenAttempted = candidate.#lazyReopenAttempted;
 			this.#lazyReopenSucceeded = candidate.#lazyReopenSucceeded;
 			this.#lazyReopenFallbackReason = candidate.#lazyReopenFallbackReason;
@@ -9966,6 +9976,7 @@ export class SessionManager {
 			sessionId: this.#sessionId,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
+			titleHistoryPolicyTrusted: this.#titleHistoryPolicyTrusted,
 			sessionFile: this.#sessionFile,
 			flushed: this.#flushed,
 			ensuredOnDisk: this.#ensuredOnDisk,
@@ -10034,6 +10045,7 @@ export class SessionManager {
 			this.#bindSessionId(issued.sessionId);
 			this.#sessionName = issued.sessionName;
 			this.#titleSource = issued.titleSource;
+			this.#titleHistoryPolicyTrusted = issued.titleHistoryPolicyTrusted;
 			this.#sessionFile = issued.sessionFile;
 			this.#flushed = issued.flushed;
 			this.#ensuredOnDisk = issued.ensuredOnDisk;
@@ -10104,6 +10116,7 @@ export class SessionManager {
 		this.#bindSessionId(state.sessionId);
 		this.#sessionName = state.header.title;
 		this.#titleSource = state.header.titleSource;
+		this.#titleHistoryPolicyTrusted = true;
 		this.#sessionFile = state.sessionFile;
 		this.#managedRangeExpectedDescriptor = undefined;
 		this.#managedPersistExpectedIdentity = undefined;
@@ -10330,6 +10343,7 @@ export class SessionManager {
 			this.#bindSessionId(header.id);
 			this.#sessionName = header.title;
 			this.#titleSource = header.titleSource;
+			this.#titleHistoryPolicyTrusted = false;
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;
@@ -10545,6 +10559,7 @@ export class SessionManager {
 			this.#bindSessionId(discovery.header.id);
 			this.#sessionName = discovery.header.title;
 			this.#titleSource = discovery.header.titleSource;
+			this.#titleHistoryPolicyTrusted = false;
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;
@@ -11364,6 +11379,7 @@ export class SessionManager {
 		this.#bindSessionId(sessionId);
 		this.#sessionName = header?.title;
 		this.#titleSource = header?.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
@@ -11441,6 +11457,7 @@ export class SessionManager {
 		this.#bindSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
 		this.#flushed = true;
@@ -11728,6 +11745,7 @@ export class SessionManager {
 				this.#bindSessionId(sessionId);
 				this.#sessionName = header?.title;
 				this.#titleSource = header?.titleSource;
+				this.#titleHistoryPolicyTrusted = false;
 				this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 				this.#managedPersistExpectedIdentity = expectedIdentity;
 				this.#artifactManager = null;
@@ -11777,6 +11795,7 @@ export class SessionManager {
 				sessionName: this.#sessionName,
 				titleSource: this.#titleSource,
 				sessionFile: this.#sessionFile,
+				titleHistoryPolicyTrusted: this.#titleHistoryPolicyTrusted,
 				flushed: this.#flushed,
 				needsFullRewriteOnNextPersist: this.#needsFullRewriteOnNextPersist,
 				ensuredOnDisk: this.#ensuredOnDisk,
@@ -11805,6 +11824,7 @@ export class SessionManager {
 				this.#sessionName = previous.sessionName;
 				this.#titleSource = previous.titleSource;
 				this.#sessionFile = previous.sessionFile;
+				this.#titleHistoryPolicyTrusted = previous.titleHistoryPolicyTrusted;
 				this.#flushed = previous.flushed;
 				this.#needsFullRewriteOnNextPersist = previous.needsFullRewriteOnNextPersist;
 				this.#ensuredOnDisk = previous.ensuredOnDisk;
@@ -11884,6 +11904,7 @@ export class SessionManager {
 			fileEntries: [header],
 			sessionName: undefined,
 			titleSource: undefined,
+			titleHistoryPolicyTrusted: true,
 			flushed: false,
 			committed: false,
 			discarded: false,
@@ -12102,6 +12123,7 @@ export class SessionManager {
 			fileEntries: entries,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
+			titleHistoryPolicyTrusted: false,
 			flushed: true,
 			committed: false,
 			discarded: false,
@@ -12188,6 +12210,7 @@ export class SessionManager {
 			fileEntries: entries,
 			sessionName: undefined,
 			titleSource: undefined,
+			titleHistoryPolicyTrusted: false,
 			flushed: this.persist,
 			committed: false,
 			discarded: false,
@@ -12284,6 +12307,7 @@ export class SessionManager {
 		this.#bindSessionId(stage.sessionId);
 		this.#sessionName = stage.sessionName;
 		this.#titleSource = stage.titleSource;
+		this.#titleHistoryPolicyTrusted = stage.titleHistoryPolicyTrusted;
 		this.#sessionFile = stage.sessionFile;
 		this.#flushed = stage.flushed;
 		this.#needsFullRewriteOnNextPersist = false;
@@ -12675,6 +12699,7 @@ export class SessionManager {
 		this.#sessionFile = newSessionFile;
 		this.#sessionName = newHeader.title;
 		this.#titleSource = newHeader.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		this.#flushed = true;
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
@@ -13429,6 +13454,7 @@ export class SessionManager {
 		const previousSessionFile = this.#sessionFile;
 		const previousDestination = this.destination;
 		const previousPersistIdentity = this.#managedPersistExpectedIdentity;
+		const previousTitleHistoryPolicyTrusted = this.#titleHistoryPolicyTrusted;
 		// The native move remains uncommitted across callback returns and awaits.
 		// Reject nested non-noops before validation, including deferred invocation.
 		if (owner !== undefined && this.#uncommittedCwdMoveOwner === owner && path.resolve(newCwd) !== this.cwd)
@@ -13854,6 +13880,8 @@ export class SessionManager {
 		this.cwd = resolvedCwd;
 		this.sessionDir = newSessionDir;
 		this.destination = nextDestination;
+		this.#titleHistoryPolicyTrusted = false;
+		invalidateSessionTitleGeneration(this);
 		this.#managedTranscriptStoreCache =
 			managedMove && managedDestinationStore
 				? { directory: path.resolve(newSessionDir), store: managedDestinationStore }
@@ -13899,6 +13927,7 @@ export class SessionManager {
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
 				this.destination = previousDestination;
+				this.#titleHistoryPolicyTrusted = previousTitleHistoryPolicyTrusted;
 				this.#managedTranscriptStoreCache =
 					managedMove && managedSourceStore
 						? { directory: path.resolve(previousSessionDir), store: managedSourceStore }
@@ -17269,12 +17298,13 @@ export class SessionManager {
 	}
 
 	/** Rehydrate one cold entry back into the hot map (bounded by the entry cache). */
-	#resolveEntry(id: string): SessionEntry | undefined {
+	#resolveEntry(id: string, hydrateOnFailure = true): SessionEntry | undefined {
 		const hot = this.#byId.get(id);
 		if (hot) return hot;
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled) return undefined;
 		const fail = (): SessionEntry | undefined => {
+			if (!hydrateOnFailure) return undefined;
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 			return this.#byId.get(id);
 		};
@@ -17629,6 +17659,7 @@ export class SessionManager {
 		this.#bindSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		if (migrationApplied) this.#needsFullRewriteOnNextPersist ||= "migration";
 		this.#clearColdRuntimeAfterHydration(runtime);
 	}
@@ -19755,6 +19786,11 @@ export class SessionManager {
 
 	getCwd(): string {
 		return this.cwd;
+	}
+
+	/** Whether persisted summaries stay in this manager's current secret-policy scope. */
+	isTitleHistoryPolicyCurrent(): boolean {
+		return this.#titleHistoryPolicyTrusted;
 	}
 
 	/** Get usage statistics across all assistant messages in the session. */
@@ -22399,6 +22435,8 @@ export class SessionManager {
 			if (!(error instanceof SessionNearLimitAppendError) || !error.entryRetained) throw error;
 			if (!this.evictCompactedContent(entry.firstKeptEntryId, id).evictedEntries) throw error;
 			this.#rewriteFileSync();
+		} finally {
+			if (this.#byId.has(entry.id)) invalidateSessionTitleGeneration(this);
 		}
 		return entry.id;
 	}
@@ -22538,9 +22576,11 @@ export class SessionManager {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 		this.#deactivateColdForBranchMutation();
+		let titleInputChanged = false;
 		for (const updated of entries) {
 			const canonical = this.#byId.get(updated.id);
 			if (canonical?.type !== "message") continue;
+			if (canonical.message.role === "user") titleInputChanged = true;
 			const residentEntry = this.#prepareEntryForCurrentResidentStore({
 				...canonical,
 				message: updated.message,
@@ -22551,6 +22591,7 @@ export class SessionManager {
 		this.#hasResidentSentinel = undefined;
 		this.#bumpEntryRevision();
 		this.#replayMetadataRevision++;
+		if (titleInputChanged) invalidateSessionTitleGeneration(this);
 	}
 
 	/** Write mutated custom-message entries back into the canonical entry store by id. */
@@ -22924,6 +22965,7 @@ export class SessionManager {
 	 */
 	invalidateBranchGeneration(): void {
 		this.#branchGeneration++;
+		invalidateSessionTitleGeneration(this);
 	}
 
 	/**
@@ -22932,7 +22974,10 @@ export class SessionManager {
 	 * state restore, rollback). Landing on a different leaf moves the branch generation.
 	 */
 	#moveLeaf(leafId: string | null): void {
-		if (leafId !== this.#leafId) this.#branchGeneration++;
+		if (leafId !== this.#leafId) {
+			this.#branchGeneration++;
+			invalidateSessionTitleGeneration(this);
+		}
 		this.#leafId = leafId;
 	}
 
@@ -23021,6 +23066,7 @@ export class SessionManager {
 		let payloadRefs = 0;
 		let alreadyEvictedEntries = 0;
 		let mutated = false;
+		let titleInputChanged = false;
 		try {
 			for (const id of ids) {
 				if (id === firstKeptEntryId) break;
@@ -23064,6 +23110,7 @@ export class SessionManager {
 				}
 				originals?.push(entry);
 				this.#replaceCanonicalEntry(nextEntry);
+				if (entry.type === "message" && entry.message.role === "user") titleInputChanged = true;
 				mutated = true;
 				evictedEntries++;
 				payloadRefs += writes.length;
@@ -23074,6 +23121,7 @@ export class SessionManager {
 				this.#needsFullRewriteOnNextPersist = true;
 				this.#bumpEntryRevision();
 				this.#replayMetadataRevision++;
+				if (titleInputChanged) invalidateSessionTitleGeneration(this);
 				this.#materializedEntriesCache = undefined;
 				this.#materializedEntriesRevision = -1;
 				this.#sessionContextCache = undefined;
@@ -23632,6 +23680,79 @@ export class SessionManager {
 	}
 
 	/**
+	 * First and latest five non-blank user texts on the active branch, oldest first and untrimmed.
+	 * Cold-spilled entries are skipped; only text sentinels are resolved, never images. Missing
+	 * resident text blobs are unavailable title input rather than diagnostics. Traversal is bounded
+	 * to a constant entry budget and cold-resolution budget so a deep cold branch cannot block the
+	 * interactive event loop.
+	 */
+	getActiveBranchUserTexts(): string[] {
+		const texts: string[] = [];
+		let first: string | undefined;
+		let coldResolutions = 0;
+		const readText = (value: unknown): string | undefined => {
+			if (typeof value === "string") return value;
+			if (!isResidentBlobSentinel(value) || value.kind !== "text") return undefined;
+			try {
+				return resolveTextBlobSync(this.#residentTextBlobStore, value.ref, {
+					kind: "text",
+					sessionId: this.#sessionId || undefined,
+					sessionFile: this.#sessionFile,
+				});
+			} catch (error) {
+				if (error instanceof ResidentBlobMissingError) return undefined;
+				throw error;
+			}
+		};
+		const resolveTitleEntry = (id: string): SessionEntry | undefined => {
+			const hot = this.#byId.get(id);
+			if (hot) return hot;
+			if (coldResolutions >= MAX_TITLE_ACTIVE_BRANCH_COLD_ENTRIES) return undefined;
+			coldResolutions++;
+			return this.#resolveEntry(id, false);
+		};
+		let current = this.#leafId ? resolveTitleEntry(this.#leafId) : undefined;
+		// Brent's cycle detection needs one checkpoint, not a branch-sized visited set.
+		let checkpoint = current?.id;
+		let power = 1;
+		let distance = 0;
+		let scanned = 0;
+		while (current) {
+			if (++scanned > MAX_TITLE_ACTIVE_BRANCH_SCAN_ENTRIES) break;
+			if (current.type === "message" && !current.evictedContent && current.message.role === "user") {
+				const content = current.message.content;
+				let text: string | undefined;
+				if (Array.isArray(content)) {
+					const parts: string[] = [];
+					for (const block of content) {
+						if (block === null || typeof block !== "object" || block.type !== "text") continue;
+						const part = readText(block.text);
+						if (part !== undefined) parts.push(part);
+					}
+					text = parts.join("\n");
+				} else {
+					text = readText(content);
+				}
+				if (text?.trim()) {
+					if (texts.length < 5) texts.push(text);
+					else first = text;
+				}
+			}
+			current = current.parentId ? resolveTitleEntry(current.parentId) : undefined;
+			distance++;
+			if (current && current.id === checkpoint) return [];
+			if (distance === power) {
+				checkpoint = current?.id;
+				power *= 2;
+				distance = 0;
+			}
+		}
+		texts.reverse();
+		if (first !== undefined) texts.unshift(first);
+		return texts;
+	}
+
+	/**
 	 * Build the session context (what gets sent to the LLM).
 	 * Uses tree traversal from current leaf.
 	 */
@@ -24130,7 +24251,11 @@ export class SessionManager {
 			details,
 			fromExtension,
 		};
-		this.#appendEntry(entry);
+		try {
+			this.#appendEntry(entry);
+		} finally {
+			if (this.#byId.has(entry.id)) invalidateSessionTitleGeneration(this);
+		}
 		return entry.id;
 	}
 
@@ -25062,6 +25187,8 @@ export class SessionManager {
 			"memory-fallback",
 		);
 		manager.#applyFreshSessionMetadata(fresh);
+		// A fork copies source history; it is never the summary-origin secret scope.
+		manager.#titleHistoryPolicyTrusted = false;
 		manager.#commitResidentTextStoreTransition(transition);
 		manager.#retireEphemeralArtifacts();
 		if (fresh.sessionFile && !manager.#deferForkBreadcrumb) writeTerminalBreadcrumb(manager.cwd, fresh.sessionFile);
@@ -26636,6 +26763,8 @@ export class SessionManager {
 				"memory-fallback",
 			);
 			manager.#applyFreshSessionMetadata(fresh);
+			// A fork copies source history; it is never the summary-origin secret scope.
+			manager.#titleHistoryPolicyTrusted = false;
 			manager.#commitResidentTextStoreTransition(transition);
 			manager.#retireEphemeralArtifacts();
 			manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
