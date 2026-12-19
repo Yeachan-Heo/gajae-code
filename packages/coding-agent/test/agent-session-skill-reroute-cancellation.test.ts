@@ -12,6 +12,7 @@ import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/hooks/skil
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { FallbackChainController } from "@gajae-code/coding-agent/session/fallback-chain-controller";
+import { createSkillPromptEnvelope, isExplicitUserSkillPrompt } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import * as z from "zod/v4";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
@@ -412,9 +413,24 @@ test.serial("preserves follow-up delivery options when an inline skill reroutes 
 	expect(resetFallbackBudget).toHaveBeenCalled();
 });
 
-test.serial.each([undefined, "followUp"] as const)(
-	"enforces plan-mode decisions after an idle inline skill turn (%p)",
-	async streamingBehavior => {
+function tuiSkillPrompt(rewritten = false) {
+	return createSkillPromptEnvelope(
+		rewritten ? "Fixture skill body\nRewritten arguments" : "Fixture skill body",
+		{ name: "fixture-skill", path: "/tmp/fixture-skill/SKILL.md", lineCount: 1 },
+		!rewritten,
+	);
+}
+
+for (const route of [
+	"inline",
+	"inlineFollowUp",
+	"synthetic",
+	"steer",
+	"followUp",
+	"rewritten",
+	"deferredSdk",
+] as const) {
+	test.serial(`checks plan-mode decisions only for idle user skill turns: ${route}`, async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-plan-mode-reroute-"));
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
@@ -423,7 +439,11 @@ test.serial.each([undefined, "followUp"] as const)(
 		const askTool = makeTool("ask");
 		const resolveTool = makeTool("resolve");
 		const mock = createMockModel({
-			responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
+			responses: [
+				{ content: ["skill complete"] },
+				...(route === "deferredSdk" ? [{ content: ["successor failed"], stopReason: "error" as const }] : []),
+				{ content: ["plan reminder complete"] },
+			],
 		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -453,14 +473,60 @@ test.serial.each([undefined, "followUp"] as const)(
 		session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
 		const resetFallbackBudget = vi.spyOn(FallbackChainController.prototype, "resetAttemptBudget");
 		const prompt = vi.spyOn(session, "prompt");
-		await session.prompt("Review /skill:fixture-skill and choose the next step", { streamingBehavior });
-
-		expect(resetFallbackBudget).toHaveBeenCalled();
-		expect(prompt).toHaveBeenCalledTimes(2);
-		expect(prompt.mock.calls[1]?.[0]).toContain("ask");
-		expect(prompt.mock.calls[1]?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
-	},
-);
+		if (route === "deferredSdk") {
+			const blocker: AgentMessage = { role: "user", content: "blocker", timestamp: Date.now() };
+			agent.followUp(blocker);
+			await session.sendUserMessage("SDK successor", {
+				deliverAs: "followUp",
+				preflightSignal: new AbortController().signal,
+				sdkRunCapability: createSdkRunCapability("skill-successor"),
+				onPreflightAcceptCommit: () => {},
+			} as never);
+			agent.removeQueuedMessages(candidate => candidate === blocker);
+			await session.promptCustomMessage(tuiSkillPrompt(), { streamingBehavior: "steer" });
+			expect(agent.state.messages.filter(m => m.role === "assistant").map(m => m.stopReason)).toEqual([
+				"stop",
+				"error",
+				"stop",
+			]);
+			expect(prompt).toHaveBeenCalledTimes(1);
+		} else if (route === "rewritten") {
+			const envelope = tuiSkillPrompt(true);
+			expect(isExplicitUserSkillPrompt(envelope)).toBe(false);
+			await session.promptCustomMessage(envelope, { streamingBehavior: "steer" });
+			expect(prompt).toHaveBeenCalledTimes(1);
+		} else if (route === "steer" || route === "followUp") {
+			const envelope = tuiSkillPrompt();
+			// Observe the first idle skill-state read after the assistant finishes.
+			// A successor can enter during the async cleanup that follows this read.
+			let remindersAtCleanup: number | undefined;
+			Object.defineProperty(envelope.details, "name", {
+				get() {
+					if (!session?.isStreaming && agent.state.messages.at(-1)?.role === "assistant") {
+						remindersAtCleanup ??= prompt.mock.calls.length;
+					}
+					return "fixture-skill";
+				},
+			});
+			await session.promptCustomMessage(envelope, { streamingBehavior: route });
+			expect(remindersAtCleanup).toBe(1);
+			expect(prompt).toHaveBeenCalledTimes(1);
+		} else {
+			await session.prompt("Review /skill:fixture-skill and choose the next step", {
+				synthetic: route === "synthetic",
+				streamingBehavior: route === "inlineFollowUp" ? "followUp" : undefined,
+			});
+			if (route === "synthetic") {
+				expect(prompt).toHaveBeenCalledTimes(1);
+				return;
+			}
+			expect(resetFallbackBudget).toHaveBeenCalled();
+			expect(prompt).toHaveBeenCalledTimes(2);
+		}
+		expect(prompt.mock.calls.at(-1)?.[0]).toContain("ask");
+		expect(prompt.mock.calls.at(-1)?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
+	});
+}
 
 test.serial("retains the eager-todo prelude for an idle inline skill prompt", async () => {
 	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-skill-eager-todo-"));
@@ -1034,6 +1100,20 @@ test.serial(
 		}
 	},
 );
+
+test.serial("a queued TUI skill does not enforce plan mode on its predecessor", async () => {
+	const active = await startActiveTurnWithFixtureSkill({ planMode: true });
+	try {
+		const prompt = vi.spyOn(active.session, "prompt");
+		await active.session.promptCustomMessage(tuiSkillPrompt(), { streamingBehavior: "followUp" });
+		expect(prompt).not.toHaveBeenCalled();
+		expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
+	} finally {
+		active.release();
+		await active.activePrompt;
+		await active.session.waitForIdle();
+	}
+});
 
 for (const scenario of ["before streaming", "during streaming", "cancelled"] as const) {
 	test.serial(

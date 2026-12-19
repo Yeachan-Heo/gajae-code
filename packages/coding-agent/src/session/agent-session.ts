@@ -637,6 +637,7 @@ import {
 	createPreAdmissionArtifactSpillPreview,
 	createSkillPromptEnvelope,
 	type FileMentionMessage,
+	hasDispatchedSkillIdentity,
 	hasSkillImageLabels,
 	type IrcExchangeDetails,
 	isExplicitUserSkillPrompt,
@@ -1498,9 +1499,9 @@ type PromptAdmissionFence = {
 };
 type EagerTodoPrelude = { message: AgentMessage; toolChoice?: ToolChoice };
 type SkillPromptPrelude = {
+	enforcePlanModeDecision: boolean;
 	eagerTodoPrelude?: EagerTodoPrelude;
 	workflowIntentDiff?: WorkflowIntentDiff;
-	onQueued?: () => void;
 };
 type SkillInvocationOptions = Pick<
 	PromptOptions,
@@ -18680,7 +18681,8 @@ export class AgentSession {
 				...internalOptions,
 				preflightSignal,
 				...(promptAdmissionFence ? { promptPreflightGuard: assertPromptAdmission } : {}),
-				...(promptPrelude ? { promptPrelude } : {}),
+				// Programmatic invocations without a prompt prelude only enforce for SDK ingress.
+				promptPrelude: promptPrelude ?? { enforcePlanModeDecision: promptOptions.sdkRunToken !== undefined },
 			} as InternalCustomMessageOptions);
 		} catch (error) {
 			if (pendingDisplayTag) {
@@ -20187,7 +20189,6 @@ export class AgentSession {
 				const eagerTodoPrelude =
 					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
 				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
-				let skillQueued = false;
 				const skillOptions: SkillInvocationOptions = {
 					holdAwaitedJobs: options?.holdAwaitedJobs,
 					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
@@ -20208,22 +20209,13 @@ export class AgentSession {
 						: {}),
 					promptAdmissionFence,
 					promptPrelude: {
+						enforcePlanModeDecision: !options?.synthetic,
 						...(eagerTodoPrelude ? { eagerTodoPrelude } : {}),
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
-						onQueued: () => {
-							skillQueued = true;
-						},
 					},
 				};
 				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
-				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
-				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
-				// active predecessor turn, so enforcing here would judge the wrong turn. A follow-up sent
-				// while idle runs at once and is enforced like any other prompt.
-				if (!options?.synthetic && !skillQueued) {
-					await this.#enforcePlanModeToolDecision();
-				}
 				return;
 			}
 		}
@@ -20481,7 +20473,7 @@ export class AgentSession {
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
 				}
 				if (!options?.synthetic) {
-					await this.#enforcePlanModeToolDecision();
+					await this.#enforcePlanModeToolDecision(this.#findLastAssistantMessage());
 				}
 			},
 			options?.preflightSignal,
@@ -20712,7 +20704,6 @@ export class AgentSession {
 						WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
 						options.promptPrelude.workflowIntentDiff,
 					);
-				options.promptPrelude?.onQueued?.();
 			} catch (error) {
 				queuedOwner?.cancel();
 				throw error;
@@ -20744,6 +20735,11 @@ export class AgentSession {
 				let activationSeed: WorkflowSkillActivationSeed | undefined;
 				let preflightCancelled = false;
 				let durableAcceptanceCompleted = false;
+				let skillTurnCompleted = false;
+				const enforceDecision =
+					options?.promptPrelude?.enforcePlanModeDecision ?? hasDispatchedSkillIdentity(message);
+				let skillAssistant: AssistantMessage | undefined;
+				let unsubscribe: (() => void) | undefined;
 				const commitAcceptance = async () => {
 					activationSeed = await this.#seedSkillPromptActiveStateSafely(customMessage);
 					await this.#syncSkillPromptActiveStateSafely(customMessage, true, activationSeed?.seeded !== true);
@@ -20769,6 +20765,20 @@ export class AgentSession {
 					}
 					await this.#promptWithMessage(customMessage, textContent, {
 						...internalOptions,
+						onRunAccepted: handle => {
+							if (!enforceDecision) return;
+							// Recovery can drain a deferred SDK run before this prompt returns.
+							// Follow retries of the accepted skill, never the successor.
+							unsubscribe = this.agent.subscribe(event => {
+								if (
+									event.type === "message_end" &&
+									event.message.role === "assistant" &&
+									this.#activeLogicalRunId === handle.logicalRunId
+								) {
+									skillAssistant = event.message;
+								}
+							});
+						},
 						prependMessages: options?.promptPrelude?.eagerTodoPrelude
 							? [options.promptPrelude.eagerTodoPrelude.message]
 							: undefined,
@@ -20779,13 +20789,19 @@ export class AgentSession {
 						resetRetryReplaySafety: true,
 						skipCompactionCheck: options?.skipCompactionCheck,
 					});
+					skillTurnCompleted = true;
+					if (enforceDecision) {
+						this.#throwLatchedAppendRejection(undefined);
+						await this.#enforcePlanModeToolDecision(skillAssistant);
+					}
 				} catch (error) {
-					if (isPromptPreflightCancelledError(error) || !durableAcceptanceCompleted) {
+					if (!skillTurnCompleted && (isPromptPreflightCancelledError(error) || !durableAcceptanceCompleted)) {
 						preflightCancelled = true;
 						await activationSeed?.rollback();
 					}
 					throw error;
 				} finally {
+					unsubscribe?.();
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
 					if (!preflightCancelled) await this.#syncSkillPromptActiveStateSafely(customMessage, false);
 				}
@@ -30914,11 +30930,10 @@ export class AgentSession {
 		this.#checkpointState = undefined;
 		this.#pendingRewindReport = undefined;
 	}
-	async #enforcePlanModeToolDecision(): Promise<void> {
+	async #enforcePlanModeToolDecision(assistantMessage: AssistantMessage | undefined): Promise<void> {
 		if (!this.#planModeState?.enabled) {
 			return;
 		}
-		const assistantMessage = this.#findLastAssistantMessage();
 		if (!assistantMessage) {
 			return;
 		}

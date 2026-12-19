@@ -102,8 +102,8 @@ export function sameInputImages(
 	);
 }
 
-// Neither identity is serializable. Only the entry writer records provenance.
-const explicitUserSkillPrompts = new WeakSet<object>();
+// Membership identifies a skill dispatch; only the value attests explicit input.
+const skillPromptProvenance = new WeakMap<object, boolean>();
 const labeledSkillContents = new WeakSet<object>();
 const explicitSkillAppends = new WeakSet<object>();
 
@@ -126,13 +126,18 @@ export function createSkillPromptEnvelope(
 		attribution: "user" as const,
 	};
 	if (Array.isArray(content)) labeledSkillContents.add(content);
-	if (explicitUserSkill) explicitUserSkillPrompts.add(message);
+	skillPromptProvenance.set(message, explicitUserSkill);
 	return message;
+}
+
+/** @internal A rewritten TUI command still dispatches a skill turn. */
+export function hasDispatchedSkillIdentity(message: object): boolean {
+	return skillPromptProvenance.has(message);
 }
 
 /** @internal The generic custom-message payload cannot assert this provenance. */
 export function isExplicitUserSkillPrompt(message: object): boolean {
-	return explicitUserSkillPrompts.has(message);
+	return skillPromptProvenance.get(message) === true;
 }
 
 /** @internal Snapshot skill details and hand provenance to SessionManager for this append only. */
