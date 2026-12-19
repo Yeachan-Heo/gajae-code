@@ -96,8 +96,11 @@ async function scanScope(scope: ManagedSessionScope, cwd: string): Promise<AcpSa
 const HOST_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ACP_HOST_TRANSCRIPT_HEADER_MAX_BYTES = 64 * 1024;
 
-async function loadAcpHostSessionStorage(): Promise<SessionStorage | undefined> {
-	const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+async function loadAcpHostSessionStorage(brokerVerifiedModule?: string): Promise<SessionStorage | undefined> {
+	const loading = loadHostSessionStorage(undefined, {
+		...(brokerVerifiedModule !== undefined ? { brokerVerifiedModule } : {}),
+		failOnRejected: true,
+	});
 	if (!loading) return undefined;
 	try {
 		return await loading;
@@ -247,8 +250,10 @@ export async function listAcpSavedTranscripts(input: {
 	agentDir: string;
 	cwd?: string;
 	canonicalCwd?: string;
+	/** Broker-verified module the connected broker published; trusted across dotenv rejection. */
+	brokerVerifiedModule?: string;
 }): Promise<AcpSavedTranscriptRow[]> {
-	const hostStorage = await loadAcpHostSessionStorage();
+	const hostStorage = await loadAcpHostSessionStorage(input.brokerVerifiedModule);
 	// A configured host store is authoritative: managed plaintext files are not candidates.
 	if (hostStorage) return await listHostStoredTranscripts(input, hostStorage);
 	if (input.cwd !== undefined) {
@@ -353,11 +358,12 @@ function oneLineTitle(text: string): string | undefined {
 export async function acpSessionInfos(
 	rows: readonly AcpSessionHistoryRow[],
 	liveMetadata: ReadonlyMap<string, { title?: string }>,
+	brokerVerifiedModule?: string,
 ): Promise<SessionInfo[]> {
 	const unnamed = rows.filter(row => !liveMetadata.get(row.sessionId)?.title && !row.title && row.transcriptPath);
 	const transcriptTitles = new Map<string, string>();
 	if (unnamed.length > 0) {
-		const hostStorage = await loadAcpHostSessionStorage();
+		const hostStorage = await loadAcpHostSessionStorage(brokerVerifiedModule);
 		for (const info of await readSessionMetadata(
 			unnamed.map(row => row.transcriptPath!),
 			hostStorage,

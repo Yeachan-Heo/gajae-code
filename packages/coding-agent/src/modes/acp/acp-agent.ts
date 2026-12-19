@@ -288,7 +288,7 @@ type UncertainPromptRecoveryResult =
 	| { kind: "ownership_lost" };
 type PromptPhaseOwner = PromptWaiter | "background" | undefined;
 
-type BrokerConnection = { adapter: AcpSdkAdapter; client: SdkClient };
+type BrokerConnection = { adapter: AcpSdkAdapter; client: SdkClient; hostSessionStorageModule?: string };
 type PendingAttachment = { epoch: number; task: Promise<void> };
 
 type PromptAdmissionSettlement = { kind: "cancelled" } | { kind: "rejected"; error: AcpSdkAdapterError };
@@ -2295,20 +2295,25 @@ export class AcpAgent implements AcpAgentHandlers {
 	async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
 		if (params.cwd) this.#assertAbsoluteCwd(params.cwd);
 		const canonicalCwd = params.cwd ? await canonicalSessionCwd(params.cwd) : undefined;
+		const connection = await this.#brokerConnection();
 		const page = params.cursor
 			? this.#sessionListCursors.resume(params.cursor, canonicalCwd)
-			: this.#sessionListCursors.start(canonicalCwd, await this.#sessionHistory(params.cwd, canonicalCwd));
+			: this.#sessionListCursors.start(
+					canonicalCwd,
+					await this.#sessionHistory(connection, params.cwd, canonicalCwd),
+				);
 		return {
-			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata),
+			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata, connection.hostSessionStorageModule),
 			...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
 		};
 	}
 
 	async #sessionHistory(
+		connection: BrokerConnection,
 		cwd: string | null | undefined,
 		canonicalCwd: string | undefined,
 	): Promise<AcpSessionHistoryRow[]> {
-		const adapter = await this.#brokerAdapter();
+		const adapter = connection.adapter;
 		const listing = await collectAcpSessionList(input => adapter.global("session.list", input));
 		const listed = (Array.isArray(listing.sessions) ? listing.sessions : []).filter(item => {
 			const candidate = object(item);
@@ -2344,6 +2349,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		const transcripts = await listAcpSavedTranscripts({
 			agentDir: this.#agentDir,
 			...(cwd ? { cwd, canonicalCwd } : {}),
+			...(connection.hostSessionStorageModule ? { brokerVerifiedModule: connection.hostSessionStorageModule } : {}),
 		});
 		return mergeAcpSessionHistory(
 			acpIndexedSessionRows(scoped, this.#knownSessionMetadata),
@@ -5313,7 +5319,13 @@ export class AcpAgent implements AcpAgentHandlers {
 					void adapter.close().catch(() => undefined);
 				});
 				await adapter.start();
-				return { adapter, client };
+				return {
+					adapter,
+					client,
+					...(discovery.hostSessionStorageModule
+						? { hostSessionStorageModule: discovery.hostSessionStorageModule }
+						: {}),
+				};
 			})();
 			this.#broker = pending;
 		}

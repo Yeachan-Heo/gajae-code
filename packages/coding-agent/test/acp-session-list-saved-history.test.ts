@@ -302,6 +302,44 @@ test("session/list loads a host store configured only in the broker launch envir
 	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
 });
 
+test("session/list reads the broker-verified host store when local configuration is rejected", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-broker-verified-");
+	const vault = path.join(root, "vault");
+	const logicalRoot = path.join(agentDir, "sessions");
+	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+	const envNames = [
+		HOST_SESSION_STORAGE_MODULE_ENV,
+		"GJC_SESSION_STORAGE_MODULE_REJECTED",
+		"GJC_TEST_VAULT_DIR",
+		"GJC_TEST_VAULT_LOGICAL_ROOT",
+	] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+	process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
+	restoreEnv.push(() => {
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	const storage = createSessionStorage();
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+	manager.appendMessage({ role: "user", content: "broker verified saved history", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const sessionId = manager.getSessionId();
+	await manager.close();
+	await fakeIndexBroker(agentDir, [], { hostSessionStorageModule: vaultModule });
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+});
+
 test("session/list pages one consistent snapshot of mixed index and transcript rows", async () => {
 	const { agentDir, cwd } = await tempRoot("gjc-acp-history-pages-");
 	const canonicalCwd = await canonicalSessionCwd(cwd);
