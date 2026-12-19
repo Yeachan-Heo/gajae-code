@@ -85,14 +85,14 @@ describe("buildConversationTitleInputWithFallback", () => {
 		expect(buildConversationTitleInputWithFallback([], undefined)).toBeUndefined();
 	});
 
-	it("gates summary fallback on the current secret-policy scope when secrets are enabled", () => {
+	it("rejects summary fallback whenever secret protection is enabled", () => {
 		const settings = (enabled: boolean) =>
 			({
 				get: (key: string) => (key === "secrets.enabled" ? enabled : undefined),
 			}) as Parameters<typeof titleSummaryFallbackAllowed>[0];
 
 		expect(titleSummaryFallbackAllowed(settings(false), undefined)).toBe(true);
-		expect(titleSummaryFallbackAllowed(settings(true), { isTitleHistoryPolicyCurrent: () => true })).toBe(true);
+		expect(titleSummaryFallbackAllowed(settings(true), { isTitleHistoryPolicyCurrent: () => true })).toBe(false);
 		expect(titleSummaryFallbackAllowed(settings(true), { isTitleHistoryPolicyCurrent: () => false })).toBe(false);
 		expect(titleSummaryFallbackAllowed(settings(true), undefined)).toBe(false);
 

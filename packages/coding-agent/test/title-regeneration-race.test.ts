@@ -480,11 +480,77 @@ describe("rename digest secret boundary", () => {
 			expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
 		});
 
-		it(`still uses summary fallback with secrets enabled while the session policy is current for ${entry} /rename`, async () => {
+		it(`refuses summary fallback with secrets enabled while the session policy is current for ${entry} /rename`, async () => {
 			const result = await attemptRenameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, undefined, {
 				messages: [summaryMessage("Safe compacted summary")],
 			});
-			expect(result.sent).toBe("<user-message>\nSafe compacted summary\n</user-message>");
+			expect(result.sent).toBeUndefined();
+			expect(result.completeSimpleCalls).toBe(0);
+			expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
+		});
+
+		it(`refuses compacted summary fallback after same-session secret rotation or removal for ${entry} /rename`, async () => {
+			for (const change of ["rotate", "remove"] as const) {
+				const root = await fs.mkdtemp(join(tmpdir(), "title-regen-same-session-secret-"));
+				tempDirs.push(root);
+				const cwd = join(root, change);
+				const projectSecrets = join(cwd, ".gjc", "secrets.yml");
+				await fs.mkdir(join(cwd, ".gjc"), { recursive: true });
+				const oldSecret = `old-session-secret-${change}-7970`;
+				await Bun.write(projectSecrets, `- type: plain\n  content: ${JSON.stringify(oldSecret)}\n`);
+				const manager = RealSessionManager.create(cwd, join(cwd, "sessions"), new MemorySessionStorage());
+				manager.setSessionMemoryMode("off");
+				try {
+					const kept = manager.appendMessage(makeAssistantMessage());
+					manager.appendCompaction(`Compacted work with ${oldSecret}`, "short", kept, 123);
+					expect(manager.isTitleHistoryPolicyCurrent()).toBe(true);
+					if (change === "rotate") {
+						const replacement = `rotated-session-secret-${change}-7970`;
+						await Bun.write(projectSecrets, `- type: plain\n  content: ${JSON.stringify(replacement)}\n`);
+					} else {
+						await fs.rm(projectSecrets);
+					}
+					const result = await attemptRenameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, undefined, {
+						messages: manager.buildSessionContext().messages,
+						manager,
+					});
+					expect(result.sent).toBeUndefined();
+					expect(result.completeSimpleCalls).toBe(0);
+					expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
+				} finally {
+					await manager.close();
+				}
+			}
+		});
+
+		it(`restores untrusted title-history policy after hot rollback for ${entry} /rename`, async () => {
+			const root = await fs.mkdtemp(join(tmpdir(), "title-regen-rollback-trust-"));
+			tempDirs.push(root);
+			const cwd = join(root, "project");
+			const sessionDir = join(cwd, "sessions");
+			await fs.mkdir(cwd, { recursive: true });
+			const storage = new MemorySessionStorage();
+			const secret = "rollback-summary-secret-7970";
+			const file = await writeCompactedTranscript(cwd, sessionDir, storage, `Compacted work with ${secret}`);
+			const resumed = await RealSessionManager.open(file, sessionDir, storage);
+			try {
+				expect(resumed.isTitleHistoryPolicyCurrent()).toBe(false);
+				const snapshot = await resumed.captureRollbackState();
+				const prepared = await resumed.prepareNewSession();
+				resumed.commitPreparedNewSession(prepared);
+				expect(resumed.isTitleHistoryPolicyCurrent()).toBe(true);
+				await resumed.restoreRollbackState(snapshot);
+				expect(resumed.isTitleHistoryPolicyCurrent()).toBe(false);
+				const result = await attemptRenameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, undefined, {
+					messages: resumed.buildSessionContext().messages,
+					manager: resumed,
+				});
+				expect(result.sent).toBeUndefined();
+				expect(result.completeSimpleCalls).toBe(0);
+				expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
+			} finally {
+				await resumed.close();
+			}
 		});
 
 		it(`reads persisted title text once for ${entry} /rename freshness validation`, async () => {

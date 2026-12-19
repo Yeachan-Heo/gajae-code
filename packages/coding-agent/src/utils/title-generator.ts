@@ -108,18 +108,17 @@ export function titlePersistedHistoryAllowed(settings: Settings): boolean {
 }
 
 /**
- * Whether a compaction or branch summary can be used as title input. When secret obfuscation is
- * enabled, the summary's source-project secret policy is only trustworthy while the session still
- * belongs to the scope it was created in; a moved or reopened session must not send it.
+ * Whether a compaction or branch summary can be used as title input. Persisted summaries carry no
+ * verifiable origin secret-policy or secret-inventory provenance: a fresh session can still hold a
+ * summary written before protection was enabled or before a secret was rotated/removed, and current
+ * inventory redaction cannot recover a removed value. Reject summary fallback whenever secret
+ * protection is enabled; live and persisted user text rules still apply while secrets are disabled.
  */
 export function titleSummaryFallbackAllowed(
 	settings: Settings,
-	sessionManager: { isTitleHistoryPolicyCurrent?: () => boolean } | undefined,
+	_sessionManager?: { isTitleHistoryPolicyCurrent?: () => boolean },
 ): boolean {
-	if (titlePersistedHistoryAllowed(settings)) return true;
-	return (
-		typeof sessionManager?.isTitleHistoryPolicyCurrent === "function" && sessionManager.isTitleHistoryPolicyCurrent()
-	);
+	return titlePersistedHistoryAllowed(settings);
 }
 
 /**

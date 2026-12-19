@@ -8329,6 +8329,7 @@ interface SessionManagerStateSnapshot {
 	sessionId: string;
 	sessionName: string | undefined;
 	titleSource: "auto" | "user" | undefined;
+	titleHistoryPolicyTrusted: boolean;
 	sessionFile: string | undefined;
 	managedPersistExpectedIdentity: ManagedFileIdentity | undefined;
 	flushed: boolean;
@@ -9707,6 +9708,7 @@ export class SessionManager {
 			snapshot.sessionFile !== issued.sessionFile ||
 			snapshot.sessionName !== issued.sessionName ||
 			snapshot.titleSource !== issued.titleSource ||
+			snapshot.titleHistoryPolicyTrusted !== issued.titleHistoryPolicyTrusted ||
 			snapshot.coldRestoreFile !== issued.coldRestoreFile ||
 			snapshot.adoptedArtifactManager !== issued.adoptedArtifactManager ||
 			snapshot.flushed !== issued.flushed ||
@@ -9757,6 +9759,7 @@ export class SessionManager {
 				sessionId: this.#sessionId,
 				sessionName: this.#sessionName,
 				titleSource: this.#titleSource,
+				titleHistoryPolicyTrusted: this.#titleHistoryPolicyTrusted,
 				sessionFile: this.#sessionFile,
 				flushed: this.#flushed,
 				ensuredOnDisk: this.#ensuredOnDisk,
@@ -9905,7 +9908,7 @@ export class SessionManager {
 				: undefined;
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
-			this.#titleHistoryPolicyTrusted = candidate.#titleHistoryPolicyTrusted;
+			this.#titleHistoryPolicyTrusted = issued.titleHistoryPolicyTrusted;
 			this.#lazyReopenAttempted = candidate.#lazyReopenAttempted;
 			this.#lazyReopenSucceeded = candidate.#lazyReopenSucceeded;
 			this.#lazyReopenFallbackReason = candidate.#lazyReopenFallbackReason;
@@ -9963,6 +9966,7 @@ export class SessionManager {
 			sessionId: this.#sessionId,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
+			titleHistoryPolicyTrusted: this.#titleHistoryPolicyTrusted,
 			sessionFile: this.#sessionFile,
 			flushed: this.#flushed,
 			ensuredOnDisk: this.#ensuredOnDisk,
@@ -10031,6 +10035,7 @@ export class SessionManager {
 			this.#bindSessionId(issued.sessionId);
 			this.#sessionName = issued.sessionName;
 			this.#titleSource = issued.titleSource;
+			this.#titleHistoryPolicyTrusted = issued.titleHistoryPolicyTrusted;
 			this.#sessionFile = issued.sessionFile;
 			this.#flushed = issued.flushed;
 			this.#ensuredOnDisk = issued.ensuredOnDisk;
