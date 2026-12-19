@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
-import { isRecord } from "@gajae-code/utils";
+import { isRecord, normalizePathForComparison } from "@gajae-code/utils";
 import type { AsyncJobAdmission, AsyncJobManager } from "../async/job-manager";
 import { type SessionInfo, SessionManager } from "../session/session-manager";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
@@ -642,13 +643,13 @@ export class SubsessionService {
 			.slice(0, MAX_RETAINED_SPAWN_RELATIONS)
 			.sort((left, right) => left.relation.createdAt - right.relation.createdAt);
 		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
-		const findRetainedSessionFile = async (cwd: string, sessionId: string): Promise<string | undefined> => {
-			const scoped = await this.#findRetainedSessionFile(cwd, sessionId);
+		const findRetainedSessionFile = async (relation: SpawnRelationV1): Promise<string | undefined> => {
+			const scoped = await this.#findRetainedSessionFile(relation);
 			if (scoped) return scoped;
 			// Worktree children keep their transcript in the agent-scoped managed root even
 			// after the worktree directory is moved or removed, so resolve by stable ID.
 			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir).catch(() => []);
-			return (await agentInventory).find(session => session.id === sessionId)?.path;
+			return selectRetainedTranscriptPath(await agentInventory, relation);
 		};
 		const next = new Map<string, RetainedSubsessionSummary>();
 		const liveChildren = new Map(
@@ -658,7 +659,7 @@ export class SubsessionService {
 			this.#recordParentLink(relation);
 			const live = liveChildren.get(relation.childSessionId);
 			if ((live !== undefined && live.hostState !== "closed") || next.has(relation.childSessionId)) continue;
-			const sessionFile = await findRetainedSessionFile(relation.workspace.cwd, relation.childSessionId);
+			const sessionFile = await findRetainedSessionFile(relation);
 			const hostState: HostedSessionHostState = sessionFile
 				? closeState === "closed"
 					? "closed"
@@ -694,10 +695,13 @@ export class SubsessionService {
 		}
 	}
 
-	async #findRetainedSessionFile(cwd: string, sessionId: string): Promise<string | undefined> {
+	async #findRetainedSessionFile(relation: SpawnRelationV1): Promise<string | undefined> {
 		try {
-			const sessions = await SessionManager.listManagedForResumePickerReadOnly(cwd, this.#agentDir);
-			return sessions.find(session => session.id === sessionId)?.path;
+			const sessions = await SessionManager.listManagedForResumePickerReadOnly(
+				relation.workspace.cwd,
+				this.#agentDir,
+			);
+			return selectRetainedTranscriptPath(sessions, relation);
 		} catch {
 			return undefined;
 		}
@@ -836,6 +840,54 @@ export class SubsessionService {
 	}
 }
 
+function locatorPlatform(value: string): "win32" | "posix" | undefined {
+	if (path.win32.isAbsolute(value) && !path.posix.isAbsolute(value)) return "win32";
+	if (path.posix.isAbsolute(value) && !path.win32.isAbsolute(value)) return "posix";
+	return undefined;
+}
+
+function equivalentLocator(left: string, right: string): boolean {
+	const leftPlatform = locatorPlatform(left);
+	const rightPlatform = locatorPlatform(right);
+	if (leftPlatform !== undefined && rightPlatform !== undefined && leftPlatform !== rightPlatform) return false;
+	const platform = leftPlatform === "win32" || rightPlatform === "win32" ? "win32" : process.platform;
+	return normalizePathForComparison(left, platform) === normalizePathForComparison(right, platform);
+}
+
+function relationProvenanceMatches(candidate: SpawnRelationV1 | undefined, relation: SpawnRelationV1): boolean {
+	return (
+		candidate !== undefined &&
+		candidate.relationId === relation.relationId &&
+		candidate.parentSessionId === relation.parentSessionId &&
+		candidate.rootSessionId === relation.rootSessionId &&
+		candidate.childSessionId === relation.childSessionId &&
+		candidate.createdAt === relation.createdAt
+	);
+}
+
+function relationWorkspaceMatches(cwd: string, relation: SpawnRelationV1): boolean {
+	const locators = [relation.workspace.cwd, relation.workspace.worktree?.path].filter(
+		(value): value is string => typeof value === "string" && value.length > 0,
+	);
+	return locators.some(locator => equivalentLocator(cwd, locator));
+}
+
+function selectRetainedTranscriptPath(sessions: readonly SessionInfo[], relation: SpawnRelationV1): string | undefined {
+	const candidates = sessions.filter(session => session.id === relation.childSessionId);
+	if (candidates.length === 0) return undefined;
+	if (candidates.length === 1) {
+		const only = candidates[0]!;
+		if (only.spawnProvenance !== undefined && !relationProvenanceMatches(only.spawnProvenance, relation))
+			return undefined;
+		return only.path;
+	}
+	const proven = candidates.filter(session => relationProvenanceMatches(session.spawnProvenance, relation));
+	if (proven.length > 0) return proven.length === 1 ? proven[0]!.path : undefined;
+	const unproven = candidates.filter(session => session.spawnProvenance === undefined);
+	const workspaceMatches = unproven.filter(session => relationWorkspaceMatches(session.cwd, relation));
+	return workspaceMatches.length === 1 ? workspaceMatches[0]!.path : undefined;
+}
+
 /** Resolve durable parent transcript links against the read-only managed transcript inventory. */
 export async function resolveRetainedTranscriptLinks(
 	entries: readonly { readonly type?: unknown; readonly customType?: unknown; readonly data?: unknown }[],
@@ -844,9 +896,8 @@ export async function resolveRetainedTranscriptLinks(
 	const links = readSubsessionLinks(entries);
 	if (links.length === 0) return [];
 	const inventory = await SessionManager.listAll(undefined, agentDir).catch(() => []);
-	const byId = new Map(inventory.map(session => [session.id, session.path]));
 	return links.map(relation => {
-		const sessionFile = byId.get(relation.childSessionId);
+		const sessionFile = selectRetainedTranscriptPath(inventory, relation);
 		return {
 			sessionId: relation.childSessionId,
 			label: relation.label ?? "Hosted session",

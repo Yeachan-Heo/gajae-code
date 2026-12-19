@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
-import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
+import { readSessionMetadata, SESSION_LIST_PREFIX_BYTES } from "../src/sdk/session-readonly/metadata";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -68,6 +68,41 @@ describe("readonly session metadata", () => {
 			before.size,
 			before.mtimeNs,
 		]);
+	});
+
+	it("preserves validated spawn provenance from a valid header longer than the list prefix", async () => {
+		const directoryPath = `/${'x'.repeat(3000)}`;
+		const provenance = {
+			version: 1 as const,
+			relationId: "oversized-relation",
+			parentSessionId: "oversized-parent",
+			rootSessionId: "oversized-parent",
+			childSessionId: "oversized-child",
+			createdAt: 123,
+			workspace: {
+				cwd: directoryPath,
+				worktreeRoot: directoryPath,
+				worktree: { path: directoryPath, name: "long-worktree", branch: "long-worktree" },
+			},
+		};
+		const header = JSON.stringify({
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "oversized-child",
+			timestamp: "2026-01-02T03:04:05.000Z",
+			cwd: directoryPath,
+			spawnProvenance: provenance,
+		});
+		expect(Buffer.byteLength(header) > SESSION_LIST_PREFIX_BYTES).toBe(true);
+		const file = path.join(await directory(), "oversized.jsonl");
+		await Bun.write(file, `${header}\n`);
+		const rows = await readSessionMetadata([file]);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			id: "oversized-child",
+			cwd: directoryPath,
+			spawnProvenance: provenance,
+		});
 	});
 
 	it("omits unreadable selected paths without creating their parent directory", async () => {

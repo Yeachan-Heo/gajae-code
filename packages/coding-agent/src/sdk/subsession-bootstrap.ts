@@ -38,6 +38,7 @@ export function createSubsessionService(
 		{
 			connect: () => owner.connect(),
 			assertCurrent: () => owner.assertCurrent(),
+			relations: () => owner.relations(),
 			async close() {
 				admitted.clear();
 				try {
