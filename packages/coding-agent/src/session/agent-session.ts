@@ -5259,7 +5259,7 @@ export class AgentSession {
 		| {
 				identity: FreshAuditTransitionIdentity;
 				transition: Promise<void> | undefined;
-				pending?: Promise<void>;
+				pending?: Promise<boolean>;
 				warning?: string;
 		  }
 		| undefined;
@@ -9811,10 +9811,10 @@ export class AgentSession {
 		const generation = manager.getSessionIdentityGeneration();
 		const recover = () => {
 			if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
-			return this.#checkRestartCleanup("turn")?.then(async () => {
+			return this.#checkRestartCleanup("turn")?.then(async changed => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive();
+				if (changed) await this.#attachAskToolIfWorkflowActive();
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -18979,7 +18979,7 @@ export class AgentSession {
 	}
 
 	/** Open hooks share a check. Turn admission must see receipts published after that check began. */
-	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<void> | undefined {
+	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<boolean> | undefined {
 		const manager = this.sessionManager;
 		const transition = this.#sessionTransitionCompletion;
 		const predecessor = this.#restartCleanupCheckedOpen;
@@ -19068,8 +19068,9 @@ export class AgentSession {
 		identity: FreshAuditTransitionIdentity,
 		cwd: string,
 		assertCurrent: () => void,
-	): Promise<void> {
+	): Promise<boolean> {
 		const { manager, sessionId } = identity;
+		let changed = false;
 		try {
 			let unverified = false;
 			const recoveries = await recoverRestartCleanup(cwd, sessionId, {
@@ -19088,6 +19089,7 @@ export class AgentSession {
 				onUnresolved: (intent, _outcome, cleanupCwd) =>
 					this.publishRestartCleanupWarning(identity, intent, assertCurrent, cleanupCwd),
 			});
+			if (recoveries.length > 0) changed = true;
 			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
 				assertCurrent();
@@ -19097,14 +19099,17 @@ export class AgentSession {
 						"Restart recovery could not verify previous workflow cleanup. Inspect both sessions before retrying.";
 					open.warning = warning;
 					this.emitNotice("warning", warning, "restart-cleanup");
+					changed = true;
 				}
 			} else if (!unverified && this.#restartCleanupCheckedOpen?.warning) {
 				assertCurrent();
 				this.#restartCleanupCheckedOpen.warning = undefined;
+				changed = true;
 			}
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
 		}
+		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence): Promise<void> {
