@@ -1560,6 +1560,8 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 	return providerConfig.discovery.catalogFormat === "impact-relay" || isImpactRelayEndpoint(providerConfig.baseUrl);
 }
 
+const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v1";
+
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
  * identity: non-secret credential evidence, normalized endpoint, effective
@@ -1587,6 +1589,16 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		return undefined;
 	}
 	if (Object.keys(providerConfig.headers ?? {}).some(isSensitiveDiscoveryHeader)) return undefined;
+	// Generic models-list parsers (advertised pricing and supports_reasoning)
+	// run on wire rows only, and a cached Model cannot be re-derived, so version
+	// the parser policy to invalidate base-version caches on upgrade.
+	const usesModelsListMetadata =
+		providerConfig.discovery.type === "openai-models-list" ||
+		providerConfig.discovery.type === "lm-studio" ||
+		providerConfig.discovery.type === "omlx" ||
+		providerConfig.discovery.type === "rapid-mlx" ||
+		providerConfig.discovery.type === "vllm" ||
+		providerConfig.discovery.type === "sglang";
 	const context = JSON.stringify({
 		authEvidence,
 		endpoint,
@@ -1595,6 +1607,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		api: providerConfig.api,
 		apiByModelPrefix: sortEntries(providerConfig.discovery.apiByModelPrefix),
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
+		...(usesModelsListMetadata ? { metadataParserPolicy: MODELS_LIST_METADATA_PARSER_VERSION } : {}),
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
