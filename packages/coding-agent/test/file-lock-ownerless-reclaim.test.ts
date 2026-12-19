@@ -18,6 +18,8 @@ afterEach(async () => {
 	FileLockTestHooks.cleanupPendingStaging = undefined;
 	FileLockTestHooks.nativePublicationBindings = undefined;
 	FileLockTestHooks.beforeFencedOwnerTempOpen = undefined;
+	FileLockTestHooks.stagingInfoIdentity = undefined;
+	FileLockTestHooks.stagingInfoCleanup = undefined;
 	if (origEnv) process.env.GJC_CODING_AGENT_DIR = origEnv;
 	else delete process.env.GJC_CODING_AGENT_DIR;
 
@@ -375,6 +377,170 @@ test("releases a fenced claim when onAcquired throws", async () => {
 	});
 	await release();
 	expect(await fs.exists(lockPath)).toBe(false);
+});
+
+test("reconciles an ambiguous fenced owner link that committed", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "11-ambiguous-committed", "index.jsonl");
+	const lockPath = `${filePath}.lock`;
+	await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(lockPath, { mode: 0o700 });
+	const past = new Date(Date.now() - 60_000);
+	await fs.utimes(lockPath, past, past);
+
+	const unsupportedRename: NativeNoReplaceResult = {
+		ok: false,
+		code: "atomic_unavailable",
+		mutationState: "not_committed",
+		durabilityState: "not_attempted",
+		reason: "atomic_unavailable",
+		primitive: "renameat2_noreplace",
+		phase: "rename",
+		diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+	};
+	const destinationExists: NativeNoReplaceResult = {
+		...unsupportedRename,
+		code: "destination_exists",
+		reason: "destination_exists",
+	};
+	const ambiguousLink: NativeNoReplaceResult = {
+		ok: false,
+		code: "io_failure",
+		mutationState: "unknown",
+		durabilityState: "not_provable",
+		reason: "io_failure",
+		primitive: "linkat_noreplace",
+		phase: "unknown",
+		diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+	};
+	const ownerPath = path.join(lockPath, "info", "owner");
+	let linkCalls = 0;
+	FileLockTestHooks.nativePublicationBindings = () => ({
+		renameNoReplacePathAsync: async (_source, destination) =>
+			path.resolve(destination) === path.resolve(ownerPath) ? unsupportedRename : destinationExists,
+		renameDirectoryNoReplacePathAsync: async () => {
+			throw new Error("directory fallback must not be used for owner records");
+		},
+		linkNoReplacePathAsync: async (source, destination) => {
+			linkCalls += 1;
+			await fs.link(source, destination);
+			return ambiguousLink;
+		},
+	});
+
+	const release = await acquireFileLock(filePath, {
+		retries: 2,
+		retryDelayMs: 5,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	try {
+		expect(linkCalls).toBe(1);
+		expect(JSON.parse(await fs.readFile(ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
+	} finally {
+		await release();
+	}
+	expect(await fs.exists(lockPath)).toBe(false);
+});
+
+test("retries an ambiguous fenced owner link when no owner record was committed", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "12-ambiguous-absent", "index.jsonl");
+	const lockPath = `${filePath}.lock`;
+	await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(lockPath, { mode: 0o700 });
+	const past = new Date(Date.now() - 60_000);
+	await fs.utimes(lockPath, past, past);
+
+	const unsupportedRename: NativeNoReplaceResult = {
+		ok: false,
+		code: "atomic_unavailable",
+		mutationState: "not_committed",
+		durabilityState: "not_attempted",
+		reason: "atomic_unavailable",
+		primitive: "renameat2_noreplace",
+		phase: "rename",
+		diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+	};
+	const destinationExists: NativeNoReplaceResult = {
+		...unsupportedRename,
+		code: "destination_exists",
+		reason: "destination_exists",
+	};
+	const ambiguousLink: NativeNoReplaceResult = {
+		ok: false,
+		code: "io_failure",
+		mutationState: "unknown",
+		durabilityState: "not_provable",
+		reason: "io_failure",
+		primitive: "linkat_noreplace",
+		phase: "unknown",
+		diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+	};
+	const linkSuccess: NativeNoReplaceResult = {
+		ok: true,
+		mutationState: "committed",
+		durabilityState: "not_attempted",
+		reason: "none",
+		primitive: "linkat_noreplace",
+		phase: "complete",
+		diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+	};
+	const ownerPath = path.join(lockPath, "info", "owner");
+	let linkCalls = 0;
+	FileLockTestHooks.nativePublicationBindings = () => ({
+		renameNoReplacePathAsync: async (_source, destination) =>
+			path.resolve(destination) === path.resolve(ownerPath) ? unsupportedRename : destinationExists,
+		renameDirectoryNoReplacePathAsync: async () => {
+			throw new Error("directory fallback must not be used for owner records");
+		},
+		linkNoReplacePathAsync: async (source, destination) => {
+			linkCalls += 1;
+			if (linkCalls === 1) return ambiguousLink;
+			await fs.link(source, destination);
+			return linkSuccess;
+		},
+	});
+
+	const release = await acquireFileLock(filePath, {
+		retries: 3,
+		retryDelayMs: 5,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	try {
+		expect(linkCalls).toBe(2);
+		expect(await fs.readFile(ownerPath, "utf8")).toContain('"owner_token"');
+	} finally {
+		await release();
+	}
+	expect(await fs.exists(lockPath)).toBe(false);
+});
+
+test("cleans a failed fenced staging setup and allows same-process retry", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "13-fenced-staging-setup", "index.jsonl");
+	const parent = path.dirname(filePath);
+	await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+	FileLockTestHooks.cleanupPendingStaging = undefined;
+	let captureAttempts = 0;
+	FileLockTestHooks.stagingInfoIdentity = async () => {
+		captureAttempts += 1;
+		throw Object.assign(new Error("persistent staging info identity denial"), { code: "EIO" });
+	};
+
+	await expect(
+		acquireFileLock(filePath, { retries: 1, retryDelayMs: 1, reclaimEmptyOwnerlessAfterMs: 5_000 }),
+	).rejects.toMatchObject({ message: "persistent staging info identity denial", code: "EIO" });
+	expect(captureAttempts).toBe(1);
+	expect(await fs.readdir(parent)).toEqual([]);
+
+	FileLockTestHooks.stagingInfoIdentity = undefined;
+	const release = await acquireFileLock(filePath, {
+		retries: 1,
+		retryDelayMs: 1,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	await release();
+	expect(await fs.readdir(parent)).toEqual([]);
 });
 
 test("rejects invalid reclaimEmptyOwnerlessAfterMs values", async () => {

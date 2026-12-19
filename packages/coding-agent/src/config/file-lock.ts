@@ -181,6 +181,7 @@ type FileLockStagingRootIdentity = {
 	rootIno: string;
 	treeSnapshot?: NativeDirectoryTreeSnapshot;
 	infoFileIdentity?: FileLockStagingFileIdentity;
+	infoDirIdentity?: FileLockStagingFileIdentity;
 	fenced?: boolean;
 };
 type PendingFileLockStagingCleanup = {
@@ -357,6 +358,30 @@ async function captureFileLockStagingRootIdentity(
 	}
 }
 
+async function captureFileLockStagingEntryIdentity(
+	targetPath: string,
+	expectedKind: "file" | "directory",
+	retryBudget: FileLockAcquisitionRetryBudget,
+): Promise<FileLockStagingFileIdentity> {
+	for (;;) {
+		try {
+			const stats = await fs.lstat(targetPath, { bigint: true });
+			if (stats.isSymbolicLink() || (expectedKind === "directory" ? !stats.isDirectory() : !stats.isFile()))
+				throw Object.assign(new Error(`Staged file-lock ${expectedKind} has an unexpected type.`), {
+					code: "identity_mismatch",
+				});
+			return {
+				dev: canonicalLockDeviceId(stats.dev).toString(),
+				ino: canonicalLockFileId(stats.ino).toString(),
+			};
+		} catch (error) {
+			if (!isTransientReleaseError(error) || retryBudget.remainingDelays === 0) throw error;
+			retryBudget.remainingDelays--;
+			await sleepFileLockRetry(retryBudget.retryDelayMs, retryBudget.signal);
+		}
+	}
+}
+
 async function captureFileLockStagingTreeSnapshot(
 	stagingPath: string,
 	retryBudget: FileLockAcquisitionRetryBudget,
@@ -406,15 +431,30 @@ function matchesExpectedFileLockStagingTree(
 	)
 		return false;
 	if (snapshot.entries.length === 1) return true;
-	if (!identity.infoFileIdentity) return false;
-	const expectedEntries = identity.fenced ? 3 : 2;
-	if (snapshot.entries.length !== expectedEntries) return false;
 	if (identity.fenced) {
 		const infoDir = snapshot.entries.find(entry => entry.relativePath === LOCK_INFO_ENTRY);
-		if (infoDir?.kind !== "directory") return false;
+		if (
+			infoDir?.kind !== "directory" ||
+			!identity.infoDirIdentity ||
+			infoDir.dev !== identity.infoDirIdentity.dev ||
+			infoDir.ino !== identity.infoDirIdentity.ino
+		)
+			return false;
+		// Before the owner file was created, cleanup authority covers only the exact
+		// unchanged root plus its empty recorded info directory.
+		if (!identity.infoFileIdentity) return snapshot.entries.length === 2;
+		if (snapshot.entries.length !== 3) return false;
+		const info = snapshot.entries.find(entry => entry.relativePath === LOCK_FENCED_OWNER_ENTRY);
+		return (
+			info?.kind === "file" &&
+			info.dev === identity.infoFileIdentity.dev &&
+			info.ino === identity.infoFileIdentity.ino &&
+			info.nlink === "1"
+		);
 	}
-	const ownerEntryPath = identity.fenced ? LOCK_FENCED_OWNER_ENTRY : LOCK_INFO_ENTRY;
-	const info = snapshot.entries.find(entry => entry.relativePath === ownerEntryPath);
+	if (!identity.infoFileIdentity) return false;
+	if (snapshot.entries.length !== 2) return false;
+	const info = snapshot.entries.find(entry => entry.relativePath === LOCK_INFO_ENTRY);
 	return (
 		info?.kind === "file" &&
 		info.dev === identity.infoFileIdentity.dev &&
@@ -475,7 +515,6 @@ async function removePendingStaging(stagingPath: string, identity: FileLockStagi
 		if (
 			!captured.ok ||
 			!captured.snapshot ||
-			captured.snapshot.entries.length !== 1 ||
 			captured.snapshot.rootDev !== identity.rootDev ||
 			captured.snapshot.rootIno !== identity.rootIno ||
 			root?.kind !== "directory" ||
@@ -486,10 +525,41 @@ async function removePendingStaging(stagingPath: string, identity: FileLockStagi
 				new Error("Staged file-lock root is not empty and its info identity is unavailable; refusing removal."),
 				{ code: captured.code ?? "identity_unavailable" },
 			);
-		// Unlike recursive removal, rmdir cannot consume an entry that appears after
-		// the empty-tree proof; it fails with ENOTEMPTY instead.
-		await fs.rmdir(stagingPath);
-		return;
+		if (captured.snapshot.entries.length === 1) {
+			// Unlike recursive removal, rmdir cannot consume an entry that appears after
+			// the empty-tree proof; it fails with ENOTEMPTY instead.
+			await fs.rmdir(stagingPath);
+			return;
+		}
+		const infoDir = captured.snapshot.entries.find(entry => entry.relativePath === LOCK_INFO_ENTRY);
+		if (
+			identity.fenced &&
+			identity.infoDirIdentity &&
+			captured.snapshot.entries.length === 2 &&
+			infoDir?.kind === "directory" &&
+			infoDir.dev === identity.infoDirIdentity.dev &&
+			infoDir.ino === identity.infoDirIdentity.ino
+		) {
+			const infoDirPath = path.join(stagingPath, LOCK_INFO_ENTRY);
+			const currentInfoDir = await fs.lstat(infoDirPath, { bigint: true });
+			if (
+				currentInfoDir.isSymbolicLink() ||
+				!currentInfoDir.isDirectory() ||
+				canonicalLockDeviceId(currentInfoDir.dev).toString() !== identity.infoDirIdentity.dev ||
+				canonicalLockFileId(currentInfoDir.ino).toString() !== identity.infoDirIdentity.ino
+			)
+				throw Object.assign(new Error("Staged file-lock info directory identity changed; refusing removal."), {
+					code: "identity_mismatch",
+				});
+			await fs.rmdir(infoDirPath);
+			if (!(await hasPendingStagingRootIdentity(stagingPath, identity))) return;
+			await fs.rmdir(stagingPath);
+			return;
+		}
+		throw Object.assign(
+			new Error("Staged file-lock root is not empty and its info identity is unavailable; refusing removal."),
+			{ code: captured.code ?? "identity_unavailable" },
+		);
 	}
 	if (process.platform === "win32") {
 		if (!identity.treeSnapshot && !(await hasPendingStagingRootIdentity(stagingPath, identity))) return;
@@ -774,6 +844,7 @@ async function writeLockInfo(
 	retryBudget: FileLockAcquisitionRetryBudget,
 	onFileCreated: (identity: FileLockStagingFileIdentity) => void,
 	fenced = false,
+	onFencedInfoDirCreated?: (identity: FileLockStagingFileIdentity) => void,
 ): Promise<LockInfo> {
 	// Owner metadata must stay readable by its own process under a restrictive
 	// umask: release re-reads this record to authorize removal, and an info file
@@ -784,6 +855,8 @@ async function writeLockInfo(
 		const infoDir = `${lockPath}/${LOCK_INFO_ENTRY}`;
 		await fs.mkdir(infoDir, { mode: 0o700 });
 		await fs.chmod(infoDir, 0o700).catch(() => undefined);
+		const infoDirIdentity = await captureFileLockStagingEntryIdentity(infoDir, "directory", retryBudget);
+		onFencedInfoDirCreated?.(infoDirIdentity);
 	}
 	const infoPath = fenced
 		? `${lockPath}/${LOCK_INFO_ENTRY}/${LOCK_FENCED_OWNER_NAME}`
@@ -3225,6 +3298,10 @@ async function tryAcquireLock(
 				pendingStagingIdentity = { ...pendingStagingIdentity, infoFileIdentity, fenced: fencedOwnerRecord };
 			},
 			fencedOwnerRecord,
+			infoDirIdentity => {
+				if (!pendingStagingIdentity) throw new Error("Staged file-lock root identity is unavailable.");
+				pendingStagingIdentity = { ...pendingStagingIdentity, infoDirIdentity, fenced: true };
+			},
 		);
 		await FileLockTestHooks.afterStagingInfoWrite?.(pendingPath);
 		// A plain POSIX rename replaces an existing empty directory. The legacy
@@ -3867,43 +3944,192 @@ function isFencedLockOwnerTempName(name: string): boolean {
 	return name.startsWith(LOCK_FENCED_OWNER_TEMP_PREFIX) && name.endsWith(".tmp");
 }
 
+type FencedOwnerPublicationResult =
+	| { kind: "published"; stagedIdentity: FileLockStagingFileIdentity }
+	| { kind: "ambiguous"; stagedIdentity: FileLockStagingFileIdentity }
+	| { kind: "not_published" };
+
+function isAmbiguousNativePublication(value: unknown, operation: "primary" | "link"): boolean {
+	if (isSuccessfulNativePublication(value, operation)) return false;
+	if (isPreMutationUnsupportedRenameResult(value)) return false;
+	if (!isValidNativeNoReplaceResult(value)) return true;
+	// A success-shaped receipt that did not validate for this operation still needs
+	// reconciliation against the exact published owner record.
+	if (value.ok) return true;
+	return value.mutationState !== "not_committed";
+}
+
 async function publishFencedOwnerRecord(
 	lockPath: string,
 	owner: LockInfo,
 	retryBudget: FileLockAcquisitionRetryBudget,
-): Promise<boolean> {
+): Promise<FencedOwnerPublicationResult> {
 	const infoDir = path.join(lockPath, LOCK_INFO_ENTRY);
 	const ownerPath = path.join(lockPath, ...LOCK_FENCED_OWNER_ENTRY.split("/"));
 	const staged = path.join(
 		infoDir,
 		`${LOCK_FENCED_OWNER_TEMP_PREFIX}${process.pid}.${crypto.randomBytes(12).toString("base64url")}.tmp`,
 	);
+	let stagedIdentity: FileLockStagingFileIdentity | undefined;
 	await FileLockTestHooks.beforeFencedOwnerTempOpen?.(lockPath);
 	try {
 		const handle = await fs.open(staged, "wx", 0o600);
 		try {
 			await handle.writeFile(JSON.stringify(owner));
 			await handle.chmod(0o600);
+			const stats = await handle.stat({ bigint: true });
+			stagedIdentity = {
+				dev: canonicalLockDeviceId(stats.dev).toString(),
+				ino: canonicalLockFileId(stats.ino).toString(),
+			};
 		} finally {
 			await handle.close();
 		}
 	} catch (error) {
 		await fs.rm(staged, { force: true }).catch(() => undefined);
 		if ((error as NodeJS.ErrnoException).code === "EEXIST" || isEnoent(error) || isTransientReleaseError(error))
-			return false;
+			return { kind: "not_published" };
 		throw error;
 	}
+	if (!stagedIdentity) throw new Error("Staged fenced owner identity is unavailable.");
 	try {
 		const publication = FileLockTestHooks.nativePublicationBindings?.();
 		const rename = publication?.renameNoReplacePathAsync ?? renameNoReplacePathAsync;
 		const published = await publishNoReplaceWithTransientRetry(rename, staged, ownerPath, retryBudget.signal);
-		if (isSuccessfulNativePublication(published, "primary")) return true;
-		if (!isPreMutationUnsupportedRenameResult(published)) return false;
+		if (isSuccessfulNativePublication(published, "primary")) return { kind: "published", stagedIdentity };
+		if (!isPreMutationUnsupportedRenameResult(published)) {
+			return isAmbiguousNativePublication(published, "primary")
+				? { kind: "ambiguous", stagedIdentity }
+				: { kind: "not_published" };
+		}
 		const link = publication?.linkNoReplacePathAsync ?? linkNoReplacePathAsync;
 		const linked = await publishNoReplaceWithTransientRetry(link, staged, ownerPath, retryBudget.signal);
-		return isSuccessfulNativePublication(linked, "link");
+		if (isSuccessfulNativePublication(linked, "link")) return { kind: "published", stagedIdentity };
+		return isAmbiguousNativePublication(linked, "link")
+			? { kind: "ambiguous", stagedIdentity }
+			: { kind: "not_published" };
 	} finally {
 		await fs.rm(staged, { force: true }).catch(() => undefined);
+	}
+}
+
+type FencedOwnerReconciliation =
+	| { kind: "committed"; owner: LockInfo; identity: GenericFileLockDirIdentity }
+	| { kind: "absent" }
+	| { kind: "other" }
+	| { kind: "unresolved" };
+
+type PendingFencedOwnerRecovery = {
+	lockPath: string;
+	owner: LockInfo;
+	rootDev: string;
+	rootIno: string;
+	stagedIdentity: FileLockStagingFileIdentity;
+};
+
+const pendingFencedOwnerRecoveries = new Map<string, PendingFencedOwnerRecovery>();
+
+function fencedOwnerRecoveryKey(lockPath: string, owner: LockInfo): string {
+	return `${lockPath}\0${owner.owner_token ?? `${owner.pid}:${owner.timestamp}`}`;
+}
+
+async function reconcileFencedOwnerPublication(
+	lockPath: string,
+	owner: LockInfo,
+	expectedRoot: { dev: string; ino: string },
+	stagedIdentity: FileLockStagingFileIdentity,
+): Promise<FencedOwnerReconciliation> {
+	let observation: LockInfoObservation | null;
+	try {
+		observation = await readLockInfoObservation(lockPath);
+	} catch (error) {
+		if (isEnoent(error) || isTransientReleaseError(error)) return { kind: "unresolved" };
+		throw error;
+	}
+	if (observation) {
+		const parsed = parseLockInfoBytes(observation.bytes);
+		if (!parsed) return { kind: "unresolved" };
+		if (!sameFileLockOwnerToken(parsed, owner)) return { kind: "other" };
+		if (
+			observation.state.ownerRelativePath !== LOCK_FENCED_OWNER_ENTRY ||
+			observation.state.root.dev.toString() !== expectedRoot.dev ||
+			observation.state.root.ino.toString() !== expectedRoot.ino ||
+			observation.state.file.dev.toString() !== stagedIdentity.dev ||
+			observation.state.file.ino.toString() !== stagedIdentity.ino
+		)
+			return { kind: "unresolved" };
+		return {
+			kind: "committed",
+			owner: parsed,
+			identity: fileLockDirIdentityFromPathState(observation.state, observation.bytes),
+		};
+	}
+	try {
+		await fs.lstat(path.join(lockPath, ...LOCK_FENCED_OWNER_ENTRY.split("/")), { bigint: true });
+		return { kind: "unresolved" };
+	} catch (error) {
+		if (isEnoent(error)) return { kind: "absent" };
+		if (isTransientReleaseError(error)) return { kind: "unresolved" };
+		throw error;
+	}
+}
+
+function retainPendingFencedOwnerRecovery(
+	lockPath: string,
+	owner: LockInfo,
+	expectedRoot: { dev: string; ino: string },
+	stagedIdentity: FileLockStagingFileIdentity,
+): void {
+	pendingFencedOwnerRecoveries.set(fencedOwnerRecoveryKey(lockPath, owner), {
+		lockPath,
+		owner,
+		rootDev: expectedRoot.dev,
+		rootIno: expectedRoot.ino,
+		stagedIdentity,
+	});
+}
+
+async function retryPendingFencedOwnerRecoveries(
+	lockPath: string,
+	retryBudget: FileLockAcquisitionRetryBudget,
+): Promise<void> {
+	const lockKey = await localLockKey(lockPath);
+	for (const [key, pending] of pendingFencedOwnerRecoveries) {
+		if ((await localLockKey(pending.lockPath)) !== lockKey) continue;
+		let reconciled: FencedOwnerReconciliation;
+		try {
+			reconciled = await reconcileFencedOwnerPublication(
+				pending.lockPath,
+				pending.owner,
+				{ dev: pending.rootDev, ino: pending.rootIno },
+				pending.stagedIdentity,
+			);
+		} catch (error) {
+			if (retryBudget.signal?.aborted) throw retryBudget.signal.reason ?? error;
+			throw error;
+		}
+		if (reconciled.kind === "committed") {
+			const existing = localLockStates.get(lockKey);
+			if (existing && existing.owner.owner_token !== pending.owner.owner_token) continue;
+			pendingFencedOwnerRecoveries.delete(key);
+			fileLockDirIdentities.set(pending.owner, reconciled.identity);
+			const state: LocalLockState = existing ?? {
+				owner: pending.owner,
+				status: "release_pending",
+				releasePath: pending.lockPath,
+			};
+			state.status = "release_pending";
+			state.releasePath = pending.lockPath;
+			localLockStates.set(lockKey, state);
+			try {
+				await retryPendingLocalRelease(pending.lockPath, lockKey);
+			} catch (error) {
+				if (retryBudget.signal?.aborted) throw retryBudget.signal.reason ?? error;
+				scheduleReleasePendingRetry(pending.lockPath, lockKey, state);
+			}
+		} else if (reconciled.kind === "absent" || reconciled.kind === "other") {
+			pendingFencedOwnerRecoveries.delete(key);
+		}
 	}
 }
 
@@ -3991,21 +4217,23 @@ async function claimFencedOwnerlessLock(
 	if (infoEntries.includes(LOCK_FENCED_OWNER_NAME)) return null;
 	if (infoEntries.some(name => !isFencedLockOwnerTempName(name))) return null;
 	const owner = lockInfo(ownerHostId, ownerToken);
-	if (!(await publishFencedOwnerRecord(lockPath, owner, retryBudget))) return null;
-	let observation: LockInfoObservation | null;
+	const publication = await publishFencedOwnerRecord(lockPath, owner, retryBudget);
+	if (publication.kind === "not_published") return null;
+	const expectedRoot = {
+		dev: canonicalLockDeviceId(root.dev).toString(),
+		ino: canonicalLockFileId(root.ino).toString(),
+	};
+	let reconciliation: FencedOwnerReconciliation;
 	try {
-		observation = await readLockInfoObservation(lockPath);
+		reconciliation = await reconcileFencedOwnerPublication(lockPath, owner, expectedRoot, publication.stagedIdentity);
 	} catch (error) {
-		if (isTransientReleaseError(error)) return null;
+		retainPendingFencedOwnerRecovery(lockPath, owner, expectedRoot, publication.stagedIdentity);
 		throw error;
 	}
-	if (!observation) return null;
-	const parsed = parseLockInfoBytes(observation.bytes);
-	if (!parsed || !sameFileLockOwnerToken(parsed, owner)) return null;
-	return {
-		owner,
-		identity: fileLockDirIdentityFromPathState(observation.state, observation.bytes),
-	};
+	if (reconciliation.kind === "committed") return { owner: reconciliation.owner, identity: reconciliation.identity };
+	if (reconciliation.kind === "unresolved")
+		retainPendingFencedOwnerRecovery(lockPath, owner, expectedRoot, publication.stagedIdentity);
+	return null;
 }
 
 export async function acquireFileLock(filePath: string, options: FileLockOptions = {}): Promise<() => Promise<void>> {
@@ -4040,6 +4268,7 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		signal: opts.signal,
 	};
 	await ensureLockParent(path.dirname(lockPath));
+	await retryPendingFencedOwnerRecoveries(lockPath, retryBudget);
 	await retryPendingStagingCleanups(lockPath, retryBudget);
 	try {
 		await reapOrphanedLockStagingDirs(lockPath, {
@@ -4069,6 +4298,7 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 	for (; attempt < attemptBudget; attempt++) {
 		attemptsMade = attempt + 1;
 		throwIfFileLockAcquisitionAborted(opts.signal);
+		await retryPendingFencedOwnerRecoveries(lockPath, retryBudget);
 		await retryPendingStagingCleanups(lockPath, retryBudget);
 		const localKey = await localLockKey(lockPath);
 		let publishedState: LocalLockState | undefined;
