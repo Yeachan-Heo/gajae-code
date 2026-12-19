@@ -1584,6 +1584,19 @@ type SessionIdentityExpectation = {
 	lifecycleRequestId?: string;
 };
 
+type SessionExitReceiptIdentity = Pick<
+	IndexedSession,
+	| "sessionId"
+	| "locator"
+	| "endpointGeneration"
+	| "pid"
+	| "processIncarnation"
+	| "hostIncarnation"
+	| "endpointMtimeMs"
+	| "endpointFileId"
+	| "lifecycleRequestId"
+>;
+
 function sameSessionTuple(
 	event: SessionIndexEvent,
 	expected: SessionIdentityExpectation,
@@ -2684,25 +2697,54 @@ export class SessionIndex {
 		});
 	}
 
+	#exitReceiptIdentityContext(expected: SessionExitReceiptIdentity):
+		| {
+				target: IndexedSession;
+				identities: IndexedSession[];
+				matching: SessionIndexEvent[];
+				registration: SessionIndexEvent;
+		  }
+		| undefined {
+		const expectedRoot = resolveEquivalentPath(expected.locator.stateRoot);
+		const expectedCwd = resolveEquivalentPath(expected.locator.cwd);
+		const expectedIncarnation = expected.hostIncarnation ?? expected.processIncarnation;
+		const admitted = admitEvents(this.#events).admitted;
+		const matching = admitted.filter(
+			event =>
+				event.sessionId === expected.sessionId &&
+				event.endpointGeneration === expected.endpointGeneration &&
+				event.pid === expected.pid &&
+				resolveEquivalentPath(event.locator.stateRoot) === expectedRoot &&
+				resolveEquivalentPath(event.locator.cwd) === expectedCwd &&
+				(event.hostIncarnation ?? event.processIncarnation) === expectedIncarnation,
+		);
+		const registration = matching.findLast(event => event.type === "host_registered");
+		if (registration === undefined) return undefined;
+		const identities = this.listSessionIdentities(new Map(), new Set([expected.sessionId]));
+		const target = identities.find(
+			session =>
+				session.sessionId === expected.sessionId &&
+				session.endpointGeneration === expected.endpointGeneration &&
+				session.pid === expected.pid &&
+				session.endpointMtimeMs === expected.endpointMtimeMs &&
+				session.endpointFileId === expected.endpointFileId &&
+				session.lifecycleRequestId === expected.lifecycleRequestId &&
+				session.processIncarnation === expected.processIncarnation &&
+				(session.hostIncarnation ?? session.processIncarnation) ===
+					(expected.hostIncarnation ?? expected.processIncarnation) &&
+				resolveEquivalentPath(session.locator.cwd) === resolveEquivalentPath(expected.locator.cwd) &&
+				path.resolve(session.locator.stateRoot) === path.resolve(expected.locator.stateRoot),
+		);
+		if (target === undefined) return undefined;
+		return { target, identities, matching, registration };
+	}
+
 	/**
 	 * Record the process-exit proof for a dead historical identity without
 	 * unregistering or changing authority for the current generation. The
 	 * current-root fence remains authoritative for current-authority operations.
 	 */
-	async recordDeadHistoricalIdentityReceipt(
-		expected: Pick<
-			IndexedSession,
-			| "sessionId"
-			| "locator"
-			| "endpointGeneration"
-			| "pid"
-			| "processIncarnation"
-			| "hostIncarnation"
-			| "endpointMtimeMs"
-			| "endpointFileId"
-			| "lifecycleRequestId"
-		>,
-	): Promise<boolean> {
+	async recordDeadHistoricalIdentityReceipt(expected: SessionExitReceiptIdentity): Promise<boolean> {
 		const indexPath = path.resolve(logFor(this.#agentDir));
 		return await SessionIndex.#enqueue(indexPath, async () => {
 			try {
@@ -2714,37 +2756,9 @@ export class SessionIndex {
 			return await withSessionIndexLock("historical exit receipt", this.#agentDir, async () => {
 				await this.#replayUnderLock();
 				if (this.#corruptSuffix) throw new Error("Cannot record a historical receipt from a corrupt session index");
-				const expectedRoot = resolveEquivalentPath(expected.locator.stateRoot);
-				const expectedCwd = resolveEquivalentPath(expected.locator.cwd);
-				const expectedIncarnation = expected.hostIncarnation ?? expected.processIncarnation;
-				const admitted = admitEvents(this.#events).admitted;
-				const matching = admitted.filter(
-					event =>
-						event.sessionId === expected.sessionId &&
-						event.endpointGeneration === expected.endpointGeneration &&
-						event.pid === expected.pid &&
-						resolveEquivalentPath(event.locator.stateRoot) === expectedRoot &&
-						resolveEquivalentPath(event.locator.cwd) === expectedCwd &&
-						(event.hostIncarnation ?? event.processIncarnation) === expectedIncarnation,
-				);
-				const registration = matching.findLast(event => event.type === "host_registered");
-				if (registration === undefined) return false;
-				const identities = this.listSessionIdentities(new Map(), new Set([expected.sessionId]));
-				const target = identities.find(
-					session =>
-						session.sessionId === expected.sessionId &&
-						session.endpointGeneration === expected.endpointGeneration &&
-						session.pid === expected.pid &&
-						session.endpointMtimeMs === expected.endpointMtimeMs &&
-						session.endpointFileId === expected.endpointFileId &&
-						session.lifecycleRequestId === expected.lifecycleRequestId &&
-						session.processIncarnation === expected.processIncarnation &&
-						(session.hostIncarnation ?? session.processIncarnation) ===
-							(expected.hostIncarnation ?? expected.processIncarnation) &&
-						resolveEquivalentPath(session.locator.cwd) === resolveEquivalentPath(expected.locator.cwd) &&
-						path.resolve(session.locator.stateRoot) === path.resolve(expected.locator.stateRoot),
-				);
-				if (target === undefined) return false;
+				const context = this.#exitReceiptIdentityContext(expected);
+				if (context === undefined) return false;
+				const { target, identities, matching, registration } = context;
 				let currentRoot: IndexedSession | undefined;
 				for (const session of identities) {
 					if (
@@ -2775,6 +2789,39 @@ export class SessionIndex {
 								endedAt: this.#policy.clock(),
 								indexSeq: this.indexSeq,
 							};
+				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt, { preserveExisting: true });
+				return true;
+			});
+		});
+	}
+
+	/**
+	 * Record positive process-exit proof for an exact terminal-uncertain identity
+	 * without unregistering it or relaxing its authority fence. The caller has
+	 * already observed that exact process as exited; this only persists the
+	 * idempotent receipt sidecar.
+	 */
+	async recordTerminalUncertainExitReceipt(expected: SessionExitReceiptIdentity): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			try {
+				await fs.stat(dirFor(this.#agentDir));
+			} catch (error) {
+				if (isEnoent(error)) return false;
+				throw error;
+			}
+			return await withSessionIndexLock("terminal uncertain exit receipt", this.#agentDir, async () => {
+				await this.#replayUnderLock();
+				if (this.#corruptSuffix)
+					throw new Error("Cannot record a terminal-uncertain receipt from a corrupt session index");
+				const context = this.#exitReceiptIdentityContext(expected);
+				if (context === undefined || context.target.terminal || !context.target.terminalUncertain) return false;
+				const receipt = {
+					...sessionExitReceiptFromEvent(context.registration),
+					reason: "process_exited" as const,
+					endedAt: this.#policy.clock(),
+					indexSeq: this.indexSeq,
+				};
 				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt, { preserveExisting: true });
 				return true;
 			});

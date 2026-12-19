@@ -1632,6 +1632,7 @@ function parseSessionExitReceiptFilter(
 		filter.hostIncarnation === undefined &&
 		filter.processIncarnation === undefined &&
 		filter.endpointIncarnation === undefined &&
+		filter.stateRoot === undefined &&
 		filter.pid === undefined
 	)
 		return error(
@@ -5568,7 +5569,7 @@ export class Broker {
 			// sweep, so the receipt settles a held turn immediately after restart.
 			await this.index.refresh();
 			const dead = this.index.listSessionIdentities().filter(session => {
-				if (session.sessionId !== filter.sessionId || session.terminal || session.terminalUncertain) return false;
+				if (session.sessionId !== filter.sessionId || session.terminal) return false;
 				if (filter.endpointGeneration !== undefined && session.endpointGeneration !== filter.endpointGeneration)
 					return false;
 				if (filter.pid !== undefined && session.pid !== filter.pid) return false;
@@ -5599,6 +5600,12 @@ export class Broker {
 			});
 			let proved = false;
 			for (const session of dead) {
+				if (session.terminalUncertain) {
+					// Positive process-exit proof settles the receipt without unregistering the
+					// uncertain row or relaxing its authority fence.
+					if (await this.index.recordTerminalUncertainExitReceipt(session)) proved = true;
+					continue;
+				}
 				if (await this.index.unregisterIfCurrent(session, "process_exited")) {
 					proved = true;
 					continue;

@@ -129,6 +129,93 @@ describe("durable session exit receipts", () => {
 		).toEqual({ ok: true, result: { acknowledged: true } });
 	});
 
+	it("records a process_exited receipt for a dead terminal-uncertain host on query after restart", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-uncertain-query-");
+		const sessionId = "uncertain-query-session";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = await registerHost(index, agentDir, {
+			sessionId,
+			hostIncarnation: "host-a",
+			endpointGeneration: 1,
+			pid: 4_194_304,
+		});
+		await index.append({
+			type: "lifecycle_terminal",
+			sessionId,
+			locator: registration.locator,
+			endpointGeneration: registration.endpointGeneration,
+			pid: registration.pid,
+			hostIncarnation: registration.hostIncarnation,
+			terminalUncertain: true,
+		});
+		expect(await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" })).toEqual([]);
+		expect(index.listSessionIdentities().find(session => session.endpointGeneration === 1)).toMatchObject({
+			terminalUncertain: true,
+			terminal: false,
+		});
+
+		// A fresh broker after restart proves the exact dead process and persists the
+		// receipt without unregistering or relaxing the terminal-uncertain row.
+		const broker = new Broker({ agentDir });
+		const queried = await broker.handleRequest("session.exit_receipt", { sessionId, hostIncarnation: "host-a" });
+		expect(queried).toMatchObject({
+			ok: true,
+			result: {
+				receipt: {
+					sessionId,
+					hostIncarnation: "host-a",
+					endpointGeneration: 1,
+					reason: "process_exited",
+				},
+			},
+		});
+		const receipt = (queried as { result: { receipt: { receiptId: string } } }).result.receipt;
+		expect(index.listSessionIdentities().find(row => row.endpointGeneration === 1)).toMatchObject({
+			terminalUncertain: true,
+			terminal: false,
+		});
+
+		const restarted = new Broker({ agentDir });
+		expect(await restarted.handleRequest("session.exit_receipt", { sessionId, hostIncarnation: "host-a" })).toEqual({
+			ok: true,
+			result: { receipt: expect.objectContaining({ receiptId: receipt.receiptId }) },
+		});
+	});
+
+	it("reaper records a process_exited receipt for a dead terminal-uncertain host without unregistering it", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-uncertain-reap-");
+		const sessionId = "uncertain-reap-session";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = await registerHost(index, agentDir, {
+			sessionId,
+			hostIncarnation: "host-a",
+			endpointGeneration: 1,
+			pid: 4_194_304,
+		});
+		await index.append({
+			type: "lifecycle_terminal",
+			sessionId,
+			locator: registration.locator,
+			endpointGeneration: registration.endpointGeneration,
+			pid: registration.pid,
+			hostIncarnation: registration.hostIncarnation,
+			terminalUncertain: true,
+		});
+		expect(await reapDeadSessionRegistrations({ index })).toEqual([]);
+		const receipts = await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" });
+		expect(receipts).toHaveLength(1);
+		expect(receipts[0]).toMatchObject({
+			sessionId,
+			hostIncarnation: "host-a",
+			endpointGeneration: 1,
+			reason: "process_exited",
+		});
+		expect(index.listSessionIdentities().find(session => session.endpointGeneration === 1)).toMatchObject({
+			terminalUncertain: true,
+			terminal: false,
+		});
+	});
+
 	it("records process_exited when the broker reaps a dead host registration", async () => {
 		const agentDir = await tempAgentDir("gjc-exit-receipt-reap-");
 		const sessionId = "reaped-receipt-session";
@@ -336,6 +423,22 @@ describe("durable session exit receipts", () => {
 		const one = (await index.listExitReceipts({ sessionId, endpointGeneration: 1 }))[0]!;
 		expect(await index.acknowledgeExitReceipt({ sessionId, receiptId: one.receiptId })).toBe(true);
 		expect(await index.listExitReceipts({ sessionId })).toHaveLength(1);
+	});
+
+	it("acknowledges a unique stateRoot-only receipt filter", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-state-root-ack-");
+		const sessionId = "state-root-ack-session";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = await registerHost(index, agentDir, { sessionId, hostIncarnation: "host-a" });
+		await index.unregisterIfCurrent(registration, "process_exited");
+		const broker = new Broker({ agentDir });
+		expect(
+			await broker.handleRequest("session.acknowledge_exit_receipt", {
+				sessionId,
+				stateRoot: locatorFor(agentDir).stateRoot,
+			}),
+		).toEqual({ ok: true, result: { acknowledged: true } });
+		expect(await index.listExitReceipts({ sessionId })).toEqual([]);
 	});
 
 	it("rejects a generation-only acknowledgement shared by two state roots", async () => {
