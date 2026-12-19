@@ -6,8 +6,7 @@ import { initTheme } from "../modes/theme/theme";
 import { AttachedSession, describeAttachedError } from "../sdk/attached-session";
 
 export function resolveAttachAgentDir(value: unknown): string {
-	const override = typeof value === "string" ? value.trim() : "";
-	return override ? path.resolve(override) : getAgentDir();
+	return typeof value === "string" && value.length > 0 ? path.resolve(value) : getAgentDir();
 }
 
 export function formatAttachTerminalError(error: unknown): string {
