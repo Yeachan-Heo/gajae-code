@@ -168,3 +168,95 @@ test("fails closed when a legacy writer hasn't yet written to an aged empty lock
 	expect(currentStat.dev).toBe(originalIdentity.dev);
 	expect(currentStat.ino).toBe(originalIdentity.ino);
 });
+
+test("fences and claims an aged ownerless lock when reclaimEmptyOwnerlessAfterMs is enabled", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "5-opt-in", "index.jsonl");
+	const lockPath = `${filePath}.lock`;
+	await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(lockPath, { mode: 0o700 });
+	const past = new Date(Date.now() - 60_000);
+	await fs.utimes(lockPath, past, past);
+	const originalIdentity = await fs.stat(lockPath, { bigint: true });
+	const legacyBytes = JSON.stringify({ pid: process.pid, timestamp: past.getTime() });
+
+	const release = await acquireFileLock(filePath, {
+		retries: 2,
+		retryDelayMs: 5,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	try {
+		const heldIdentity = await fs.stat(lockPath, { bigint: true });
+		expect(heldIdentity.dev).toBe(originalIdentity.dev);
+		expect(heldIdentity.ino).toBe(originalIdentity.ino);
+		const infoStat = await fs.lstat(path.join(lockPath, "info"), { bigint: true });
+		expect(infoStat.isDirectory()).toBe(true);
+		const ownerPath = path.join(lockPath, "info", "owner");
+		const ownerBytes = await fs.readFile(ownerPath, "utf8");
+		expect(JSON.parse(ownerBytes)).toMatchObject({ pid: process.pid });
+		await expect(fs.writeFile(path.join(lockPath, "info"), legacyBytes)).rejects.toBeInstanceOf(Error);
+		expect(await fs.readFile(ownerPath, "utf8")).toBe(ownerBytes);
+	} finally {
+		await release();
+	}
+	expect(await fs.exists(lockPath)).toBe(false);
+
+	// A successor publication also uses the fenced layout, so a legacy writer
+	// that resumes after the first release still cannot enter this holder.
+	const successorRelease = await acquireFileLock(filePath, {
+		retries: 2,
+		retryDelayMs: 5,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	try {
+		const infoStat = await fs.lstat(path.join(lockPath, "info"), { bigint: true });
+		expect(infoStat.isDirectory()).toBe(true);
+		await expect(fs.writeFile(path.join(lockPath, "info"), legacyBytes)).rejects.toBeInstanceOf(Error);
+		expect(JSON.parse(await fs.readFile(path.join(lockPath, "info", "owner"), "utf8"))).toMatchObject({
+			pid: process.pid,
+		});
+	} finally {
+		await successorRelease();
+	}
+});
+
+test("serializes concurrent acquirers over an aged ownerless lock when fencing is enabled", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "6-concurrent", "index.jsonl");
+	const lockPath = `${filePath}.lock`;
+	await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(lockPath, { mode: 0o700 });
+	const past = new Date(Date.now() - 60_000);
+	await fs.utimes(lockPath, past, past);
+
+	let active = 0;
+	let maxActive = 0;
+	const run = async () => {
+		const release = await acquireFileLock(filePath, {
+			retries: 100,
+			retryDelayMs: 5,
+			reclaimEmptyOwnerlessAfterMs: 5_000,
+		});
+		active++;
+		maxActive = Math.max(maxActive, active);
+		try {
+			await Bun.sleep(30);
+		} finally {
+			active--;
+			await release();
+		}
+	};
+	await Promise.all([run(), run()]);
+	expect(maxActive).toBe(1);
+	expect(await fs.exists(lockPath)).toBe(false);
+});
+
+test("rejects invalid reclaimEmptyOwnerlessAfterMs values", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "7-invalid", "index.jsonl");
+	for (const value of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+		await expect(acquireFileLock(filePath, { reclaimEmptyOwnerlessAfterMs: value })).rejects.toBeInstanceOf(
+			RangeError,
+		);
+	}
+});
