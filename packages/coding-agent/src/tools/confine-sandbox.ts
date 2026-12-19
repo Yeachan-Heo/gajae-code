@@ -4,7 +4,14 @@ import * as path from "node:path";
 import { confinedSandboxKill } from "@gajae-code/natives";
 import { logger, postmortem } from "@gajae-code/utils";
 import { isProcessIncarnation, processIncarnation } from "../sdk/broker/process-incarnation";
-import { isBunConfigPath, isGjcControlPath, WorkspaceConfinement } from "./workspace-confine";
+import {
+	confinedRootRefusal,
+	isBunConfigPath,
+	isGjcControlPath,
+	pathEscapesWorkspace,
+	reserveConfinedHostPath,
+	WorkspaceConfinement,
+} from "./workspace-confine";
 
 const UNSAFE_PROFILE_PATH = /[\u0000-\u001f"()#]/;
 
@@ -156,14 +163,45 @@ export function removeStaleConfinedShellContainers(tmpdir: string): void {
  * Parents a killed process left behind are removed, and their processes ended, when the
  * next process creates its own.
  */
+/**
+ * Refuse a host path (the temp directory or a container directory) that lies inside
+ * `root` or any root already confined in this process: another confined root could
+ * otherwise read or modify its session's private container.
+ */
+function containerHostPathRefusal(root: string, candidate: string, label: string): string | undefined {
+	const roots = [root, ...containers.keys()];
+	const pinned = WorkspaceConfinement.rootContaining(candidate);
+	if (pinned !== undefined) roots.push(pinned);
+	for (const confined of roots) {
+		if (!pathEscapesWorkspace(confined, candidate)) {
+			return `--confine refused: gjc's confined shell ${label} (${candidate}) is inside the confined session root (${confined}). Set TMPDIR to a directory outside every confined root.`;
+		}
+	}
+	return undefined;
+}
+
 export function confinedShellContainer(root: string): ConfinedShellContainer {
 	const key = path.resolve(root);
 	const existing = containers.get(key);
 	if (existing) return existing;
-	if (!containerParent) {
+	const rootRefusal = confinedRootRefusal(key);
+	if (rootRefusal) throw new Error(rootRefusal);
+	if (containerParent) {
+		const refusal = containerHostPathRefusal(key, containerParent, "container directory");
+		if (refusal) throw new Error(refusal);
+	} else {
 		const tmpdir = fs.realpathSync(os.tmpdir());
+		const tmpdirRefusal = containerHostPathRefusal(key, tmpdir, "temporary directory");
+		if (tmpdirRefusal) throw new Error(tmpdirRefusal);
 		removeStaleConfinedShellContainers(tmpdir);
-		containerParent = createContainerParent(tmpdir);
+		const parent = createContainerParent(tmpdir);
+		const parentRefusal = containerHostPathRefusal(key, parent, "container directory");
+		if (parentRefusal) {
+			fs.rmSync(parent, { recursive: true, force: true });
+			throw new Error(parentRefusal);
+		}
+		reserveConfinedHostPath(parent);
+		containerParent = parent;
 	}
 	const dir = fs.mkdtempSync(path.join(containerParent, "c-"));
 	const home = path.join(dir, "home");

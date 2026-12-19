@@ -1282,6 +1282,144 @@ describe("--confine storage placement admission", () => {
 });
 
 describe("--confine session lifecycle", () => {
+	it("refuses to confine a manager whose root is at or beneath .gjc before writing anything", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-gjc-root-"));
+		const controlRoot = path.join(dir, ".gjc");
+		const sessions = path.join(dir, "sessions");
+		try {
+			await fs.mkdir(path.join(controlRoot, "state", "sdk"), { recursive: true });
+			await fs.writeFile(path.join(controlRoot, "mcp.json"), "{}");
+			expect(() =>
+				SessionManager.create(
+					controlRoot,
+					SessionManager.explicitDestination(sessions),
+					undefined,
+					undefined,
+					true,
+				),
+			).toThrow(/is \.gjc or lies beneath a \.gjc control directory/);
+			expect(await fs.exists(sessions)).toBe(false);
+			const inMemory = SessionManager.inMemory(controlRoot);
+			expect(() => inMemory.confineToCwd()).toThrow(/is \.gjc or lies beneath a \.gjc control directory/);
+			await inMemory.close();
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses to relabel a confined captured fork under another root, eagerly and bounded", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-fork-root-"));
+		const sourceDir = path.join(dir, "source");
+		const otherDir = path.join(dir, "other");
+		const forkDir = path.join(dir, "fork");
+		const boundedForkDir = path.join(dir, "bounded-fork");
+		try {
+			await fs.mkdir(sourceDir);
+			await fs.mkdir(otherDir);
+			const sessions = path.join(sourceDir, ".gjc", "sessions");
+			const created = SessionManager.create(
+				sourceDir,
+				SessionManager.explicitDestination(sessions),
+				undefined,
+				undefined,
+				true,
+			);
+			await created.ensureOnDisk();
+			const sessionPath = created.getSessionFile();
+			await created.close();
+			if (!sessionPath) throw new Error("confined session was not persisted");
+
+			const captured = SessionManager.captureTranscriptStrict(sessionPath);
+			if (captured.kind !== "captured") throw new Error(captured.reason);
+			try {
+				const forked = await SessionManager.forkFromCaptured(
+					captured.snapshot,
+					otherDir,
+					SessionManager.explicitDestination(forkDir),
+					"copy-retain",
+					"shadow",
+				);
+				expect(forked.kind).toBe("error");
+				if (forked.kind === "error") expect(forked.message).toContain("Cannot fork a confined session");
+				expect(await fs.exists(forkDir)).toBe(false);
+			} finally {
+				captured.snapshot.close();
+			}
+
+			// A confined source whose header records no root is refused as well.
+			const lines = (await fs.readFile(sessionPath, "utf8")).split("\n");
+			const header = JSON.parse(lines[0]!) as Record<string, unknown>;
+			delete header.cwd;
+			lines[0] = JSON.stringify(header);
+			await fs.writeFile(sessionPath, lines.join("\n"));
+			const rootless = SessionManager.captureTranscriptStrict(sessionPath);
+			if (rootless.kind !== "captured") throw new Error(rootless.reason);
+			try {
+				const forked = await SessionManager.forkFromCaptured(
+					rootless.snapshot,
+					sourceDir,
+					SessionManager.explicitDestination(forkDir),
+					"copy-retain",
+					"shadow",
+				);
+				expect(forked.kind).toBe("error");
+				expect(await fs.exists(forkDir)).toBe(false);
+			} finally {
+				rootless.snapshot.close();
+			}
+
+			// Bounded fork path: a compacted enabled-memory source still checks the recorded root.
+			await fs.mkdir(boundedForkDir);
+			const now = new Date().toISOString();
+			const boundedRecords = [
+				{
+					type: "session",
+					version: CONFINED_SESSION_VERSION,
+					id: "confined-compacted",
+					timestamp: now,
+					cwd: sourceDir,
+					filesystemScope: "cwd",
+				},
+				{
+					type: "message",
+					id: "m1",
+					parentId: null,
+					timestamp: now,
+					message: { role: "user", content: "hello", timestamp: 1 },
+				},
+				{
+					type: "compaction",
+					id: "c1",
+					parentId: "m1",
+					timestamp: now,
+					summary: "summary",
+					firstKeptEntryId: "m1",
+					tokensBefore: 10,
+				},
+			];
+			const compactedPath = path.join(dir, "compacted.jsonl");
+			await fs.writeFile(compactedPath, `${boundedRecords.map(record => JSON.stringify(record)).join("\n")}\n`);
+			const compacted = SessionManager.captureTranscriptStrict(compactedPath);
+			if (compacted.kind !== "captured") throw new Error(compacted.reason);
+			try {
+				const forked = await SessionManager.forkFromCaptured(
+					compacted.snapshot,
+					otherDir,
+					SessionManager.explicitDestination(boundedForkDir),
+					"copy-retain",
+					"enabled",
+				);
+				expect(forked.kind).toBe("error");
+				if (forked.kind === "error") expect(forked.message).toContain("Cannot fork a confined session");
+				expect(await fs.readdir(boundedForkDir)).toEqual([]);
+			} finally {
+				compacted.snapshot.close();
+			}
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps a lifecycle fork of a confined transcript confined", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-fork-"));
 		const sourceDir = path.join(dir, "source");

@@ -35,6 +35,40 @@ export interface PinnedRoot {
 	id: string;
 }
 
+const reservedConfinedHostPaths = new Set<string>();
+
+/**
+ * Reserve a host path every confined session root must stay outside of. Confined shell
+ * containers live under such a path, and a root that contains it could read or modify
+ * another session's private container.
+ */
+export function reserveConfinedHostPath(target: string): void {
+	reservedConfinedHostPaths.add(path.resolve(target));
+}
+
+/**
+ * Why `root` may not be a confined session root, or `undefined` when it may. A root may
+ * not be a `.gjc` control directory or lie beneath one (its own `.gjc` would be the root
+ * itself, so root-relative checks would not see the component), and it may not contain a
+ * host path reserved for gjc's confined shell containers.
+ */
+export function confinedRootRefusal(root: string): string | undefined {
+	const spellings = rootSpellings(root);
+	for (const spelling of spellings) {
+		if (foldedComponents(spelling).includes(GJC_DIR)) {
+			return `--confine refused: the confined directory (${root}) is ${GJC_DIR} or lies beneath a ${GJC_DIR} control directory. Confine a project directory, not gjc's own control state.`;
+		}
+	}
+	for (const spelling of spellings) {
+		for (const reserved of reservedConfinedHostPaths) {
+			if (!relativePathEscapesRoot(path.relative(spelling, reserved))) {
+				return `--confine refused: the confined directory (${root}) contains gjc's confined shell container directory (${reserved}). Set TMPDIR outside every confined root so containers stay private to gjc.`;
+			}
+		}
+	}
+	return undefined;
+}
+
 /** A target admitted beneath the root, expressed relative to the pinned canonical root. */
 interface ConfinedTarget {
 	root: PinnedRoot;
@@ -372,6 +406,8 @@ export function confinedStorageRefusal(
 	label: string,
 	{ allowControlDirectory = true }: { allowControlDirectory?: boolean } = {},
 ): string | undefined {
+	const rootRefusal = confinedRootRefusal(root);
+	if (rootRefusal) return rootRefusal;
 	const spellings = rootSpellings(root);
 	const candidates = [path.resolve(directory)];
 	const existing = nearestExistingPathSync(directory);
@@ -416,6 +452,8 @@ export function confinedStoragePlacementRefusal(
 		readonly extensionPaths?: readonly string[];
 	},
 ): string | undefined {
+	const rootRefusal = confinedRootRefusal(root);
+	if (rootRefusal) return rootRefusal;
 	return (
 		(placement.sessionDir ? confinedStorageRefusal(root, placement.sessionDir, "session directory") : undefined) ??
 		(placement.sessionFile
@@ -435,6 +473,8 @@ export function confinedStoragePlacementRefusal(
 
 /** The canonical path and identity of the directory `root` names now. */
 function pinRoot(root: string): PinnedRoot | Error {
+	const refusal = confinedRootRefusal(root);
+	if (refusal) return new Error(refusal);
 	try {
 		const realPath = fsSync.realpathSync(root);
 		const stat = fsSync.statSync(realPath, { bigint: true });
