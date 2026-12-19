@@ -55,6 +55,7 @@ async function writeDiscovery(dir: string, overrides: Record<string, unknown>): 
 			protocolVersion: 3,
 			packageGeneration: resolveBrokerPackageGeneration(),
 			filtersSessionEnv: 1,
+			filtersEmbeddedLaunchEnv: 1,
 			host: "127.0.0.1",
 			port: 1,
 			url: "ws://127.0.0.1:1",
