@@ -33,6 +33,7 @@ function discoveryWithRuntime(runtime: string | undefined): BrokerDiscovery {
 		protocolVersion: 3,
 		packageGeneration: currentGeneration,
 		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		runtime,
 		ownerId: "owner-fixture",
 		pid: process.pid,
