@@ -1531,6 +1531,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
+		...(providerConfig.discovery.catalogFormat === "aigrow" ? { aigrowCatalog: "text-v1" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -7177,9 +7178,20 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
-			validCatalogRows++;
 			const id = item.id.trim();
 			const referenceModel = resolveCustomModelReference(id);
+			// AIGROW advertises no modality fields and uses Chat Completions only, so
+			// reference metadata is the only signal that a row is image-only. Such
+			// rows cannot be selected as chat models or generated through the
+			// hosted image path.
+			if (
+				providerConfig.discovery.catalogFormat === "aigrow" &&
+				referenceModel?.output !== undefined &&
+				!referenceModel.output.includes("text")
+			) {
+				continue;
+			}
+			validCatalogRows++;
 			// Names render directly in the model selector: apply the same
 			// text-safety admission, falling back to the reference name or
 			// the safe ID.

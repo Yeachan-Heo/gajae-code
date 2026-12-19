@@ -754,7 +754,7 @@ describe("provider onboarding setup core", () => {
 			baseUrl: "https://aigrow.gg/v1",
 			api: "openai-completions",
 			apiKeyEnv: "AIGROW_API_KEY",
-			discovery: { type: "openai-models-list" },
+			discovery: { type: "openai-models-list", catalogFormat: "aigrow" },
 		});
 		expect(result.modelIds).toEqual([]);
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
@@ -762,13 +762,15 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("aigrow-gg")?.id).toBe("aigrow");
 	});
 
-	it("keeps discovered AIGROW Claude models on the OpenAI-compatible transport", async () => {
+	it("keeps discovered AIGROW Claude models on Chat Completions and filters image-only rows", async () => {
 		const modelsPath = await tempModelsPath();
 		await addApiCompatibleProvider({ preset: "aigrow", apiKey: "test-aigrow-key", modelsPath });
 		const authStorage = await AuthStorage.create(getAgentDbPath());
 		using _hook = hookFetch(input => {
 			if (String(input) === "https://aigrow.gg/v1/models") {
-				return Response.json({ data: [{ id: "claude-haiku-5.5" }, { id: "anthropic/claude-sonnet-5.5" }] });
+				return Response.json({
+					data: [{ id: "claude-haiku-5.5" }, { id: "anthropic/claude-sonnet-5.5" }, { id: "gpt-image-2.6-flare" }],
+				});
 			}
 			throw new Error(`Unexpected URL: ${String(input)}`);
 		});
@@ -778,6 +780,7 @@ describe("provider onboarding setup core", () => {
 			for (const id of ["claude-haiku-5.5", "anthropic/claude-sonnet-5.5"]) {
 				expect(registry.find("aigrow", id)?.api).toBe("openai-completions");
 			}
+			expect(registry.find("aigrow", "gpt-image-2.6-flare")).toBeUndefined();
 		} finally {
 			authStorage.close();
 		}
