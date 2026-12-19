@@ -296,7 +296,10 @@
 							},
 							"catalogFormat": {
 								"type": "string",
-								"const": "impact-relay"
+								"enum": [
+									"impact-relay",
+									"kunavo"
+								]
 							},
 							"modelsDevProvider": {
 								"type": "string",
