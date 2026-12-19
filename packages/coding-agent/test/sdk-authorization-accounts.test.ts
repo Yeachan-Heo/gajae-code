@@ -74,7 +74,7 @@ describe("SDK secure-local account and import controls", () => {
 		await auth.set("anthropic", [oauth("person@example.com", "secret-anthropic-access"), { type: "api_key", key }]);
 		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
 		expect(listed.map(({ kind, label, active }) => ({ kind, label, active }))).toEqual([
-			{ kind: "oauth", label: "person@example.com", active: true },
+			{ kind: "oauth", label: "person@example.com", active: false },
 			{ kind: "api_key", label: "API key …tail", active: true },
 		]);
 		expect(JSON.stringify(listed)).not.toContain("secret-");
@@ -97,6 +97,64 @@ describe("SDK secure-local account and import controls", () => {
 			await expect(controls.execute("auth.accounts.remove", { provider: "anthropic", accountId })).rejects.toThrow(
 				"Authorization operation failed",
 			);
+	});
+
+	it("marks a key bound to another address inactive while auth.status reports stored but not configured", async () => {
+		await auth.set("anthropic", {
+			type: "api_key",
+			key: "sk-ant-origin-key-1234",
+			origin: "https://saved.example",
+		});
+		const baseUrl = spyOn(session.modelRegistry, "getCredentialBaseUrl").mockReturnValue("https://other.example/v1");
+		restore.push(() => baseUrl.mockRestore());
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(listed).toHaveLength(1);
+		expect(listed[0]).toMatchObject({ kind: "api_key", active: false });
+		expect(await controls.execute("auth.status", { provider: "anthropic" })).toMatchObject({
+			stored: true,
+			configured: false,
+		});
+
+		baseUrl.mockReturnValue("https://saved.example/v2");
+		const matching = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(matching).toHaveLength(1);
+		expect(matching[0]).toMatchObject({ id: listed[0]!.id, active: true });
+		expect(await controls.execute("auth.status", { provider: "anthropic" })).toMatchObject({
+			stored: true,
+			configured: true,
+		});
+	});
+
+	it("marks only the selected one of several stored credentials active and honors session pins", async () => {
+		await auth.set("anthropic", [
+			{ type: "api_key", key: "sk-ant-first-key-1234" },
+			{ type: "api_key", key: "sk-ant-second-key-5678" },
+		]);
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(listed).toHaveLength(2);
+		expect(listed.map(account => account.active).sort()).toEqual([false, true]);
+		const other = listed.find(account => !account.active)!;
+		auth.setSessionCredentialSelector(session.credentialSessionId, "anthropic", {
+			kind: "id",
+			value: other.id,
+		});
+		const pinned = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(pinned.map(({ id, active }) => ({ id, active }))).toEqual(
+			listed.map(({ id }) => ({ id, active: id === other.id })),
+		);
+	});
+
+	it("marks no stored account active beneath a runtime API-key override", async () => {
+		await auth.set("anthropic", [
+			oauth("person@example.com", "secret-override-access"),
+			{ type: "api_key", key: "sk-ant-stored-key-1234" },
+		]);
+		auth.setRuntimeApiKey("anthropic", "sk-ant-runtime-key-5678");
+		const listed = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		expect(listed.map(({ kind, active }) => ({ kind, active }))).toEqual([
+			{ kind: "oauth", active: false },
+			{ kind: "api_key", active: false },
+		]);
 	});
 
 	async function setPins(settings: Settings, pins: Record<string, string>, storeIdentity?: string): Promise<void> {
