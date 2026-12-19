@@ -1,10 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { agentLoop } from "@gajae-code/agent-core/agent-loop";
 import type { AgentContext, AgentLoopConfig, AgentTool } from "@gajae-code/agent-core/types";
-import type { AssistantMessage } from "@gajae-code/ai";
+import type { AssistantMessage, Model } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import * as z from "zod/v4";
 import { createUserMessage, identityConverter } from "./helpers";
+
+const originalFetch = globalThis.fetch;
+afterEach(() => {
+	globalThis.fetch = originalFetch;
+});
 
 type EchoSchema = z.ZodObject<{ value: z.ZodString }>;
 type EchoTool = AgentTool<EchoSchema, { value: string }>;
@@ -474,4 +479,258 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 			expect(terminalToolNames).toEqual(["echo"]);
 		});
 	}
+});
+
+function makeOpenAICompletionsModel(extraToolChoice: unknown): Model<"openai-completions"> {
+	return {
+		id: "gpt-intent-test",
+		name: "GPT Intent Test",
+		api: "openai-completions",
+		provider: "openai",
+		baseUrl: "https://example.com/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128000,
+		maxTokens: 8192,
+		compat: {
+			extraBody: {
+				tool_choice: extraToolChoice,
+			},
+		},
+	};
+}
+
+function makeOpenAIToolCallResponse(
+	modelId: string,
+	call: { id: string; name: string; arguments: Record<string, unknown> },
+): Response {
+	const chunks = [
+		{
+			id: "chatcmpl-intent",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: modelId,
+			choices: [
+				{
+					index: 0,
+					delta: {
+						tool_calls: [
+							{
+								index: 0,
+								id: call.id,
+								type: "function",
+								function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+							},
+						],
+					},
+					finish_reason: null,
+				},
+			],
+		},
+		{
+			id: "chatcmpl-intent",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: modelId,
+			choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+		},
+	];
+	const payload = `${chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
+	return new Response(payload, { headers: { "content-type": "text/event-stream" } });
+}
+
+function makeOpenAITextResponse(modelId: string): Response {
+	const chunks = [
+		{
+			id: "chatcmpl-intent-2",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: modelId,
+			choices: [{ index: 0, delta: { content: "done" }, finish_reason: null }],
+		},
+		{
+			id: "chatcmpl-intent-2",
+			object: "chat.completion.chunk",
+			created: 0,
+			model: modelId,
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		},
+	];
+	const payload = `${chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
+	return new Response(payload, { headers: { "content-type": "text/event-stream" } });
+}
+
+describe("agentLoop: generic repair admission and intent policy", () => {
+	it("does not execute a pseudo-call forbidden by compat.extraBody tool_choice none without onPayload", async () => {
+		const executions: string[] = [];
+		const echo = makeEchoTool(executions);
+		const alpha = makeTokenTool("alpha", executions);
+		const model = makeOpenAICompletionsModel("none");
+		let requestCount = 0;
+		globalThis.fetch = Object.assign(
+			async () => {
+				requestCount += 1;
+				return requestCount === 1
+					? makeOpenAIToolCallResponse(model.id, {
+							id: "tc-forbidden",
+							name: "_i",
+							arguments: { _i: "Run alpha", token: "secret" },
+						})
+					: makeOpenAITextResponse(model.id);
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [echo, alpha] },
+			{ model, convertToLlm: identityConverter, apiKey: "test-key" },
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('Tool calls are disabled because toolChoice is "none".');
+	});
+
+	it("does not execute a pseudo-call forbidden by a named compat.extraBody tool_choice without onPayload", async () => {
+		const executions: string[] = [];
+		const echo = makeEchoTool(executions);
+		const alpha = makeTokenTool("alpha", executions);
+		const model = makeOpenAICompletionsModel({ type: "function", function: { name: "echo" } });
+		let requestCount = 0;
+		globalThis.fetch = Object.assign(
+			async () => {
+				requestCount += 1;
+				return requestCount === 1
+					? makeOpenAIToolCallResponse(model.id, {
+							id: "tc-forbidden",
+							name: "_i",
+							arguments: { _i: "Run alpha", token: "secret" },
+						})
+					: makeOpenAITextResponse(model.id);
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [echo, alpha] },
+			{ model, convertToLlm: identityConverter, apiKey: "test-key" },
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+	});
+
+	it("keeps callback-derived intent when fallback repair handles an alternate-provider _i call", async () => {
+		const executions: string[] = [];
+		const starts: Array<{ name?: string; intent?: string }> = [];
+		const derivedTool: AgentTool<EchoSchema, { value: string }> = {
+			...makeEchoTool(executions),
+			name: "derive",
+			label: "derive",
+			intent: args => `derived:${args.value}`,
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [derivedTool] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "tc-intent", name: "_i", arguments: { _i: "Provider intent" } },
+						{ type: "toolCall", id: "tc-real", name: "derive", arguments: { value: "hello" } },
+					],
+				},
+				{ content: ["done"] },
+			] as never,
+		});
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, intentTracing: true },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_start") starts.push({ name: event.toolName, intent: event.intent });
+		}
+
+		expect(executions).toEqual(["hello"]);
+		expect(starts).toHaveLength(1);
+		expect(starts[0]?.intent).toBe("derived:hello");
+	});
+
+	it("syncs provider native history when generic repair renames a Responses _i call", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [makeEchoTool(executions)] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "call_infer|fc_infer",
+							name: "_i",
+							arguments: { _i: "Echo it", value: "hello" },
+						},
+					],
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: "openai",
+						dt: true,
+						items: [
+							{ type: "reasoning", id: "rs_1", summary: [] },
+							{
+								type: "function_call",
+								id: "fc_infer",
+								call_id: "call_infer",
+								name: "_i",
+								arguments: '{"_i":"Echo it","value":"hello"}',
+							},
+						],
+					},
+				},
+				{ content: ["done"] },
+			] as never,
+		});
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, intentTracing: false },
+			undefined,
+			mock.stream,
+		);
+		let assistant: AssistantMessage | undefined;
+		for await (const event of stream) {
+			if (event.type === "message_end" && event.message.role === "assistant" && !assistant) {
+				assistant = event.message;
+			}
+		}
+
+		expect(executions).toEqual(["hello"]);
+		const items = assistant?.providerPayload?.items;
+		expect(items).toHaveLength(2);
+		expect(items?.[0]).toEqual({ type: "reasoning", id: "rs_1", summary: [] });
+		expect(items?.[1]).toMatchObject({
+			type: "function_call",
+			id: "fc_infer",
+			call_id: "call_infer",
+			name: "echo",
+		});
+		expect(JSON.parse(String(items?.[1]?.arguments))).toEqual({ value: "hello" });
+	});
 });

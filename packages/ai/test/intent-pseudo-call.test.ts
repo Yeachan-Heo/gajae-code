@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
 import type { AssistantMessage, AssistantMessageEvent, Model, Tool, ToolCall, ToolChoice } from "../src/types";
-import { inferToolNameFromArgumentShape, repairIntentPseudoToolCallList } from "../src/utils/intent-pseudo-call";
+import {
+	inferToolNameFromArgumentShape,
+	repairAssistantMessageIntentPseudoToolCalls,
+	repairIntentPseudoToolCallList,
+} from "../src/utils/intent-pseudo-call";
 import { verifyUnicodeEscapeEvidence } from "../src/utils/json-parse";
 
 const originalFetch = global.fetch;
@@ -151,6 +155,230 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			_i: "Polling background job",
 		});
 		expect(ends).toEqual(["job"]);
+	});
+
+	it("merges a payload-bearing _i duplicate of an adjacent real call instead of executing both", async () => {
+		const result = await response([
+			{
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_real",
+						type: "function",
+						function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+					},
+					{
+						index: 1,
+						id: "call_duplicate_intent",
+						type: "function",
+						function: {
+							name: "_i",
+							arguments: '{"_i":"Polling background job","action":"poll","id":"bg_58"}',
+						},
+					},
+				],
+			},
+		]);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({
+			action: "poll",
+			id: "bg_58",
+			_i: "Polling background job",
+		});
+	});
+
+	it("merges a late payload-bearing _i duplicate after the real call streamed live", async () => {
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_real",
+							type: "function",
+							function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+						},
+					],
+				},
+				{
+					tool_calls: [
+						{
+							index: 1,
+							id: "call_duplicate_intent",
+							type: "function",
+							function: {
+								name: "_i",
+								arguments: '{"_i":"Polling background job","action":"poll","id":"bg_58"}',
+							},
+						},
+					],
+				},
+			],
+			{},
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({ action: "poll", id: "bg_58" });
+		const toolEnds = events.filter(event => event.type === "toolcall_end");
+		expect(toolEnds).toHaveLength(1);
+	});
+
+	it("merges a payload-bearing _i duplicate when the pseudo-call precedes the real call", async () => {
+		const result = await response([
+			{
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_duplicate_intent",
+						type: "function",
+						function: {
+							name: "_i",
+							arguments: '{"_i":"Polling background job","action":"poll","id":"bg_58"}',
+						},
+					},
+					{
+						index: 1,
+						id: "call_real",
+						type: "function",
+						function: { name: "job", arguments: '{"action":"poll","id":"bg_58"}' },
+					},
+				],
+			},
+		]);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({
+			action: "poll",
+			id: "bg_58",
+			_i: "Polling background job",
+		});
+	});
+
+	it("updates native Responses replay history when repair renames or removes a call", () => {
+		const message = {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "call_real|fc_real", name: "job", arguments: { action: "poll", id: "bg_58" } },
+				{ type: "toolCall", id: "call_intent|fc_intent", name: "_i", arguments: { _i: "Poll job" } },
+			],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 0,
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: "openai",
+				dt: true,
+				items: [
+					{ type: "reasoning", id: "rs_1", summary: [] },
+					{
+						type: "function_call",
+						id: "fc_real",
+						call_id: "call_real",
+						name: "job",
+						arguments: '{"action":"poll","id":"bg_58"}',
+					},
+					{
+						type: "function_call",
+						id: "fc_intent",
+						call_id: "call_intent",
+						name: "_i",
+						arguments: '{"_i":"Poll job"}',
+					},
+				],
+			},
+		} as unknown as AssistantMessage;
+
+		const stats = repairAssistantMessageIntentPseudoToolCalls(message, tools, { intentTracing: true });
+		expect(stats.merged).toBe(1);
+		expect(message.content).toHaveLength(1);
+		const items = message.providerPayload?.items;
+		expect(items).toHaveLength(2);
+		expect(items?.[0]).toEqual({ type: "reasoning", id: "rs_1", summary: [] });
+		expect(items?.[1]).toMatchObject({
+			type: "function_call",
+			id: "fc_real",
+			call_id: "call_real",
+			name: "job",
+		});
+		expect(JSON.parse(String(items?.[1]?.arguments))).toEqual({
+			action: "poll",
+			id: "bg_58",
+			_i: "Poll job",
+		});
+	});
+
+	it("renames a repaired native Responses function_call item to the inferred tool", () => {
+		const message = {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "call_infer|fc_infer",
+					name: "_i",
+					arguments: { _i: "Poll job", action: "poll", id: "bg_58" },
+				},
+			],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 0,
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: "openai",
+				dt: true,
+				items: [
+					{
+						type: "function_call",
+						id: "fc_infer",
+						call_id: "call_infer",
+						name: "_i",
+						arguments: '{"_i":"Poll job","action":"poll","id":"bg_58"}',
+					},
+				],
+			},
+		} as unknown as AssistantMessage;
+
+		const stats = repairAssistantMessageIntentPseudoToolCalls(message, tools, { intentTracing: true });
+		expect(stats.inferred).toBe(1);
+		const items = message.providerPayload?.items;
+		expect(items).toHaveLength(1);
+		expect(items?.[0]).toMatchObject({
+			type: "function_call",
+			id: "fc_infer",
+			call_id: "call_infer",
+			name: "job",
+		});
+		expect(JSON.parse(String(items?.[0]?.arguments))).toEqual({
+			action: "poll",
+			id: "bg_58",
+			_i: "Poll job",
+		});
 	});
 
 	it("interleaves parallel streaming calls by tool_call index without cross-contaminating names or arguments", async () => {

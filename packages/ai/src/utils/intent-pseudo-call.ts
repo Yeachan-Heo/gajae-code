@@ -1,5 +1,6 @@
 import type { AssistantMessage, Tool, ToolCall } from "../types";
 import { attachUnicodeEscapeEvidence, captureUnicodeEscapeEvidence, type UnicodeEscapeEvidence } from "./json-parse";
+import { areJsonValuesEqual } from "./schema/equality";
 import { toolWireSchema } from "./schema/wire";
 
 /**
@@ -44,6 +45,12 @@ export interface IntentPseudoCallRepairOptions {
 	 * becoming an undeclared executable tool argument.
 	 */
 	intentTracing?: boolean;
+	/**
+	 * Per-tool override for whether a merged intent belongs in the target
+	 * tool's executable arguments. Returning false keeps the intent on call
+	 * metadata so callback-based or omitted intent policies are not bypassed.
+	 */
+	shouldMergeIntentIntoArguments?: (tool: Tool | undefined) => boolean;
 }
 
 export interface IntentPseudoCallRepairStats {
@@ -401,8 +408,9 @@ function mergeIntentIntoArgumentsFor(
 	options: IntentPseudoCallRepairOptions,
 	intentField: string,
 ): boolean {
-	if (options.intentTracing !== undefined) return options.intentTracing;
 	const tool = findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField);
+	if (options.shouldMergeIntentIntoArguments) return options.shouldMergeIntentIntoArguments(tool);
+	if (options.intentTracing !== undefined) return options.intentTracing;
 	return tool ? toolSchemaDeclaresIntentField(tool, intentField) : true;
 }
 
@@ -505,6 +513,16 @@ function mergeCandidateAcceptsPayload(
 	return tool ? toolAcceptsArguments(tool, merged, intentField) : false;
 }
 
+function pseudoPayloadEqualsReal(pseudo: ToolCallLike, real: ToolCallLike, intentField: string): boolean {
+	const source = asRecord(pseudo.arguments);
+	const target = asRecord(real.arguments);
+	if (!source || !target) return false;
+	const sourceKeys = Object.keys(source).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	const targetKeys = Object.keys(target).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	if (sourceKeys.length !== targetKeys.length) return false;
+	return sourceKeys.every(key => Object.hasOwn(target, key) && areJsonValuesEqual(source[key], target[key]));
+}
+
 /**
  * Repair `_i` pseudo-calls in a tool-call sequence from one assistant message:
  * merge a standalone pseudo-call's intent into an adjacent real call, otherwise
@@ -563,9 +581,47 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		if (payloadBearing) {
 			// Payload-bearing pseudo-calls must resolve by schema, never by
 			// position alone: copying a payload into an equidistant neighbor can
-			// retarget the intended tool. If the arguments uniquely fit an
-			// offered tool, materialize that call; otherwise only merge into a
-			// neighbor whose own schema accepts the combined arguments.
+			// retarget the intended tool. Before inference, correlate an
+			// adjacent named call that already carries the same complete payload:
+			// both describe one operation, so merging provenance and dropping the
+			// pseudo-call prevents a duplicate execution.
+			const candidateIndices = [previousReal, nextReal].filter(
+				(index, position, all): index is number => index >= 0 && all.indexOf(index) === position,
+			);
+			const duplicateTargets = candidateIndices.filter(index =>
+				pseudoPayloadEqualsReal(call, items[index], intentField),
+			);
+			const idMatchedDuplicate = duplicateTargets.filter(
+				index => call.id !== undefined && call.id.length > 0 && items[index].id === call.id,
+			);
+			const duplicateTarget =
+				idMatchedDuplicate.length === 1
+					? idMatchedDuplicate[0]
+					: duplicateTargets.length === 1
+						? duplicateTargets[0]
+						: -1;
+			if (duplicateTarget >= 0 && canMutate(call)) {
+				const target = items[duplicateTarget];
+				// A live-emitted real call already carries the same complete payload on
+				// the wire; remove the duplicate pseudo-call without mutating the
+				// frozen target, whose emitted deltas cannot change.
+				if (canMutate(target)) {
+					mergePseudoIntoReal(
+						call,
+						target,
+						intentField,
+						mergeIntentIntoArgumentsFor(target, tools, options, intentField),
+					);
+				}
+				removed.add(i);
+				stats.merged += 1;
+				stats.changed = true;
+				continue;
+			}
+
+			// If the arguments uniquely fit an offered tool, materialize that
+			// call; otherwise only merge into a neighbor whose own schema accepts
+			// the combined arguments.
 			const inferred = inferToolNameFromArgumentShape(args, tools, {
 				intentField,
 				offeredNames: options.offeredNames,
@@ -580,9 +636,6 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 				continue;
 			}
 
-			const candidateIndices = [previousReal, nextReal].filter(
-				(index, position, all): index is number => index >= 0 && all.indexOf(index) === position,
-			);
 			const explicitCorrelated = candidateIndices.filter(index => {
 				const candidate = items[index];
 				return (
@@ -664,6 +717,56 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 	return { calls: kept, unresolved, stats };
 }
 
+function providerCallId(toolCallId: string | undefined): string | undefined {
+	if (!toolCallId) return undefined;
+	const separator = toolCallId.indexOf("|");
+	return separator >= 0 ? toolCallId.slice(0, separator) : toolCallId;
+}
+
+/**
+ * Keep a native Responses replay snapshot consistent with the repaired
+ * canonical tool calls. A renamed `_i` function call must replay under its
+ * inferred name, and a merged or dropped pseudo-call must not resurrect a
+ * contradictory function_call item on the next request.
+ */
+function syncOpenAIResponsesHistoryPayload(message: AssistantMessage): void {
+	const payload = message.providerPayload;
+	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return;
+	const callByWireId = new Map<string, ToolCall>();
+	if (Array.isArray(message.content)) {
+		for (const block of message.content) {
+			if (block?.type !== "toolCall") continue;
+			const wireId = providerCallId(block.id);
+			if (wireId && !callByWireId.has(wireId)) callByWireId.set(wireId, block);
+		}
+	}
+	const items: Array<Record<string, unknown>> = [];
+	for (const item of payload.items) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) {
+			items.push(item);
+			continue;
+		}
+		if (item.type !== "function_call" && item.type !== "custom_tool_call") {
+			items.push(item);
+			continue;
+		}
+		const callId = typeof item.call_id === "string" ? item.call_id : undefined;
+		const call = callId ? callByWireId.get(callId) : undefined;
+		if (!call) continue;
+		const next: Record<string, unknown> = { ...item, name: call.name };
+		if (item.type === "function_call") {
+			if (!call.incompleteArguments) next.arguments = JSON.stringify(call.arguments ?? {});
+		} else {
+			const input = asRecord(call.arguments)?.input;
+			if (!call.incompleteArguments) {
+				next.input = typeof input === "string" ? input : JSON.stringify(call.arguments ?? {});
+			}
+		}
+		items.push(next);
+	}
+	payload.items = items;
+}
+
 /**
  * Apply intent-pseudo-call repair in place to an assistant message's content.
  * Text and thinking blocks keep their positions; removed tool-call blocks are
@@ -695,5 +798,6 @@ export function repairAssistantMessageIntentPseudoToolCalls(
 			message.content.splice(i, 1);
 		}
 	}
+	syncOpenAIResponsesHistoryPayload(message);
 	return repaired.stats;
 }

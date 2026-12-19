@@ -808,6 +808,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (replacementPayload !== undefined) {
 					params = replacementPayload as typeof params;
 				}
+				options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 				effectiveToolChoice = (params as Record<string, unknown>).tool_choice ?? builtEffectiveToolChoice;
 				submittedToolNames = new Set(
 					(Array.isArray(params.tools) ? params.tools : []).flatMap(tool =>

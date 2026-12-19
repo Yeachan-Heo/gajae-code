@@ -381,6 +381,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,

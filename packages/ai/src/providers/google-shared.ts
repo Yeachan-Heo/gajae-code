@@ -920,6 +920,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			if (replacement !== undefined) {
 				params = replacement as GenerateContentParameters;
 			}
+			options?.onPayloadObserved?.(params, model, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,

@@ -4492,6 +4492,20 @@ function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" 
 	return intent === "require" ? "require" : "optional";
 }
 
+/**
+ * Whether intent-pseudo-call repair may merge a provider-supplied `_i` value
+ * into the target tool's executable arguments. Callback-derived and omitted
+ * intent policies never declare `_i` in their schema, so keeping the value on
+ * call metadata lets dispatch honor the tool's own intent derivation.
+ */
+function shouldMergeIntentIntoArgumentsForTool(tool: unknown, intentTracing: boolean): boolean {
+	if (!intentTracing) return false;
+	if (Bun.env.PI_NO_INTENT === "1") return false;
+	if (!tool || typeof tool !== "object") return true;
+	const intent = (tool as { intent?: AgentTool["intent"] }).intent;
+	return resolveIntentMode(intent) !== "omit";
+}
+
 function extractIntent(args: Record<string, unknown>): { intent?: string; strippedArgs: Record<string, unknown> } {
 	const { [INTENT_FIELD]: intent, ...strippedArgs } = args;
 	if (typeof intent !== "string") {
@@ -4766,6 +4780,10 @@ async function runLoopBody(
 			let attemptAdmission: AttemptToolAdmission | undefined;
 			let submittedPayloadToolNames: Set<string> | undefined;
 			let submittedPayloadToolChoice: unknown;
+			const captureSubmittedPayload = (payload: unknown): void => {
+				submittedPayloadToolNames = extractSubmittedPayloadToolNames(payload);
+				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
+			};
 			const attemptTransaction = managedTransaction;
 			const recoveryAttempt = pendingRecovery;
 			const wasMalformedToolRecoveryAttempt = recoveryAttempt?.kind === "malformed-tool-call";
@@ -4811,9 +4829,7 @@ async function runLoopBody(
 								signal?: AbortSignal,
 							) => {
 								const replacement = await configuredOnPayload(payload, model, scope, signal);
-								const finalPayload = replacement ?? payload;
-								submittedPayloadToolNames = extractSubmittedPayloadToolNames(finalPayload);
-								submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(finalPayload);
+								captureSubmittedPayload(replacement ?? payload);
 								return replacement;
 							},
 						}
@@ -4869,6 +4885,7 @@ async function runLoopBody(
 						: { value: getLogicalTurnToolChoice() },
 					attemptTransaction,
 					resolveIntentRepairAdmission,
+					captureSubmittedPayload,
 				);
 				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
 				const admission = resolveAttemptToolAdmission({
@@ -4885,7 +4902,8 @@ async function runLoopBody(
 				// a pseudo-call can never be inferred into a withheld or disallowed tool.
 				repairAssistantMessageIntentPseudoToolCalls(message, admission.repairTools, {
 					offeredNames: admission.repairOfferedNames,
-					intentTracing: !!config.intentTracing,
+					shouldMergeIntentIntoArguments: tool =>
+						shouldMergeIntentIntoArgumentsForTool(tool, !!config.intentTracing),
 				});
 				// Detect Harmony leaks after repair so content indices reflect the
 				// message that recovery and dispatch will actually use.
@@ -5831,6 +5849,7 @@ async function streamAssistantResponse(
 	toolChoiceOverride?: { value: ToolChoice | undefined },
 	managedAttemptTransaction?: ManagedAttemptTransaction,
 	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
+	observeSubmittedPayload?: (payload: unknown) => void,
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
@@ -6038,6 +6057,7 @@ async function streamAssistantResponse(
 						temperature: effectiveTemperature,
 						signal: requestSignal,
 						onResponse: captureOnResponse,
+						onPayloadObserved: observeSubmittedPayload,
 					}),
 				);
 			} catch (error) {
@@ -6278,7 +6298,8 @@ async function streamAssistantResponse(
 				const repairOfferedNames = admission?.repairOfferedNames ?? offeredToolIdentityNames(repairTools);
 				repairAssistantMessageIntentPseudoToolCalls(finished, repairTools, {
 					offeredNames: repairOfferedNames,
-					intentTracing: !!config.intentTracing,
+					shouldMergeIntentIntoArguments: tool =>
+						shouldMergeIntentIntoArgumentsForTool(tool, !!config.intentTracing),
 					isCallMutable: call => !publishedBlocks.has(call),
 				});
 				const retained = new Set(finished.content);
@@ -6887,17 +6908,20 @@ async function executeToolCalls(
 		if (intentTracing) {
 			const { intent, strippedArgs } = extractIntent(toolCall.arguments);
 			argsForExecution = strippedArgs;
-			if (intent) {
-				toolCall.intent = intent;
-			} else if (typeof tool?.intent === "function") {
+			if (typeof tool?.intent === "function") {
 				try {
 					const derived = tool.intent(strippedArgs as never)?.trim();
 					if (derived) {
 						toolCall.intent = derived;
+					} else if (intent) {
+						toolCall.intent = intent;
 					}
 				} catch {
 					// intent function must never break tool execution
+					if (intent) toolCall.intent = intent;
 				}
+			} else if (intent) {
+				toolCall.intent = intent;
 			}
 		}
 		record.args = argsForExecution;
@@ -6909,7 +6933,7 @@ async function executeToolCalls(
 			args: argsForExecution,
 			parent: invokeAgentSpan,
 		});
-		if (toolSpan && toolCall.intent) {
+		if (toolSpan && intentTracing && toolCall.intent) {
 			toolSpan.setAttribute(PiGenAIAttr.ToolCallIntent, toolCall.intent);
 		}
 
