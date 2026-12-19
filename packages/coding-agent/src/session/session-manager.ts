@@ -101,15 +101,16 @@ import type { ManagedLegacyLocalMigrationSource } from "../internal-urls/local-p
 import {
 	applyHeaderPatch,
 	buildStoredSessionEntries,
-	CURRENT_SESSION_VERSION,
 	type HeaderPatchRecord,
+	isCurrentSessionHeaderVersion,
 	isEntryPatchRecord,
 	isHeaderPatchRecord,
 	isSessionTranscriptFileName,
-	isSupportedSessionVersion,
+	isSupportedSessionHeader,
 	type MutableSessionHeaderFields,
 	parseStoredSessionEntries,
 	type EntryPatchRecord as StoredEntryPatchRecord,
+	sessionVersionForScope,
 } from "../sdk/session-readonly/format";
 import {
 	captureManagedFileNoFollow,
@@ -143,6 +144,7 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { confinedRootRefusal, confinedStoragePlacementRefusal } from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -320,6 +322,15 @@ import {
 	type SessionRecapInput,
 	toRecapLineageEntry,
 } from "./recap";
+import {
+	assertConfinementSupported,
+	type FilesystemScope,
+	isConfinedScope,
+	parseFilesystemScope,
+	printableRecordedPath,
+	recordsConfinedRoot,
+	sessionMatchesConfinement,
+} from "./session-confinement";
 import { type SessionManagerReadAccess, sessionManagerReadCapability } from "./session-manager-internal";
 import {
 	probeSessionOwners,
@@ -368,7 +379,23 @@ export interface SessionHeader extends MutableSessionHeaderFields {
 	timestamp: string;
 	cwd: string;
 	parentSession?: string;
+	/**
+	 * `"cwd"` confines tool and shell paths to this session's cwd and its
+	 * descendants. Absent on ordinary sessions. The marker is durable: a confined
+	 * transcript can only be resumed with the same launch flag.
+	 */
+	filesystemScope?: FilesystemScope;
 }
+
+/**
+ * Filesystem confinement requested by `SessionManager.open`.
+ * - `"none"`: ordinary open.
+ * - `"resume"`: a `--confine` resume; a missing path is rejected instead of
+ *   silently creating an ordinary transcript.
+ * - `"create"`: a confined child session; a missing path creates a confined
+ *   transcript and an existing transcript must already be confined.
+ */
+export type SessionOpenConfinement = "none" | "resume" | "create";
 
 export interface NewSessionOptions {
 	parentSession?: string;
@@ -621,6 +648,19 @@ const RESIDENT_CACHE_WRITE_FAILURE_REASONS = new Set([
 	"blob_close_failed",
 ]);
 const RESIDENT_CACHE_UNWRITABLE_CODES = ["EACCES", "EPERM", "EROFS"] as const;
+
+function confinedForkRootError(cwd: string): string {
+	return `Cannot fork a confined session into ${cwd}: the source is not confined to that root or does not record it.`;
+}
+
+/**
+ * Why a fork of `sourceHeader` cannot land in `cwd`, or `undefined` when it can: a
+ * confined source forks only into the root its header records.
+ */
+function confinedForkRootRefusal(sourceHeader: SessionHeader | undefined, cwd: string): string | undefined {
+	if (!sourceHeader || !isConfinedScope(sourceHeader) || recordsConfinedRoot(sourceHeader, cwd)) return undefined;
+	return confinedForkRootError(cwd);
+}
 
 function hasUnwritableResidentCacheFsCause(error: unknown): boolean {
 	const seen = new Set<unknown>();
@@ -3239,6 +3279,7 @@ export interface ReadonlySessionManager {
 	getEntries(): SessionEntry[];
 	getTree(): SessionTreeNode[];
 	getUsageStatistics(): UsageStatistics;
+	isFilesystemConfined(): boolean;
 }
 
 function cloneAndFreezeSnapshot<T>(value: T): T {
@@ -3288,6 +3329,7 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 		getEntries: () => cloneAndFreezeSnapshot(manager.getEntries()),
 		getTree: () => cloneAndFreezeSnapshot(manager.getTree()),
 		getUsageStatistics: () => cloneAndFreezeSnapshot(manager.getUsageStatistics()),
+		isFilesystemConfined: () => manager.isFilesystemConfined(),
 	});
 	readonlySessionArtifactCapabilities.set(facade, sessionArtifactCapability(manager)!);
 	return facade;
@@ -3406,15 +3448,17 @@ function migrateV2ToV3(entries: FileEntry[]): void {
 /**
  * Run all necessary migrations to bring entries to the current semantic version.
  * Version 4 adds trailing patch records, so v3 transcripts must be atomically upgraded before they can receive one.
+ * A confined header targets version 6 so that v5-only readers refuse it.
  */
 function migrateToCurrentVersion(entries: FileEntry[]): boolean {
 	const header = entries.find(e => e.type === "session") as SessionHeader | undefined;
 	const version = header?.version ?? 1;
-	if (version >= CURRENT_SESSION_VERSION) return false;
+	const target = sessionVersionForScope(header?.filesystemScope);
+	if (version >= target) return false;
 	if (version < 2) migrateV1ToV2(entries);
 	if (version < 3) migrateV2ToV3(entries);
 	const migratedHeader = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
-	if (migratedHeader) migratedHeader.version = CURRENT_SESSION_VERSION;
+	if (migratedHeader) migratedHeader.version = target;
 	return true;
 }
 
@@ -4874,6 +4918,26 @@ function inspectResumeSessionFile(
 export const TRANSCRIPT_CAPTURE_CHUNK_BYTES = 64 * 1024;
 const TRANSCRIPT_LINE_TERMINATOR = Buffer.from("\n", "utf8");
 
+const UNCONFINED_TRANSCRIPT_ERROR = "Cannot open an unconfined transcript as a confined session.";
+const CONFINED_MISSING_TRANSCRIPT_ERROR = "Cannot create a confined session by resuming a missing path.";
+/**
+ * A confined session's root is fixed at launch. A move would re-resolve the root from
+ * a name, and a job the confined shell left running could swap that name for a symlink
+ * to any host directory before or after the move's checks.
+ */
+export const CONFINED_SESSION_MOVE_ERROR =
+	"A confined session cannot move to another directory; start a new `gjc --confine` session there instead.";
+
+/**
+ * A session host (the SDK broker's, which also serves `gjc acp`) refuses a confined
+ * transcript: it loads the root's project settings and `.env`, which the model can
+ * write, and its clients open paths by name outside the sandbox. Confined sessions
+ * resume only through `gjc --confine`. Shared by the broker (refuses before spawning a
+ * host) and the host itself (refuses before loading project settings).
+ */
+export const CONFINE_LIFECYCLE_HOST_ERROR =
+	"A confined session cannot be resumed or forked by a session host (SDK or ACP); resume it with `gjc --confine --resume`.";
+
 interface BoundedTranscriptInspection {
 	identity: ResumeSessionIdentity;
 	cwd: string | undefined;
@@ -4888,7 +4952,12 @@ function inspectTranscriptHeaderBounded(
 	storage: SessionStorage,
 	maxBytes: number,
 	options: { readonly growing?: boolean } = {},
-): { ok: true; inspection: { cwd: string | undefined; sessionId: string } } | { ok: false; error: ResumeTailError } {
+):
+	| {
+			ok: true;
+			inspection: { cwd: string | undefined; sessionId: string; confined: boolean; header: Partial<SessionHeader> };
+	  }
+	| { ok: false; error: ResumeTailError } {
 	const stable = (left: SessionStorageStat, right: SessionStorageStat) =>
 		options.growing === true || sameResumeStat(left, right);
 	const canonicalPath = resolveEquivalentPath(path.resolve(filePath));
@@ -4917,7 +4986,12 @@ function inspectTranscriptHeaderBounded(
 		if (!stable(before, after)) return { ok: false, error: { kind: "error", reason: "unstable" } };
 		return {
 			ok: true,
-			inspection: { cwd: typeof header.cwd === "string" ? header.cwd : undefined, sessionId: header.id },
+			inspection: {
+				header,
+				cwd: typeof header.cwd === "string" ? header.cwd : undefined,
+				sessionId: header.id,
+				confined: isConfinedScope(header),
+			},
 		};
 	} catch {
 		return { ok: false, error: { kind: "error", reason: "malformed" } };
@@ -5622,13 +5696,19 @@ async function getSortedSessions(
 						const buffer = Buffer.allocUnsafe(SESSION_LIST_PREFIX_BYTES);
 						const content = await readSessionListPrefix(candidate.path, storage, buffer);
 						const entries = parseJsonlLenient<Record<string, unknown>>(content);
-						if (entries.length === 0) return undefined;
-						const header = entries[0] as Record<string, unknown>;
-						if (
-							header.type !== "session" ||
-							typeof header.id !== "string" ||
-							!isSupportedSessionVersion(header.version)
-						)
+						let header = entries[0];
+						if (!header && !content.includes("\n")) {
+							const inspected = inspectTranscriptHeaderBounded(
+								candidate.path,
+								storage,
+								BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+								{ growing: true },
+							);
+							if (!inspected.ok) return undefined;
+							header = inspected.inspection.header as Record<string, unknown>;
+						}
+						if (!header) return undefined;
+						if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
 							return undefined;
 						if (typeof header.version === "number" && header.version >= 4) {
 							for (const patch of await readSessionListTrailingPatches(candidate.path, storage, false)) {
@@ -5661,6 +5741,7 @@ export async function findMostRecentSession(
 	const sessions = await getSortedSessions(sessionDir, storage, 1);
 	return sessions[0]?.path || null;
 }
+export { sessionMatchesConfinement } from "./session-confinement";
 
 /** Format a time difference as a human-readable string */
 function formatTimeAgo(date: Date): string {
@@ -8136,7 +8217,7 @@ async function hasCurrentSessionHeader(handle: fs.promises.FileHandle, size: num
 			typeof header === "object" &&
 			header !== null &&
 			(header as { type?: unknown }).type === "session" &&
-			(header as { version?: unknown }).version === CURRENT_SESSION_VERSION
+			isCurrentSessionHeaderVersion(header as { version?: unknown; filesystemScope?: unknown })
 		);
 	} catch {
 		return false;
@@ -8290,12 +8371,25 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 
 /**
  * Equal session id first, the same `id ===` check managed resume already uses.
- * Prefix matching stays for every other argument, in list order.
+ * Prefix matching stays for every other argument, in list order. For a confined launch
+ * rooted at `confinedRoot`, a prefix matches only sessions of that root, so another root's
+ * newer session cannot shadow it; an equal id still matches a session of another root,
+ * which the caller then refuses by name.
  */
-export function pickResumableSession(sessions: readonly SessionInfo[], sessionArg: string): SessionInfo | undefined {
+export function pickResumableSession(
+	sessions: readonly SessionInfo[],
+	sessionArg: string,
+	confined = false,
+	confinedRoot?: string,
+): SessionInfo | undefined {
+	const eligible = sessions.filter(session => sessionMatchesConfinement(session, confined));
+	const prefixEligible =
+		confined && confinedRoot !== undefined
+			? eligible.filter(session => recordsConfinedRoot(session, confinedRoot))
+			: eligible;
 	return (
-		sessions.find(session => session.id === sessionArg) ??
-		sessions.find(session => sessionMatchesResumeArg(session, sessionArg))
+		eligible.find(session => session.id === sessionArg) ??
+		prefixEligible.find(session => sessionMatchesResumeArg(session, sessionArg))
 	);
 }
 
@@ -8305,11 +8399,14 @@ export async function resolveResumableSession(
 	sessionDir?: string,
 	storage: SessionStorage = new FileSessionStorage(),
 	managedAgentDir?: string,
+	confined = false,
 ): Promise<ResolvedSessionMatch | undefined> {
 	const localSessions = sessionDir
-		? await SessionManager.list(cwd, sessionDir, storage)
+		? await (confined
+				? SessionManager.listForResumePickerReadOnly(cwd, sessionDir, storage)
+				: SessionManager.list(cwd, sessionDir, storage))
 		: await SessionManager.listManagedForResumePickerReadOnly(cwd, managedAgentDir, storage);
-	const localMatch = pickResumableSession(localSessions, sessionArg);
+	const localMatch = pickResumableSession(localSessions, sessionArg, confined, cwd);
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
@@ -8319,7 +8416,7 @@ export async function resolveResumableSession(
 	}
 
 	const globalSessions = await SessionManager.listAll(storage, managedAgentDir);
-	const globalMatch = pickResumableSession(globalSessions, sessionArg);
+	const globalMatch = pickResumableSession(globalSessions, sessionArg, confined, cwd);
 	if (!globalMatch) {
 		return undefined;
 	}
@@ -8327,6 +8424,10 @@ export async function resolveResumableSession(
 	return { session: globalMatch, scope: "global" };
 }
 interface SessionManagerStateSnapshot {
+	/** The capturing manager's cwd: its session root when confined. */
+	cwd: string;
+	/** The capturing manager's filesystem scope. */
+	filesystemScope: FilesystemScope | undefined;
 	sessionId: string;
 	sessionName: string | undefined;
 	titleSource: "auto" | "user" | undefined;
@@ -8378,6 +8479,7 @@ export const SessionManagerTestHooks: {
 	beforeStrictMissingCheck?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeAcceptance?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeReturn?: (filePath: string, storage: SessionStorage) => void;
+	beforeExplicitSourceInspection?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedSourceStat?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeExistingSessionHydration?: (filePath: string) => void | Promise<void>;
 	beforeManagedMissingInit?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
@@ -8728,6 +8830,8 @@ export class SessionManager {
 		if (file !== undefined) this.#ownershipClaims?.recordTranscript();
 	}
 	#flushed: boolean = false;
+	/** Once an AgentSession binds this manager, its filesystem scope can no longer change. */
+	#agentSessionBound = false;
 	// Both truthy states require a rewrite on persist; only true denotes outstanding writes on flush.
 	#needsFullRewriteOnNextPersist: boolean | "migration" = false;
 	#readOnlyResume = false;
@@ -9015,7 +9119,9 @@ export class SessionManager {
 		storage: SessionStorage,
 		private destination: SessionDestination = explicitDestination(sessionDir),
 		skipEnsureSessionDir = false,
+		private filesystemScope?: FilesystemScope,
 	) {
+		if (filesystemScope) assertConfinementSupported();
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
 		);
@@ -9714,6 +9820,8 @@ export class SessionManager {
 		const issued = this.#stateSnapshots.get(snapshot);
 		if (
 			!issued ||
+			snapshot.cwd !== issued.cwd ||
+			snapshot.filesystemScope !== issued.filesystemScope ||
 			snapshot.sessionId !== issued.sessionId ||
 			snapshot.sessionFile !== issued.sessionFile ||
 			snapshot.sessionName !== issued.sessionName ||
@@ -9766,6 +9874,8 @@ export class SessionManager {
 		this.#assertArtifactOpen();
 		if (this.#coldSidecarActive() && this.#sessionFile) {
 			return this.#issueStateSnapshot({
+				cwd: this.cwd,
+				filesystemScope: this.filesystemScope,
 				sessionId: this.#sessionId,
 				sessionName: this.#sessionName,
 				titleSource: this.#titleSource,
@@ -9815,6 +9925,7 @@ export class SessionManager {
 				this.#storage,
 				candidateDestination,
 				true,
+				this.filesystemScope,
 			);
 		} catch (error) {
 			managedTransition?.dispose();
@@ -9973,6 +10084,8 @@ export class SessionManager {
 			this.#residentBlobStores(),
 		);
 		return this.#issueStateSnapshot({
+			cwd: this.cwd,
+			filesystemScope: this.filesystemScope,
 			sessionId: this.#sessionId,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
@@ -10003,6 +10116,7 @@ export class SessionManager {
 		const previousId = this.#sessionId;
 		const previousFile = this.#sessionFile;
 		if (issued.coldRestoreFile) throw new Error("Cold rollback requires restoreRollbackState.");
+		this.#assertSnapshotScope(issued);
 		const managedTransition =
 			this.destination.kind === "managed" && issued.sessionFile
 				? this.#prepareManagedDestinationTransition(path.resolve(path.dirname(issued.sessionFile)))
@@ -10082,6 +10196,30 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * This manager's tools were built for its own filesystem scope and root. Adopting a
+	 * snapshot captured under another scope, or another root when confined, would run them
+	 * against a session confined differently and persist its transcript under this
+	 * manager's scope. A transcript header that records confinement counts as confined
+	 * even when the snapshot itself does not say so.
+	 */
+	#assertSnapshotScope(snapshot: Readonly<SessionManagerStateSnapshot>): void {
+		const header = snapshot.materializedFileEntries.find((entry): entry is SessionHeader => entry.type === "session");
+		const confined = snapshot.filesystemScope !== undefined || isConfinedScope(header);
+		if (confined !== this.isFilesystemConfined()) {
+			throw new Error(
+				`Cannot restore ${confined ? "a confined" : "an unconfined"} session's state into ${confined ? "an unconfined" : "a confined"} session.`,
+			);
+		}
+		if (!confined) return;
+		const root = snapshot.filesystemScope !== undefined ? snapshot.cwd : header?.cwd;
+		if (root === undefined || path.resolve(root) !== path.resolve(this.cwd)) {
+			throw new Error(
+				`Cannot restore a session confined to ${root === undefined ? "an unknown root" : printableRecordedPath(root)} into one confined to ${printableRecordedPath(this.cwd)}.`,
+			);
+		}
+	}
+
 	#freshSessionState(options?: NewSessionOptions, sessionFileOverride?: string): FreshSessionState {
 		const preallocated = this.#lifecycleIdAdopted ? undefined : lifecyclePreallocatedSessionId();
 		const sessionId = preallocated ?? createSessionId();
@@ -10096,11 +10234,12 @@ export class SessionManager {
 			sessionFile,
 			header: {
 				type: "session",
-				version: CURRENT_SESSION_VERSION,
+				version: sessionVersionForScope(this.filesystemScope),
 				starredPatchVersion: 1,
 				id: sessionId,
 				timestamp,
 				cwd: this.cwd,
+				...(this.filesystemScope ? { filesystemScope: this.filesystemScope } : {}),
 				parentSession: options?.parentSession,
 			},
 			adoptsLifecycleId: preallocated !== undefined,
@@ -10292,7 +10431,7 @@ export class SessionManager {
 			const headerEnd = headerWindow.indexOf(10);
 			if (headerEnd < 0) return false;
 			const header = JSON.parse(Buffer.from(headerWindow.subarray(0, headerEnd)).toString("utf8")) as SessionHeader;
-			if (header.type !== "session" || header.version !== CURRENT_SESSION_VERSION) return false;
+			if (header.type !== "session" || !isCurrentSessionHeaderVersion(header)) return false;
 			if (expectedSessionId !== undefined && header.id !== expectedSessionId) return false;
 			this.#adoptCommittedDictionary(commit.dictionary, header.id);
 			this.#adoptCommittedParentArtifact(commit.parentIndex);
@@ -10343,6 +10482,7 @@ export class SessionManager {
 			this.#bindSessionId(header.id);
 			this.#sessionName = header.title;
 			this.#titleSource = header.titleSource;
+			this.filesystemScope = parseFilesystemScope(header.filesystemScope);
 			this.#titleHistoryPolicyTrusted = false;
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
@@ -10559,6 +10699,7 @@ export class SessionManager {
 			this.#bindSessionId(discovery.header.id);
 			this.#sessionName = discovery.header.title;
 			this.#titleSource = discovery.header.titleSource;
+			this.filesystemScope = parseFilesystemScope(discovery.header.filesystemScope);
 			this.#titleHistoryPolicyTrusted = false;
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
@@ -10693,7 +10834,7 @@ export class SessionManager {
 					if (lineStart === 0) {
 						if (
 							record.type !== "session" ||
-							record.version !== CURRENT_SESSION_VERSION ||
+							!isCurrentSessionHeaderVersion(record) ||
 							typeof record.timestamp !== "string" ||
 							typeof record.cwd !== "string"
 						)
@@ -11379,6 +11520,7 @@ export class SessionManager {
 		this.#bindSessionId(sessionId);
 		this.#sessionName = header?.title;
 		this.#titleSource = header?.titleSource;
+		this.filesystemScope = parseFilesystemScope(header?.filesystemScope);
 		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
@@ -11457,6 +11599,7 @@ export class SessionManager {
 		this.#bindSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
+		this.filesystemScope = parseFilesystemScope(header.filesystemScope);
 		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
@@ -11494,14 +11637,53 @@ export class SessionManager {
 		);
 	}
 
+	/**
+	 * Adversarial SDK callers can retain a confined manager and point it directly at an
+	 * existing transcript. A switch must never cross the confined/unconfined boundary:
+	 * adopting the target header's scope would silently remove or add the Bash sandbox,
+	 * and adopting a confined header from another root would collect this root's work in
+	 * that root's transcript without moving the live root.
+	 */
+	#assertSwitchHeaderMatches(target: { confined: boolean; cwd: string | undefined }): void {
+		const currentConfined = this.isFilesystemConfined();
+		if (target.confined !== currentConfined) {
+			throw new Error(
+				`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${target.confined ? "confined" : "unconfined"}`,
+			);
+		}
+		if (!currentConfined) return;
+		const root = this.getCwd();
+		if (target.cwd === undefined || resolveEquivalentPath(target.cwd) !== resolveEquivalentPath(root)) {
+			throw new Error(
+				`Cannot switch a session confined to ${printableRecordedPath(root)} to one confined to ${target.cwd === undefined ? "an unknown root" : printableRecordedPath(target.cwd)}.`,
+			);
+		}
+	}
+
+	#assertSwitchScopeMatches(sessionFile: string): void {
+		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		if (!this.#storage.existsSync(resolvedSessionFile)) return;
+		const header = inspectTranscriptHeaderBounded(
+			resolvedSessionFile,
+			this.#storage,
+			BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+			{ growing: true },
+		);
+		// Malformed, missing, or oversized targets fail in the existing admission path
+		// with their established error; only a readable header can establish a scope.
+		if (!header.ok) return;
+		this.#assertSwitchHeaderMatches({ confined: header.inspection.confined, cwd: header.inspection.cwd });
+	}
+
 	async #setSessionFileAdmitted(
 		sessionFile: string,
 		options?: { deferEphemeralArtifactRetirement?: boolean; expectedTranscript?: ResumeSessionIdentity },
 	): Promise<void> {
+		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		this.#assertSwitchScopeMatches(resolvedSessionFile);
 		using _rotation = this.#ownershipClaims.transition();
 		this.#assertArtifactOpen();
 		this.#assertRecoveryHydrationWritable();
-		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
 		const lifecycle = this.#syncArtifactLifecycle();
 		const predecessorId = this.#sessionId;
 		const predecessorFile = this.#sessionFile;
@@ -11581,6 +11763,17 @@ export class SessionManager {
 							throw new Error("Prepared session changed before adoption commit.");
 						if (expectedTranscript)
 							this.#assertRecoveryTranscript(resolvedSessionFile, expectedTranscript, managedTransition?.store);
+						const targetHeader = inspectTranscriptHeaderBounded(
+							resolvedSessionFile,
+							this.#storage,
+							BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+							{ growing: true },
+						);
+						if (!targetHeader.ok) throw new Error(`Could not switch session: ${targetHeader.error.reason}`);
+						this.#assertSwitchHeaderMatches({
+							confined: targetHeader.inspection.confined,
+							cwd: targetHeader.inspection.cwd,
+						});
 						managedTransition?.adopt();
 						await this.#initSessionFile(
 							resolvedSessionFile,
@@ -11684,6 +11877,10 @@ export class SessionManager {
 			if (expectedTranscript && candidateIdentity?.sha256 !== expectedTranscript.sha256)
 				throw new Error("Could not switch session: the expected existing transcript is missing or has changed.");
 			if (entries.length > 0) {
+				this.#assertSwitchHeaderMatches({
+					confined: isConfinedScope(header),
+					cwd: typeof header?.cwd === "string" ? header.cwd : undefined,
+				});
 				const sessionId = header?.id ?? createSessionId();
 				// The switch target, claimed inside this rotation before its migration or sanitize persist.
 				if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
@@ -11734,6 +11931,10 @@ export class SessionManager {
 						)
 							throw new Error("Prepared session changed before adoption commit.");
 					}
+					this.#assertSwitchHeaderMatches({
+						confined: isConfinedScope(header),
+						cwd: typeof header?.cwd === "string" ? header.cwd : undefined,
+					});
 					writeTerminalBreadcrumb(this.cwd, resolvedSessionFile);
 				} catch (error) {
 					prepared.dispose();
@@ -11745,6 +11946,7 @@ export class SessionManager {
 				this.#bindSessionId(sessionId);
 				this.#sessionName = header?.title;
 				this.#titleSource = header?.titleSource;
+				this.filesystemScope = parseFilesystemScope(header?.filesystemScope);
 				this.#titleHistoryPolicyTrusted = false;
 				this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 				this.#managedPersistExpectedIdentity = expectedIdentity;
@@ -11888,11 +12090,12 @@ export class SessionManager {
 			: undefined;
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: sessionId,
 			timestamp,
 			cwd: this.cwd,
+			...(this.filesystemScope ? { filesystemScope: this.filesystemScope } : {}),
 			parentSession: options?.parentSession,
 		};
 		const stage: PreparedNewSessionState = {
@@ -12101,13 +12304,14 @@ export class SessionManager {
 		const sessionFile = path.join(this.getSessionDir(), `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: sessionId,
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			timestamp,
 			cwd: this.cwd,
+			...(this.filesystemScope ? { filesystemScope: this.filesystemScope } : {}),
 			parentSession: sourceId,
 		};
 		const sourceEntries = materializeResidentEntriesForReadSync(this.#fileEntries, this.#residentBlobStores()).filter(
@@ -12174,11 +12378,12 @@ export class SessionManager {
 			: undefined;
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: sessionId,
 			timestamp,
 			cwd: this.cwd,
+			...(this.filesystemScope ? { filesystemScope: this.filesystemScope } : {}),
 			parentSession: this.persist ? this.#sessionFile : undefined,
 		};
 		const pathWithoutLabels = branchPath.filter(entry => entry.type !== "label");
@@ -12560,13 +12765,14 @@ export class SessionManager {
 		const oldHeader = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		const newHeader: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: newSessionId,
 			title: oldHeader?.title ?? this.#sessionName,
 			titleSource: oldHeader?.titleSource ?? this.#titleSource,
 			timestamp,
 			cwd: this.cwd,
+			...(this.filesystemScope ? { filesystemScope: this.filesystemScope } : {}),
 			parentSession: oldSessionId,
 		};
 		const entries: FileEntry[] = [
@@ -13419,6 +13625,7 @@ export class SessionManager {
 	 */
 	moveTo(newCwd: string, options?: SessionCwdMoveOptions): Promise<void> {
 		if (this.#readOnlySnapshot) return Promise.reject(new Error("read_only_snapshot"));
+		if (this.isFilesystemConfined()) return Promise.reject(new Error(CONFINED_SESSION_MOVE_ERROR));
 		const owner = this.#cwdTransitionOwner;
 		const work = this.#moveTo(newCwd, options);
 		if (owner !== undefined && cwdTransitionAls.getStore() === owner) {
@@ -17633,7 +17840,7 @@ export class SessionManager {
 				: this.#storage.readTextSync(this.#sessionFile);
 		const entries = parseSessionEntries(transcriptText);
 		const header = entries[0];
-		if (header?.type !== "session" || header.version !== CURRENT_SESSION_VERSION) {
+		if (header?.type !== "session" || !isCurrentSessionHeaderVersion(header)) {
 			throw new Error("cold_transcript_header_invalid");
 		}
 		if (!hasStrictSessionSchema(entries)) throw new Error("cold_transcript_schema_invalid");
@@ -18372,6 +18579,7 @@ export class SessionManager {
 	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
 		// Preparation can yield while strict disposal gives up publication and releases ownership.
 		if (this.#terminalRewriteError) throw this.#terminalRewriteError;
+		this.#assertPersistedHeaderScope(entries);
 		// A full rewrite must see the complete transcript; rehydrate retired cold
 		// entries into the hot view before materializing the persisted bytes.
 		this.#ensureFullHotView();
@@ -19786,6 +19994,84 @@ export class SessionManager {
 
 	getCwd(): string {
 		return this.cwd;
+	}
+	isFilesystemConfined(): boolean {
+		return this.filesystemScope !== undefined;
+	}
+
+	/**
+	 * A fork keeps its source's confinement. Call before building the fork's
+	 * fresh header, which copies this manager's scope; callers never re-read
+	 * the transcript just to learn its scope.
+	 */
+	#inheritForkScope(sourceHeader: SessionHeader | undefined): void {
+		if (!sourceHeader || !isConfinedScope(sourceHeader)) return;
+		assertConfinementSupported();
+		const rootRefusal = confinedForkRootRefusal(sourceHeader, this.cwd);
+		if (rootRefusal) throw new Error(rootRefusal);
+		const refusal = this.#confinedStoragePlacementRefusal();
+		if (refusal) throw new Error(refusal);
+		this.#setFilesystemScope("cwd");
+	}
+
+	/**
+	 * Apply the scope to the manager and its pending header, if a fresh header is
+	 * already staged. Persisted transcripts are loaded with their header's scope.
+	 */
+	#setFilesystemScope(scope: FilesystemScope): void {
+		this.filesystemScope = scope;
+		const update = (header: SessionHeader): void => {
+			header.version = sessionVersionForScope(scope);
+			header.filesystemScope = scope;
+		};
+		const header = this.#fileEntries.find(entry => entry.type === "session");
+		if (header) update(header as SessionHeader);
+		for (const stage of this.#preparedNewSessions) update(stage.header);
+	}
+
+	#assertPersistedHeaderScope(entries: readonly FileEntry[]): void {
+		const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		if (!header) return;
+		const expectedVersion = sessionVersionForScope(this.filesystemScope);
+		if (header.version !== expectedVersion || parseFilesystemScope(header.filesystemScope) !== this.filesystemScope) {
+			throw new Error("Session header filesystem scope does not match the manager scope.");
+		}
+	}
+
+	#confinedStoragePlacementRefusal(): string | undefined {
+		if (!this.persist) return undefined;
+		return confinedStoragePlacementRefusal(this.cwd, {
+			sessionDir: this.getSessionDir() || undefined,
+			sessionFile: this.getSessionFile(),
+		});
+	}
+
+	#assertConfinedStoragePlacement(): void {
+		const rootRefusal = confinedRootRefusal(this.cwd);
+		if (rootRefusal) throw new Error(rootRefusal);
+		const refusal = this.#confinedStoragePlacementRefusal();
+		if (refusal) throw new Error(refusal);
+	}
+
+	/**
+	 * Bind this manager to an AgentSession. Tools and caches are prepared from the
+	 * scope present at binding, so the scope may not change afterwards.
+	 */
+	bindAgentSession(): void {
+		this.#agentSessionBound = true;
+	}
+
+	/** Mark a new session as cwd-confined before its header is written. */
+	confineToCwd(): void {
+		assertConfinementSupported();
+		if (this.#agentSessionBound) {
+			throw new Error("Cannot change filesystem scope after an AgentSession has bound this session.");
+		}
+		if (this.#sessionFile && this.#flushed) {
+			throw new Error("Cannot confine a session after its transcript has been published.");
+		}
+		this.#assertConfinedStoragePlacement();
+		this.#setFilesystemScope("cwd");
 	}
 
 	/** Whether persisted summaries stay in this manager's current secret-policy scope. */
@@ -21358,7 +21644,7 @@ export class SessionManager {
 					if (
 						this.#needsFullRewriteOnNextPersist ||
 						!this.#flushed ||
-						(header?.version ?? 1) < CURRENT_SESSION_VERSION
+						(header?.version ?? 1) < sessionVersionForScope(header?.filesystemScope)
 					) {
 						// A full rewrite records the whole header as committed (#writeEntriesAtomicallySync).
 						await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart });
@@ -24288,11 +24574,12 @@ export class SessionManager {
 
 		const header: SessionHeader = {
 			type: "session",
-			version: CURRENT_SESSION_VERSION,
+			version: sessionVersionForScope(this.filesystemScope),
 			starredPatchVersion: 1,
 			id: newSessionId,
 			timestamp,
 			cwd: this.cwd,
+			...(this.filesystemScope ? { filesystemScope: this.filesystemScope } : {}),
 			parentSession: this.persist ? previousSessionFile : undefined,
 		};
 
@@ -24478,8 +24765,14 @@ export class SessionManager {
 		destinationInput?: SessionDestinationInput,
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
+		confined = false,
 	): SessionManager {
 		const destination = destinationFor(cwd, destinationInput, storage);
+		if (confined) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: destination.directory });
+			if (refusal) throw new Error(refusal);
+		}
 		const manager = new SessionManager(
 			cwd,
 			destination.directory,
@@ -24487,6 +24780,8 @@ export class SessionManager {
 			resolveSessionOwnership(ownership),
 			storage,
 			destination,
+			false,
+			confined ? "cwd" : undefined,
 		);
 		manager.#initNewSession();
 		// Sync factory: the fresh id is claimed in the background; nothing is written before a turn.
@@ -24700,7 +24995,7 @@ export class SessionManager {
 					if (ordinal++ === 0) {
 						if (
 							record.type !== "session" ||
-							record.version !== CURRENT_SESSION_VERSION ||
+							!isCurrentSessionHeaderVersion(record) ||
 							(expectedIdentity !== undefined && record.id !== expectedIdentity.sessionId)
 						)
 							preflightRejected = true;
@@ -24772,6 +25067,7 @@ export class SessionManager {
 				: undefined);
 		if (!identity) return false;
 		applyHeaderPatch(sourceHeader, headerPatch);
+		this.#inheritForkScope(sourceHeader);
 		const fresh = this.#freshSessionState({ parentSession: sourceHeader.id });
 		fresh.header.title = sourceHeader.title;
 		fresh.header.titleSource = sourceHeader.titleSource;
@@ -24931,7 +25227,7 @@ export class SessionManager {
 				if (ordinal++ === 0) {
 					if (
 						record.type !== "session" ||
-						record.version !== CURRENT_SESSION_VERSION ||
+						!isCurrentSessionHeaderVersion(record) ||
 						record.id !== snapshot.identity.sessionId
 					)
 						rejected = true;
@@ -24975,6 +25271,9 @@ export class SessionManager {
 		}
 		if (rejected || !sourceHeader || !sawCompaction) return undefined;
 		applyHeaderPatch(sourceHeader, headerPatch);
+		const rootRefusal = confinedForkRootRefusal(sourceHeader, this.cwd);
+		if (rootRefusal) return { kind: "error", reason: "malformed", message: rootRefusal };
+		this.#inheritForkScope(sourceHeader);
 		const fresh = this.#freshSessionState({ parentSession: sourceHeader.id });
 		fresh.header.title = sourceHeader.title;
 		fresh.header.titleSource = sourceHeader.titleSource;
@@ -25070,12 +25369,32 @@ export class SessionManager {
 			 * breadcrumb once it lands, so an abandoned fork never becomes `--continue`'s target.
 			 */
 			readonly writeBreadcrumb?: boolean;
+			/** Record a `--confine` scope on the fork's header. */
+			readonly confined?: boolean;
 		} = {},
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination = destinationFor(cwd, destinationInput, storage);
 		const dir = destination.directory;
-		const manager = new SessionManager(cwd, dir, true, owner, storage, destination);
+		if (options.confined) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(cwd, { sessionDir: dir });
+			if (refusal) throw new Error(refusal);
+			const [listed] = await readSessionMetadata([sourcePath], storage).catch(() => []);
+			if (!listed || !sessionMatchesConfinement(listed, true) || !recordsConfinedRoot(listed, cwd)) {
+				throw new Error(confinedForkRootError(cwd));
+			}
+		}
+		const manager = new SessionManager(
+			cwd,
+			dir,
+			true,
+			owner,
+			storage,
+			destination,
+			false,
+			options.confined ? "cwd" : undefined,
+		);
 		manager.#sessionMemoryMode = sessionMemoryMode;
 		manager.#deferForkBreadcrumb = options.writeBreadcrumb === false;
 		let managedSourcePath = sourcePath;
@@ -25172,6 +25491,7 @@ export class SessionManager {
 		await resolveBlobRefsInEntries(forkEntries, manager.#blobStore);
 		const sourceHeader = forkEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		const historyEntries = forkEntries.filter(entry => entry.type !== "session") as SessionEntry[];
+		manager.#inheritForkScope(sourceHeader);
 		const fresh = manager.#freshSessionState({ parentSession: sourceHeader?.id });
 		fresh.header.title = sourceHeader?.title;
 		fresh.header.titleSource = sourceHeader?.titleSource;
@@ -25210,11 +25530,18 @@ export class SessionManager {
 	 * @param path Path to session file
 	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
 	 */
-	/** Open an unpublished candidate transcript below the reserved staging directory. */
+	/**
+	 * Open an unpublished candidate transcript below the reserved staging directory.
+	 * `filesystemScope` is set before the staged header is written; confinement
+	 * cannot be added once the candidate transcript exists. `cwd` is the candidate's
+	 * session root, which a confined candidate is confined to.
+	 */
 	static async openStaged(
 		finalSessionFile: string,
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
+		filesystemScope?: FilesystemScope,
+		cwd: string = getProjectDir(),
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
@@ -25229,13 +25556,15 @@ export class SessionManager {
 			throw new Error("Staged session path collides with final transcript");
 
 		const manager = new SessionManager(
-			getProjectDir(),
+			cwd,
 			stagingDir,
 			true,
 			// Subagent children claim nothing yet (single-owner design §13 L2: per-child claims deferred).
 			"exempt",
 			storage,
 			finalDestination,
+			false,
+			filesystemScope,
 		);
 		manager.#stagedPublication = {
 			finalSessionFile: finalPath,
@@ -25271,6 +25600,8 @@ export class SessionManager {
 		store: ManagedSessionDescendantStore,
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
+		filesystemScope?: FilesystemScope,
+		cwd: string = getProjectDir(),
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
@@ -25288,13 +25619,15 @@ export class SessionManager {
 			throw new Error("Staged session path collides with final transcript");
 		const stagedDestination = SessionManager.nestedManagedDestination(stagingStore, stagedDir);
 		const manager = new SessionManager(
-			getProjectDir(),
+			cwd,
 			stagedDir,
 			true,
 			// Subagent children claim nothing yet (single-owner design §13 L2: per-child claims deferred).
 			"exempt",
 			storage,
 			stagedDestination,
+			false,
+			filesystemScope,
 		);
 		manager.#stagedPublication = {
 			finalSessionFile: finalPath,
@@ -25332,8 +25665,18 @@ export class SessionManager {
 		store: ManagedSessionDescendantStore,
 		storage: SessionStorage = new FileSessionStorage(),
 		attemptId: string = crypto.randomUUID(),
+		filesystemScope?: FilesystemScope,
+		cwd: string = getProjectDir(),
 	): Promise<SessionManager> {
-		return SessionManager.stagedNestedManaged(finalSessionFile, destination, store, storage, attemptId);
+		return SessionManager.stagedNestedManaged(
+			finalSessionFile,
+			destination,
+			store,
+			storage,
+			attemptId,
+			filesystemScope,
+			cwd,
+		);
 	}
 
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
@@ -25623,22 +25966,50 @@ export class SessionManager {
 		migrationPolicy: SessionDirectoryMigrationPolicy = "copy-retain",
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
+		confinement: SessionOpenConfinement = "none",
+		missingCwd?: string,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
+		// A confined open of an existing unconfined transcript is refused from its header
+		// line alone, before admission, migration, hydration, or a breadcrumb write can
+		// touch it.
+		if (confinement !== "none") {
+			assertConfinementSupported();
+			const header = inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
+				growing: true,
+			});
+			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+			if (!header.ok) {
+				if (header.error.reason !== "missing")
+					throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
+				if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
+			}
+		}
 		const admission = await SessionManager.#admitExistingTranscript(owner, filePath, storage);
+		let manager: SessionManager;
 		try {
-			return await SessionManager.#openAdmitted(
+			manager = await SessionManager.#openAdmitted(
 				filePath,
 				destinationInput,
 				storage,
 				migrationPolicy,
 				sessionMemoryMode,
 				owner,
+				confinement,
+				missingCwd,
 			);
 		} finally {
 			// The manager took its own share of the claim; this one only covered the open.
 			admission?.release();
 		}
+		// Backstop for a transcript changed after the bounded header inspection. The
+		// pathname may now name an unrelated replacement transcript: close only, never
+		// unlink, because this open cannot prove it created that file.
+		if (confinement !== "none" && !manager.isFilesystemConfined()) {
+			await manager.close();
+			throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+		}
+		return manager;
 	}
 
 	/**
@@ -25680,12 +26051,15 @@ export class SessionManager {
 	 * admission: the rotation's own claim of the target releases it when it lands, so the switched-to
 	 * session never has it as a second holder; the caller still releases it on every path (a no-op
 	 * by then), which covers a switch that ends before it claims. `undefined`, with nothing awaited,
-	 * outside enforce, so other modes keep their ordering.
+	 * outside enforce, so other modes keep their ordering. In every mode a target of the other
+	 * scope, or confined to another root, is refused first (synchronously), before any claim or
+	 * a held-session Fork could copy it.
 	 */
 	switchTargetAdmission(
 		sessionFile: string,
 		expectedSessionId?: string,
 	): Promise<SessionOwnerClaim | undefined> | undefined {
+		this.#assertSwitchScopeMatches(sessionFile);
 		const owner = this.#ownershipClaims.ownership;
 		if (owner === "exempt" || owner.mode !== "enforce") return undefined;
 		return SessionManager.#admitExistingTranscript(owner, sessionFile, this.#storage, expectedSessionId);
@@ -25738,6 +26112,8 @@ export class SessionManager {
 		migrationPolicy: SessionDirectoryMigrationPolicy,
 		sessionMemoryMode: SessionMemoryMode,
 		owner: ResolvedSessionOwnership,
+		confinement: SessionOpenConfinement,
+		missingCwd?: string,
 	): Promise<SessionManager> {
 		const destination =
 			destinationInput === undefined
@@ -25757,6 +26133,8 @@ export class SessionManager {
 				migrationPolicy,
 				sessionMemoryMode,
 				owner,
+				confinement,
+				missingCwd,
 			);
 
 		const store = managedStoreFromContext(destination.securityContext, destination.directory);
@@ -25781,6 +26159,8 @@ export class SessionManager {
 					migrationPolicy,
 					sessionMemoryMode,
 					owner,
+					confinement,
+					missingCwd,
 				);
 			}
 			let sessionId: string;
@@ -25831,6 +26211,8 @@ export class SessionManager {
 					migrationPolicy,
 					sessionMemoryMode,
 					owner,
+					confinement,
+					missingCwd,
 				);
 				constructed = manager;
 				scope.assertOwned();
@@ -25860,8 +26242,11 @@ export class SessionManager {
 		migrationPolicy: SessionDirectoryMigrationPolicy,
 		sessionMemoryMode: SessionMemoryMode,
 		owner: ResolvedSessionOwnership,
+		confinement: SessionOpenConfinement,
+		missingCwd?: string,
 	): Promise<SessionManager> {
 		if (isStagedSessionPath(filePath)) throw new Error("Staged session paths are not resumable");
+		const missingScope = confinement === "create" ? "cwd" : undefined;
 		const destination =
 			destinationInput === undefined
 				? explicitDestination(path.dirname(filePath))
@@ -25872,6 +26257,7 @@ export class SessionManager {
 		// owner-only and reparse guards accept.
 		if (storage instanceof FileSessionStorage) filePath = canonicalizeTrustedPath(filePath);
 		if (destination.kind === "explicit" || !(storage instanceof FileSessionStorage)) {
+			await SessionManagerTestHooks.beforeExplicitSourceInspection?.(filePath, storage);
 			let sourceSize: number | undefined;
 			try {
 				sourceSize = storage.statSync(filePath).size;
@@ -25893,8 +26279,18 @@ export class SessionManager {
 			if (!boundedAdmission) {
 				const inspected = inspectResumeSessionFile(filePath, storage);
 				if ("kind" in inspected) {
-					if (inspected.reason === "missing")
-						return await SessionManager.#openMissing(filePath, destination, owner, storage, sessionMemoryMode);
+					if (inspected.reason === "missing") {
+						if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
+						return await SessionManager.#openMissing(
+							filePath,
+							destination,
+							owner,
+							storage,
+							sessionMemoryMode,
+							missingScope,
+							missingCwd,
+						);
+					}
 					if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 					throw new Error(`Could not open session: ${inspected.reason}`);
 				}
@@ -25906,6 +26302,8 @@ export class SessionManager {
 					owner,
 					storage,
 					destination,
+					false,
+					parseFilesystemScope(header.filesystemScope),
 				);
 				manager.#sessionMemoryMode = sessionMemoryMode;
 				if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(header.id);
@@ -25929,8 +26327,18 @@ export class SessionManager {
 				? { ok: true as const, inspection: { cwd: (strictSmallInspection.entries[0] as SessionHeader).cwd } }
 				: inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES);
 			if (!inspected.ok) {
-				if (inspected.error.reason === "missing")
-					return await SessionManager.#openMissing(filePath, destination, owner, storage, sessionMemoryMode);
+				if (inspected.error.reason === "missing") {
+					if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
+					return await SessionManager.#openMissing(
+						filePath,
+						destination,
+						owner,
+						storage,
+						sessionMemoryMode,
+						missingScope,
+						missingCwd,
+					);
+				}
 				if (inspected.error.reason === "oversized")
 					throw new SessionTranscriptOversizedError(inspected.error.size ?? 0);
 				throw new Error(`Could not open session: ${inspected.error.reason}`);
@@ -26002,19 +26410,26 @@ export class SessionManager {
 				throw error;
 			}
 			if (managedInspectionStore) {
+				if (confinement === "resume") {
+					managedInspectionStore.close();
+					throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
+				}
 				managedInspectionStore.assertBound();
 				await SessionManagerTestHooks.beforeManagedMissingInit?.(filePath, managedInspectionStorage);
 				managedInspectionStore.assertBound();
+				// The header is published below, so it carries the confined scope and cwd from the start.
 				const manager = new SessionManager(
-					getProjectDir(),
+					missingCwd ?? getProjectDir(),
 					destination.directory,
 					true,
 					owner,
 					storage,
 					destination,
 					true,
+					missingScope,
 				);
 				manager.#sessionMemoryMode = sessionMemoryMode;
+				let publishedTranscript: ManagedFileSnapshot | null | undefined;
 				try {
 					await SessionManagerTestHooks.beforeManagedMissingPublish?.(filePath, managedInspectionStorage);
 					managedInspectionStore.assertBound();
@@ -26029,7 +26444,7 @@ export class SessionManager {
 					managedInspectionStore.assertBound();
 					manager.#ownershipClaims.checkWrite("open create");
 					managedInspectionStore.publishNoReplaceSync(path.basename(filePath), Buffer.from(content, "utf8"));
-					const publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
+					publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
 					if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
 						throw new Error("Could not open session: unstable");
 					if (manager.#effectiveSessionMemoryMode() !== "off") {
@@ -26046,6 +26461,17 @@ export class SessionManager {
 					writeTerminalBreadcrumb(manager.cwd, filePath);
 					return manager;
 				} catch (createError) {
+					if (publishedTranscript) {
+						try {
+							const current = managedInspectionStore.readExpected(path.basename(filePath));
+							if (current && managedFileSnapshotEquals(current, publishedTranscript)) {
+								managedInspectionStore.removeExpected(path.basename(filePath), publishedTranscript);
+							}
+						} catch (cleanupError) {
+							await manager.#discardRejectedOpenState().catch(() => {});
+							throw new AggregateError([createError, cleanupError], "Rejected managed open cleanup failed");
+						}
+					}
 					await manager.#discardRejectedOpenState();
 					throw createError;
 				} finally {
@@ -26157,8 +26583,18 @@ export class SessionManager {
 		managedInspectionStore = undefined;
 		const inspected = inspectResumeSessionFile(filePath, storage);
 		if ("kind" in inspected) {
-			if (inspected.reason === "missing")
-				return await SessionManager.#openMissing(filePath, destination, owner, storage, sessionMemoryMode);
+			if (inspected.reason === "missing") {
+				if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
+				return await SessionManager.#openMissing(
+					filePath,
+					destination,
+					owner,
+					storage,
+					sessionMemoryMode,
+					missingScope,
+					missingCwd,
+				);
+			}
 			if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 			if (inspected.reason === "context_too_large") throw new SessionContextTooLargeError(inspected.size ?? 0);
 			throw new Error(`Could not open session: ${inspected.reason}`);
@@ -26191,10 +26627,30 @@ export class SessionManager {
 		owner: ResolvedSessionOwnership,
 		storage: SessionStorage,
 		sessionMemoryMode: SessionMemoryMode,
+		filesystemScope?: FilesystemScope,
+		cwdOverride?: string,
 	): Promise<SessionManager> {
 		const directory = destination.directory;
+		const managerCwd = cwdOverride ?? getProjectDir();
+		if (filesystemScope) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(managerCwd, {
+				sessionDir: directory,
+				sessionFile: filePath,
+			});
+			if (refusal) throw new Error(refusal);
+		}
 		const createdHere = storage instanceof FileSessionStorage && !fs.existsSync(directory);
-		const manager = new SessionManager(getProjectDir(), directory, true, owner, storage, destination);
+		const manager = new SessionManager(
+			managerCwd,
+			directory,
+			true,
+			owner,
+			storage,
+			destination,
+			false,
+			filesystemScope,
+		);
 		manager.#sessionMemoryMode = sessionMemoryMode;
 		const created = createdHere ? await fs.promises.lstat(directory, { bigint: true }) : undefined;
 		try {
@@ -26239,6 +26695,7 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		cwdOverride?: string,
 		sessionMemoryMode: SessionMemoryMode = "shadow",
+		filesystemScope?: FilesystemScope,
 	): Promise<SessionManager> {
 		// A subagent child claims nothing yet (single-owner design §13 L2: per-child claims deferred).
 		const owner: ResolvedSessionOwnership = "exempt";
@@ -26268,6 +26725,8 @@ export class SessionManager {
 				owner,
 				storage,
 				destination,
+				false,
+				filesystemScope,
 			);
 			boundedManager.#sessionMemoryMode = sessionMemoryMode;
 			try {
@@ -26279,6 +26738,9 @@ export class SessionManager {
 						| undefined;
 					if (!header) throw new Error("source_changed");
 					const sessionCwd = cwdOverride ? path.resolve(cwdOverride) : header.cwd || getProjectDir();
+					if (filesystemScope && !boundedManager.isFilesystemConfined()) {
+						boundedManager.confineToCwd();
+					}
 					if (cwdOverride && resolveEquivalentPath(header.cwd) !== resolveEquivalentPath(sessionCwd))
 						throw new Error("nested_managed_bounded_rewrite_required");
 					boundedManager.cwd = sessionCwd;
@@ -26339,7 +26801,16 @@ export class SessionManager {
 			header && cwdOverride && resolveEquivalentPath(header.cwd) !== resolveEquivalentPath(sessionCwd),
 		);
 		if (header && cwdChanged) header.cwd = sessionCwd;
-		const manager = new SessionManager(sessionCwd, destination.directory, true, owner, storage, destination);
+		const manager = new SessionManager(
+			sessionCwd,
+			destination.directory,
+			true,
+			owner,
+			storage,
+			destination,
+			false,
+			filesystemScope,
+		);
 		manager.#sessionMemoryMode = sessionMemoryMode;
 		try {
 			let transcriptChanged = false;
@@ -26367,6 +26838,7 @@ export class SessionManager {
 				if (await manager.#sanitizeLoadedOpenAIResponsesReplayMetadataAndPersist()) transcriptChanged = true;
 			} else {
 				const fresh = manager.#freshSessionState(undefined, resolved);
+				if (filesystemScope) manager.confineToCwd();
 				const transition = manager.#prepareFreshSessionTransition(fresh, "memory-fallback");
 				manager.#applyFreshSessionMetadata(fresh);
 				manager.#commitResidentTextStoreTransition(transition);
@@ -26570,11 +27042,61 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether the transcript at `filePath` is confined, judged from the bounded header prefix
+	 * the session listing reads: no capture, claim, or full read. A fast refusal ahead of work
+	 * a confined target must not reach; the manager opened afterwards stays authoritative.
+	 */
+	static async isConfinedTranscriptHeader(filePath: string): Promise<boolean> {
+		const [listed] = await readSessionMetadata([filePath]).catch(() => []);
+		return listed !== undefined && sessionMatchesConfinement(listed, true);
+	}
+
+	/**
+	 * Read the filesystem scope and cwd recorded in an existing transcript header without
+	 * opening it for writing or creating it. Only the first line is decoded.
+	 * Returns `undefined` when the transcript cannot be captured (missing,
+	 * oversized, or malformed).
+	 */
+	static inspectTranscriptScope(
+		filePath: string,
+		storage: SessionStorage = new FileSessionStorage(),
+	): { confined: boolean; cwd: string | undefined } | undefined {
+		const captured = SessionManager.captureTranscriptStrict(filePath, storage);
+		if (captured.kind !== "captured") return undefined;
+		try {
+			return SessionManager.inspectCapturedTranscriptScope(captured.snapshot);
+		} finally {
+			captured.snapshot.close();
+		}
+	}
+
+	/**
+	 * Read the filesystem scope and cwd recorded in a captured transcript's header, decoding
+	 * only its first line. Returns `undefined` when the header is malformed.
+	 */
+	static inspectCapturedTranscriptScope(
+		snapshot: TranscriptSnapshotHandle,
+	): { confined: boolean; cwd: string | undefined } | undefined {
+		try {
+			let header: unknown;
+			snapshot.forEachLine(line => {
+				header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line));
+				return false;
+			});
+			if (!isRecord(header) || header.type !== "session") return undefined;
+			return { confined: isConfinedScope(header), cwd: typeof header.cwd === "string" ? header.cwd : undefined };
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
 	 * Fork strictly from captured source bytes. The source pathname is used only to
 	 * revalidate captured authority before destination initialization and transcript
 	 * persistence; destination history always comes from the captured bytes.
 	 * sourceEntryId selects an inclusive root-to-entry path; null selects no history.
 	 * Undefined preserves the complete transcript, including inactive branches.
+	 * The fork inherits the source header's filesystem scope.
 	 */
 	static async forkFromCaptured(
 		snapshot: CapturedSessionTranscriptSnapshot,
@@ -26724,6 +27246,9 @@ export class SessionManager {
 			return { kind: "error", reason: "malformed" };
 		}
 
+		const rootRefusal = confinedForkRootRefusal(forkEntries[0] as SessionHeader | undefined, cwd);
+		if (rootRefusal) return { kind: "error", reason: "malformed", message: rootRefusal };
+
 		const revalidated = snapshot.revalidate();
 		if (revalidated.kind !== "valid") return revalidated;
 
@@ -26747,6 +27272,7 @@ export class SessionManager {
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			await resolveBlobRefsInEntries(forkEntries, manager.#blobStore);
 			const sourceHeader = forkEntries[0] as SessionHeader | undefined;
+			manager.#inheritForkScope(sourceHeader);
 			const fresh = manager.#freshSessionState({ parentSession: sourceHeader?.id });
 			fresh.header.title = sourceHeader?.title;
 			fresh.header.titleSource = sourceHeader?.titleSource;
@@ -27571,6 +28097,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
 		explicitProfileAgentDir?: string,
+		confined = false,
 		legacyCwds: readonly string[] = [],
 		resolveLegacyScopePolicy?: ResolveContinueRecentScopePolicy,
 	): Promise<SessionManager> {
@@ -27620,7 +28147,10 @@ export class SessionManager {
 		// Per candidate, in today's order (design §1 row 4): enforce refuses a held candidate inside its
 		// open, before any write. A held candidate that would have been chosen ends the search with that
 		// refusal, for the caller to start fresh or refuse; one that is not continuable is skipped.
+		// A confined launch continues only a session of its own root, never one of a legacy
+		// auto-chdir workspace, and opens it with the launch's own policy.
 		const isLegacyCwd = (candidateCwd: string | undefined): candidateCwd is string =>
+			!confined &&
 			candidateCwd !== undefined &&
 			legacyCwds.some(legacy => normalizePathForComparison(legacy) === normalizePathForComparison(candidateCwd));
 		const destinationForManagedCandidate = (candidateCwd: string | undefined): SessionDestination => {
@@ -27637,6 +28167,13 @@ export class SessionManager {
 			selectedPath: string,
 			candidateCwd?: string,
 		): Promise<SessionManager | undefined> => {
+			// Skip an opposite-scope transcript from its bounded header prefix before any
+			// claim or full inspection. Opening it first can throw on size, context limits, or
+			// another holder, which would stop the scan before an older matching-scope
+			// transcript is reached. The post-open checks in openCandidate stay authoritative.
+			const [listed] = await readSessionMetadata([selectedPath], storage).catch(() => []);
+			if (listed && !sessionMatchesConfinement(listed, confined)) return undefined;
+			if (listed && confined && !recordsConfinedRoot(listed, cwd)) return undefined;
 			const targetDestination = destinationForManagedCandidate(candidateCwd);
 			const scopePolicy = await scopePolicyForCandidate(candidateCwd);
 			try {
@@ -27650,6 +28187,9 @@ export class SessionManager {
 				throw error;
 			}
 		};
+		const managerMatchesLaunch = (manager: SessionManager): boolean =>
+			manager.isFilesystemConfined() === confined &&
+			(!confined || resolveEquivalentPath(manager.getCwd()) === resolveEquivalentPath(cwd));
 		const openCandidate = async (
 			selectedPath: string,
 			targetDestination: SessionDestination = destination,
@@ -27681,14 +28221,22 @@ export class SessionManager {
 				);
 			}
 			if (boundedCandidate(selectedSize, candidateSessionMemoryMode)) {
-				const manager = await SessionManager.open(
-					openPath,
-					targetDestination,
-					storage,
-					candidateMigrationPolicy,
-					candidateSessionMemoryMode,
-					owner,
-				);
+				let manager: SessionManager;
+				try {
+					manager = await SessionManager.open(
+						openPath,
+						targetDestination,
+						storage,
+						candidateMigrationPolicy,
+						candidateSessionMemoryMode,
+						owner,
+						confined ? "resume" : "none",
+					);
+				} catch (error) {
+					if (confined && error instanceof Error && error.message === CONFINED_MISSING_TRANSCRIPT_ERROR)
+						return undefined;
+					throw error;
+				}
 				if (restartSeedAgentDir !== undefined) manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
 				if (
 					canContinuePersistedHistory(manager.buildSessionContext().messages, message =>
@@ -27697,7 +28245,8 @@ export class SessionManager {
 							restartSeedAgentDir ?? getAgentDir(),
 							manager.getSessionId(),
 						),
-					)
+					) &&
+					managerMatchesLaunch(manager)
 				)
 					return manager;
 				await manager.close();
@@ -27722,6 +28271,10 @@ export class SessionManager {
 				if (typed) throw typed;
 				return undefined;
 			}
+			if (!managerMatchesLaunch(opened.manager)) {
+				await opened.manager.close();
+				return undefined;
+			}
 			if (restartSeedAgentDir !== undefined) opened.manager.setRestartSeedProjectionPolicy(restartSeedAgentDir);
 			return opened.manager;
 		};
@@ -27735,7 +28288,7 @@ export class SessionManager {
 						cwd,
 						destination.securityContext.agentDir,
 						storage,
-						legacyCwds,
+						confined ? [] : legacyCwds,
 					);
 
 		const terminalSession = await readTerminalBreadcrumb(cwd, {
@@ -27764,12 +28317,21 @@ export class SessionManager {
 			const opened = await openSelectedStrictly(candidate.path, candidate.cwd);
 			if (opened) return opened;
 		}
-		const mostRecent = await findMostRecentSession(dir, storage);
-		if (mostRecent) {
-			const opened = await openSelectedStrictly(mostRecent);
+		const recentSessions = await getSortedSessions(dir, storage);
+		for (const candidate of recentSessions) {
+			const opened = await openSelectedStrictly(candidate.path);
 			if (opened) return opened;
 		}
-		const manager = new SessionManager(cwd, dir, true, owner, storage, destination);
+		const manager = new SessionManager(
+			cwd,
+			dir,
+			true,
+			owner,
+			storage,
+			destination,
+			false,
+			confined ? "cwd" : undefined,
+		);
 		manager.#initNewSession();
 		if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(manager.#sessionId);
 		return manager;
