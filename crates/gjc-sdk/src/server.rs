@@ -2305,6 +2305,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
+			capabilities::INHERITED_CONTEXT_INSTALL_V2.to_owned(),
 		]);
 	}
 	if send_msg(&mut write, &ServerMessage::Hello(hello))
@@ -2942,7 +2943,7 @@ fn valid_sealed_runtime_auth(value: &serde_json::Value) -> bool {
 			.is_some_and(|tag| valid_base64url_run(tag, 16, 64))
 		&& value
 			.get("ciphertext")
-			.is_some_and(|ciphertext| valid_base64url_run(ciphertext, 1, 16384))
+			.is_some_and(|ciphertext| valid_base64url_run(ciphertext, 1, 65_536))
 }
 
 fn valid_inherited_context(value: &serde_json::Value) -> bool {
@@ -4199,6 +4200,18 @@ mod tests {
 			runtime["context"]["runtimeAuth"].clone();
 		assert!(!is_v3_frame(&persisted_with_runtime_auth.to_string()));
 
+		let mut large_runtime = context_install_fixture();
+		large_runtime["context"]["auth"] = serde_json::json!("runtime");
+		large_runtime["context"]["runtimeAuth"] = serde_json::json!({
+			"algorithm": "aes-256-gcm",
+			"iv": "a".repeat(16),
+			"tag": "b".repeat(16),
+			"ciphertext": "c".repeat(65_536),
+		});
+		assert!(is_v3_frame(&large_runtime.to_string()));
+		large_runtime["context"]["runtimeAuth"]["ciphertext"] = serde_json::json!("c".repeat(65_537));
+		assert!(!is_v3_frame(&large_runtime.to_string()));
+
 		for (key, invalid) in [
 			("/context/runtimeAuth", serde_json::json!(null)),
 			("/context/runtimeAuth", serde_json::json!({"algorithm": "aes-256-gcm"})),
@@ -4306,6 +4319,7 @@ mod tests {
 			assert!(!hello.capabilities.iter().any(|cap| {
 				cap == capabilities::PARENT_CAPABILITY_VERIFY_V1
 					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V1
+					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V2
 			}));
 			for request in [
 				context_install_fixture(),
@@ -4340,6 +4354,11 @@ mod tests {
 			hello
 				.capabilities
 				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V1.into())
+		);
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V2.into())
 		);
 		let owner_id = hello.connection_id.unwrap();
 		let mut observer = connect(&handle, "secret").await;

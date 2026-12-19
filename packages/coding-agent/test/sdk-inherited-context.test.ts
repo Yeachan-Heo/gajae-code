@@ -22,6 +22,8 @@ import {
 	inheritedContextFrame,
 	isInheritedContext,
 	isInheritedLaunchBinding,
+	isInheritedRuntimeAuth,
+	MAX_SEALED_RUNTIME_AUTH_CIPHERTEXT_CHARS,
 	openRuntimeAuth,
 	scopedSeedAbortInput,
 	sealRuntimeAuth,
@@ -578,6 +580,30 @@ describe("private inherited context", () => {
 			childAuth.close();
 			if (previous === undefined) delete process.env.OPENAI_API_KEY;
 			else process.env.OPENAI_API_KEY = previous;
+		}
+	});
+
+	it("seals large runtime API keys within the validated ciphertext ceiling", () => {
+		for (const size of [13 * 1024, 32_768]) {
+			const runtimeAuth = { kind: "api_key" as const, provider: "openai", apiKey: "a".repeat(size) };
+			expect(isInheritedRuntimeAuth(runtimeAuth)).toBe(true);
+			const sealed = sealRuntimeAuth(key, runtimeAuth);
+			expect(sealed.ciphertext.length).toBeLessThanOrEqual(MAX_SEALED_RUNTIME_AUTH_CIPHERTEXT_CHARS);
+			const runtimeContext: InheritedContext = {
+				...context,
+				auth: "runtime",
+				runtimeAuth: sealed,
+			};
+			expect(isInheritedContext(runtimeContext)).toBe(true);
+			expect(openRuntimeAuth(key, sealed)).toEqual(runtimeAuth);
+		}
+	});
+
+	it("rejects runtime credentials beyond the sealed handoff limit before handoff", () => {
+		for (const apiKey of ["a".repeat(32_769), "\u0001".repeat(32_768)]) {
+			const runtimeAuth = { kind: "api_key" as const, provider: "openai", apiKey };
+			expect(isInheritedRuntimeAuth(runtimeAuth)).toBe(false);
+			expect(() => sealRuntimeAuth(key, runtimeAuth)).toThrow("sealed handoff limit");
 		}
 	});
 

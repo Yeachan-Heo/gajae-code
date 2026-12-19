@@ -43,7 +43,7 @@ import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 const temporary = trackTempDirs();
 
 async function fixture(
-	mode: "supported" | "unsupported" | "missing" = "supported",
+	mode: "supported" | "unsupported" | "legacy-v1" | "missing" = "supported",
 	persistent: boolean | "bootstrap" = false,
 	existingRoot?: string,
 	recoveredChildAlive = false,
@@ -245,8 +245,9 @@ async function fixture(
 				);
 				childGate.bindCredentialStore("test-store");
 				childUrl = await host(request.sessionId, request.stateRoot, childGate, request.cwd);
-				if (mode === "unsupported") {
+				if (mode === "unsupported" || mode === "legacy-v1") {
 					// An actual old-host hello: no request is accepted or answered by this endpoint.
+					const capabilities = mode === "legacy-v1" ? ["inherited_context_install_v1"] : [];
 					const old = Bun.serve({
 						hostname: "127.0.0.1",
 						port: 0,
@@ -256,7 +257,7 @@ async function fixture(
 						},
 						websocket: {
 							open(socket) {
-								socket.send(JSON.stringify({ type: "hello", capabilities: [] }));
+								socket.send(JSON.stringify({ type: "hello", capabilities }));
 							},
 							message() {
 								throw new Error("Unsupported host must receive no context frame");
@@ -1669,14 +1670,14 @@ describe("connection-owned parent spawn admission", () => {
 		});
 	}
 
-	for (const mode of ["unsupported", "missing"] as const) {
+	for (const mode of ["unsupported", "legacy-v1", "missing"] as const) {
 		it(`${mode} install closes the child, retires the claim and permits a new request`, async () => {
 			const f = await fixture(mode);
 			try {
 				await expect(f.spawn()).rejects.toMatchObject({ code: "spawn_failed" });
 				expect(f.counts).toEqual({ launches: 1, seeds: 0, closes: 1 });
 				expect((await f.store()).listAuthorities()).toEqual([]);
-				if (mode === "unsupported") expect(f.frame).toBeUndefined();
+				if (mode !== "missing") expect(f.frame).toBeUndefined();
 				expect((await f.store()).claims()[0]?.state).toBe("pre_send_rejected");
 				f.setMode("supported");
 				expect(await f.spawn("new-request")).toMatchObject({ ok: true });

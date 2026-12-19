@@ -242,6 +242,7 @@ export async function createSdkWebSocketTransport(
 											CLIENT_PING_PONG_CAPABILITY,
 											"parent_capability_verify_v1",
 											"inherited_context_install_v1",
+											"inherited_context_install_v2",
 											...(supportsIdleRelease ? ["session.release_idle.v1"] : []),
 										],
 									}),
