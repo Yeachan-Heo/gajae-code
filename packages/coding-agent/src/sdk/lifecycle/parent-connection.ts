@@ -8,6 +8,15 @@ export interface SubsessionParentConnection {
 	connect(): Promise<void>;
 	assertCurrent(): void;
 	close(): Promise<void>;
+	relations?(): Promise<unknown>;
+}
+
+export interface ParentSpawnInput {
+	task: string;
+	cwd: string;
+	worktree?: boolean | { name?: string };
+	label?: string;
+	toolCallId?: string;
 }
 
 /** One authenticated socket per parent service. Loss is terminal, never a reconnect/adoption. */
@@ -96,7 +105,7 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 
 	/** Uses the enrolled socket; never opens an ambient, short-lived lifecycle connection. */
 	async spawn(
-		input: { task: string; cwd: string },
+		input: ParentSpawnInput,
 		idempotencyKey: string,
 		timeoutMs: number,
 		signal?: AbortSignal,
@@ -120,7 +129,14 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 			throw new SdkPreparedDispatchError(cause);
 		}
 		if (signal?.aborted) throw preDispatchAbort();
-		return await this.#client!.global("subsession.spawn", input, {
+		const payload: Record<string, unknown> = {
+			task: input.task,
+			cwd: input.cwd,
+			...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+			...(input.label === undefined ? {} : { label: input.label }),
+			...(input.toolCallId === undefined ? {} : { toolCallId: input.toolCallId }),
+		};
+		return await this.#client!.global("subsession.spawn", payload, {
 			idempotencyKey,
 			timeoutMs,
 			connectedOnly: true,
@@ -132,6 +148,11 @@ export class PersistentParentBrokerConnection implements SubsessionParentConnect
 					}
 				: {}),
 		});
+	}
+
+	async relations(): Promise<unknown> {
+		this.assertCurrent();
+		return await this.#client!.global("subsession.relations", {}, { connectedOnly: true });
 	}
 
 	/** Reconciles a durable parent spawn request after post-send uncertainty. */

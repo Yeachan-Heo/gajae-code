@@ -280,6 +280,7 @@ import {
 	type SdkStartupCapability,
 } from "./startup-capability";
 import { bindSessionSubsessions, sessionSubsessions } from "./subsession-bootstrap";
+import type { SpawnRelationV1 } from "./subsession-relation";
 
 export type { AutomationToolName, AutomationTools } from "../tools";
 
@@ -526,6 +527,8 @@ export interface CreateAgentSessionOptions {
 	inheritedContext?: InheritedContextGate;
 	/** Broker-owned temporary session; retained on runtime registration. */
 	ephemeral?: boolean;
+	/** @internal Durable hosted-child provenance written into a fresh session header. */
+	spawnProvenance?: SpawnRelationV1;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
 	/** Global config directory. Default: ~/.gjc/agent */
@@ -2208,10 +2211,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			(await logger.time("sessionManager", async () => {
 				// The mode comes from this session's settings, like createSessionManager's: a broker-launched
 				// host or an embedding may have no global Settings.
-				return SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir), undefined, {
-					surface: options.owner?.surface ?? sessionOwnerSurface(),
-					mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
-				});
+				return SessionManager.create(
+					cwd,
+					SessionManager.managedDestination(cwd, agentDir),
+					undefined,
+					{
+						surface: options.owner?.surface ?? sessionOwnerSurface(),
+						mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
+					},
+					options.spawnProvenance === undefined ? undefined : { spawnProvenance: options.spawnProvenance },
+				);
 			}));
 		liveSessionManager = sessionManager;
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`

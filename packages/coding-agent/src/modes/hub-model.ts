@@ -45,8 +45,10 @@ export function hostedHubState(hostState: HostedSessionSummary["hostState"], run
 		case "closing":
 			return "Waiting";
 		case "closed":
+		case "offline":
 			return "Closed";
 		case "uncertain":
+		case "unavailable":
 			return "Unavailable";
 	}
 }

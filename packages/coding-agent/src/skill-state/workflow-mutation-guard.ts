@@ -50,7 +50,16 @@ function planningPhaseBlockMessage(skill: CanonicalGjcWorkflowSkill): string {
  * side-effect ops share this guard. `eval` and `python` run code that can write
  * files without going through edit, write, or bash.
  */
-export const WORKFLOW_MUTATION_TOOL_NAMES = ["edit", "write", "ast_edit", "bash", "github", "eval", "python"] as const;
+export const WORKFLOW_MUTATION_TOOL_NAMES = [
+	"edit",
+	"write",
+	"ast_edit",
+	"bash",
+	"github",
+	"eval",
+	"python",
+	"subsession",
+] as const;
 
 const BLOCKED_TOOL_NAMES = new Set<string>(WORKFLOW_MUTATION_TOOL_NAMES);
 const AUTORESEARCH_HARNESS_FILE_TOOL_NAMES = new Set(["edit", "write"]);
@@ -3925,6 +3934,14 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 	return targets;
 }
 
+function extractSubsessionTargets(args: unknown): ExtractedTargets {
+	const record = getRecord(args);
+	if (record?.action !== "spawn" || record.worktree === undefined || record.worktree === false)
+		return { paths: [], unknown: false };
+	// Model-triggered worktree preparation materializes a repository worktree and branch.
+	return { paths: [], unknown: true, explicitMutation: true };
+}
+
 function extractTargets(tool: ToolWithEditMode, args: unknown): ExtractedTargets {
 	if (tool.name === "write") return extractWriteTargets(args);
 	if (tool.name === "ast_edit") return extractAstEditTargets(args);
@@ -3932,6 +3949,7 @@ function extractTargets(tool: ToolWithEditMode, args: unknown): ExtractedTargets
 	if (tool.name === "bash") return extractBashTargets(args);
 	if (tool.name === "github") return extractGithubTargets(args);
 	if (tool.name === "python" || tool.name === "eval") return extractCodeToolTargets(tool.name, args);
+	if (tool.name === "subsession") return extractSubsessionTargets(args);
 	return { paths: [], unknown: true };
 }
 

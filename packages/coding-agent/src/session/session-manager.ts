@@ -142,6 +142,7 @@ import {
 	type SessionStorageStat,
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
+import type { SpawnRelationV1 } from "../sdk/subsession-relation";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
@@ -368,10 +369,13 @@ export interface SessionHeader extends MutableSessionHeaderFields {
 	timestamp: string;
 	cwd: string;
 	parentSession?: string;
+	/** Durable hosted-child provenance; independent of fork lineage (`parentSession`). */
+	spawnProvenance?: SpawnRelationV1;
 }
 
 export interface NewSessionOptions {
 	parentSession?: string;
+	spawnProvenance?: SpawnRelationV1;
 	/** Skip flushing the current session and delete it instead of saving. */
 	drop?: boolean;
 }
@@ -10102,6 +10106,7 @@ export class SessionManager {
 				timestamp,
 				cwd: this.cwd,
 				parentSession: options?.parentSession,
+				...(options?.spawnProvenance === undefined ? {} : { spawnProvenance: options.spawnProvenance }),
 			},
 			adoptsLifecycleId: preallocated !== undefined,
 		};
@@ -11474,8 +11479,8 @@ export class SessionManager {
 	}
 
 	/** Initialize with a new session (used by factory methods). */
-	#initNewSession(): void {
-		this.#newSessionSync();
+	#initNewSession(options?: NewSessionOptions): void {
+		this.#newSessionSync(options);
 	}
 
 	/**
@@ -24478,6 +24483,7 @@ export class SessionManager {
 		destinationInput?: SessionDestinationInput,
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
+		options?: Pick<NewSessionOptions, "spawnProvenance">,
 	): SessionManager {
 		const destination = destinationFor(cwd, destinationInput, storage);
 		const manager = new SessionManager(
@@ -24488,7 +24494,7 @@ export class SessionManager {
 			storage,
 			destination,
 		);
-		manager.#initNewSession();
+		manager.#initNewSession(options);
 		// Sync factory: the fresh id is claimed in the background; nothing is written before a turn.
 		manager.#ownershipClaims.claimInBackground(manager.#sessionId);
 		return manager;

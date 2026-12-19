@@ -119,6 +119,16 @@ export class ParentConnections {
 		return lease;
 	}
 
+	/** Resolve the enrolled socket's current lease without re-verifying parent context. */
+	activeLease(connection: BrokerConnectionIdentity | undefined): ParentConnectionLease {
+		if (!connection) throw new Error("Parent connection is not owned.");
+		const leases = this.#connections.get(connection);
+		if (leases?.size !== 1) throw new Error("Parent connection is not enrolled.");
+		const lease = [...leases][0]!;
+		lease.assertCurrent(connection);
+		return lease;
+	}
+
 	/** The socket selects its lease; payload identities never participate in admission. */
 	async authorize(
 		connection: BrokerConnectionIdentity | undefined,

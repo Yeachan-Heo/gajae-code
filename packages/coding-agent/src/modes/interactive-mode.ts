@@ -2534,7 +2534,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showSessionObserver(tab?: HubTab, id?: string): void {
-		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
+		void this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
 	}
 
 	showSessionsDashboard(): void {
@@ -2765,8 +2765,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showUserMessageSelector(() => this.#prepareSessionSwitch(cleanupPreviousSessionUi));
 	}
 
-	showTreeSelector(): void {
-		this.#selectorController.showTreeSelector();
+	showTreeSelector(): Promise<void> {
+		return this.#selectorController.showTreeSelector();
 	}
 
 	showSessionSelector(): void {

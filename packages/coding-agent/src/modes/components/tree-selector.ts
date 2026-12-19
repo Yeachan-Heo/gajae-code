@@ -10,9 +10,11 @@ import {
 	TruncatedText,
 	truncateToWidth,
 } from "@gajae-code/tui";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type { TreeFilterMode } from "../../config/settings-schema";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
+import type { SubsessionGraphChild } from "../../sdk/subsession-service";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
 import { DynamicBorder } from "./dynamic-border";
@@ -801,13 +803,99 @@ class TreeList implements Component {
 	}
 }
 
-/** Component that displays the current search query */
-class SearchLine implements Component {
-	constructor(private treeList: TreeList) {}
+/** Child session graph view toggled with Tab inside the session tree selector. */
+export interface TreeSelectorSessionGraph {
+	readonly children: readonly SubsessionGraphChild[];
+	readonly onSelect: (sessionId: string) => void;
+}
+
+class SessionGraphList implements Component {
+	#selectedIndex = 0;
+
+	constructor(
+		private readonly graph: TreeSelectorSessionGraph,
+		private readonly maxVisibleLines: number,
+		private readonly onCancel: () => void,
+	) {}
+
+	#move(delta: number, wrap: boolean): void {
+		const count = this.graph.children.length;
+		if (count === 0) return;
+		if (wrap) {
+			const next = this.#selectedIndex + delta;
+			this.#selectedIndex = next < 0 ? count - 1 : next >= count ? 0 : next;
+		} else {
+			this.#selectedIndex = Math.max(0, Math.min(this.#selectedIndex + delta, count - 1));
+		}
+	}
 
 	invalidate(): void {}
 
 	render(width: number): string[] {
+		const children = this.graph.children;
+		if (children.length === 0) {
+			return [
+				truncateToWidth(theme.fg("muted", "  No child sessions in graph"), width),
+				truncateToWidth(theme.fg("muted", "  (0/0)"), width),
+			];
+		}
+		const startIndex = Math.max(
+			0,
+			Math.min(this.#selectedIndex - Math.floor(this.maxVisibleLines / 2), children.length - this.maxVisibleLines),
+		);
+		const endIndex = Math.min(startIndex + this.maxVisibleLines, children.length);
+		const lines: string[] = [];
+		for (let index = startIndex; index < endIndex; index++) {
+			const child = children[index]!;
+			const cursor = index === this.#selectedIndex ? theme.fg("accent", "› ") : "  ";
+			const worktree = child.relation?.workspace.worktree;
+			const target = worktree
+				? worktree.name
+					? `worktree ${worktree.name}${worktree.branch ? ` (${worktree.branch})` : ""}`
+					: `worktree ${worktree.branch ?? shortenPath(worktree.path)}`
+				: shortenPath(child.cwd);
+			const text = `[${child.hostState}] ${sanitizeGraphText(child.label)} (${sanitizeGraphText(child.sessionId)}) · ${sanitizeGraphText(target)}`;
+			lines.push(truncateToWidth(`${cursor}${text}`, width));
+		}
+		lines.push(
+			truncateToWidth(
+				theme.fg("muted", `  (${this.#selectedIndex + 1}/${children.length})  Tab:entries  Enter:open session`),
+				width,
+			),
+		);
+		return lines;
+	}
+
+	handleInput(keyData: string): void {
+		if (matchesKey(keyData, "up")) this.#move(-1, true);
+		else if (matchesKey(keyData, "down")) this.#move(1, true);
+		else if (matchesKey(keyData, "left")) this.#move(-this.maxVisibleLines, false);
+		else if (matchesKey(keyData, "right")) this.#move(this.maxVisibleLines, false);
+		else if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
+			const selected = this.graph.children[this.#selectedIndex];
+			if (selected) this.graph.onSelect(selected.sessionId);
+		} else if (matchesAppInterrupt(keyData) || matchesKey(keyData, "ctrl+c")) this.onCancel();
+	}
+}
+
+function sanitizeGraphText(text: string): string {
+	return sanitizeDisplayLine(text).replace(/\t/g, " ");
+}
+
+/** Component that displays the current search query */
+class SearchLine implements Component {
+	#active = true;
+
+	constructor(private treeList: TreeList) {}
+
+	setActive(active: boolean): void {
+		this.#active = active;
+	}
+
+	invalidate(): void {}
+
+	render(width: number): string[] {
+		if (!this.#active) return [];
 		const query = this.treeList.getSearchQuery();
 		if (query) {
 			return [truncateToWidth(`  ${theme.fg("muted", "Search:")} ${theme.fg("accent", query)}`, width)];
@@ -863,6 +951,9 @@ class LabelInput implements Component {
  */
 export class TreeSelectorComponent extends Container {
 	#treeList: TreeList;
+	#searchLine: SearchLine;
+	#sessionGraphList: SessionGraphList | null = null;
+	#activeView: "entries" | "sessions" = "entries";
 	#labelInput: LabelInput | null = null;
 	#labelInputContainer: Container;
 	#treeContainer: Container;
@@ -875,6 +966,7 @@ export class TreeSelectorComponent extends Container {
 		onCancel: () => void,
 		private readonly onLabelChangeCallback?: (entryId: string, label: string | undefined) => void,
 		initialFilterMode: FilterMode = "default",
+		sessionGraph?: TreeSelectorSessionGraph,
 	) {
 		super();
 		const maxVisibleLines = Math.max(5, Math.floor(terminalHeight / 2));
@@ -883,11 +975,15 @@ export class TreeSelectorComponent extends Container {
 		this.#treeList.onSelect = onSelect;
 		this.#treeList.onCancel = onCancel;
 		this.#treeList.onLabelEdit = (entryId, currentLabel) => this.#showLabelInput(entryId, currentLabel);
+		if (sessionGraph) {
+			this.#sessionGraphList = new SessionGraphList(sessionGraph, maxVisibleLines, onCancel);
+		}
 
 		this.#treeContainer = new Container();
 		this.#treeContainer.addChild(this.#treeList);
 
 		this.#labelInputContainer = new Container();
+		this.#searchLine = new SearchLine(this.#treeList);
 
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
@@ -896,13 +992,13 @@ export class TreeSelectorComponent extends Container {
 			new TruncatedText(
 				theme.fg(
 					"muted",
-					"Up/Down: move. Left/Right: page. Shift+L: label. Ctrl+O/Shift+Ctrl+O: filter. Alt+D/T/U/L/A: filter. Type to search",
+					`Up/Down: move. Left/Right: page. Shift+L: label. Ctrl+O/Shift+Ctrl+O: filter. Alt+D/T/U/L/A: filter. Type to search${sessionGraph ? ". Tab: child sessions" : ""}`,
 				),
 				0,
 				0,
 			),
 		);
-		this.addChild(new SearchLine(this.#treeList));
+		this.addChild(this.#searchLine);
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
 		this.addChild(this.#treeContainer);
@@ -910,7 +1006,7 @@ export class TreeSelectorComponent extends Container {
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 
-		if (tree.length === 0) {
+		if (tree.length === 0 && !sessionGraph?.children.length) {
 			setTimeout(() => onCancel(), 100);
 		}
 	}
@@ -936,9 +1032,21 @@ export class TreeSelectorComponent extends Container {
 		this.#treeContainer.addChild(this.#treeList);
 	}
 
+	#toggleView(): void {
+		if (!this.#sessionGraphList) return;
+		this.#activeView = this.#activeView === "entries" ? "sessions" : "entries";
+		this.#searchLine.setActive(this.#activeView === "entries");
+		this.#treeContainer.clear();
+		this.#treeContainer.addChild(this.#activeView === "sessions" ? this.#sessionGraphList : this.#treeList);
+	}
+
 	handleInput(keyData: string): void {
 		if (this.#labelInput) {
 			this.#labelInput.handleInput(keyData);
+		} else if (this.#sessionGraphList && matchesKey(keyData, "tab")) {
+			this.#toggleView();
+		} else if (this.#activeView === "sessions" && this.#sessionGraphList) {
+			this.#sessionGraphList.handleInput(keyData);
 		} else {
 			this.#treeList.handleInput(keyData);
 		}

@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
 import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
+import { isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 
 let nativeLifecycleBindings: typeof import("@gajae-code/natives") | undefined;
 
@@ -754,6 +755,8 @@ export interface SessionLifecycleLaunchRequestBase {
 	modelPreset?: string;
 	mcpServers?: SessionLifecycleMcpServer[];
 	worktree?: SessionLifecycleWorktreeTarget;
+	/** Durable hosted-child provenance, written into the fresh child header. */
+	spawnProvenance?: SpawnRelationV1;
 	/** Absent means the stock immediate contract; `deferred` prepares the session. */
 	readiness?: SessionLifecycleReadiness;
 	receivedAt: number;
@@ -981,7 +984,9 @@ export function readSessionLifecycleLaunchRequest(
 			(typeof request.coordinatorSessionId !== "string" ||
 				!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.coordinatorSessionId))) ||
 		(request.coordinatorSessionBranch !== undefined &&
-			(typeof request.coordinatorSessionBranch !== "string" || request.coordinatorSessionBranch.length > 512))
+			(typeof request.coordinatorSessionBranch !== "string" || request.coordinatorSessionBranch.length > 512)) ||
+		(request.spawnProvenance !== undefined &&
+			(request.operation !== "session.create" || !isSpawnRelationV1(request.spawnProvenance)))
 	)
 		throw new Error("GJC_SDK_LIFECYCLE_REQUEST is invalid.");
 	return request as SessionLifecycleLaunchRequest;
@@ -1967,6 +1972,7 @@ export function prepareSpawnChildHostLaunch(
 		childId?: string;
 		receivedAt?: number;
 		ephemeral?: boolean;
+		spawnProvenance?: SpawnRelationV1;
 	},
 ): SpawnChildHostLaunch {
 	const cwd = path.resolve(input.cwd);
@@ -1985,6 +1991,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.ephemeral === true ? { ephemeral: true } : {}),
 		...(input.modelId === undefined ? {} : { modelId: input.modelId }),
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
+		...(input.spawnProvenance === undefined ? {} : { spawnProvenance: input.spawnProvenance }),
 	};
 	const cmd = command(broker, input.ephemeral === true);
 	const inherited = sessionHostInheritedEnv(broker, cmd);
@@ -6416,6 +6423,18 @@ export async function releaseForcedStaleWorktreeForTest(
 	expected: IndexedSession,
 ): Promise<void> {
 	await releaseForcedStaleWorktree(broker, id, expected);
+}
+
+/** Shared lifecycle/parent-spawn worktree preparation path, including the test seam. */
+export async function prepareBrokerLaunchWorktree(
+	plan: GjcLaunchWorktreePlan,
+	opts: { signal?: AbortSignal; deadlineAt: number },
+): Promise<SessionLifecycleWorktreeReceipt> {
+	return await preparePlannedWorktree(plan, {
+		signal: opts.signal ?? new AbortController().signal,
+		deadlineAt: opts.deadlineAt,
+		now: Date.now,
+	});
 }
 
 async function preparePlannedWorktree(

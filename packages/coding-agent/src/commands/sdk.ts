@@ -526,7 +526,15 @@ export async function openLifecycleSessionManager(
 				// Ephemeral sessions keep transcripts in memory only
 				sessionManager = SessionManager.inMemory(cwd);
 			} else {
-				sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				sessionManager = await createSessionManager(
+					parsed,
+					cwd,
+					lifecycleSettings,
+					ownership.surface,
+					undefined,
+					undefined,
+					request.spawnProvenance === undefined ? undefined : { spawnProvenance: request.spawnProvenance },
+				);
 			}
 		} else {
 			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
@@ -1298,6 +1306,7 @@ export async function runSessionHost(
 					agentDir,
 					ephemeral: request.ephemeral,
 					sessionManager: opened?.sessionManager,
+					...(request.spawnProvenance === undefined ? {} : { spawnProvenance: request.spawnProvenance }),
 					...(mcpConfigPath ? { mcpConfigPath, lifecycleMcpOrigin: true } : {}),
 					...(mcpStartupTimeoutMs !== undefined ? { mcpStartupTimeoutMs } : {}),
 					...(request.readiness ? { readiness: request.readiness } : {}),

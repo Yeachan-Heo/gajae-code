@@ -11,6 +11,7 @@
 import { isRecord } from "@gajae-code/utils";
 import { sessionOwnershipV1 } from "../broker/session-scope";
 import { isSecretConfigKey } from "../protocol/adapter-validation";
+import type { SpawnRelationV1 } from "../subsession-relation";
 
 export const SESSION_ROWS_VERSION = 2;
 
@@ -47,6 +48,8 @@ export interface SdkSessionRowV1 {
 	role?: "master";
 	/** Broker-recorded spawning master; `self` is set when the viewing master is known. */
 	spawnedBy?: { masterSessionId: string; self?: boolean };
+	/** Durable parent→child relation, distinct from fork lineage. */
+	spawnRelation?: SpawnRelationV1;
 }
 
 export interface SdkRingPositionV1 {
@@ -228,6 +231,7 @@ export function toSessionRowV1(value: unknown): SdkSessionRowV1 {
 	const ownership = sessionOwnershipV1(value);
 	if (ownership.role !== undefined) row.role = ownership.role;
 	if (ownership.spawnedBy !== undefined) row.spawnedBy = ownership.spawnedBy;
+	if (ownership.spawnRelation !== undefined) row.spawnRelation = ownership.spawnRelation;
 	return row;
 }
 
