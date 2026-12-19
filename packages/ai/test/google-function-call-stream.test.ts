@@ -398,7 +398,6 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			expect((await second.stream.result()).stopReason).toBe("stop");
 			expect(first.requests).toHaveLength(1);
 			expect(second.requests).toHaveLength(1);
-			const ids = api === "google-generative-ai";
 			expect(second.requests[0]?.body.contents).toEqual([
 				{ role: "user", parts: [{ text: "write the file" }] },
 				{
@@ -406,7 +405,7 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 					parts: [
 						{
 							functionCall: {
-								...(ids ? { id: firstId } : {}),
+								id: firstId,
 								name: "write",
 								args: { content: "first body" },
 							},
@@ -414,7 +413,7 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 						},
 						{
 							functionCall: {
-								...(ids ? { id: secondId } : {}),
+								id: secondId,
 								name: "write",
 								args: { content: "second body" },
 							},
@@ -427,14 +426,14 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 					parts: [
 						{
 							functionResponse: {
-								...(ids ? { id: firstId } : {}),
+								id: firstId,
 								name: "write",
 								response: { output: "result 1" },
 							},
 						},
 						{
 							functionResponse: {
-								...(ids ? { id: secondId } : {}),
+								id: secondId,
 								name: "write",
 								response: { output: "result 2" },
 							},
@@ -1069,8 +1068,8 @@ it.each([
 	{ api: "google-generative-ai", modelId: "gemini-2.5-pro", idPolicy: "omit" },
 	{ api: "google-generative-ai", modelId: "claude-sonnet-4-5", idPolicy: "sanitize" },
 	{ api: "google-vertex", modelId: "claude-sonnet-4-5", idPolicy: "omit" },
-	{ api: "google-vertex", modelId: "gemini-4-argon", idPolicy: "omit" },
-	{ api: "google-vertex", modelId: "gemini-3.1-pro", idPolicy: "omit" },
+	{ api: "google-vertex", modelId: "gemini-4-argon", idPolicy: "opaque" },
+	{ api: "google-vertex", modelId: "gemini-3.1-pro", idPolicy: "opaque" },
 	{ api: "google-generative-ai", modelId: "gemini-3.1-pro", idPolicy: "opaque" },
 ] as const)("preserves $api/$modelId history ID policy: $idPolicy", async ({ api, modelId, idPolicy }) => {
 	const opaqueId = `call:/+|${"x".repeat(80)}:end`;
