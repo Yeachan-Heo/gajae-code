@@ -1160,6 +1160,39 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 		}
 	});
 
+	it("refuses to move when a workflow is activated externally after confirmed-empty hydration", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		const cwdA = path.join(tempDir, "root");
+		const repoB = path.join(cwdA, "repo-b");
+		fs.mkdirSync(repoB, { recursive: true });
+		const sessionManager = SessionManager.create(cwdA, SessionManager.managedDestination(cwdA, tempDir));
+		const { session } = await makeSession(cwdA, sessionManager, { toolNames: ["move_session"] });
+		try {
+			await session.workflowGateToolRestoration;
+			expect(session.getEffectiveActiveWorkflowSkillState()).toBeUndefined();
+			await syncSkillActiveState({
+				cwd: cwdA,
+				sessionId: sessionManager.getSessionId(),
+				skill: "deep-interview",
+				phase: "interview",
+				active: true,
+			});
+			const moveTool = session.getToolByName("move_session")!;
+			let error: unknown;
+			try {
+				await moveTool.execute("move-after-external-activation", { path: "repo-b" });
+			} catch (err) {
+				error = err;
+			}
+			expect(error).toBeDefined();
+			expect(String((error as Error)?.message ?? error)).toContain("workflow skill is active");
+			expect(sessionManager.getCwd()).toBe(cwdA);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
 	it("refuses to move when a restored workflow is active without a live prompt marker", async () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
 		tempDirs.push(tempDir);

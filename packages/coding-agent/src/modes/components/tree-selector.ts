@@ -14,6 +14,7 @@ import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type { TreeFilterMode } from "../../config/settings-schema";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
+import { isCanonicalSessionId } from "../../sdk/session-id";
 import type { SubsessionGraphChild } from "../../sdk/subsession-service";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
@@ -807,10 +808,12 @@ class TreeList implements Component {
 export interface TreeSelectorSessionGraph {
 	readonly children: readonly SubsessionGraphChild[];
 	readonly onSelect: (sessionId: string) => void;
+	readonly onAttach?: (sessionId: string) => void;
 }
 
 class SessionGraphList implements Component {
 	#selectedIndex = 0;
+	#notice = "";
 
 	constructor(
 		private readonly graph: TreeSelectorSessionGraph,
@@ -857,12 +860,25 @@ class SessionGraphList implements Component {
 			const text = `[${child.hostState}] ${sanitizeGraphText(child.label)} (${sanitizeGraphText(child.sessionId)}) · ${sanitizeGraphText(target)}`;
 			lines.push(truncateToWidth(`${cursor}${text}`, width));
 		}
+		const selected = children[this.#selectedIndex];
 		lines.push(
 			truncateToWidth(
 				theme.fg("muted", `  (${this.#selectedIndex + 1}/${children.length})  Tab:entries  Enter:open session`),
 				width,
 			),
 		);
+		if (selected && isCanonicalSessionId(selected.sessionId)) {
+			lines.push(
+				truncateToWidth(
+					theme.fg(
+						"dim",
+						`  Attach from another terminal: gjc attach ${sanitizeGraphText(selected.sessionId)}  a:copy command`,
+					),
+					width,
+				),
+			);
+		}
+		if (this.#notice) lines.push(truncateToWidth(theme.fg("dim", `  ${this.#notice}`), width));
 		return lines;
 	}
 
@@ -874,6 +890,14 @@ class SessionGraphList implements Component {
 		else if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
 			const selected = this.graph.children[this.#selectedIndex];
 			if (selected) this.graph.onSelect(selected.sessionId);
+		} else if (keyData === "a") {
+			const selected = this.graph.children[this.#selectedIndex];
+			if (selected && isCanonicalSessionId(selected.sessionId)) {
+				this.graph.onAttach?.(selected.sessionId);
+				this.#notice = `Copied attach command: gjc attach ${selected.sessionId}`;
+			} else if (selected) {
+				this.#notice = "Attach command unavailable for this session id.";
+			}
 		} else if (matchesAppInterrupt(keyData) || matchesKey(keyData, "ctrl+c")) this.onCancel();
 	}
 }

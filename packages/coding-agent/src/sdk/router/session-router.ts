@@ -348,6 +348,7 @@ function redactDispatchFrame(frame: Record<string, unknown>): Record<string, unk
 }
 
 export type SessionRouterErrorPhase = "pre_send" | "ambiguous";
+export type SessionAttachmentState = "attached" | "pending" | "absent";
 
 export class SessionRouterError extends Error {
 	constructor(
@@ -687,6 +688,7 @@ export class SessionRouter {
 	/** Index sequence the last completed full reconcile body processed (#4689). */
 	#lastReconciledIndexSeq = -1;
 	#ready = false;
+	#indexRefreshed = false;
 	#started = false;
 	#startPromise: Promise<void> | undefined;
 	#stopPromise: Promise<void> | undefined;
@@ -746,6 +748,7 @@ export class SessionRouter {
 			// idle-gate markers so stale state cannot carry across run epochs.
 			this.#lastReconcileSweepAt = 0;
 			this.#lastReconciledIndexSeq = -1;
+			this.#indexRefreshed = false;
 		}
 		try {
 			if (this.#secureLocalOperations.size > 0)
@@ -986,6 +989,30 @@ export class SessionRouter {
 		if (!attached || !this.#attachmentPublished(attached)) return null;
 		if (expectedGeneration !== undefined && expectedGeneration !== attached.generation) return null;
 		return attached.capability;
+	}
+
+	/**
+	 * Classify a selected session for callers that must distinguish a definitive
+	 * absence from an attachment that initial reconciliation is still settling.
+	 */
+	attachmentState(sessionId: string): SessionAttachmentState {
+		const attached = this.#sessions.get(sessionId);
+		if (attached) return this.#attachmentPublished(attached) ? "attached" : "pending";
+		if (this.#adopted.has(sessionId) || this.#attachmentTails.has(sessionId)) return "pending";
+		if (this.#sessionIds !== undefined && !this.#sessionIds.has(sessionId)) return "absent";
+		if (this.#attachFilter !== undefined && !this.#attachFilter(sessionId)) return "absent";
+		let listing: ReturnType<SessionIndex["listSessions"]>;
+		try {
+			listing = this.#index.listSessions(undefined, new Set([sessionId]));
+		} catch {
+			return "pending";
+		}
+		if (listing.warnings.some(warning => warningAffectsSession(warning, sessionId))) return "absent";
+		const session = listing.sessions.find(candidate => candidate.sessionId === sessionId);
+		if (!session) return this.#indexRefreshed ? "absent" : "pending";
+		if (!session.live || !isSessionAuthorityEligible(session) || session.terminalUncertain) return "absent";
+		if (session.endpointMtimeMs === undefined) return "absent";
+		return "pending";
 	}
 	#prepareFrame(attached: AttachedSession, frame: Record<string, unknown>, request = false): Record<string, unknown> {
 		// Run caller getters/toJSON exactly once, before adding any SDK authority.
@@ -1458,6 +1485,7 @@ export class SessionRouter {
 			await this.#index.refresh();
 			changed = true;
 		} else changed = await this.#index.refreshIfChanged();
+		this.#indexRefreshed = true;
 		if (!this.#running(runEpoch)) return;
 		// Idle gate (#4689), timer ticks ONLY: dispatch, adoption, explicit
 		// reconcile, and start pass force=true and keep the exact locked

@@ -29,6 +29,7 @@ interface FixtureOptions {
 	id?: string;
 	jobs?: JobsSnapshot;
 	withTasks?: boolean;
+	copyToClipboard?: (text: string) => void;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -107,6 +108,7 @@ async function fixture(options: FixtureOptions = {}) {
 			actions.push(`steer:${id}:${text}`);
 		},
 		requestRender: () => {},
+		copyToClipboard: options.copyToClipboard,
 	});
 	const offRoster = service.onRosterChange(() => sessions.refreshFromRegistry());
 	const jobs: JobsOverlayController & { acked: boolean } = {
@@ -405,6 +407,23 @@ test("manual transcript anchor survives new output and resize until G resumes fo
 	expect(followed).not.toContain("New output — G to follow");
 	expect(followed).toContain("alpha line 15");
 	await f.dispose();
+});
+
+test("hosted detail shows the attach command hint and copies it with a", async () => {
+	const copied: string[] = [];
+	const f = await fixture({ copyToClipboard: text => copied.push(text) });
+	try {
+		f.focus("alpha");
+		await flush(6);
+		const before = f.view(120, 36);
+		expect(before).toContain("attach from another terminal: gjc attach alpha");
+		expect(before).toContain("a:attach");
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha"]);
+		expect(f.view(120, 36)).toContain("Attach from another terminal: gjc attach alpha (copied)");
+	} finally {
+		await f.dispose();
+	}
 });
 
 test("long CJK labels keep source and state badges inside narrow width", async () => {

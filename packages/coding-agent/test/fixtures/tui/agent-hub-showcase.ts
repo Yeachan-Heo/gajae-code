@@ -1,7 +1,9 @@
 import type { AgentEvent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai/core";
-import { Input, type KeyId, truncateToWidth } from "@gajae-code/tui";
+import { Input, type KeyId, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import { Ellipsis } from "@gajae-code/tui/utils";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
+import { AttachTerminalComponent } from "../../../src/modes/attached-session-mode";
 import type { JobsOverlayController } from "../../../src/modes/components/jobs-overlay";
 import { SessionHub } from "../../../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../../../src/modes/components/session-observer-overlay";
@@ -10,6 +12,7 @@ import { IrcObservationLedger } from "../../../src/modes/irc-observation-ledger"
 import { EMPTY_JOBS_SNAPSHOT, type JobsSnapshot } from "../../../src/modes/jobs-observer";
 import { SessionObserverRegistry } from "../../../src/modes/session-observer-registry";
 import { initTheme } from "../../../src/modes/theme/theme";
+import { AttachedSession, type AttachedSessionTransport } from "../../../src/sdk/attached-session";
 import type { HostedFocusTarget, SubsessionTranscriptPage, SubsessionTurn } from "../../../src/sdk/subsession-service";
 import type { TurnResultPage } from "../../../src/sdk/turn-result";
 import {
@@ -24,6 +27,16 @@ export const AGENT_HUB_SHOWCASE_VIEWPORTS = [
 	{ id: "80x24", columns: 80, rows: 24 },
 	{ id: "120x36", columns: 120, rows: 36 },
 	{ id: "160x48", columns: 160, rows: 48 },
+] as const;
+/** Production sources whose bytes every retained Agent Hub capture must match. */
+export const AGENT_HUB_SHOWCASE_SOURCE_PATHS = [
+	"packages/coding-agent/src/modes/components/session-hub.ts",
+	"packages/coding-agent/src/modes/components/session-observer-overlay.ts",
+	"packages/coding-agent/src/modes/components/jobs-overlay.ts",
+	"packages/coding-agent/src/modes/hosted-focus.ts",
+	"packages/coding-agent/src/modes/attached-session-mode.ts",
+	"packages/coding-agent/src/modes/attach-pending.ts",
+	"packages/coding-agent/src/sdk/attached-session.ts",
 ] as const;
 const NARROW_VIEWPORT = { id: "48x36", columns: 48, rows: 36 } as const;
 export type AgentHubShowcaseRenderMode = "unicode-color" | "ascii-no-color";
@@ -54,7 +67,17 @@ export type AgentHubShowcaseStateId =
 	| "irc-scroll"
 	| "irc-elision"
 	| "irc-empty"
-	| "return-main-draft";
+	| "return-main-draft"
+	| "attach-read-only-refusal"
+	| "attach-control-composer"
+	| "attach-pending-gate"
+	| "attach-close-confirm"
+	| "attach-reconnecting"
+	| "attach-unavailable"
+	| "attach-generation-replaced"
+	| "attach-roster"
+	| "attach-read-only-scroll"
+	| "attach-cjk-narrow";
 
 export const AGENT_HUB_SHOWCASE_STATE_IDS: readonly AgentHubShowcaseStateId[] = [
 	"sessions-empty",
@@ -82,6 +105,16 @@ export const AGENT_HUB_SHOWCASE_STATE_IDS: readonly AgentHubShowcaseStateId[] = 
 	"irc-elision",
 	"irc-empty",
 	"return-main-draft",
+	"attach-read-only-refusal",
+	"attach-control-composer",
+	"attach-pending-gate",
+	"attach-close-confirm",
+	"attach-reconnecting",
+	"attach-unavailable",
+	"attach-generation-replaced",
+	"attach-roster",
+	"attach-read-only-scroll",
+	"attach-cjk-narrow",
 ];
 
 export interface AgentHubShowcaseEntry {
@@ -92,24 +125,36 @@ export interface AgentHubShowcaseEntry {
 	scroll?: AgentHubShowcaseScroll;
 }
 
-const SCROLLABLE = new Set<AgentHubShowcaseStateId>(["sessions-gjc-detail-scroll", "irc-scroll"]);
+const SCROLLABLE = new Set<AgentHubShowcaseStateId>([
+	"sessions-gjc-detail-scroll",
+	"irc-scroll",
+	"attach-read-only-scroll",
+]);
+const NARROW_ONLY_STATES = new Set<AgentHubShowcaseStateId>(["sessions-cjk-narrow", "attach-cjk-narrow"]);
 export const AGENT_HUB_SHOWCASE_ENTRIES: readonly AgentHubShowcaseEntry[] = [
-	...AGENT_HUB_SHOWCASE_STATE_IDS.filter(stateId => stateId !== "sessions-cjk-narrow").flatMap(stateId => {
+	...AGENT_HUB_SHOWCASE_STATE_IDS.filter(stateId => !NARROW_ONLY_STATES.has(stateId)).flatMap(stateId => {
+		const modes: readonly AgentHubShowcaseRenderMode[] = stateId.startsWith("attach-")
+			? ["unicode-color", "ascii-no-color"]
+			: ["unicode-color"];
 		if (SCROLLABLE.has(stateId)) {
 			return AGENT_HUB_SHOWCASE_VIEWPORTS.flatMap(viewport =>
-				(["top", "middle", "bottom"] as const).map(scroll => ({
-					stateId,
-					...viewport,
-					renderMode: "unicode-color" as const,
-					scroll,
-				})),
+				modes.flatMap(renderMode =>
+					(["top", "middle", "bottom"] as const).map(scroll => ({
+						stateId,
+						...viewport,
+						renderMode,
+						scroll,
+					})),
+				),
 			);
 		}
-		return AGENT_HUB_SHOWCASE_VIEWPORTS.map(viewport => ({
-			stateId,
-			...viewport,
-			renderMode: "unicode-color" as const,
-		}));
+		return AGENT_HUB_SHOWCASE_VIEWPORTS.flatMap(viewport =>
+			modes.map(renderMode => ({
+				stateId,
+				...viewport,
+				renderMode,
+			})),
+		);
 	}),
 	...(
 		[
@@ -126,6 +171,8 @@ export const AGENT_HUB_SHOWCASE_ENTRIES: readonly AgentHubShowcaseEntry[] = [
 	})),
 	{ stateId: "sessions-cjk-narrow", ...NARROW_VIEWPORT, renderMode: "unicode-color" },
 	{ stateId: "sessions-cjk-narrow", ...NARROW_VIEWPORT, renderMode: "ascii-no-color" },
+	{ stateId: "attach-cjk-narrow", ...NARROW_VIEWPORT, renderMode: "unicode-color" },
+	{ stateId: "attach-cjk-narrow", ...NARROW_VIEWPORT, renderMode: "ascii-no-color" },
 ];
 
 export interface AgentHubShowcaseRender {
@@ -157,6 +204,10 @@ function turnFor(id: string, suffix = "turn"): SubsessionTurn {
 
 function assistantEntry(id: string, text: string): { id: string; text: string } {
 	return { id, text: JSON.stringify({ role: "assistant", body: text, ts: "" }) };
+}
+
+function attachMessageEntry(id: string, role: "user" | "assistant", body: string, ts = ""): Record<string, unknown> {
+	return { id, type: "message", role, body, ts };
 }
 
 class HostedHubFixture {
@@ -312,7 +363,7 @@ function fitSurface(lines: string[], columns: number, rows: number): string[] {
 }
 
 function toAsciiNoColor(text: string): string {
-	return Bun.stripANSI(text).replace(/[─━]/g, "-").replace(/[│┃]/g, "|").replace(/…/g, "...");
+	return Bun.stripANSI(text).replace(/[─━]/g, "-").replace(/[│┃]/g, "|").replace(/…/g, "...").replace(/▶/g, ">");
 }
 
 async function flush(rounds = 4): Promise<void> {
@@ -472,7 +523,11 @@ export async function renderAgentHubShowcase(entry: AgentHubShowcaseEntry): Prom
 		const ansiLines = fitSurface(result.lines, entry.columns, entry.rows);
 		const ansi = `${ansiLines.join("\n")}\n`;
 		const plainLines = ansiLines.map(line => Bun.stripANSI(line));
-		const asciiLines = plainLines.map(line => truncateToWidth(toAsciiNoColor(line), entry.columns));
+		const asciiLines = plainLines.map(line => {
+			const ascii = toAsciiNoColor(line);
+			if (visibleWidth(ascii) <= entry.columns) return ascii;
+			return `${truncateToWidth(ascii, Math.max(0, entry.columns - 3), Ellipsis.Omit)}...`;
+		});
 		const plain = `${plainLines.join("\n")}\n`;
 		const ascii = `${asciiLines.join("\n")}\n`;
 		return {
@@ -491,6 +546,150 @@ export async function renderAgentHubShowcase(entry: AgentHubShowcaseEntry): Prom
 	}
 }
 
+class AttachShowcaseTransport implements AttachedSessionTransport {
+	readonly controls: Array<{ operation: string; input: Record<string, unknown> }> = [];
+	readonly info: Record<string, unknown>;
+	transcriptItems: Record<string, unknown>[];
+	asks: Record<string, unknown>[] = [];
+	permissions: Record<string, unknown>[] = [];
+	gates: Record<string, unknown>[] = [];
+
+	constructor(options: {
+		label?: string;
+		cwd?: string;
+		entries?: Record<string, unknown>[];
+		pending?: boolean;
+	}) {
+		this.info = {
+			sessionId: "review-2",
+			name: options.label ?? "Review",
+			cwd: options.cwd ?? "~/repo/.worktrees/review",
+			streaming: false,
+		};
+		this.transcriptItems = options.entries ?? [
+			attachMessageEntry("review-0", "user", "Please review the attach ownership flow.", "2026-12-17T02:59:00.000Z"),
+			attachMessageEntry("review-1", "assistant", "Checking the session ownership boundary."),
+			attachMessageEntry("review-2", "assistant", "The child is registered; checking cancellation next."),
+		];
+		if (options.pending) {
+			this.asks = [
+				{
+					id: "ask-1",
+					question: "Which plan should I implement?",
+					options: ["Plan A", "Plan B"],
+					interaction: "selector",
+					controls: [],
+					recommendedIndex: 0,
+				},
+			];
+			this.permissions = [
+				{
+					id: "perm-1",
+					toolCall: { name: "bash", arguments: { command: "ls" } },
+					options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+					expiresAt: "2099-01-01T00:00:00.000Z",
+				},
+			];
+			this.gates = [
+				{
+					gate_id: "gate-1",
+					tag: "pending",
+					stage: "plan",
+					kind: "approval",
+					schema: { type: "object", properties: { decision: { enum: ["approve"] } } },
+					context: { title: "Approve the plan?" },
+					options: [{ value: { decision: "approve" }, label: "Approve" }],
+				},
+			];
+		}
+	}
+
+	async query(query: string): Promise<Record<string, unknown>> {
+		switch (query) {
+			case "session.info":
+				return { ok: true, result: { ...this.info } };
+			case "session.checkpoint":
+				return {
+					ok: true,
+					result: {
+						checkpointToken: "cp-7-5",
+						checkpoint: { revision: 2, generation: 7, seq: 5, idle: false },
+					},
+				};
+			case "transcript.list":
+				return { ok: true, page: { items: [...this.transcriptItems], complete: true, revision: "rev-1" } };
+			case "ask.requests.list":
+				return { ok: true, page: { items: [...this.asks], complete: true, revision: "rev-1" } };
+			case "permission.requests.list":
+				return { ok: true, result: { sessionId: "review-2", enabled: true, requests: [...this.permissions] } };
+			case "workflow.gates.list":
+				return { ok: true, page: { items: [...this.gates], complete: true, revision: "rev-1" } };
+			case "turn.result":
+				return { ok: true, result: { status: "terminal_ok" } };
+			default:
+				return { ok: false, error: { code: "unavailable", message: `Unknown query ${query}` } };
+		}
+	}
+
+	async control(operation: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+		this.controls.push({ operation, input });
+		if (operation === "ask.answer") this.asks = this.asks.filter(ask => ask.id !== input.id);
+		if (operation === "permission.respond")
+			this.permissions = this.permissions.filter(request => request.id !== input.id);
+		if (operation === "workflow.gate_answer") this.gates = this.gates.filter(gate => gate.gate_id !== input.id);
+		switch (operation) {
+			case "ask.answer":
+				return { ok: true, result: { kind: "commit" } };
+			case "permission.respond":
+				return { ok: true, result: { accepted: true } };
+			case "workflow.gate_answer":
+				return { ok: true, result: { status: "accepted" } };
+			case "turn.prompt":
+				return { ok: true, result: { commandId: "cmd", turnId: "turn", clientRef: input.clientRef } };
+			case "turn.steer":
+				return { ok: true, result: { accepted: true, queued: true } };
+			default:
+				return { ok: false, error: { code: "unknown_operation", message: operation } };
+		}
+	}
+
+	async operatorAbort(): Promise<Record<string, unknown>> {
+		return { aborted: true, turn: "stopped" };
+	}
+
+	async closeSession(): Promise<Record<string, unknown>> {
+		return { status: "closed" };
+	}
+}
+
+async function createAttachShowcase(
+	options: {
+		label?: string;
+		cwd?: string;
+		entries?: Record<string, unknown>[];
+		pending?: boolean;
+		controlMode?: boolean;
+	} = {},
+) {
+	const transport = new AttachShowcaseTransport(options);
+	const attached = new AttachedSession({
+		agentDir: "/unused",
+		sessionId: "review-2",
+		pollIntervalMs: 0,
+		controlMode: options.controlMode === true,
+		transport,
+	});
+	await attached.start();
+	attached.receiveAttachment(7, false);
+	const component = new AttachTerminalComponent(
+		attached,
+		() => {},
+		() => {},
+	);
+	await flush(12);
+	return { attached, component, transport };
+}
+
 async function renderScenario(entry: AgentHubShowcaseEntry): Promise<{
 	lines: string[];
 	extra?: { returnedToMain?: boolean; draftPreserved?: boolean };
@@ -499,7 +698,7 @@ async function renderScenario(entry: AgentHubShowcaseEntry): Promise<{
 		for (const input of keys) target.hub.handleInput(input);
 	};
 	let target!: ReturnType<typeof createHub>;
-	const cjk = entry.stateId === "sessions-cjk-narrow";
+	const cjk = entry.stateId === "sessions-cjk-narrow" || entry.stateId === "attach-cjk-narrow";
 	const base = createBase(cjk);
 	const baseSetup = () => {
 		target = createHub(base, { jobs: baseJobsSnapshot() });
@@ -718,6 +917,115 @@ async function renderScenario(entry: AgentHubShowcaseEntry): Promise<{
 		case "irc-empty": {
 			target = createHub(base, { initial: "IRC", jobs: baseJobsSnapshot() });
 			return { lines: target.hub.render(entry.columns) };
+		}
+		case "attach-read-only-refusal": {
+			const attach = await createAttachShowcase();
+			attach.component.handleInput("i");
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-control-composer": {
+			const attach = await createAttachShowcase({ controlMode: true });
+			attach.component.handleInput("i");
+			for (const char of "Keep the review read-only; report the ownership issue.") {
+				attach.component.handleInput(char);
+			}
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines, extra: { draftPreserved: true } };
+		}
+		case "attach-pending-gate": {
+			const attach = await createAttachShowcase({ pending: true, controlMode: true });
+			attach.component.handleInput("p");
+			attach.component.handleInput("3");
+			attach.component.handleInput("\r");
+			await flush(2);
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-close-confirm": {
+			const attach = await createAttachShowcase({ controlMode: true });
+			attach.component.handleInput("X");
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-reconnecting": {
+			const attach = await createAttachShowcase();
+			attach.attached.markReconnecting();
+			await flush(4);
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-unavailable": {
+			const attach = await createAttachShowcase();
+			attach.attached.markUnavailable();
+			await flush(4);
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-generation-replaced": {
+			const attach = await createAttachShowcase({ controlMode: true });
+			attach.transport.transcriptItems = [
+				attachMessageEntry("gen8", "user", "Prompt after host restart."),
+				attachMessageEntry("gen8-reply", "assistant", "Generation 8 replaced the previous host stream."),
+			];
+			attach.attached.receiveAttachment(8, false);
+			await flush(20);
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-roster": {
+			const attach = await createAttachShowcase({ controlMode: true });
+			attach.component.handleInput("\x1b");
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-read-only-scroll": {
+			const entries = Array.from({ length: 60 }, (_, index) => ({
+				id: `attach-scroll-${index}`,
+				type: "message",
+				role: index % 2 === 0 ? "user" : "assistant",
+				body: `Attach transcript line ${index} for the hosted session.`,
+				ts: `2026-12-17T02:59:${String(index % 60).padStart(2, "0")}.000Z`,
+			}));
+			const attach = await createAttachShowcase({ entries });
+			if (entry.scroll === "top") attach.component.handleInput("g");
+			else if (entry.scroll === "middle") {
+				attach.component.handleInput("g");
+				for (let i = 0; i < 5; i++) attach.component.handleInput("\x1b[6~");
+			} else attach.component.handleInput("G");
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-cjk-narrow": {
+			const attach = await createAttachShowcase({
+				label: "리뷰 세션 · 日本語",
+				entries: [
+					attachMessageEntry("cjk-0", "user", "한국어 검토를 시작합니다."),
+					attachMessageEntry("cjk-1", "assistant", "日本語のレビュー結果と中文说明を表示します。"),
+				],
+			});
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
 		}
 		case "return-main-draft": {
 			let returned = false;

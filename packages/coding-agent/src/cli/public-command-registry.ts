@@ -587,6 +587,18 @@ export const PUBLIC_COMMANDS: readonly PublicCommandDescriptor[] = [
 			example: `gjc daemon ${action} telegram --json`,
 		});
 	}),
+	node("attach", {
+		description: "Attach to a running GJC child session from another terminal (read-only live view by default).",
+		args: { sessionId: argument("GJC session id to attach to.", { required: false }) },
+		flags: {
+			session: stringFlag("GJC session id to attach to (alternative to the positional argument).", { char: "s" }),
+			"read-only": booleanFlag(
+				"Start in read-only live view mode (default; press c in the terminal to enable controls).",
+			),
+		},
+		syntax: "<sessionId> [--read-only]",
+		example: "gjc attach ses_abc123",
+	}),
 ];
 
 /** Exact full public path lookup; private workers and function-only verbs are absent. */

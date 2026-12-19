@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
 import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
+import { isCanonicalSessionId } from "../session-id";
 import { isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 
 let nativeLifecycleBindings: typeof import("@gajae-code/natives") | undefined;
@@ -689,7 +690,6 @@ type LifecycleEffectIntentWithDeadline = LifecycleEffectIntent & {
 	lifecycleCleanupDeadlineAt?: number;
 	admissionCleanupDeadlineAt?: number;
 };
-export const isCanonicalSessionId = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 const defaultStateRoot = (cwd: string) => path.join(path.resolve(cwd), ".gjc", "state");
 const hasDefaultStateRoot = (cwd: string, root: string) => path.resolve(root) === defaultStateRoot(cwd);
 

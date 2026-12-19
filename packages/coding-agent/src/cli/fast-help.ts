@@ -113,5 +113,6 @@ Available Tools (default-enabled unless noted):
 Useful Commands:
   ${APP_NAME} --list-models        - List configured provider models
   ${APP_NAME} models               - Alias for --list-models (never starts an agent)
+  ${APP_NAME} attach <sessionId>   - Attach to a running child session from another terminal
   ${APP_NAME} --help               - Show this help`;
 }

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { visibleWidth } from "@gajae-code/tui";
 import {
 	AGENT_HUB_SHOWCASE_ENTRIES,
+	AGENT_HUB_SHOWCASE_SOURCE_PATHS,
 	AGENT_HUB_SHOWCASE_STATE_IDS,
 	type AgentHubShowcaseEntry,
 	type AgentHubShowcaseStateId,
@@ -55,12 +56,23 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"irc-elision": ["elided"],
 	"irc-empty": ["No IRC observations yet"],
 	"return-main-draft": ["main draft preserved"],
+	"attach-read-only-refusal": ["Mode: READ-ONLY", "Read-only attach · press c to enable controls."],
+	"attach-control-composer": ["Mode: CONTROL", "Prompt Review · GJC · idle", "Keep the review read-only"],
+	"attach-pending-gate": ["Pending interactions [3]", "[WORKFLOW GATE]"],
+	"attach-close-confirm": ["Mode: CONTROL", "Close session review-2?", "Press y to confirm"],
+	"attach-reconnecting": ["reconnecting", "Mode: READ-ONLY"],
+	"attach-unavailable": ["unavailable", "Mode: READ-ONLY"],
+	"attach-generation-replaced": ["Session host generation changed; live view refreshed.", "Generation 8"],
+	"attach-roster": ["Sessions [1]", "detach"],
+	"attach-read-only-scroll": ["Attach transcript line"],
+	"attach-cjk-narrow": ["리뷰 세션", "한국어"],
 };
 
 async function verifyEntry(
 	entry: AgentHubShowcaseEntry,
 	index: Map<string, Record<string, unknown>>,
 	root: string,
+	sourceDigests: ReadonlyMap<string, string>,
 ): Promise<void> {
 	const key = entryKey(entry);
 	const manifestEntry = index.get(key);
@@ -71,6 +83,19 @@ async function verifyEntry(
 	const metadataPath = path.join(root, String(manifestEntry.metadata_path));
 	const metadata = JSON.parse(await fs.readFile(metadataPath, "utf8"));
 	expect(metadata.key === key, `${key} metadata key mismatch`);
+	const recordedSources = metadata.hashes?.source;
+	expect(
+		recordedSources !== null && typeof recordedSources === "object" && !Array.isArray(recordedSources),
+		`${key} source hashes missing`,
+	);
+	for (const file of sourceDigests.keys()) {
+		expect(typeof recordedSources[file] === "string", `${key} missing source hash for ${file}`);
+	}
+	for (const [file, recorded] of Object.entries(recordedSources as Record<string, unknown>)) {
+		const current = sourceDigests.get(file);
+		expect(current !== undefined, `${key} unexpected source hash entry ${file}`);
+		expect(recorded === current, `${key} stale source hash for ${file}`);
+	}
 	expect(metadata.state_id === entry.stateId, `${key} metadata state mismatch`);
 	expect(metadata.render_mode === entry.renderMode, `${key} metadata render mode mismatch`);
 	expect(
@@ -88,6 +113,10 @@ async function verifyEntry(
 	if (entry.renderMode === "ascii-no-color") {
 		expect(!terminalAnsi.includes("\x1b"), `${key} ascii-no-color must not contain escape sequences`);
 		expect(terminalTxt === terminalAnsi, `${key} ascii-no-color text/ansi mismatch`);
+		expect(!terminalTxt.includes("▶"), `${key} ascii-no-color must use ASCII transcript cursor`);
+		if (entry.stateId.startsWith("attach-")) {
+			expect(!terminalTxt.includes("…"), `${key} ascii-no-color must use ASCII ellipsis`);
+		}
 	} else {
 		expect(terminalAnsi.includes("\x1b["), `${key} unicode-color must preserve SGR sequences`);
 		expect(terminalTxt === Bun.stripANSI(terminalAnsi), `${key} terminal.txt must match stripped ANSI rows`);
@@ -122,7 +151,7 @@ async function verifyEntry(
 		for (const state of ["Running", "Waiting", "Finished", "Error", "Paused", "Closed"])
 			expect(terminalTxt.includes(state), `${key} missing state ${state}`);
 	}
-	if (entry.stateId === "sessions-cjk-narrow") {
+	if (entry.stateId === "sessions-cjk-narrow" || entry.stateId === "attach-cjk-narrow") {
 		expect(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(terminalTxt), `${key} missing narrow CJK label`);
 	}
 	if (entry.stateId === "return-main-draft") {
@@ -141,7 +170,11 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 	const manifest = JSON.parse(await readText(manifestPath));
 	expect(manifest.version === "agent-hub-showcase-v1", "manifest version");
 	expect(manifest.fixture === FIXTURE_PATH, "manifest fixture path");
-	const fixtureHash = sha256(await readText(path.resolve(FIXTURE_PATH)));
+	const sourceDigests = new Map<string, string>();
+	sourceDigests.set("fixture", sha256(await readText(path.resolve(FIXTURE_PATH))));
+	for (const file of AGENT_HUB_SHOWCASE_SOURCE_PATHS) {
+		sourceDigests.set(file, sha256(await readText(path.resolve(file))));
+	}
 	expect(manifest.provenance?.fixture === true, "manifest fixture provenance");
 	expect(manifest.provenance?.live_pty === false, "manifest live-PTY provenance");
 	expect(manifest.provenance?.network === false, "manifest network provenance");
@@ -156,12 +189,16 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 			entries.some(entry => entry.state_id === stateId),
 			`manifest missing required state ${stateId}`,
 		);
+		if (stateId.startsWith("attach-")) {
+			expect(
+				entries.some(entry => entry.state_id === stateId && entry.render_mode === "ascii-no-color"),
+				`manifest missing ascii-no-color coverage for ${stateId}`,
+			);
+		}
 	}
-	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root);
-	// Verify source hash binding on one metadata file and ensure scrolling states differ.
-	const firstMeta = JSON.parse(await readText(path.join(root, String(entries[0]!.metadata_path))));
-	expect(firstMeta.hashes?.source?.fixture === fixtureHash, "metadata fixture hash binding");
-	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll"] as const) {
+	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root, sourceDigests);
+	// Ensure scrolling states differ.
+	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll", "attach-read-only-scroll"] as const) {
 		for (const viewport of [
 			{ columns: 80, rows: 24 },
 			{ columns: 120, rows: 36 },

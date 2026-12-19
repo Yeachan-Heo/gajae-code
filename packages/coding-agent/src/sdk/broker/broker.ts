@@ -48,6 +48,7 @@ import {
 	listManagedSessionCandidates,
 	resolveManagedSessionScope,
 } from "../session-directory";
+import { isCanonicalSessionId } from "../session-id";
 import {
 	SESSION_LIST_SAVED_SESSION_OMISSION_DETAIL_CODES,
 	type SessionListSavedSessionOmission,
@@ -109,7 +110,6 @@ import {
 	hasSessionLifecycleFailureEvidence,
 	hasSessionLifecycleReadiness,
 	hasSessionLifecycleStartupCommit,
-	isCanonicalSessionId,
 	type LifecycleFailureArtifact,
 	markLifecycleRequestReceived,
 	prepareBrokerLaunchWorktree,

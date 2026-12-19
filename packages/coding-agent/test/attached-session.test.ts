@@ -1,0 +1,890 @@
+import { describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentEvent } from "@gajae-code/agent-core";
+import { AttachedSession, type AttachedSessionTransport } from "../src/sdk/attached-session";
+import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
+import type { SessionIndex } from "../src/sdk/broker/session-index";
+import { SdkClient } from "../src/sdk/client";
+import { type SessionRouterClient, SessionRouterError, type SessionRouterFrame } from "../src/sdk/router";
+
+const flush = async (rounds = 8) => {
+	for (let i = 0; i < rounds; i += 1) await Bun.sleep(0);
+};
+
+async function waitFor(predicate: () => boolean, message = "Condition not reached"): Promise<void> {
+	const deadline = Date.now() + 2000;
+	while (!predicate()) {
+		if (Date.now() > deadline) throw new Error(message);
+		await Bun.sleep(5);
+	}
+}
+
+type QueryHandler = (
+	query: string,
+	input: Record<string, unknown>,
+	cursor?: string,
+) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>;
+
+type ControlHandler = (
+	operation: string,
+	input: Record<string, unknown>,
+	options?: { confirm?: boolean; idempotencyKey?: string },
+) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>;
+
+class FakeTransport implements AttachedSessionTransport {
+	queries: Array<{ query: string; input: Record<string, unknown>; cursor?: string }> = [];
+	controls: Array<{
+		operation: string;
+		input: Record<string, unknown>;
+		options?: { confirm?: boolean; idempotencyKey?: string };
+	}> = [];
+	operatorAborts: Array<"turn" | "owned"> = [];
+	closeCalls = 0;
+	info: Record<string, unknown> = {
+		sessionId: "child-1",
+		name: "review-child",
+		cwd: "/tmp/review-child",
+		streaming: false,
+	};
+	checkpointSeq = 5;
+	checkpointGeneration = 7;
+	transcriptItems: Record<string, unknown>[] = [
+		{ id: "e1", type: "message", role: "user", body: "hello", ts: "2025-01-01T00:00:00.000Z" },
+		{ id: "e2", type: "message", role: "assistant", body: "working", ts: "2025-01-01T00:00:01.000Z" },
+	];
+	asks: Record<string, unknown>[] = [];
+	permissions: Record<string, unknown>[] = [];
+	gates: Record<string, unknown>[] = [];
+	turnStatus = "in_flight";
+	queryHandler?: QueryHandler;
+	controlHandler?: ControlHandler;
+	closeHandler?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
+	operatorAbortHandler?: (scope: "turn" | "owned") => Record<string, unknown>;
+
+	async query(query: string, input: Record<string, unknown> = {}, cursor?: string): Promise<Record<string, unknown>> {
+		this.queries.push({ query, input, ...(cursor === undefined ? {} : { cursor }) });
+		if (this.queryHandler) {
+			const override = await this.queryHandler(query, input, cursor);
+			if (override !== undefined) return override;
+		}
+		switch (query) {
+			case "session.info":
+				return { ok: true, result: { ...this.info } };
+			case "session.checkpoint":
+				return {
+					ok: true,
+					result: {
+						checkpointToken: `cp-${this.checkpointGeneration}-${this.checkpointSeq}`,
+						checkpoint: {
+							revision: 2,
+							generation: this.checkpointGeneration,
+							seq: this.checkpointSeq,
+							idle: false,
+						},
+					},
+				};
+			case "transcript.list":
+				return {
+					ok: true,
+					page: { items: this.transcriptItems, complete: true, revision: "rev-1" },
+				};
+			case "ask.requests.list":
+				return { ok: true, page: { items: this.asks, complete: true, revision: "rev-1" } };
+			case "permission.requests.list":
+				return {
+					ok: true,
+					result: { sessionId: "child-1", enabled: true, requests: this.permissions },
+				};
+			case "workflow.gates.list":
+				return { ok: true, page: { items: this.gates, complete: true, revision: "rev-1" } };
+			case "turn.result":
+				return { ok: true, result: { status: this.turnStatus } };
+			default:
+				return { ok: false, error: { code: "unavailable", message: `Unknown query ${query}` } };
+		}
+	}
+
+	async control(
+		operation: string,
+		input: Record<string, unknown>,
+		options?: { confirm?: boolean; idempotencyKey?: string },
+	): Promise<Record<string, unknown>> {
+		this.controls.push({ operation, input, ...(options ? { options } : {}) });
+		if (this.controlHandler) {
+			const override = await this.controlHandler(operation, input, options);
+			if (override !== undefined) return override;
+		}
+		switch (operation) {
+			case "turn.prompt":
+				return {
+					ok: true,
+					result: {
+						commandId: `cmd-${String(input.clientRef)}`,
+						turnId: `turn-${String(input.clientRef)}`,
+						clientRef: input.clientRef,
+					},
+				};
+			case "turn.steer":
+				return { ok: true, result: { accepted: true, queued: true } };
+			case "ask.answer":
+				return { ok: true, result: { kind: "commit" } };
+			case "permission.respond":
+				return { ok: true, result: { accepted: true } };
+			case "workflow.gate_answer":
+				return { ok: true, result: { status: "accepted" } };
+			case "turn.abort":
+				return { ok: true, result: { aborted: true, turn: "stopped" } };
+			default:
+				return { ok: false, error: { code: "unknown_operation", message: `Unknown control ${operation}` } };
+		}
+	}
+
+	async operatorAbort(scope: "turn" | "owned"): Promise<Record<string, unknown>> {
+		this.operatorAborts.push(scope);
+		if (this.operatorAbortHandler) return this.operatorAbortHandler(scope);
+		return { aborted: true, turn: "stopped" };
+	}
+
+	async closeSession(): Promise<Record<string, unknown>> {
+		this.closeCalls += 1;
+		if (this.closeHandler) return await this.closeHandler();
+		return { status: "closed" };
+	}
+}
+
+function frame(
+	name: string,
+	generation: number,
+	seq: number | undefined,
+	body: Record<string, unknown>,
+	extra: Partial<SessionRouterFrame> = {},
+): SessionRouterFrame {
+	return {
+		name,
+		body,
+		sessionId: "child-1",
+		generation,
+		...(seq === undefined ? {} : { seq }),
+		...extra,
+	};
+}
+
+function messageUpdateFrame(generation: number, seq: number, text: string): SessionRouterFrame {
+	return frame("message_update", generation, seq, {
+		event: {
+			type: "message_update",
+			message: { role: "assistant", content: [{ type: "text", text }] },
+		},
+	});
+}
+
+function toolStartFrame(generation: number, seq: number): SessionRouterFrame {
+	return frame("tool_execution_start", generation, seq, {
+		event: { type: "tool_execution_start", toolCallId: "tool-1", toolName: "bash", args: { command: "pwd" } },
+	});
+}
+
+function attachRouterIndex(repo: string, sessionId: string | undefined, endpointMtimeMs = 0): SessionIndex {
+	const stateRoot = path.join(repo, ".gjc", "state");
+	return {
+		open: async () => {},
+		refresh: async () => {},
+		refreshIfChanged: async () => true,
+		get indexSeq() {
+			return 1;
+		},
+		listSessions: () => ({
+			indexSeq: 1,
+			sessions:
+				sessionId === undefined
+					? []
+					: [
+							{
+								sessionId,
+								locator: { cwd: repo, worktreeRoot: null, stateRoot },
+								endpointGeneration: 1,
+								pid: process.pid,
+								endpointMtimeMs,
+								live: true,
+								indexSeq: 1,
+								terminalUncertain: undefined,
+								ambiguous: false,
+								terminal: false,
+							},
+						],
+			warnings: [],
+		}),
+	} as unknown as SessionIndex;
+}
+
+async function writeAttachEndpoint(repo: string, sessionId: string): Promise<number> {
+	const directory = path.join(repo, ".gjc", "state", "sdk");
+	await fs.mkdir(directory, { recursive: true });
+	const file = path.join(directory, `${sessionId}.json`);
+	await Bun.write(
+		file,
+		JSON.stringify({ sessionId, url: "ws://attach-fixture.test", token: "secret", pid: process.pid }),
+	);
+	return (await fs.stat(file)).mtimeMs;
+}
+
+function attachRouterClient(sessionId: string, repo: string): SessionRouterClient {
+	return {
+		onFrame: () => () => {},
+		request: async frame => {
+			if (frame.type === "event_replay") return { ok: true, generation: 1, lastSeq: 0, events: [] };
+			if (frame.type === "query_request") {
+				switch (frame.query) {
+					case "session.info":
+						return { ok: true, result: { sessionId, name: sessionId, cwd: repo, streaming: false } };
+					case "session.checkpoint":
+						return {
+							ok: true,
+							result: {
+								checkpointToken: "cp-1",
+								checkpoint: { revision: 1, generation: 1, seq: 0, idle: true },
+							},
+						};
+					case "transcript.list":
+						return { ok: true, page: { items: [], complete: true, revision: "rev-1" } };
+					case "ask.requests.list":
+						return { ok: true, page: { items: [], complete: true, revision: "rev-1" } };
+					case "permission.requests.list":
+						return { ok: true, result: { sessionId, enabled: true, requests: [] } };
+					case "workflow.gates.list":
+						return { ok: true, page: { items: [], complete: true, revision: "rev-1" } };
+					default:
+						return { ok: false, error: { code: "unavailable", message: `Unknown query ${String(frame.query)}` } };
+				}
+			}
+			return { ok: true, result: {} };
+		},
+		close: async () => {},
+		send: () => {},
+	};
+}
+
+describe("attached session model", () => {
+	test("late join attaches read-only by default, reads snapshot, and receives mid-message/mid-tool live events", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		const events: Array<AgentEvent | undefined> = [];
+		await attached.start();
+		attached.receiveAttachment(7, false);
+		attached.subscribeFocus(attached.target, event => events.push(event));
+		expect(attached.controlMode).toBe(false);
+		expect(attached.connectionState).toBe("attached");
+		expect(attached.target.label).toBe("review-child");
+		expect(attached.target.cwd).toBe("/tmp/review-child");
+		expect(attached.target.hostState).toBe("open");
+
+		const snapshot = await attached.read(attached.handle, { limit: 100 });
+		expect(snapshot.entries.map(entry => entry.id)).toEqual(["e1", "e2"]);
+		expect(snapshot.retentionGap).toBe(false);
+		expect(await attached.result(attached.handle, attached.target.turn)).toEqual({ status: "terminal_ok" });
+
+		attached.ingestFrame(messageUpdateFrame(7, 6, "partial answer"), 7, true);
+		attached.ingestFrame(toolStartFrame(7, 7), 7, true);
+		expect(events.filter(Boolean).map(event => event!.type)).toEqual(["message_update", "tool_execution_start"]);
+		expect(await attached.result(attached.handle, attached.target.turn)).toEqual({ status: "in_flight" });
+		expect(attached.running).toBe(true);
+		await attached.stop();
+	});
+
+	test("buffers frames during snapshot acquisition and dedupes snapshot/live overlap by seq and transcript id", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		await attached.start();
+		attached.receiveAttachment(7, false);
+		const events: Array<AgentEvent | undefined> = [];
+		attached.subscribeFocus(attached.target, event => events.push(event));
+		const deferred = Promise.withResolvers<Record<string, unknown>>();
+		transport.queryHandler = (query, input) => {
+			if (query === "session.checkpoint") {
+				return deferred.promise;
+			}
+			if (query === "transcript.list" && input.checkpointToken === "cp-live") {
+				return {
+					ok: true,
+					page: {
+						items: [
+							{ id: "e2", type: "message", role: "assistant", body: "working", ts: "t2" },
+							{ id: "e3", type: "message", role: "assistant", body: "finished", ts: "t3" },
+							{ id: "e3", type: "message", role: "assistant", body: "finished", ts: "t3" },
+						],
+						complete: true,
+						revision: "rev-2",
+					},
+				};
+			}
+			return undefined;
+		};
+		const refreshing = attached.refreshSnapshot({ throwOnFailure: true });
+		// Duplicate checkpoint position is skipped, seq 6 then seq 7 are buffered in order.
+		attached.ingestFrame(messageUpdateFrame(7, 5, "old"), 7, true);
+		attached.ingestFrame(
+			frame("message_start", 7, 6, {
+				event: { type: "message_start", message: { role: "assistant", content: [] } },
+			}),
+			7,
+			true,
+		);
+		attached.ingestFrame(messageUpdateFrame(7, 7, "live partial"), 7, true);
+		deferred.resolve({
+			ok: true,
+			result: {
+				checkpointToken: "cp-live",
+				checkpoint: { revision: 3, generation: 7, seq: 5, idle: false },
+			},
+		});
+		await refreshing;
+		const snapshot = await attached.read(attached.handle);
+		expect(snapshot.entries.map(entry => entry.id)).toEqual(["e2", "e3"]);
+		expect(events.some(event => event?.type === "message_update")).toBe(true);
+		expect(JSON.stringify(events.filter(Boolean))).not.toContain('"old"');
+		// The buffered sequence advanced the ring watermark to 7; a replay at or below it is ignored.
+		const count = events.length;
+		attached.ingestFrame(messageUpdateFrame(7, 7, "duplicate live"), 7, true);
+		expect(events.length).toBe(count);
+		await attached.stop();
+	});
+
+	test("retention gap on transcript snapshot retries fresh and reports a persistent gap", async () => {
+		const transport = new FakeTransport();
+		let checkpointCalls = 0;
+		let transcriptCalls = 0;
+		transport.queryHandler = (query, input) => {
+			if (query === "session.checkpoint") {
+				checkpointCalls += 1;
+				return {
+					ok: true,
+					result: {
+						checkpointToken: checkpointCalls === 1 ? "cp-expired" : "cp-fresh",
+						checkpoint: { revision: checkpointCalls, generation: 7, seq: 5, idle: false },
+					},
+				};
+			}
+			if (query === "transcript.list") {
+				transcriptCalls += 1;
+				if (input.checkpointToken === "cp-expired") {
+					return {
+						ok: false,
+						error: { code: "resource_gone", message: "checkpoint expired", restartQuery: true },
+					};
+				}
+				return {
+					ok: true,
+					page: {
+						items: [{ id: "e9", type: "message", role: "assistant", body: "survived", ts: "t9" }],
+						complete: true,
+						revision: "rev-fresh",
+					},
+				};
+			}
+			return undefined;
+		};
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		await attached.start();
+		expect(checkpointCalls).toBe(2);
+		expect(transcriptCalls).toBe(2);
+		expect(attached.historyGap).toBe(true);
+		const snapshot = await attached.read(attached.handle);
+		expect(snapshot.entries.map(entry => entry.id)).toEqual(["e9"]);
+		expect(snapshot.truncated).toBe(true);
+		expect(snapshot.retentionGap).toBe(true);
+		await attached.stop();
+	});
+
+	test("reconnect keeps cached transcript; generation replacement clears live state and fences stale frames", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		await attached.start();
+		attached.receiveAttachment(7, false);
+		const events: Array<AgentEvent | undefined> = [];
+		attached.subscribeFocus(attached.target, event => events.push(event));
+		attached.ingestFrame(messageUpdateFrame(7, 6, "generation 7"), 7, true);
+		expect(events.filter(Boolean)).toHaveLength(1);
+
+		attached.markReconnecting();
+		expect(attached.connectionState).toBe("reconnecting");
+		expect(await attached.result(attached.handle, attached.target.turn)).toEqual({ status: "unknown" });
+		const cached = await attached.read(attached.handle);
+		expect(cached.entries.map(entry => entry.id)).toEqual(["e1", "e2"]);
+
+		attached.receiveAttachment(7, false);
+		await waitFor(() => attached.connectionState === "attached");
+		events.length = 0;
+		attached.ingestFrame(messageUpdateFrame(7, 7, "same generation"), 7, true);
+		expect(events.filter(Boolean)).toHaveLength(1);
+
+		transport.checkpointSeq = 0;
+		transport.transcriptItems = [{ id: "g8", type: "message", role: "assistant", body: "replacement", ts: "t8" }];
+		attached.receiveAttachment(8, false);
+		await waitFor(() => attached.generation === 1 && attached.connectionState === "attached");
+		await waitFor(() => attached.read !== undefined);
+		await flush();
+		const replaced = await attached.read(attached.handle);
+		expect(replaced.entries.map(entry => entry.id)).toEqual(["g8"]);
+		events.length = 0;
+		attached.ingestFrame(messageUpdateFrame(7, 99, "stale generation"), 7, true);
+		expect(events).toHaveLength(0);
+		attached.ingestFrame(messageUpdateFrame(8, 1, "generation 8"), 8, true);
+		expect(events.filter(event => event?.type === "message_update")).toHaveLength(1);
+
+		attached.markUnavailable();
+		expect(attached.connectionState).toBe("unavailable");
+		expect(await attached.result(attached.handle, attached.target.turn)).toEqual({ status: "unknown" });
+		attached.receiveAttachment(8, false);
+		await waitFor(() => attached.connectionState === "attached");
+		await attached.stop();
+	});
+
+	test("competing human prompts from two attach views reach the host control without local suppression", async () => {
+		const transport = new FakeTransport();
+		transport.info = { ...transport.info, streaming: true };
+		const first = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		const second = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await first.start();
+		await second.start();
+		const [turnA, turnB] = await Promise.all([
+			first.prompt(first.handle, "first terminal prompt", "terminal-a"),
+			second.prompt(second.handle, "second terminal prompt", "terminal-b"),
+		]);
+		expect(turnA.clientRef).toBe("terminal-a");
+		expect(turnB.clientRef).toBe("terminal-b");
+		const prompts = transport.controls.filter(call => call.operation === "turn.prompt");
+		expect(prompts.map(call => call.input.text)).toEqual(["first terminal prompt", "second terminal prompt"]);
+		expect(prompts.map(call => call.options?.idempotencyKey)).toEqual(["terminal-a", "terminal-b"]);
+		expect(prompts.every(call => call.input.clientRef !== undefined)).toBe(true);
+		await first.stop();
+		await second.stop();
+	});
+
+	test("gate answers are exactly-once under duplicate presses and reuse one idempotency key on ambiguous retry", async () => {
+		const gate = {
+			gate_id: "gate-1",
+			tag: "pending",
+			stage: "plan",
+			kind: "approval",
+			schema: { type: "object", properties: { decision: { enum: ["approve"] } } },
+			context: { title: "Approve plan?" },
+			options: [{ value: { decision: "approve" }, label: "Approve" }],
+		};
+		const transport = new FakeTransport();
+		transport.gates = [gate];
+		const deferred = Promise.withResolvers<Record<string, unknown>>();
+		transport.controlHandler = operation => {
+			if (operation === "workflow.gate_answer") return deferred.promise;
+			return undefined;
+		};
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		expect(attached.pendingCount).toBe(1);
+		const first = attached.answerGate("gate:gate-1", { decision: "approve" });
+		const second = attached.answerGate("gate:gate-1", { decision: "approve" });
+		await flush();
+		expect(transport.controls.filter(call => call.operation === "workflow.gate_answer")).toHaveLength(1);
+		deferred.resolve({ ok: true, result: { status: "accepted" } });
+		await Promise.all([first, second]);
+		expect(attached.pendingCount).toBe(0);
+		await attached.stop();
+
+		const retryTransport = new FakeTransport();
+		retryTransport.gates = [gate];
+		let attempts = 0;
+		retryTransport.controlHandler = operation => {
+			if (operation !== "workflow.gate_answer") return undefined;
+			attempts += 1;
+			if (attempts === 1) throw new SessionRouterError("ambiguous", "connection lost after send");
+			return { ok: true, result: { status: "accepted" } };
+		};
+		const retrying = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport: retryTransport,
+		});
+		await retrying.start();
+		await expect(retrying.answerGate("gate:gate-1", { decision: "approve" })).rejects.toThrow("connection lost");
+		expect(retrying.pendingCount).toBe(1);
+		await retrying.answerGate("gate:gate-1", { decision: "approve" });
+		const gateCalls = retryTransport.controls.filter(call => call.operation === "workflow.gate_answer");
+		expect(gateCalls).toHaveLength(2);
+		expect(gateCalls[0]?.options?.idempotencyKey).toBeString();
+		expect(gateCalls[1]?.options?.idempotencyKey).toBe(gateCalls[0]?.options?.idempotencyKey);
+		expect(retrying.pendingCount).toBe(0);
+		await retrying.stop();
+	});
+
+	test("read-only mode refuses every control without sending host frames and preserves writes for explicit control mode", async () => {
+		const transport = new FakeTransport();
+		transport.asks = [{ id: "ask-1", question: "Pick one", options: ["A"], interaction: "selector", controls: [] }];
+		transport.permissions = [
+			{
+				id: "perm-1",
+				toolCall: { name: "bash" },
+				options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			},
+		];
+		transport.gates = [
+			{
+				gate_id: "gate-1",
+				tag: "pending",
+				stage: "plan",
+				kind: "approval",
+				schema: {},
+				context: { title: "Approve?" },
+				options: [{ value: { decision: "approve" }, label: "Approve" }],
+			},
+		];
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		await attached.start();
+		expect(attached.pendingCount).toBe(3);
+		const attempts = [
+			() => attached.prompt(attached.handle, "hello", "key-1"),
+			() => attached.steer(attached.handle, attached.target.turn, "steer", "key-2"),
+			() => attached.answerAsk("ask:ask-1", { kind: "value", value: "A" }),
+			() => attached.answerPermission("permission:perm-1", "allow"),
+			() => attached.answerGate("gate:gate-1", { decision: "approve" }),
+			() => attached.cancelActiveTurn("turn"),
+			() => attached.closeSession(),
+		];
+		for (const attempt of attempts) {
+			await expect(attempt()).rejects.toMatchObject({ code: "read_only" });
+		}
+		expect(transport.controls).toHaveLength(0);
+		expect(transport.operatorAborts).toHaveLength(0);
+		expect(transport.closeCalls).toBe(0);
+		attached.setControlMode(true);
+		await expect(attached.prompt(attached.handle, "hello", "key-1")).resolves.toMatchObject({
+			clientRef: "key-1",
+		});
+		expect(transport.controls.filter(call => call.operation === "turn.prompt")).toHaveLength(1);
+		await attached.stop();
+	});
+
+	test("detach never cancels or closes the child; cancel and close are separate explicit actions", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		await attached.prompt(attached.handle, "run", "prompt-1");
+		await attached.stop();
+		expect(transport.operatorAborts).toHaveLength(0);
+		expect(transport.closeCalls).toBe(0);
+
+		const cancelTransport = new FakeTransport();
+		const cancelSession = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport: cancelTransport,
+		});
+		await cancelSession.start();
+		const cancelled = await cancelSession.cancelActiveTurn("turn");
+		expect(cancelled.aborted).toBe(true);
+		expect(cancelTransport.operatorAborts).toEqual(["turn"]);
+		expect(cancelTransport.closeCalls).toBe(0);
+		expect(cancelTransport.controls.some(call => call.operation === "turn.abort")).toBe(false);
+		await cancelSession.stop();
+		expect(cancelTransport.closeCalls).toBe(0);
+
+		const closeTransport = new FakeTransport();
+		const closeSession = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport: closeTransport,
+		});
+		await closeSession.start();
+		await expect(closeSession.closeSession()).resolves.toEqual({ status: "closed" });
+		expect(closeTransport.closeCalls).toBe(1);
+		expect(closeTransport.operatorAborts).toHaveLength(0);
+		expect(closeSession.connectionState).toBe("closed");
+		await closeSession.stop();
+		expect(closeTransport.closeCalls).toBe(1);
+	});
+
+	test("pending interactions parse asks, permissions, and gates and refuse stale ids", async () => {
+		const transport = new FakeTransport();
+		transport.asks = [
+			{
+				id: "ask-1",
+				question: "Choose a plan",
+				options: ["Plan A", "Plan B"],
+				interaction: "selector",
+				controls: [{ id: "navigation_forward", kind: "navigation", label: "Done", enabled: true }],
+				recommendedIndex: 1,
+			},
+		];
+		transport.permissions = [
+			{
+				id: "perm-1",
+				toolCall: { name: "bash", arguments: { command: "rm -rf /tmp/x" } },
+				options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			},
+		];
+		transport.gates = [
+			{
+				gate_id: "gate-1",
+				tag: "pending",
+				stage: "deep-interview",
+				kind: "ask",
+				schema: { type: "object", properties: { selected: { items: { enum: ["Alpha", "Beta"] } } } },
+				context: { title: "Clarify", prompt: "Which direction?" },
+			},
+		];
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		const pending = attached.pendingInteractions();
+		expect(pending.map(item => item.kind)).toEqual(["ask", "permission", "gate"]);
+		const ask = pending.find(item => item.kind === "ask");
+		expect(ask?.kind === "ask" ? ask.recommendedIndex : undefined).toBe(1);
+		const gate = pending.find(item => item.kind === "gate");
+		expect(gate?.kind === "gate" ? gate.choices.map(choice => choice.label) : []).toEqual(["Alpha", "Beta"]);
+		await attached.answerAsk("ask:ask-1", { kind: "value", value: "Plan A" });
+		await attached.answerPermission("permission:perm-1", "allow");
+		await attached.answerGate("gate:gate-1", { selected: ["Alpha"], other: false, action: "answer" });
+		expect(transport.controls.map(call => call.operation)).toEqual([
+			"ask.answer",
+			"permission.respond",
+			"workflow.gate_answer",
+		]);
+		await expect(attached.answerAsk("ask:missing", { kind: "value", value: "A" })).rejects.toMatchObject({
+			code: "stale_request",
+		});
+		await attached.stop();
+	});
+
+	test("keeps router retries alive when a live session connects after the router startup budget", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-slow-connect-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "slow-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		const connectGate = Promise.withResolvers<void>();
+		let connectAttempts = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			attachmentReadyTimeoutMs: 2_000,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					connectAttempts += 1;
+					await connectGate.promise;
+					return attachRouterClient(sessionId, repo);
+				},
+				startupAttachBudgetMs: 25,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			const starting = attached.start();
+			await waitFor(() => connectAttempts === 1, "router never attempted the live session connect");
+			await Bun.sleep(60);
+			expect(attached.connectionState).toBe("connecting");
+			connectGate.resolve();
+			await starting;
+			expect(attached.connectionState).toBe("attached");
+			expect(connectAttempts).toBe(1);
+		} finally {
+			connectGate.resolve();
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("reports a caller timeout separately from absence and keeps retries running", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-timeout-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "timeout-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		const connectGate = Promise.withResolvers<void>();
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			attachmentReadyTimeoutMs: 80,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					await connectGate.promise;
+					return attachRouterClient(sessionId, repo);
+				},
+				startupAttachBudgetMs: 15,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ code: "timeout" });
+			expect(attached.connectionState).toBe("connecting");
+			connectGate.resolve();
+			await waitFor(() => attached.connectionState === "attached", "router retry was stopped after timeout");
+		} finally {
+			connectGate.resolve();
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("reports definitive absence as unavailable without waiting for the readiness timeout", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-absent-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		let connectAttempts = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId: "missing-session",
+			pollIntervalMs: 0,
+			attachmentReadyTimeoutMs: 2_000,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, undefined),
+				createClient: async () => {
+					connectAttempts += 1;
+					throw new Error("missing session must not connect");
+				},
+				startupAttachBudgetMs: 25,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			const startedAt = Date.now();
+			await expect(attached.start()).rejects.toMatchObject({ code: "session_unavailable" });
+			expect(Date.now() - startedAt).toBeLessThan(1_000);
+			expect(attached.connectionState).toBe("unavailable");
+			expect(connectAttempts).toBe(0);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("broker operator abort stays within the control key limit for the longest canonical session id", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-long-id-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "a".repeat(128);
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		await writeBrokerDiscovery(agentDir, {
+			version: 1,
+			protocolVersion: 3,
+			packageGeneration: "test",
+			ownerId: "fixture",
+			pid: process.pid,
+			host: "127.0.0.1",
+			port: 12345,
+			url: "ws://127.0.0.1:12345",
+			token: "broker-token",
+			startedAt: 1,
+			heartbeatAt: Date.now(),
+		});
+		const globalCalls: Array<{
+			operation: string;
+			input: Record<string, unknown>;
+			options?: { idempotencyKey?: string };
+		}> = [];
+		const fakeBrokerClient = {
+			global: async (operation: string, input: Record<string, unknown>, options?: { idempotencyKey?: string }) => {
+				globalCalls.push({ operation, input, ...(options ? { options } : {}) });
+				return { ok: true, result: { aborted: true, turn: "stopped" } };
+			},
+			close: async () => {},
+		} as unknown as SdkClient;
+		const connectSpy = spyOn(SdkClient, "connect").mockResolvedValue(fakeBrokerClient);
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			controlMode: true,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => attachRouterClient(sessionId, repo),
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			await attached.cancelActiveTurn("turn");
+			await attached.cancelActiveTurn("owned");
+			expect(globalCalls).toHaveLength(2);
+			for (const call of globalCalls) {
+				expect(call.operation).toBe("session.control");
+				expect(call.input).toMatchObject({ sessionId, operation: "turn.abort" });
+				const key = call.options?.idempotencyKey;
+				expect(typeof key).toBe("string");
+				expect(new TextEncoder().encode(key ?? "").length).toBeLessThanOrEqual(128);
+				expect(key).not.toContain(sessionId);
+			}
+			expect(globalCalls[0]?.options?.idempotencyKey).not.toBe(globalCalls[1]?.options?.idempotencyKey);
+		} finally {
+			connectSpy.mockRestore();
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+});

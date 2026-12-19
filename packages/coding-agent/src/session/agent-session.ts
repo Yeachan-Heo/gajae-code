@@ -5261,6 +5261,7 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
+	#workflowHydrationEmptySessionId: string | undefined;
 	#restartCleanupCheckedOpen:
 		| {
 				identity: FreshAuditTransitionIdentity;
@@ -8517,7 +8518,9 @@ export class AgentSession {
 
 	/** Refresh durable workflow identity before a terminal or safety-sensitive operation. */
 	async refreshEffectiveActiveWorkflowSkillState(): Promise<{ skill: string; sessionId: string } | undefined> {
-		await this.#attachAskToolIfWorkflowActive();
+		// Safety-sensitive callers (such as the rescope guard) must observe
+		// cross-process workflow activation, so never trust a negative cache.
+		await this.#attachAskToolIfWorkflowActive(undefined, true);
 		return this.getEffectiveActiveWorkflowSkillState();
 	}
 
@@ -19150,7 +19153,7 @@ export class AgentSession {
 		}
 	}
 
-	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence): Promise<void> {
+	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, forceDurableRead = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
 		const promptGeneration = this.#promptGeneration;
@@ -19161,8 +19164,14 @@ export class AgentSession {
 			isCanonicalGjcWorkflowSkill(activeSkillState.skill)
 				? activeSkillState.skill
 				: undefined;
+		if (activeSkillState) this.#workflowHydrationEmptySessionId = undefined;
 		let activeSkill = inMemoryActiveSkill;
 		if (!activeSkill) {
+			if (this.#workflowHydrationEmptySessionId === sessionId && !forceDurableRead) {
+				if (this.#workflowHydrationRetrySessionId === sessionId) this.#workflowHydrationRetrySessionId = undefined;
+				if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+				return;
+			}
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19203,11 +19212,14 @@ export class AgentSession {
 				return;
 			if (retryHydration && !activeSkill) {
 				this.#workflowHydrationRetrySessionId = sessionId;
+				this.#workflowHydrationEmptySessionId = undefined;
 				return;
 			}
 		}
 		this.#workflowHydrationRetrySessionId = undefined;
+		if (!activeSkill && !activeSkillState) this.#workflowHydrationEmptySessionId = sessionId;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			this.#workflowHydrationEmptySessionId = undefined;
 			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
@@ -20606,6 +20618,7 @@ export class AgentSession {
 		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
 			this.#durableWorkflowSkillState = undefined;
 		}
+		if (active) this.#workflowHydrationEmptySessionId = undefined;
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();

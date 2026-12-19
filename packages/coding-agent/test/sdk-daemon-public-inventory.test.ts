@@ -42,6 +42,7 @@ const PATHS = [
 	"daemon stop",
 	"daemon restart",
 	"daemon reload",
+	"attach",
 ];
 const OPERATION_FLAGS: Record<string, string[]> = {
 	sdk: [],
@@ -144,6 +145,7 @@ const OPERATION_FLAGS: Record<string, string[]> = {
 	"daemon stop": ["all", "force", "graceful-timeout-ms", "kill-timeout-ms"],
 	"daemon restart": ["all", "force", "graceful-timeout-ms", "kill-timeout-ms", "spawn-if-stopped"],
 	"daemon reload": ["all", "force", "graceful-timeout-ms", "kill-timeout-ms", "spawn-if-stopped"],
+	attach: ["session", "read-only"],
 };
 function command(path: string) {
 	const descriptor = getPublicCommand(path.split(" "));

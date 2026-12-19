@@ -42,6 +42,9 @@ export class SessionHub extends Container {
 	#unsubscribeJobs?: () => void;
 	readonly #parentLabel: string;
 	readonly #formatKey: (key: KeyId) => string;
+	readonly #tabs: readonly HubTab[];
+	readonly #title: string;
+	readonly #banner?: () => readonly string[];
 	constructor(
 		readonly sessions: SessionObserverOverlayComponent,
 		readonly ledger: IrcObservationLedger,
@@ -50,12 +53,23 @@ export class SessionHub extends Container {
 		readonly callbacks: JobsOverlayCallbacks,
 		initial: HubTab = "Sessions",
 		id?: string,
-		options: { parentLabel?: string; formatKey?: (key: KeyId) => string } = {},
+		options: {
+			parentLabel?: string;
+			formatKey?: (key: KeyId) => string;
+			tabs?: readonly HubTab[];
+			title?: string;
+			banner?: () => readonly string[];
+		} = {},
 	) {
 		super();
 		this.#parentLabel = options.parentLabel ?? "Main";
 		this.#formatKey = options.formatKey ?? (key => key);
-		this.#activate(initial);
+		this.#tabs = options.tabs && options.tabs.length > 0 ? options.tabs : tabs;
+		this.#title =
+			options.title ??
+			`Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
+		this.#banner = options.banner;
+		this.#activate(this.#tabs.includes(initial) ? initial : this.#tabs[0]!);
 		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
 		this.#unsubscribeJobs = observer?.onChange?.(() => {
 			this.#jobs?.refresh();
@@ -143,8 +157,10 @@ export class SessionHub extends Container {
 				: matchesKey(key, "shift+tab") || matchesKey(key, "left")
 					? -1
 					: 0;
-		if (direction) {
-			this.#activate(tabs[(tabs.indexOf(this.#tab) + direction + tabs.length) % tabs.length]);
+		if (direction && this.#tabs.length > 1) {
+			this.#activate(
+				this.#tabs[(this.#tabs.indexOf(this.#tab) + direction + this.#tabs.length) % this.#tabs.length]!,
+			);
 			return;
 		}
 		if (this.#tab === "Sessions") this.sessions.handleInput(key);
@@ -211,35 +227,40 @@ export class SessionHub extends Container {
 		const lines = this.#jobs.render(width);
 		return Array.from({ length: height }, (_, index) => truncateToWidth(lines[index] ?? "", width));
 	}
-	#hint(): string {
+	#hint(width: number): string {
+		const multiTab = this.#tabs.length > 1;
+		const tabHint = multiTab ? "  Tab:tabs" : "";
 		if (this.#tab === "Sessions") {
-			const sessionHint = this.sessions.hubHint().replace("Esc:", `${this.#hubKeyLabel()}:`);
+			const sessionHint = this.sessions.hubHint(width).replace("Esc:", `${this.#hubKeyLabel()}:`);
+			const helpHint = this.#tabs.length === 1 && width < 52 ? "" : "  ?:help";
 			if (this.sessions.composing) return this.#help ? this.sessions.hubHelp() : sessionHint;
 			return this.#help
-				? `${this.sessions.hubHelp().replace("Esc:", `${this.#hubKeyLabel()}:`)}  Tab:tabs  ?:close`
-				: `${sessionHint}  Tab:tabs  ?:help`;
+				? `${this.sessions.hubHelp().replace("Esc:", `${this.#hubKeyLabel()}:`)}${tabHint}  ?:close`
+				: `${sessionHint}${tabHint}${helpHint}`;
 		}
 		if (this.#tab === "Jobs") {
 			const back = this.#backHint("main");
-			if (!this.#jobs) return `${back}  Tab:tabs  ?:help`;
+			if (!this.#jobs) return `${back}${tabHint}  ?:help`;
 			if (this.#jobs.confirming) return "y:confirm  n/Esc:cancel";
 			if (this.#jobs.inDetail)
 				return this.#help
 					? "Tab/Shift+Tab:tabs  j/k:select  Enter:choose  Esc:list  ?:close"
-					: "j/k:select  Enter:choose  Esc:list  Tab:tabs  ?:help";
+					: `j/k:select  Enter:choose  Esc:list${tabHint}  ?:help`;
 			return this.#help
 				? "Tab/Shift+Tab:tabs  j/k:select  Enter:detail  Esc:main  ?:close"
-				: `j/k:select  Enter:detail  ${this.#backHint("main")}  Tab:tabs  ?:help`;
+				: `j/k:select  Enter:detail  ${this.#backHint("main")}${tabHint}  ?:help`;
 		}
 		return this.#help
 			? "Tab/Shift+Tab:tabs  j/k:scroll  PgUp/PgDn:page  g:first  G:follow  Esc:main  ?:close"
-			: `j/k:scroll  g:first  G:follow  ${this.#backHint("main")}  Tab:tabs  ?:help`;
+			: `j/k:scroll  g:first  G:follow  ${this.#backHint("main")}${tabHint}  ?:help`;
 	}
 	#headerLines(width: number): string[] {
 		const sessions = this.sessions.hubSummary();
 		const jobs = this.#jobsData();
-		const title = `Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
-		const rightHint = this.sessions.composing || this.#jobs?.confirming ? "" : "Tab:tabs  ?:help";
+		const title = this.#title;
+		const multiTab = this.#tabs.length > 1;
+		const rightHint =
+			this.sessions.composing || this.#jobs?.confirming ? "" : `${multiTab ? "Tab:tabs  " : ""}?:help`;
 		const tabEntries: { name: HubTab; label: string }[] = [
 			{
 				name: "Sessions",
@@ -249,6 +270,7 @@ export class SessionHub extends Container {
 			{ name: "IRC", label: `IRC ${this.ledger.unreadCount} unread` },
 		];
 		const tabsLine = tabEntries
+			.filter(tab => this.#tabs.includes(tab.name))
 			.map(tab => {
 				if (tab.name === this.#tab) return theme.bg("selectedBg", theme.bold(theme.fg("text", `[${tab.label}]`)));
 				return theme.fg("muted", tab.label);
@@ -260,18 +282,23 @@ export class SessionHub extends Container {
 				: this.#tab === "Jobs"
 					? jobs.summary
 					: `${this.ledger.unreadCount} unread · ${this.ledger.getHistoryRecords().length} retained`;
+		const banner = (this.#banner?.() ?? []).map(line => ` ${truncateToWidth(clean(line), Math.max(1, width - 1))}`);
 		return [
 			fitLeftRight(` ${theme.bold(clean(title))}`, rightHint ? `${rightHint} ` : "", width),
 			` ${truncateToWidth(tabsLine, Math.max(1, width - 1))}`,
 			` ${truncateToWidth(theme.fg("muted", clean(summary)), Math.max(1, width - 1))}`,
+			...banner,
 		];
 	}
 	override render(width: number) {
 		const height = Math.max(1, process.stdout.rows || 40);
 		const bordered = height >= 10;
+		const bannerLines = (this.#banner?.() ?? []).length;
 		const headerRows = bordered ? 0 : height >= 4 ? 1 : 0;
 		const hintVisible = bordered || height >= 6;
-		const bodyHeight = bordered ? Math.max(1, height - 7) : Math.max(1, height - headerRows - (hintVisible ? 1 : 0));
+		const bodyHeight = bordered
+			? Math.max(1, height - 7 - bannerLines)
+			: Math.max(1, height - headerRows - (hintVisible ? 1 : 0));
 		let body: string[];
 		if (this.#tab === "Sessions") body = this.#renderSessions(width, bodyHeight);
 		else if (this.#tab === "Jobs") body = this.#renderJobs(width, bodyHeight);
@@ -287,11 +314,11 @@ export class SessionHub extends Container {
 		let hint: string | undefined;
 		if (bordered) {
 			header = this.#headerLines(width);
-			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
+			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width);
 		} else {
 			const tabsLine = this.#headerLines(width)[1] ?? "";
 			header = height >= 4 ? [tabsLine] : [];
-			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
+			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width) : undefined;
 		}
 		const lines = [
 			...(bordered ? new DynamicBorder().render(width) : []),

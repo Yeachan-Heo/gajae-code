@@ -526,17 +526,21 @@ function normalizeRoundZeroOptionalNulls(arguments_: Record<string, unknown>): R
 		}
 	}
 	if (Array.isArray(normalizedQuestion.options)) {
-		normalizedQuestion.options = normalizedQuestion.options.map(option => {
-			if (
-				!isPlainRecord(option) ||
-				!Object.hasOwn(option, "is_approval_option") ||
-				option.is_approval_option !== null
-			)
-				return option;
-			const { is_approval_option: _isApprovalOption, ...rest } = option;
-			changed = true;
-			return rest;
+		let optionsChanged = false;
+		const normalizedOptions = normalizedQuestion.options.map(option => {
+			if (!isPlainRecord(option)) return option;
+			if (Object.hasOwn(option, "is_approval_option") && option.is_approval_option === null) {
+				const normalizedOption = { ...option };
+				delete normalizedOption.is_approval_option;
+				optionsChanged = true;
+				return normalizedOption;
+			}
+			return option;
 		});
+		if (optionsChanged) {
+			normalizedQuestion.options = normalizedOptions;
+			changed = true;
+		}
 	}
 	const normalizedDeepInterview = { ...question.deepInterview };
 	for (const key of ["round_id", "confused_terms", "references"] as const) {
