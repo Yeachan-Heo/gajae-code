@@ -4,6 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
 import fc from "fast-check";
+import { writethroughNoop } from "../src/lsp";
+import { getOrCreateClient } from "../src/lsp/client";
+import { applyTextEdits } from "../src/lsp/edits";
+import { readLocationContext, resolveSymbolColumn } from "../src/lsp/utils";
 import {
 	getActiveWorkspaceConfinement,
 	readFileTextInsideActiveWorkspace,
@@ -18,6 +22,13 @@ async function rootIdentity(dir: string): Promise<string> {
 }
 
 describe("--confine path boundary", () => {
+	it("refuses language server acquisition in a confined session", async () => {
+		const root = process.cwd();
+		await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+			const config = { command: "unused-test-lsp", fileTypes: ["ts"], rootMarkers: [] };
+			await expect(getOrCreateClient(config, root)).rejects.toThrow("Language servers are disabled");
+		});
+	});
 	it("accepts the root and a descendant, and rejects a parent", () => {
 		const root = path.join(os.tmpdir(), "confine-root");
 		expect(pathEscapesWorkspace(root, root)).toBe(false);
@@ -487,6 +498,63 @@ describe("--confine path boundary", () => {
 			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
+	it.skipIf(process.platform === "win32")(
+		"keeps LSP location context, symbol lookup, and text edits inside the root",
+		async () => {
+			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-lsp-")));
+			const root = path.join(parent, "root");
+			const outside = path.join(parent, "secret.ts");
+			const linked = path.join(root, "linked.ts");
+			const inside = path.join(root, "inside.ts");
+			await fs.mkdir(root);
+			await fs.writeFile(outside, "const secret = 1;\n");
+			await fs.writeFile(inside, "const inside = 1;\n");
+			await fs.symlink(outside, linked);
+			const edit = [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: "let" }];
+			try {
+				await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+					expect(await readLocationContext(linked, 1)).toEqual([]);
+					expect(await readLocationContext(outside, 1)).toEqual([]);
+					expect(await readLocationContext(inside, 1, 0)).toEqual(["1: const inside = 1;"]);
+					await expect(resolveSymbolColumn(linked, 1, "secret")).rejects.toThrow(/outside/);
+					await expect(applyTextEdits(linked, edit)).rejects.toThrow(/outside/);
+					await applyTextEdits(inside, edit);
+				});
+				expect(await fs.readFile(outside, "utf8")).toBe("const secret = 1;\n");
+				expect(await fs.readFile(inside, "utf8")).toBe("let inside = 1;\n");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("publishes writethrough edits through the confined walk", async () => {
+		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-writethrough-"));
+		const root = path.join(parent, "root");
+		const outside = path.join(parent, "outside");
+		await fs.mkdir(root);
+		await fs.mkdir(outside);
+		await fs.writeFile(path.join(root, "inside.txt"), "before\n");
+		await fs.symlink(outside, path.join(root, "linked"));
+		try {
+			await runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), async () => {
+				await writethroughNoop(
+					path.join(root, "inside.txt"),
+					"after\n",
+					undefined,
+					Bun.file(path.join(root, "inside.txt")),
+				);
+				await expect(writethroughNoop(path.join(root, "linked", "new.txt"), "escaped\n")).rejects.toThrow(
+					/outside/,
+				);
+			});
+			expect(await fs.readFile(path.join(root, "inside.txt"), "utf8")).toBe("after\n");
+			expect(await fs.readdir(outside)).toEqual([]);
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"refuses a missing-target write through path-utils when a parent is swapped for an outside symlink after admission",
 		async () => {

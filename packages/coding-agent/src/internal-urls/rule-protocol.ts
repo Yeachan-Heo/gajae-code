@@ -4,7 +4,9 @@
  * URL forms:
  * - rule://<name> - Reads rule content
  */
-import { getActiveRules } from "../capability/rule";
+import { pathIsWithin } from "@gajae-code/utils";
+import { getActiveRules, getActiveRulesConfinedRoot } from "../capability/rule";
+import { getActiveWorkspaceConfinement } from "../tools/path-utils";
 import type { InternalResource, InternalUrl, ProtocolHandler } from "./types";
 
 export class RuleProtocolHandler implements ProtocolHandler {
@@ -12,6 +14,19 @@ export class RuleProtocolHandler implements ProtocolHandler {
 	readonly immutable = true;
 
 	async resolve(url: InternalUrl): Promise<InternalResource> {
+		// The snapshot is process-global; a confined call reads it only when a session
+		// confined to this root, or to an ancestor of it (a task child confined to a
+		// subdirectory of its parent's root), loaded it.
+		const confinement = getActiveWorkspaceConfinement();
+		const rulesRoot = getActiveRulesConfinedRoot();
+		if (
+			confinement &&
+			(rulesRoot === undefined || (rulesRoot !== confinement.root && !pathIsWithin(rulesRoot, confinement.root)))
+		) {
+			throw new Error(
+				"rule:// is unavailable in this confined session: the loaded rules belong to another session.",
+			);
+		}
 		const rules = getActiveRules();
 
 		const ruleName = url.rawHost || url.hostname;
