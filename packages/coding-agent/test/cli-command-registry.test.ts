@@ -118,7 +118,9 @@ describe("CLI command registry", () => {
 
 	it("resolves attach --agent-dir to the parent-scoped broker directory", () => {
 		expect(resolveAttachAgentDir("/tmp/custom agent dir")).toBe(path.resolve("/tmp/custom agent dir"));
-		expect(resolveAttachAgentDir(" ")).toBe(getAgentDir());
+		expect(resolveAttachAgentDir("/tmp/custom agent dir ")).toBe(path.resolve("/tmp/custom agent dir "));
+		expect(resolveAttachAgentDir(" ")).toBe(path.resolve(" "));
+		expect(resolveAttachAgentDir("")).toBe(getAgentDir());
 		expect(resolveAttachAgentDir(undefined)).toBe(getAgentDir());
 	});
 });
