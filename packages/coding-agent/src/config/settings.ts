@@ -254,6 +254,7 @@ type SettingsPatch = {
 	readonly revision: number;
 	readonly modelRole?: string;
 	readonly legacyFallbackMigration?: boolean;
+	readonly roleWriteRoles?: readonly (readonly [ModelProfileRoleWriteSettingsPath, string])[];
 };
 
 type PendingSaveSlot = {
@@ -1575,6 +1576,39 @@ export class Settings implements NotificationSettingsReader {
 		this.#set(path, value, true);
 	}
 
+	#roleWriteRolesForPendingPatches(
+		current: Readonly<Record<string, unknown>>,
+		patches: readonly SettingsPatch[],
+	): Array<readonly [ModelProfileRoleWriteSettingsPath, string]> {
+		const roles = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+		const add = (settingsPath: ModelProfileRoleWriteSettingsPath, role: string) => {
+			if (!role) return;
+			const key = `${settingsPath}:${role}`;
+			if (!roles.has(key)) roles.set(key, [settingsPath, role]);
+		};
+		const addRecord = (settingsPath: ModelProfileRoleWriteSettingsPath, value: unknown) => {
+			if (!value || typeof value !== "object" || Array.isArray(value)) return;
+			for (const role of Object.keys(value as Record<string, unknown>)) add(settingsPath, role);
+		};
+		for (const patch of patches) {
+			if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+			if (patch.path === "modelRoles" && patch.modelRole !== undefined) {
+				add("modelRoles", patch.modelRole);
+			} else if (patch.path === "modelRoles") {
+				addRecord("modelRoles", getByPath(current, ["modelRoles"]));
+				addRecord("modelRoles", patch.value);
+			} else if (patch.path === "task.agentModelOverrides") {
+				addRecord("task.agentModelOverrides", getByPath(current, ["task", "agentModelOverrides"]));
+				addRecord("task.agentModelOverrides", patch.value);
+			} else if (patch.path.startsWith("modelRoles.")) {
+				add("modelRoles", patch.path.slice("modelRoles.".length));
+			} else if (patch.path.startsWith("task.agentModelOverrides.")) {
+				add("task.agentModelOverrides", patch.path.slice("task.agentModelOverrides.".length));
+			}
+		}
+		return [...roles.values()];
+	}
+
 	#recordDurableRoleWriteGeneration(
 		roles: readonly (readonly [ModelProfileRoleWriteSettingsPath, string])[],
 	): SettingsPatch | undefined {
@@ -1583,12 +1617,18 @@ export class Settings implements NotificationSettingsReader {
 		if (roleWritePatch?.op !== "set") return undefined;
 		const value = structuredClone(roleWritePatch.value);
 		setByPath(this.#global, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH.split("."), structuredClone(value));
+		const roleMap = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+		for (const entry of this.#modified.get(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH)?.roleWriteRoles ?? []) {
+			roleMap.set(`${entry[0]}:${entry[1]}`, entry);
+		}
+		for (const entry of roles) roleMap.set(`${entry[0]}:${entry[1]}`, entry);
 		const revision = ++this.#nextRevision;
 		const patch: SettingsPatch = {
 			path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 			value,
 			generation: ++this.#nextGeneration,
 			revision,
+			roleWriteRoles: [...roleMap.values()],
 		};
 		this.#pathRevisions.set(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, revision);
 		this.#modified.set(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, patch);
@@ -6790,7 +6830,27 @@ export class Settings implements NotificationSettingsReader {
 						}
 						this.#fenceNotificationValidationForExternalDurableDelta(current, captured);
 						durableBeforeWrite = structuredClone(current);
-						for (const patch of captured) applySettingsPatch(current, patch);
+						const roleWritePatchEntry = captured.find(
+							patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+						);
+						const hasRoleWritePatch = roleWritePatchEntry !== undefined;
+						const pendingRoleWriteRoles = hasRoleWritePatch
+							? (roleWritePatchEntry.roleWriteRoles ?? this.#roleWriteRolesForPendingPatches(current, captured))
+							: [];
+						for (const patch of captured) {
+							if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+							applySettingsPatch(current, patch);
+						}
+						if (hasRoleWritePatch && pendingRoleWriteRoles.length > 0) {
+							const rebased = buildDurableModelProfileRoleWritePatch(current, pendingRoleWriteRoles);
+							if (rebased?.op === "set") {
+								setByPath(
+									current,
+									MODEL_PROFILE_ROLE_WRITES_SETTING_PATH.split("."),
+									structuredClone(rebased.value),
+								);
+							}
+						}
 						return { shouldWrite: captured.length > 0 };
 					},
 					shouldWrite: result => result.shouldWrite,

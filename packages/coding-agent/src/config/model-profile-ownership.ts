@@ -152,10 +152,23 @@ export function buildDurableModelProfileRoleWritePatch(
 		changed = true;
 	}
 	if (!changed) return undefined;
-	if (Object.keys(generations).length > MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS) {
-		throw new RangeError(
-			`Model-profile role-write ledger exceeds ${MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS} roles; refusing to record another role write.`,
-		);
+	if (Object.keys(generations).length >= MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS) {
+		// Compact retired entries instead of rejecting valid writes: roles absent from
+		// both durable role maps that are not part of this write cannot affect a
+		// current baseline's value diff, and retaining them forever grows the ledger
+		// with historical custom role keys.
+		const activeKeys = new Set<string>();
+		for (const role of modelProfileRoleNamesFromRecord(rawValueAtPath(current, "modelRoles"))) {
+			activeKeys.add(modelProfileRoleWriteKey("modelRoles", role));
+		}
+		for (const role of modelProfileRoleNamesFromRecord(rawValueAtPath(current, "task.agentModelOverrides"))) {
+			activeKeys.add(modelProfileRoleWriteKey("task.agentModelOverrides", role));
+		}
+		const touchedKeys = new Set<string>();
+		for (const [settingsPath, role] of roles) touchedKeys.add(modelProfileRoleWriteKey(settingsPath, role));
+		for (const key of Object.keys(generations)) {
+			if (!activeKeys.has(key) && !touchedKeys.has(key)) delete generations[key];
+		}
 	}
 	return {
 		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,

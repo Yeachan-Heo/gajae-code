@@ -3380,6 +3380,8 @@ export interface AgentSessionProfileInstalledOverrideState {
 	preProfileModel: Model | undefined;
 	projectSourcedActivation?: boolean;
 	activationRoleWrites?: Readonly<Record<string, number>>;
+	activationDurableModelRoles?: Readonly<Record<string, ModelSelectorValue>>;
+	activationDurableAgentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
 }
 
 export interface PreparedProfileModelSelection {
@@ -3735,6 +3737,12 @@ export class AgentSession {
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
 	#activeProfileActivationRoleWrites: Record<string, number> = {};
+	#activeProfileActivationDurableRoles:
+		| {
+				modelRoles: Record<string, ModelSelectorValue>;
+				agentModelOverrides: Record<string, ModelSelectorValue>;
+		  }
+		| undefined;
 	#activeProfileManualModelRoles = new Set<string>();
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
@@ -26206,8 +26214,10 @@ export class AgentSession {
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
 			this.#activeProfileActivationRoleWrites = {};
+			this.#activeProfileActivationDurableRoles = undefined;
 		} else if (!activatedByThisProcess) {
 			this.#activeProfileActivationRoleWrites = {};
+			this.#activeProfileActivationDurableRoles = undefined;
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
@@ -27088,6 +27098,7 @@ export class AgentSession {
 			this.#activeProfileInstalledAgentOverrideValues.clear();
 			this.#activeProfileConfiguredAgentModelOverrides.clear();
 			this.#activeProfileActivationRoleWrites = {};
+			this.#activeProfileActivationDurableRoles = undefined;
 		}
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
 			this.#modelRegistry.reapplyConfiguredModelBindings(this.settings);
@@ -27172,9 +27183,15 @@ export class AgentSession {
 		}
 		this.#activeProfileManualModelRoles = new Set(manual?.modelRoles ?? []);
 		this.#activeProfileManualAgentModelOverrides = new Set(manual?.agentModelOverrides ?? []);
-		this.#activeProfileActivationRoleWrites = readDurableModelProfileRoleWrites(
-			this.settings.getGlobal("modelProfile.roleWrites"),
-		);
+		if (this.#activeProfileActivationDurableRoles === undefined) {
+			this.#activeProfileActivationDurableRoles = {
+				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
+				agentModelOverrides: structuredClone(this.settings.getGlobal("task.agentModelOverrides") ?? {}),
+			};
+			this.#activeProfileActivationRoleWrites = readDurableModelProfileRoleWrites(
+				this.settings.getGlobal("modelProfile.roleWrites"),
+			);
+		}
 		const activeDefaultChain = this.getConfiguredModelChainState("default");
 		const effectiveDefaultChain =
 			configuredDefaultChain ??
@@ -27202,6 +27219,14 @@ export class AgentSession {
 			preProfileModel: this.#preProfileModel,
 			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
 			activationRoleWrites: { ...this.#activeProfileActivationRoleWrites },
+			...(this.#activeProfileActivationDurableRoles
+				? {
+						activationDurableModelRoles: structuredClone(this.#activeProfileActivationDurableRoles.modelRoles),
+						activationDurableAgentModelOverrides: structuredClone(
+							this.#activeProfileActivationDurableRoles.agentModelOverrides,
+						),
+					}
+				: {}),
 		};
 	}
 
@@ -27220,6 +27245,13 @@ export class AgentSession {
 		this.#activatedModelProfileProjectSourced =
 			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
 		this.#activeProfileActivationRoleWrites = state.activationRoleWrites ? { ...state.activationRoleWrites } : {};
+		this.#activeProfileActivationDurableRoles =
+			state.activationDurableModelRoles !== undefined || state.activationDurableAgentModelOverrides !== undefined
+				? {
+						modelRoles: structuredClone(state.activationDurableModelRoles ?? {}),
+						agentModelOverrides: structuredClone(state.activationDurableAgentModelOverrides ?? {}),
+					}
+				: undefined;
 	}
 
 	/** Drop the recorded profile-installed override keys after materialization. */
@@ -27233,6 +27265,7 @@ export class AgentSession {
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 		this.#activeProfileConfiguredDefaultChain = undefined;
 		this.#activeProfileActivationRoleWrites = {};
+		this.#activeProfileActivationDurableRoles = undefined;
 	}
 
 	/** Current profile-installed override keys, for deriving the activation base. */
@@ -37589,6 +37622,9 @@ export class AgentSession {
 				this.#activeProfileInstalledAgentOverrideValues,
 			);
 			const previousActiveProfileActivationRoleWrites = { ...this.#activeProfileActivationRoleWrites };
+			const previousActiveProfileActivationDurableRoles = this.#activeProfileActivationDurableRoles
+				? structuredClone(this.#activeProfileActivationDurableRoles)
+				: undefined;
 			const previousActiveProfileManualModelRoles = new Set(this.#activeProfileManualModelRoles);
 			const previousActiveProfileManualAgentModelOverrides = new Set(this.#activeProfileManualAgentModelOverrides);
 			const previousActiveProfileConfiguredAgentModelOverrides = new Set(
@@ -38246,6 +38282,7 @@ export class AgentSession {
 					previousActiveProfileInstalledAgentOverrideValues,
 				);
 				this.#activeProfileActivationRoleWrites = { ...previousActiveProfileActivationRoleWrites };
+				this.#activeProfileActivationDurableRoles = previousActiveProfileActivationDurableRoles;
 				this.#activeProfileManualModelRoles = new Set(previousActiveProfileManualModelRoles);
 				this.#activeProfileManualAgentModelOverrides = new Set(previousActiveProfileManualAgentModelOverrides);
 				this.#activeProfileConfiguredAgentModelOverrides = new Set(

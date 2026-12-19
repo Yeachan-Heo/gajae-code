@@ -522,6 +522,7 @@ function mergeProfileOwnedMaterializedRoles(
 	stagingRoleWrites: Readonly<Record<string, number>>,
 	currentRoleWrites: Readonly<Record<string, number>>,
 	activationRoleWrites: Readonly<Record<string, number>> | undefined,
+	activationDurableRoles: Readonly<Record<string, ModelSelectorValue>> | undefined,
 	untrackedDurableWrite: boolean,
 	ownedRoles: Readonly<Record<string, ModelSelectorValue>>,
 	concretizeRoles: Set<string>,
@@ -539,6 +540,14 @@ function mergeProfileOwnedMaterializedRoles(
 		if (
 			activationRoleWrites !== undefined &&
 			(activationRoleWrites[writeKey] ?? 0) !== (currentRoleWrites[writeKey] ?? 0)
+		)
+			continue;
+		// Preserve a durable role change made after activation and adopted by
+		// configuration reload, even when the legacy writer did not advance the
+		// generation ledger.
+		if (
+			activationDurableRoles !== undefined &&
+			!selectorValuesEqual(activationDurableRoles[role], durableRoles[role])
 		)
 			continue;
 		// A same-value write by an older client leaves our generation marker
@@ -576,7 +585,10 @@ function materializationRoleBases(
 		? readDurableModelProfileRoleWritesFromRaw(current)
 		: readDurableModelProfileRoleWrites(options.settings.getGlobal("modelProfile.roleWrites"));
 	const baselineRoleWrites = durableBaseline?.roleWrites ?? currentRoleWrites;
-	const activationRoleWrites = options.session.getProfileInstalledOverrideState?.().activationRoleWrites;
+	const installedState = options.session.getProfileInstalledOverrideState?.();
+	const activationRoleWrites = installedState?.activationRoleWrites;
+	const activationDurableModelRoles = installedState?.activationDurableModelRoles;
+	const activationDurableAgentModelOverrides = installedState?.activationDurableAgentModelOverrides;
 	const currentConfigFingerprint = readSettingsConfigFingerprint(options.settings);
 	const currentConfigWriteEpoch = readSettingsDurableWriteEpoch(options.settings);
 	const untrackedDurableWrite =
@@ -595,6 +607,7 @@ function materializationRoleBases(
 		baselineRoleWrites,
 		currentRoleWrites,
 		activationRoleWrites,
+		activationDurableModelRoles,
 		untrackedDurableWrite,
 		owned.modelRoles,
 		concretizeModelRoles,
@@ -606,6 +619,7 @@ function materializationRoleBases(
 		baselineRoleWrites,
 		currentRoleWrites,
 		activationRoleWrites,
+		activationDurableAgentModelOverrides,
 		untrackedDurableWrite,
 		owned.agentModelOverrides,
 		concretizeAgentModelOverrides,

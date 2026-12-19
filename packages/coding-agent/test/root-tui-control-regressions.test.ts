@@ -754,6 +754,47 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
 	});
 
+	it("preserves a legacy durable role edit adopted by hot reload before default selection", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		const configPath = path.join(f.agentDir, "config.yml");
+		const modelsPath = path.join(f.agentDir, "models.yml");
+		const config = Bun.YAML.parse(await Bun.file(configPath).text()) as {
+			task?: { agentModelOverrides?: Record<string, unknown> };
+		};
+		// An older process rewrites a profile-owned role without advancing the new role-write ledger.
+		config.task = {
+			...config.task,
+			agentModelOverrides: { ...config.task?.agentModelOverrides, executor: selectedSelector },
+		};
+		await Bun.write(configPath, JSON.stringify(config));
+		const modelsText = await Bun.file(modelsPath).text();
+		const candidate: ConfigHotReloadCandidate = {
+			revision: 1,
+			config: { path: configPath, text: await Bun.file(configPath).text(), identity: "config-1" },
+			models: { path: modelsPath, text: modelsText, identity: "models-1" },
+		};
+		await expect(f.session.reloadConfiguration(candidate, new AbortController().signal)).resolves.toMatchObject({
+			applied: true,
+		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(selectedSelector);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
+	});
+
 	it("preserves a role reasserted by a base-version client during default selection", async () => {
 		const f = await fixture();
 		await activatePreset(f);
