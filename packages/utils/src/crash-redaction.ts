@@ -32,6 +32,7 @@ const AUTHORIZATION_HEADER_PREFIX = String.raw`(?<![A-Za-z0-9_-])((?:\\*["'\x60]
 const CREDENTIAL_COMPOUND_FIELD_PREFIX =
 	"(?:api|account|access|refresh|id|session|client|aws|secret|private|encryption|signing|key)";
 const CREDENTIAL_VALUE_QUOTED_BOUNDARY = String.raw`(?=$|[\s,;}):.\]]|/?>)`;
+const CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN = new RegExp(`^${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`);
 const CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN = String.raw`[^\s,;}\]]*`;
 const CREDENTIAL_AUTHORIZATION_VALUE_PATTERN = new RegExp(
 	String.raw`${AUTHORIZATION_HEADER_PREFIX}(?!\s*(?:["'«\x60]|\\+["'\x60]))(?:(?!\\+n|\\+r\\+n)[^\r\n])+`,
@@ -371,8 +372,9 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
-		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
+	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && redacted.includes("\n")) {
+		redacted = redactMultilineQuotedCredentials(redacted, rules);
+		if (hasColon) redacted = redactFoldedHeaders(redacted, rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
@@ -572,34 +574,115 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
+interface MultilineQuotedValueEnd {
+	readonly end: number;
+	readonly resume: number;
+}
+
+/**
+ * Find where a quoted credential value ends. A closed quote followed by a value
+ * boundary ends the value; otherwise every continuation line is treated as part
+ * of the ambiguous value through the end of the text.
+ *
+ * Scanning starts immediately after the opening quote and advances linearly;
+ * single-line fields never scan ahead to the end of their opening line.
+ */
+function findMultilineQuotedValueEnd(
+	text: string,
+	start: number,
+	quote: string,
+	openingBackslashCount: number,
+): MultilineQuotedValueEnd {
+	const escapedDelimiter = openingBackslashCount > 0;
+	let index = start;
+	let onOpeningLine = true;
+	while (index < text.length) {
+		const character = text[index];
+		if (character === "\\") {
+			if (!escapedDelimiter) {
+				if (text[index + 1] === "\n") onOpeningLine = false;
+				index += 2;
+				continue;
+			}
+			let runEnd = index;
+			while (text[runEnd + 1] === "\\") runEnd++;
+			const backslashCount = runEnd - index + 1;
+			const next = text[runEnd + 1];
+			if (next === quote) {
+				const quoteIndex = runEnd + 1;
+				const escaped = backslashCount % 2 === 1;
+				const matchesOpening = backslashCount === openingBackslashCount;
+				let lineEnd = quoteIndex + 1;
+				while (lineEnd < text.length && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd++;
+				const lineContinuation = /^\\+$/.test(text.slice(quoteIndex + 1, lineEnd));
+				// An odd backslash run escapes the quote unless it matches the opening
+				// delimiter's run. On the opening line an inline suffix stays with the
+				// line-bounded redactor, but a trailing backslash continues the line so
+				// closure stays ambiguous; later lines require a value boundary.
+				const closed = onOpeningLine
+					? !lineContinuation
+					: CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(quoteIndex + 1, quoteIndex + 3));
+				if ((!escaped || matchesOpening) && closed) return { end: index, resume: quoteIndex + 1 };
+				index = quoteIndex + 1;
+				continue;
+			}
+			index = runEnd + 1;
+			continue;
+		}
+		if (character === quote) {
+			if (!escapedDelimiter) {
+				// A quote closed on the opening line leaves any adjacent suffix to the
+				// line-bounded scalar redactor instead of consuming subsequent lines.
+				if (onOpeningLine) return { end: index, resume: index + 1 };
+				// A closed value can itself contain assignment-shaped lines. Only use
+				// the close when the quote belongs to the next field.
+				if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1, index + 3)))
+					return { end: index, resume: index + 1 };
+			}
+			index++;
+			continue;
+		}
+		if (character === "\n") onOpeningLine = false;
+		index++;
+	}
+	return { end: text.length, resume: text.length };
+}
+
+/** Mask each logical line of an ambiguous multiline value, preserving LF/CRLF endings. */
+function redactMultilineQuotedValueLines(value: string): string {
+	const lines = value.split("\n");
+	let output = "";
+	for (let index = 0; index < lines.length; index++) {
+		if (index > 0) output += "\n";
+		const line = lines[index]!;
+		const hasCarriageReturn = line.endsWith("\r");
+		if (index === lines.length - 1 && line === "") continue;
+		output += hasCarriageReturn ? "«redacted»\r" : "«redacted»";
+	}
+	return output;
+}
+
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
-		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
+		// String.raw keeps the delimiter backslash run as a regex quantifier.
+		const pattern = new RegExp(
+			`${prefix}${String.raw`(\\*)(["'\x60])`}`,
+			prefix === rules.assignmentPrefix ? "gi" : "g",
+		);
 		let output = "";
 		let copied = 0;
 		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 			const start = pattern.lastIndex;
-			const quote = match[2];
-			let end = start;
-			for (; end < text.length; end++) {
-				if (text[end] === "\\") {
-					end++;
-					continue;
-				}
-				if (text[end] === quote) break;
-			}
+			const openingBackslashCount = match[2]?.length ?? 0;
+			const quote = match[3]!;
+			const { end, resume } = findMultilineQuotedValueEnd(text, start, quote, openingBackslashCount);
 			const value = text.slice(start, end);
 			if (value.includes("\n")) {
-				output +=
-					text.slice(copied, start) +
-					value
-						.split("\n")
-						.map(() => "«redacted»")
-						.join("\n");
+				output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
 				copied = end;
 			}
-			pattern.lastIndex = Math.min(end + 1, text.length);
+			pattern.lastIndex = Math.min(resume, text.length);
 		}
 		if (copied > 0) text = output + text.slice(copied);
 	}

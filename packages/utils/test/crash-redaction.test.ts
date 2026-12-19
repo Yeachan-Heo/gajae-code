@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { redactCrashSecrets, redactCrashSecretsV1 } from "../src/crash-redaction";
+import { redactCrashSecrets, redactCrashSecretsPreservingLines, redactCrashSecretsV1 } from "../src/crash-redaction";
 
 const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
@@ -19,6 +19,214 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(redactCrashSecrets('Authorization:\nreturn "opaque-private-value";')).toBe(
 			'Authorization:\nreturn "«redacted»";',
 		);
+	});
+
+	it("masks frame-shaped continuations and later lines after unterminated quoted values", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					"database: postgresql+asyncpg://host/db",
+					'password="secret',
+					"    at stackFrame (file.ts:1:2)",
+					"after=keep",
+				].join(newline);
+				expect(redact(input)).toBe(
+					["database: postgresql+asyncpg://host/db", 'password="«redacted»', "«redacted»", "«redacted»"].join(
+						newline,
+					),
+				);
+			}
+			expect(redact('token: "prefix\n  continuation-secret\nend"')).toBe(
+				'token: "«redacted»\n«redacted»\n«redacted»"',
+			);
+		}
+	});
+
+	it("conservatively masks opaque unindented continuations after unterminated quotes", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					"Error: boom",
+					'password: "unterminated',
+					"opaque-secret-value",
+					"    at keptFrame (app.ts:3:1)",
+				].join(newline);
+				const redacted = redact(input);
+				expect(redacted).not.toContain("unterminated");
+				expect(redacted).not.toContain("opaque-secret-value");
+				expect(redacted.split(/\r?\n/)).toEqual([
+					"Error: boom",
+					'password: "«redacted»',
+					"«redacted»",
+					"«redacted»",
+				]);
+			}
+		}
+	});
+
+	it("masks assignment- and header-shaped lines inside unterminated quoted credentials", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					'password: "unterminated',
+					"debug=opaque-secret",
+					"X-Debug: opaque-header-secret",
+					"    at keptFrame (app.ts:3:1)",
+				].join(newline);
+				const redacted = redact(input);
+				expect(redacted).not.toContain("opaque-secret");
+				expect(redacted).not.toContain("opaque-header-secret");
+				expect(redacted.split(/\r?\n/)).toEqual([
+					'password: "«redacted»',
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+				]);
+			}
+			expect(redact('password: "unterminated\ndebug=opaque-secret').split("\n")).toEqual([
+				'password: "«redacted»',
+				"«redacted»",
+			]);
+		}
+	});
+
+	it("masks frame-shaped continuations inside unterminated quoted credentials", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					'password: "unterminated',
+					"at =opaque-assignment-secret",
+					"at = opaque-spaced-secret",
+					"at noon",
+					"debug=opaque-prose-secret",
+					"    at frameLike (not-a-location)",
+					"    at stackFrame (file.ts:1:2) trailing=opaque-tail-secret",
+					"    at keptFrame (app.ts:3:1)",
+					"after=opaque-after-frame-secret",
+					"    at laterFrame (app.ts:4:1)",
+					"tail=opaque-tail-secret",
+				].join(newline);
+				const redacted = redact(input);
+				for (const secret of [
+					"unterminated",
+					"opaque-assignment-secret",
+					"opaque-spaced-secret",
+					"noon",
+					"debug=",
+					"opaque-prose-secret",
+					"not-a-location",
+					"opaque-tail-secret",
+					"opaque-after-frame-secret",
+				]) {
+					expect(redacted).not.toContain(secret);
+				}
+				expect(redacted.split(/\r?\n/)).toEqual([
+					'password: "«redacted»',
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+					"«redacted»",
+				]);
+			}
+		}
+	});
+
+	it("masks synthetic stack-frame shapes inside unterminated quoted credentials", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const frames = [
+					"+    at async publish (file.ts:2:3)",
+					"    at fn (C:\\gjc\\file.ts:9:1)",
+					"    at /opt/app/file.ts:3:4",
+					"    at fn (node:internal/process/task_queues:105:5)",
+				];
+				const redacted = redact(['password: "operating-secret', ...frames].join(newline));
+				expect(redacted.split(/\r?\n/)).toEqual(['password: "«redacted»', ...frames.map(() => "«redacted»")]);
+			}
+			expect(redact('password="    at frame (file.ts:1:2)\nnext-secret')).toBe('password="«redacted»\n«redacted»');
+		}
+	});
+
+	it("masks escaped interior quotes and keeps ambiguous continuations masked", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const escapedOpening = `password=\\"prefix\\"\\${newline}leak=opaque-secret`;
+				const escapedOddInterior = `password=\\"prefix\\\\\\"${newline}leak=opaque-secret`;
+				for (const input of [escapedOpening, escapedOddInterior]) {
+					for (const secret of ["prefix", "leak=opaque-secret"]) expect(redact(input)).not.toContain(secret);
+					const lines = redact(input).split(/\r?\n/);
+					expect(lines[0]).toContain("«redacted»");
+					expect(lines[1]).toBe("«redacted»");
+				}
+				const evenClosing = `password=\\"prefix\\\\"${newline}next=keep`;
+				const redacted = redact(evenClosing);
+				expect(redacted).not.toContain("prefix");
+				expect(redacted.split(/\r?\n/)[1]).toBe("next=keep");
+			}
+		}
+	});
+
+	it("scans many adjacent single-line credential fields linearly", () => {
+		const fieldCount = 4000;
+		const fields = Array.from({ length: fieldCount }, (_, index) => `token="value-${index}"`).join(" ");
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const redacted = redact(`${fields} trailing=keep`);
+			expect((redacted.match(/token="«redacted»"/g) ?? []).length).toBe(fieldCount);
+			expect(redacted.endsWith(" trailing=keep")).toBe(true);
+			expect(redacted).not.toContain("value-");
+		}
+	});
+
+	it("masks folded values after blank lines for both LF and CRLF", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = ['password: "unterminated', "", "  continuation-secret"].join(newline);
+				expect(redact(input).split(/\r?\n/)).toEqual(['password: "«redacted»', "«redacted»", "«redacted»"]);
+			}
+		}
+	});
+
+	it("masks closed multiline quoted values with unindented continuations in both redactors", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact('password="first\nsecond"\nafter=keep')).toBe('password="«redacted»\n«redacted»"\nafter=keep');
+			expect(redact('url=https://example.invalid\npassword="first\nsecond"\nafter=keep')).toBe(
+				'url=https://example.invalid\npassword="«redacted»\n«redacted»"\nafter=keep',
+			);
+			expect(redact('token: "prefix\ncontinuation-secret\nend" note=keep')).toBe(
+				'token: "«redacted»\n«redacted»\n«redacted»" note=keep',
+			);
+			expect(redact("token: 'prefix\ncontinuation-secret\nend'\nsafe=keep")).toBe(
+				"token: '«redacted»\n«redacted»\n«redacted»'\nsafe=keep",
+			);
+			expect(redact("token: `prefix\ncontinuation-secret\nend`\nsafe=keep")).toBe(
+				"token: `«redacted»\n«redacted»\n«redacted»`\nsafe=keep",
+			);
+			expect(redact('password="first\npart=inside\nlast"\nafter=keep')).toBe(
+				'password="«redacted»\n«redacted»\n«redacted»"\nafter=keep',
+			);
+			expect(redact('password="first\r\nsecond"\r\nafter=keep')).toBe(
+				'password="«redacted»\r\n«redacted»"\r\nafter=keep',
+			);
+		}
+	});
+
+	it("preserves following diagnostics after closed multiline credentials before />", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				expect(redact(['password="first', 'second"/>', "after=diagnostic-keep"].join(newline))).toBe(
+					['password="«redacted»', '«redacted»"/>', "after=diagnostic-keep"].join(newline),
+				);
+				expect(redact(['password=\\"first', 'second\\"/>', "after=diagnostic-keep"].join(newline))).toBe(
+					['password=\\"«redacted»', '«redacted»\\"/>', "after=diagnostic-keep"].join(newline),
+				);
+			}
+		}
 	});
 
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
@@ -105,6 +313,12 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(redactCrashSecretsV1("pwd=secret123")).toBe("pwd=«redacted»");
 		expect(redactCrashSecretsV1("userPw=secret123")).toBe("userPw=secret123");
 		expect(redactCrashSecretsV1("userPwd=secret123")).toBe("userPwd=«redacted»");
+		expect(redactCrashSecretsV1('password: "unterminated\nopaque-secret-value')).toBe(
+			'password: "«redacted»\nopaque-secret-value',
+		);
+		expect(redactCrashSecretsV1('password: "unterminated\ndebug=opaque-secret')).toBe(
+			'password: "«redacted»\ndebug=opaque-secret',
+		);
 		expect(redactCrashSecrets("pw=secret123")).toBe("pw=«redacted»");
 		expect(redactCrashSecrets("userPw=secret123")).toBe("userPw=«redacted»");
 	});
