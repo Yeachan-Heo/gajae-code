@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as zlib from "node:zlib";
 import { Anthropic } from "@anthropic-ai/sdk";
 import { Effort, supportsAnthropicOnDemandCompaction } from "../src/model-thinking";
 import { ANTHROPIC_COMPACTION_BETA, streamAnthropic } from "../src/providers/anthropic";
@@ -27,6 +28,11 @@ const model: Model<"anthropic-messages"> = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 128_000,
+};
+
+const firstPartyModel: Model<"anthropic-messages"> = {
+	...model,
+	baseUrl: "https://api.anthropic.com",
 };
 
 const assistantTurn: AssistantMessage = {
@@ -119,11 +125,20 @@ interface Captured {
 	beta: string;
 }
 
+function parseCapturedBody(init: RequestInit | undefined): Record<string, unknown> {
+	const raw = init?.body;
+	const bytes = typeof raw === "string" ? new TextEncoder().encode(raw) : raw instanceof Uint8Array ? raw : undefined;
+	if (bytes && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+		return JSON.parse(new TextDecoder().decode(zlib.gunzipSync(bytes))) as Record<string, unknown>;
+	}
+	return JSON.parse(String(raw)) as Record<string, unknown>;
+}
+
 function capturingFetch(respond: () => Response): { fetch: FetchImpl; calls: Captured[] } {
 	const calls: Captured[] = [];
 	const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
 		calls.push({
-			body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			body: parseCapturedBody(init),
 			beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
 		});
 		return respond();
@@ -137,7 +152,7 @@ function capturingFetchByCall(respond: (call: Captured, index: number) => Respon
 	const calls: Captured[] = [];
 	const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
 		const call = {
-			body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			body: parseCapturedBody(init),
 			beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
 		};
 		calls.push(call);
@@ -445,7 +460,7 @@ describe("Anthropic on-demand compaction request", () => {
 
 	it("sends the compaction beta header per request for an injected client", async () => {
 		const { fetch, calls } = capturingFetch(() => compactionResponse("Injected summary."));
-		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch });
+		const client = new Anthropic({ apiKey: "test-key", baseURL: firstPartyModel.baseUrl, fetch });
 
 		const message = await streamAnthropic(model, context, {
 			client,
@@ -463,7 +478,7 @@ describe("Anthropic on-demand compaction request", () => {
 
 	it("leaves an injected-client ordinary request without a beta header", async () => {
 		const { fetch, calls } = capturingFetch(() => textResponse("plain"));
-		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch });
+		const client = new Anthropic({ apiKey: "test-key", baseURL: firstPartyModel.baseUrl, fetch });
 
 		await streamAnthropic(model, context, { client }).result();
 
@@ -825,7 +840,7 @@ describe("Anthropic signed compaction block preservation", () => {
 		};
 
 		const result = await streamAnthropic(
-			model,
+			firstPartyModel,
 			{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
 			{ apiKey: "test-key", fetch },
 		).result();
@@ -842,7 +857,7 @@ describe("Anthropic signed compaction block preservation", () => {
 
 	it("sends the compaction beta for an injected client replaying a signed block", async () => {
 		const { fetch, calls } = capturingFetch(() => textResponse("Next answer."));
-		const client = new Anthropic({ apiKey: "test-key", baseURL: model.baseUrl, fetch });
+		const client = new Anthropic({ apiKey: "test-key", baseURL: firstPartyModel.baseUrl, fetch });
 		const providerPayload: AnthropicCompactionPayload = {
 			type: "anthropicCompaction",
 			provider: "anthropic",
@@ -890,6 +905,128 @@ describe("Anthropic signed compaction block preservation", () => {
 		expect(messages[0]).not.toEqual({ role: "assistant", content: [providerPayload.block] });
 		expect(beta.split(",")).not.toContain(ANTHROPIC_COMPACTION_BETA);
 	});
+
+	it("replays a signed block only on a compaction-capable first-party model and endpoint", async () => {
+		const providerPayload: AnthropicCompactionPayload = {
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+		};
+		for (const [label, candidate] of [
+			["custom endpoint", model],
+			["unsupported model", { ...firstPartyModel, id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }],
+		] as const) {
+			const { fetch, calls } = capturingFetch(() => textResponse("Next answer."));
+			const summaryMessage: Message = {
+				role: "user",
+				content: [{ type: "text", text: "<summary>Signed summary.</summary>" }],
+				providerPayload,
+				timestamp: 3,
+			};
+
+			await streamAnthropic(
+				candidate,
+				{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+				{ apiKey: "test-key", fetch },
+			).result();
+
+			expect(calls).toHaveLength(1);
+			const messages = calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
+			expect(messages[0]?.role, label).toBe("user");
+			expect(JSON.stringify(messages[0]), label).toContain("Signed summary.");
+			expect(JSON.stringify(messages), label).not.toContain('"type":"compaction"');
+			expect(calls[0].beta.split(","), label).not.toContain(ANTHROPIC_COMPACTION_BETA);
+		}
+	});
+
+	it("keeps a recorded user-language line visible outside a replayed signed block", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("Next answer."));
+		const providerPayload: AnthropicCompactionPayload = {
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+		};
+		const summaryMessage: Message = {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "<summary>## Goal\nEarlier work.\n\n## Constraints & Preferences\n- User language: Korean</summary>",
+				},
+			],
+			providerPayload,
+			timestamp: 3,
+		};
+
+		await streamAnthropic(
+			firstPartyModel,
+			{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+			{ apiKey: "test-key", fetch },
+		).result();
+
+		expect(calls).toHaveLength(1);
+		const messages = calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
+		expect(messages[0]).toEqual({ role: "assistant", content: [providerPayload.block] });
+		expect(JSON.stringify(messages.slice(1))).toContain("- User language: Korean");
+	});
+
+	for (const [label, replace] of [
+		["drops", (request: { messages: Array<{ role: string; content: unknown }> }) => request.messages.slice(1)],
+		[
+			"alters",
+			(request: { messages: Array<{ role: string; content: unknown }> }) =>
+				request.messages.map((message, index) =>
+					index === 0 && Array.isArray(message.content)
+						? {
+								...message,
+								content: message.content.map(block =>
+									(block as { type?: string }).type === "compaction"
+										? { ...(block as Record<string, unknown>), signature: "altered-signature" }
+										: block,
+								),
+							}
+						: message,
+				),
+		],
+	] as const) {
+		it(`rejects a native compaction request whose payload hook ${label} the prior signed compaction block`, async () => {
+			const { fetch, calls } = capturingFetch(() => compactionResponse("Incomplete summary."));
+			const providerPayload: AnthropicCompactionPayload = {
+				type: "anthropicCompaction",
+				provider: "anthropic",
+				block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+			};
+			const summaryMessage: Message = {
+				role: "user",
+				content: [{ type: "text", text: "<summary>Signed summary.</summary>" }],
+				providerPayload,
+				timestamp: 3,
+			};
+
+			const result = await streamAnthropic(
+				firstPartyModel,
+				{
+					...context,
+					messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }],
+				},
+				{
+					apiKey: "test-key",
+					fetch,
+					compaction: { type: "summarize" },
+					onPayload: async payload => {
+						const request = payload as {
+							messages: Array<{ role: string; content: unknown }>;
+						} & Record<string, unknown>;
+						return { ...request, messages: replace(request) };
+					},
+				},
+			).result();
+
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("signed compaction block");
+			expect(calls).toHaveLength(0);
+		});
+	}
 
 	it("rejects a compaction request whose payload hook drops signed thinking", async () => {
 		const { fetch, calls } = capturingFetch(() => compactionResponse("Incomplete summary."));

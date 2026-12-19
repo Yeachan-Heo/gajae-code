@@ -239,6 +239,46 @@ describe("deobfuscateSessionContext", () => {
 		expect(getSessionMessageEntryId(resultMessage)).toBe("entry-2");
 		expect(getSessionMessageViewportAnchorId(resultMessage)).toBe("live-anchor-2");
 	});
+
+	it("keeps opaque signed compaction payloads out of session deobfuscation", () => {
+		const secret = "signed-block-secret-value";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }], TEST_KEY);
+		const placeholder = obfuscator.obfuscate(secret);
+		const providerPayload = {
+			type: "anthropicCompaction" as const,
+			provider: "anthropic",
+			block: {
+				type: "compaction" as const,
+				content: `Summary keeps ${placeholder}`,
+				signature: "opaque-signature",
+			},
+		};
+		const message = {
+			role: "user" as const,
+			content: `Displayed summary keeps ${placeholder}`,
+			providerPayload,
+			timestamp: 1,
+		};
+		const context: SessionContext = {
+			messages: [message],
+			thinkingLevel: "off",
+			models: {},
+			configuredModelChains: {},
+			injectedTtsrRules: [],
+			ttsrMessageCount: 0,
+			selectedMCPToolNames: [],
+			hasPersistedMCPToolSelection: false,
+			mode: "none",
+		};
+
+		const result = deobfuscateSessionContext(context, obfuscator);
+		const resultMessage = result.messages[0];
+		if (resultMessage.role !== "user") throw new Error(`Expected user message, got ${resultMessage.role}`);
+		expect(resultMessage.content).toBe(`Displayed summary keeps ${secret}`);
+		expect(resultMessage.providerPayload).toEqual(providerPayload);
+		expect(JSON.stringify(resultMessage.providerPayload)).not.toContain(secret);
+		expect(JSON.stringify(resultMessage.providerPayload)).toContain(placeholder);
+	});
 });
 
 describe("SecretObfuscator single-pass equivalence", () => {

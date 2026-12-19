@@ -509,6 +509,18 @@ function escapeRegex(value: string): string {
 const RESTART_SEED_TYPE: typeof import("../fresh-audit/evidence").FRESH_AUDIT_RESTART_MESSAGE_TYPE =
 	"fresh-audit-restart";
 
+function isOpaqueSignedAnthropicCompactionPayload(record: Record<string, unknown>): boolean {
+	if (record.type !== "anthropicCompaction") return false;
+	const block = record.block;
+	if (block === null || typeof block !== "object" || Array.isArray(block)) return false;
+	const candidate = block as Record<string, unknown>;
+	return (
+		candidate.type === "compaction" &&
+		typeof candidate.signature === "string" &&
+		candidate.signature.trim().length > 0
+	);
+}
+
 /** Deep-walk an object, transforming all string values. */
 function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 	if (typeof obj === "string") {
@@ -525,6 +537,11 @@ function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 	}
 	if (obj !== null && typeof obj === "object") {
 		const record = obj as Record<string, unknown>;
+		// The signed compaction block is opaque and its signature covers its exact bytes.
+		// Deobfuscating a masked placeholder inside it would send the raw secret when replayed.
+		if (isOpaqueSignedAnthropicCompactionPayload(record)) {
+			return obj;
+		}
 		// A projected seed was authorized in this exact masked form. File/tool data that
 		// happens to contain the same role and type has no session message identity.
 		if (

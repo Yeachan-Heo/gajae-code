@@ -5,6 +5,7 @@
  * with the reason recorded; other models keep the local path.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as zlib from "node:zlib";
 import { TOOL_IMAGE_UNTRUSTED_NOTICE } from "@gajae-code/agent-core";
 import {
 	type CompactionPreparation,
@@ -44,6 +45,11 @@ const OPUS: Model = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 128_000,
+};
+
+const FIRST_PARTY_OPUS: Model = {
+	...OPUS,
+	baseUrl: "https://api.anthropic.com",
 };
 
 const SYSTEM_PROMPT = ["Live agent system prompt."];
@@ -202,13 +208,24 @@ interface WireCall {
 	beta: string;
 }
 
+function parseHookBody(init: RequestInit | undefined): Record<string, unknown> {
+	const raw = init?.body;
+	const bytes = typeof raw === "string" ? new TextEncoder().encode(raw) : raw instanceof Uint8Array ? raw : undefined;
+	if (bytes && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+		return JSON.parse(new TextDecoder().decode(zlib.gunzipSync(bytes))) as Record<string, unknown>;
+	}
+	return JSON.parse(String(raw)) as Record<string, unknown>;
+}
+
 function hookAnthropic(respond: (call: WireCall) => Response): { calls: WireCall[]; [Symbol.dispose](): void } {
 	const calls: WireCall[] = [];
 	const hook = hookFetch((input, init, next) => {
 		const url = input instanceof Request ? input.url : String(input);
-		if (!url.startsWith("https://gateway.example.test")) return next(input, init);
+		if (!url.startsWith("https://gateway.example.test") && !url.startsWith("https://api.anthropic.com")) {
+			return next(input, init);
+		}
 		const call = {
-			body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			body: parseHookBody(init),
 			beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
 		};
 		calls.push(call);
@@ -858,7 +875,44 @@ describe("Anthropic native compaction request (wire)", () => {
 		);
 
 		expect(wire.calls).toHaveLength(1);
+		const instructions = (wire.calls[0].body.compaction as { instructions: string }).instructions;
+		expect(instructions).toContain("- User language: Korean");
 		expect(result.summary).toContain("Finish the migration.");
+		expect(result.summary).toContain("- User language: Korean");
+	});
+
+	it("keeps the recorded user language visible when a signed block omits it on native compaction", async () => {
+		using wire = hookAnthropic(() => compactionResponse("## Goal\nFinish the migration."));
+		const previousSummary = "## Goal\nEarlier work.\n\n## Constraints & Preferences\n- User language: Korean";
+		const block = { type: "compaction" as const, content: "Earlier summary.", signature: "sig-previous" };
+		const providerPayload = { type: "anthropicCompaction" as const, provider: "anthropic", block };
+
+		const result = await compact(
+			preparation({
+				previousSummary,
+				previousSummaryMessage: createCompactionSummaryMessage(
+					previousSummary,
+					40_000,
+					"2026-12-01T10:00:00.000Z",
+					"Earlier short.",
+					providerPayload,
+				),
+				previousPreserveData: { anthropicNativeCompaction: { provider: "anthropic", block } },
+			}),
+			FIRST_PARTY_OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{ systemPrompt: SYSTEM_PROMPT, tools: TOOLS },
+		);
+
+		expect(wire.calls).toHaveLength(1);
+		const body = wire.calls[0].body;
+		const instructions = (body.compaction as { instructions: string }).instructions;
+		const messages = body.messages as WireMessage[];
+		expect(instructions).toContain("- User language: Korean");
+		expect(messages[0]).toEqual({ role: "assistant", content: [block] });
+		expect(JSON.stringify(messages.slice(1))).toContain("- User language: Korean");
 		expect(result.summary).toContain("- User language: Korean");
 	});
 
@@ -931,7 +985,7 @@ describe("Anthropic native compaction request (wire)", () => {
 		let calls = 0;
 		using wire = hookAnthropic(() => compactionResponse(++calls === 1 ? "First summary." : "Second summary."));
 
-		const first = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+		const first = await compact(preparation(), FIRST_PARTY_OPUS, "sk-ant-api-test", undefined, undefined, {
 			systemPrompt: SYSTEM_PROMPT,
 			tools: TOOLS,
 		});
@@ -958,7 +1012,7 @@ describe("Anthropic native compaction request (wire)", () => {
 				),
 				previousPreserveData: first.preserveData,
 			}),
-			OPUS,
+			FIRST_PARTY_OPUS,
 			"sk-ant-api-test",
 			undefined,
 			undefined,

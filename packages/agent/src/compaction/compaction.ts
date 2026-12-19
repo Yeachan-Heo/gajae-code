@@ -2368,6 +2368,10 @@ async function tryAnthropicNativeSummary(
 	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
 
 	const basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions);
+	const recordedUserLanguage = previousSummary ? findRecordedUserLanguage(previousSummary) : undefined;
+	const languageInstruction = recordedUserLanguage
+		? `\n\nThe previous summary records this user language preference; preserve it in your summary:\n${truncateTextToTokens(recordedUserLanguage.line, 128)}`
+		: "";
 	const hasAdditionalContext = Boolean(options.extraContext?.length);
 	const wrapper = prompt.render(compactionNativeInstructionsPrompt, {
 		system: SUMMARIZATION_SYSTEM_PROMPT,
@@ -2380,7 +2384,7 @@ async function tryAnthropicNativeSummary(
 	const renderedWrapper = hasAdditionalContext
 		? wrapper.replace(ADDITIONAL_CONTEXT_SLOT, () => formatAdditionalContext(options.extraContext).trimEnd())
 		: wrapper;
-	const instructions = `${renderedWrapper}\n\n${basePrompt}`;
+	const instructions = `${renderedWrapper}\n\n${basePrompt}${languageInstruction}`;
 
 	try {
 		// An update prompt without the summary it updates would let the reply overwrite it.

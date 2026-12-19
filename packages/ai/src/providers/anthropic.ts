@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { scheduler } from "node:timers/promises";
 import * as tls from "node:tls";
+import * as util from "node:util";
 import { gzipSync } from "node:zlib";
 import Anthropic, { type ClientOptions as AnthropicSdkClientOptions } from "@anthropic-ai/sdk";
 import type {
@@ -42,6 +43,7 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
+	supportsAnthropicOnDemandCompaction,
 } from "../model-thinking";
 import { calculateCost } from "../models";
 import { readProviderDiagnostic } from "../provider-diagnostic";
@@ -2516,8 +2518,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 	(async () => {
 		const startTime = Date.now();
 		let firstTokenTime: number | undefined;
+		const apiKey = options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "";
+		const resolvedBaseUrl =
+			resolveAnthropicBaseUrl(model, apiKey, options?.endpointConfiguration) ?? "https://api.anthropic.com";
+		const effectiveBaseUrl = options?.client?.baseURL ?? resolvedBaseUrl;
 		const carriesAnthropicCompactionBlock =
-			getReplayableAnthropicCompactionBlock(context.messages, model) !== undefined;
+			getReplayableAnthropicCompactionBlock(context.messages, model, effectiveBaseUrl) !== undefined;
 
 		const copilotDynamicHeaders =
 			model.provider === "github-copilot"
@@ -2558,7 +2564,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				client = options.client;
 				isOAuthToken = false;
 			} else {
-				const apiKey = options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "";
 				expectedCredentialAuthorization = expectedAnthropicCredentialAuthorization(model, apiKey, options);
 				const trackedFetch = wrapFetchForAuthorizationObservation(options?.fetch ?? fetch, authorization => {
 					dispatchedAuthorization = authorization;
@@ -2615,12 +2620,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				client = created.client;
 				isOAuthToken = created.isOAuthToken;
 			}
-			const baseUrl =
-				resolveAnthropicBaseUrl(
-					model,
-					options?.apiKey ?? getEnvApiKey(model.provider, options?.endpointConfiguration) ?? "",
-					options?.endpointConfiguration,
-				) ?? "https://api.anthropic.com";
+			const baseUrl = resolvedBaseUrl;
 			const providerSessionState = getAnthropicProviderSessionState(options?.providerSessionState);
 			let disableStrictTools =
 				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
@@ -2714,6 +2714,12 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				// the built conversion must still be present in the final wire payload.
 				if (options?.compaction) {
 					assertAnthropicCompactionRetainsSignedThinking(context.messages, nextParams.messages);
+					assertAnthropicCompactionRetainsSignedCompactionBlock(
+						context.messages,
+						nextParams.messages,
+						model,
+						effectiveBaseUrl,
+					);
 				}
 				// Managed-mode CPA steering (issue #4338): a previous managed attempt of
 				// this exact turn recorded a corrective tool-name message. Apply it only
@@ -4437,13 +4443,129 @@ export function normalizeCacheControlTtlOrdering(params: MessageCreateParamsStre
 	validateCacheControls(params as AnthropicCacheParams);
 }
 
+function canReplayAnthropicCompactionBlock(model: Model<"anthropic-messages">, baseUrl: string | undefined): boolean {
+	return (
+		model.api === "anthropic-messages" &&
+		model.provider === "anthropic" &&
+		supportsAnthropicOnDemandCompaction(model.id) &&
+		isAnthropicApiBaseUrl(baseUrl)
+	);
+}
+
 function getReplayableAnthropicCompactionBlock(
 	messages: readonly Message[],
 	model: Model<"anthropic-messages">,
+	baseUrl: string | undefined,
 ): AnthropicCompactionBlock | undefined {
+	if (!canReplayAnthropicCompactionBlock(model, baseUrl)) return undefined;
 	const first = messages[0];
 	if (!first || (first.role !== "user" && first.role !== "developer")) return undefined;
 	return getAnthropicCompactionPayload(first.providerPayload, model.provider)?.block;
+}
+
+/**
+ * A prior signed compaction block replaces the summary message it was replayed from.
+ * Reject a native compaction attempt that lost or changed it after conversion or a
+ * payload-hook replacement, so the caller falls back to local summarization instead
+ * of overwriting the prior preserve data with a summary of truncated history.
+ */
+function assertAnthropicCompactionRetainsSignedCompactionBlock(
+	source: readonly Message[],
+	wireMessages: unknown,
+	model: Model<"anthropic-messages">,
+	baseUrl: string | undefined,
+): void {
+	const expected = getReplayableAnthropicCompactionBlock(source, model, baseUrl);
+	if (!expected) return;
+	const first = Array.isArray(wireMessages) && wireMessages.length > 0 ? wireMessages[0] : undefined;
+	const retained =
+		isRecord(first) &&
+		first.role === "assistant" &&
+		Array.isArray(first.content) &&
+		first.content.length === 1 &&
+		util.isDeepStrictEqual(first.content[0], expected);
+	if (!retained) {
+		throw new Error("Anthropic native compaction conversion dropped or altered the signed compaction block");
+	}
+}
+
+const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User[ \t]+language[*_]*:[*_]*[ \t]*(.+?)[ \t]*$/i;
+const RECORDED_USER_LANGUAGE_PLACEHOLDER = /^(?:not\s+shown\s+here|none|unknown|n\/a)[\s.!]*$/i;
+const SUMMARY_HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*)$/;
+const MARKDOWN_FENCE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+const CANONICAL_CONSTRAINTS_HEADING = /^Constraints[ \t]+&[ \t]+Preferences$/i;
+const LEGACY_USER_LANGUAGE_HEADING = /^User[ \t]+Language$/i;
+
+function findRecordedUserLanguageLine(text: string): string | undefined {
+	let recorded: string | undefined;
+	let fence: { char: string; length: number } | undefined;
+	let inCanonicalSection = false;
+	let pendingLegacy = false;
+	for (const rawLine of text.split("\n")) {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		const fenceMarker = MARKDOWN_FENCE.exec(line);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			pendingLegacy = false;
+			continue;
+		}
+		if (/^[ \t]*>/.test(line)) {
+			pendingLegacy = false;
+			continue;
+		}
+		if (pendingLegacy) {
+			if (!line.trim()) continue;
+			pendingLegacy = false;
+			const heading = SUMMARY_HEADING.exec(line);
+			if (!heading) {
+				const value = line.trim();
+				if (
+					value &&
+					!value.startsWith("#") &&
+					!/^-{3,}$/.test(value) &&
+					!RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)
+				) {
+					recorded = `- User language: ${value}`;
+				}
+				continue;
+			}
+		}
+		const heading = SUMMARY_HEADING.exec(line);
+		if (heading) {
+			inCanonicalSection = false;
+			const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+			if (CANONICAL_CONSTRAINTS_HEADING.test(title)) inCanonicalSection = true;
+			else if (LEGACY_USER_LANGUAGE_HEADING.test(title)) pendingLegacy = true;
+			continue;
+		}
+		if (!inCanonicalSection) continue;
+		const match = RECORDED_USER_LANGUAGE_LINE.exec(line);
+		if (!match) continue;
+		const value = match[1].trim();
+		if (!value || RECORDED_USER_LANGUAGE_PLACEHOLDER.test(value)) continue;
+		recorded = `- User language: ${value}`;
+	}
+	return recorded;
+}
+
+function messageText(message: Message | undefined): string {
+	if (!message) return "";
+	if (typeof message.content === "string") return message.content;
+	return message.content
+		.filter((block): block is TextContent => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
 }
 
 /**
@@ -4528,7 +4650,12 @@ function buildParams(
 	// A compaction request may end on an assistant turn (the API only rejects a
 	// trailing unanswered tool call); the summarizer must not read the synthetic
 	// "Continue." transport marker as a user reply, so it is dropped there.
-	const messageOptions = options?.compaction ? { ...thinkingRepair, appendTrailingContinue: false } : thinkingRepair;
+	const effectiveBaseUrl = options?.client?.baseURL ?? baseUrl;
+	const messageOptions = {
+		...(thinkingRepair ?? {}),
+		...(options?.compaction ? { appendTrailingContinue: false } : {}),
+		baseUrl: effectiveBaseUrl,
+	};
 
 	const params: AnthropicSamplingParams = {
 		// [1m] is a Claude Code selector suffix; MiniMax Messages uses the bare M4 ID.
@@ -4693,6 +4820,7 @@ function buildParams(
 	// thinking. A valid response to that shorter history would hide the loss.
 	if (options?.compaction) {
 		assertAnthropicCompactionRetainsSignedThinking(context.messages, params.messages);
+		assertAnthropicCompactionRetainsSignedCompactionBlock(context.messages, params.messages, model, effectiveBaseUrl);
 	}
 
 	// Anthropic compares the latest assistant message against the turn it actually
@@ -4859,6 +4987,8 @@ export function convertAnthropicMessages(
 		repairAllAssistantThinking?: boolean;
 		/** Keep the synthetic trailing user turn for assistant-final requests. */
 		appendTrailingContinue?: boolean;
+		/** Effective endpoint the request is dispatched to, used to gate signed-block replay. */
+		baseUrl?: string;
 	},
 ): MessageParam[] {
 	const params: MessageParam[] = [];
@@ -4873,12 +5003,27 @@ export function convertAnthropicMessages(
 
 	// A signed on-demand compaction block replaces the messages it summarizes and
 	// goes first in `messages`, exactly as the API returned it (signature intact).
-	const compactionBlock = getReplayableAnthropicCompactionBlock(transformedMessages, model);
+	const compactionBlock = getReplayableAnthropicCompactionBlock(
+		transformedMessages,
+		model,
+		options?.baseUrl ?? model.baseUrl,
+	);
 	if (compactionBlock) {
 		params.push({
 			role: "assistant",
 			content: [structuredClone(compactionBlock) as unknown as ContentBlockParam],
 		});
+		// The signed block is immutable and carries whatever text the server returned.
+		// A recorded user-language line added to the readable summary afterwards must
+		// still reach the model on later requests instead of being hidden with the
+		// skipped summary message.
+		const recordedLanguage = findRecordedUserLanguageLine(messageText(transformedMessages[0]));
+		if (recordedLanguage && !findRecordedUserLanguageLine(compactionBlock.content)) {
+			params.push({
+				role: "user",
+				content: [{ type: "text", text: recordedLanguage }],
+			});
+		}
 	}
 
 	for (let i = 0; i < transformedMessages.length; i++) {
