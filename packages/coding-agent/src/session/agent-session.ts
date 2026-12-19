@@ -5257,7 +5257,7 @@ export class AgentSession {
 		| {
 				identity: FreshAuditTransitionIdentity;
 				transition: Promise<void> | undefined;
-				pending?: Promise<void>;
+				pending?: Promise<boolean>;
 				warning?: string;
 		  }
 		| undefined;
@@ -9809,10 +9809,10 @@ export class AgentSession {
 		const generation = manager.getSessionIdentityGeneration();
 		const recover = () => {
 			if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
-			return this.#checkRestartCleanup("turn")?.then(async () => {
+			return this.#checkRestartCleanup("turn")?.then(async recovered => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive();
+				if (recovered) await this.#attachAskToolIfWorkflowActive();
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -18977,7 +18977,7 @@ export class AgentSession {
 	}
 
 	/** Open hooks share a check. Turn admission must see receipts published after that check began. */
-	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<void> | undefined {
+	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<boolean> | undefined {
 		const manager = this.sessionManager;
 		const transition = this.#sessionTransitionCompletion;
 		const predecessor = this.#restartCleanupCheckedOpen;
@@ -19066,7 +19066,7 @@ export class AgentSession {
 		identity: FreshAuditTransitionIdentity,
 		cwd: string,
 		assertCurrent: () => void,
-	): Promise<void> {
+	): Promise<boolean> {
 		const { manager, sessionId } = identity;
 		try {
 			let unverified = false;
@@ -19100,8 +19100,10 @@ export class AgentSession {
 				assertCurrent();
 				this.#restartCleanupCheckedOpen.warning = undefined;
 			}
+			return recoveries.length > 0;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
+			return false;
 		}
 	}
 

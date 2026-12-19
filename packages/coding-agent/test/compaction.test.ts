@@ -730,7 +730,7 @@ describe("remote compaction setting", () => {
 		]);
 	});
 
-	it("uses the ChatGPT Codex compact endpoint for openai-codex models", async () => {
+	it("uses the ChatGPT Codex responses endpoint for openai-codex models", async () => {
 		const baseModel = getBundledModel("openai", "gpt-5.1");
 		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
 

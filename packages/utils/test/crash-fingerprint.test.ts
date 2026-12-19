@@ -95,6 +95,53 @@ describe("normalizeCrashFrames", () => {
 });
 
 describe("computeCrashFingerprint", () => {
+	it("keeps the frozen base v3 identity for a multiline Basic credential", () => {
+		// Frozen output of the base v3 redactor/normalizer at fe56a3fb81: both the scheme and
+		// the continuation token were replaced together.
+		const message = "Basic\nZml4dHVyZTpwYXNzd29yZA==";
+		const current = computeCrashFingerprint({ name: "Error", message, stack: "" }, OPTIONS);
+		expect(current.version).toBe(3);
+		expect(current.fingerprint).toBe("1ff9bf2ab48c25721e3b36af9bd89c0a");
+		expect(current.messageClass).toBe("«redacted-auth»");
+
+		// Persisted head text is masked as cue + continuation marker; it must normalize to the
+		// same identity so old and new records group together after upgrade.
+		const persisted = computeCrashFingerprint(
+			{ name: "Error", message: "Basic\n«redacted-auth»", stack: "" },
+			{ ...OPTIONS, alreadyMasked: true },
+		);
+		expect(persisted.fingerprint).toBe(current.fingerprint);
+		expect(persisted.messageClass).toBe(current.messageClass);
+
+		const header = computeCrashFingerprint(
+			{ name: "Error", message: "Authorization: Basic\nZml4dHVyZTpwYXNzd29yZA==", stack: "" },
+			OPTIONS,
+		);
+		expect(header.fingerprint).toBe("d94f9e1135962f9823f06d1ff6105e05");
+		expect(header.messageClass).toBe("Authorization: «redacted-auth»");
+	});
+
+	it("preserves the frozen base v3 identity for a literal cue and marker diagnostic", () => {
+		// Base v3 left `Bearer «redacted-auth»` unchanged and fingerprinted the literal text.
+		const message = "Bearer «redacted-auth»";
+		const literal = computeCrashFingerprint({ name: "Error", message, stack: "" }, OPTIONS);
+		expect(literal.fingerprint).toBe("5aa0c36cc6b2f50f11a3d15491de9010");
+		expect(literal.messageClass).toBe(message);
+
+		const persisted = computeCrashFingerprint(
+			{ name: "Error", message: "Basic «redacted-auth»", stack: "" },
+			{ ...OPTIONS, alreadyMasked: true, preserveV3LiteralAuthMarkers: true },
+		);
+		expect(persisted.fingerprint).toBe("df89ec92b3e6104dd6437b6c543fa6fc");
+		expect(persisted.messageClass).toBe("Basic «redacted-auth»");
+
+		const folded = computeCrashFingerprint(
+			{ name: "Error", message: "Basic «redacted-auth»", stack: "" },
+			{ ...OPTIONS, alreadyMasked: true },
+		);
+		expect(folded.fingerprint).toBe("1ff9bf2ab48c25721e3b36af9bd89c0a");
+	});
+
 	const stackFor = (root: string, line: number) =>
 		[
 			"Error: shared topic authority unavailable",
@@ -153,6 +200,16 @@ describe("computeCrashFingerprint", () => {
 		expect(computeCrashFingerprint(unchanged, OPTIONS).fingerprint).toBe(
 			computeCrashFingerprintV1(unchanged, OPTIONS).fingerprint,
 		);
+	});
+
+	it("keeps the v1 fingerprint stable when a malformed preamble precedes a closed container", () => {
+		// 40 collapsed `<path>` prefixes stay under the 512-byte message cap, so the closed
+		// container below them is still fingerprinted. The hash is base 9bfbc54f90's value.
+		const message = "/secret={unclosed\n".repeat(40) + "secret={\nbody: HISTORICAL_BODY\n}\n";
+		const historical = computeCrashFingerprintV1({ name: "Error", message, stack: "" }, OPTIONS);
+
+		expect(historical.version).toBe(1);
+		expect(historical.fingerprint).toBe("ec9d834e32c4de311d44ed855f610ab4");
 	});
 
 	it("never hashes raw path or secret text (only its normalized form)", () => {
