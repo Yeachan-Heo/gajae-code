@@ -8354,17 +8354,28 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 
 /**
  * Equal session id first, the same `id ===` check managed resume already uses.
- * Prefix matching stays for every other argument, in list order.
+ * Prefix matching stays for every other argument, in list order. For a confined launch
+ * rooted at `confinedRoot`, a prefix matches only sessions of that root, so another root's
+ * newer session cannot shadow it; an equal id still matches a session of another root,
+ * which the caller then refuses by name.
  */
 export function pickResumableSession(
 	sessions: readonly SessionInfo[],
 	sessionArg: string,
 	confined = false,
+	confinedRoot?: string,
 ): SessionInfo | undefined {
 	const eligible = sessions.filter(session => sessionMatchesConfinement(session, confined));
+	const prefixEligible =
+		confined && confinedRoot !== undefined
+			? eligible.filter(
+					session =>
+						session.cwd.length > 0 && resolveEquivalentPath(session.cwd) === resolveEquivalentPath(confinedRoot),
+				)
+			: eligible;
 	return (
 		eligible.find(session => session.id === sessionArg) ??
-		eligible.find(session => sessionMatchesResumeArg(session, sessionArg))
+		prefixEligible.find(session => sessionMatchesResumeArg(session, sessionArg))
 	);
 }
 
@@ -8381,7 +8392,7 @@ export async function resolveResumableSession(
 				? SessionManager.listForResumePickerReadOnly(cwd, sessionDir, storage)
 				: SessionManager.list(cwd, sessionDir, storage))
 		: await SessionManager.listManagedForResumePickerReadOnly(cwd, managedAgentDir, storage);
-	const localMatch = pickResumableSession(localSessions, sessionArg, confined);
+	const localMatch = pickResumableSession(localSessions, sessionArg, confined, cwd);
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
@@ -8391,7 +8402,7 @@ export async function resolveResumableSession(
 	}
 
 	const globalSessions = await SessionManager.listAll(storage, managedAgentDir);
-	const globalMatch = pickResumableSession(globalSessions, sessionArg, confined);
+	const globalMatch = pickResumableSession(globalSessions, sessionArg, confined, cwd);
 	if (!globalMatch) {
 		return undefined;
 	}
