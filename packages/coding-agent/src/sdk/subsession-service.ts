@@ -373,6 +373,7 @@ export class SubsessionService {
 		const clientRef = existing?.clientRef ?? randomUUID();
 		const result = Promise.resolve().then(async () => {
 			this.#assertOpen();
+			if (record.hostState !== "open") throw new SubsessionError("closed", "The child is not open for prompts.");
 			const admission = this.#jobs?.manager.reserveCapacity();
 			try {
 				const turn = copyTurn(await record.child.prompt(prompt, clientRef));
@@ -402,6 +403,7 @@ export class SubsessionService {
 	): Promise<"queued" | "acknowledged"> {
 		this.#assertOpen();
 		const record = this.#owned(handle);
+		if (record.hostState !== "open") throw new SubsessionError("closed", "The child is not open for steers.");
 		const expected = this.#turn(record, turn);
 		text(prompt, 1_000_000, "prompt");
 		text(requestKey, 256, "requestKey");
@@ -816,21 +818,25 @@ export class SubsessionService {
 		if (record.close) return record.close;
 		record.hostState = "closing";
 		for (const id of record.observations) this.#jobs?.manager.cancel(id, { ownerId: this.#jobs.ownerId });
-		record.close = Promise.resolve().then(async () => {
+		const deferred = Promise.withResolvers<"closed" | "uncertain">();
+		record.close = deferred.promise;
+		this.#emitRosterChange();
+		// Invoke child.close() synchronously so a closing child observes the close
+		// barrier before any queued prompt/steer can reach its dispatch boundary.
+		void (async () => {
 			try {
 				const state = await record.child.close();
 				record.hostState = state;
-				return state;
+				deferred.resolve(state);
 			} catch {
 				record.hostState = "uncertain";
-				return "uncertain";
+				deferred.resolve("uncertain");
 			} finally {
 				record.close = undefined;
 				this.#emitRosterChange();
 			}
-		});
-		this.#emitRosterChange();
-		return record.close;
+		})();
+		return deferred.promise;
 	}
 }
 

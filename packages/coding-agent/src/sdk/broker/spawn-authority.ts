@@ -40,6 +40,8 @@ export type SpawnClaimV2 = {
 	failure?: SpawnSubstrateFailure;
 	preSendLease?: { epoch: string; status: "owned" | "consumed" };
 	childId?: string;
+	/** Launch cwd committed before substrate launch so exact recovery can locate an unproved launch. */
+	launchCwd?: string;
 	/** Launch proof retained while registration is still unbound so a later retry can re-prove or close it. */
 	substrateProof?: SpawnSubstrateProof;
 	seed?: SeedDeliveryV2;
@@ -128,6 +130,12 @@ export interface SpawnSubstrateProvider {
 	/** Live-only host mapping; the substrate proof remains cleanup authority. */
 	resolveLifecycleOwner(proof: SpawnSubstrateProof, deadlineAt: number): Promise<SpawnLifecycleOwnerResolution>;
 	close(proof: SpawnSubstrateProof): Promise<{ ok: boolean; code?: string }>;
+	/**
+	 * Exact crash recovery for a claim interrupted before launch proof was persisted.
+	 * Returns `absent` only when no launch effect for this locator can exist;
+	 * `found` with the exact substrate proof when one exists; otherwise `uncertain`.
+	 */
+	recoverLaunch?(locator: SpawnLaunchLocator): Promise<SpawnLaunchRecovery>;
 }
 
 export type SpawnAuthorityCloseState = "active" | "close_requested" | "closed" | "uncertain";
@@ -194,6 +202,16 @@ export type SpawnAuthorityV1 = {
 /** The spawning master of one child session id and the canonical state roots its host registered in. */
 export type SpawnOwnerRecord = { ownerSessionId: string; stateRoots: ReadonlySet<string> };
 
+export type SpawnLaunchLocator = {
+	childSessionId: string;
+	cwd: string;
+};
+
+export type SpawnLaunchRecovery =
+	| { kind: "absent" }
+	| { kind: "found"; proof: SpawnSubstrateProof }
+	| { kind: "uncertain" };
+
 export type SpawnClaimTransition = {
 	claimId: string;
 	from: SpawnClaimV2["state"];
@@ -202,6 +220,8 @@ export type SpawnClaimTransition = {
 	leaseEpoch?: string;
 	/** The fresh child ID is committed before substrate launch. */
 	childId?: string;
+	/** The exact launch cwd is committed with the pre-launch transition. */
+	launchCwd?: string;
 	/** Launch proof may be appended to the pre-registration state for later reconciliation. */
 	substrateProof?: SpawnSubstrateProof;
 	/** Required for seed and terminal state transitions that carry Q26 facts. */
@@ -313,6 +333,7 @@ const CLAIM_KEYS = new Set([
 	"failure",
 	"preSendLease",
 	"childId",
+	"launchCwd",
 	"substrateProof",
 	"seed",
 	"authorityRef",
@@ -385,6 +406,16 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: Set<string>): boolean
 
 function isOpaque(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= 512;
+}
+
+function isLaunchCwd(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= 4096 &&
+		!value.includes("\0") &&
+		path.isAbsolute(value)
+	);
 }
 
 export function isTimestamp(value: unknown): value is number {
@@ -587,6 +618,7 @@ export function isSpawnClaimV2(value: unknown): value is SpawnClaimV2 {
 					(lease as { status?: unknown }).status === "consumed"))) &&
 		(claim.childId === undefined || isOpaque(claim.childId)) &&
 		(claim.worktree === undefined || isSpawnWorktreeIntentV1(claim.worktree)) &&
+		(claim.launchCwd === undefined || isLaunchCwd(claim.launchCwd)) &&
 		(claim.substrateProof === undefined || isSpawnSubstrateProof(claim.substrateProof)) &&
 		(claim.seed === undefined || isSeed(claim.seed)) &&
 		(claim.authorityRef === undefined || isOpaque(claim.authorityRef)) &&
@@ -1170,13 +1202,18 @@ export class SpawnAuthorityStore {
 						(transition.substrateProof !== undefined && !isSpawnSubstrateProof(transition.substrateProof)) ||
 						(current.state === "prepared" && transition.substrateProof !== undefined) ||
 						(current.state === "substrate_starting" && transition.substrateProof === undefined) ||
-						(current.state === "substrate_starting" && transition.childId !== current.childId)
+						(current.state === "substrate_starting" && transition.childId !== current.childId) ||
+						(current.state === "prepared" &&
+							transition.launchCwd !== undefined &&
+							!isLaunchCwd(transition.launchCwd)) ||
+						(current.state === "substrate_starting" && transition.launchCwd !== undefined)
 					)
 						throw new SpawnAuthorityTransitionError("invalid_transition");
 					next = {
 						...current,
 						state: "substrate_starting",
 						childId: transition.childId,
+						...(transition.launchCwd === undefined ? {} : { launchCwd: transition.launchCwd }),
 						...(transition.substrateProof === undefined ? {} : { substrateProof: transition.substrateProof }),
 					};
 					break;

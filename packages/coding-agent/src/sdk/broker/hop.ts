@@ -6,6 +6,10 @@ import type * as stream from "node:stream";
 import type { Process } from "@gajae-code/natives";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import type { BrokerHopMessage } from "./ensure";
+import {
+	readBrokerLaunchEnvProvenanceFrame,
+	writeBrokerLaunchEnvProvenanceFrame,
+} from "./launch-environment-provenance";
 
 /** Handoff protocol frames written to the trampoline's stdin. */
 export const BROKER_HANDOFF_ACKNOWLEDGEMENT = "GJC_BROKER_HANDOFF_ACK\n";
@@ -47,6 +51,7 @@ export async function runBrokerHopFromArgv(argv: string[]): Promise<void> {
 	}
 	if (!message.command?.file || !Array.isArray(message.command.args)) fail("broker hop message missing command");
 	try {
+		const launchProvenance = await readBrokerLaunchEnvProvenanceFrame(process.stdin);
 		// stderr is opened here by path: a parent fd number is meaningless in this process.
 		const stderr = message.stderrLogPath ? fs.openSync(message.stderrLogPath, "a") : "ignore";
 		// The broker inherits this process's environment, which the parent set to the
@@ -54,11 +59,13 @@ export async function runBrokerHopFromArgv(argv: string[]): Promise<void> {
 		const child = childProcess.spawn(message.command.file, message.command.args, {
 			detached: true,
 			windowsHide: true,
-			stdio: ["ignore", "ignore", stderr],
+			stdio: ["pipe", "ignore", stderr],
 			env: process.env,
 			...(message.cwd ? { cwd: message.cwd } : {}),
 		});
 		if (typeof stderr === "number") fs.closeSync(stderr);
+		child.stdin?.on("error", () => {});
+		writeBrokerLaunchEnvProvenanceFrame(child.stdin, launchProvenance.frame, { end: true });
 		const spawned = Promise.withResolvers<void>();
 		child.once("spawn", spawned.resolve);
 		child.once("error", spawned.reject);
@@ -71,7 +78,7 @@ export async function runBrokerHopFromArgv(argv: string[]): Promise<void> {
 			fail(`broker process identity could not be bound to the spawned child; ${cleanup}`);
 		}
 		const handoff = await writeBrokerHopReply(child, childReference, pid, writeBrokerHopStdout, () =>
-			waitForBrokerHandoffAcknowledgement(process.stdin),
+			waitForBrokerHandoffAcknowledgement(process.stdin, launchProvenance.remainder),
 		);
 		if (handoff.kind === "failed") fail(handoff.reason);
 		process.exit(0);
@@ -143,9 +150,9 @@ export function writeBrokerHopReplyForTest(
 	return writeBrokerHopReply(child, reference, pid, write, waitForAcknowledgement);
 }
 
-export function waitForBrokerHandoffAcknowledgement(input: stream.Readable): Promise<boolean> {
+export function waitForBrokerHandoffAcknowledgement(input: stream.Readable, initialReceived = ""): Promise<boolean> {
 	const acknowledgment = Promise.withResolvers<boolean>();
-	let received = "";
+	let received = initialReceived;
 	let settled = false;
 	const finish = (accepted: boolean): void => {
 		if (settled) return;
@@ -156,13 +163,16 @@ export function waitForBrokerHandoffAcknowledgement(input: stream.Readable): Pro
 		input.removeListener("error", onEnd);
 		acknowledgment.resolve(accepted);
 	};
-	const onData = (chunk: Buffer | string): void => {
-		received += chunk.toString();
+	const check = (): void => {
 		if (received.length > BROKER_HANDOFF_ACKNOWLEDGEMENT.length) {
 			finish(false);
 			return;
 		}
 		if (received.includes("\n")) finish(received === BROKER_HANDOFF_ACKNOWLEDGEMENT);
+	};
+	const onData = (chunk: Buffer | string): void => {
+		received += chunk.toString();
+		check();
 	};
 	const onEnd = (): void => finish(false);
 	input.on("data", onData);
@@ -170,6 +180,7 @@ export function waitForBrokerHandoffAcknowledgement(input: stream.Readable): Pro
 	input.once("close", onEnd);
 	input.once("error", onEnd);
 	input.resume();
+	if (received.length > 0) check();
 	return acknowledgment.promise;
 }
 
@@ -177,9 +188,10 @@ export function waitForBrokerHandoffAcknowledgement(input: stream.Readable): Pro
 export function waitForBrokerHandoffDecision(
 	input: stream.Readable,
 	timeoutMs = BROKER_HANDOFF_DECISION_TIMEOUT_MS,
+	initialReceived = "",
 ): Promise<"commit" | "abort"> {
 	const decision = Promise.withResolvers<"commit" | "abort">();
-	let received = "";
+	let received = initialReceived;
 	let settled = false;
 	const finish = (value: "commit" | "abort"): void => {
 		if (settled) return;
@@ -191,8 +203,7 @@ export function waitForBrokerHandoffDecision(
 		input.removeListener("error", onEnd);
 		decision.resolve(value);
 	};
-	const onData = (chunk: Buffer | string): void => {
-		received += chunk.toString();
+	const check = (): void => {
 		if (received.length > BROKER_HANDOFF_ACKNOWLEDGEMENT.length + BROKER_HANDOFF_COMMIT.length) {
 			finish("abort");
 			return;
@@ -210,6 +221,10 @@ export function waitForBrokerHandoffDecision(
 		else if (action === BROKER_HANDOFF_ABORT) finish("abort");
 		else if (!BROKER_HANDOFF_COMMIT.startsWith(action) && !BROKER_HANDOFF_ABORT.startsWith(action)) finish("abort");
 	};
+	const onData = (chunk: Buffer | string): void => {
+		received += chunk.toString();
+		check();
+	};
 	const onEnd = (): void => finish("abort");
 	const timer = setTimeout(() => finish("abort"), timeoutMs);
 	input.on("data", onData);
@@ -217,6 +232,7 @@ export function waitForBrokerHandoffDecision(
 	input.once("close", onEnd);
 	input.once("error", onEnd);
 	input.resume();
+	if (received.length > 0) check();
 	return decision.promise;
 }
 

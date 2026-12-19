@@ -33,6 +33,19 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 	});
 
+	it("redacts closed multiline quoted credential values followed by expressions", () => {
+		const template = "database: sqlite\npassword=`first-secret\nsecret-continuation` + suffix";
+		expect(redactCrashSecrets(template)).toBe("database: sqlite\npassword=`«redacted»\n«redacted»` + suffix");
+		expect(redactCrashSecrets(template)).not.toContain("secret");
+		expect(redactCrashSecretsPreservingLines(template)).toBe(
+			"database: sqlite\npassword=`«redacted»\n«redacted»` + suffix",
+		);
+		expect(redactCrashSecretsPreservingLines(template)).not.toContain("secret");
+		const quoted = 'database: sqlite\npassword="first-secret\nsecret-continuation" + suffix';
+		expect(redactCrashSecrets(quoted)).toBe('database: sqlite\npassword="«redacted»\n«redacted»" + suffix');
+		expect(redactCrashSecrets(quoted)).not.toContain("secret");
+	});
+
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
 		// Global minimum 4-char labeled assignments and containers
 		expect(redactCrashSecrets("")).toBe("");

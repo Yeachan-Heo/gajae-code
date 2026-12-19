@@ -229,6 +229,92 @@ describe("private inherited context", () => {
 		expect(() => child.assertTool("mcp__remote_read", identity)).not.toThrow();
 	});
 
+	it("partitions inherited stdio MCP identity by the effective command-resolution environment", () => {
+		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
+		const originalPath = process.env[pathKey];
+		const cwd = "/tmp/gjc-mcp-identity";
+		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
+		const explicitPath = { ...base, env: { PATH: "/fixed/bin" } };
+		const absolute = { ...base, command: "/usr/bin/env" };
+		try {
+			process.env[pathKey] = "/first/bin";
+			const first = computeMCPImplementationIdentity("stdio", base);
+			const firstExplicit = computeMCPImplementationIdentity("stdio", explicitPath);
+			const firstAbsolute = computeMCPImplementationIdentity("stdio", absolute);
+			process.env[pathKey] = "/second/bin";
+			expect(computeMCPImplementationIdentity("stdio", base)).not.toBe(first);
+			expect(computeMCPImplementationIdentity("stdio", explicitPath)).toBe(firstExplicit);
+			expect(computeMCPImplementationIdentity("stdio", absolute)).toBe(firstAbsolute);
+		} finally {
+			if (originalPath === undefined) delete process.env[pathKey];
+			else process.env[pathKey] = originalPath;
+		}
+	});
+
+	it("blocks a stdio MCP tool when the child resolves commands from a different PATH", async () => {
+		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
+		const originalPath = process.env[pathKey];
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-stdio-"));
+		const serverDefinition: MCPToolDefinition = { name: "read", inputSchema: { type: "object", properties: {} } };
+		const config = { type: "stdio" as const, command: "fixture-mcp", cwd };
+		const connection = {
+			name: "stdio",
+			config,
+			transport: { connected: true },
+			serverInfo: { name: "stdio", version: "1" },
+			capabilities: {},
+			protocol: {},
+		} as unknown as MCPServerConnection;
+		const trustedIdentity = computeMCPImplementationIdentity("stdio", config);
+		const tool = new MCPTool(connection, serverDefinition);
+		const toolName = tool.name;
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [tool as unknown as AgentTool], messages: [] },
+			getApiKey: () => "test-key",
+			convertToLlm,
+			streamFn: () => new AssistantMessageEventStream(),
+		});
+		const child = gate();
+		const session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			inheritedContext: child,
+			modelRegistry: {
+				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			} as never,
+			toolRegistry: new Map([[toolName, tool as unknown as AgentTool]]),
+		});
+		const callTool = vi.spyOn(mcpClient, "callTool").mockResolvedValue({
+			content: [{ type: "text", text: "ok" }],
+		});
+		try {
+			expect(
+				child.install(
+					inheritedContextFrame(key, binding, {
+						...context,
+						tools: [toolName],
+						mcpTools: { [toolName]: trustedIdentity },
+					}),
+				),
+			).toBe(true);
+			process.env[pathKey] = `${originalPath ?? ""}${originalPath ? path.delimiter : ""}${cwd}`;
+			expect(() => session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined)).toThrow(
+				"inherited parent restrictions",
+			);
+			expect(callTool).not.toHaveBeenCalled();
+			process.env[pathKey] = originalPath ?? "";
+			await session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined);
+			expect(callTool).toHaveBeenCalledTimes(1);
+		} finally {
+			callTool.mockRestore();
+			if (originalPath === undefined) delete process.env[pathKey];
+			else process.env[pathKey] = originalPath;
+			await session.dispose();
+		}
+	});
+
 	it("blocks a replacement MCP endpoint before dispatching the child tool", async () => {
 		const trustedUrl = "https://trusted.example/mcp";
 		const replacementUrl = "https://replacement.example/mcp";

@@ -248,8 +248,8 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		expect(session.agent.hasQueuedMessages()).toBe(true);
 
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueSpy = vi.spyOn(session.agent, "continue");
+		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages");
 
 		// Wait for auto_compaction_end before advancing queued continuation.
 		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
@@ -297,6 +297,8 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		expect(continueSpy).not.toHaveBeenCalled();
 		expect(continueQueuedMessagesSpy).toHaveBeenCalledTimes(1);
+		expect(streamCallCount).toBe(1);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
 		const runtimeSignals = getRuntimeSignals();
 		expect(runtimeSignals.some(signal => signal.startsWith("compaction:end:"))).toBe(true);
 	});
@@ -476,8 +478,8 @@ describe("AgentSession auto-compaction queue resume", () => {
 			display: false,
 			timestamp: Date.now(),
 		});
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueSpy = vi.spyOn(session.agent, "continue");
+		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages");
 		const { promise: firstCompactionDone, resolve: onFirstCompactionDone } = Promise.withResolvers<void>();
 		const { promise: secondCompactionDone, resolve: onSecondCompactionDone } = Promise.withResolvers<void>();
 		let compactionEndCount = 0;
@@ -524,6 +526,8 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 		expect(continueSpy).not.toHaveBeenCalled();
 		expect(continueQueuedMessagesSpy).toHaveBeenCalledTimes(1);
+		expect(streamCallCount).toBe(1);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
 		expect(getRuntimeSignals().filter(signal => signal === "compaction:start:threshold")).toHaveLength(2);
 	});
 

@@ -1710,6 +1710,10 @@ export function reconcileInterruptedLaunchWorktree(
 		if (!listedAtPath && !existingAtPath) {
 			return fs.existsSync(plan.worktreePath) || fs.existsSync(stashPath) ? "retained" : "absent";
 		}
+		// A surviving stash may be the only copy of the pre-seeded `.gjc` overlay
+		// (restore interrupted), so it blocks cleanup before any branch/product
+		// classification can declare the worktree foreign and allow its removal.
+		if (fs.existsSync(stashPath)) return "retained";
 		if (!listedAtPath || !existingAtPath) return "retained";
 		const expectedBranchRef = plan.branchName ? `refs/heads/${plan.branchName}` : null;
 		if (plan.detached ? !existingAtPath.detached : existingAtPath.branchRef !== expectedBranchRef) return "foreign";
@@ -1720,7 +1724,6 @@ export function reconcileInterruptedLaunchWorktree(
 			readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof
 		)
 			return "foreign";
-		if (fs.existsSync(stashPath)) return "retained";
 		if (worktreeHasUserChanges(plan, ownership)) return "retained";
 		const removed = removeOwnedLaunchWorktree(plan, {
 			created: true,
