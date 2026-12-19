@@ -250,6 +250,7 @@ import {
 	prompt,
 	Snowflake,
 	safeErrorDescription,
+	untilAborted,
 } from "@gajae-code/utils";
 import { createAppendOnlyContextManager, resolveAppendOnlyMode } from "../append-only-mode";
 import {
@@ -272,6 +273,7 @@ import {
 	type ConfigHotReloadPaths,
 	isTransientConfigReloadFailure,
 } from "../config/config-hot-reload";
+import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	applyModelProfileRuntimeBindings,
 	applyPreparedModelProfileActivation,
@@ -519,7 +521,13 @@ import type { NotificationSessionController } from "../sdk/bus/session-control";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
-import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
+import {
+	formatNoCredentialOnboardingError,
+	isLocalModelRefusal,
+	ModelUnavailableError,
+	markLocalModelRefusal,
+	NoModelSelectedError,
+} from "../setup/model-onboarding-guidance";
 import {
 	isCanonicalGjcWorkflowSkill,
 	isWorkflowContinuationInert,
@@ -5259,13 +5267,15 @@ export class AgentSession {
 		| {
 				identity: FreshAuditTransitionIdentity;
 				transition: Promise<void> | undefined;
-				pending?: Promise<void>;
+				pending?: Promise<boolean>;
 				warning?: string;
 		  }
 		| undefined;
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
+	// Per active model: the current row it was last compared with, and whether both configure the same request.
+	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
@@ -7910,6 +7920,10 @@ export class AgentSession {
 						}
 						if (settleIfDisposing()) return;
 					}
+					await this.#revalidateActiveModelBinding(signal ?? this.#disposeAbortController.signal);
+					if (settleIfDisposing()) return;
+					// An abort while the model was revalidated cancels this delivery, not only a later await.
+					if (signal?.aborted || this.#yieldDropEpoch !== dropEpoch) throw promptPreflightCancelledError();
 					if (survivors.some(message => ownedCompletionResumeAction(message) === "fresh"))
 						this.#resumeFromOwnedCompletion();
 					if (survivors.length === 1) {
@@ -9811,10 +9825,16 @@ export class AgentSession {
 		const generation = manager.getSessionIdentityGeneration();
 		const recover = () => {
 			if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
-			return this.#checkRestartCleanup("turn")?.then(async () => {
+			const cleanup = this.#checkRestartCleanup("turn");
+			if (!cleanup) return;
+			return cleanup.then(async changed => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive();
+				// Only reread workflow state when cleanup may have changed it or an earlier
+				// hydration failed and is being retried on this turn.
+				if (changed || this.#workflowHydrationRetrySessionId === this.sessionManager.getSessionId()) {
+					await this.#attachAskToolIfWorkflowActive();
+				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -11958,7 +11978,33 @@ export class AgentSession {
 									return;
 								}
 								try {
-									if (!options?.skipCompactionCheck) {
+									// A queue-consuming continuation that the active model refuses still takes
+									// its queued batch: the Agent dequeues it and reports it not-started, so each
+									// queued input is settled as refused instead of staying queued.
+									// A continuation of a logical run still open (a maintenance resume, a managed
+									// successor) ends that run with the refusal instead of leaving it open, unless
+									// an abort or a newer prompt landed meanwhile: the skip wins over the refusal.
+									let startRefusal: ModelUnavailableError | undefined;
+									try {
+										await this.#revalidateActiveModelBinding(scheduledSignal);
+									} catch (error) {
+										if (!(error instanceof ModelUnavailableError)) throw error;
+										startRefusal = error;
+									}
+									if (!canContinue()) return;
+									// The refused batch left the queue, whether refused or wholly parked or dropped
+									// by the consumption hook. Whatever is still queued (or deferred behind it)
+									// gets its own continuation, which revalidates the model again.
+									const handOffAfterRefusal = () => {
+										if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages())
+											this.#scheduleQueuedDelivery();
+									};
+									if (startRefusal && !options?.continueQueuedOnly) {
+										this.#terminalizeRefusedContinuation(options?.resourceRunId, startRefusal);
+										handOffAfterRefusal();
+										throw startRefusal;
+									}
+									if (!options?.skipCompactionCheck && !startRefusal) {
 										await this.#checkEstimatedContextBeforePrompt();
 										if (!canContinue()) return;
 									}
@@ -12024,6 +12070,7 @@ export class AgentSession {
 												? { fallbackManaged: false }
 												: this.#managedFallbackPromptOptions()),
 											maintenanceContinuation: options?.maintenanceContinuation,
+											startRefusal,
 											// Reset only after continue() has claimed the queued turn. Skipped or stale
 											// continuations retain predecessor accounting, and resetAttemptBudget keeps
 											// the sticky fallback cursor unchanged.
@@ -12098,15 +12145,9 @@ export class AgentSession {
 										});
 										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
-										if (!acceptedRun) {
-											// The consumption hook filtered the whole queued batch, so no
-											// run started and no agent_end will fire. Hand off queued work
-											// (release a deferred SDK follow-up first so it becomes the
-											// sole first message, or otherwise deliver the remaining queue).
-											if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages()) {
-												this.#scheduleQueuedDelivery();
-											}
-										}
+										// Returning under an armed refusal means the consumption hook took the whole batch.
+										// A filtered queued batch also leaves no run accepted and no agent_end to hand off.
+										if (startRefusal !== undefined || !acceptedRun) handOffAfterRefusal();
 									} catch (error) {
 										if (
 											options?.rescheduleOnBusy &&
@@ -12139,6 +12180,7 @@ export class AgentSession {
 											this.#settleTrackedOwnRunPromotionFailures();
 											this.#restoreDeferredAgentEndAfterContinuationFailure(predecessorAgentEnd);
 										}
+										if (startRefusal !== undefined && error === startRefusal) handOffAfterRefusal();
 										throw error;
 									}
 								} catch (error) {
@@ -12201,6 +12243,47 @@ export class AgentSession {
 
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
 		return this.agent.continue(options, this.#isCleanupWarning);
+	}
+
+	/**
+	 * End the logical run a scheduled continuation was to resume once admission refused its model,
+	 * with the refusal as the run's failure. Only the idle run still open under `resourceRunId` is
+	 * ended (a maintenance checkpoint or a managed successor keeps it open). A continuation that
+	 * starts its own run has none open, and a held predecessor terminal is restored on failure.
+	 */
+	#terminalizeRefusedContinuation(resourceRunId: string | undefined, error: ModelUnavailableError): void {
+		const logicalRunId = this.agent.currentManagedLogicalRunId;
+		const model = this.model;
+		if (
+			logicalRunId === undefined ||
+			!model ||
+			this.agent.state.isStreaming ||
+			resourceRunId !== String(logicalRunId)
+		)
+			return;
+		const refusal: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: error.message,
+			errorCode: error.code,
+			timestamp: Date.now(),
+		};
+		// The SDK host reports this terminal as the local refusal only by this identity: a provider
+		// or custom stream reporting the same `errorCode` stays a provider failure.
+		markLocalModelRefusal(refusal);
+		this.agent.requestRunTerminal(logicalRunId, { stopReason: "error", messages: [refusal] });
 	}
 
 	#stripOverflowFailedTurnForRetry(): void {
@@ -12454,6 +12537,10 @@ export class AgentSession {
 						this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 						return;
 					}
+					// Refused before its run started, so the logical run it was to continue (a managed
+					// overflow leaves it open) ends with the refusal, unless a newer prompt superseded it.
+					if (error instanceof ModelUnavailableError && this.#promptGeneration === scheduledGeneration)
+						this.#terminalizeRefusedContinuation(resourceRunId, error);
 					this.#logCompactionContinuationError("auto_continue_prompt", error);
 				} finally {
 					this.#releaseDeferredAgentEndContinuation(predecessorAgentEndHold);
@@ -18252,6 +18339,11 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal),
+			);
 			// The share is already in history. Only check current size: replaying the
 			// previous assistant's maintenance can independently schedule a retry.
 			if (audit)
@@ -18979,7 +19071,7 @@ export class AgentSession {
 	}
 
 	/** Open hooks share a check. Turn admission must see receipts published after that check began. */
-	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<void> | undefined {
+	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<boolean> | undefined {
 		const manager = this.sessionManager;
 		const transition = this.#sessionTransitionCompletion;
 		const predecessor = this.#restartCleanupCheckedOpen;
@@ -19068,7 +19160,7 @@ export class AgentSession {
 		identity: FreshAuditTransitionIdentity,
 		cwd: string,
 		assertCurrent: () => void,
-	): Promise<void> {
+	): Promise<boolean> {
 		const { manager, sessionId } = identity;
 		try {
 			let unverified = false;
@@ -19102,8 +19194,10 @@ export class AgentSession {
 				assertCurrent();
 				this.#restartCleanupCheckedOpen.warning = undefined;
 			}
+			return recoveries.length > 0;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
+			return false;
 		}
 	}
 
@@ -20888,7 +20982,14 @@ export class AgentSession {
 				message.role === "custom" &&
 				message.customType === SKILL_PROMPT_MESSAGE_TYPE &&
 				message.attribution === "user";
-			if (message.role === "user" || userSkillPrompt) {
+			const userTurn = message.role === "user" || userSkillPrompt;
+			// Before fallback resolution, credentials and compaction: none may use a superseded endpoint.
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal, { fallbackResolves: userTurn }),
+			);
+			if (userTurn) {
 				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
 				await this.#resetDefaultFallbackForNewTurn();
 				await this.#ensureDefaultFallbackResolution();
@@ -26810,6 +26911,178 @@ export class AgentSession {
 		return updated;
 	}
 
+	/** Whether two rows configure the same request, ignoring a registry-generated `Authorization`. */
+	#sameModelConfiguration(left: Model, right: Model): boolean {
+		if (left === right) return true;
+		const registry = this.#modelRegistry;
+		return util.isDeepStrictEqual(
+			{ ...left, headers: registry.getRequestHeaders(left, undefined) },
+			{ ...right, headers: registry.getRequestHeaders(right, undefined) },
+		);
+	}
+
+	/**
+	 * How the current catalog stands toward `model`. Only rows this session's registry published
+	 * are checked: a handle it never published belongs to its caller and is left alone. A row that
+	 * merely lacks a credential counts as current, so the ordinary sign-in error reports it. Returns
+	 * the replacement row when a configuration change put a compatible row in `model`'s place;
+	 * `"unavailable"` when no listed row remains (removed, disabled), `"incompatible"` when a listed
+	 * row cannot take its place (changed API, retained credential pin).
+	 */
+	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return "current";
+		const row = registry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId, {
+			allowMissingCredential: true,
+		});
+		// A row still listed but refused (a retained credential pin) is inadmissible, not absent.
+		if (!row)
+			return registry
+				.getAvailable(this.credentialSessionId)
+				.some(listed => listed.provider === model.provider && listed.id === model.id)
+				? "incompatible"
+				: "unavailable";
+		if (row === model) return "current";
+		let verdict = this.#catalogBindingVerdicts.get(model);
+		if (verdict?.row !== row) {
+			verdict = { row, same: this.#sameModelConfiguration(model, row) };
+			this.#catalogBindingVerdicts.set(model, verdict);
+		}
+		if (verdict.same) return "current";
+		return row.api === model.api ? row : "incompatible";
+	}
+
+	/**
+	 * Read after a row verdict for `model`, in the same synchronous block: the provider-setup commit
+	 * to wait for (and then decide again) when one is pending, or `undefined` when the verdict stands
+	 * on a settled catalog. Refuses when the latest commit reload failed, leaving the previous
+	 * configuration published, or a commit is pending that can no longer settle (registry disposed).
+	 */
+	#unsettledCatalog(model: Model): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		const pending = registry.pendingSavedModelCommit();
+		if (pending) return pending;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit())
+			throw new ModelUnavailableError(model);
+		return undefined;
+	}
+
+	/**
+	 * Admission for a request that keeps its own captured model (a `/btw` side turn, an ephemeral
+	 * turn): validated against the settled catalog and refused, never rebound, when superseded.
+	 * Synchronous unless a commit is pending, so a settled admission adds no await before credentials.
+	 */
+	#assertCapturedModelAdmissible(model: Model, signal: AbortSignal | undefined): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return undefined;
+		const decide = (): Promise<void> | undefined => {
+			const current = this.#catalogBinding(model) === "current";
+			const pending = this.#unsettledCatalog(model);
+			if (!pending && !current) throw new ModelUnavailableError(model);
+			return pending;
+		};
+		const pending = decide();
+		if (!pending) return undefined;
+		return (async () => {
+			for (let wait: Promise<void> | undefined = pending, attempt = 0; wait; attempt++) {
+				if (attempt === 3) throw new ModelUnavailableError(model);
+				await untilAborted(signal, wait);
+				wait = decide();
+			}
+		})();
+	}
+
+	/**
+	 * Before a request is admitted, rebind a catalog-owned active model whose row a provider
+	 * configuration change replaced to the current row for the exact same provider/id, or fail
+	 * closed. A stale `Model` would otherwise keep sending to a superseded endpoint. Only the live
+	 * binding changes: selection, chain, profile, thinking and transcript records stay as they are.
+	 */
+	async #revalidateActiveModelBinding(
+		signal: AbortSignal,
+		options: { fallbackResolves?: boolean } = {},
+	): Promise<void> {
+		const registry = this.#modelRegistry;
+		const throwIfCancelled = () => {
+			if (signal.aborted) throw promptPreflightCancelledError();
+		};
+		// A user turn resolves a multi-entry default chain right after admission over the rows
+		// `getAvailable` lists, so an active row that is no longer listed (removed, disabled,
+		// pin-blocked) is left to that resolution, which cannot pick it again. A listed row that
+		// failed admission (changed API, unproven endpoint, lost credential) is refused here.
+		const refuseUnavailable = (model: Model): undefined => {
+			if (options.fallbackResolves && this.#defaultFallbackChain().chain.entries.length > 1) return undefined;
+			throw new ModelUnavailableError(model);
+		};
+		// Up to three waits or retries; the verdict after the last is final, refused if it needs another.
+		for (let attempt = 0; ; attempt++) {
+			throwIfCancelled();
+			const current = this.model;
+			if (!current || registry.isCatalogModel?.(current) !== true) return;
+			const retry = () => {
+				if (attempt === 3) throw new ModelUnavailableError(current);
+			};
+			// Discovery and registry waits take no signal: race them, so abort and stop return promptly.
+			const cancellable = <T>(work: Promise<T>) => untilAborted(signal, work);
+			const commitGeneration = registry.savedModelCommitGeneration;
+			let candidate = this.#catalogBinding(current);
+			// A queued provider-setup commit publishes first, then the verdict is taken again.
+			const pending = this.#unsettledCatalog(current);
+			if (pending) {
+				retry();
+				try {
+					await cancellable(pending);
+				} catch (error) {
+					throwIfCancelled();
+					throw error;
+				}
+				continue;
+			}
+			if (candidate === "current") return;
+			if (candidate === "unavailable") return refuseUnavailable(current);
+			if (candidate === "incompatible") throw new ModelUnavailableError(current);
+			const scope = this.credentialSessionId;
+			let row: Model | undefined = candidate;
+			try {
+				// A discovered row may be a previous endpoint's cache entry, rebased onto the current one.
+				if (!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) {
+					throwIfCancelled();
+					await cancellable(registry.refreshProvider(current.provider, "online", scope));
+					throwIfCancelled();
+					candidate = this.#catalogBinding(current);
+					row = typeof candidate === "string" ? undefined : candidate;
+					if (row && !(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) row = undefined;
+				}
+				throwIfCancelled();
+				if (row && !isAuthenticatedOrKeyless(await cancellable(registry.getApiKey(row, scope, { signal }))))
+					row = undefined;
+			} catch {
+				throwIfCancelled();
+				// Discovery or credential failure cannot prove this replaced row current: refuse it as an
+				// unproven endpoint or lost credential, not through the fallbackResolves path that lets a
+				// user-turn default chain reselect a listed row.
+				row = undefined;
+			}
+			throwIfCancelled();
+			// The selection, the catalog or a commit moved during the awaits: decide on what is current now.
+			if (
+				typeof candidate === "string" ||
+				this.model !== current ||
+				registry.savedModelCommitGeneration !== commitGeneration ||
+				registry.hasPendingSavedModelCommit() ||
+				this.#catalogBinding(current) !== candidate
+			) {
+				retry();
+				continue;
+			}
+			if (!row) throw new ModelUnavailableError(current);
+			this.#setModelAuthoritatively(row, "temporary-operation");
+			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);
+			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+			return;
+		}
+	}
+
 	#currentModelConfigurationChanged(registry: ModelRegistry): boolean {
 		const current = this.model;
 		const updated = this.#updatedCurrentModel(registry);
@@ -29623,6 +29896,22 @@ export class AgentSession {
 				const compactionStateSnapshot = await this.#compactionStateSnapshot({
 					trackWorkflowRecoveryProgress: true,
 				});
+				// The default summary is a new request on the active model: admit it like a prompt before
+				// the cut is prepared, since a rebind can change the context window that sizes the cut.
+				// A refused binding is held back while a `session_before_compact` hook may still supply a
+				// complete compaction, which sends nothing.
+				let admissionRefusal: ModelUnavailableError | undefined;
+				await this.#revalidateActiveModelBinding(compactionAbortController.signal).catch((error: unknown) => {
+					if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+					if (
+						error instanceof ModelUnavailableError &&
+						this.#extensionRunner?.hasHandlers("session_before_compact")
+					) {
+						admissionRefusal = error;
+						return;
+					}
+					throw error;
+				});
 				if (!this.model) {
 					throw new Error("No model selected");
 				}
@@ -29691,6 +29980,10 @@ export class AgentSession {
 					details = compactionPrep.details;
 					preserveData = compactionPrep.preserveData;
 				} else {
+					if (admissionRefusal) {
+						if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+						throw admissionRefusal;
+					}
 					// Generate compaction result. Only convert known abort-shaped
 					// rejections (AbortError raised while the abort signal is set,
 					// or an already-typed sentinel) into `CompactionCancelledError`
@@ -29948,6 +30241,10 @@ export class AgentSession {
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
 			}
+			// A handoff is a new request on the active model: admitted like a prompt.
+			await this.#revalidateActiveModelBinding(handoffSignal).catch((error: unknown) => {
+				throw handoffSignal.aborted ? new Error("Handoff cancelled") : error;
+			});
 
 			const model = this.#getMaintenanceModel();
 			if (!model) {
@@ -32490,6 +32787,28 @@ export class AgentSession {
 				}
 			}
 
+			// A standalone idle compaction's built-in summary is a new request on the active model:
+			// admit it before candidate selection so a replaced endpoint row is rebound, or refuse
+			// the stale row. A refusal is held back while a `session_before_compact` hook may still
+			// supply a complete compaction, which sends nothing.
+			let admissionRefusal: ModelUnavailableError | undefined;
+			if (reason === "idle") {
+				try {
+					await this.#revalidateActiveModelBinding(autoCompactionSignal);
+				} catch (error) {
+					if (autoCompactionSignal.aborted) return await emitAborted();
+					if (
+						error instanceof ModelUnavailableError &&
+						this.#extensionRunner?.hasHandlers("session_before_compact")
+					) {
+						admissionRefusal = error;
+					} else {
+						throw error;
+					}
+				}
+				if (autoCompactionSignal.aborted) return await emitAborted();
+			}
+
 			if (!this.model) {
 				await compactionStateSnapshotPromise;
 				throw new Error("No model selected");
@@ -32661,6 +32980,10 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
+				if (admissionRefusal) {
+					if (autoCompactionSignal.aborted) return await emitAborted();
+					throw admissionRefusal;
+				}
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight
@@ -33469,6 +33792,8 @@ export class AgentSession {
 		// A 2xx body in the wrong protocol replays identically; its embedded body text
 		// (e.g. "HTTP 503") must not be reparsed as a transient failure.
 		if (message.errorCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE) return "terminal";
+		// Providers can report the same code; only a local admission refusal rules out fallback.
+		if (isLocalModelRefusal(message)) return "terminal";
 		if (message.errorKind === "local_snapshot_failure") return "local_snapshot";
 		if (message.errorKind === "local_buffer_overflow") return "local_buffer_overflow";
 		if (this.#isTypedFirstEventTimeout(message)) return "first_event_timeout";
@@ -36738,6 +37063,8 @@ export class AgentSession {
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
+			const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+			if (admission) await admission;
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
@@ -36917,6 +37244,9 @@ export class AgentSession {
 		if (utf8ByteLength(args.turn.question) > BTW_MAX_QUESTION_UTF8_BYTES) {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
+		// A scope keeps the model it opened with: a superseded row is refused, never moved; reopen it.
+		const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (admission) await admission;
 		// Retain the real lookup, not an abort race that loses its settlement owner.
 		const apiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
 		args.signal?.throwIfAborted();
@@ -38789,6 +39119,19 @@ export class AgentSession {
 				}
 			}
 
+			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
+			if (needsBuiltInSummary) {
+				// A branch summary is a new request on the active model: admitted before any teardown,
+				// so a refusal leaves an in-flight prompt untouched, and like a prompt otherwise.
+				const summarySignal = this.#branchSummaryAbortController.signal;
+				try {
+					await this.#revalidateActiveModelBinding(summarySignal);
+				} catch (error) {
+					if (summarySignal.aborted) return { cancelled: true, aborted: true };
+					throw error;
+				}
+			}
+
 			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
 			this.#disconnectFromAgent();
 			await this.#settleActivePromptForHistoryTransition();
@@ -38796,7 +39139,7 @@ export class AgentSession {
 			// Run default summarizer if needed
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
-			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
+			if (needsBuiltInSummary) {
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
 				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);

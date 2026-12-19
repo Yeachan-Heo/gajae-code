@@ -4,6 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createKindAwareReconciliation } from "../src/sdk/bus/kind-aware-reconciliation";
 import { createReconciliationStore } from "../src/sdk/bus/reconciliation-store";
+import { promptFailureMessage } from "../src/sdk/prompt-failure";
+import type { SdkPromptTerminalOutcome } from "../src/sdk/prompt-status";
+import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
 
 describe("kind-aware reconciliation", () => {
 	test("prompt and skill clientRefs do not collide", () => {
@@ -176,6 +179,124 @@ describe("kind-aware reconciliation", () => {
 				error: { code: "provider_unavailable", message: "Prompt submission failed." },
 			});
 			expect(await fs.readFile(reopenedStore.path!, "utf8")).not.toContain("raw steer provider secret");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+	test("does not classify a provider-supplied model_unavailable error as the local refusal", async () => {
+		const rec = createKindAwareReconciliation({ now: () => 1_000 });
+		const correlation = {
+			commandId: "provider-model-unavailable-command",
+			turnId: "provider-model-unavailable-turn",
+		};
+		rec.admit("prompt", "provider-model-unavailable");
+		await rec.noteAccepted("prompt", correlation, "provider-model-unavailable");
+		await rec.noteTransition("prompt", correlation, { type: "agent_start" });
+		await rec.noteTransition("prompt", correlation, {
+			type: "agent_failed",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: "provider unavailable" },
+		});
+		await rec.noteTransition("prompt", correlation, { type: "agent_end" });
+		const result = rec.lookupResult("prompt", { clientRef: "provider-model-unavailable" });
+		expect(result).toMatchObject({
+			status: "failed",
+			outcome: {
+				kind: "failed",
+				category: "provider_rejected",
+				message: promptFailureMessage("post_start", "provider_rejected"),
+			},
+		});
+		const outcome = result.outcome as SdkPromptTerminalOutcome | undefined;
+		expect(outcome?.kind === "failed" ? outcome.providerCode : undefined).not.toBe(MODEL_UNAVAILABLE_CODE);
+		expect(JSON.stringify(result)).not.toContain("Choose the model again");
+	});
+
+	test("restart keeps the recorded classification of a model_unavailable classifier", async () => {
+		// An older writer persisted a provider HTTP 404 carrying `model_unavailable` as a provider
+		// failure with category `unknown`. Only the current writer's local admission refusal records
+		// `agent_runtime` or the `model_unavailable` primary code; the bare token is no evidence.
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "kind-recon-model-unavailable-"));
+		try {
+			const sessionFile = path.join(root, "s.jsonl");
+			await fs.writeFile(sessionFile, "");
+			const providerOutcome = {
+				kind: "failed",
+				code: "prompt_failed",
+				message: promptFailureMessage("post_start", "unknown"),
+				provenance: "agent_failed",
+				phase: "post_start",
+				category: "unknown",
+				providerCode: MODEL_UNAVAILABLE_CODE,
+			} as const;
+			const localOutcome = {
+				...providerOutcome,
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+				category: "agent_runtime",
+			} as const;
+			const row = (ref: string) => ({
+				kind: "prompt" as const,
+				commandId: `${ref}-command`,
+				turnId: `${ref}-turn`,
+				clientRef: ref,
+				acceptedAt: 1,
+				startedAt: 1,
+			});
+			const finalized = { status: "failed" as const, terminalAt: 2, receiptState: "missing" as const };
+			const store = createReconciliationStore({ sessionFile, sessionId: "s1", now: () => 1_000 });
+			await store.transact(() => [
+				{
+					...row("provider-final"),
+					...finalized,
+					error: { code: "provider_rejected", message: "Prompt submission failed." },
+					outcome: providerOutcome,
+				},
+				{
+					...row("local-final"),
+					...finalized,
+					error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+					outcome: localOutcome,
+				},
+				{ ...row("provider-pending"), status: "in_flight", pendingOutcome: providerOutcome },
+				{ ...row("local-pending"), status: "in_flight", pendingOutcome: localOutcome },
+				{
+					...row("local-reason"),
+					status: "in_flight",
+					error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+				},
+			]);
+			const reopened = createKindAwareReconciliation({
+				store: createReconciliationStore({ sessionFile, sessionId: "s1", now: () => 2_000 }),
+				now: () => 2_000,
+			});
+			await reopened.hydrateFromStore();
+			for (const ref of ["provider-final", "provider-pending"]) {
+				const result = reopened.lookupResult("prompt", { clientRef: ref });
+				expect({ ref, result }).toMatchObject({
+					ref,
+					result: {
+						status: "failed",
+						outcome: {
+							providerCode: MODEL_UNAVAILABLE_CODE,
+							category: "unknown",
+							message: promptFailureMessage("post_start", "unknown"),
+						},
+					},
+				});
+				expect(JSON.stringify(result)).not.toContain("Choose the model again");
+			}
+			for (const ref of ["local-final", "local-pending", "local-reason"]) {
+				expect({ ref, result: reopened.lookupResult("prompt", { clientRef: ref }) }).toMatchObject({
+					ref,
+					result: {
+						status: "failed",
+						outcome: {
+							providerCode: MODEL_UNAVAILABLE_CODE,
+							category: "agent_runtime",
+							message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+						},
+					},
+				});
+			}
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}

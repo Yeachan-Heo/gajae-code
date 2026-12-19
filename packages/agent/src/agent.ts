@@ -494,6 +494,11 @@ export interface AgentPromptOptions {
 	/** Continue a cooperative maintenance checkpoint under its existing logical run and cancellation domain. */
 	maintenanceContinuation?: boolean;
 	/**
+	 * Refuse this run before it starts, after any queued batch is dequeued: the batch is
+	 * reported `not-started` with this error, which is then thrown. No provider call is made.
+	 */
+	startRefusal?: Error;
+	/**
 	 * Skip the loop's INITIAL steering poll for this run. Used when the caller
 	 * seeds the steering queue at run acceptance but the run's first model call
 	 * must answer its own prompt first; the steering is then consumed at the
@@ -2125,8 +2130,8 @@ export class Agent {
 		},
 	) {
 		const model = this.#state.model;
-		if (!model) {
-			const error = new Error("No model configured");
+		if (!model || options?.startRefusal) {
+			const error = options?.startRefusal ?? new Error("No model configured");
 			this.#notifyQueuedRunStartDecision(options?.consumedQueuedMessages, { disposition: "not-started", error });
 			throw error;
 		}

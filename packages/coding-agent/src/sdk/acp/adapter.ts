@@ -18,6 +18,7 @@ import {
 	type SessionReconcileUncertainTarget,
 	validateSessionReconcileUncertainTarget,
 } from "../lifecycle/service";
+import { isProviderFailureCode } from "../prompt-failure";
 import { ACP_PROMPT_INACTIVITY_TIMEOUT_MS } from "../prompt-watchdog";
 import {
 	validateAdapterControl,
@@ -65,7 +66,9 @@ function object(value: unknown): JsonObject | undefined {
 
 function preservePromptFailureMetadata(target: Error, source: JsonObject | undefined): void {
 	if (!source) return;
-	const providerCode = source.providerCode ?? object(source.transportFailure)?.providerCode;
+	const transport = object(source.transportFailure)?.providerCode;
+	// A raw transport token is provider-supplied: it never selects the local refusal classifier.
+	const providerCode = source.providerCode ?? (isProviderFailureCode(transport) ? transport : undefined);
 	if (providerCode !== undefined) Object.assign(target, { providerCode });
 	if (source.phase !== undefined) Object.assign(target, { phase: source.phase });
 }

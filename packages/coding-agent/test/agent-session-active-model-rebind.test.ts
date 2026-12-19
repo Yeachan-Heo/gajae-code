@@ -1,0 +1,2041 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Agent, type AgentTool, CompactionCancelledError } from "@gajae-code/agent-core";
+import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
+import { Effort, streamSimple } from "@gajae-code/ai";
+import { createMockModel, type MockResponse } from "@gajae-code/ai/providers/mock";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { withTimeout } from "@gajae-code/utils";
+import * as z from "zod/v4";
+import { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionEvent,
+	ExtensionFactory,
+} from "../src/extensibility/extensions/types";
+import { createAgentSession } from "../src/sdk";
+import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
+import { createBtwAskHandler } from "../src/sdk/host/control/btw-ask";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
+import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
+import type { SdkFrame } from "../src/sdk/host/types";
+import { OPERATIONS } from "../src/sdk/protocol/operation-registry";
+import { AgentSession, type AgentSessionConfig, type AgentSessionEvent } from "../src/session/agent-session";
+import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
+import {
+	registerTerminalTurnScope,
+	type TurnRegistrationKey,
+	unregisterTerminalScope,
+} from "../src/session/terminal-abort";
+import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
+import { EventBus } from "../src/utils/event-bus";
+import { providerSse } from "./helpers/managed-empty-stop-harness";
+import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
+
+interface ControlResponse {
+	ok?: boolean;
+	error?: { code?: string; message?: string };
+	result?: Record<string, unknown>;
+}
+
+const provider = "rebind-test";
+const modelId = "active-model";
+const endpointA = "http://127.0.0.1:18001/v1";
+const endpointB = "http://127.0.0.1:18002/v1";
+const unavailableMessage = `Provider configuration changed. Model ${provider}/${modelId} is no longer available with the current configuration. Choose the model again.`;
+
+interface ProviderEntry {
+	id: string;
+	baseUrl: string;
+	api?: string;
+	reasoning?: boolean;
+	models?: string[];
+	/** Requires a key from an environment variable nobody sets, instead of `auth: none`. */
+	missingKey?: boolean;
+	contextWindow?: number;
+}
+
+interface SetupOptions {
+	initialProvider?: string;
+	initialId?: string;
+	responses?: MockResponse[];
+	settings?: Record<string, unknown>;
+	tools?: AgentTool[];
+	skills?: AgentSessionConfig["skills"];
+	/** Replaces the scripted responses for the requests it answers; `undefined` falls back to them. */
+	stream?: (
+		model: Model,
+		request: number,
+		context: Context,
+		options?: SimpleStreamOptions,
+	) => AssistantMessageEventStream | undefined;
+	extensions?: ExtensionFactory[];
+	extensionRunner?: AgentSessionConfig["extensionRunner"];
+}
+
+function modelsText(entries: ProviderEntry[]): string {
+	const lines = ["providers:"];
+	for (const entry of entries) {
+		lines.push(
+			`  ${entry.id}:`,
+			`    baseUrl: ${entry.baseUrl}`,
+			`    api: ${entry.api ?? "openai-completions"}`,
+			entry.missingKey ? "    apiKeyEnv: GJC_ACTIVE_MODEL_REBIND_UNSET_KEY" : "    auth: none",
+			"    models:",
+		);
+		for (const id of entry.models ?? [modelId]) {
+			lines.push(
+				`      - id: ${id}`,
+				`        name: ${id}`,
+				`        contextWindow: ${entry.contextWindow ?? 32768}`,
+				"        maxTokens: 4096",
+			);
+			if (entry.reasoning)
+				lines.push(
+					"        reasoning: true",
+					"        compat:",
+					"          supportsReasoningEffort: true",
+					"        thinking:",
+					"          mode: effort",
+					"          minLevel: low",
+					"          maxLevel: high",
+				);
+		}
+	}
+	return `${lines.join("\n")}\n`;
+}
+
+/** A typed provider context-window overflow, as an OpenAI-compatible endpoint reports it. */
+function contextOverflowStream(model: Model): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "",
+			errorStatus: 400,
+			timestamp: Date.now(),
+			transportFailure: { kind: "transport", status: 400, openaiErrorCode: "context_length_exceeded" },
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "error", reason: "error", error: message });
+	});
+	return stream;
+}
+
+describe("AgentSession active model rebind after a provider configuration change (#8597)", () => {
+	let tempDir: string | undefined;
+	let session: AgentSession | undefined;
+	let registry: ModelRegistry | undefined;
+	let auth: AuthStorage | undefined;
+
+	afterEach(async () => {
+		await session?.dispose();
+		session = undefined;
+		await registry?.dispose();
+		registry = undefined;
+		auth?.close();
+		auth = undefined;
+		if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
+		tempDir = undefined;
+	});
+
+	async function setup(entries: ProviderEntry[], options: SetupOptions = {}) {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-active-model-rebind-"));
+		tempDir = root;
+		const modelsPath = path.join(root, "models.yml");
+		await Bun.write(modelsPath, modelsText(entries));
+		auth = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		const registrySettings = Settings.isolated();
+		const modelRegistry = new ModelRegistry(auth, modelsPath, registrySettings, {
+			agentDir: tempDir,
+			automaticRefresh: false,
+		});
+		registry = modelRegistry;
+		const initialProvider = options.initialProvider ?? provider;
+		const initialId = options.initialId ?? modelId;
+		const initial = modelRegistry
+			.getAll()
+			.find(model => model.provider === initialProvider && model.id === initialId);
+		if (!initial) throw new Error("Expected the configured test model in the registry");
+		const requests: Model[] = [];
+		const mock = createMockModel({
+			responses: options.responses ?? [{ content: ["ok"] }, { content: ["ok"] }, { content: ["ok"] }],
+		});
+		const agent = new Agent({
+			initialState: { model: initial, systemPrompt: ["Test"], tools: options.tools ?? [], messages: [] },
+			streamFn: (model, context, streamOptions) => {
+				requests.push(model);
+				return (
+					options.stream?.(model, requests.length, context, streamOptions) ??
+					mock.stream(model, context, streamOptions)
+				);
+			},
+		});
+		const sessionManager = SessionManager.inMemory(root);
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options.settings });
+		let extensionRunner = options.extensionRunner;
+		if (options.extensions) {
+			const runtime = new ExtensionRuntime();
+			const extensions = await Promise.all(
+				options.extensions.map((factory, index) =>
+					loadExtensionFromFactory(factory, root, new EventBus(), runtime, `rebind-test-${index}`),
+				),
+			);
+			extensionRunner = new ExtensionRunner(
+				extensions,
+				runtime,
+				root,
+				sessionManager,
+				modelRegistry,
+				undefined,
+				settings,
+			);
+		}
+		const live = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry,
+			...(options.skills ? { skills: options.skills } : {}),
+			...(extensionRunner ? { extensionRunner } : {}),
+		});
+		session = live;
+		const selectionRecords = () =>
+			sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+		const reconfigure = async (next: ProviderEntry[]) => {
+			await Bun.write(modelsPath, modelsText(next));
+			await modelRegistry.refresh("offline");
+		};
+		return {
+			session: live,
+			registry: modelRegistry,
+			registrySettings,
+			modelsPath,
+			initial,
+			requests,
+			selectionRecords,
+			reconfigure,
+		};
+	}
+
+	it("sends the next request to the changed endpoint without rewriting selection records", async () => {
+		const { session, initial, requests, selectionRecords, reconfigure } = await setup([
+			{ id: provider, baseUrl: endpointA },
+		]);
+		await session.setModel(initial, "default");
+		const records = selectionRecords();
+		const chain = session.getConfiguredModelChain("default");
+
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		await session.prompt("hello");
+
+		expect(requests.map(model => model.baseUrl)).toEqual([endpointB]);
+		expect(session.model?.baseUrl).toBe(endpointB);
+		expect(selectionRecords()).toEqual(records);
+		expect(session.getConfiguredModelChain("default")).toEqual(chain);
+	});
+
+	it("fails closed without a request when the model row was removed", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+		const before = session.sessionManager.getEntries().length;
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+
+		expect(requests).toEqual([]);
+		expect(session.model?.baseUrl).toBe(endpointA);
+		expect(session.sessionManager.getEntries()).toHaveLength(before);
+	});
+
+	it("fails closed without a request when the provider's API changed", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB, api: "openai-responses" }]);
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+		expect(requests).toEqual([]);
+	});
+
+	it("keeps the same model object when only another provider changed", async () => {
+		const { session, initial, requests, reconfigure } = await setup([
+			{ id: provider, baseUrl: endpointA },
+			{ id: "unrelated", baseUrl: endpointA },
+		]);
+		await reconfigure([
+			{ id: provider, baseUrl: endpointA },
+			{ id: "unrelated", baseUrl: endpointB },
+		]);
+		await session.prompt("hello");
+
+		expect(session.model).toBe(initial);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.baseUrl).toBe(endpointA);
+	});
+
+	it("clamps the live thinking level for the new row without appending records", async () => {
+		const { session, requests, selectionRecords, reconfigure } = await setup([
+			{ id: provider, baseUrl: endpointA, reasoning: true },
+		]);
+		session.setThinkingLevel(Effort.High);
+		expect(session.agent.state.thinkingLevel).toBe(Effort.High);
+		const records = selectionRecords();
+
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		await session.prompt("hello");
+
+		expect(requests.map(model => model.baseUrl)).toEqual([endpointB]);
+		expect(session.model?.reasoning).toBeFalsy();
+		expect(session.agent.state.thinkingLevel).toBeUndefined();
+		expect(selectionRecords()).toEqual(records);
+	});
+
+	it("leaves a model handle that never came from the catalog alone", async () => {
+		const { session, initial, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		const handle: Model = { ...initial, baseUrl: "http://127.0.0.1:18003/v1" };
+		session.agent.setModel(handle);
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		await session.prompt("hello");
+
+		expect(session.model).toBe(handle);
+		expect(requests.map(model => model.baseUrl)).toEqual(["http://127.0.0.1:18003/v1"]);
+	});
+
+	it("returns from abort promptly while a scheduled retry's revalidation waits on discovery, and installs nothing", async () => {
+		const { session, registry, initial, requests, reconfigure } = await setup(
+			[{ id: provider, baseUrl: endpointA }],
+			{
+				responses: [{ throw: "boom" }],
+			},
+		);
+		await session.prompt("hello");
+		await session.waitForIdle();
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		const discovering = Promise.withResolvers<void>();
+		const discovery = Promise.withResolvers<boolean>();
+		registry.hasCurrentModelEvidence = () => {
+			discovering.resolve();
+			return discovery.promise;
+		};
+
+		expect(await session.retry()).toBe(true);
+		await discovering.promise;
+		const aborted = await Promise.race([session.abort().then(() => "returned"), Bun.sleep(1_000).then(() => "held")]);
+		discovery.resolve(true);
+		await Bun.sleep(20);
+
+		expect(aborted).toBe("returned");
+		expect(session.model).toBe(initial);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("refreshes discovery online and rebinds to the row it publishes when a replaced row lacks evidence", async () => {
+		const refreshedEndpoint = "http://127.0.0.1:18003/v1";
+		const { session, registry, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		const refreshes: Array<[string, string | undefined, string | undefined]> = [];
+		registry.hasCurrentModelEvidence = async model => model.baseUrl === refreshedEndpoint;
+		registry.refreshProvider = async (providerId, strategy, scope) => {
+			refreshes.push([providerId, strategy, scope]);
+			await reconfigure([{ id: provider, baseUrl: refreshedEndpoint }]);
+		};
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(refreshes).toEqual([[provider, "online", session.credentialSessionId]]);
+		expect(requests.map(model => model.baseUrl)).toEqual([refreshedEndpoint]);
+		expect(session.model?.baseUrl).toBe(refreshedEndpoint);
+	});
+
+	it("refuses without a request when online discovery fails to prove a replaced row current", async () => {
+		const { session, registry, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+		registry.hasCurrentModelEvidence = async () => false;
+		registry.refreshProvider = async () => {
+			throw new Error("discovery unavailable");
+		};
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+
+		expect(requests).toEqual([]);
+	});
+
+	it("refuses a branch summary after its active model is removed, without a request", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		const rootId = session.sessionManager.appendMessage({
+			role: "user",
+			content: "root",
+			timestamp: Date.now() - 2,
+		});
+		session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+		const entriesBefore = session.sessionManager.getEntries().length;
+		const leafBefore = session.sessionManager.getLeafId();
+
+		await expect(session.navigateTree(rootId, { summarize: true })).rejects.toThrow(unavailableMessage);
+
+		expect(requests).toEqual([]);
+		expect(session.sessionManager.getEntries()).toHaveLength(entriesBefore);
+		expect(session.sessionManager.getLeafId()).toBe(leafBefore);
+	});
+
+	it("leaves an in-flight prompt running when a branch summary is refused at admission", async () => {
+		const gate = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			stream: (model, request, context, streamOptions) => {
+				if (request !== 1) return undefined;
+				const mock = createMockModel({
+					responses: [
+						async () => {
+							started.resolve();
+							await gate.promise;
+							return { content: ["finished"] };
+						},
+					],
+				});
+				return mock.stream(model, context, streamOptions);
+			},
+		});
+		const rootId = session.sessionManager.appendMessage({
+			role: "user",
+			content: "root",
+			timestamp: Date.now() - 3,
+		});
+		session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 2 });
+		const prompting = session.prompt("running");
+		await started.promise;
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		await expect(session.navigateTree(rootId, { summarize: true })).rejects.toThrow(unavailableMessage);
+		expect(session.isStreaming).toBe(true);
+
+		gate.resolve();
+		await prompting;
+		await session.waitForIdle();
+
+		expect(requests.map(model => model.baseUrl)).toEqual([endpointA]);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: "finished" }],
+		});
+	});
+
+	describe("at admission against the settled catalog (SDK session, loopback endpoints)", () => {
+		const servers: { stop(force?: boolean): void }[] = [];
+		afterEach(() => {
+			for (const server of servers.splice(0)) server.stop(true);
+		});
+
+		/** An OpenAI-compatible endpoint that counts the chat requests it receives. */
+		function endpoint() {
+			const hits = { count: 0 };
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: () => {
+					hits.count++;
+					return providerSse(modelId, "ok", 1);
+				},
+			});
+			servers.push(server);
+			return { url: `http://127.0.0.1:${server.port}/v1`, hits };
+		}
+
+		/**
+		 * A live SDK session on a catalog row for `baseUrl` (from models.yml, or a runtime-registered
+		 * provider). `diskBacked` uses settings loaded from `config.yml` and writes no models.yml.
+		 */
+		async function sdkSetup(
+			baseUrl: string,
+			options: { runtimeProvider?: string; extensions?: ExtensionFactory[]; diskBacked?: boolean } = {},
+		) {
+			const { runtimeProvider } = options;
+			tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-active-model-rebind-sdk-"));
+			const modelsPath = path.join(tempDir, "models.yml");
+			const configPath = path.join(tempDir, "config.yml");
+			auth = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			let sessionSettings: Settings;
+			if (options.diskBacked) {
+				await Bun.write(configPath, "compaction:\n  enabled: false\nretry:\n  enabled: false\n");
+				sessionSettings = await Settings.loadForScope({ cwd: tempDir, agentDir: tempDir });
+			} else {
+				await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl }]));
+				sessionSettings = Settings.isolated({
+					"compaction.enabled": false,
+					"retry.enabled": true,
+					"retry.baseDelayMs": 1,
+				});
+			}
+			const modelRegistry = new ModelRegistry(auth, modelsPath, sessionSettings, {
+				agentDir: tempDir,
+				automaticRefresh: false,
+			});
+			registry = modelRegistry;
+			if (runtimeProvider)
+				modelRegistry.registerProvider(runtimeProvider, {
+					api: "openai-completions",
+					baseUrl,
+					apiKey: "fixture-only-key",
+					models: [
+						{
+							id: modelId,
+							name: modelId,
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 32768,
+							maxTokens: 4096,
+						},
+					],
+				});
+			const initial = modelRegistry.find(runtimeProvider ?? provider, modelId);
+			if (!initial) throw new Error("Expected the configured test model in the registry");
+			const created = await createAgentSession({
+				cwd: tempDir,
+				agentDir: tempDir,
+				model: initial,
+				authStorage: auth,
+				settings: sessionSettings,
+				sessionManager: SessionManager.inMemory(),
+				modelRegistry,
+				disableExtensionDiscovery: true,
+				extensions: options.extensions,
+				enableMCP: false,
+				enableMcpAutoload: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+				toolNames: [],
+				contextFiles: [],
+			});
+			session = created.session;
+			return { session: created.session, registry: modelRegistry, modelsPath, configPath };
+		}
+
+		/** Saves `text` as models.yml and queues its commit reload behind the returned gate. */
+		async function holdSave(target: ModelRegistry, modelsPath: string, text: string) {
+			await Bun.write(modelsPath, text);
+			const gate = Promise.withResolvers<void>();
+			const committing = target.refresh("offline", undefined, gate.promise);
+			expect(target.hasPendingSavedModelCommit()).toBe(true);
+			return { committing, release: () => gate.resolve() };
+		}
+
+		/** Queues a held save from inside the next row verdict taken on a settled catalog, as if it landed right then. */
+		function saveDuringVerdict(target: ModelRegistry) {
+			const queued = Promise.withResolvers<{ committing: Promise<void>; release: () => void }>();
+			const lookup = target.getCurrentModelRow.bind(target);
+			target.getCurrentModelRow = (...args: Parameters<ModelRegistry["getCurrentModelRow"]>) => {
+				if (!target.hasPendingSavedModelCommit()) {
+					target.getCurrentModelRow = lookup;
+					const gate = Promise.withResolvers<void>();
+					const committing = target.refresh("offline", undefined, gate.promise);
+					queued.resolve({ committing, release: () => gate.resolve() });
+				}
+				return lookup(...args);
+			};
+			return queued.promise;
+		}
+
+		/**
+		 * Admits `start` behind a held save, then queues each next save while the request waits on the
+		 * previous one, `count` saves in all, so each wait ends on another pending save. The last stays held.
+		 */
+		async function admitThroughSaves(
+			target: ModelRegistry,
+			modelsPath: string,
+			baseUrl: string,
+			count: number,
+			start: () => Promise<void>,
+		) {
+			const text = modelsText([{ id: provider, baseUrl }]);
+			let last = await holdSave(target, modelsPath, text);
+			const admitted = start();
+			void admitted.catch(() => undefined);
+			await Bun.sleep(50);
+			for (let saved = 1; saved < count; saved++) {
+				const next = await holdSave(target, modelsPath, text);
+				last.release();
+				await last.committing;
+				await Bun.sleep(20);
+				last = next;
+			}
+			return { admitted, last };
+		}
+
+		it("waits for a save queued while the prompt's row verdict is taken, then sends to its endpoint", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const first = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: a.url }]));
+			const queued = saveDuringVerdict(registry);
+
+			const prompting = session.prompt("hello");
+			first.release();
+			const second = await queued;
+			await Bun.sleep(50);
+			expect(a.hits.count).toBe(0);
+			await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			second.release();
+			await second.committing;
+			await prompting;
+			await session.waitForIdle();
+
+			expect(a.hits.count).toBe(0);
+			expect(b.hits.count).toBe(1);
+		});
+
+		it("holds a /btw while a save queued at its row verdict reloads, then refuses the superseded row", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const scope = session.createBtwConversationScope("Answer the side question.");
+			const first = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: a.url }]));
+			const queued = saveDuringVerdict(registry);
+
+			const asking = session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } });
+			first.release();
+			const second = await queued;
+			await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			second.release();
+
+			await expect(asking).rejects.toThrow(unavailableMessage);
+			expect(a.hits.count).toBe(0);
+			expect(b.hits.count).toBe(0);
+		});
+
+		it("refuses handoff with model_unavailable and its safe recovery message when the active model row was removed", async () => {
+			const a = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: a.url, models: ["other-model"] }]));
+			await registry.refresh("offline");
+
+			await expect(session.handoff()).rejects.toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: unavailableMessage,
+			});
+			expect(a.hits.count).toBe(2);
+		});
+
+		it("admits a manual compaction and handoff after a completed save on the saved endpoint", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const c = endpoint();
+			const saveTo = async (baseUrl: string) => {
+				const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl }]));
+				save.release();
+				await save.committing;
+			};
+
+			await saveTo(b.url);
+			await session.compact();
+			expect([a.hits.count, b.hits.count]).toEqual([2, 1]);
+			await saveTo(c.url);
+			await session.handoff();
+			expect([a.hits.count, b.hits.count, c.hits.count]).toEqual([2, 1, 1]);
+		});
+
+		it("lets abort end a prompt that waits on a reloading save, without a request", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+
+			let waiting = true;
+			const prompting = session.prompt("hello").then(
+				() => "resolved",
+				() => "rejected",
+			);
+			void prompting.finally(() => {
+				waiting = false;
+			});
+			await Bun.sleep(50);
+			// Admission is held on the reloading save, not refused.
+			expect(waiting).toBe(true);
+			const aborted = await Promise.race([
+				session.abort().then(() => "returned"),
+				Bun.sleep(1_000).then(() => "held"),
+			]);
+			const settled = await Promise.race([prompting, Bun.sleep(1_000).then(() => "held")]);
+			save.release();
+			await save.committing;
+
+			expect(aborted).toBe("returned");
+			expect(settled).not.toBe("held");
+			expect([a.hits.count, b.hits.count]).toEqual([0, 0]);
+		});
+
+		it("cuts a manual compaction for the context window of the row it rebinds to", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const wide = modelsText([{ id: provider, baseUrl: a.url, contextWindow: 200_000 }]);
+			const save = await holdSave(registry, modelsPath, wide);
+			save.release();
+			await save.committing;
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["x".repeat(300_000), "y".repeat(300_000), "three"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const entryIds = session.sessionManager.getEntries().map(entry => entry.id);
+			const secondLarge = session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "message" && entry.message.role === "user")[1]?.id;
+			const narrow = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			narrow.release();
+			await narrow.committing;
+
+			const result = await session.compact();
+
+			expect(a.hits.count).toBe(3);
+			expect(b.hits.count).toBeGreaterThan(0);
+			expect(session.model?.contextWindow).toBe(32768);
+			// The 200k window keeps the second large turn; the 32k window must summarize it.
+			expect(secondLarge).toBeDefined();
+			expect(entryIds.indexOf(result.firstKeptEntryId)).toBeGreaterThan(entryIds.indexOf(secondLarge ?? ""));
+		});
+
+		it("waits for a save that is reloading when the prompt is admitted, then sends to the saved endpoint", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+
+			let settled = false;
+			const prompting = session.prompt("hello").finally(() => {
+				settled = true;
+			});
+			await Bun.sleep(50);
+			expect(settled).toBe(false);
+			expect(a.hits.count).toBe(0);
+
+			save.release();
+			await save.committing;
+			await prompting;
+			await session.waitForIdle();
+
+			expect(a.hits.count).toBe(0);
+			expect(b.hits.count).toBe(1);
+			expect(session.model?.baseUrl).toBe(b.url);
+		});
+
+		it("refuses a prompt admitted after a save whose reload failed left an equivalent row published", async () => {
+			const a = endpoint();
+			// A runtime-registered row survives a broken models.yml unchanged: only the failed commit
+			// shows that the saved configuration was never applied.
+			const { session, registry, modelsPath } = await sdkSetup(a.url, { runtimeProvider: "rebind-runtime" });
+			const save = await holdSave(registry, modelsPath, "providers:\n  broken: [\n");
+
+			const prompting = session.prompt("hello");
+			save.release();
+			await save.committing;
+			expect(registry.find("rebind-runtime", modelId)?.baseUrl).toBe(a.url);
+
+			await expect(prompting).rejects.toThrow(unavailableMessage.replace(provider, "rebind-runtime"));
+			expect(a.hits.count).toBe(0);
+		});
+
+		it("admits again after a failed first save once a configuration reload finds models.yml removed", async () => {
+			const a = endpoint();
+			const { session, registry, modelsPath, configPath } = await sdkSetup(a.url, {
+				runtimeProvider: "rebind-runtime",
+				diskBacked: true,
+			});
+			const save = await holdSave(registry, modelsPath, "providers:\n  broken: [\n");
+			save.release();
+			await save.committing;
+			await fs.rm(modelsPath);
+
+			const reload = await session.reloadConfiguration(
+				{
+					revision: 1,
+					config: { path: configPath, text: await Bun.file(configPath).text(), identity: "config-1" },
+					models: { path: modelsPath, text: null, identity: "models-1" },
+				},
+				new AbortController().signal,
+			);
+			await session.prompt("hello");
+			await session.waitForIdle();
+
+			expect(reload.applied).toBe(true);
+			expect(a.hits.count).toBe(1);
+		});
+
+		it("takes a final verdict after its third wait: three sequential saves admit on the last endpoint", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const { admitted, last } = await admitThroughSaves(registry, modelsPath, b.url, 3, () =>
+				session.prompt("hello"),
+			);
+			last.release();
+			await last.committing;
+			await admitted;
+			await session.waitForIdle();
+
+			expect([a.hits.count, b.hits.count]).toEqual([0, 1]);
+		});
+
+		it("refuses with model_unavailable when a fourth save is still pending after the third wait", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const { admitted, last } = await admitThroughSaves(registry, modelsPath, b.url, 4, () =>
+				session.prompt("hello"),
+			);
+
+			await expect(admitted).rejects.toMatchObject({ code: "model_unavailable", message: unavailableMessage });
+			last.release();
+			await last.committing;
+			expect([a.hits.count, b.hits.count]).toEqual([0, 0]);
+		});
+
+		it("runs a manual compaction a session_before_compact hook completes with no usable active row", async () => {
+			const a = endpoint();
+			const hook: ExtensionFactory = api => {
+				api.on("session_before_compact", async event => ({
+					compaction: {
+						summary: "hook summary",
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				}));
+			};
+			const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [hook] });
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(
+				registry,
+				modelsPath,
+				modelsText([{ id: provider, baseUrl: a.url, models: ["other-model"] }]),
+			);
+			save.release();
+			await save.committing;
+
+			await expect(session.compact()).resolves.toMatchObject({ summary: "hook summary" });
+			expect(a.hits.count).toBe(2);
+		});
+
+		it("reports a manual compaction aborted in a hook as cancelled, not as an unavailable model", async () => {
+			const a = endpoint();
+			let compacting: AgentSession | undefined;
+			const hook: ExtensionFactory = api => {
+				api.on("session_before_compact", async () => {
+					compacting?.abortCompaction();
+					return undefined;
+				});
+			};
+			const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [hook] });
+			compacting = session;
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(
+				registry,
+				modelsPath,
+				modelsText([{ id: provider, baseUrl: a.url, models: ["other-model"] }]),
+			);
+			save.release();
+			await save.committing;
+			const entries = session.sessionManager.getEntries().length;
+
+			await expect(session.compact()).rejects.toBeInstanceOf(CompactionCancelledError);
+			expect(a.hits.count).toBe(2);
+			expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(false);
+			expect(session.sessionManager.getEntries()).toHaveLength(entries);
+		});
+
+		it("admits a standalone idle compaction after an endpoint save on the saved endpoint", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			save.release();
+			await save.committing;
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			await session.runIdleCompaction();
+
+			// The one-token cut splits a turn: both history and turn-prefix summaries go to B.
+			expect([a.hits.count, b.hits.count]).toEqual([2, 2]);
+			expect(session.model?.baseUrl).toBe(b.url);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({ action: "context-full", aborted: false });
+			expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+		});
+
+		it("refuses a standalone idle compaction after its active model is removed, without a request", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(
+				registry,
+				modelsPath,
+				modelsText([{ id: provider, baseUrl: b.url, models: ["other-model"] }]),
+			);
+			save.release();
+			await save.committing;
+			const entries = session.sessionManager.getEntries().length;
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			await session.runIdleCompaction();
+
+			expect([a.hits.count, b.hits.count]).toEqual([2, 0]);
+			expect(session.model?.baseUrl).toBe(a.url);
+			expect(session.sessionManager.getEntries()).toHaveLength(entries);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({
+				action: "context-full",
+				aborted: false,
+				errorMessage: `Auto-compaction failed: ${unavailableMessage}`,
+			});
+		});
+
+		it("runs a standalone idle compaction a session_before_compact hook completes with no usable active row", async () => {
+			const a = endpoint();
+			const hook: ExtensionFactory = api => {
+				api.on("session_before_compact", async event => ({
+					compaction: {
+						summary: "hook summary",
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				}));
+			};
+			const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [hook] });
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(
+				registry,
+				modelsPath,
+				modelsText([{ id: provider, baseUrl: a.url, models: ["other-model"] }]),
+			);
+			save.release();
+			await save.committing;
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			await session.runIdleCompaction();
+
+			expect(a.hits.count).toBe(2);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({
+				action: "context-full",
+				aborted: false,
+				result: { summary: expect.stringContaining("hook summary") },
+			});
+			expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+		});
+
+		it("lets abort end a standalone idle compaction waiting on a reloading save, without a request", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			session.settings.set("compaction.keepRecentTokens", 1);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			const events: AgentSessionEvent[] = [];
+			session.subscribe(event => events.push(event));
+
+			let settled = false;
+			const running = session.runIdleCompaction().finally(() => {
+				settled = true;
+			});
+			await Bun.sleep(50);
+			expect(settled).toBe(false);
+			session.abortCompaction();
+			const outcome = await Promise.race([running.then(() => "settled"), Bun.sleep(1_000).then(() => "held")]);
+			save.release();
+			await save.committing;
+
+			expect(outcome).toBe("settled");
+			expect([a.hits.count, b.hits.count]).toEqual([2, 0]);
+			const ended = events.filter(event => event.type === "auto_compaction_end");
+			expect(ended).toHaveLength(1);
+			expect(ended[0]).toMatchObject({ action: "context-full", aborted: true });
+		});
+
+		it("settles a prompt waiting on a pending save when the registry is disposed, without a request", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+
+			const prompting = session.prompt("hello").then(
+				() => "sent",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			await Bun.sleep(20);
+			void registry.dispose();
+			const outcome = await Promise.race([prompting, Bun.sleep(1_000).then(() => "held")]);
+			save.release();
+
+			expect(outcome).toBe(unavailableMessage);
+			expect(a.hits.count).toBe(0);
+			expect(b.hits.count).toBe(0);
+		});
+
+		it("holds a /btw submitted during a save, then refuses its superseded scope model", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const scope = session.createBtwConversationScope("Answer the side question.");
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+
+			let settled = false;
+			const asking = session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } }).finally(() => {
+				settled = true;
+			});
+			await Bun.sleep(50);
+			expect(settled).toBe(false);
+			save.release();
+			await save.committing;
+
+			await expect(asking).rejects.toThrow(unavailableMessage);
+			expect(a.hits.count).toBe(0);
+			expect(b.hits.count).toBe(0);
+		});
+	});
+
+	it("rebinds a row the registry issued even when a refresh replaced it before installation", async () => {
+		const { session, registry, requests, reconfigure } = await setup(
+			[{ id: provider, baseUrl: endpointA, models: ["other-model", modelId] }],
+			{ initialId: "other-model" },
+		);
+		const issued = registry.getAll().find(model => model.provider === provider && model.id === modelId);
+		if (!issued) throw new Error("Expected the configured test model in the registry");
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model", modelId] }]);
+		expect(registry.getAll()).not.toContain(issued);
+		session.agent.setModel(issued);
+
+		await session.prompt("hello");
+
+		expect(requests.map(model => model.baseUrl)).toEqual([endpointB]);
+		expect(session.model?.id).toBe(modelId);
+		expect(session.model?.baseUrl).toBe(endpointB);
+	});
+
+	it("refuses a selected keyless model whose provider was disabled, without a request", async () => {
+		const { session, registrySettings, requests } = await setup([{ id: provider, baseUrl: endpointA }]);
+		registrySettings.set("disabledProviders", [provider]);
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+		expect(requests).toEqual([]);
+	});
+
+	it("leaves a disabled active provider to the default chain's healthy fallback on a user turn", async () => {
+		const { session, registrySettings, requests } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: "backup", baseUrl: endpointB },
+			],
+			{ settings: { modelRoles: { default: [`${provider}/${modelId}`, `backup/${modelId}`] } } },
+		);
+		registrySettings.set("disabledProviders", [provider]);
+
+		await session.prompt("hello");
+
+		expect(requests.map(model => `${model.provider}@${model.baseUrl}`)).toEqual([`backup@${endpointB}`]);
+		expect(session.model?.provider).toBe("backup");
+	});
+
+	it("refuses a listed active row whose API changed even with a healthy fallback in the chain", async () => {
+		const { session, requests, reconfigure } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: "backup", baseUrl: endpointB },
+			],
+			{ settings: { modelRoles: { default: [`${provider}/${modelId}`, `backup/${modelId}`] } } },
+		);
+		await reconfigure([
+			{ id: provider, baseUrl: endpointB, api: "openai-responses" },
+			{ id: "backup", baseUrl: endpointB },
+		]);
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+		expect(requests).toEqual([]);
+	});
+
+	it("refuses a pin-blocked active row instead of letting the chain reselect it", async () => {
+		const { session, requests, reconfigure } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: "backup", baseUrl: endpointB },
+			],
+			{ settings: { modelRoles: { default: [`${provider}/${modelId}`, `backup/${modelId}`] } } },
+		);
+		auth?.markSessionCredentialUnavailable(session.credentialSessionId, provider, { kind: "id", value: "123" });
+		await reconfigure([
+			{ id: provider, baseUrl: endpointB },
+			{ id: "backup", baseUrl: endpointB },
+		]);
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+		expect(requests).toEqual([]);
+	});
+
+	it("keeps the sign-in error for an unchanged static row that only lacks a credential", async () => {
+		const { session, requests } = await setup([{ id: provider, baseUrl: endpointA, missingKey: true }]);
+
+		await expect(session.prompt("hello")).rejects.toThrow(`No credentials found for ${provider}.`);
+		expect(requests).toEqual([]);
+	});
+
+	it("refuses while the latest provider-setup commit reload failed", async () => {
+		// The bundled row survives a broken models.yml unchanged, so only the failed commit shows
+		// that the endpoint the user saved was never applied.
+		const { session, registry, modelsPath, requests } = await setup([{ id: provider, baseUrl: endpointA }], {
+			initialProvider: "anthropic",
+			initialId: "claude-sonnet-4-5",
+		});
+		auth?.setRuntimeApiKey("anthropic", "test-key");
+		const before = session.model;
+		await Bun.write(modelsPath, `providers:\n  anthropic:\n    baseUrl: ${endpointB}\n  broken: [\n`);
+		await registry.refresh("offline", undefined, Promise.resolve());
+		await expect(registry.reserveSavedModelRestore("probe")).rejects.toThrow("could not be reloaded");
+		const row = registry.getAll().find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5");
+		expect(row?.baseUrl).toBe(before?.baseUrl);
+
+		await expect(session.prompt("hello")).rejects.toThrow(
+			"Provider configuration changed. Model anthropic/claude-sonnet-4-5 is no longer available with the current configuration. Choose the model again.",
+		);
+		expect(requests).toEqual([]);
+	});
+
+	it("admits again once a successful models.yml hot reload supersedes a failed commit", async () => {
+		const { session, registry, modelsPath, requests } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await Bun.write(modelsPath, "providers:\n  broken: [\n");
+		await registry.refresh("offline", undefined, Promise.resolve());
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+
+		const text = modelsText([{ id: provider, baseUrl: endpointB }]);
+		const reload = await registry.stageModelsConfigReload({ path: modelsPath, text, identity: "corrected" });
+		reload.commit();
+		reload.finalize();
+		await session.prompt("hello");
+
+		expect(requests.map(model => model.baseUrl)).toEqual([endpointB]);
+	});
+
+	it("refuses a /btw turn opened after a completed endpoint change instead of sending to the old endpoint", async () => {
+		let previousHits = 0;
+		const previous = Bun.serve({
+			port: 0,
+			fetch: () => {
+				previousHits++;
+				return new Response("unexpected", { status: 500 });
+			},
+		});
+		try {
+			const previousEndpoint = `http://127.0.0.1:${previous.port}/v1`;
+			const { session, reconfigure } = await setup([{ id: provider, baseUrl: previousEndpoint }]);
+			await reconfigure([{ id: provider, baseUrl: endpointB }]);
+			const scope = session.createBtwConversationScope("Answer the side question.");
+
+			await expect(session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } })).rejects.toThrow(
+				unavailableMessage,
+			);
+			expect(previousHits).toBe(0);
+		} finally {
+			previous.stop(true);
+		}
+	});
+
+	it("refuses a new ephemeral turn whose captured row a completed change superseded, without rebinding", async () => {
+		let previousHits = 0;
+		const previous = Bun.serve({
+			port: 0,
+			fetch: () => {
+				previousHits++;
+				return new Response("unexpected", { status: 500 });
+			},
+		});
+		try {
+			const previousEndpoint = `http://127.0.0.1:${previous.port}/v1`;
+			const { session, initial, reconfigure } = await setup([{ id: provider, baseUrl: previousEndpoint }]);
+			await reconfigure([{ id: provider, baseUrl: endpointB }]);
+
+			await expect(session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null })).rejects.toThrow(
+				unavailableMessage,
+			);
+			expect(previousHits).toBe(0);
+			expect(session.model).toBe(initial);
+		} finally {
+			previous.stop(true);
+		}
+	});
+
+	/** Dispatches `sdkId` against `surface` and checks it publishes the typed, endpoint-free refusal. */
+	async function expectControlRefusal(sdkId: string, surface: Partial<ControlSurface>, input: Record<string, string>) {
+		const row = OPERATIONS.find(operation => operation.sdkId === sdkId);
+		if (!row) throw new Error(`Expected a ${sdkId} operation row`);
+
+		const response = await dispatchControl(surface as ControlSurface, row, {
+			id: "req-model-unavailable",
+			operation: sdkId,
+			input,
+		});
+
+		expect(response).toMatchObject({ ok: false, error: { code: "model_unavailable", message: unavailableMessage } });
+		expect(JSON.stringify(response)).not.toContain(endpointA);
+		expect(JSON.stringify(response)).not.toContain(endpointB);
+	}
+
+	it("publishes the refusal through the SDK turn.prompt control reply", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		await expectControlRefusal(
+			"turn.prompt",
+			{
+				prompt: async (text: string) => {
+					await session.prompt(text);
+					return { accepted: true };
+				},
+			},
+			{ text: "hello" },
+		);
+		expect(requests).toEqual([]);
+	});
+
+	it("publishes a model-backed compaction's refusal through the SDK compaction.run control reply", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			settings: { "compaction.keepRecentTokens": 1 },
+		});
+		for (const text of ["hello", "again"]) {
+			await session.prompt(text);
+			await session.waitForIdle();
+		}
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		await expectControlRefusal(
+			"compaction.run",
+			{
+				runCompaction: async () => {
+					await session.compact();
+					return { started: true };
+				},
+			},
+			{},
+		);
+		expect(requests).toHaveLength(2);
+	});
+
+	it("publishes a skill invocation's refusal through the SDK skill.invoke control reply", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			skills: [
+				{
+					name: "fixture-skill",
+					description: "Fixture skill",
+					filePath: "/tmp/fixture-skill/SKILL.md",
+					baseDir: "/tmp/fixture-skill",
+					source: "test",
+					content: "Fixture skill body",
+				},
+			],
+		});
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		await expectControlRefusal(
+			"skill.invoke",
+			{
+				invokeSkill: async (name: string, args: unknown) => {
+					await session.invokeSkill(name, typeof args === "string" ? args : "");
+					return { accepted: true };
+				},
+			},
+			{ name: "fixture-skill" },
+		);
+		expect(requests).toEqual([]);
+	});
+
+	it("publishes a /btw refusal through the SDK btw.ask control reply", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await reconfigure([{ id: provider, baseUrl: endpointB }]);
+
+		await expectControlRefusal(
+			"btw.ask",
+			{
+				askBtw: createBtwAskHandler(async (question, contextExchanges, signal) => {
+					const scope = session.createBtwConversationScope("Answer the side question.");
+					try {
+						const { replyText } = await session.runEphemeralTurn({
+							purpose: "btw",
+							turn: { question, scope },
+							contextExchanges,
+							signal,
+						});
+						return replyText;
+					} finally {
+						session.releaseBtwConversationScope(scope);
+					}
+				}),
+			},
+			{ question: "side?" },
+		);
+		expect(requests).toEqual([]);
+	});
+
+	/**
+	 * A session whose next prompt answers with a tool call that removes its model row and crosses the
+	 * compaction threshold: the loop stops for a maintenance checkpoint (a prune, no summary request),
+	 * and the resume of its still-open run is refused at admission.
+	 */
+	async function refusedMaintenanceResume(options: Pick<SetupOptions, "extensionRunner"> = {}) {
+		const threshold = 100_000;
+		let onTool: () => Promise<void> = async () => {};
+		const reconfigureTool: AgentTool = {
+			name: "reconfigure",
+			label: "Reconfigure",
+			description: "Changes the provider configuration mid-run",
+			parameters: z.object({}),
+			execute: async () => {
+				await onTool();
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const { session, requests, reconfigure } = await setup(
+			[{ id: provider, baseUrl: endpointA, contextWindow: 200_000 }],
+			{
+				tools: [reconfigureTool],
+				// The tool-call turn crosses the threshold, so the loop stops for maintenance before its next request.
+				responses: [
+					{
+						content: [{ type: "toolCall", name: "reconfigure", arguments: {} }],
+						usage: { input: threshold + 1, totalTokens: threshold + 1 },
+					},
+					{ content: ["after maintenance"] },
+				],
+				settings: {
+					"compaction.enabled": true,
+					"compaction.strategy": "context-full",
+					"compaction.thresholdTokens": threshold,
+					"compaction.keepRecentTokens": 10,
+					"contextPromotion.enabled": false,
+					// The refusal is terminal: auto-retry must not resubmit it.
+					"retry.enabled": true,
+				},
+				...options,
+			},
+		);
+		onTool = () => reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+		// Old tool outputs that a prune can drop, so maintenance commits without a summary request.
+		for (const message of [
+			{ role: "user", content: "old request", timestamp: Date.now() },
+			...Array.from({ length: 3 }, (_, index) => ({
+				role: "toolResult",
+				toolCallId: `old-prunable-${index}`,
+				toolName: "bash",
+				content: [{ type: "text", text: "x".repeat(120_000) }],
+				timestamp: Date.now(),
+			})),
+		])
+			session.agent.emitExternalEvent({ type: "message_end", message: message as never });
+		await session.awaitSessionSettlement();
+		session.agent.emitExternalEvent({
+			type: "message_end",
+			message: { role: "user", content: "recent request", timestamp: Date.now() } as never,
+		});
+		await session.awaitSessionSettlement();
+		const checkpoints: string[] = [];
+		session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.stopReason === "maintenance")
+				checkpoints.push(String(event.maintenanceOutcome));
+		});
+		return { session, requests, checkpoints };
+	}
+
+	it("ends a maintenance resume's run with one failure terminal when admission refuses its model", async () => {
+		const { session, requests, checkpoints } = await refusedMaintenanceResume();
+		const agentEnds: Extract<AgentSessionEvent, { type: "agent_end" }>[] = [];
+		const retries: AgentSessionEvent[] = [];
+		const terminal = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retries.push(event);
+			if (event.type !== "agent_end") return;
+			agentEnds.push(event);
+			terminal.resolve();
+		});
+
+		await session.prompt("go", { skipCompactionCheck: true });
+		await withTimeout(terminal.promise, 5_000, "refused maintenance resume terminal");
+		await session.waitForIdle();
+
+		expect(checkpoints).toEqual(["pruned"]);
+		expect(requests).toHaveLength(1);
+		expect(agentEnds).toHaveLength(1);
+		expect(retries).toEqual([]);
+		const failure = agentEnds[0]?.messages.at(-1);
+		expect(failure).toMatchObject({ role: "assistant", stopReason: "error", errorMessage: unavailableMessage });
+		expect(session.agent.currentManagedLogicalRunId).toBeUndefined();
+		expect(session.isStreaming).toBe(false);
+	});
+
+	/**
+	 * The real SDK runtime extension, observing the session's lifecycle exactly as the extension runner
+	 * delivers it. `turnResult` submits one `turn.prompt` and returns its settled `turn.result` and the
+	 * broadcast frames.
+	 */
+	function sdkHost() {
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+		let ctx: ExtensionContext | undefined;
+		const extensionRunner = {
+			hasHandlers: (type: string) => handlers.has(type),
+			hasToolResultMediation: () => false,
+			emitBeforeAgentStart: async () => undefined,
+			emit: async (event: ExtensionEvent) => handlers.get(event.type)?.(event, ctx as ExtensionContext),
+		} as never;
+		const turnResult = async (session: AgentSession) => {
+			const responses = new Map<string, ControlResponse>();
+			const broadcasts: Record<string, unknown>[] = [];
+			let receive: ((connectionId: string, frame: SdkFrame) => void) | undefined;
+			const api = {
+				on: (event: string, handler: (event: unknown, context: ExtensionContext) => unknown) => {
+					handlers.set(event, handler);
+				},
+				// Delivered like the direct case, with its preflight and run-capability options, so a seeded
+				// history reaches the run's maintenance checkpoint instead of a pre-prompt compaction.
+				sendUserMessage: async (content: string, options: Parameters<AgentSession["prompt"]>[1]) =>
+					session.prompt(content, { ...options, skipCompactionCheck: true }),
+			} as unknown as ExtensionAPI;
+			createSdkSessionRuntimeExtension(api, {
+				agentDir: tempDir ?? "",
+				settings: session.settings,
+				ensureBrokerImpl: async () => testBrokerDiscovery,
+				createTransport: async ({ sessionId, stateRoot, token }) => ({
+					sessionId,
+					stateRoot,
+					token,
+					onFrame: handler => {
+						receive = handler;
+						return () => {
+							receive = undefined;
+						};
+					},
+					sendFrame: (_connectionId, frame) => {
+						const response = frame as ControlResponse & { id?: unknown };
+						if (typeof response.id === "string") responses.set(response.id, response);
+						return "written" as const;
+					},
+					broadcastFrame: frame => {
+						broadcasts.push(frame as unknown as Record<string, unknown>);
+					},
+					start: async () => ({ url: "ws://127.0.0.1:1" }),
+					stop: async () => {},
+				}),
+			});
+			ctx = {
+				cwd: tempDir,
+				sessionManager: session.sessionManager,
+				isIdle: () => !session.isStreaming,
+				abort: () => session.abort(),
+				sdkBindings: () => [],
+				onSessionEvent: (listener: (event: AgentSessionEvent) => void) => session.subscribe(listener),
+			} as unknown as ExtensionContext;
+			let nextId = 0;
+			const request = async (frame: Record<string, unknown>): Promise<ControlResponse> => {
+				const id = `req-${nextId++}`;
+				receive?.("client", { ...frame, id } as unknown as SdkFrame);
+				for (let waited = 0; !responses.has(id); waited += 5) {
+					if (waited > 5_000) throw new Error(`Timed out waiting for response ${id}`);
+					await Bun.sleep(5);
+				}
+				return responses.get(id) as ControlResponse;
+			};
+			try {
+				await handlers.get("session_start")?.({}, ctx);
+				const accepted = await request({
+					type: "control_request",
+					operation: "turn.prompt",
+					input: { text: "go" },
+				});
+				expect(accepted).toMatchObject({ ok: true });
+				const ids = { commandId: accepted.result?.commandId, turnId: accepted.result?.turnId };
+				let result: Record<string, unknown> | undefined;
+				for (let waited = 0; result?.status !== "failed" && result?.status !== "terminal_ok"; waited += 10) {
+					if (waited > 5_000) throw new Error(`SDK prompt did not settle: ${JSON.stringify(result)}`);
+					await Bun.sleep(10);
+					result = (
+						await request({ type: "query_request", query: "turn.result", input: { kind: "prompt", ...ids } })
+					).result;
+				}
+				await session.waitForIdle();
+				const lifecycle = broadcasts.filter(frame => frame.kind === "agent_failed" || frame.kind === "agent_end");
+				return { result, broadcasts, lifecycle };
+			} finally {
+				await handlers.get("session_shutdown")?.({}, ctx);
+			}
+		};
+		return { extensionRunner, turnResult };
+	}
+
+	it("publishes a refused maintenance resume as model_unavailable with its recovery through the SDK turn result", async () => {
+		const host = sdkHost();
+		const { session, requests } = await refusedMaintenanceResume({ extensionRunner: host.extensionRunner });
+		const { result, broadcasts, lifecycle } = await host.turnResult(session);
+
+		expect(requests).toHaveLength(1);
+		// The local refusal is published as itself, with its recovery, never as a provider rejection.
+		expect(result).toMatchObject({
+			status: "failed",
+			error: { code: "model_unavailable", message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+				provenance: "agent_failed",
+				category: "agent_runtime",
+				providerCode: "model_unavailable",
+			},
+		});
+		expect(new Set(lifecycle.map(frame => frame.kind))).toEqual(new Set(["agent_failed", "agent_end"]));
+		for (const frame of lifecycle)
+			expect(frame).toMatchObject({
+				payload:
+					frame.kind === "agent_failed"
+						? { error: { code: "model_unavailable", message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE } }
+						: {
+								outcome: {
+									providerCode: "model_unavailable",
+									category: "agent_runtime",
+									message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+								},
+							},
+			});
+		expect(JSON.stringify([result, broadcasts])).not.toContain("provider_rejected");
+		expect(JSON.stringify(result)).not.toContain(endpointB);
+	});
+
+	/** A provider failure that reports the reserved `model_unavailable` spelling is still a provider failure. */
+	function expectProviderFailure(
+		published: Awaited<ReturnType<ReturnType<typeof sdkHost>["turnResult"]>>,
+		code: string,
+	) {
+		const { result, broadcasts, lifecycle } = published;
+		expect(result).toMatchObject({
+			status: "failed",
+			error: { code },
+			outcome: { kind: "failed", code: "prompt_failed", category: "provider_rejected", providerCode: code },
+		});
+		expect(new Set(lifecycle.map(frame => frame.kind))).toEqual(new Set(["agent_failed", "agent_end"]));
+		for (const frame of lifecycle)
+			expect(frame).toMatchObject({
+				payload:
+					frame.kind === "agent_failed"
+						? { error: { code } }
+						: { outcome: { category: "provider_rejected", providerCode: code } },
+			});
+		const wire = JSON.stringify([result, broadcasts]);
+		expect(wire).not.toContain("Choose the model again");
+		expect(wire).not.toContain("agent_runtime");
+		expect(wire).not.toContain(MODEL_UNAVAILABLE_CODE);
+	}
+
+	it("publishes an HTTP 404 whose body says model_unavailable as a provider rejection, not the local refusal", async () => {
+		let hits = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				hits++;
+				return Response.json(
+					{
+						error: {
+							message: "The model is unavailable.",
+							type: "invalid_request_error",
+							code: MODEL_UNAVAILABLE_CODE,
+						},
+					},
+					{ status: 404 },
+				);
+			},
+		});
+		try {
+			const host = sdkHost();
+			const { session, requests } = await setup([{ id: provider, baseUrl: `http://127.0.0.1:${server.port}/v1` }], {
+				extensionRunner: host.extensionRunner,
+				stream: (
+					model,
+					_request,
+					context,
+					streamOptions, // The row needs no key (`auth: none`); the OpenAI client still requires one.
+				) => streamSimple(model, context, { ...streamOptions, apiKey: "fixture-only-key" }),
+			});
+			const published = await host.turnResult(session);
+
+			expect(requests).toHaveLength(1);
+			expect(hits).toBeGreaterThan(0);
+			const failure = session.agent.state.messages.at(-1) as AssistantMessage | undefined;
+			expect(failure).toMatchObject({ stopReason: "error", errorStatus: 404 });
+			expect(failure?.transportFailure?.providerCode).toBe(MODEL_UNAVAILABLE_CODE);
+			expectProviderFailure(published, "provider_rejected");
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	it("publishes a statusless stream error whose own errorCode is model_unavailable as a provider failure", async () => {
+		const host = sdkHost();
+		const { session, requests } = await setup([{ id: provider, baseUrl: endpointA }], {
+			extensionRunner: host.extensionRunner,
+			stream: model => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message: AssistantMessage = {
+						role: "assistant",
+						content: [],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "error",
+						errorMessage: unavailableMessage,
+						errorCode: MODEL_UNAVAILABLE_CODE,
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "error", reason: "error", error: message });
+				});
+				return stream;
+			},
+		});
+		const published = await host.turnResult(session);
+
+		expect(requests).toHaveLength(1);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			stopReason: "error",
+			errorCode: MODEL_UNAVAILABLE_CODE,
+		});
+		expectProviderFailure(published, "provider_rejected");
+	});
+
+	it("falls back from a statusless retry-eligible provider model_unavailable error to the healthy backup", async () => {
+		const primary = `${provider}/${modelId}`;
+		const backup = `backup/${modelId}`;
+		const { session, requests } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: "backup", baseUrl: endpointB },
+			],
+			{
+				settings: {
+					modelRoles: { default: [primary, backup] },
+					"fallback.maxAttempts": 1,
+				},
+				stream: model => {
+					if (model.provider !== provider) return undefined;
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						const message: AssistantMessage = {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: "Provider returned error: overloaded",
+							errorCode: MODEL_UNAVAILABLE_CODE,
+							timestamp: Date.now(),
+						};
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "error", reason: "error", error: message });
+					});
+					return stream;
+				},
+			},
+		);
+		const switches: Extract<AgentSessionEvent, { type: "model_fallback_switched" }>[] = [];
+		const retries: Extract<AgentSessionEvent, { type: "auto_retry_start" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "model_fallback_switched") switches.push(event);
+			if (event.type === "auto_retry_start") retries.push(event);
+		});
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual([primary, backup]);
+		expect(switches).toEqual([
+			expect.objectContaining({
+				from: primary,
+				to: backup,
+				reason: "server",
+				role: "default",
+				scope: "session",
+				activeIndex: 1,
+				chainLength: 2,
+				attemptsUsed: 1,
+			}),
+		]);
+		expect(retries).toEqual([expect.objectContaining({ maxAttempts: 1, unbounded: false })]);
+		expect(session.model).toMatchObject({ provider: "backup", id: modelId });
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: "ok" }],
+		});
+	});
+
+	it("ends a managed overflow's run with one failure terminal when admission refuses its synthetic successor", async () => {
+		let onCompact: () => Promise<void> = async () => {};
+		const hook: ExtensionFactory = api => {
+			api.on("session_before_compact", async event => {
+				await onCompact();
+				return {
+					compaction: {
+						summary: "hook summary",
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				};
+			});
+		};
+		const models = [modelId, "backup-model"];
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA, models }], {
+			extensions: [hook],
+			// The third request, the first of the ephemeral-input turn, overflows the context window.
+			stream: (model, request) => (request === 3 ? contextOverflowStream(model) : undefined),
+			settings: {
+				"compaction.enabled": true,
+				"compaction.autoContinue": true,
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+				"todo.reminders": false,
+				// The refusal is terminal: auto-retry must not resubmit it.
+				"retry.enabled": true,
+			},
+		});
+		// A multi-model default chain makes the overflow a managed maintenance outcome that keeps its run open.
+		session.setConfiguredModelChain(
+			"default",
+			models.map(id => `${provider}/${id}`),
+			"test",
+		);
+		for (const text of ["hello", "again"]) {
+			await session.prompt(text);
+			await session.waitForIdle();
+		}
+		onCompact = () => reconfigure([{ id: provider, baseUrl: endpointA, models: ["backup-model"] }]);
+		const agentEnds: Extract<AgentSessionEvent, { type: "agent_end" }>[] = [];
+		const retries: AgentSessionEvent[] = [];
+		const switches: AgentSessionEvent[] = [];
+		const terminal = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retries.push(event);
+			if (event.type === "model_fallback_switched") switches.push(event);
+			if (event.type !== "agent_end") return;
+			agentEnds.push(event);
+			terminal.resolve();
+		});
+
+		// Request-scoped input is never durable, so the compaction rebuild leaves the answered turn's
+		// assistant as the tail: recovery takes the synthetic auto-continue prompt, not a plain resume.
+		const prompting = session.promptCustomMessage(
+			{ customType: "volatile-project-context", content: "workspace tree", display: false },
+			{ skipCompactionCheck: true },
+		);
+		void prompting.catch(() => undefined);
+		await withTimeout(terminal.promise, 5_000, "refused overflow successor terminal");
+		await session.waitForIdle();
+
+		expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+		expect(requests).toHaveLength(3);
+		expect(agentEnds).toHaveLength(1);
+		expect(retries).toEqual([]);
+		expect(switches).toEqual([]);
+		expect(agentEnds[0]?.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorCode: "model_unavailable",
+			errorMessage: unavailableMessage,
+		});
+		expect(session.agent.currentManagedLogicalRunId).toBeUndefined();
+		expect(session.isStreaming).toBe(false);
+	});
+
+	it("hands off an accepted queued follow-up when an overflow retry's model becomes unavailable", async () => {
+		let onCompact: () => Promise<void> = async () => {};
+		const hook: ExtensionFactory = api => {
+			api.on("session_before_compact", async event => {
+				await onCompact();
+				return {
+					compaction: {
+						summary: "hook summary",
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				};
+			});
+		};
+		const models = [modelId, "backup-model"];
+		const overflowStarted = Promise.withResolvers<void>();
+		const releaseOverflow = Promise.withResolvers<void>();
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA, models }], {
+			extensions: [hook],
+			stream: (model, request) => {
+				if (request !== 2) return undefined;
+				overflowStarted.resolve();
+				const stream = new AssistantMessageEventStream();
+				void releaseOverflow.promise.then(() => {
+					queueMicrotask(() => {
+						const message: AssistantMessage = {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: "",
+							errorStatus: 400,
+							timestamp: Date.now(),
+							transportFailure: { kind: "transport", status: 400, openaiErrorCode: "context_length_exceeded" },
+						};
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "error", reason: "error", error: message });
+					});
+				});
+				return stream;
+			},
+			settings: {
+				"compaction.enabled": true,
+				"compaction.autoContinue": true,
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+				"todo.reminders": false,
+				"retry.enabled": true,
+			},
+		});
+		session.setConfiguredModelChain(
+			"default",
+			models.map(id => `${provider}/${id}`),
+			"test",
+		);
+		await session.prompt("hello");
+		await session.waitForIdle();
+		onCompact = () => reconfigure([{ id: provider, baseUrl: endpointA, models: ["backup-model"] }]);
+
+		const prompting = session.prompt("overflow");
+		void prompting.catch(() => undefined);
+		await withTimeout(overflowStarted.promise, 5_000, "overflow stream start");
+		const submission = await session.submitUserMessage("later", { deliverAs: "followUp", trackSubmission: true });
+		releaseOverflow.resolve();
+
+		await expect(
+			withTimeout(submission.terminal, 5_000, "refused follow-up terminal after overflow"),
+		).resolves.toMatchObject({ submissionId: submission.submissionId, disposition: "removed", reason: "refused" });
+		await session.waitForIdle();
+		expect(requests).toHaveLength(2);
+		expect(session.agent.snapshotQueues()).toEqual({ steering: [], followUp: [] });
+		expect(session.getQueuedMessageEntries()).toEqual([]);
+	});
+
+	it("settles an accepted queued follow-up as refused when its continuation's model is unavailable", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await session.prompt("hello");
+		await session.waitForIdle();
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		const submission = await session.submitUserMessage("later", { deliverAs: "followUp", trackSubmission: true });
+
+		await expect(withTimeout(submission.terminal, 5_000, "refused follow-up terminal")).resolves.toMatchObject({
+			submissionId: submission.submissionId,
+			disposition: "removed",
+			reason: "refused",
+		});
+		await session.waitForIdle();
+		expect(requests).toHaveLength(1);
+		expect(session.agent.snapshotQueues()).toEqual({ steering: [], followUp: [] });
+		expect(session.getQueuedMessageEntries()).toEqual([]);
+	});
+
+	it("refuses each queued and deferred follow-up batch once when their continuations' model is unavailable", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await session.prompt("hello");
+		await session.waitForIdle();
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		const submissions = [
+			await session.submitUserMessage("first", {
+				deliverAs: "followUp",
+				queuePolicy: "sequential",
+				trackSubmission: true,
+			}),
+			await session.submitUserMessage("second", {
+				deliverAs: "followUp",
+				queuePolicy: "sequential",
+				trackSubmission: true,
+			}),
+			await session.submitUserMessage("deferred", {
+				deliverAs: "followUp",
+				trackSubmission: true,
+				sdkRunCapability: createSdkRunCapability("refused-deferred-token"),
+			} as never),
+		];
+		// The SDK follow-up is held outside the Agent queue behind the earlier queued input.
+		expect(session.getQueuedMessageEntries().map(entry => entry.text)).toContain("deferred");
+		expect(JSON.stringify(session.agent.snapshotFollowUp())).not.toContain("deferred");
+
+		for (const submission of submissions) {
+			await expect(
+				withTimeout(submission.terminal, 5_000, `refused follow-up terminal ${submission.submissionId}`),
+			).resolves.toMatchObject({ submissionId: submission.submissionId, disposition: "removed", reason: "refused" });
+		}
+		await session.waitForIdle();
+		expect(requests).toHaveLength(1);
+		expect(session.agent.snapshotQueues()).toEqual({ steering: [], followUp: [] });
+		expect(session.getQueuedMessageEntries()).toEqual([]);
+	});
+
+	it("refuses a deferred SDK follow-up when the consumption hook wholly drops the refused continuation's head batch", async () => {
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
+		await session.prompt("hello");
+		await session.waitForIdle();
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		// A scope:"owned" abort denies this owned-completion notification. It arrives while a
+		// prompt holds admission, so it is queued and its delivery scheduled. That continuation
+		// is refused, but onFollowUpConsumed drops its whole head batch, so it returns without
+		// reaching the run loop and no agent_end releases the SDK follow-up deferred behind it.
+		const lineageIdHash = "rebind-dropped-lineage";
+		const promptAttemptEpoch = 7;
+		const registration: TurnRegistrationKey = {
+			endpointId: "rebind-dropped-endpoint",
+			endpointGeneration: 0,
+			lineageIdHash,
+			promptAttemptEpoch,
+			jobId: "rebind-dropped-job",
+			jobGeneration: "job:1",
+		};
+		const ownedScope = registerTerminalTurnScope({
+			lineageIdHash,
+			promptAttemptEpoch,
+			ownedCompletionPolicy: "disabled",
+		});
+		if (!ownedScope) throw new Error("Expected the owned terminal scope to register");
+		try {
+			const admissionHeld = Promise.withResolvers<void>();
+			const releaseAdmission = Promise.withResolvers<void>();
+			const heldPrompt = session.runWithPromptAdmissionForTests(async () => {
+				admissionHeld.resolve();
+				await releaseAdmission.promise;
+			});
+			await admissionHeld.promise;
+			await session.sendCustomMessage(
+				{
+					customType: "async-result",
+					content: "DENIED-OWNED-RESULT",
+					display: false,
+					details: { ownedCompletions: [{ lineageIdHash, promptAttemptEpoch, registration }] },
+				},
+				{ deliverAs: "followUp" },
+			);
+			const submission = await session.submitUserMessage("deferred", {
+				deliverAs: "followUp",
+				trackSubmission: true,
+				sdkRunCapability: createSdkRunCapability("dropped-head-deferred-token"),
+			} as never);
+			// The denied notification heads the Agent queue; the SDK follow-up is held outside it.
+			expect(session.agent.snapshotFollowUp().map(message => message.role)).toEqual(["custom"]);
+			expect(session.getQueuedMessageEntries().map(entry => entry.text)).toEqual(["deferred"]);
+			releaseAdmission.resolve();
+			await heldPrompt;
+
+			await expect(
+				withTimeout(submission.terminal, 5_000, "refused deferred follow-up terminal"),
+			).resolves.toMatchObject({ submissionId: submission.submissionId, disposition: "removed", reason: "refused" });
+			await session.waitForIdle();
+			expect(requests).toHaveLength(1);
+			expect(session.agent.snapshotQueues()).toEqual({ steering: [], followUp: [] });
+			expect(session.getQueuedMessageEntries()).toEqual([]);
+		} finally {
+			unregisterTerminalScope(ownedScope.scopeId);
+		}
+	});
+});

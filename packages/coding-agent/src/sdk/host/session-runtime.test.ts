@@ -48,6 +48,7 @@ import {
 	type TurnRegistrationKey,
 	unregisterOwnedRegistration,
 } from "../../session/terminal-abort";
+import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../../setup/model-onboarding-guidance";
 import { AskTool } from "../../tools/ask";
 import { closePendingAsks, openPendingAsk } from "../../tools/pending-asks";
 import { Broker } from "../broker/broker";
@@ -62,6 +63,7 @@ import {
 	reconciliationStorePath,
 } from "../bus/reconciliation-store";
 import { PromptDeadlineManager } from "../prompt-deadline-manager";
+import { failedOutcomePrimaryCode, promptFailureMessage } from "../prompt-failure";
 import {
 	AUTHORIZATION_QUERY_OPERATIONS,
 	isSecureLocalOperation,
@@ -1426,6 +1428,198 @@ test("Q26 keeps deadline restart uncertainty nonterminal and hides pending outco
 		await rm(cwd, { recursive: true, force: true });
 	}
 });
+
+/**
+ * Durable rows carrying a `model_unavailable` classifier. An older writer stored a provider HTTP 404
+ * carrying that token as a provider failure with category `unknown`; only the current writer's
+ * local admission refusal records `agent_runtime` and the `model_unavailable` primary code.
+ */
+const MODEL_UNAVAILABLE_REPLAY_ROWS = [
+	{
+		label: "an older writer's provider model_unavailable token",
+		error: { code: "provider_rejected", message: "Prompt submission failed." },
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			message: promptFailureMessage("post_start", "unknown"),
+			provenance: "agent_failed",
+			phase: "post_start",
+			category: "unknown",
+			providerCode: MODEL_UNAVAILABLE_CODE,
+		},
+		expected: { category: "unknown", message: promptFailureMessage("post_start", "unknown") },
+		expectedErrorCode: "provider_rejected",
+		// A pending row re-records its failure reason from the outcome: the bare token is not a primary code.
+		recoveredErrorCode: "prompt_failed",
+	},
+	{
+		label: "the local model refusal",
+		error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+			provenance: "agent_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			providerCode: MODEL_UNAVAILABLE_CODE,
+		},
+		expected: { category: "agent_runtime", message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		expectedErrorCode: MODEL_UNAVAILABLE_CODE,
+		recoveredErrorCode: MODEL_UNAVAILABLE_CODE,
+	},
+] as const;
+
+/** Assert a replayed `model_unavailable` row kept its recorded classification and wording. */
+function expectRecordedModelUnavailable(
+	result: Record<string, unknown> | undefined,
+	row: (typeof MODEL_UNAVAILABLE_REPLAY_ROWS)[number],
+	errorCode: string = row.expectedErrorCode,
+): void {
+	expect(result).toMatchObject({
+		status: "failed",
+		outcome: { kind: "failed", providerCode: MODEL_UNAVAILABLE_CODE, ...row.expected },
+		error: { code: errorCode },
+	});
+	if (row.expected.category === "agent_runtime") expect(JSON.stringify(result)).toContain("Choose the model again");
+	else expect(JSON.stringify(result)).not.toContain("Choose the model again");
+}
+
+for (const row of MODEL_UNAVAILABLE_REPLAY_ROWS) {
+	test(`Q26 keeps the recorded classification of ${row.label} across restart`, async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-q26-model-unavailable-"));
+		const sessionId = "q26-model-unavailable";
+		let harness: InvocationHarness | undefined;
+		try {
+			const sessionFile = path.join(cwd, ".gjc", "state", `${sessionId}.jsonl`);
+			const store = createReconciliationStore({ sessionFile, sessionId });
+			const reconciliation = createInvocationReconciliation({ store });
+			const correlation = { commandId: "q26-model-unavailable-command", turnId: "q26-model-unavailable-turn" };
+			await reconciliation.hydrate();
+			await reconciliation.noteAccepted("prompt", correlation, "q26-model-unavailable-ref");
+			await reconciliation.noteTransition("prompt", correlation, { type: "agent_start" });
+			// Seed the finalized row exactly as its writer persisted it.
+			await store.transact(records =>
+				records.map(record =>
+					record.commandId === correlation.commandId
+						? ({
+								...record,
+								status: "failed",
+								terminalAt: Date.now(),
+								receiptState: "missing",
+								error: row.error,
+								outcome: row.outcome,
+							} as typeof record)
+						: record,
+				),
+			);
+
+			const reopened = createInvocationReconciliation({
+				store: createReconciliationStore({ sessionFile, sessionId }),
+			});
+			await reopened.hydrate();
+			expectRecordedModelUnavailable(reopened.lookup("prompt", correlation) as Record<string, unknown>, row);
+
+			harness = await invocationHarness(sessionId, cwd, {
+				terminalAbortSeams: { getReconciliationStore: () => createReconciliationStore({ sessionFile, sessionId }) },
+			});
+			expectRecordedModelUnavailable((await harness.query("turn.prompt_status", correlation)).result, row);
+			expectRecordedModelUnavailable(
+				(await harness.query("turn.result", { kind: "prompt", ...correlation })).result,
+				row,
+			);
+		} finally {
+			await harness?.stop();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test.each([
+		["with no recorded failure reason", false],
+		["with its recorded failure reason", true],
+	] as const)(`deadline recovery keeps the recorded classification of a pending ${row.label} (%s)`, async (_label, withError) => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-deadline-model-unavailable-"));
+		const sessionId = "deadline-model-unavailable";
+		let manager: PromptDeadlineManager | undefined;
+		try {
+			const sessionFile = path.join(cwd, ".gjc", "state", `${sessionId}.jsonl`);
+			const store = createReconciliationStore({ sessionFile, sessionId });
+			const reconciliation = createInvocationReconciliation({ store });
+			const correlation = {
+				commandId: "deadline-model-unavailable-command",
+				turnId: "deadline-model-unavailable-turn",
+			};
+			await reconciliation.hydrate();
+			await reconciliation.noteAccepted("prompt", correlation, "deadline-model-unavailable-ref");
+			await reconciliation.noteTransition("prompt", correlation, { type: "agent_start" });
+			// Seed the durable deadline-recovery row as its writer staged it. Without a recorded failure
+			// reason, recovery re-records one from the pending outcome alone.
+			await store.transact(records =>
+				records.map(record =>
+					record.commandId === correlation.commandId
+						? ({
+								...record,
+								deadlineRecoveryPending: true,
+								deadlineMaxAt: Date.now() + 200,
+								pendingOutcome: row.outcome,
+								...(withError ? { error: row.error } : {}),
+							} as typeof record)
+						: record,
+				),
+			);
+			const reopened = createInvocationReconciliation({
+				store: createReconciliationStore({ sessionFile, sessionId }),
+			});
+			await reopened.hydrate();
+			const [recovery] = reopened.listDeadlineRecoveryPendingPrompts();
+			expect(recovery).toMatchObject({
+				correlation,
+				pendingOutcome: { providerCode: MODEL_UNAVAILABLE_CODE, ...row.expected },
+			});
+			const pendingOutcome = recovery?.pendingOutcome;
+			if (recovery === undefined || pendingOutcome?.kind !== "failed")
+				throw new Error("Expected a recovered failed pending outcome.");
+
+			// Re-arm the recovered row the way host startup does, then let the deadline replay the
+			// recovered terminal transition: the failure reason first, then agent_end.
+			manager = new PromptDeadlineManager({
+				reconciliation: reopened,
+				getLeaseMs: () => 20,
+				getMaxMs: () => 60_000,
+				onDeadlineTerminalization: async () => "settled" as const,
+			});
+			manager.recoverPending(correlation, recovery.acceptedAt, recovery.deadlineMaxAt);
+			manager.noteTerminalTransition(
+				correlation,
+				{ code: failedOutcomePrimaryCode(pendingOutcome), message: pendingOutcome.message },
+				{ outcome: pendingOutcome },
+				true,
+			);
+			const budgetEndsAt = Date.now() + 10_000;
+			while ((reopened.lookup("prompt", correlation) as { status: string }).status === "in_flight") {
+				if (Date.now() > budgetEndsAt) throw new Error("Recovered deadline row never terminalized.");
+				await Bun.sleep(10);
+			}
+			expectRecordedModelUnavailable(
+				reopened.lookup("prompt", correlation) as Record<string, unknown>,
+				row,
+				withError ? row.expectedErrorCode : row.recoveredErrorCode,
+			);
+			const restarted = createInvocationReconciliation({
+				store: createReconciliationStore({ sessionFile, sessionId }),
+			});
+			await restarted.hydrate();
+			expectRecordedModelUnavailable(
+				restarted.lookup("prompt", correlation) as Record<string, unknown>,
+				row,
+				withError ? row.expectedErrorCode : row.recoveredErrorCode,
+			);
+		} finally {
+			manager?.clearAll();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+}
 
 test("durable reload keeps agent_end terminal across a paused successor transition", async () => {
 	let records: unknown[] = [];

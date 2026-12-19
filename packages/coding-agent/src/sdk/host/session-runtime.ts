@@ -48,6 +48,12 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
 import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
@@ -88,10 +94,12 @@ import {
 } from "../prompt-deadline-manager";
 import {
 	assistantFailureCode,
+	failedOutcomePrimaryCode,
 	failedPromptOutcome,
 	failureEvidence,
 	failureProviderDiagnostic,
 	formatPromptFailureForLocalLog,
+	hasLocalRefusalEvidence,
 	isPreservedProviderFailure,
 	PROMPT_FAILURE_MESSAGE_SUBMISSION,
 	type PromptFailureEvidence,
@@ -99,6 +107,7 @@ import {
 	publicTerminalOutcome,
 	publishedPromptFailure,
 	rephaseFailedOutcome,
+	sanitizeDurablePromptFailure,
 	sanitizePromptFailure,
 } from "../prompt-failure";
 import type { SdkPromptTerminalOutcome } from "../prompt-status";
@@ -977,7 +986,13 @@ const EMPTY_PROMPT_FAILURE = { code: "prompt_failed", message: "Prompt submissio
  * classifier so a failed terminal can never be quarantined on reload.
  */
 function canonicalFailedOutcome(
-	failure?: { code?: unknown; message?: unknown; providerCode?: unknown; providerDiagnostic?: unknown },
+	failure?: {
+		code?: unknown;
+		message?: unknown;
+		category?: unknown;
+		providerCode?: unknown;
+		providerDiagnostic?: unknown;
+	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
 	evidence: PromptFailureEvidence = {},
 	providerCode?: string,
@@ -994,6 +1009,7 @@ function canonicalFailedOutcome(
 			: known !== undefined && known !== "prompt_failed" && known !== "prompt_deadline_exceeded"
 				? { providerCode: known }
 				: {}),
+		localRefusal: hasLocalRefusalEvidence(failure),
 		evidence,
 		...providerDiagnosticField(providerDiagnostic ?? failure?.providerDiagnostic),
 	});
@@ -1021,7 +1037,11 @@ function canonicalTerminalOutcome(
 		}
 		if (candidate.kind === "failed")
 			return canonicalFailedOutcome(
-				{ code: candidate.code, message: (outcome as { message?: unknown }).message },
+				{
+					code: candidate.code,
+					message: (outcome as { message?: unknown }).message,
+					category: (outcome as { category?: unknown }).category,
+				},
 				candidate.provenance === "deadline" ? "deadline" : "agent_failed",
 				evidence,
 				typeof candidate.providerCode === "string" ? candidate.providerCode : undefined,
@@ -1428,7 +1448,7 @@ export function createInvocationReconciliation(
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				// Never re-hydrate a failure reason that could contain provider secrets
 				// into a fresh process (origin/dev sanitization preserved).
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				if (record.status === "failed") record.error = sanitizeDurablePromptFailure(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
 			cleanup();
@@ -1467,7 +1487,7 @@ export function createInvocationReconciliation(
 					record.terminalAt = Date.now();
 					record.error = { code: "process_restart", message: "Reconciliation incomplete after process restart." };
 				}
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				if (record.status === "failed") record.error = sanitizeDurablePromptFailure(record.error);
 				record.revision = typeof record.revision === "number" ? record.revision : ++mutationRevision;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				records.set(key(record.kind, record), canonicalizeHydratedDiagnostics({ ...record }));
@@ -2958,6 +2978,13 @@ export function providerFailureFromAgentEnd(
 			return undefined;
 		}
 		if (stopReason !== "error") return undefined;
+		// Only the terminal the session synthesized for a continuation refused at admission is the
+		// local refusal; the same `errorCode` from a provider or custom stream stays a provider failure.
+		if (isLocalModelRefusal(lastAssistant)) {
+			const refusal = { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
+			markLocalModelRefusal(refusal);
+			return refusal;
+		}
 		let errorKind: unknown;
 		try {
 			errorKind = assistant.errorKind;
@@ -3634,7 +3661,8 @@ function createControlSurface(
 											error?: { code?: unknown; message?: unknown };
 										};
 										const outcome = canonicalTerminalOutcome(settledRecord.outcome, settledRecord.error);
-										if (outcome?.kind === "failed") publishFailure(settledRecord.error ?? outcome);
+										if (outcome?.kind === "failed")
+											publishFailure(sanitizeDurablePromptFailure(settledRecord.error ?? outcome));
 										else if (outcome) publishTerminal(outcome);
 									}
 									retirePendingOwner?.(kind, correlation, "always");
@@ -6430,12 +6458,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							// The cached reason is the only surviving copy of this failure after
 							// both earlier writes failed, so replay it whole: dropping the carrier
 							// here loses the classification exactly when durability was in doubt.
-							error: Object.assign(new Error(unrecorded.message), {
-								code: unrecorded.code,
-								...(unrecorded.providerDiagnostic === undefined
-									? {}
-									: { providerDiagnostic: unrecorded.providerDiagnostic }),
-							}),
+							error: (() => {
+								const wrapped = Object.assign(new Error(unrecorded.message), {
+									code: unrecorded.code,
+									...(unrecorded.providerDiagnostic === undefined
+										? {}
+										: { providerDiagnostic: unrecorded.providerDiagnostic }),
+								});
+								if (isLocalModelRefusal(unrecorded)) markLocalModelRefusal(wrapped);
+								return wrapped;
+							})(),
 						} as never);
 						current.unrecordedFailureReasons?.delete(recoveryKey);
 					}
@@ -6586,12 +6618,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							try {
 								await current.reconciliation.noteTransition(invocation.kind, invocation.correlation, {
 									type: "agent_failed",
-									error: Object.assign(new Error(unrecorded.message), {
-										code: unrecorded.code,
-										...(unrecorded.providerDiagnostic === undefined
-											? {}
-											: { providerDiagnostic: unrecorded.providerDiagnostic }),
-									}),
+									error: (() => {
+										const wrapped = Object.assign(new Error(unrecorded.message), {
+											code: unrecorded.code,
+											...(unrecorded.providerDiagnostic === undefined
+												? {}
+												: { providerDiagnostic: unrecorded.providerDiagnostic }),
+										});
+										if (isLocalModelRefusal(unrecorded)) markLocalModelRefusal(wrapped);
+										return wrapped;
+									})(),
 								} as never);
 								current.unrecordedFailureReasons?.delete(reasonKey);
 							} catch (error) {
@@ -7668,7 +7704,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				deadlineManager.noteTerminalTransition(
 					correlation,
 					pendingOutcome.kind === "failed"
-						? { code: pendingOutcome.providerCode ?? pendingOutcome.code, message: pendingOutcome.message }
+						? { code: failedOutcomePrimaryCode(pendingOutcome), message: pendingOutcome.message }
 						: undefined,
 					{ outcome: pendingOutcome },
 					true,
@@ -7735,12 +7771,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								type: "agent_failed",
 								// The intent is the only surviving copy of this failure at this
 								// point, so replay it whole; the consumer revalidates the carrier.
-								error: Object.assign(new Error(intent?.message ?? "skill invocation failed"), {
-									code: intent?.code ?? "skill_failed",
-									...(intent?.providerDiagnostic === undefined
-										? {}
-										: { providerDiagnostic: intent.providerDiagnostic }),
-								}),
+								error: (() => {
+									const wrapped = Object.assign(new Error(intent?.message ?? "skill invocation failed"), {
+										code: intent?.code ?? "skill_failed",
+										...(intent?.providerDiagnostic === undefined
+											? {}
+											: { providerDiagnostic: intent.providerDiagnostic }),
+									});
+									if (intent !== undefined && isLocalModelRefusal(intent)) markLocalModelRefusal(wrapped);
+									return wrapped;
+								})(),
 							} as never);
 							failureRecorded = true;
 						}
@@ -7790,9 +7830,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					// 1. Record the failure reason durably FIRST. If this write fails,
 					// never fall through to agent_end: the record still has no error,
 					// so the terminal boundary would classify it terminal_ok.
+					const wrappedError = Object.assign(new Error(error.message), { code: error.code });
+					if (isLocalModelRefusal(error)) markLocalModelRefusal(wrappedError);
 					await reconciliation.noteTransition(kind, correlation, {
 						type: "agent_failed",
-						error: Object.assign(new Error(error.message), { code: error.code }),
+						error: wrappedError,
 					} as never);
 				} catch (reasonError) {
 					if (remaining <= 1) {
@@ -7817,7 +7859,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					// 2. Terminal boundary. The durable error from step 1 makes this
 					// classify as failed, never terminal_ok.
 					await reconciliation.noteTransition(kind, correlation, { type: "agent_end" });
-					const failure = sanitizePromptFailure(Object.assign(new Error(error.message), { code: error.code }));
+					const wrappedFailure = Object.assign(new Error(error.message), { code: error.code });
+					if (isLocalModelRefusal(error)) markLocalModelRefusal(wrappedFailure);
+					const failure = sanitizePromptFailure(wrappedFailure);
 					runtime.emitEvent({
 						type: "agent_failed",
 						sessionId,

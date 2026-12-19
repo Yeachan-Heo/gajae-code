@@ -353,6 +353,7 @@ test("forwards an optional thinking level with model.set without changing legacy
 
 test("session.handoff remains available only through the Broker lifecycle service", async () => {
 	const row = OPERATIONS.find(operation => operation.sdkId === "session.handoff")!;
+	expect(row.errorCodes).toEqual(["invalid_request", "busy", "model_unavailable"]);
 	let called = false;
 	const surface = {
 		handoffSession: () => {

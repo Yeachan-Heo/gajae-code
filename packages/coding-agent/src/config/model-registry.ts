@@ -2680,7 +2680,17 @@ function sameModelsConfigContent(
 }
 
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#modelRows: Model<Api>[] = [];
+	// Every row this registry has published, including rows a later refresh replaced, so a
+	// handle it issued stays recognizable as its own after the row it came from is gone.
+	#publishedModels = new WeakSet<Model<Api>>();
+	get #models(): Model<Api>[] {
+		return this.#modelRows;
+	}
+	set #models(models: Model<Api>[]) {
+		this.#modelRows = models;
+		for (const model of models) this.#publishedModels.add(model);
+	}
 	#catalogChangeListeners: Set<() => void> = new Set();
 	#canonicalIndex: CanonicalModelIndex | undefined;
 	#suspendedCanonicalSource:
@@ -3222,10 +3232,15 @@ export class ModelRegistry {
 		}
 		let committed = false;
 		let finished = false;
+		// A finalized publish of a valid models.yml supersedes a commit that had already failed.
+		const failedCommit = this.#savedModelCommit?.failed ? this.#savedModelCommit : undefined;
 		const previousConfigPresent = this.#acceptedModelsConfigPresent;
 		const previousConfigValue = this.#acceptedConfigValue;
 		const nextConfigValue = source.status === "ok" ? source.value : undefined;
-		const changed = !isDeepStrictEqual(previousConfigValue, nextConfigValue);
+		// A valid snapshot over a failed commit publishes even when its value is unchanged (a failed
+		// first save, then the file removed): only its finalize clears that failure.
+		const changed =
+			(failedCommit !== undefined && diagnostics.valid) || !isDeepStrictEqual(previousConfigValue, nextConfigValue);
 		const unchangedProviders = new Set(
 			[...this.#providerActivity.keys()].filter(
 				provider =>
@@ -3258,10 +3273,12 @@ export class ModelRegistry {
 			else target.set(provider, value);
 		};
 		const stagedModelKeys = new Set(registry.#models.map(model => `${model.provider}/${model.id}`));
-		for (const model of this.#models) {
-			if (!unchangedProviders.has(model.provider) || stagedModelKeys.has(`${model.provider}/${model.id}`)) continue;
-			registry.#models.push(model);
-		}
+		registry.#models = [
+			...registry.#models,
+			...this.#models.filter(
+				model => unchangedProviders.has(model.provider) && !stagedModelKeys.has(`${model.provider}/${model.id}`),
+			),
+		];
 		registry.#discoveryManager.retainStatesFrom(this.#discoveryManager, unchangedProviders);
 		const retainedActivity = new Map(registry.#providerActivity);
 		for (const provider of unchangedProviders) {
@@ -3295,8 +3312,10 @@ export class ModelRegistry {
 			);
 			if (changedProviders.size === 0) return;
 
-			registry.#models = registry.#models.filter(model => !changedProviders.has(model.provider));
-			registry.#models.push(...this.#models.filter(model => changedProviders.has(model.provider)));
+			registry.#models = [
+				...registry.#models.filter(model => !changedProviders.has(model.provider)),
+				...this.#models.filter(model => changedProviders.has(model.provider)),
+			];
 			for (const provider of changedProviders) registry.#discoveryManager.invalidate(provider);
 			registry.#discoveryManager.retainStatesFrom(this.#discoveryManager, changedProviders);
 			const providerActivity = new Map(registry.#providerActivity);
@@ -3394,6 +3413,8 @@ export class ModelRegistry {
 			pendingDeclarationWarnings = [];
 			this.#emitStoreCredentialDeclarationWarnings(warnings);
 			finished = true;
+			// Never a newer commit: one queued since staging is pending or failed on its own reload.
+			if (failedCommit && this.#savedModelCommit === failedCommit) this.#savedModelCommit = undefined;
 			this.#catalogRefreshGeneration++;
 			this.#notifyCatalogChanged();
 			void registry.dispose();
@@ -3637,7 +3658,11 @@ export class ModelRegistry {
 		let configFailed = false;
 		const run = this.#enqueueCatalogMutation(async () => {
 			await gate?.catch(() => undefined);
-			if (this.#disposed) return;
+			if (this.#disposed) {
+				// A commit reload that disposal skipped never applied the saved configuration.
+				configFailed = true;
+				return;
+			}
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
 				generations: new Map(this.#providerRefreshGenerations),
@@ -3726,6 +3751,20 @@ export class ModelRegistry {
 	/** @internal A commit reload is queued and has not settled. Synchronous, for admission checks. */
 	hasPendingSavedModelCommit(): boolean {
 		return this.#savedModelCommit?.pending === true;
+	}
+
+	/**
+	 * @internal Settles with the pending commit reload, or once the registry is disposed; `undefined`
+	 * when none is pending or the registry is disposed (its commit may then never settle).
+	 */
+	pendingSavedModelCommit(): Promise<void> | undefined {
+		const commit = this.#savedModelCommit;
+		return commit?.pending && !this.#disposed ? this.#untilDisposed(commit.settled) : undefined;
+	}
+
+	/** @internal The latest commit reload failed or left a models.yml error that no later reload cleared. */
+	hasFailedSavedModelCommit(): boolean {
+		return this.#savedModelCommit?.failed === true;
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
@@ -7958,6 +7997,39 @@ export class ModelRegistry {
 	 */
 	getAll(credentialSessionId?: string): Model<Api>[] {
 		return credentialSessionId === undefined ? this.#models : this.#getCredentialScopedCatalog(credentialSessionId);
+	}
+
+	/** Whether this registry ever published `model` as a catalog row, including rows a later refresh replaced. */
+	isCatalogModel(model: Model<Api>): boolean {
+		return this.#publishedModels.has(model);
+	}
+
+	/**
+	 * The row currently published for exactly `provider`/`id` (no alias or reference resolution) when
+	 * it can serve `credentialSessionId`: listed by {@link getAvailable}, with no unavailable session
+	 * credential pin blocking its provider. `allowMissingCredential` also returns a row whose provider
+	 * is enabled but merely has no credential, so the caller's own sign-in error stays in charge.
+	 */
+	getCurrentModelRow(
+		provider: string,
+		id: string,
+		credentialSessionId: string | undefined,
+		options?: { allowMissingCredential?: boolean },
+	): Model<Api> | undefined {
+		if (getDisabledProviderIdsFromSettings(this.#settings).has(provider)) return undefined;
+		// Mirrors `isSessionCredentialPinBlocking`: a runtime or literal config key outranks the pin.
+		const auth = this.authStorage;
+		if (
+			!auth.hasRuntimeApiKey(provider) &&
+			!auth.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner) &&
+			auth.hasSessionCredentialUnavailable(provider, credentialSessionId)
+		)
+			return undefined;
+		const exact = (model: Model<Api>) => model.provider === provider && model.id === id;
+		return (
+			this.getAvailable(credentialSessionId).find(exact) ??
+			(options?.allowMissingCredential ? this.getAll(credentialSessionId).find(exact) : undefined)
+		);
 	}
 
 	/** Provider ids declared in models.yml, including override-only providers. */
