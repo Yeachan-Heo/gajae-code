@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { Broker, type BrokerResponse } from "../src/sdk/broker/broker";
 import { readBrokerExitRecord } from "../src/sdk/broker/broker-exit";
+import { readAcpParentBootstrap } from "../src/sdk/broker/discovery";
 import { deriveIdempotencyIdentity } from "../src/sdk/broker/identity";
 import { brokerShutdownSendAction } from "../src/sdk/broker/transport";
 import { SdkClient } from "../src/sdk/client/client";
@@ -162,6 +163,47 @@ describe("SDK broker WebSocket transport", () => {
 			await broker.stop();
 		}
 	});
+	it("issues an ACP parent-enrollment capability only on flagged broker connections", async () => {
+		const agentDir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-broker-acp-cap="));
+		const broker = new Broker({ agentDir, packageGeneration: "test" });
+		const discovery = await broker.start();
+		let flagged: SdkClient | undefined;
+		let plain: SdkClient | undefined;
+		let ws: WebSocket | undefined;
+		try {
+			const plainWs = await connect(`${discovery.url}/?token=${discovery.token}&acpParentEnrollment=1`);
+			const plainHello = await nextFrame(plainWs);
+			plainWs.close();
+			expect(plainHello).toMatchObject({ type: "broker_hello", protocolVersion: 3 });
+			expect(plainHello.acpParentCapability).toBeUndefined();
+
+			const bootstrap = await readAcpParentBootstrap(agentDir);
+			expect(typeof bootstrap).toBe("string");
+			ws = await connect(
+				`${discovery.url}/?token=${discovery.token}&acpParentEnrollment=1&acpBootstrap=${encodeURIComponent(bootstrap!)}`,
+			);
+			const hello = await nextFrame(ws);
+			expect(hello).toMatchObject({ type: "broker_hello", protocolVersion: 3 });
+			expect(typeof hello.acpParentCapability).toBe("string");
+			expect((hello.acpParentCapability as string).length).toBeGreaterThan(32);
+
+			flagged = await SdkClient.connect(discovery.url, discovery.token, {
+				reconnectAttempts: 0,
+				acpParentEnrollment: true,
+				acpBootstrapToken: bootstrap!,
+			});
+			plain = await SdkClient.connect(discovery.url, discovery.token, { reconnectAttempts: 0 });
+			expect(flagged.acpParentCapability).toEqual(expect.any(String));
+			expect(plain.acpParentCapability).toBeUndefined();
+		} finally {
+			ws?.close();
+			await flagged?.close();
+			await plain?.close();
+			await broker.stop();
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects control RPCs until retained publication readiness", async () => {
 		const agentDir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-broker-readiness-"));
 		const publicationWritten = Promise.withResolvers<void>();

@@ -243,6 +243,7 @@ async function createFixture(): Promise<Fixture> {
 		packageGeneration: packageJson.version,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		acpParentEnrollment: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

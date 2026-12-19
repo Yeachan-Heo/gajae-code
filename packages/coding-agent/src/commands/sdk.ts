@@ -1310,6 +1310,7 @@ export async function runSessionHost(
 					...(mcpConfigPath ? { mcpConfigPath, lifecycleMcpOrigin: true } : {}),
 					...(mcpStartupTimeoutMs !== undefined ? { mcpStartupTimeoutMs } : {}),
 					...(request.readiness ? { readiness: request.readiness } : {}),
+					...(request.parentSurface ? { parentSurface: request.parentSurface } : {}),
 					...(request.modelId ? { modelId: request.modelId } : {}),
 					lifecycleRequestId: effectMarker,
 				};

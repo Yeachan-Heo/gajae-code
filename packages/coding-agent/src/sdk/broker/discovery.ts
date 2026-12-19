@@ -435,6 +435,14 @@ export interface BrokerDiscovery {
 	 * values to later session hosts.
 	 */
 	filtersEmbeddedLaunchEnv?: 1;
+	/**
+	 * The broker maintains the private ACP parent-enrollment bootstrap and issues
+	 * ACP parent capabilities for qualifying connections. Absent on a broker built
+	 * before ACP hosted-parent enrollment: `ensureBroker` replaces it, also when
+	 * its package version is the same, so ACP clients do not silently connect
+	 * without enrollment options.
+	 */
+	acpParentEnrollment?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;
@@ -453,6 +461,21 @@ export interface BrokerRestartIntent {
 export type RedactedBrokerDiscovery = Omit<BrokerDiscovery, "token"> & { token: "[redacted]" };
 export type BrokerDiscoveryWrite = Omit<BrokerDiscovery, "incarnation"> & { incarnation?: string };
 export const brokerDiscoveryPath = (agentDir: string) => path.join(agentDir, BROKER_ARTIFACT_PATHS.discovery);
+const ACP_PARENT_BOOTSTRAP_PATH = "sdk/acp-parent-bootstrap";
+export const acpParentBootstrapPath = (agentDir: string) => path.join(agentDir, ACP_PARENT_BOOTSTRAP_PATH);
+export async function writeAcpParentBootstrap(agentDir: string, token: string): Promise<void> {
+	const file = acpParentBootstrapPath(agentDir);
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	await fs.writeFile(file, token, { encoding: "utf8", mode: 0o600 });
+}
+export async function readAcpParentBootstrap(agentDir: string): Promise<string | null> {
+	try {
+		const token = (await fs.readFile(acpParentBootstrapPath(agentDir), "utf8")).trim();
+		return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
+	} catch {
+		return null;
+	}
+}
 export const newBrokerToken = () => randomBytes(32).toString("hex");
 export const brokerProcessIncarnation = processIncarnation;
 export function isPidAlive(pid: number): boolean {

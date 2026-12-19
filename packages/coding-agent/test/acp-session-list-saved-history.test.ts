@@ -186,6 +186,7 @@ async function fakeIndexBroker(agentDir: string, sessions: unknown[]): Promise<F
 		packageGeneration: packageJson.version,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		acpParentEnrollment: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

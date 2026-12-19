@@ -34,6 +34,7 @@ function discoveryWithRuntime(runtime: string | undefined): BrokerDiscovery {
 		packageGeneration: currentGeneration,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		acpParentEnrollment: 1,
 		runtime,
 		ownerId: "owner-fixture",
 		pid: process.pid,

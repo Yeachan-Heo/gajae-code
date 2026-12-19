@@ -111,11 +111,39 @@ children and copy it with `a`; `gjc attach` is deliberately distinct from
 `gjc --resume` and Continue here, which are writer-claim handovers rather than
 observer attachments.
 
+Print and ACP parents run the same hosted-child service without becoming fake
+conversation clients or transferable writers. Print runs the normal session
+host with `hasUI=false`, keeps text/JSON stdout owned only by the assistant
+output stream, and marks an exact trusted print parent surface only after the
+real runtime bootstrap; `--no-session` still requires explicit
+`--allow-persisted-children` consent. ACP attaches its editor as a reverse
+capability lease over the broker-hosted parent session, so closing the editor
+connection detaches only that client socket and does not close the parent host
+or orphan its children. Child activity is namespaced in ACP tool updates under
+`_meta.gjcSubsession` with the parent session id, handle, child session id, and
+`gjc attach <sessionId>` target; child deltas never become parent assistant
+chunks. Parent enrollment exports runtime-only keys and selectors only as a
+sealed inherited-context handoff, never via broker ambient environment, argv or
+unscoped logs; parent client-only capabilities (fs bridge, terminal,
+permission) are reported in the inherited context as unavailable to children
+rather than silently bypassing the parent's permission mode. Hosted children
+inherit the root session id and depth through signed context; the Broker counts
+all nested children against the root's four-host budget and refuses depth
+beyond the 2-level cap with a typed capacity error until confirmed release.
+
+The PR 4 fixture states (`sessions-print-child`, `sessions-acp-child`,
+`sessions-nested-owner-closing`, `attach-print-child`, `attach-acp-child`,
+`attach-pending-permission`, and `attach-capacity-refusal`) extend the existing
+attach/hub production component vocabulary with deterministic fixture data and
+no live-provider claim; clean print stdout is verified by print process tests
+separately from these TUI captures.
+
 `test/fixtures/tui/agent-hub-showcase.ts` also drives the attach terminal states
 (`attach-read-only-refusal`, `attach-control-composer`, `attach-pending-gate`,
 `attach-close-confirm`, `attach-reconnecting`, `attach-unavailable`,
-`attach-generation-replaced`, `attach-roster`, `attach-read-only-scroll`, and
-`attach-cjk-narrow`) through the production `AttachTerminalComponent` and
+`attach-generation-replaced`, `attach-roster`, `attach-read-only-scroll`,
+`attach-cjk-narrow`, `attach-print-child`, `attach-acp-child`,
+`attach-pending-permission`, and `attach-capacity-refusal`) through the production `AttachTerminalComponent` and
 `AttachedSession` with a deterministic fixture transport. The real-PTY matrix
 lives in `test/attach-pty.test.ts` and uses a deterministic provider fixture
 (`attach-pty-fixture`) through two real PTY terminals; it exercises live

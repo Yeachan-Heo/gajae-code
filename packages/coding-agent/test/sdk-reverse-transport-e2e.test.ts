@@ -64,6 +64,7 @@ test("reverse transport keeps typed lease frames isolated across reconnect and h
 			expect(hello.capabilities).toBeArray();
 			expect(hello.capabilities).toContain("parent_capability_verify_v1");
 			expect(hello.capabilities).toContain("inherited_context_install_v1");
+			expect(hello.capabilities).toContain("inherited_context_install_v2");
 			expect(hello.capabilities).not.toContain("session.release_idle.v1");
 		};
 		expectRoutingCapabilities(aHello);

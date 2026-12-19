@@ -351,7 +351,8 @@ describe("startup update contract", () => {
 				expect(pipedInputReads, testCase.name).toBe(testCase.expectedRunner === "acp" ? 0 : 1);
 				expect(initialMessage, testCase.name).toBe(testCase.expectedInitialMessage);
 				if (testCase.expectedRunner === "print") {
-					expect(sessionOptions?.sdkHostModeSupported, testCase.name).toBe(false);
+					// Print parents need a private SDK host endpoint for authenticated parent-owner enrollment.
+					expect(sessionOptions?.sdkHostModeSupported, testCase.name).toBe(true);
 				} else {
 					expect(sessionOptions, testCase.name).toBeUndefined();
 				}

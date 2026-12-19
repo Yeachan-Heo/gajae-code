@@ -287,6 +287,30 @@ test("MCP rejects every registry-prohibited operation without sending a frame or
 	await mcp.close();
 });
 
+test("MCP lifecycle calls cannot assert ACP parentSurface or forge a parent capability", async () => {
+	const { agentDir, repo } = await fixture();
+	const mcp = createSdkMcpServer({ agentDir });
+	try {
+		const forgedSurface = await mcp.callTool("gjc_session_global", {
+			operation: "session.create",
+			input: { cwd: repo, parentSurface: "acp" },
+			idempotencyKey: "mcp-parent-surface",
+		});
+		expect(forgedSurface).toMatchObject({
+			ok: false,
+			error: { code: "invalid_input", message: expect.stringContaining("parentSurface") },
+		});
+		const forgedCapability = await mcp.callTool("gjc_session_global", {
+			operation: "session.create",
+			input: { cwd: repo, acpParentCapability: "forged-capability" },
+			idempotencyKey: "mcp-parent-capability",
+		});
+		expect(forgedCapability).toMatchObject({ ok: false, error: { code: "not_owned" } });
+	} finally {
+		await mcp.close();
+	}
+});
+
 test("MCP rejects secret-bearing config patches before Router startup", async () => {
 	const { agentDir, sessionId, sent } = await fixture();
 	const mcp = createSdkMcpServer({ agentDir });
