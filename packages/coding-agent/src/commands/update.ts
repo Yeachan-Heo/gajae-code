@@ -14,14 +14,16 @@ import {
 import { initTheme } from "../modes/theme/theme";
 
 export async function runUpdateRecoveryCommand(
-	recover: () => Promise<void> = () => runManagedNotifyRecovery({}),
+	recover?: () => Promise<void>,
+	options: { retireOnly?: boolean } = {},
 ): Promise<void> {
+	const retireOnly = options.retireOnly === true;
 	try {
-		await recover();
+		await (recover ?? (() => runManagedNotifyRecovery({}, { retireOnly })))();
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
 		process.stderr.write(
-			`Post-update recovery failed: ${reason}. For each configured notification daemon (telegram, discord, or slack), manually run 'gjc daemon stop <kind> --force' and then 'gjc daemon reload <kind>', then run 'gjc notify recovery'.\n`,
+			`${retireOnly ? "Pre-update daemon retirement" : "Post-update recovery"} failed: ${reason}. For each configured notification daemon (telegram, discord, or slack), manually run 'gjc daemon stop <kind> --force' and then 'gjc daemon reload <kind>', then run 'gjc notify recovery'.\n`,
 		);
 		process.exitCode = 1;
 	}
@@ -33,6 +35,10 @@ export default class Update extends Command {
 	static flags = {
 		force: Flags.boolean({ char: "f", description: "Force update", default: false }),
 		check: Flags.boolean({ char: "c", description: "Check for updates without installing", default: false }),
+		"retire-only": Flags.boolean({
+			description: "Internal pre-update retirement only (update-recovery)",
+			default: false,
+		}),
 		channel: Flags.string({
 			description: `Release channel to update from (${UPDATE_CHANNELS.join(" or ")}); defaults to the startup.updateChannel setting`,
 		}),
@@ -49,7 +55,7 @@ export default class Update extends Command {
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Update);
 		if (args.action === "update-recovery") {
-			await runUpdateRecoveryCommand();
+			await runUpdateRecoveryCommand(undefined, { retireOnly: Boolean(flags["retire-only"]) });
 			return;
 		}
 		let channel: UpdateChannel | undefined;

@@ -27,6 +27,7 @@ import {
 	type SdkSessionEndpoint,
 } from "../client/discovery";
 import {
+	NOTIFICATION_ROUTER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
@@ -303,6 +304,8 @@ export interface SessionRouterOptions {
 	attachFilter?: (sessionId: string) => boolean;
 	/** Marks default SDK clients as notification-only observers; demanding by default. */
 	observer?: boolean;
+	/** Require explicit notification eligibility; legacy hosts did not advertise opt-out. */
+	excludeNotificationsOptOut?: boolean;
 	/**
 	 * Negotiates `turn_stream` on default SDK clients, so they receive turns owned by
 	 * other invocations while still counting as demand. `observer` implies it.
@@ -646,6 +649,7 @@ export class SessionRouter {
 	readonly #sessionIds: ReadonlySet<string> | undefined;
 	readonly #attachFilter: ((sessionId: string) => boolean) | undefined;
 	readonly #observer: boolean;
+	readonly #excludeNotificationsOptOut: boolean;
 	readonly #turnStream: boolean;
 	readonly #compactTurnStream: boolean;
 	readonly #positionedNotificationEffects: boolean;
@@ -696,6 +700,7 @@ export class SessionRouter {
 		this.#sessionIds = options.sessionIds === undefined ? undefined : new Set(options.sessionIds);
 		this.#attachFilter = options.attachFilter;
 		this.#observer = options.observer === true;
+		this.#excludeNotificationsOptOut = options.excludeNotificationsOptOut === true;
 		this.#turnStream = options.turnStream === true;
 		this.#compactTurnStream = options.compactTurnStream === true;
 		this.#positionedNotificationEffects = options.positionedNotificationEffects === true;
@@ -1456,6 +1461,7 @@ export class SessionRouter {
 				session.live &&
 				isSessionAuthorityEligible(session) &&
 				!session.terminalUncertain &&
+				(!this.#excludeNotificationsOptOut || session.notificationsOptOut === false) &&
 				(this.#sessionIds === undefined || this.#sessionIds.has(session.sessionId)) &&
 				(this.#attachFilter === undefined || this.#attachFilter(session.sessionId)),
 		);
@@ -1473,6 +1479,7 @@ export class SessionRouter {
 				indexedSession?.live === true &&
 				isSessionAuthorityEligible(indexedSession) &&
 				!indexedSession.terminalUncertain &&
+				(!this.#excludeNotificationsOptOut || indexedSession.notificationsOptOut === false) &&
 				indexedSession.endpointGeneration === adopted.generation &&
 				indexedSession.pid === adopted.pid &&
 				indexedSession.endpointMtimeMs === adopted.endpointMtimeMs;
@@ -1662,6 +1669,7 @@ export class SessionRouter {
 		if (listing.warnings.some(warning => warningAffectsSession(warning, indexed.sessionId))) return null;
 		const current = listing.sessions.find(session => session.sessionId === indexed.sessionId);
 		if (!current || !sameIndexedAuthority(indexed, current)) return null;
+		if (this.#excludeNotificationsOptOut && current.notificationsOptOut !== false) return null;
 		return { endpoint, identity: provenIdentity };
 	}
 
@@ -1696,6 +1704,7 @@ export class SessionRouter {
 						: []),
 				...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
 				...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
+				...(this.#excludeNotificationsOptOut ? [NOTIFICATION_ROUTER_CAPABILITY] : []),
 			];
 			const defaultClient = new SdkClient(endpoint.url, endpoint.token, {
 				...ACP_SESSION_RECONNECT,
@@ -1956,6 +1965,13 @@ export class SessionRouter {
 		});
 		const disposeFrames = client.onFrame(frame => {
 			if (!attached) return;
+			if (frame.type === "notifications_revoked") {
+				// Live-only host revocation bypasses replay and dispatch so retirement
+				// takes effect even while the persisted index row is still stale.
+				if (this.#excludeNotificationsOptOut && frame.sessionId === attached.sessionId)
+					this.#schedule(this.#retireAttachment(attached, "removed"));
+				return;
+			}
 			const responseId = typeof frame.id === "string" ? frame.id : frame.requestId;
 			const wrapped =
 				frame.type === "control_command_result" && typeof frame.message === "string"
@@ -2327,6 +2343,7 @@ export class SessionRouter {
 		const callback = this.#deps.onNotificationFrame;
 		if (!callback) return;
 		const work = this.#boundedNotificationWork(async () => {
+			if (attached.notificationCancelled || !this.#attachmentLive(attached)) return false;
 			await callback(attached.notificationSubscription, frame);
 			return true;
 		}).then(
@@ -2335,6 +2352,7 @@ export class SessionRouter {
 					this.#detachNotification(attached, "cancelled");
 					return;
 				}
+				if (!result) return;
 				// A delivered frame ends the consecutive-failure run.
 				attached.notificationFailures = 0;
 				if (frame.seq !== undefined)
@@ -2488,6 +2506,26 @@ export class SessionRouter {
 		);
 	}
 
+	// Consent can change without replacing the SDK endpoint. Check after any
+	// publication/queue wait, before either provider hook sees the frame.
+	async #checkNotificationConsent(attached: AttachedSession): Promise<boolean> {
+		try {
+			await this.#index.refreshIfChanged();
+			const { sessions, warnings } = this.#index.listSessions(undefined, new Set([attached.sessionId]));
+			const current = sessions.find(session => session.sessionId === attached.sessionId);
+			if (
+				current?.notificationsOptOut === false &&
+				sameIndexedAuthority(attached.indexed, current) &&
+				!warnings.some(warning => warningAffectsSession(warning, attached.sessionId))
+			)
+				return this.#attachmentLive(attached);
+		} catch (error) {
+			logger.warn(`SDK notification consent check failed: ${String(error)}`);
+		}
+		if (this.#attachmentLive(attached)) await this.#retireAttachment(attached);
+		return false;
+	}
+
 	async #deliverOutOfBandFrame(attached: AttachedSession, frame: Record<string, unknown>): Promise<void> {
 		if (!this.#attachmentLive(attached)) return;
 		if (!attached.published) {
@@ -2497,6 +2535,7 @@ export class SessionRouter {
 		const correlated = this.#correlateFrame(frame);
 		if (!correlated) return;
 		if (correlated.sessionId !== undefined && correlated.sessionId !== attached.sessionId) return;
+		if (this.#excludeNotificationsOptOut && !(await this.#checkNotificationConsent(attached))) return;
 		const notificationFrame = coordinateFreeRouterFrame(correlated);
 		this.#dispatchNotificationFrame(attached, notificationFrame);
 		void Promise.resolve(this.#deps.onFrame?.(attached.capability, notificationFrame)).catch(error =>
@@ -2540,6 +2579,7 @@ export class SessionRouter {
 						return;
 					}
 				}
+				if (this.#excludeNotificationsOptOut && !(await this.#checkNotificationConsent(attached))) return;
 				const publicationId =
 					seq !== undefined && outerGeneration !== undefined
 						? `${attached.sessionId}:${outerGeneration}:${seq}`

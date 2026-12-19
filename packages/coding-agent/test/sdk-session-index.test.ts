@@ -2471,7 +2471,7 @@ describe("SDK session index", () => {
 		const v4Event = (sessionId: string, indexSeq: number) => {
 			const unsigned = {
 				...event(sessionId),
-				version: SESSION_INDEX_EVENT_VERSION,
+				version: 4,
 				indexSeq,
 				ts: 1,
 			};
@@ -2544,7 +2544,7 @@ describe("SDK session index", () => {
 			return { ...unsigned, checksum: sessionIndexChecksum(unsigned as Parameters<typeof sessionIndexChecksum>[0]) };
 		};
 
-		// A future v5 log row fails closed BEFORE mutation and preserves every byte.
+		// A future log row fails closed BEFORE mutation and preserves every byte.
 		const futureLog = `${JSON.stringify(signed(SESSION_INDEX_EVENT_VERSION, "ok", 1))}\n${JSON.stringify(
 			signed(SESSION_INDEX_EVENT_VERSION + 1, "future", 2),
 		)}\n`;
@@ -2585,9 +2585,9 @@ describe("SDK session index", () => {
 		// with "maximum supported version is 1", while the dedicated index event
 		// guard accepts v4. The guards must stay distinguishable so no scan path
 		// can apply the generic fence to index rows again.
-		const v4 = { version: SESSION_INDEX_EVENT_VERSION };
+		const v4 = { version: 4 };
 		expect(() => assertSupportedStateVersion("index.jsonl", v4)).toThrow(
-			new UnsupportedStateVersionError("index.jsonl", SESSION_INDEX_EVENT_VERSION),
+			new UnsupportedStateVersionError("index.jsonl", 4),
 		);
 		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", v4)).not.toThrow();
 		expect(() => assertSupportedSessionIndexEventVersion("index.jsonl", { version: 1 })).not.toThrow();
@@ -2601,6 +2601,158 @@ describe("SDK session index", () => {
 		expect(() => assertSupportedSnapshotVersion("index.snapshot.json", { version: 5 })).toThrow(
 			new UnsupportedStateVersionError("index.snapshot.json", 5, SESSION_INDEX_SNAPSHOT_VERSION),
 		);
+	});
+	for (const notificationsOptOut of [true, false]) {
+		it(`keeps resident v4 replay and append compatible with notification consent ${notificationsOptOut}`, async () => {
+			const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-resident-v4-"));
+			const logPath = path.join(dir, "sdk", "sessions", "index.jsonl");
+			const snapshotPath = path.join(dir, "sdk", "sessions", "index.snapshot.json");
+			// Freeze the HEAD^2 v4 fences rather than sharing today's version constants:
+			// otherwise a new writer and this test's resident could silently upgrade together.
+			const residentVersionGuard = (value: { version?: unknown; stateVersion?: unknown }, snapshot = false) => {
+				for (const version of [value.version, value.stateVersion]) {
+					if (
+						typeof version === "number" &&
+						Number.isFinite(version) &&
+						(snapshot ? version > 4 : version !== 1 && version !== 4)
+					)
+						throw new UnsupportedStateVersionError(snapshot ? snapshotPath : logPath, version, 4);
+				}
+			};
+			const residentEventGuard = (row: SessionIndexEvent) => {
+				residentVersionGuard(row);
+				// v4 checksums include unknown additive fields; v4 does not strip them.
+				const { checksum, ...unsigned } = row;
+				expect(checksum).toBe(sessionIndexChecksum(unsigned));
+			};
+			const resident = new SessionIndex(dir);
+			await resident.append(event("resident"));
+			const writer = await new SessionIndex(dir).open();
+			const registration = await writer.append({ ...event("consent"), notificationsOptOut });
+			for (const line of (await fs.readFile(logPath, "utf8")).trim().split("\n")) {
+				residentEventGuard(JSON.parse(line) as SessionIndexEvent);
+			}
+			expect(await resident.refreshIfChanged()).toBe(true);
+			expect(resident.listSessions().sessions.map(row => row.sessionId)).toEqual(["resident", "consent"]);
+			// A resident host's heartbeat carries no consent field, but must neither
+			// fail its pre-append replay nor erase registration-scoped consent.
+			const heartbeat = await resident.append({
+				...event("consent"),
+				type: "host_heartbeat",
+				hostIncarnation: registration.hostIncarnation,
+			});
+			residentEventGuard(heartbeat);
+			expect(heartbeat.indexSeq).toBe(registration.indexSeq + 1);
+			expect(heartbeat.notificationsOptOut).toBeUndefined();
+			await resident.compact();
+			const snapshot = JSON.parse(await fs.readFile(snapshotPath, "utf8")) as {
+				version: number;
+				indexSeq: number;
+				events: SessionIndexEvent[];
+			};
+			residentVersionGuard(snapshot, true);
+			for (const row of snapshot.events) residentEventGuard(row);
+			expect(snapshot.events.find(row => row.indexSeq === registration.indexSeq)).toEqual(registration);
+			expect(snapshot.indexSeq).toBe(heartbeat.indexSeq);
+			expect(await fs.readFile(logPath, "utf8")).toBe("");
+			const reopened = await new SessionIndex(dir).open();
+			expect(reopened.listSessions().sessions.find(row => row.sessionId === "consent")).toMatchObject({
+				notificationsOptOut,
+			});
+			expect(reopened.findHostRegistration("consent", 1, process.pid)?.notificationsOptOut).toBe(
+				notificationsOptOut,
+			);
+			const afterRotation = await resident.append(event("after-rotation"));
+			residentEventGuard(afterRotation);
+			expect(afterRotation.indexSeq).toBe(heartbeat.indexSeq + 1);
+		});
+	}
+	it("allows consent updates after a same-authority reconciled registration and preserves its locator", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-reconciled-consent-"));
+		try {
+			const index = await new SessionIndex(dir).open();
+			const stateRoot = path.join(dir, ".gjc", "state");
+			const reconciledLocator = {
+				cwd: path.join(dir, "canonical"),
+				worktreeRoot: null,
+				stateRoot,
+			};
+			const registration = await index.append({
+				...event("reconciled-consent"),
+				locator: { cwd: path.join(dir, "registered"), worktreeRoot: null, stateRoot },
+				endpointMtimeMs: 1234,
+				lifecycleRequestId: "reconciled-consent-request",
+				notificationsOptOut: true,
+			});
+			await index.append({
+				type: "record_reconciled",
+				sessionId: registration.sessionId,
+				locator: reconciledLocator,
+				endpointGeneration: registration.endpointGeneration,
+				pid: registration.pid,
+				...(registration.processIncarnation === undefined
+					? {}
+					: { processIncarnation: registration.processIncarnation }),
+				...(registration.hostIncarnation === undefined ? {} : { hostIncarnation: registration.hostIncarnation }),
+				...(registration.lifecycleRequestId === undefined
+					? {}
+					: { lifecycleRequestId: registration.lifecycleRequestId }),
+				endpointMtimeMs: registration.endpointMtimeMs,
+				...(registration.endpointFileId === undefined ? {} : { endpointFileId: registration.endpointFileId }),
+			});
+			const { checksum: _checksum, indexSeq: _indexSeq, version: _version, ts: _ts, ...host } = registration;
+			const updated = await index.append({ ...host, notificationsOptOut: false }, registration.indexSeq);
+			expect(updated.notificationsOptOut).toBe(false);
+			expect(updated.locator).toEqual(reconciledLocator);
+			expect(index.listSessions().sessions.find(row => row.sessionId === registration.sessionId)).toMatchObject({
+				notificationsOptOut: false,
+				locator: reconciledLocator,
+			});
+
+			// Terminal events still supersede the registration and reject delayed consent.
+			await index.append({
+				type: "host_unregistered",
+				sessionId: registration.sessionId,
+				locator: reconciledLocator,
+				endpointGeneration: registration.endpointGeneration,
+				pid: registration.pid,
+			});
+			const {
+				checksum: _updatedChecksum,
+				indexSeq: _updatedIndexSeq,
+				version: _updatedVersion,
+				ts: _updatedTs,
+				...updatedHost
+			} = updated;
+			await expect(index.append({ ...updatedHost, notificationsOptOut: true }, updated.indexSeq)).rejects.toThrow(
+				"Session registration changed before notification consent was published",
+			);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+	it("rejects consent updates after a reconciliation from another authority", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-reconciled-authority-"));
+		try {
+			const index = await new SessionIndex(dir).open();
+			const stateRoot = path.join(dir, ".gjc", "state");
+			const locator = { cwd: dir, worktreeRoot: null, stateRoot };
+			const registration = await index.append({ ...event("reconciled-authority"), locator });
+			await index.append({
+				type: "record_reconciled",
+				sessionId: registration.sessionId,
+				locator: { ...locator, cwd: path.join(dir, "canonical") },
+				endpointGeneration: registration.endpointGeneration + 1,
+				pid: registration.pid,
+				...(registration.hostIncarnation === undefined ? {} : { hostIncarnation: registration.hostIncarnation }),
+			});
+			const { checksum: _checksum, indexSeq: _indexSeq, version: _version, ts: _ts, ...host } = registration;
+			await expect(index.append({ ...host, notificationsOptOut: true }, registration.indexSeq)).rejects.toThrow(
+				"Session registration changed before notification consent was published",
+			);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 	it("canonicalizes cwd and reports null worktree root outside Git", async () => {
 		const real = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-index-canonical-"));

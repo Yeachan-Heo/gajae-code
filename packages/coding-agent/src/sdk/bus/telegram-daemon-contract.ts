@@ -326,9 +326,15 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 242 starts the daemon outside the project and without the `.env` of
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
- * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 244 keeps headless notification asks on durable workflow gates when
+ * the interactive source bridges them.
+ * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 246 fences notification-adapter controls while local opt-out consent
+ * is revoked and retires opt-out-blind daemons before replacement.
+ * Generation 247 keeps router delivery fenced across same-ID transcript switches.
+ * Generation 248 reclaims scrubbed append lock files after release on Unix.
  */
-export const DAEMON_GENERATION = 246;
+export const DAEMON_GENERATION = 248;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

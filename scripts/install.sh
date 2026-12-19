@@ -675,11 +675,130 @@ verify_installed_binary() {
     return 0
 }
 
+# A replaced binary must retire an old-generation chat daemon before a resumed
+# session can register with the previous daemon's opt-out-blind router.
+run_post_install_recovery() {
+    dest="$1"
+    if "$dest" update --help 2>/dev/null | grep -q "update-recovery"; then
+        if "$dest" update update-recovery; then
+            return 0
+        fi
+        return 1
+    fi
+    # Older installed runtimes predate update-recovery. Retire any old daemon
+# owner best-effort without depending on session opt-out state.
+    "$dest" daemon stop --all --force >/dev/null 2>&1 || true
+    "$dest" notify recovery >/dev/null 2>&1 || true
+    return 0
+}
+
+# Retire daemons with a staged candidate without starting any daemon from that
+# candidate generation. Starting before the candidate is installed and verified
+# would leave a newer daemon behind if replacement verification rolls back.
+run_pre_publish_retirement() {
+    dest="$1"
+    if "$dest" update --help 2>/dev/null | grep -q "retire-only"; then
+        if "$dest" update update-recovery --retire-only; then
+            return 0
+        fi
+        return 1
+    fi
+    stop_status=0
+    stop_output=$("$dest" daemon stop --all --force 2>&1) || stop_status=$?
+    if [ "$stop_status" -ne 0 ]; then
+        unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
+        configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
+        if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
+            printf '%s\n' "$stop_output" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+resolve_installed_gjc() {
+    bun_bin=""
+    if has_bun; then
+        bun_bin=$(bun pm bin -g 2>/dev/null || true)
+    fi
+    for candidate in \
+        "${bun_bin:+$bun_bin/gjc}" \
+        "$HOME/.bun/bin/gjc" \
+        "$(command -v gjc 2>/dev/null || true)"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_installed_recovery() {
+    installed=$(resolve_installed_gjc) ||
+        die "Installed gjc binary was not found for post-install daemon recovery."
+    if ! run_post_install_recovery "$installed"; then
+        die "Post-update daemon recovery failed for ${installed}. Run '${installed} update update-recovery' after resolving the reported problem."
+    fi
+}
+
+runtime_supports_optout_recovery() {
+    "$1" update --help 2>/dev/null | grep -q "retire-only"
+}
+
+# Package-manager installs replace the installed package in place. For runtimes
+# whose full recovery already honors opt-out, retire any resident old-generation
+# daemon before that replacement begins so an interruption between replacement
+# and post-install recovery cannot leave an opt-out-blind daemon attached to a
+# resumed opted-out session. Older opt-out-blind runtimes are left running here
+# because a failed Bun install must not leave the previous installation without
+# notification service and restarting an opt-out-blind daemon is unsafe; the new
+# runtime retires and replaces it during post-install recovery after the package
+# replacement succeeds.
+run_pre_replace_recovery() {
+    installed=$(resolve_installed_gjc) || return 0
+    if ! runtime_supports_optout_recovery "$installed"; then
+        return 0
+    fi
+    stop_status=0
+    stop_output=$("$installed" daemon stop --all --force 2>&1) || stop_status=$?
+    if [ "$stop_status" -ne 0 ]; then
+        # Older installed runtimes reject `daemon stop --all` when a provider is
+        # unconfigured, even when no daemon is running. Accept that exact no-op
+        # rejection while still failing closed on any real stop error.
+        unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
+        configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
+        if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
+            printf '%s\n' "$stop_output" >&2
+            die "Pre-install daemon stop failed for ${installed}. Existing install was not changed."
+        fi
+    fi
+    "$installed" notify recovery >/dev/null 2>&1 || true
+}
+
+# A failed Bun replacement can leave the pre-replace stop in place. Recover with
+# the currently installed runtime only when its generation honors opt-out, which
+# restores notification service safely after a rollback to that runtime or a
+# partial replacement to the new runtime. Never restart an opt-out-blind daemon.
+fail_source_install() {
+    base_message="$1"
+    installed=$(resolve_installed_gjc) || die "$base_message"
+    if runtime_supports_optout_recovery "$installed"; then
+        if ! run_post_install_recovery "$installed"; then
+            die "${base_message}, and post-update daemon recovery failed for ${installed}. Run '${installed} update update-recovery' after resolving the reported problem."
+        fi
+    fi
+    die "$base_message"
+}
+
 install_dev() {
     echo "Building and installing GJC from the current checkout..."
     cd "$DEV_REPO_ROOT" || die "--dev could not enter the GJC checkout at ${DEV_REPO_ROOT}."
     bun run build || die "--dev build failed."
-    bun run install:dev:bin || die "--dev install failed."
+    run_pre_replace_recovery
+    if ! bun run install:dev:bin; then
+        fail_source_install "--dev install failed."
+    fi
+    run_installed_recovery
     echo ""
     echo "Installed gjc development build from checkout"
     echo "Run 'gjc' to get started!"
@@ -712,14 +831,19 @@ install_via_bun() {
             die "Expected package at ${TMP_DIR}/packages/coding-agent"
         fi
 
-        bun install -g "$TMP_DIR/packages/coding-agent" || {
+        run_pre_replace_recovery
+        if ! bun install -g "$TMP_DIR/packages/coding-agent"; then
             rm -rf "$TMP_DIR"
-            die "Failed to install from source"
-        }
+            fail_source_install "Failed to install from source"
+        fi
         rm -rf "$TMP_DIR"
     else
-        bun install -g "$PACKAGE" || die "Failed to install $PACKAGE"
+        run_pre_replace_recovery
+        if ! bun install -g "$PACKAGE"; then
+            fail_source_install "Failed to install $PACKAGE"
+        fi
     fi
+    run_installed_recovery
     echo ""
     echo "Installed gjc via bun (development/source mode)"
     echo "Run 'gjc' to get started!"
@@ -774,6 +898,17 @@ install_binary() {
 
     refuse_symlinked_destination
 
+    # Retire old-generation notification daemons before publishing the new
+    # binary so an interruption after publication cannot leave a stale daemon
+    # attached to a resumed opted-out session. Retirement only: the verified
+    # installed binary runs full recovery only after verification succeeds.
+    if ! run_pre_publish_retirement "$DOWNLOAD_TMP"; then
+        if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
+            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed for the existing install at ${DEST_PATH}. Existing install was not changed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+        fi
+        die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
+    fi
+
     if [ -e "$DEST_PATH" ]; then
         exclusive_tmp "gjc.bak"
         BACKUP_PATH="$LAST_EXCLUSIVE_TMP"
@@ -783,17 +918,27 @@ install_binary() {
 
     if ! mv -f "$DOWNLOAD_TMP" "$DEST_PATH"; then
         restore_backup
+        if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
+            die "Failed to publish the downloaded binary, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
+        fi
         die "Failed to publish the downloaded binary. Existing install was preserved if one existed."
     fi
 
     if ! verify_installed_binary "$DEST_PATH" "$EXPECTED_VERSION"; then
         restore_backup
+        if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
+            die "Verification failed, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
+        fi
         die "Verification failed; existing install was preserved if one existed."
     fi
 
     rm -f "$BACKUP_PATH"
     BACKUP_PATH=""
     release_install_lock
+
+    if ! run_post_install_recovery "$DEST_PATH"; then
+        die "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}, but post-update daemon recovery failed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+    fi
 
     echo ""
     echo "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}"

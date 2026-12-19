@@ -12,6 +12,7 @@ import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { createSdkSurfaceFactory } from "../src/sdk/host/session-runtime";
 import { AuthStorage } from "../src/session/auth-storage";
 
@@ -290,6 +291,7 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",

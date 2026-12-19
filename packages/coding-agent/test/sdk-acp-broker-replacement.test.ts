@@ -6,6 +6,7 @@ import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 
 type TestServer = {
 	port: number | undefined;
@@ -68,6 +69,7 @@ test("AcpAgent detects broker endpoint changes (both url AND token) and reconnec
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
@@ -131,6 +133,7 @@ test("AcpAgent detects broker endpoint changes (both url AND token) and reconnec
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			ownerId: "test-owner",
@@ -226,6 +229,7 @@ test("AcpAgent detects broker token changes even on the same port", async () => 
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
@@ -261,6 +265,7 @@ test("AcpAgent detects broker token changes even on the same port", async () => 
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			ownerId: "test-owner",
@@ -324,6 +329,7 @@ test("AcpAgent never reacquires a broker connection when disposal overlaps a req
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
@@ -390,6 +396,7 @@ async function publishBroker(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",

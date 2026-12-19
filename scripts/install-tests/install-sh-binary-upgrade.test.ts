@@ -22,13 +22,31 @@ function sha256(content: string | Buffer): string {
 	return crypto.createHash("sha256").update(content).digest("hex");
 }
 
-function fakeGjcScript(options: { version: string; smokeFails?: boolean; truncated?: boolean }): string {
+function fakeGjcScript(options: {
+	version: string;
+	smokeFails?: boolean;
+	truncated?: boolean;
+	recoveryFails?: boolean;
+	retireFails?: boolean;
+	supportsRecovery?: boolean;
+	supportsRetireOnly?: boolean;
+	logPrefix?: string;
+}): string {
 	if (options.truncated) return "truncated";
 	const smoke = options.smokeFails ? "exit 1" : "exit 0";
+	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
+	const retirement = options.retireFails ? "exit 1" : "exit 0";
+	const baseHelp = options.supportsRecovery === false ? "usage" : "update-recovery";
+	const help = options.supportsRetireOnly === false ? baseHelp : `${baseHelp} retire-only`;
+	const logPrefix = options.logPrefix ?? "";
 	return [
 		"#!/bin/sh",
+		`if [ -n "\${GJC_FAKE_GJC_LOG:-}" ]; then printf '%s\\n' "${logPrefix}$*" >> "$GJC_FAKE_GJC_LOG"; fi`,
 		`if [ "$1" = "--version" ]; then echo "gjc/${options.version}"; exit 0; fi`,
 		`if [ "$1" = "--smoke-test" ]; then ${smoke}; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "${help}"; exit 0; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" = "--retire-only" ]; then ${retirement}; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" != "--retire-only" ]; then ${recovery}; fi`,
 		"echo new-binary",
 		"exit 0",
 		"",
@@ -188,12 +206,35 @@ function writeFailingBun(dir: string): void {
 function writeRecordingBun(dir: string): void {
 	const bunPath = path.join(dir, "bun");
 	const shim = `#!/bin/sh
-printf '%s\n' "$*" >> "\${GJC_DEV_COMMAND_LOG:?}"
-printf '%s\n' "$(pwd)" >> "\${GJC_DEV_CWD_LOG:?}"
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then exit 1; fi
+printf '%s\\n' "$*" >> "\${GJC_DEV_COMMAND_LOG:?}"
+printf '%s\\n' "$(pwd)" >> "\${GJC_DEV_CWD_LOG:?}"
 case "$*" in
   "run build"|"run install:dev:bin") exit 0 ;;
   *) echo "unexpected bun command: $*" >&2; exit 98 ;;
 esac
+`;
+	fs.writeFileSync(bunPath, shim);
+	fs.chmodSync(bunPath, 0o755);
+	const gjcPath = path.join(dir, "gjc");
+	fs.writeFileSync(
+		gjcPath,
+		fakeGjcScript({ version: "0.9.0" }).replace(
+			'if [ -n "${GJC_FAKE_GJC_LOG:-}" ]; then printf \'%s\\n\' "$*" >> "$GJC_FAKE_GJC_LOG"; fi',
+			'if [ -n "${GJC_FAKE_GJC_LOG:-}" ]; then printf \'%s\\n\' "$*" >> "$GJC_FAKE_GJC_LOG"; fi',
+		),
+	);
+	fs.chmodSync(gjcPath, 0o755);
+}
+
+function writeSourceBun(dir: string, binDir: string): void {
+	const bunPath = path.join(dir, "bun");
+	const shim = `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\\n' "${binDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then exit 0; fi
+echo "unexpected source bun command: $*" >&2
+exit 98
 `;
 	fs.writeFileSync(bunPath, shim);
 	fs.chmodSync(bunPath, 0o755);
@@ -516,6 +557,85 @@ describe("install.sh binary-first contract", () => {
 		expect(fs.readFileSync(existingPath, "utf8")).toBe(EXISTING_BINARY);
 	});
 
+	test("failed verification restores the previous binary and recovers with the restored runtime", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: "9.9.9", smokeFails: true, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Verification failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:update update-recovery --retire-only");
+		expect(calls).toContain("old:update update-recovery");
+	});
+
+	test("failed verification rollback reports restored-runtime recovery failure", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", recoveryFails: true, logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const payload = fakeGjcScript({ version: "9.9.9", smokeFails: true, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		const output = result.stderr + result.stdout;
+		expect(output).toContain("Verification failed");
+		expect(output).toContain("post-update daemon recovery failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+	});
+
+	test("failed publication restores the previous binary and recovers with the restored runtime", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+		const realMv = process.platform === "darwin" ? "/bin/mv" : "/usr/bin/mv";
+		const mvShim = path.join(sandbox.shimDir, "mv");
+		fs.writeFileSync(
+			mvShim,
+			`#!/bin/sh
+if [ "$1" = "-f" ]; then src="$2"; dest="$3"; else src="$1"; dest="$2"; fi
+case "$src" in
+  *"/gjc.download."*) [ "$dest" = "${existingPath}" ] && exit 1 ;;
+esac
+exec "${realMv}" "$@"
+`,
+		);
+		fs.chmodSync(mvShim, 0o755);
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Failed to publish the downloaded binary");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("old:update update-recovery");
+	});
+
 	test("a successful download replaces the binary, verifies, and leaves no temp files", async () => {
 		const existingPath = path.join(sandbox.installDir, "gjc");
 		fs.writeFileSync(existingPath, EXISTING_BINARY);
@@ -534,6 +654,84 @@ describe("install.sh binary-first contract", () => {
 		expect(fs.statSync(existingPath).mode & 0o100).toBe(0o100);
 		const leftover = fs.readdirSync(sandbox.installDir).filter(name => name !== "gjc");
 		expect(leftover).toEqual([]);
+	});
+
+	test("a successful binary replacement retires before publishing and recovers after verification", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const retirementIndex = calls.indexOf("update update-recovery --retire-only");
+		const recoveryIndex = calls.lastIndexOf("update update-recovery");
+		expect(retirementIndex).toBeGreaterThan(-1);
+		expect(recoveryIndex).toBeGreaterThan(retirementIndex);
+	});
+
+	test("a failed pre-publish daemon retirement fails closed and recovers the existing runtime", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION, retireFails: true, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:update update-recovery --retire-only");
+		expect(calls).toContain("old:update update-recovery");
+	});
+
+	test("a failed post-install daemon recovery reports failure after verified replacement", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		fs.writeFileSync(existingPath, EXISTING_BINARY);
+		fs.chmodSync(existingPath, 0o755);
+		const payload = fakeGjcScript({ version: VERSION, recoveryFails: true });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("post-update daemon recovery failed");
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(payload);
+	});
+
+	test("installed runtimes without update-recovery retire old daemon owners without running update", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: VERSION, supportsRecovery: false });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(result.exitCode).toBe(0);
+		expect(calls).not.toContain("update update-recovery");
+		expect(calls).toContain("daemon stop --all --force");
+		expect(calls).toContain("notify recovery");
 	});
 
 	test("installs an explicit release tag as a binary without switching to source", async () => {
@@ -571,6 +769,214 @@ describe("install.sh binary-first contract", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout).toContain(`Using version: v${nightly}`);
 	});
+
+	test("--source installs the package and runs post-install daemon recovery", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const invocationLog = path.join(sandbox.root, "source-gjc-invocations.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		writeSourceBun(sandbox.shimDir, sourceBinDir);
+
+		const result = await runInstaller(["--source"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(invocationLog, "utf8").trim().split("\n")).toContain("update update-recovery");
+	});
+
+	test("--source retires an existing daemon before replacing the package", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-order.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\\n' "bun install -g" >> "$GJC_ORDER_LOG"; exit 0; fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(
+			["--source"],
+			{ GJC_FAKE_GJC_LOG: orderLog, GJC_ORDER_LOG: orderLog },
+		);
+		expect(result.exitCode).toBe(0);
+		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
+		const installIndex = lines.indexOf("bun install -g");
+		expect(installIndex).toBeGreaterThan(0);
+		const before = lines.slice(0, installIndex);
+		expect(before).toContain("daemon stop --all --force");
+		expect(before).not.toContain("update update-recovery");
+		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
+	});
+
+	test("--source failure with an opt-out-aware runtime pre-stops then recovers the daemon", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-failure-order.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\n' "bun install -g FAILED" >> "$GJC_ORDER_LOG"; exit 1; fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(["--source"], {
+			GJC_FAKE_GJC_LOG: orderLog,
+			GJC_ORDER_LOG: orderLog,
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Failed to install @gajae-code/coding-agent");
+		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
+		const installIndex = lines.indexOf("bun install -g FAILED");
+		expect(installIndex).toBeGreaterThan(0);
+		expect(lines.slice(0, installIndex)).toContain("daemon stop --all --force");
+		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
+		expect(lines.slice(0, installIndex)).not.toContain("update update-recovery");
+	});
+
+	test("--source failure with an opt-out-blind runtime leaves its running daemon untouched", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-blind-failure.log");
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(
+			gjcPath,
+			fakeGjcScript({ version: VERSION, supportsRetireOnly: false }),
+		);
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\n' "bun install -g FAILED" >> "$GJC_ORDER_LOG"; exit 1; fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(["--source"], {
+			GJC_FAKE_GJC_LOG: orderLog,
+			GJC_ORDER_LOG: orderLog,
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Failed to install @gajae-code/coding-agent");
+		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
+		expect(lines).toContain("bun install -g FAILED");
+		expect(lines).not.toContain("daemon stop --all --force");
+		expect(lines).not.toContain("notify recovery");
+		expect(lines).not.toContain("update update-recovery");
+	});
+
+	test("--dev failure with a pre-stopped opt-out-aware runtime restores the daemon", async () => {
+		const commandLog = path.join(sandbox.root, "dev-failure-bun.log");
+		const cwdLog = path.join(sandbox.root, "dev-failure-cwd.log");
+		const gjcLog = path.join(sandbox.root, "dev-failure-gjc.log");
+		const gjcPath = path.join(sandbox.shimDir, "gjc");
+		fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION }));
+		fs.chmodSync(gjcPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then exit 1; fi
+printf '%s\n' "$*" >> "$GJC_DEV_COMMAND_LOG"
+printf '%s\n' "$(pwd)" >> "$GJC_DEV_CWD_LOG"
+case "$*" in
+  "run build") exit 0 ;;
+  "run install:dev:bin") exit 1 ;;
+  *) echo "unexpected bun command: $*" >&2; exit 98 ;;
+esac
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
+
+		const result = await runInstaller(
+			["--dev"],
+			{
+				GJC_DEV_COMMAND_LOG: commandLog,
+				GJC_DEV_CWD_LOG: cwdLog,
+				GJC_FAKE_GJC_LOG: gjcLog,
+			},
+			{ cwd: sandbox.root },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("--dev install failed.");
+		expect(fs.readFileSync(commandLog, "utf8").trim().split("\n")).toEqual([
+			"run build",
+			"run install:dev:bin",
+		]);
+		const calls = fs.readFileSync(gjcLog, "utf8").trim().split("\n");
+		const stopIndex = calls.indexOf("daemon stop --all --force");
+		expect(stopIndex).toBeGreaterThan(-1);
+		expect(calls.slice(stopIndex + 1)).toContain("update update-recovery");
+	});
+
+	test("--source tolerates an unconfigured-provider stop rejection with no daemon running", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(
+			gjcPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
+if [ "$1" = "--smoke-test" ]; then exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery retire-only"; exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "update-recovery" ]; then exit 0; fi
+if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then
+  echo "telegram stop: failed - telegram notifications are not configured"
+  echo "discord stop: failed - discord notifications are not configured"
+  echo "slack stop: failed - slack notifications are not configured"
+  exit 1
+fi
+exit 0
+`,
+		);
+		fs.chmodSync(gjcPath, 0o755);
+		writeSourceBun(sandbox.shimDir, sourceBinDir);
+
+		const result = await runInstaller(["--source"]);
+		expect(result.exitCode).toBe(0);
+	}, 20_000);
+
+	test("--source still aborts when a live daemon stop fails", async () => {
+		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const gjcPath = path.join(sourceBinDir, "gjc");
+		fs.writeFileSync(
+			gjcPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
+if [ "$1" = "--smoke-test" ]; then exit 0; fi
+if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery retire-only"; exit 0; fi
+if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then echo "old daemon did not exit after SIGKILL"; exit 1; fi
+exit 0
+`,
+		);
+		fs.chmodSync(gjcPath, 0o755);
+		writeSourceBun(sandbox.shimDir, sourceBinDir);
+
+		const result = await runInstaller(["--source"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Pre-install daemon stop failed");
+	}, 20_000);
 
 	test("--source without bun fails and never downloads bun", async () => {
 		writeCurlShim(sandbox.shimDir, { assets: {} });

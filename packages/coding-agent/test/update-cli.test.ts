@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -6,6 +7,7 @@ import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { logger, VERSION } from "@gajae-code/utils";
 import { lcgUnit } from "../../utils/test/helpers/prng";
+import * as daemonCli from "../src/cli/daemon-cli";
 import * as installActivation from "../src/cli/install-activation";
 import {
 	buildActivationRecord,
@@ -32,6 +34,7 @@ import {
 	hasManagedNotifySetup,
 	InstallationAccessDeniedError,
 	InstallationRollbackAclPresentError,
+	inspectLiveLegacyNotificationHosts,
 	isProtectedSourcePathForTest,
 	isUpdateBackupNameForTest,
 	isUpdateStagingNameForTest,
@@ -48,6 +51,7 @@ import {
 	runManagedNotifyRecovery,
 	runPackageManagerUpdateForTest,
 	runPostUpdateRecoveryForTest,
+	runPreReplaceRetirementForTest,
 	runUpdateCommand,
 	sanitizeVerificationOutputForTest,
 	smokeTestPinnedCandidate,
@@ -59,6 +63,7 @@ import { runUpdateRecoveryCommand } from "../src/commands/update";
 import { Settings } from "../src/config/settings";
 import { distTagForChannel, isUpdateChannel } from "../src/config/update-channel";
 import { initTheme } from "../src/modes/theme/theme";
+import { resolveSessionLocator, SessionIndex } from "../src/sdk/broker/session-index";
 import { DEFAULT_NPM_REGISTRY } from "../src/utils/npm-registry";
 
 const tempDirs: string[] = [];
@@ -118,6 +123,7 @@ describe("update-cli recovery command surface", () => {
 		});
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout.toString()).toContain("update-recovery");
+		expect(result.stdout.toString()).toContain("retire-only");
 	});
 });
 
@@ -1504,7 +1510,7 @@ describe("update-cli managed notification recovery", () => {
 			async () => ["discord"],
 		);
 		expect(argv).toEqual([
-			["/older stable/gjc", "daemon", "stop", "discord", "--force"],
+			["/older stable/gjc", "daemon", "stop", "--all", "--force"],
 			["/older stable/gjc", "daemon", "reload", "discord"],
 			["/older stable/gjc", "notify", "recovery"],
 		]);
@@ -1522,7 +1528,7 @@ describe("update-cli managed notification recovery", () => {
 			async () => ["slack"],
 		);
 		expect(argv).toEqual([
-			["/older stable/gjc", "daemon", "stop", "slack", "--force"],
+			["/older stable/gjc", "daemon", "stop", "--all", "--force"],
 			["/older stable/gjc", "daemon", "reload", "slack"],
 			["/older stable/gjc", "notify", "recovery"],
 		]);
@@ -1542,9 +1548,140 @@ describe("update-cli managed notification recovery", () => {
 			),
 		).rejects.toThrow("legacy post-update daemon reload exited 17");
 		expect(argv).toEqual([
-			["/older/gjc", "daemon", "stop", "slack", "--force"],
+			["/older/gjc", "daemon", "stop", "--all", "--force"],
 			["/older/gjc", "daemon", "reload", "slack"],
 		]);
+	});
+
+	it("retires daemons only with the staged candidate and starts daemons only after the replacement verifies", async () => {
+		const argv: string[][] = [];
+		await runPreReplaceRetirementForTest(
+			"/staged/candidate",
+			async args => {
+				argv.push(args);
+				return 0;
+			},
+			async () => true,
+		);
+		expect(argv).toEqual([["/staged/candidate", "update", "update-recovery", "--retire-only"]]);
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/verified/gjc",
+				async () => 29,
+				async () => true,
+			),
+		).rejects.toThrow("pre-update daemon retirement exited 29");
+	});
+
+	it("falls back to a retirement-only daemon stop when the candidate predates --retire-only", async () => {
+		const argv: string[][] = [];
+		await runPreReplaceRetirementForTest(
+			"/older/gjc",
+			async args => {
+				argv.push(args);
+				return 0;
+			},
+			async () => false,
+		);
+		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
+	});
+
+	function legacyStopStatus(kind: "telegram" | "discord" | "slack", overrides: Record<string, unknown> = {}) {
+		return {
+			kind,
+			configured: false,
+			health: "not_configured",
+			runtime: { mode: "compiled", execPath: "/older/gjc", reloadPicksUpSourceEdits: false },
+			...overrides,
+		};
+	}
+
+	function legacyStopFailureEnvelope(results: Array<Record<string, unknown>>): {
+		exitCode: number;
+		stdout: string;
+		stderr: string;
+	} {
+		return {
+			exitCode: 1,
+			stdout: JSON.stringify({
+				schema: "gjc.command-error",
+				version: 1,
+				ok: false,
+				command: ["daemon", "stop"],
+				error: { code: "daemon_mixed", partialResults: results },
+				omittedOptional: [],
+				complete: true,
+				evidence: { status: "inline" },
+				continuation: null,
+			}),
+			stderr: "",
+		};
+	}
+
+	it("accepts a verified legacy all-unconfigured stop no-op when retiring before replacement", async () => {
+		const argv: string[][] = [];
+		const results = (["telegram", "discord", "slack"] as const).map(kind => ({
+			kind,
+			action: "stop",
+			ok: false,
+			before: legacyStopStatus(kind),
+			after: legacyStopStatus(kind),
+		}));
+		await runPreReplaceRetirementForTest(
+			"/older/gjc",
+			async args => {
+				argv.push(args);
+				return legacyStopFailureEnvelope(results);
+			},
+			async () => false,
+		);
+		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
+	});
+
+	it("rejects a legacy stop failure when a live daemon owner cannot be retired", async () => {
+		const results = [
+			{
+				kind: "telegram",
+				action: "stop",
+				ok: false,
+				before: legacyStopStatus("telegram", {
+					configured: true,
+					health: "running",
+					pid: 4242,
+					ownerId: "owner-1",
+				}),
+				after: legacyStopStatus("telegram", {
+					configured: true,
+					health: "running",
+					pid: 4242,
+					ownerId: "owner-1",
+				}),
+			},
+			...(["discord", "slack"] as const).map(kind => ({
+				kind,
+				action: "stop",
+				ok: false,
+				before: legacyStopStatus(kind),
+				after: legacyStopStatus(kind),
+			})),
+		];
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/older/gjc",
+				async () => legacyStopFailureEnvelope(results),
+				async () => false,
+			),
+		).rejects.toThrow("pre-update daemon stop exited 1");
+	});
+
+	it("rejects a legacy stop failure with unverifiable output", async () => {
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/older/gjc",
+				async () => ({ exitCode: 1, stdout: "old daemon did not exit after SIGKILL\n", stderr: "" }),
+				async () => false,
+			),
+		).rejects.toThrow("pre-update daemon stop exited 1");
 	});
 
 	it("uses canonical global provider completeness, including globally disabled configured credentials", () => {
@@ -1748,7 +1885,7 @@ describe("update-cli managed notification recovery", () => {
 		expect(settingsCalls).toBe(0);
 	});
 
-	it("runs the verified runtime for an unconfigured install but performs no lifecycle operations", async () => {
+	it("retires stale daemons and recovers state even when no managed notification setup exists", async () => {
 		const calls: string[] = [];
 		await runUpdateCommand(
 			{ force: false, check: false },
@@ -1773,7 +1910,319 @@ describe("update-cli managed notification recovery", () => {
 				},
 			},
 		);
-		expect(calls).toEqual([]);
+		expect(calls).toEqual(["stop", "recovery"]);
+	});
+
+	it("production stop targets every daemon kind independently of provider configuration", async () => {
+		const calls: Array<Record<string, unknown>> = [];
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async cmd => {
+			calls.push(cmd as unknown as Record<string, unknown>);
+		});
+		try {
+			await runManagedNotifyRecovery({
+				settings: async () => Settings.isolated(),
+				recoverNotifications: async () => {},
+			});
+		} finally {
+			stopSpy.mockRestore();
+		}
+		expect(calls).toHaveLength(1);
+		expect(calls[0]).toMatchObject({ action: "stop", all: true, force: true });
+	});
+
+	it("warns about live legacy session hosts whose notification consent is unknown", async () => {
+		const root = await makeTempDir();
+		const agentDir = path.join(root, ".gjc", "agent");
+		const locator = await resolveSessionLocator(root, path.join(root, ".gjc", "state"));
+		const index = await new SessionIndex(agentDir).open();
+		for (const [sessionId, notificationsOptOut] of [
+			["legacy-eligible", undefined],
+			["legacy-opted-out", undefined],
+			["current-eligible", false],
+			["current-opted-out", true],
+		] as const) {
+			await index.append({
+				type: "host_registered",
+				sessionId,
+				locator,
+				endpointGeneration: 1,
+				pid: process.pid,
+				...(notificationsOptOut === undefined ? {} : { notificationsOptOut }),
+			});
+		}
+		const settings = new Proxy(
+			Settings.isolated({
+				"notifications.enabled": true,
+				"notifications.telegram.enabled": true,
+				"notifications.telegram.botToken": "telegram-secret",
+				"notifications.telegram.chatId": "42",
+			} as never),
+			{
+				get(target, property) {
+					if (property === "getAgentDir") return () => agentDir;
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			},
+		) as Settings;
+		expect(await inspectLiveLegacyNotificationHosts(settings)).toEqual([
+			{ sessionId: "legacy-eligible", pid: process.pid },
+			{ sessionId: "legacy-opted-out", pid: process.pid },
+		]);
+
+		const warnings: string[] = [];
+		const calls: string[] = [];
+		await runManagedNotifyRecovery({
+			settings: async () => settings,
+			stopDaemon: async () => {
+				calls.push("stop");
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+			writeRecoveryWarning: message => {
+				warnings.push(message);
+			},
+		});
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("legacy-eligible");
+		expect(warnings[0]).toContain("legacy-opted-out");
+		expect(warnings[0]).toContain("Restart those session hosts");
+		expect(warnings[0]).not.toContain("current-eligible");
+		expect(warnings[0]).not.toContain("current-opted-out");
+
+		const retireOnlyWarnings: string[] = [];
+		await runManagedNotifyRecovery(
+			{
+				settings: async () => settings,
+				stopDaemon: async () => {},
+				writeRecoveryWarning: message => {
+					retireOnlyWarnings.push(message);
+				},
+			},
+			{ retireOnly: true },
+		);
+		expect(retireOnlyWarnings).toEqual([]);
+	});
+
+	it("retire-only recovery stops daemons without restarting or running notify recovery", async () => {
+		const calls: string[] = [];
+		await runManagedNotifyRecovery(
+			{
+				settings: async () => configuredSettings(),
+				stopDaemon: async () => {
+					calls.push("stop");
+				},
+				restartDaemon: async () => {
+					calls.push("restart");
+				},
+				recoverNotifications: async () => {
+					calls.push("recovery");
+				},
+			},
+			{ retireOnly: true },
+		);
+		expect(calls).toEqual(["stop"]);
+	});
+
+	it("stops quarantined or disabled configured daemons without restarting them", async () => {
+		const calls: string[] = [];
+		await runManagedNotifyRecovery({
+			settings: async () => configuredSettings({ "notifications.telegram.enabled": false }),
+			stopDaemon: async () => {
+				calls.push("stop");
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+		});
+		expect(calls).toEqual(["stop", "recovery"]);
+	});
+
+	it("retires daemons with the staged candidate before replacing and starts them only after installed verification", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/999.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await writeFixtureFile(targetPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const retirement: Array<{ path: string; target: string; candidate: string }> = [];
+		const recovery: Array<{ path: string; target: string }> = [];
+		try {
+			await runUpdateCommand(
+				{ force: true, check: false },
+				{
+					getLatestRelease: async () => ({
+						tag: "v999.0.0",
+						version: "999.0.0",
+						registry: DEFAULT_NPM_REGISTRY,
+						warnings: [],
+					}),
+					resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+					runPreReplaceRetirement: async runtimePath => {
+						retirement.push({
+							path: runtimePath,
+							target: await fs.readFile(targetPath, "utf8"),
+							candidate: await fs.readFile(runtimePath, "utf8"),
+						});
+					},
+					runPostUpdateRecovery: async runtimePath => {
+						recovery.push({ path: runtimePath, target: await fs.readFile(targetPath, "utf8") });
+					},
+					refreshInstalledDefaultSkills: async () => {},
+				},
+			);
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+		}
+
+		expect(retirement).toHaveLength(1);
+		expect(retirement[0]!.path).not.toBe(targetPath);
+		expect(retirement[0]!.path).toMatch(/\.new\./u);
+		expect(retirement[0]!.target).toBe(oldBinary);
+		expect(retirement[0]!.candidate).toBe(newBinary);
+		expect(recovery).toEqual([{ path: targetPath, target: newBinary }]);
+		expect(await fs.readFile(targetPath, "utf8")).toBe(newBinary);
+	});
+
+	it("keeps the existing binary when pre-replace retirement fails", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/999.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await writeFixtureFile(targetPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const priorExitCode = process.exitCode;
+		process.exitCode = 0;
+		const recoveryPaths: string[] = [];
+		const retirementSteps: string[] = [];
+		try {
+			await expect(
+				runUpdateCommand(
+					{ force: true, check: false },
+					{
+						getLatestRelease: async () => ({
+							tag: "v999.0.0",
+							version: "999.0.0",
+							registry: DEFAULT_NPM_REGISTRY,
+							warnings: [],
+						}),
+						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+						runPreReplaceRetirement: async () => {
+							retirementSteps.push("stopped:telegram");
+							throw new Error("daemon retirement blocked");
+						},
+						runPostUpdateRecovery: async runtimePath => {
+							recoveryPaths.push(runtimePath);
+						},
+						refreshInstalledDefaultSkills: async () => {},
+						recordTelemetryEvent: () => {},
+						exit: () => {
+							throw new Error("exit called");
+						},
+					},
+				),
+			).rejects.toThrow("exit called");
+			expect(errorSpy.mock.calls.flat().join("\n")).toContain("daemon retirement blocked");
+			expect(retirementSteps).toEqual(["stopped:telegram"]);
+			expect(recoveryPaths).toEqual([targetPath]);
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+			process.exitCode = priorExitCode ?? 0;
+		}
+		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
+	});
+
+	it("restores old-runtime notification service when replacement verification rolls back", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/1.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await writeFixtureFile(targetPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const priorExitCode = process.exitCode;
+		process.exitCode = 0;
+		let retirementCalls = 0;
+		const recoveryPaths: string[] = [];
+		try {
+			await expect(
+				runUpdateCommand(
+					{ force: true, check: false },
+					{
+						getLatestRelease: async () => ({
+							tag: "v999.0.0",
+							version: "999.0.0",
+							registry: DEFAULT_NPM_REGISTRY,
+							warnings: [],
+						}),
+						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+						runPreReplaceRetirement: async () => {
+							retirementCalls += 1;
+						},
+						runPostUpdateRecovery: async runtimePath => {
+							recoveryPaths.push(runtimePath);
+						},
+						refreshInstalledDefaultSkills: async () => {},
+						recordTelemetryEvent: () => {},
+						exit: () => {
+							throw new Error("exit called");
+						},
+					},
+				),
+			).rejects.toThrow("exit called");
+			expect(retirementCalls).toBe(1);
+			expect(recoveryPaths).toEqual([targetPath]);
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+			process.exitCode = priorExitCode ?? 0;
+		}
+		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
 	});
 });
 

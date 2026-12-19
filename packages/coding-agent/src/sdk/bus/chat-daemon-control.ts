@@ -146,10 +146,11 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 95 / Slack generation 102 start the daemon outside the project and
  * without the `.env` of the session that starts it, so a pre-upgrade owner cannot keep passing
  * those values to the SDK broker it starts.
+ * Discord generation 97 / Slack generation 104 retire owners that ignore session opt-outs.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 96,
-	slack: 103,
+	discord: 97,
+	slack: 104,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
@@ -675,7 +676,8 @@ export class ChatDaemonController implements BuiltInDaemonController {
 	private async operate(action: ChatDaemonAction, opts: DaemonOperationOptions): Promise<DaemonOperationResult> {
 		const before = await this.status();
 		const warnings = before.runtime.warning ? [before.runtime.warning] : [];
-		if (!before.configured)
+		const configlessStop = !before.configured && action === "stop";
+		if (!before.configured && !configlessStop)
 			return this.result(action, false, `${this.kind} notifications are not configured`, before, before, warnings);
 		if (action === "reload" && !this.effectivelyEnabled() && !opts.allowDisabledNoop) {
 			return this.result(action, false, `${this.kind} notifications are not enabled`, before, before, warnings);
@@ -690,25 +692,28 @@ export class ChatDaemonController implements BuiltInDaemonController {
 				warnings,
 			);
 		const state = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
-		const classification = this.classify(state, this.identity());
-		if (classification === "newer")
-			return this.result(
-				action,
-				false,
-				`${this.kind} daemon is newer than this controller; upgrade this controller before ${action}`,
-				before,
-				before,
-				warnings,
-			);
-		if (classification === "malformed" || classification === "unauthorized")
-			return this.result(
-				action,
-				false,
-				`${this.kind} daemon ownership changed; refusing to signal`,
-				before,
-				await this.status(),
-				warnings,
-			);
+		const identity = this.identity();
+		const classification = this.classify(state, identity);
+		if (!configlessStop) {
+			if (classification === "newer")
+				return this.result(
+					action,
+					false,
+					`${this.kind} daemon is newer than this controller; upgrade this controller before ${action}`,
+					before,
+					before,
+					warnings,
+				);
+			if (classification === "malformed" || classification === "unauthorized")
+				return this.result(
+					action,
+					false,
+					`${this.kind} daemon ownership changed; refusing to signal`,
+					before,
+					await this.status(),
+					warnings,
+				);
+		}
 		if (!state || !this.isSignalableMatchingOwner(state)) {
 			if (action === "stop") {
 				if (state && this.isAmbiguouslyLiveState(state))
@@ -738,7 +743,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 				warnings,
 			);
 		}
-		if (state.identity !== this.identity() || !this.ownsCapturedState(state, before))
+		if (!configlessStop && (state.identity !== identity || !this.ownsCapturedState(state, before)))
 			return this.result(
 				action,
 				false,
@@ -757,10 +762,11 @@ export class ChatDaemonController implements BuiltInDaemonController {
 			incarnation: state.incarnation,
 			createdAt: Date.now(),
 		});
-		if (!(await this.signalIfOwner(state, "SIGTERM"))) return this.ownerChanged(action, requestId, before, warnings);
+		if (!(await this.signalIfOwner(state, "SIGTERM", !configlessStop)))
+			return this.ownerChanged(action, requestId, before, warnings);
 		let dead = await this.waitForDeath(state.pid, opts.gracefulTimeoutMs ?? DEFAULT_GRACEFUL_TIMEOUT_MS);
 		if (!dead && opts.force) {
-			if (!(await this.signalIfOwner(state, "SIGKILL")))
+			if (!(await this.signalIfOwner(state, "SIGKILL", !configlessStop)))
 				return this.ownerChanged(action, requestId, before, warnings);
 			dead = await this.waitForDeath(state.pid, opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS);
 		}
@@ -903,19 +909,23 @@ export class ChatDaemonController implements BuiltInDaemonController {
 			this.isSignalableMatchingOwner(state)
 		);
 	}
-	private async signalIfOwner(state: ChatDaemonState, signal: NodeJS.Signals): Promise<boolean> {
+	private async signalIfOwner(
+		state: ChatDaemonState,
+		signal: NodeJS.Signals,
+		requireConfiguredIdentity = true,
+	): Promise<boolean> {
 		const current = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
 		const identity = this.identity();
 		const classification = this.classify(current, identity);
 		if (
-			!identity ||
 			!current ||
 			current.ownerId !== state.ownerId ||
 			current.pid !== state.pid ||
 			current.identity !== state.identity ||
 			current.incarnation !== state.incarnation ||
 			current.generation !== state.generation ||
-			(classification !== "compatible" && classification !== "replaceable") ||
+			(requireConfiguredIdentity &&
+				(!identity || (classification !== "compatible" && classification !== "replaceable"))) ||
 			!this.isSignalableMatchingOwner(current)
 		)
 			return false;

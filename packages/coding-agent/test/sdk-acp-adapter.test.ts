@@ -9,6 +9,7 @@ import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, type AcpSdkAdapterError, acpMcpLaunchFailure } from "../src/sdk/acp";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { lifecycleRequestTimeoutMs } from "../src/sdk/broker/startup-budget";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SdkClientError, type SdkRequestOptions } from "../src/sdk/client";
 import { MAX_REVERSE_PAYLOAD_BYTES } from "../src/sdk/host";
 import type { SessionAttachment } from "../src/sdk/router";
@@ -1300,6 +1301,7 @@ test("the production ACP MCP launch path preserves broker admission timeout fail
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			ownerId: "acp-admission-timeout-owner",

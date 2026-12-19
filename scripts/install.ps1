@@ -561,6 +561,93 @@ function Assert-InstalledBinary {
     }
 }
 
+# A replaced binary must retire an old-generation chat daemon before a resumed
+# session can register with the previous daemon's opt-out-blind router.
+function Invoke-PostInstallRecovery {
+    param(
+        [string]$ExePath,
+        [string]$ExpectedVersion,
+        [switch]$RestoredPrevious
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    if ($helpExit -eq 0 -and $help -match "update-recovery") {
+        & $ExePath update update-recovery
+        if ($LASTEXITCODE -eq 0) { return }
+        $recoveryExit = $LASTEXITCODE
+        if ($RestoredPrevious) {
+            throw "Post-update daemon recovery failed for the restored previous gjc at $ExePath (exit $recoveryExit). Run '$ExePath' update update-recovery after resolving the reported problem."
+        }
+        throw "Installed gjc $ExpectedVersion to $ExePath, but post-update daemon recovery failed (exit $recoveryExit). Run '$ExePath' update update-recovery after resolving the reported problem."
+    }
+    # Older installed runtimes predate update-recovery. Retire any old daemon
+    # owner best-effort without depending on session opt-out state.
+    try { & $ExePath daemon stop --all --force | Out-Null } catch {}
+    try { & $ExePath notify recovery | Out-Null } catch {}
+}
+
+# Retire daemons with a staged candidate without starting any daemon from that
+# candidate generation. Starting before the candidate is installed and verified
+# would leave a newer daemon behind if replacement verification rolls back.
+function Invoke-PrePublishRetirement {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    if ($helpExit -eq 0 -and $help -match "retire-only") {
+        & $ExePath update update-recovery --retire-only
+        if ($LASTEXITCODE -eq 0) { return }
+        throw "Pre-publish daemon retirement failed (exit $LASTEXITCODE). Run '$ExePath update update-recovery --retire-only' after resolving the reported problem."
+    }
+    try {
+        $stopOutput = (& $ExePath daemon stop --all --force 2>&1 | Out-String)
+        $stopExit = $LASTEXITCODE
+        if ($stopExit -ne 0) {
+            $lines = @($stopOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+            $unexpected = @($lines | Where-Object { $_ -notmatch 'notifications are not configured' })
+            if ($lines.Count -eq 0 -or $unexpected.Count -gt 0) {
+                throw "daemon stop exited $stopExit`n$stopOutput"
+            }
+        }
+    } catch {
+        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. $($_.Exception.Message)"
+    }
+}
+
+function Invoke-PrePublishRetirementWithRecovery {
+    param(
+        [string]$ExePath,
+        [string]$InstalledPath,
+        [string]$ExpectedVersion
+    )
+    try {
+        Invoke-PrePublishRetirement -ExePath $ExePath
+    } catch {
+        $retirementError = $_.Exception.Message
+        if (Test-Path -LiteralPath $InstalledPath) {
+            try {
+                Invoke-PostInstallRecovery -ExePath $InstalledPath -ExpectedVersion $ExpectedVersion -RestoredPrevious
+            } catch {
+                throw "Pre-publish daemon retirement failed ($retirementError), and post-update daemon recovery failed for the existing install at $InstalledPath ($($_.Exception.Message)). Existing install was not changed."
+            }
+        }
+        throw $retirementError
+    }
+}
+
 function Restore-PreviousBinary {
     param(
         [string]$BackupPath,
@@ -593,7 +680,8 @@ function Publish-Binary {
         [string]$TargetPath,
         [string]$BackupPath,
         [string]$RejectedPath,
-        [string]$ExpectedVersion
+        [string]$ExpectedVersion,
+        [scriptblock]$RecoverRestoredRuntime
     )
     # Replace by rename, never by delete: Windows refuses to delete a running gjc.exe (another
     # terminal, the daemon, a bash tool) but allows renaming it. The old binary is renamed aside,
@@ -613,7 +701,17 @@ function Publish-Binary {
             Move-InstallFile -Source $SourcePath -Destination $TargetPath
         } catch {
             $publishError = $_.Exception.Message
-            if ($hadExisting) { $restoreFailed = -not (Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath) }
+            $recoveryError = $null
+            if ($hadExisting) {
+                $restored = Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath
+                $restoreFailed = -not $restored
+                if ($restored -and $RecoverRestoredRuntime) {
+                    try { & $RecoverRestoredRuntime $TargetPath } catch { $recoveryError = $_.Exception.Message }
+                }
+            }
+            if ($recoveryError) {
+                throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
+            }
             throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError"
         }
         try {
@@ -621,6 +719,7 @@ function Publish-Binary {
         } catch {
             $verifyError = $_.Exception.Message
             $retired = $false
+            $recoveryError = $null
             try {
                 Move-InstallFile -Source $TargetPath -Destination $RejectedPath
                 $retired = $true
@@ -629,13 +728,20 @@ function Publish-Binary {
             }
             if ($hadExisting) {
                 if ($retired) {
-                    $restoreFailed = -not (Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath)
+                    $restored = Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath
+                    $restoreFailed = -not $restored
+                    if ($restored -and $RecoverRestoredRuntime) {
+                        try { & $RecoverRestoredRuntime $TargetPath } catch { $recoveryError = $_.Exception.Message }
+                    }
                 } else {
                     $restoreFailed = $true
                     Write-Warning "Could not retire the rejected binary at $TargetPath. The previous gjc binary is preserved at $BackupPath; delete $TargetPath, then rename $BackupPath to $TargetPath, after closing gjc."
                 }
             } elseif (-not $retired) {
                 Write-Warning "The binary that failed verification is still at $TargetPath; delete it after closing gjc."
+            }
+            if ($recoveryError) {
+                throw "Verification failed; existing install was preserved if one existed. $verifyError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
             }
             throw "Verification failed; existing install was preserved if one existed. $verifyError"
         }
@@ -647,6 +753,89 @@ function Publish-Binary {
             }
         }
     }
+}
+
+function Resolve-InstalledGjc {
+    $bunBin = ""
+    try { $bunBin = (& bun pm bin -g 2>$null | Out-String).Trim() } catch {}
+    $candidates = @()
+    if ($bunBin) {
+        $candidates += (Join-Path $bunBin "gjc.exe")
+        $candidates += (Join-Path $bunBin "gjc")
+    }
+    $candidates += (Join-Path (Join-Path $env:USERPROFILE ".bun\bin") "gjc.exe")
+    $cmd = Get-Command gjc -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    return $null
+}
+
+function Test-OptOutAwareRuntime {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    return $helpExit -eq 0 -and $help -match "retire-only"
+}
+
+function Invoke-PreReplaceRecovery {
+    $existingGjc = Resolve-InstalledGjc
+    if (-not $existingGjc) { return }
+    # Older opt-out-blind runtimes are left running here because a failed Bun
+    # install must not leave the previous installation without notification
+    # service and restarting an opt-out-blind daemon is unsafe. The new runtime
+    # retires and replaces that daemon during post-install recovery after the
+    # package replacement succeeds. Runtimes whose full recovery honors opt-out
+    # can be stopped now and safely recovered if the Bun install fails.
+    if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) { return }
+    try {
+        # Stop only: restarting from the old binary could spawn the same
+        # opt-out-blind daemon we are retiring before the package replacement.
+        $stopOutput = (& $existingGjc daemon stop --all --force 2>&1 | Out-String)
+        $stopExit = $LASTEXITCODE
+        if ($stopExit -ne 0) {
+            # Older installed runtimes reject `daemon stop --all` when a provider
+            # is unconfigured, even when no daemon is running. Accept that exact
+            # no-op rejection while still failing closed on any real stop error.
+            $lines = @($stopOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+            $unexpected = @($lines | Where-Object { $_ -notmatch 'notifications are not configured' })
+            if ($lines.Count -eq 0 -or $unexpected.Count -gt 0) {
+                throw "daemon stop exited $stopExit`n$stopOutput"
+            }
+        }
+    } catch {
+        throw "Pre-install daemon stop failed for $existingGjc. Existing install was not changed. $($_.Exception.Message)"
+    }
+    try { & $existingGjc notify recovery | Out-Null } catch {}
+}
+
+# A failed Bun replacement can leave the pre-replace stop in place. Recover with
+# the currently installed runtime only when its generation honors opt-out, which
+# restores notification service safely after a rollback to that runtime or a
+# partial replacement to the new runtime. Never restart an opt-out-blind daemon.
+function Invoke-FailedSourceInstallRecovery {
+    param(
+        [string]$BaseMessage
+    )
+    $installedGjc = Resolve-InstalledGjc
+    if (-not $installedGjc) { throw $BaseMessage }
+    if (Test-OptOutAwareRuntime -ExePath $installedGjc) {
+        try {
+            Invoke-PostInstallRecovery -ExePath $installedGjc -ExpectedVersion "source" -RestoredPrevious
+        } catch {
+            throw "$BaseMessage Post-update daemon recovery failed for $installedGjc. $($_.Exception.Message)"
+        }
+    }
+    throw $BaseMessage
 }
 
 function Install-ViaBun {
@@ -693,21 +882,44 @@ function Install-ViaBun {
                 throw "Expected package at $packagePath"
             }
 
-            bun install -g $packagePath
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to install from $packagePath via bun"
+            # Package-manager installs replace the installed package in place.
+            # Retire any resident old-generation daemon before replacement so an
+            # interruption before post-install recovery cannot leave an
+            # opt-out-blind daemon attached to a resumed opted-out session.
+            Invoke-PreReplaceRecovery
+            $installError = $null
+            try {
+                bun install -g $packagePath
+                if ($LASTEXITCODE -ne 0) {
+                    $installError = "Failed to install from $packagePath via bun"
+                }
+            } catch {
+                $installError = "Failed to install from $packagePath via bun: $($_.Exception.Message)"
             }
+            if ($installError) { Invoke-FailedSourceInstallRecovery $installError }
         } finally {
             Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue
         }
     } else {
-        bun install -g $Package
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to install $Package via bun"
+        Invoke-PreReplaceRecovery
+        $installError = $null
+        try {
+            bun install -g $Package
+            if ($LASTEXITCODE -ne 0) {
+                $installError = "Failed to install $Package via bun"
+            }
+        } catch {
+            $installError = "Failed to install $Package via bun: $($_.Exception.Message)"
         }
+        if ($installError) { Invoke-FailedSourceInstallRecovery $installError }
     }
 
     Write-Host ""
+    $installedGjc = Resolve-InstalledGjc
+    if (-not $installedGjc) {
+        throw "Installed gjc binary was not found for post-install daemon recovery."
+    }
+    Invoke-PostInstallRecovery -ExePath $installedGjc -ExpectedVersion "source"
     Write-Host "Installed gjc via bun (development/source mode)" -ForegroundColor Green
     Configure-BashShell
     Write-Host "Run 'gjc' to get started!"
@@ -732,7 +944,7 @@ function Install-Binary {
     $lockLine = "$PID $([guid]::NewGuid().ToString('N'))"
     $lockStream = Enter-InstallLock -LockFile $lockFile -LockLine $lockLine
     $OutPath = Join-Path $InstallDir "gjc.exe"
-    $DownloadTmp = Join-Path $InstallDir (".gjc.download." + [System.Guid]::NewGuid().ToString("N"))
+    $DownloadTmp = Join-Path $InstallDir (".gjc.download." + [System.Guid]::NewGuid().ToString("N") + ".exe")
     $BackupPath = Join-Path $InstallDir (".gjc.bak." + [System.Guid]::NewGuid().ToString("N"))
     $RejectedPath = Join-Path $InstallDir (".gjc.rejected." + [System.Guid]::NewGuid().ToString("N"))
     try {
@@ -761,7 +973,14 @@ function Install-Binary {
 
         Assert-Checksum -Tag $Latest -AssetName $BinaryName -DownloadedPath $DownloadTmp
 
-        Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion
+        # Retire old-generation notification daemons before publishing the new
+        # binary so interruption after publication cannot leave a stale daemon
+        # attached to a resumed opted-out session. Retirement only: the verified
+        # installed binary runs full recovery only after verification succeeds.
+        Invoke-PrePublishRetirementWithRecovery -ExePath $DownloadTmp -InstalledPath $OutPath -ExpectedVersion $ExpectedVersion
+
+        Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion -RecoverRestoredRuntime { param($RestoredPath) Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious }
+        Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion
 
         Write-Host ""
         Write-Host "Installed gjc $ExpectedVersion to $OutPath" -ForegroundColor Green

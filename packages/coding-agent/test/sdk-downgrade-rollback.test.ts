@@ -342,7 +342,7 @@ test("v1 SDK state transforms to a rollback directory and is executable by the p
 				{
 					path: path.join("sdk", "sessions", "index.jsonl"),
 					field: "version",
-					reason: "session index format 4 is not readable by the rollback target",
+					reason: "session index omitted because the rollback target requires a fresh index",
 				},
 			],
 			copied: expect.any(Array),

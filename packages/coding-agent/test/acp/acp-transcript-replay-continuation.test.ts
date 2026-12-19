@@ -7,6 +7,7 @@ import type { TempDir } from "@gajae-code/utils";
 import { waitForCondition } from "../../../utils/test/helpers/wait-for";
 import packageJson from "../../package.json" with { type: "json" };
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
+import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
 import {
 	type ExactSessionAuthorityFixture,
 	type ExactSessionAuthorityOptions,
@@ -275,6 +276,7 @@ describe("ACP transcript replay continuation recovery", () => {
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			ownerId: "test-owner",

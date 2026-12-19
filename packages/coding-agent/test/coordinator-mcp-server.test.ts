@@ -71,7 +71,7 @@ import {
 	startFixtureBrokerWithLeaseForTest,
 } from "../src/sdk/broker/ensure";
 import type { SessionIndex } from "../src/sdk/broker/session-index";
-import { UnsupportedStateVersionError } from "../src/sdk/broker/state-version";
+import { SESSION_INDEX_EVENT_VERSION, UnsupportedStateVersionError } from "../src/sdk/broker/state-version";
 import { type SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { resolveSdkHostModel, type SdkHostModelRegistryLoader } from "../src/sdk/host/model-pin";
 import { type SessionRouterClient, SessionRouterError } from "../src/sdk/router";
@@ -301,6 +301,7 @@ function testBrokerDiscovery(): BrokerDiscovery {
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
@@ -646,6 +647,7 @@ async function createSdkControlServer(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test",
