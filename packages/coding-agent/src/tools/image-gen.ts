@@ -29,7 +29,7 @@ import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "te
 import { escapeUntrustedContent, wrapUntrustedContent } from "../session/messages";
 import { openPinnedResponse, readResponseBody, validateResponseFraming, withAbortSignal } from "../web/hardened-http";
 import { validatePublicHttpUrl } from "../web/insane/url-guard";
-import { resolveReadPath } from "./path-utils";
+import { resolveReadPath, specialFileKind } from "./path-utils";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000; // 3 minutes
 const MAX_IMAGE_SIZE = 35 * 1024 * 1024;
@@ -982,6 +982,11 @@ async function resolveCredentialsForImageModel(
 async function loadImageFromPath(imagePath: string, cwd: string): Promise<InlineImageData> {
 	const resolved = resolveReadPath(imagePath, cwd);
 	try {
+		const stat = await fs.promises.stat(resolved);
+		const kind = specialFileKind(stat);
+		if (kind) {
+			throw new Error(`Cannot open '${imagePath}': it is a ${kind}, not a regular file or directory.`);
+		}
 		const buffer = await Bun.file(resolved).bytes();
 		if (buffer.length > MAX_IMAGE_SIZE) {
 			throw new Error(`Image file too large: ${imagePath}`);

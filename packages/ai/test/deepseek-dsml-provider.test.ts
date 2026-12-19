@@ -186,6 +186,136 @@ describe("DeepSeek DSML provider streaming", () => {
 		expect(text(result)).toBe(example);
 	});
 
+	// A code span may cross a line break within a paragraph (CommonMark).
+	it("preserves a multi-parameter example inside an inline code span that crosses a line break", async () => {
+		const example =
+			'For example: `\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n`. Keep this sentence.';
+		const result = await response(
+			[{ content: example.slice(0, 20) }, { content: example.slice(20) }],
+			{},
+			offeredTools,
+			"venice",
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe(example);
+	});
+
+	it("treats a marker after a blank line as unquoted even when a backtick was left open", async () => {
+		const result = await response(
+			[
+				{ content: "An unmatched ` backtick.\n\n" },
+				{
+					content:
+						'<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
+				},
+			],
+			{},
+			offeredTools,
+			"venice",
+		);
+		expect(result.stopReason).toBe("error");
+		expect(text(result)).not.toContain("DSML");
+	});
+
+	it("lets a split opening fence interrupt prose with an unmatched backtick", async () => {
+		const prefix = "An unmatched ` backtick.\n  ``";
+		const rest =
+			'`xml\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
+		const result = await response([{ content: prefix }, { content: rest }], {}, offeredTools, "venice");
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe(prefix + rest);
+	});
+
+	const multiParameterPayload =
+		'<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>';
+
+	/** Streams `body` split into two chunks at every index. */
+	async function everyTwoChunkSplit(body: string): Promise<AssistantMessage[]> {
+		const results: AssistantMessage[] = [];
+		for (let at = 1; at < body.length; at++) {
+			results.push(
+				await response([{ content: body.slice(0, at) }, { content: body.slice(at) }], {}, offeredTools, "venice"),
+			);
+		}
+		return results;
+	}
+
+	// An unmatched backtick mid-line, and one ending its line (the only span that crosses a line break).
+	const unmatchedOpeners = [
+		["mid-line", "An unmatched ` backtick.\n"],
+		["ending its line", "An unmatched backtick: `\n"],
+		// A backslash makes the backtick literal (CommonMark 6.1), so it opens no span at all.
+		["escaped at the end of its line", "A literal backtick: \\`\n"],
+	] as const;
+
+	for (const [opener, lead] of unmatchedOpeners) {
+		for (const [label, body] of [
+			["a blockquote", `${lead}> \`\`\`xml\n> ${multiParameterPayload}\n> \`\`\`\nDone.`],
+			["a list item", `${lead}- \`\`\`xml\n  ${multiParameterPayload}\n  \`\`\`\nDone.`],
+		] as const) {
+			it(`preserves a fenced example in ${label} after a backtick ${opener} at every split`, async () => {
+				for (const result of await everyTwoChunkSplit(body)) {
+					expect(result.stopReason).toBe("stop");
+					expect(text(result)).toBe(body);
+				}
+			});
+		}
+
+		for (const [label, between] of [
+			["a heading", "# Tools\n"],
+			["an ordered-list item start", "1. "],
+			["an ordered-list item with a parenthesis", "1) "],
+			["a blank line", "\n"],
+			["the line break", ""],
+		] as const) {
+			if (opener === "ending its line" && label === "the line break") continue;
+			it(`reports a leak after ${label} following a backtick ${opener} at every split`, async () => {
+				for (const result of await everyTwoChunkSplit(lead + between + multiParameterPayload)) {
+					expect(result.stopReason).toBe("error");
+					expect(text(result)).not.toContain("DSML");
+				}
+			});
+		}
+	}
+
+	// An escaped backslash leaves the backtick after it unescaped, so it still opens a span across the line break.
+	it("preserves an example in a span opened after an escaped backslash at every split", async () => {
+		const example = `A literal backslash \\\\\`\n${multiParameterPayload}\n\`. Keep this sentence.`;
+		for (const result of await everyTwoChunkSplit(example)) {
+			expect(result.stopReason).toBe("stop");
+			expect(text(result)).toBe(example);
+		}
+	});
+
+	// Inside a span a backslash is literal (CommonMark 6.1), so it cannot hold the span open past its closer.
+	it("reports a leak after a code span that ends in a backslash at every split", async () => {
+		for (const result of await everyTwoChunkSplit(`Path: \`C:\\\` then ${multiParameterPayload}`)) {
+			expect(result.stopReason).toBe("error");
+			expect(text(result)).not.toContain("DSML");
+		}
+	});
+
+	// The healer does not see Markdown quoting inside a wrapper, so a quote must not exempt a marker there.
+	for (const [label, quote] of [
+		["a code span that crosses a line break", "`\n"],
+		["a code span on the same line", "`"],
+	] as const) {
+		it(`never recovers an _i payload inside an open wrapper behind ${label} at every split`, async () => {
+			for (const result of await everyTwoChunkSplit(`${wrapperStart}${quote}${multiParameterPayload}`)) {
+				expect(result.stopReason).toBe("error");
+				expect(tools(result)).toEqual([]);
+			}
+		});
+	}
+
+	it("still preserves a quoted example after the wrapper closes at every split", async () => {
+		const quoted = `For example: \`\n${multiParameterPayload}\n\`. Keep this sentence.`;
+		for (const result of await everyTwoChunkSplit(`${wrapperStart}${wrapperEnd}${quoted}`)) {
+			expect(result.stopReason).toBe("stop");
+			expect(text(result)).toBe(quoted);
+		}
+	});
+
 	it("preserves a multi-parameter example inside a fenced block", async () => {
 		const example =
 			'Example:\n```\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';

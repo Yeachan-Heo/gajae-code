@@ -388,8 +388,9 @@ export class ArtifactManager {
 	/**
 	 * Reserve an artifact ID without exposing a writable managed pathname.
 	 *
-	 * Streaming callers that only understand bare paths fail closed; use `save`
-	 * for terminally published artifact content.
+	 * A managed store returns only the ID, for callers that publish by ID through
+	 * the store; `SessionManager.allocateArtifactPath` does not hand such an ID to
+	 * path-writing tools. Use `save` for terminally published artifact content.
 	 */
 	async allocatePath(toolType: string): Promise<{ id: string; path?: string }> {
 		await this.#ensureDir();

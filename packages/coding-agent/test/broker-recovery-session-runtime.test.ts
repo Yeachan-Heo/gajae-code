@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { logger } from "@gajae-code/utils";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
 import { Broker } from "../src/sdk/broker/broker";
 import { ensureBroker } from "../src/sdk/broker/ensure";
@@ -264,5 +265,61 @@ test("failed initial registration recovers when broker becomes available (#7879)
 		expect(harness.ensureCalls()).toBeGreaterThanOrEqual(2);
 	} finally {
 		await harness.dispose();
+	}
+});
+
+test("a registration that fails after session shutdown does not warn", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-stopped-registration-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = await fs.mkdtemp(path.join(root, "session-"));
+	const sessionId = `stopped-${path.basename(root)}`;
+	const handlers = new Map<string, (event: unknown, context: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, context: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+	} as unknown as ExtensionAPI;
+	const ensureEntered = Promise.withResolvers<void>();
+	const releaseEnsure = Promise.withResolvers<void>();
+	const ensureSettled = Promise.withResolvers<void>();
+	const warn = vi.spyOn(logger, "warn");
+	try {
+		createSdkSessionRuntimeExtension(api, {
+			agentDir,
+			// The optional startup registration is still waiting on the broker when the session stops,
+			// then fails the way a removed agent directory does during teardown.
+			ensureBrokerImpl: async () => {
+				ensureEntered.resolve();
+				await releaseEnsure.promise;
+				queueMicrotask(ensureSettled.resolve);
+				throw Object.assign(new Error("broker unavailable"), { code: "unavailable" });
+			},
+			setIntervalImpl: (() => ({}) as NodeJS.Timeout) as unknown as typeof setInterval,
+			clearIntervalImpl: (() => undefined) as typeof clearInterval,
+			createTransport: async ({ sessionId: transportSessionId, stateRoot, token }) => ({
+				sessionId: transportSessionId,
+				stateRoot,
+				token,
+				onFrame: () => undefined,
+				sendFrame: () => undefined,
+				start: async () => ({ url: "ws://127.0.0.1:1" }),
+				stop: async () => {},
+			}),
+		});
+		const context = sdkContext(sessionId, cwd);
+		const start = handlers.get("session_start");
+		const stop = handlers.get("session_shutdown");
+		if (!start || !stop) throw new Error("SDK lifecycle handlers were not installed.");
+		await start({}, context);
+		await ensureEntered.promise;
+		await stop({}, context);
+		releaseEnsure.resolve();
+		await ensureSettled.promise;
+		for (let i = 0; i < 20; i++) await Bun.sleep(0);
+		expect(warn.mock.calls.filter(call => call[0] === "sdk broker registration unavailable")).toEqual([]);
+	} finally {
+		warn.mockRestore();
+		releaseEnsure.resolve();
+		await fs.rm(root, { recursive: true, force: true });
 	}
 });

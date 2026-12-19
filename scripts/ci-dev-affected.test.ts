@@ -1905,6 +1905,8 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("test:packages/ai/test/anthropic-truncated-toolcall.test.ts");
 		expect(keys).toContain("test:packages/ai/test/anthropic-stream-envelope.test.ts");
+		// The cache eval pins anthropic.ts by blob and hash, so editing the provider must run it.
+		expect(keys).toContain("test:packages/ai/test/anthropic-cache-eval.integration.test.ts");
 		expect(keys).toContain("root-check");
 		expect(keys).toContain("native-linux-x64");
 	});

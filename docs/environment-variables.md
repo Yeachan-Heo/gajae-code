@@ -63,6 +63,16 @@ One SDK broker serves every repository, and it outlives the process that started
 - A session that the broker starts in a tmux server that is already running gets that server's environment, as any tmux window does.
 - The Telegram, Discord and Slack daemons are started in the same way: with the shell's environment, in a directory below the agent directory. They read your own `.env` files and no project's. The restrictions listed above reach them too.
 
+### Sessions started with `gjc --tmux` and `gjc session create`
+
+A tmux server keeps the environment of the command that started it, and gives it to every later session and window. When `gjc --tmux` or `gjc session create` starts the server, it passes on the launching shell's environment without the values GJC loaded from `.env` files, under the same rule and with the same exception for [restrictions](#the-sdk-broker-and-the-sessions-it-starts) as for the broker. `TMUX_TMPDIR` is also kept, because it selects the server.
+
+- The GJC in the pane reads the `.env` files itself, with the usual precedence. Other programs in that tmux server, such as a shell in a window you open there, do not get the values. Export those that they need.
+- If the project `.env` repeats a `BUN_ENV` or `NODE_ENV` that you export, the GJC in the pane still gets yours when it starts, because it selects which `.env.<mode>` files are read. The tmux server does not keep it. A GJC that runs from source on Windows, such as one installed from npm, cannot tell yours from the project's, and its pane does not get it.
+- With `gjc --tmux --worktree`, the GJC in the pane also reads the project `.env` of the directory you launched it from, as `gjc --worktree` does without tmux. If the worktree has its own `.env`, it supplies only the names that the other one does not set.
+- A value that a program reads when it starts must be exported, and not repeated in the project `.env`. An exported `NODE_EXTRA_CA_CERTS` that the project `.env` also sets counts as the project's, so the GJC in the pane gets it only after it has started, which is too late.
+- GJC does not rewrite the environment of a running tmux server. The following commands apply to upstream tmux (tested on 3.8), not to Windows psmux. If an earlier GJC version left a value there, you can exclude it from new panes in just one session with `tmux set-environment -r -t SESSION NAME`. Replace `SESSION` and `NAME` with the target session and variable name. This masks the server value without changing other sessions. If `NAME` is listed in the session's `update-environment` option, a later attach or session switch can restore it from the client. Use `tmux attach-session -E` or `tmux switch-client -E` to skip that refresh for the entire list on that operation. To remove the server-wide value instead, use `tmux set-environment -g -u NAME` on that server. This does not remove session-specific overrides. These changes affect new panes, not running processes. On psmux 3.4.0, `-E` is unsupported for attach and switch; do not rely on it to preserve a mask.
+
 Keys are used exactly as written. A `PI_`-prefixed key in a `.env` file is not mirrored to its `GJC_` counterpart, or the reverse — where both spellings are accepted it is because the reading code asks for both names.
 
 ---
@@ -133,12 +143,18 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `CLOUDGPU_API_KEY`              | CloudGPU auth                                    | Using the `cloudgpu` provider preset                           | Create at https://cloudgpu.app/api/console                                                          |
 | `CHEAPER_INFERENCE_API_KEY`     | Cheaper Inference auth                           | Using the `cheaper-inference` provider preset                  | Create at https://cheaperinference.com                                                              |
 | `STANDARDCOMPUTE_API_KEY`       | Standard Compute auth                            | Using the `standardcompute` provider preset                    | Create at https://standardcompute.com/dashboard                                                     |
-| `UBERLLM_API_KEY`               | UberLLM auth                                     | Using the `uberllm` provider preset                            | Create at https://uberllm.dev/signup                                                                |
+| `UBERLLM_API_KEY`               | MartLLM auth                                     | Using the `uberllm` provider preset                            | Create at https://martllm.com/signup                                                                |
 | `REQUESTY_API_KEY`              | Requesty auth                                    | Using the `requesty` provider preset                           | Create at https://app.requesty.ai/api-keys                                                          |
 | `WORLDROUTER_API_KEY` | WorldRouter auth | Using the `worldrouter` provider preset | Create at the [WorldRouter dashboard](https://www.worldrouter.ai/dashboard/api-keys) |
 | `LLMTR_API_KEY`                 | LLMTR auth                                       | Using the `llmtr` provider preset                              | Create at https://llmtr.com/dashboard/keys                                                          |
 | `TEAMOROUTER_API_KEY`           | TeamoRouter auth                                 | Using the `teamorouter` provider preset                        | Create at https://teamorouter.com/dashboard?tab=api-keys                                            |
 | `ATLARA_API_KEY`                | Atlara auth                                      | Using the `atlara` provider preset                             | Create at https://cloud.atlara.ai                                                                   |
+| `MORSE_API_KEY`                 | Morse auth                                       | Using the `morse` provider preset                              | Create at https://console.trymorse.ai                                                               |
+| `IMPACT_API_KEY`                | Impact Relay auth                                | Using the `impact-relay` provider preset                       | Create at https://impact-relay.com/api-keys                                                         |
+| `AIRUB_API_KEY`                 | airub auth                                       | Using the `airub` provider preset                              | Create at https://airub.ru/cabinet/keys                                                             |
+| `STRAITLY_API_KEY`              | Straitly auth                                    | Using the `straitly` provider preset                           | Create at https://straitly.ai/app/keys                                                              |
+| `HOPSCOTCH_API_KEY`             | Hopscotch auth                                   | Using the `hopscotch` provider preset                          | Create at https://hopscotchlabs.ai                                                                  |
+| `KUNAVO_API_KEY`                | Kunavo auth                                      | Using the `kunavo` provider preset                             | Create at https://kunavo.com/app/keys                                                               |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -479,6 +495,8 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `JINA_API_KEY`                                      | Jina search provider                                          |
 | `PARALLEL_API_KEY`                                  | Parallel search provider                                      |
 | `KEENABLE_API_KEY`                                  | Keenable search provider (optional; keyless without it)       |
+| `SPECSTREAM_API_KEY`                                | SpecStream search provider                                    |
+| `SOFYA_API_KEY`                                     | Sofya search provider                                         |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 
@@ -702,7 +720,7 @@ These are read as runtime signals; they are usually set by the terminal/OS rathe
 | `GJC_NOTIFY`              | `off` / `0` / `false` disables notification controls and completion notifications for this process. Neither `/notify on` nor explicit environment opt-in can override it. Global config is untouched and child processes inherit it. [SDK lifecycle sessions](./sdk.md#local-notify) still publish their identity header under either opt-out. Use it for non-interactive runs (`gjc -p --no-session`) that must remain silent. |
 | `GJC_TUI_WRITE_LOG`        | If set, logs TUI writes to file                                                       |
 | `GJC_HARDWARE_CURSOR`      | If `1`, enables hardware cursor mode                                                  |
-| `GJC_CLEAR_ON_SHRINK`      | If `1`, clears empty rows when content shrinks                                        |
+| `GJC_CLEAR_ON_SHRINK`      | If `1`, replays contracted frames to clear empty rows. This opt-in may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed; the default keeps the frontier and may leave spacer gaps. |
 | `GJC_DEBUG_REDRAW`         | If `1`, enables redraw debug logging                                                  |
 | `GJC_TUI_DEBUG`            | If `1`, enables deep TUI debug dump path                                              |
 | `GJC_FORCE_IMAGE_PROTOCOL` | Forces terminal image protocol detection (`kitty`, `iterm2`/`iterm`, `sixel`, `none`) |

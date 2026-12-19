@@ -60,7 +60,7 @@ source: "forked from upstream deep-interview skill and rebranded for GJC"
 - Before Round 1 ambiguity scoring, run a one-time Round 0 topology enumeration gate that confirms the top-level component list and locks it into state
 - Gather codebase facts via focused read/search tools or a canonical read-only role agent (`planner`/`architect`) BEFORE asking the user about them
 - For brownfield confirmation questions, cite the repo evidence that triggered the question (file path, symbol, or pattern) instead of asking the user to rediscover it
-- Score ambiguity after every answer -- display the score transparently
+- Score ambiguity after every substantive interview answer -- display the score transparently; questions or objections about the prompt are not answers to score (Step 2b)
 - When the locked topology has multiple active components, score and target each component explicitly so depth-first clarity on one component cannot hide ambiguity in siblings
 - Route ambiguous implementation asks to clarification, deep-interview, or downstream `ralplan` before mutation; do not infer missing target, scope, acceptance criteria, or safety boundary just to start coding.
 - Treat user wording such as `implementation`, "implementation plan", Korean `구현`, or "구현 계획" as describing the eventual target, not permission to implement now.
@@ -70,7 +70,7 @@ source: "forked from upstream deep-interview skill and rebranded for GJC"
 - Offer a standing "This is enough — stop at current ambiguity" option on every interview-round question so the user can end the interview at any round without typing "stop"; an early exit always shows a clear residual-risk warning when ambiguity is still above the threshold
 - Persist interview state for resume across session interruptions
 - A multi-persona lateral-review panel convenes at ambiguity-milestone transitions (and before synthesizing any agent-supplied answer) to expose blind spots from independent perspectives
-- Refine free-text answers into a structured interpretation and confirm nothing is lost before scoring
+- Refine substantive free-text answers into a structured interpretation and confirm nothing is lost before scoring; first classify nonempty Other input under Step 2b
 - After 3 consecutive agent-resolved answers (accepted auto-answers), route the next question to the user (dialectic rhythm guard)
 - Run an independent closure audit and a one-sentence goal restatement, each requiring explicit user confirmation, before crystallizing the spec
 - When `--trace` is active, use the bounded trace evidence summary as pre-question context; never dump raw logs, raw files, or unbounded search output into questions, scoring, specs, or handoffs
@@ -325,7 +325,9 @@ Options should include contextually relevant choices such as **Looks right**, **
 
 While state is in the `interviewing` phase, every `ask` MUST contain exactly one non-empty question with structured `deepInterview` metadata on that question; never add an empty `metadata` or `ignore` question. The entire `deepInterview` object is required, not merely the prose round header or `workflowGate`. After native final-spec persistence transitions to `handoff`, Phase 5 next-workflow/approval asks are ordinary asks without interview round metadata. The Round 0 `ask` call MUST include `deepInterview.round = 0`, `deepInterview.component = "review-topology"`, `deepInterview.dimension = "topology"`, `deepInterview.ambiguity` (the observed 0..1 ambiguity at ask time; `1` before Round 1 scoring), `deepInterview.intent_contract.items` containing the exact displayed locked-intent items, and `deepInterview.intent_contract.confirmation_options` listing only the displayed affirmative labels that lock the proposal (normally **Looks right**). The runtime recorder canonicalizes and locks this contract only when the user selects one of those labels; correction, deferral, free-text, and clarification answers never lock the pre-question proposal. Do not manually copy raw free text into intent evidence, and do not continue if this required recorder write fails. An incomplete Round 0 object (for example missing `deepInterview.ambiguity` or the whole `deepInterview.intent_contract`) is rejected before coercion with a correction naming the omitted fields; retry once with every required field populated from the visible payload context, never by re-sending the incomplete object or inventing contract items — the recorder never locks intent without an affirmative user answer.
 
-3. **Lock topology into state** after the answer. Store a normalized component list and confirmation timestamp:
+For Round 0 and intent-review gates, apply the nonempty Other handling in Step 2b: explain questions or objections, incorporate supplied corrections, and re-present the pending decision. Explain that only selecting a listed confirmation option can confirm the gate; typed assent such as `yes` through Other does not confirm it. Round 0 requires a listed `confirmation_options` selection; intent review requires a listed `approval_options` selection. Do not lock topology, approve a reduction, or advance the gate from free text alone.
+
+3. **Lock topology into state** after a listed confirmation option is selected. Store a normalized component list and confirmation timestamp:
 
 ```json
 {
@@ -435,6 +437,14 @@ When calling `ask`, SHOULD include optional structured metadata so the runtime c
 
 If the `ask` tool returns `clarificationQuestion`, treat it as a non-answer about the displayed choices. Answer the clarification briefly from the current interview context, then call `ask` again with the exact original question, options, and `deepInterview.*` metadata. A clarification bypasses Step 2b′ auto-answer, Step 2b″ free-text refine, Step 2c ambiguity scoring, Step 2d progress reporting, and Step 2e state updates; it must not be recorded as a round answer. This does not violate the one-question-per-round rule because the round remains unresolved until the user submits a real listed option or `Other` answer.
 
+**Nonempty Other input (#8101).** Classify the meaning of free text from the Ask UI's Other/custom-input control before auto-answer, Refine, or scoring; Other is an input channel, not automatically a substantive answer. Honor explicit exit intent as documented in Step 2f first.
+
+- **Question or objection about the prompt/choices:** answer or explain it briefly in visible prose, then rephrase the same pending decision in one `ask` using the explanation and any corrected premise. Do not blindly repeat the unchanged prompt or demand a listed option without explanation. Keep the same round, component, dimension, and ambiguity metadata aligned with that decision, and retain the standing early-exit option where applicable. Do not auto-answer, refine, score, report progress, or advance the interview for this non-answer; any runtime-recorded answered shell remains unscored.
+- **Supplied correction:** apply the actual correction to the proposal or structured interpretation before asking again; do not ask the user to repeat correction text already supplied. If the correction also substantively answers the interview decision, continue through Refine when required and then scoring rather than trapping the user in a re-ask loop. Round 0 and intent-review corrections still require the listed confirmation selection described above.
+- **Substantive interview answer:** accept it as an answer, run Step 2b″ Refine when required, then score and continue normally. Do not require a listed option merely because the answer came through Other.
+
+This semantic handling applies only to nonempty Other input. Preserve the `clarificationQuestion` path above with its exact-original re-ask and no answer recording, and preserve empty/cancelled input handling: do not invent an answer, correction, or confirmation from empty input.
+
 ### Step 2b′: Auto-Answer Opted-Out Questions
 
 After the `ask` tool resolves and before ambiguity scoring, if the user opts out of answering the current question or explicitly asks the agent to decide, load `auto-answer-uncertain.md` as an internal `kind: "skill-fragment"` prompt for a fork-context architect. Pass the opted-out question, prompt-safe transcript summary, locked topology, and current scores/gaps. The architect must return exactly one decisive answer with rationale, confidence, and explicit uncertainty. Validate the response shape before using it; if valid, record it as the tentative answer for scoring, append the round number to `auto_answered_rounds`, and mark the transcript answer as architect-assisted.
@@ -445,13 +455,13 @@ Auto-answer has a clarity cap: unless the architect confidence is `high` and unc
 
 When the user's answer is free-text that carries reasoning, constraints, or scope decisions, do not forward it to scoring as a lossy one-line label. First structure it into a compact interpretation using the canonical sections — **Decision**, **Reasoning**, **Constraints (user-stated)**, **Out of scope (user-stated)**, and **Codebase context (verified)** (omit empty sections). Then confirm with exactly one `ask` that nothing is lost or misrepresented: the `ask` question body MUST render the full structured interpretation — every non-empty canonical section, verbatim — before the confirmation prompt. The user is approving that specific interpretation, so it must be visible inside the question body; never ask "does this capture it?" / "이 해석이 맞아?" without first displaying the interpretation itself. A confirmation `ask` whose body omits the interpretation it is asking about is a hard error: re-issue it with the interpretation shown. Apply `language.instruction` when present.
 
-Offer options such as **Send as-is**, **Add a constraint**, **Mark something out of scope**, **Add context**, and **Rewrite**, plus free-text through the Ask UI's automatic Other/custom-input control. Never add the automatic custom-input label or a pseudo-option that imitates it, such as **Other (type your own)**, **Other (specify)**, **type your own**, **custom input**, **직접 입력**, or **직접 입력으로 추가**; a plain domain value such as **Other** is valid when it is a genuine answer, not a request for free text, and none of these custom-input labels may receive `recommended`. If the user picks anything other than "Send as-is", collect the exact missing text with one follow-up `ask` whose question body asks for the text and whose options are only real non-custom choices such as cancel/keep-current (never infer it from the option label), fold it into the structured interpretation, and re-confirm. Do not advance to scoring while the user is still saying something is missing.
+Offer options such as **Send as-is**, **Add a constraint**, **Mark something out of scope**, **Add context**, and **Rewrite**, plus free-text through the Ask UI's automatic Other/custom-input control. Never add the automatic custom-input label or a pseudo-option that imitates it, such as **Other (type your own)**, **Other (specify)**, **type your own**, **custom input**, **직접 입력**, or **직접 입력으로 추가**; a plain domain value such as **Other** is valid when it is a genuine answer, not a request for free text, and none of these custom-input labels may receive `recommended`. For nonempty Other input, apply Step 2b first: explain questions or objections before rephrasing the same confirmation, and fold supplied corrections into the structured interpretation before re-confirming. If the user selects an adjustment option without supplying the missing text, collect it with one follow-up `ask` whose question body asks for the text and whose options are only real non-custom choices such as cancel/keep-current (never infer it from the option label), fold it into the structured interpretation, and re-confirm. Do not advance to scoring while the user is still saying something is missing.
 
 Skip Refine for short answers with no attached reasoning (e.g. "Yes" / "No" / a single proper noun), for pre-built option picks where the structure is already explicit, for auto-confirmed code/brownfield facts, and for architect auto-answers (already structured by Step 2b′). A refined answer counts as direct user judgment: record the round in `refined_rounds` and reset `auto_answer_streak` to 0. Feed the confirmed structured interpretation — not the raw free text — into Step 2c scoring and established-facts maintenance.
 
 ### Step 2c: Score Ambiguity
 
-After receiving the user's answer, score clarity across all dimensions.
+After receiving a substantive interview answer (and completing Refine when required), score clarity across all dimensions. Do not score a question or objection handled as a non-answer in Step 2b.
 
 If the round used an auto-answer, include the architect answer, rationale, confidence, and uncertainty in the scoring prompt. Apply the Step 2b′ clarity cap mechanically before calculating ambiguity, and treat any low-confidence or insufficient-context auto-answer as an unresolved gap rather than user-confirmed truth.
 
@@ -863,7 +873,7 @@ After the spec is written, mark it `pending approval` and present execution opti
 
 **Question:** "Your spec is ready (ambiguity: {score}%). How would you like to proceed?"
 
-The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-interview", kind: "execution" }`. Keep the recognized ultragoal option label so an explicit selection creates the user-origin pending approval record. Concrete `ask` input:
+The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-interview", kind: "execution" }`. Mark the ultragoal option with `"is_approval_option": true` (and no other option) so an explicit selection creates the user-origin pending approval record. The runtime replaces that option's label with its own fixed approval text naming the spec it executes; other labels may be written in the user's language and every option label must be distinct. Concrete `ask` input:
 
 ```json
 {
@@ -873,7 +883,7 @@ The actual Phase 5 `ask` question MUST include `workflowGate: { stage: "deep-int
     "workflowGate": { "stage": "deep-interview", "kind": "execution" },
     "options": [
       { "label": "Refine with ralplan consensus (Recommended — default for almost all specs)" },
-      { "label": "Execute with ultragoal (only when spec is already implementation-ready and really simple)" },
+      { "label": "Execute with ultragoal (only when spec is already implementation-ready and really simple)", "is_approval_option": true },
       { "label": "Continue research with autoresearch (research continuation, not execution)" },
       { "label": "Refine further" }
     ],
@@ -1095,7 +1105,7 @@ Why bad: 45% ambiguity means nearly half the requirements are unclear. The mathe
 - [ ] Round 0 topology gate completed before scoring; `topology.confirmed_at` persisted
 - [ ] Ambiguity scored and displayed every round, naming the weakest component/dimension target (rotating across active components when N > 1)
 - [ ] Lateral panel convened at milestone transitions (and before synthesizing agent-supplied answers) with parallel read-only personas
-- [ ] Free-text answers passed the Refine gate; dialectic rhythm guard forced a user question after 3 agent-resolved answers; any auto-answer threshold crossing explicitly confirmed
+- [ ] Substantive free-text answers passed the Refine gate when required; nonempty Other questions/objections were explained and the same decision rephrased without scoring, supplied corrections were applied, and Round 0/intent-review gates required listed confirmation selections even for typed assent; dialectic rhythm guard forced a user question after 3 agent-resolved answers; any auto-answer threshold crossing explicitly confirmed
 - [ ] Closure / Acceptance Guard and the one-sentence Restate gate both passed before crystallization
 - [ ] Interview reached ambiguity ≤ threshold OR an explicit early exit with warning
 - [ ] Every interview-round `ask` from round 1 ended with the standing `This is enough — stop at current ambiguity ({score}%)` option; a user early exit persisted `exit_reason: "user_enough"`, `exit_round`, and `exit_ambiguity`, and the spec reports Exit Reason, Ambiguity at Exit, and Residual Risks

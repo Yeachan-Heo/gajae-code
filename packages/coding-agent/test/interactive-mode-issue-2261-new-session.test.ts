@@ -823,7 +823,7 @@ describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 					"Restart from audit is unavailable for this explicit transcript",
 				);
 				expect(selector).toHaveBeenCalledWith(expect.stringContaining("OKAY"), [
-					"Share the audit with the agent",
+					"Share the audit and continue here",
 					"Continue without sharing",
 				]);
 				return;

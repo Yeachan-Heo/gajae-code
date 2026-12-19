@@ -1,0 +1,2 @@
+### Fixed
+- Settings saves retry path resolution when another save makes the file appear absent or gives it a temporary name. A stable symlink to a multiply hard-linked target still resolves to its declared referent; if the target cannot be confirmed in 128 attempts, the save stops with `EAGAIN` instead of using an unchecked path. Transient `EAGAIN` failures also retry hot-reload validation and background Settings saves instead of stranding an unchanged candidate or dirty settings.

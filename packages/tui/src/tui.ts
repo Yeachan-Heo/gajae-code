@@ -1206,6 +1206,7 @@ export class TUI extends Container {
 	#viewportTopRow = 0; // Content row currently mapped to screen row 0
 	#scrollbackResumeViewportTop: number | undefined; // Reflowed history below this frontier is already committed
 	#nativeScrollbackViewportTop = 0;
+	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
 	#manualViewportTop: number | undefined;
@@ -1555,6 +1556,7 @@ export class TUI extends Container {
 
 	setClearOnShrink(enabled: boolean): void {
 		this.#clearOnShrink = enabled;
+		if (!enabled) this.#compactReplayFrontier = false;
 	}
 
 	/** Overlays rely on padded rows, so contraction replays only without them. */
@@ -1705,6 +1707,7 @@ export class TUI extends Container {
 		return this.#viewportAnchorComponent;
 	}
 	#captureManualResumeViewportTop(): void {
+		this.#compactReplayFrontier = false;
 		if (this.#latestRenderedFrontierSpacerLineCount === 0) return;
 		const committedFrontier = this.#scrollbackResumeViewportTop ?? this.#nativeScrollbackViewportTop;
 		this.#manualResumeViewportTop = committedFrontier > 0 ? committedFrontier : undefined;
@@ -1719,6 +1722,7 @@ export class TUI extends Container {
 		this.#viewportAnchorFrame = null;
 		this.#scrollbackResumeViewportTop = undefined;
 		this.#nativeScrollbackViewportTop = 0;
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
@@ -2071,6 +2075,7 @@ export class TUI extends Container {
 	showOverlay(component: Component, options?: OverlayOptions): OverlayHandle {
 		const entry = { component, options, preFocus: this.#focusedComponent, hidden: false, mouseBounds: undefined };
 
+		this.#compactReplayFrontier = false;
 		this.overlayStack.push(entry);
 		// Only focus if overlay is actually visible
 		if (this.#isOverlayVisible(entry)) {
@@ -3105,6 +3110,9 @@ export class TUI extends Container {
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
 		this.#durableLineCount = 0;
+		// Foreground output may establish a new native frontier while suspended.
+		// A compact replay from the previous lifecycle cannot authorize clearing it.
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#durableRenderedLines.length = 0;
 		this.#durableRawLines.length = 0;
@@ -5457,6 +5465,17 @@ export class TUI extends Container {
 			this.#lineEmitWidthCache.clear();
 		}
 		const heightChanged = this.#previousHeight !== 0 && this.#previousHeight !== height;
+		// A compact pinned frame can leave the cursor on the bottom row. On height
+		// growth some hosts pull history back into view and others leave it committed.
+		// Rebuild on that resize event rather than guessing the new native frontier.
+		const ambiguousHeightGrowth =
+			this.#clearOnShrinkReplays() &&
+			this.#compactReplayFrontier &&
+			hasStickySuffix &&
+			frontierPreviousHeight > 0 &&
+			height > frontierPreviousHeight &&
+			prevViewportTop > 0 &&
+			this.#hardwareCursorRow - prevViewportTop === frontierPreviousHeight - 1;
 		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
 		let coalescedWidthAppend = false;
 		const VIEWPORT_NORMALIZE_OVERSCAN = TUI.#viewportNormalizeOverscan;
@@ -5467,7 +5486,7 @@ export class TUI extends Container {
 		let usedWindowNormalize = false;
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
-		let strandedContractionReplay = false;
+		let retainedFrontierContraction = false;
 		if (reusedAnchor !== null && layoutPrefixEligible && !layoutPrefixBlocked) {
 			const reused = this.#reuseCachedLayoutPrefix(
 				width,
@@ -5512,28 +5531,21 @@ export class TUI extends Container {
 				// would otherwise stay on screen as a blank gap above the pinned component.
 				const preserveLiveFrontier =
 					!this.#clearOnShrinkReplays() &&
+					!ambiguousHeightGrowth &&
 					!transcriptIdentityReplaced &&
 					!transcriptRebuildPending &&
 					frontierPreviousWidth === width &&
 					(frontierPreviousHeight === height || this.#viewportRepaintHost());
-				// Padding to the committed frontier keeps scrollback rows from being
-				// repainted, but when the contraction ends the transcript at or above that
-				// frontier the padded viewport holds nothing but spacer rows. Replay the
-				// frame instead of leaving a blank screen above the pinned component. A
-				// pinned suffix that already fills the viewport hides the spacers, so it
-				// keeps the frontier and its scrollback.
-				strandedContractionReplay =
+				// A retained-frontier contraction must stay on the viewport-only path so
+				// default (clearOnShrink off) hosts preserve committed scrollback. Keep the
+				// frontier padding and let the viewport repaint below fill or clear rows.
+				retainedFrontierContraction =
 					preserveLiveFrontier &&
 					!heightChanged &&
 					frontierPreviousHeight === height &&
-					this.overlayStack.length === 0 &&
 					prevViewportTop > 0 &&
-					sourceTranscriptLineCount > 0 &&
-					sourceTranscriptLineCount <= prevViewportTop &&
-					newLines.length < prevViewportTop + height &&
-					newLines.length - sourceTranscriptLineCount < height;
-				const minimumLineCount =
-					preserveLiveFrontier && !strandedContractionReplay ? prevViewportTop + height : height;
+					newLines.length < this.#latestRenderedLines.length - this.#latestRenderedFrontierSpacerLineCount;
+				const minimumLineCount = preserveLiveFrontier ? prevViewportTop + height : height;
 				const padded = this.#padBeforeBottomPinnedComponent(
 					newLines,
 					minimumLineCount,
@@ -5781,7 +5793,12 @@ export class TUI extends Container {
 			targetViewportTopOrAllowPastLiveBottom?: number | boolean,
 			allowPastLiveBottom?: boolean,
 		) => boolean;
-		const fullRender = (clear: boolean, reason = "full render", forceScrollbackClear = false): void => {
+		const fullRender = (
+			clear: boolean,
+			reason = "full render",
+			forceScrollbackClear = false,
+			compactReplay = false,
+		): void => {
 			if (
 				clear &&
 				!forceScrollbackClear &&
@@ -5823,6 +5840,7 @@ export class TUI extends Container {
 					this.#cursorRow = cursorRow;
 					this.#ownedTerminalRows = newLines.length;
 					this.#hardwareCursorRow = toRow;
+					this.#compactReplayFrontier = compactReplay;
 					this.#maxLinesRendered = clear ? newLines.length : Math.max(this.#maxLinesRendered, newLines.length);
 					this.#viewportTopRow = Math.max(0, this.#maxLinesRendered - height);
 					this.#nativeScrollbackViewportTop = clear
@@ -5899,6 +5917,10 @@ export class TUI extends Container {
 		}
 		if (tabWidthRepairPending && !initialRender) {
 			fullRender(true, "tab width changed", true);
+			return;
+		}
+		if (ambiguousHeightGrowth && !initialRender) {
+			fullRender(true, "terminal height changed with bottom cursor", true);
 			return;
 		}
 		// A width change may only use the durable append path when the current raw
@@ -6110,22 +6132,13 @@ export class TUI extends Container {
 			return;
 		}
 
-		// Content shrunk below the previous render and no overlays - re-render to clear empty rows
-		// (overlays need the padding, so only do this when no overlays are active)
-		// Configurable via setClearOnShrink() or GJC_CLEAR_ON_SHRINK=0 env var
-		// Erase native scrollback too: scrolled-off rows cannot be pulled back into the
-		// viewport, and repainting them on screen would duplicate them in history.
+		// Content shrunk below the previous render and no overlays - re-render to clear empty rows.
+		// This is the explicit clearOnShrink opt-in. Erasing native scrollback also removes
+		// pre-TUI/shell history the application cannot reconstruct, so it must never run
+		// without current consent (configured via setClearOnShrink() or GJC_CLEAR_ON_SHRINK).
 		if (this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length) {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "clearOnShrink", true);
-			return;
-		}
-		// Default (clearOnShrink off) still replays when frontier padding would leave the
-		// viewport with no transcript row, e.g. a tall live block collapsing back into
-		// history. Same scrollback erase as above, for the same duplication reason.
-		if (strandedContractionReplay) {
-			logRedraw(`stranded contraction (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "stranded contraction", true);
+			fullRender(true, "clearOnShrink", true, true);
 			return;
 		}
 
@@ -6395,7 +6408,7 @@ export class TUI extends Container {
 					if (displacedRows < visibleRows - offset) continue;
 					const reason = `offscreen insertion displaced committed rows (${firstChanged} < ${prevViewportTop}, offset=${offset}/${visibleRows})`;
 					logRedraw(reason);
-					if (useViewportRepaintPath) viewportRepaint(reason);
+					if (useViewportRepaintPath || retainedFrontierContraction) viewportRepaint(reason);
 					else fullRender(true, reason);
 					return;
 				}
@@ -6434,7 +6447,7 @@ export class TUI extends Container {
 
 		if (firstChanged < prevViewportTop && !durableAppend) {
 			logRedraw(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
-			if (useViewportRepaintPath) {
+			if (useViewportRepaintPath || retainedFrontierContraction) {
 				viewportRepaint(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
 			} else {
 				fullRender(true, "firstChanged < viewportTop");

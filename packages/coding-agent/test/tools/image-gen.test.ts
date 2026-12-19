@@ -1462,3 +1462,31 @@ describe("imageGenTool modelRoles.image resolution", () => {
 		);
 	});
 });
+
+describe("generate_image input paths", () => {
+	it.skipIf(process.platform === "win32")("refuses a FIFO input path instead of blocking", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "image-gen-special-"));
+		const fifo = path.join(dir, "input.png");
+		try {
+			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+			const work = imageGenTool
+				.execute("call-fifo", { subject: "a cat", input: [{ path: fifo }] }, undefined, makeOpenRouterCtx())
+				.then(
+					() => "OK" as const,
+					(error: unknown) => error,
+				);
+			const outcome = await Promise.race([work, Bun.sleep(1_500).then(() => "HUNG" as const)]);
+			if (outcome === "HUNG") {
+				// Release the blocked reader so the test process can exit.
+				try {
+					nodeFs.closeSync(nodeFs.openSync(fifo, nodeFs.constants.O_WRONLY | nodeFs.constants.O_NONBLOCK));
+				} catch {}
+				await work;
+			}
+			expect(outcome).toBeInstanceOf(Error);
+			expect((outcome as Error).message).toContain("it is a FIFO, not a regular file or directory.");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+});
