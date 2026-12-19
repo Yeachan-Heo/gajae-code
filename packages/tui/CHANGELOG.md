@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-19
+
+### Fixed
+
+- Bound the @ fuzzy walk with a 1500ms timeout to prevent hangs on large repositories (port omp 616669a3c3)
+- Drop Kitty image protocol inside Paseo terminals since their xterm.js renderer doesn't support it (port omp 642aa8a0cc)
+
+- With `clearOnShrink` explicitly enabled, a contracting pinned frame compacts the live viewport instead of leaving frontier spacer rows. This opt-in replay may erase native terminal scrollback, including pre-TUI/shell history that the application cannot reconstruct; the default keeps the committed frontier and may leave cosmetic gaps.
+- Height growth immediately after an opt-in compact replay rebuilds instead of guessing host scrollback pullback. Compact-replay eligibility is cleared on opt-out, manual viewport ownership, transcript replacement, and terminal handoff so a later resize cannot erase intervening shell output.
+
 ## [0.23.0] - 2026-12-15
 
 ### Added
