@@ -1001,6 +1001,45 @@ describe("--confine session selection", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("lists the recorded cwd, not a fragment, when an escaped cwd crosses the list prefix", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-long-cwd-"));
+		const writeHeader = async (name: string, id: string, cwd: string) => {
+			const header = {
+				type: "session",
+				version: CONFINED_SESSION_VERSION,
+				id,
+				timestamp: "2025-01-01T00:00:00Z",
+				cwd,
+				filesystemScope: "cwd",
+			};
+			const message = {
+				type: "message",
+				id: "1",
+				parentId: null,
+				timestamp: "2025-01-01T00:00:01Z",
+				message: { role: "user", content: "hello", timestamp: 1 },
+			};
+			await fs.writeFile(path.join(dir, name), `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
+			return JSON.stringify(header);
+		};
+		try {
+			// Each backslash is two bytes escaped, so the cwd's closing quote lies past the prefix.
+			const cwd = `/work/${"\\".repeat(SESSION_LIST_PREFIX_BYTES / 2)}/root`;
+			const line = await writeHeader("long.jsonl", "long-cwd", cwd);
+			expect(line.indexOf('"cwd"')).toBeLessThan(SESSION_LIST_PREFIX_BYTES);
+			expect(line.indexOf('"filesystemScope"')).toBeGreaterThan(SESSION_LIST_PREFIX_BYTES);
+			// Past the header bound the cwd stays unknown rather than a fragment.
+			const hugeCwd = `/work/${"d".repeat(70 * 1024)}`;
+			await writeHeader("huge.jsonl", "huge-cwd", hugeCwd);
+
+			const listed = await SessionManager.listForResumePickerReadOnly(cwd, dir);
+			const byId = new Map(listed.map(session => [session.id, session]));
+			expect(byId.get("long-cwd")).toMatchObject({ cwd, filesystemScope: "cwd" });
+			expect(byId.get("huge-cwd")).toMatchObject({ cwd: "", filesystemScope: "cwd" });
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
 });
 describe("--confine scope adoption guard", () => {
 	it("closes a replacement unconfined transcript without unlinking it", async () => {
