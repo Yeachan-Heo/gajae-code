@@ -11,9 +11,11 @@
 import * as nodeCrypto from "node:crypto";
 import type { BigIntStats, Dirent } from "node:fs";
 import * as fsSync from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { flushDirectoryEntryPath } from "@gajae-code/natives";
+import { flushDirectoryEntryPath, renameNoReplacePathAsync } from "@gajae-code/natives";
+import { isFsError } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 
 export interface AgentTransactionMarker {
@@ -51,7 +53,7 @@ export const AgentTransactionTestHooks: {
 	flushWindowsDirectory?: (directory: string) => void | Promise<void>;
 } = {};
 
-async function flushAgentTransactionDirectory(directory: string): Promise<void> {
+export async function flushAgentTransactionDirectory(directory: string, handle?: FileHandle): Promise<void> {
 	if (process.platform === "win32") {
 		const hook = AgentTransactionTestHooks.flushWindowsDirectory;
 		if (hook) {
@@ -64,18 +66,23 @@ async function flushAgentTransactionDirectory(directory: string): Promise<void> 
 		}
 		return;
 	}
-	const handle = await fs.open(directory, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW);
+	const directoryHandle =
+		handle ?? (await fs.open(directory, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW));
 	try {
-		await handle.sync();
+		await directoryHandle.sync();
 	} finally {
-		await handle.close();
+		if (!handle) await directoryHandle.close();
 	}
 }
+
+// Volumes without hard links fail `link`. Windows maps FAT ERROR_INVALID_FUNCTION to EISDIR.
+const HARD_LINK_UNAVAILABLE = new Set(["EACCES", "EISDIR", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"]);
 
 const MARKER_PREFIX = ".gjc-migrate-agent-transaction-";
 const LEGACY_PREDECESSOR_PATTERN = /^\.gjc-exact-replace-destination-([0-9a-f]+)-([0-9a-f]+)$/;
 const UINT64_MASK = (1n << 64n) - 1n;
-const STAGED_NAME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const AGENT_STAGED_PREFIX = ".gjc-migrate-agent-stage-";
+const STAGED_NAME_PATTERN = /^\.gjc-migrate-agent-stage-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const AGENT_TRANSACTION_LOCK_OPTIONS = { staleMs: 60_000, retries: 600, retryDelayMs: 50 } as const;
 
 function isEnoent(error: unknown): boolean {
@@ -112,9 +119,50 @@ async function assertSafeAgentTransactionDirectory(destination: string): Promise
 	}
 }
 
-function stagedNameMatchesDestination(destination: string, stagedName: string): boolean {
-	const prefix = `${destination}.tmp-`;
-	return stagedName.startsWith(prefix) && STAGED_NAME_UUID.test(stagedName.slice(prefix.length));
+function isAgentStagedName(stagedName: string): boolean {
+	return STAGED_NAME_PATTERN.test(stagedName);
+}
+
+export function agentStagedFilePath(destination: string): string {
+	return path.join(path.dirname(destination), `${AGENT_STAGED_PREFIX}${nodeCrypto.randomUUID()}`);
+}
+
+async function stagedRegularFile(filePath: string): Promise<boolean> {
+	try {
+		const stat = await fs.lstat(filePath);
+		return stat.isFile() && !stat.isSymbolicLink();
+	} catch {
+		return false;
+	}
+}
+
+function destinationExistsError(destinationPath: string): NodeJS.ErrnoException {
+	const error = new Error(`staged destination already exists: ${destinationPath}`) as NodeJS.ErrnoException;
+	error.code = "EEXIST";
+	return error;
+}
+
+/**
+ * Publish a completed private staged file without replacing an existing destination.
+ * Uses a hard link when supported and falls back to a no-replace rename on volumes
+ * that cannot hard-link.
+ */
+export async function publishStagedFileNoReplace(sourcePath: string, destinationPath: string): Promise<void> {
+	try {
+		await fs.link(sourcePath, destinationPath);
+		return;
+	} catch (error) {
+		if (isFsError(error) && (error.code === "EEXIST" || error.code === "ELOOP")) throw error;
+		if (!isFsError(error) || !HARD_LINK_UNAVAILABLE.has(error.code) || !(await stagedRegularFile(sourcePath))) {
+			throw error;
+		}
+		const published = await renameNoReplacePathAsync(sourcePath, destinationPath);
+		if (published.ok) return;
+		if (published.code === "destination_exists" || published.reason === "destination_exists") {
+			throw destinationExistsError(destinationPath);
+		}
+		throw new Error(`staged file publication failed without a hard link (${published.code ?? published.reason})`);
+	}
 }
 
 function destinationKey(destination: string): string {
@@ -213,9 +261,9 @@ export async function readAgentTransactionMarker(markerPath: string): Promise<Ag
 	}
 	const destination = requireComponentField(record, "destination");
 	const stagedName = requireComponentField(record, "stagedName");
-	if (!stagedNameMatchesDestination(destination, stagedName)) {
+	if (!isAgentStagedName(stagedName)) {
 		throw new MalformedAgentTransactionMarkerError(
-			"retained agent transaction marker has a stagedName outside the destination temporary namespace",
+			"retained agent transaction marker has a stagedName outside the agent staging namespace",
 		);
 	}
 	return {
@@ -250,7 +298,7 @@ export async function writeAgentTransactionMarker(
 			await handle.close();
 		}
 		// Publish the complete marker atomically with no-replace semantics.
-		await fs.link(tempPath, markerPath);
+		await publishStagedFileNoReplace(tempPath, markerPath);
 	} catch (error) {
 		await fs.rm(tempPath, { force: true }).catch(() => {});
 		throw error;
@@ -568,6 +616,7 @@ export async function restoreRetainedAgentPredecessor(
 		await removeVerifiedRetainedFile(recovery.predecessorPath, predecessor.dev, predecessor.ino, predecessor.sha256);
 		if (marker && recovery.markerPath) {
 			await cleanupMarkerResidue(destination, marker);
+			await flushAgentTransactionDirectory(path.dirname(destination));
 			await removeAgentTransactionMarker(recovery.markerPath);
 		}
 		await flushAgentTransactionDirectory(path.dirname(destination));
@@ -575,13 +624,14 @@ export async function restoreRetainedAgentPredecessor(
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
-	await fs.link(recovery.predecessorPath, destination);
+	await publishStagedFileNoReplace(recovery.predecessorPath, destination);
 	// Make the restored directory entry durable before deleting the retained copy or
 	// marker; a failed barrier must retain recovery state for the next retry.
 	await flushAgentTransactionDirectory(path.dirname(destination));
 	await fs.rm(recovery.predecessorPath, { force: true });
 	if (marker && recovery.markerPath) {
 		await cleanupMarkerResidue(destination, marker);
+		await flushAgentTransactionDirectory(path.dirname(destination));
 		await removeAgentTransactionMarker(recovery.markerPath);
 	}
 	await flushAgentTransactionDirectory(path.dirname(destination));
@@ -625,14 +675,13 @@ export async function cleanupRetainedAgentTransaction(destination: string): Prom
 		throw new Error("retained agent transaction marker belongs to a different destination");
 	}
 	const current = await readRegularFileWithIdentity(destination, "agent destination");
-	if (current.sha256 === marker.sourceSha256) {
+	if (current.sha256 === marker.sourceSha256 || current.sha256 === marker.destinationSha256) {
 		await cleanupMarkerResidue(destination, marker);
+		// Flush the residue cleanup before retiring the recovery marker; a crash that
+		// persisted the marker removal must not resurrect unreconciled residue.
+		await flushAgentTransactionDirectory(path.dirname(destination));
 		await removeAgentTransactionMarker(markerPath);
-		return true;
-	}
-	if (current.sha256 === marker.destinationSha256) {
-		await cleanupMarkerResidue(destination, marker);
-		await removeAgentTransactionMarker(markerPath);
+		await flushAgentTransactionDirectory(path.dirname(destination));
 		return true;
 	}
 	throw new Error(

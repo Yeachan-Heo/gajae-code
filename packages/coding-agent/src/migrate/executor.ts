@@ -15,7 +15,10 @@ import { getTrustedHomeDir } from "@gajae-code/utils";
 import { upsertMCPServer } from "../runtime-mcp/config-writer";
 import {
 	type AgentTransactionMarker,
+	agentStagedFilePath,
 	cleanupRetainedAgentTransaction,
+	flushAgentTransactionDirectory,
+	publishStagedFileNoReplace,
 	removeAgentTransactionMarker,
 	restoreRetainedAgentPredecessor,
 	withAgentTransactionLock,
@@ -60,7 +63,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 	// Acquire the durability handle before publication, so access failures leave the original intact.
 	const directory =
 		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
-	const tempFile = `${destination}.tmp-${crypto.randomUUID()}`;
+	const tempFile = agentStagedFilePath(destination);
 	let preserveTemp = false;
 	try {
 		const handle = await fs.open(
@@ -103,6 +106,9 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 			try {
 				markerPath = await writeAgentTransactionMarker(destination, marker);
 				markerWritten = true;
+				// Make the recovery marker durable before the replacement can strand a
+				// retained predecessor without a marker after a Windows interruption.
+				await flushAgentTransactionDirectory(path.dirname(destination), directory);
 				// Identity-checked atomic exchange: an edit after the snapshot above makes
 				// the native exchange reject instead of overwriting the newer document.
 				const replaced = exactReplacePath(tempFile, destination, sourceIdentity, destinationIdentity);
@@ -126,30 +132,33 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 					}
 					throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
 				}
+				// Make the destination publication durable before cleanup retires the
+				// retained predecessor and transaction recovery state.
+				keepMarker = true;
+				await flushAgentTransactionDirectory(path.dirname(destination), directory);
 				// Reconcile the scrubbed predecessor quarantine and other native residue
 				// before retiring the marker. A cleanup failure keeps the marker so a retry
 				// can finish reconciliation instead of orphaning the residue.
-				keepMarker = true;
 				await cleanupRetainedAgentTransaction(destination);
 				keepMarker = false;
 			} finally {
 				if (markerWritten && !keepMarker && markerPath) await removeAgentTransactionMarker(markerPath);
 			}
-		} else {
-			const current = await fs.lstat(destination);
-			if (
-				!current.isFile() ||
-				current.isSymbolicLink() ||
-				current.ino !== original.ino ||
-				current.dev !== original.dev ||
-				current.mtimeMs !== original.mtimeMs ||
-				current.ctimeMs !== original.ctimeMs
-			) {
-				throw new Error("agent destination changed during repair");
-			}
-			await fs.rename(tempFile, destination);
+			return;
 		}
-		await directory?.sync();
+		const current = await fs.lstat(destination);
+		if (
+			!current.isFile() ||
+			current.isSymbolicLink() ||
+			current.ino !== original.ino ||
+			current.dev !== original.dev ||
+			current.mtimeMs !== original.mtimeMs ||
+			current.ctimeMs !== original.ctimeMs
+		) {
+			throw new Error("agent destination changed during repair");
+		}
+		await fs.rename(tempFile, destination);
+		await flushAgentTransactionDirectory(path.dirname(destination), directory);
 	} finally {
 		try {
 			if (!preserveTemp) await fs.rm(tempFile, { force: true });
@@ -164,7 +173,7 @@ async function atomicCreateFileNoFollow(destination: string, content: string): P
 	// Acquire the durability handle before publication, so access failures leave no destination behind.
 	const directory =
 		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
-	const tempFile = `${destination}.tmp-${crypto.randomUUID()}`;
+	const tempFile = agentStagedFilePath(destination);
 	try {
 		const handle = await fs.open(
 			tempFile,
@@ -177,9 +186,9 @@ async function atomicCreateFileNoFollow(destination: string, content: string): P
 		} finally {
 			await handle.close();
 		}
-		await fs.link(tempFile, destination);
+		await publishStagedFileNoReplace(tempFile, destination);
 		await fs.rm(tempFile, { force: true });
-		await directory?.sync();
+		await flushAgentTransactionDirectory(path.dirname(destination), directory);
 	} finally {
 		try {
 			await fs.rm(tempFile, { force: true });

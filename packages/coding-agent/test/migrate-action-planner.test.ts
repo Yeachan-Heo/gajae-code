@@ -99,6 +99,35 @@ async function writeDestAgent(name: string, frontmatter: string): Promise<void> 
 	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), `---\n${frontmatter}\n---\nbody`, "utf-8");
 }
 
+/**
+ * Switch the mocked process.platform to win32 after the staged file's metadata
+ * copy completes, so repair durability uses the native Windows barrier hook
+ * without routing xattr copy through Windows DLL loading on Linux.
+ */
+async function withWindowsDurabilityAfterStageSync<T>(fn: () => Promise<T>): Promise<T> {
+	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+	let platform = process.platform;
+	const open = fs.open;
+	const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		const handle = await open(...args);
+		if (platform !== "win32" && String(args[0]).includes(".gjc-migrate-agent-stage-")) {
+			const sync = handle.sync.bind(handle);
+			handle.sync = async () => {
+				await sync();
+				platform = "win32";
+			};
+		}
+		return handle;
+	});
+	Object.defineProperty(process, "platform", { get: () => platform, configurable: true });
+	try {
+		return await fn();
+	} finally {
+		injected.mockRestore();
+		if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+	}
+}
+
 const linuxXattr =
 	process.platform === "linux"
 		? (dlopen("libc.so.6", {
@@ -169,7 +198,7 @@ async function writeRetainedTransactionMarker(
 		sourceDev: "111",
 		sourceIno: "222",
 		sourceSha256: testSha256(newContent),
-		stagedName: `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`,
+		stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
 	});
 }
 
@@ -998,7 +1027,7 @@ describe("legacy agent repair regressions", () => {
 		const open = fs.open;
 		const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
 			const handle = await open(...args);
-			if (String(args[0]).includes("claude-code-executor.md.tmp-")) {
+			if (String(args[0]).includes(".gjc-migrate-agent-stage-")) {
 				const write = handle.writeFile.bind(handle);
 				handle.writeFile = async () => {
 					await write("partial");
@@ -1041,6 +1070,79 @@ describe("legacy agent repair regressions", () => {
 			reason: "destination appeared after planning; refusing to overwrite it",
 		});
 		expect(await fs.readFile(destination, "utf-8")).toBe("Created after planning.");
+	});
+
+	test("agent create publishes without hard links and still refuses an existing destination", async () => {
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("custom-agent")] })],
+			destinations: dest,
+			force: false,
+		});
+		const link = spyOn(fs, "link").mockImplementation(async () => {
+			throw Object.assign(new Error("hard links unavailable"), { code: "ENOTSUP" });
+		});
+		try {
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("imported");
+			const destination = path.join(dest.agentsDir, "custom-agent.md");
+			expect(await fs.readFile(destination, "utf-8")).toContain("name: custom-agent");
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+
+			await fs.rm(dest.agentsDir, { recursive: true, force: true });
+			const collisionPlan = await planMigration({
+				results: [result({ agentCandidates: [agent("custom-agent")] })],
+				destinations: dest,
+				force: false,
+			});
+			await fs.mkdir(dest.agentsDir, { recursive: true });
+			await fs.writeFile(destination, "Created after planning.", "utf-8");
+			const [collision] = await executeActions(collisionPlan.actions, { project: true });
+			expect(collision).toMatchObject({
+				operation: "skip",
+				status: "skipped_exists",
+				reason: "destination appeared after planning; refusing to overwrite it",
+			});
+			expect(await fs.readFile(destination, "utf-8")).toBe("Created after planning.");
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+		} finally {
+			link.mockRestore();
+		}
+	});
+
+	test("protected-agent repair publishes its transaction marker without hard links", async () => {
+		const content = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", content);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", content)] })],
+			destinations: dest,
+			force: false,
+		});
+		const link = spyOn(fs, "link").mockImplementation(async () => {
+			throw Object.assign(new Error("hard links unavailable"), { code: "ENOTSUP" });
+		});
+		try {
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		} finally {
+			link.mockRestore();
+		}
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const persisted = await fs.readFile(destination, "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("User customized protected prompt");
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+	});
+
+	test("long agent names stage under a short sibling basename", async () => {
+		const longName = "a".repeat(212);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent(longName)] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(path.basename(planned.actions[0].destination ?? "")).toBe(`${longName}.md`);
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("imported");
+		const destination = path.join(dest.agentsDir, `${longName}.md`);
+		expect(await fs.readFile(destination, "utf-8")).toContain(`name: ${longName}`);
+		expect(await fs.readdir(dest.agentsDir)).toEqual([`${longName}.md`]);
 	});
 
 	test("legacy repair accepts tab-indented frontmatter metadata", async () => {
@@ -1233,7 +1335,7 @@ describe("legacy agent repair regressions", () => {
 					const sync = handle.sync.bind(handle);
 					handle.sync = async () => {
 						syncs++;
-						if (syncs <= 2) throw new Error("directory sync failure");
+						if (syncs === 4 || syncs === 5) throw new Error("directory sync failure");
 						await sync();
 					};
 				}
@@ -1250,7 +1352,7 @@ describe("legacy agent repair regressions", () => {
 				expect((await executeActions((await planMigration(input)).actions, { project: true }))[0].status).toBe(
 					"skipped_exists",
 				);
-				expect(syncs).toBe(3);
+				expect(syncs).toBe(6);
 			} finally {
 				injected.mockRestore();
 			}
@@ -1501,6 +1603,31 @@ describe("legacy agent repair regressions", () => {
 		expect(entries.some(name => name.startsWith(".gjc-migrate-agent-transaction-"))).toBe(false);
 	});
 
+	test("retained predecessor restore publishes without hard links", async () => {
+		const oldContent = "---\nname: custom-agent\ndescription: mine\n---\nMy customized prompt";
+		await writeDestAgentContent("custom-agent", oldContent);
+		const destination = path.join(dest.agentsDir, "custom-agent.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		const candidate = agent("custom-agent", "---\nname: custom-agent\ndescription: source\n---\nSource prompt");
+		await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, candidate.content);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(moved.predecessorPath);
+		const link = spyOn(fs, "link").mockImplementation(async () => {
+			throw Object.assign(new Error("hard links unavailable"), { code: "ENOTSUP" });
+		});
+		try {
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+		} finally {
+			link.mockRestore();
+		}
+		expect(await fs.readFile(destination, "utf-8")).toBe(oldContent);
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+	});
+
 	test("retained transaction predecessor restores customized agent instead of creating source candidate", async () => {
 		const oldContent = "---\nname: custom-agent\ndescription: mine\n---\nMy customized prompt";
 		await writeDestAgentContent("custom-agent", oldContent);
@@ -1583,7 +1710,7 @@ describe("legacy agent repair regressions", () => {
 			const victimContent = "---\nname: victim\n---\nVictim prompt";
 			await writeDestAgentContent("claude-code-executor", targetContent);
 			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
-			const victimName = `claude-code-executor.md.tmp-${TEST_STAGED_UUID}`;
+			const victimName = `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`;
 			const victimPath = path.join(dest.agentsDir, victimName);
 			await fs.writeFile(victimPath, victimContent, "utf-8");
 			const [destinationStat, victimStat] = await Promise.all([
@@ -1631,7 +1758,7 @@ describe("legacy agent repair regressions", () => {
 		},
 	);
 
-	test("marker stagedName outside the destination temporary namespace cannot target a sibling agent", async () => {
+	test("marker stagedName outside the agent staging namespace cannot target a sibling agent", async () => {
 		const targetContent = "---\nname: executor\n---\nTarget prompt";
 		const victimContent = "---\nname: victim\n---\nVictim prompt";
 		await writeDestAgentContent("claude-code-executor", targetContent);
@@ -1677,7 +1804,7 @@ describe("legacy agent repair regressions", () => {
 		await writeDestAgentContent("claude-code-executor", oldContent);
 		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
 		const oldStat = await fs.lstat(destination, { bigint: true });
-		const stagedName = `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`;
+		const stagedName = `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`;
 		const stagedPath = path.join(dest.agentsDir, stagedName);
 		await fs.writeFile(stagedPath, newContent, "utf-8");
 		const sourceStat = await fs.lstat(stagedPath, { bigint: true });
@@ -1744,7 +1871,7 @@ describe("legacy agent repair regressions", () => {
 			sourceDev: "111",
 			sourceIno: "222",
 			sourceSha256: testSha256(newContent),
-			stagedName: `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`,
+			stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
 		});
 		const planned = await planMigration({
 			results: [result({ agentCandidates: [agent("executor")] })],
@@ -2059,6 +2186,89 @@ describe("legacy agent repair regressions", () => {
 		}
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"windows repair flushes marker publication and cleanup before retiring recovery state",
+		async () => {
+			const content = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const candidate = agent("executor", content);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [candidate] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+			const markerPath = agentTransactionMarkerPath(destination);
+			const snapshots: Array<{ markerExists: boolean; destination: string; residue: string[] }> = [];
+			const originalHook = AgentTransactionTestHooks.flushWindowsDirectory;
+			AgentTransactionTestHooks.flushWindowsDirectory = directory => {
+				snapshots.push({
+					markerExists: fsSync.existsSync(markerPath),
+					destination: fsSync.readFileSync(destination, "utf-8"),
+					residue: fsSync
+						.readdirSync(directory)
+						.filter(
+							name => name.startsWith(".gjc-exact-replace-") || name.startsWith(".gjc-migrate-agent-stage-"),
+						),
+				});
+			};
+			try {
+				const [executed] = await withWindowsDurabilityAfterStageSync(() =>
+					executeActions(planned.actions, { project: true }),
+				);
+				expect(executed.status).toBe("updated");
+			} finally {
+				AgentTransactionTestHooks.flushWindowsDirectory = originalHook;
+			}
+			expect(snapshots).toHaveLength(4);
+			expect(snapshots[0]).toMatchObject({ markerExists: true, destination: content });
+			expect(snapshots[1].markerExists).toBe(true);
+			expect(snapshots[1].destination).toContain("name: claude-code-executor");
+			expect(snapshots[2]).toMatchObject({ markerExists: true, residue: [] });
+			expect(snapshots[3]).toMatchObject({ markerExists: false, residue: [] });
+			const persisted = await fs.readFile(destination, "utf-8");
+			expect(persisted).toContain("name: claude-code-executor");
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"windows repair keeps its marker when destination publication durability fails",
+		async () => {
+			const content = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const candidate = agent("executor", content);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [candidate] })],
+				destinations: dest,
+				force: false,
+			});
+			const markerPath = agentTransactionMarkerPath(destination);
+			let flushes = 0;
+			const originalHook = AgentTransactionTestHooks.flushWindowsDirectory;
+			AgentTransactionTestHooks.flushWindowsDirectory = () => {
+				flushes++;
+				if (flushes === 2) throw new Error("injected destination barrier failure");
+			};
+			let failed: Awaited<ReturnType<typeof executeActions>>[number];
+			try {
+				[failed] = await withWindowsDurabilityAfterStageSync(() =>
+					executeActions(planned.actions, { project: true }),
+				);
+			} finally {
+				AgentTransactionTestHooks.flushWindowsDirectory = originalHook;
+			}
+			expect(failed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(failed.reason).toContain("injected destination barrier failure");
+			expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+			expect(await fs.readdir(dest.agentsDir)).toEqual(
+				expect.arrayContaining(["claude-code-executor.md", path.basename(markerPath)]),
+			);
+		},
+	);
+
 	test("repair refuses an edit made after the final destination snapshot", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
@@ -2280,7 +2490,7 @@ describe("executeActions — project agent recovery safety", () => {
 				sourceDev: "111",
 				sourceIno: "222",
 				sourceSha256: testSha256(newContent),
-				stagedName: `${path.basename(destination)}.tmp-${TEST_STAGED_UUID}`,
+				stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
 			});
 			const markerPath = agentTransactionMarkerPath(destination);
 
