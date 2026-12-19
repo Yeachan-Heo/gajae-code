@@ -89,13 +89,14 @@ import {
 	resolveBashOutputSinkTailBytes,
 	stripOutputNotice,
 } from "./output-meta";
-import { resolveToCwd } from "./path-utils";
+import { pathKindInsideActiveWorkspace, resolveToCwd, runWithWorkspaceConfine } from "./path-utils";
 import { formatToolWorkingDirectory, replaceTabs } from "./render-utils";
 import { assertCwdInsideWorkspace } from "./restricted-cwd";
 import { steerFoldReasonLine, watchSteerForFold } from "./steer-fold";
 import { checkTmuxSelfInjection } from "./tmux-self-injection-guard";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import { directoryEscapesWorkspace, WorkspaceConfinement } from "./workspace-confine";
 
 export { STEER_FOLD_GRACE_MS, steerFoldReasonLine } from "./steer-fold";
 
@@ -1180,6 +1181,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								options.resolvedEnv,
 							)
 						: await executeBash(options.command, {
+								sandboxRoot: this.session.filesystemRoot,
+								confineNetworkMode: this.session.confineNetworkMode,
 								cwd: options.commandCwd,
 								settings: this.session.settings,
 								sessionKey: `${this.session.getSessionId?.() ?? ""}:async:${jobId}`,
@@ -1584,19 +1587,42 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		const commandCwd = cwd ? resolveToCwd(cwd, this.session.cwd) : this.session.cwd;
-		let cwdStat: fs.Stats;
-		try {
-			cwdStat = await fs.promises.stat(commandCwd);
-		} catch (err) {
-			if (isEnoent(err)) {
+		// Checked before anything touches the directory, so an outside cwd is not even stat'ed.
+		if (this.session.filesystemRoot) {
+			if (await directoryEscapesWorkspace(this.session.filesystemRoot, commandCwd)) {
 				throw new ToolError(
-					`Working directory does not exist: ${commandCwd}. Pass an existing directory as \`cwd\` (relative paths resolve against ${this.session.cwd}); the command was not run.`,
+					`Working directory escapes the confined session root (${this.session.filesystemRoot}): ${commandCwd}. This session can only use its cwd and descendants.`,
 				);
 			}
-			throw err;
 		}
-		if (!cwdStat.isDirectory()) {
-			throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
+		if (this.session.filesystemRoot) {
+			// Looked up through the pinned walk, with one message for every failure, so a
+			// cwd swapped for an outside symlink after the check above reports nothing
+			// about what it now points at.
+			const confinement = WorkspaceConfinement.forRoot(this.session.filesystemRoot);
+			const kind = await runWithWorkspaceConfine(confinement, () => pathKindInsideActiveWorkspace(commandCwd)).catch(
+				() => undefined,
+			);
+			if (kind !== "directory") {
+				throw new ToolError(
+					`Working directory is not an existing directory beneath the confined session root: ${commandCwd}. Pass an existing directory as \`cwd\`; the command was not run.`,
+				);
+			}
+		} else {
+			let cwdStat: fs.Stats;
+			try {
+				cwdStat = await fs.promises.stat(commandCwd);
+			} catch (err) {
+				if (isEnoent(err)) {
+					throw new ToolError(
+						`Working directory does not exist: ${commandCwd}. Pass an existing directory as \`cwd\` (relative paths resolve against ${this.session.cwd}); the command was not run.`,
+					);
+				}
+				throw err;
+			}
+			if (!cwdStat.isDirectory()) {
+				throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
+			}
 		}
 		if (this.session.bashRestrictionProfile === "read-only" || (allowedPrefixes?.length ?? 0) > 0) {
 			await assertCwdInsideWorkspace(this.session.cwd, commandCwd);
@@ -1654,8 +1680,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// agent's own tmux pane — such bytes forge a human `user` turn in the
 		// transcript. This is after command/env/cwd preparation but before any
 		// spawn, so guard discovery matches execution without trusting caller env
-		// for the agent's tmux identity.
-		if (this.session.bashRestrictionProfile !== "read-only") {
+		// for the agent's tmux identity. A confined command cannot reach the host tmux
+		// server (the sandbox denies host Unix sockets), and the guard itself would run
+		// `tmux` on the host with the command's environment, so it is skipped there.
+		if (this.session.bashRestrictionProfile !== "read-only" && !this.session.filesystemRoot) {
 			const shellConfigEnv = this.session.settings.getShellConfig().env;
 			const injection = await checkTmuxSelfInjection(command, {
 				env: process.env,
@@ -1873,6 +1901,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 				try {
 					const result = await executeBash(prepared.command, {
+						sandboxRoot: this.session.filesystemRoot,
+						confineNetworkMode: this.session.confineNetworkMode,
 						cwd: prepared.commandCwd,
 						settings: this.session.settings,
 						sessionKey: `${this.session.getSessionId?.() ?? ""}:monitor:${id}`,
@@ -1980,6 +2010,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			notices: pendingNotices,
 		} = prepared;
 		const masterCapability = directMasterSpawn ? resolvedEnv[MASTER_CAPABILITY_ENV] : undefined;
+		if (directMasterSpawn && this.session.filesystemRoot) {
+			throw new ToolError(
+				"Direct master spawn is unavailable in a confined session because the child process is not sandboxed.",
+			);
+		}
 		if (directMasterSpawn && masterCapability !== undefined && !asyncRequested) {
 			return await this.#executeDirectMasterSpawn(
 				command,
@@ -2185,6 +2220,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			});
 		}
 
+		if (this.session.filesystemRoot && clientBridge?.capabilities.terminal && clientBridge.createTerminal) {
+			throw new ToolError(
+				"Client terminal execution is unavailable in a confined session because the bridge host is not sandboxed.",
+			);
+		}
 		if (clientBridge?.capabilities.terminal && clientBridge.createTerminal && !pty) {
 			const clientAdmission = ownedManager?.reserveCapacity();
 			const clientHeadBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
@@ -2831,6 +2871,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const artifactPublisher = createBashArtifactPublisher(artifactPublication);
 
 		const interactiveUi = directMasterSpawn ? undefined : ptyUi;
+		if (interactiveUi && this.session.filesystemRoot) {
+			// The PTY launcher starts the configured login shell before any wrapper
+			// runs, so its startup files would execute outside the sandbox.
+			throw new ToolError(
+				"Interactive PTY execution is unavailable in a confined session because the PTY shell starts before the sandbox. Run the command without pty.",
+			);
+		}
 		const ptyAdmission = interactiveUi && ownedManager ? ownedManager.reserveCapacity() : undefined;
 		// A PTY command is foldable too: the runner owns the session, so the fold
 		// registers a job that delivers the run's real outcome after the foreground
@@ -3014,6 +3061,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// Completion, error, and a fold all settle this foreground wait.
 					.finally(() => awaitingInput.dispose())
 			: await executeBash(command, {
+					sandboxRoot: this.session.filesystemRoot,
+					confineNetworkMode: this.session.confineNetworkMode,
 					cwd: commandCwd,
 					settings: this.session.settings,
 					sessionKey: this.session.getSessionId?.() ?? undefined,
