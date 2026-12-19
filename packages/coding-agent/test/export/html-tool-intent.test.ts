@@ -13,7 +13,7 @@ function embeddedSessionText(html: string): string {
 	return Buffer.from(match[1], "base64").toString("utf8");
 }
 
-function renderToolCallWith(intentOwnedTools: Set<string>) {
+function renderToolCallWith(intentOwnedTools: Set<string> | null) {
 	const script = TEMPLATE.match(/<script>([\s\S]*?)<\/script>\s*<\/body>/)?.[1];
 	if (!script) throw new Error("inlined <script> block not found in TEMPLATE");
 	const start = script.indexOf("function renderToolCall(call)");
@@ -29,7 +29,7 @@ function renderToolCallWith(intentOwnedTools: Set<string>) {
 		"renderGenericTool",
 		`${source}\nreturn renderToolCall;`,
 	) as (
-		intentOwnedTools: Set<string>,
+		intentOwnedTools: Set<string> | null,
 		findToolResult: () => undefined,
 		escapeHtml: (text: string) => string,
 		escapeHtmlAttribute: (text: string) => string,
@@ -74,6 +74,17 @@ describe("HTML export tool intent projection", () => {
 		});
 		expect(legacy).toContain("Legacy narration");
 		expect(legacy).not.toContain('"_i"');
+	});
+
+	it("keeps intent as an argument when ownership metadata is unavailable", () => {
+		const render = renderToolCallWith(null);
+		const rendered = render({
+			id: "unknown-1",
+			name: "custom",
+			arguments: { intent: "domain intent" },
+		});
+		expect(rendered).not.toContain("tool-intent");
+		expect(rendered).toContain('"intent":"domain intent"');
 	});
 
 	it("embeds tools that own their intent argument for the renderer", async () => {

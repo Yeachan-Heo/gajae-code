@@ -1112,6 +1112,42 @@ describe("agentLoop with AgentMessage", () => {
 		expect(executedParams).toEqual([{ value: "hello" }]);
 	});
 
+	it("derives function-valued tool intent for models without intent-field support", async () => {
+		const executedParams: Record<string, unknown>[] = [];
+		const tool: AgentTool = {
+			name: "derived",
+			label: "Derived",
+			description: "Tool with derived intent",
+			parameters: z.object({ value: z.string() }),
+			intent: () => "Derived intent",
+			async execute(_toolCallId, params) {
+				executedParams.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "done" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "deepseek",
+			id: "deepseek-chat",
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-deepseek", name: "derived", arguments: { value: "hello" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const intents: (string | undefined)[] = [];
+		for await (const event of agentLoop(
+			[createUserMessage("run")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, intentTracing: true },
+			undefined,
+			mock.stream,
+		)) {
+			if (event.type === "tool_execution_start") intents.push(event.intent);
+		}
+		expect(executedParams).toEqual([{ value: "hello" }]);
+		expect(intents).toEqual(["Derived intent"]);
+	});
+
 	it("normalizes intent schemas according to per-tool mode and PI_NO_INTENT", () => {
 		const previousNoIntent = Bun.env.PI_NO_INTENT;
 		try {

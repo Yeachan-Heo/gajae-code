@@ -359,6 +359,18 @@ describe("StablePrefix", () => {
 		expect(target.toContext().systemPrompt).toEqual(["Imported"]);
 	});
 
+	it("imports a snapshot produced under a different intent policy", () => {
+		const source = new StablePrefix();
+		source.build(makeContext({ systemPrompt: ["Imported"], tools: [makeTool("read")] }), { intentTracing: true });
+		const snapshot = source.exportSnapshot();
+		expect(snapshot).not.toBeNull();
+
+		const target = new StablePrefix();
+		target.importSnapshot(snapshot!, BUILD_OPTS);
+		expect(target.fingerprint).toBe(source.fingerprint);
+		expect(target.toContext()).toEqual({ systemPrompt: snapshot!.systemPrompt, tools: snapshot!.tools });
+	});
+
 	it("import rejects tampered fingerprint", () => {
 		const source = new StablePrefix();
 		source.build(makeContext({ systemPrompt: ["Original"], tools: [makeTool("read")] }), BUILD_OPTS);

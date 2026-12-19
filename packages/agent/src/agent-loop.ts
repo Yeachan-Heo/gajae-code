@@ -6310,7 +6310,9 @@ async function executeToolCalls(
 		beforeToolCall,
 		afterToolCall,
 	} = config;
-	const intentTracing = resolveIntentInjection(config);
+	// Model-facing schema injection is model-gated, but execution-time tracing of
+	// explicit `intent` arguments and tool.intent(args) derives metadata for all models.
+	const intentTracing = !!config.intentTracing && !isIntentFieldDisabled();
 	const emittedToolResults: ToolResultMessage[] = [];
 	const toolCallInfos = getToolContext ? toolCalls.map(call => ({ id: call.id, name: call.name })) : undefined;
 	const batchId = getToolContext ? `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}` : "";

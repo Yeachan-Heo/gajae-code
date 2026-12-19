@@ -30,6 +30,8 @@ export interface StablePrefixSnapshot {
 	systemPrompt: string[];
 	tools: Tool[];
 	fingerprint: string;
+	/** Producer's intent-tracing policy used to compute the fingerprint. */
+	intentTracing: boolean;
 }
 
 /** Options threaded through `build()` so the snapshot reflects loop-time settings. */
@@ -79,7 +81,7 @@ export class StablePrefix {
 		// isolated from later mutation.
 		const systemPrompt = cloneJson(snapshot.systemPrompt);
 		const tools = cloneJson(snapshot.tools);
-		const fingerprint = computeFingerprint(systemPrompt, tools, options);
+		const fingerprint = computeFingerprint(systemPrompt, tools, { intentTracing: snapshot.intentTracing });
 		this.#sourceSystemPrompt = null;
 		this.#sourceTools = null;
 		this.#sourceIntentTracing = null;
@@ -88,7 +90,7 @@ export class StablePrefix {
 				`StablePrefix.importSnapshot() fingerprint mismatch: expected ${fingerprint}, received ${snapshot.fingerprint}`,
 			);
 		}
-		this.#snapshot = { systemPrompt, tools, fingerprint };
+		this.#snapshot = { systemPrompt, tools, fingerprint, intentTracing: snapshot.intentTracing };
 		this.#version++;
 	}
 
@@ -545,6 +547,7 @@ function takeSnapshot(context: AgentContext, options: BuildOptions): StablePrefi
 		systemPrompt,
 		tools,
 		fingerprint: computeFingerprint(systemPrompt, tools, options),
+		intentTracing: options.intentTracing,
 	};
 }
 
