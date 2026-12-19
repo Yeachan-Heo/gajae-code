@@ -14102,13 +14102,15 @@ export class SessionManager {
 	 * manager transcript is reported exactly once, whether it arrived as a recorded
 	 * persistence error or as a pre-write ownership loss (which leaves the
 	 * transcript untouched and is therefore not stored as `#persistError`). An
-	 * observer that declines the error by returning false leaves the latch open, so
-	 * an ignored generic failure cannot suppress later ownership-loss guidance.
+	 * absent observer, or one that declines the error by returning false, leaves
+	 * the latch open, so an ignored generic failure cannot suppress later
+	 * ownership-loss guidance.
 	 */
 	#notifyPersistErrorObserver(error: Error): void {
 		if (this.#persistenceLossNotified && this.#persistenceLossNotifiedSessionFile === this.#sessionFile) return;
 		try {
-			if (this.#persistErrorObserver?.(error) !== false) {
+			const observer = this.#persistErrorObserver;
+			if (observer && observer(error) !== false) {
 				this.#persistenceLossNotified = true;
 				this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
 			}

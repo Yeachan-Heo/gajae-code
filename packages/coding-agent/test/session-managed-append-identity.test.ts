@@ -262,6 +262,50 @@ it("warns after same-path recovery of an ignored generic persistence failure", a
 	}
 });
 
+it("keeps ownership-loss guidance after a generic failure before an observer is attached", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	const auth = await AuthStorage.create(path.join(root, "auth.db"));
+	try {
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing transcript");
+		const spy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync")
+			.mockImplementationOnce(() => {
+				throw new Error("uncertain managed append");
+			});
+		expect(() => manager.appendMessage({ role: "user", content: "failed", timestamp: 2 })).toThrow();
+		spy.mockRestore();
+
+		// No observer is attached yet; recovery must not consume the notice latch.
+		await manager.recoverPersistenceFailure();
+		const session = new AgentSession({
+			agent: new Agent(),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: new ModelRegistry(auth, path.join(root, "models.yml")),
+		});
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "session-persistence") notices.push(event.message);
+		});
+		try {
+			await replaceTranscript(file);
+			expect(() => manager.appendMessage({ role: "user", content: "loser", timestamp: 3 })).toThrow(
+				ManagedAppendIdentityMismatchError,
+			);
+			await Bun.sleep(10);
+			expect(notices).toEqual([new ManagedAppendIdentityMismatchError("session.jsonl").operatorMessage]);
+		} finally {
+			await session.dispose();
+		}
+	} finally {
+		auth.close();
+	}
+});
+
 // A peer replaced the transcript: the expected-identity fence refuses the next append.
 async function replaceTranscript(file: string): Promise<void> {
 	await Bun.write(`${file}.successor`, await Bun.file(file).text());
