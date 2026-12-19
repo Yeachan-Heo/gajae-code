@@ -11984,8 +11984,16 @@ export class AgentSession {
 										startRefusal = error;
 									}
 									if (!canContinue()) return;
+									// The refused batch left the queue, whether refused or wholly parked or dropped
+									// by the consumption hook. Whatever is still queued (or deferred behind it)
+									// gets its own continuation, which revalidates the model again.
+									const handOffAfterRefusal = () => {
+										if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages())
+											this.#scheduleQueuedDelivery();
+									};
 									if (startRefusal && !options?.continueQueuedOnly) {
 										this.#terminalizeRefusedContinuation(options?.resourceRunId, startRefusal);
+										handOffAfterRefusal();
 										throw startRefusal;
 									}
 									if (!options?.skipCompactionCheck && !startRefusal) {
@@ -12044,13 +12052,6 @@ export class AgentSession {
 										(options?.continueQueuedOnly === true ||
 											getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning)
 												?.role === "assistant");
-									// The refused batch left the queue, whether refused or wholly parked or dropped
-									// by the consumption hook. Whatever is still queued (or deferred behind it)
-									// gets its own continuation, which revalidates the model again.
-									const handOffAfterRefusal = () => {
-										if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages())
-											this.#scheduleQueuedDelivery();
-									};
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);

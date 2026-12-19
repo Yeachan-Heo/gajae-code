@@ -1831,6 +1831,91 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(session.isStreaming).toBe(false);
 	});
 
+	it("hands off an accepted queued follow-up when an overflow retry's model becomes unavailable", async () => {
+		let onCompact: () => Promise<void> = async () => {};
+		const hook: ExtensionFactory = api => {
+			api.on("session_before_compact", async event => {
+				await onCompact();
+				return {
+					compaction: {
+						summary: "hook summary",
+						firstKeptEntryId: event.preparation.firstKeptEntryId,
+						tokensBefore: event.preparation.tokensBefore,
+						details: {},
+					},
+				};
+			});
+		};
+		const models = [modelId, "backup-model"];
+		const overflowStarted = Promise.withResolvers<void>();
+		const releaseOverflow = Promise.withResolvers<void>();
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA, models }], {
+			extensions: [hook],
+			stream: (model, request) => {
+				if (request !== 2) return undefined;
+				overflowStarted.resolve();
+				const stream = new AssistantMessageEventStream();
+				void releaseOverflow.promise.then(() => {
+					queueMicrotask(() => {
+						const message: AssistantMessage = {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: "",
+							errorStatus: 400,
+							timestamp: Date.now(),
+							transportFailure: { kind: "transport", status: 400, openaiErrorCode: "context_length_exceeded" },
+						};
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "error", reason: "error", error: message });
+					});
+				});
+				return stream;
+			},
+			settings: {
+				"compaction.enabled": true,
+				"compaction.autoContinue": true,
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+				"todo.reminders": false,
+				"retry.enabled": true,
+			},
+		});
+		session.setConfiguredModelChain(
+			"default",
+			models.map(id => `${provider}/${id}`),
+			"test",
+		);
+		await session.prompt("hello");
+		await session.waitForIdle();
+		onCompact = () => reconfigure([{ id: provider, baseUrl: endpointA, models: ["backup-model"] }]);
+
+		const prompting = session.prompt("overflow");
+		void prompting.catch(() => undefined);
+		await withTimeout(overflowStarted.promise, 5_000, "overflow stream start");
+		const submission = await session.submitUserMessage("later", { deliverAs: "followUp", trackSubmission: true });
+		releaseOverflow.resolve();
+
+		await expect(
+			withTimeout(submission.terminal, 5_000, "refused follow-up terminal after overflow"),
+		).resolves.toMatchObject({ submissionId: submission.submissionId, disposition: "removed", reason: "refused" });
+		await session.waitForIdle();
+		expect(requests).toHaveLength(2);
+		expect(session.agent.snapshotQueues()).toEqual({ steering: [], followUp: [] });
+		expect(session.getQueuedMessageEntries()).toEqual([]);
+	});
+
 	it("settles an accepted queued follow-up as refused when its continuation's model is unavailable", async () => {
 		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
 		await session.prompt("hello");
