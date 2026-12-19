@@ -70086,6 +70086,14 @@
       "provider": "openai",
       "reasoning": true,
       "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "persistent"
+        ],
         "maxLevel": "max",
         "minLevel": "low",
         "mode": "effort"
@@ -71080,6 +71088,14 @@
       "provider": "openai-codex",
       "reasoning": true,
       "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "persistent"
+        ],
         "maxLevel": "max",
         "minLevel": "low",
         "mode": "effort"

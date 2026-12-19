@@ -16,7 +16,7 @@ import {
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 	type ProviderSafetyStopAdapterInvocation,
 } from "../adapter-internals/provider-safety-stop";
-import { modelSupportsReasoningControl } from "../model-thinking";
+import { modelSupportsPersistentReasoning, modelSupportsReasoningControl } from "../model-thinking";
 import { calculateCost } from "../models";
 import {
 	type Api,
@@ -1401,12 +1401,27 @@ export function applyResponsesReasoningParams<P extends OpenAI.Responses.Respons
 	messages: ResponseInput,
 	mapEffort?: (effort: string) => string,
 ): void {
+	if (options?.reasoning === "persistent" && !modelSupportsPersistentReasoning(model)) {
+		throw new Error(`Persistent reasoning is not supported by ${model.provider}/${model.id}`);
+	}
 	if (!model.reasoning) return;
 	// Always request encrypted reasoning content so reasoning items can be replayed in
 	// multi-turn conversations when store is false (items aren't persisted server-side, so
 	// we must include the full content). See: https://github.com/can1357/gajae-code/issues/41
 	params.include = ["reasoning.encrypted_content"];
 	if (!modelSupportsReasoningControl(model)) return;
+
+	if (options?.reasoning === "persistent") {
+		type ReasoningParam = NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming["reasoning"]>;
+		const reasoningParams: Record<string, unknown> = {
+			experimental: { persistent: { deadline: "24h" } },
+		};
+		if (options?.reasoningSummary !== null) {
+			reasoningParams.summary = options?.reasoningSummary || "auto";
+		}
+		params.reasoning = reasoningParams as ReasoningParam as P["reasoning"];
+		return;
+	}
 
 	if (options?.reasoning || options?.reasoningSummary !== undefined) {
 		const requested = options?.reasoning || "medium";

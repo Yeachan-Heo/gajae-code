@@ -1033,7 +1033,7 @@ So a model can exist in registry but not be selectable until auth is available.
 - exact model id (provider inferred)
 - fuzzy/substring matching
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
-- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh`)
+- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|persistent`)
 
 `--provider` is legacy; `--model` is preferred.
 
@@ -1195,7 +1195,7 @@ Request shaping:
 Reasoning / thinking:
 
 - `supportsReasoningEffort` — accept OpenAI-style `reasoning_effort`. Default: auto for bundled/audited providers and recognized first-party endpoints; `false` for unknown custom endpoints. Set `true` only from provider documentation or probe evidence, and pair it with explicit `reasoning: true` plus `thinking` metadata.
-- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh`) to provider-specific strings (e.g. DeepSeek maps `xhigh -> "max"`).
+- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. DeepSeek maps `xhigh -> "max"`).
 - `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"qwen"` (top-level `enable_thinking`), or `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`). Default: `"openai"`.
 - `reasoningContentField` — assistant field carrying chain-of-thought: `"reasoning_content"`, `"reasoning"`, or `"reasoning_text"`. Default: auto.
 - `requiresReasoningContentForToolCalls` — assistant tool-call turns must round-trip the reasoning field (DeepSeek-R1, Kimi, OpenRouter when reasoning is on). Default: `false`.
@@ -1255,6 +1255,31 @@ providers:
 ```
 
 Other Anthropic-side compatibility knobs such as `disableAdaptiveThinking` and `supportsEagerToolInputStreaming` remain built-in catalog metadata rather than `models.yml` fields. `disableStrictTools` stays a provider-level setting (below).
+
+### Persistent reasoning (`gpt-6.3-astra`)
+
+`gpt-6.3-astra` on `openai` (`openai-responses`) and `openai-codex` (`openai-codex-responses`) supports the opt-in `persistent` thinking level, selected with `--thinking persistent`, `:persistent`, or the thinking selector. Persistent mode is not a reasoning depth: when the selected model does not advertise it, the request falls back to the model's default thinking level instead of sending it.
+
+For a persistent request, both providers omit `reasoning.effort` and send:
+
+```json
+{
+  "reasoning": {
+    "experimental": {
+      "persistent": { "deadline": "24h" }
+    }
+  },
+  "tools": [{ "type": "clock" }]
+}
+```
+
+The hosted `clock` tool is appended to the existing tool roster (or becomes the only tool when none were supplied). The stream idle/first-event watchdog uses the 24-hour server deadline as its built-in fallback in persistent mode only; explicit model timeouts, caller options, and environment overrides still take precedence, while ordinary requests keep the shared OpenAI-family default.
+
+This shape follows the official Responses API contract:
+
+- [Responses create API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [Reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
+
 
 ### Strict tool schemas (`disableStrictTools`)
 
