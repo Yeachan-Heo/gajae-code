@@ -752,20 +752,68 @@ describe("remote compaction setting", () => {
 		});
 		if (!preparation) throw new Error("Expected compaction preparation");
 
+		const streamEvents = [
+			{ type: "response.created", response: { id: "resp_1" } },
+			{
+				type: "response.output_item.done",
+				item: { type: "compaction", encrypted_content: "new_encrypted" },
+			},
+			{ type: "response.completed", response: { id: "resp_1" } },
+		];
+		const sseBody = streamEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
 		const fetchSpy = vi.fn(
 			(_input, _init, _next) =>
-				new Response(JSON.stringify({ output: [{ type: "compaction", encrypted_content: "new_encrypted" }] }), {
+				new Response(sseBody, {
 					status: 200,
-					headers: { "Content-Type": "application/json" },
+					headers: { "Content-Type": "text/event-stream" },
 				}),
 		);
 		using _hook = hookFetch(fetchSpy);
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
 
-		await compact(preparation, model, "test-api-key");
+		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
+			remoteInstructions: "BASE INSTRUCTIONS",
+		});
 
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
-		expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses/compact");
+		expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://chatgpt.com/backend-api/codex/responses");
+		const init = fetchSpy.mock.calls[0]?.[1];
+		expect(init?.method).toBe("POST");
+		const headers = new Headers(init?.headers);
+		expect(headers.get("accept")).toBe("text/event-stream");
+		expect(headers.get("content-type")).toBe("application/json");
+		expect(headers.get("authorization")).toBe("Bearer test-api-key");
+		expect(headers.get("openai-beta")).toBe("responses=experimental");
+		expect(headers.get("originator")).toBe("codex_cli_rs");
+		const requestBody = JSON.parse(String(init?.body)) as {
+			model: string;
+			instructions?: unknown;
+			stream: boolean;
+			store: boolean;
+			input: Array<Record<string, unknown>>;
+		};
+		expect(requestBody.model).toBe(model.id);
+		expect(requestBody.stream).toBe(true);
+		expect(requestBody.store).toBe(false);
+		expect(requestBody.instructions).toBeUndefined();
+		expect(requestBody.input[0]).toEqual({
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "BASE INSTRUCTIONS" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
+		expect(requestBody.input.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(requestBody.input.filter(item => item.type === "compaction_trigger")).toHaveLength(1);
+		expect(result.preserveData).toEqual({
+			openaiRemoteCompaction: {
+				provider: "openai-codex",
+				replacementHistory: [
+					{ type: "message", role: "user", content: [{ type: "input_text", text: "Turn 1" }] },
+					{ type: "compaction", encrypted_content: "new_encrypted" },
+				],
+				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
+			},
+		});
 	});
 
 	it("preserves codex assistant text signature metadata in remote compaction history", async () => {

@@ -85,6 +85,7 @@ import {
 	retireTaskArtifactOwner,
 	verifyTaskArtifactOwnerPhysicalRetirement,
 } from "../../session/task-artifact-owner-retirement";
+import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
 import { SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
@@ -108,6 +109,7 @@ import {
 } from "../startup-capability";
 import type { Broker, BrokerCleanupEvidence, BrokerCleanupIdentity, BrokerResponse } from "./broker";
 import { endpointIncarnation, matchesIndexedEndpointFile, readEndpointFile } from "./endpoint-authority";
+import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import { decodeLifecycleUtf8, parseLifecycleJson } from "./lifecycle-codec";
 import type {
 	LifecycleCleanupProof,
@@ -6463,6 +6465,7 @@ async function launchInput(
 	operation: "session.create" | "session.fork" | "session.resume",
 	input: Input,
 ): Promise<SessionLaunch | BrokerResponse> {
+	if (!broker.settings.embeddedLaunchEnvVerified) return fail("unavailable", UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 	if (input.body !== undefined)
 		return fail("invalid_input", "Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const requestedCwd = lifecycleCwd(input);
@@ -7845,9 +7848,15 @@ async function executeLifecycleResponse(
 			const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
 				const cmd = command(broker, launch.ephemeral === true);
 				validateLifecycleExecutable(cmd.file);
-				return spawn(cmd.file, cmd.args, {
+				// hiddenConsole suppresses the console windows on Windows: the host owns
+				// a real hidden console (CREATE_NEW_CONSOLE + SW_HIDE) that its shell
+				// children and their console descendants inherit, whereas a detached host
+				// has none and allocates a visible one. The native Windows spawn runs
+				// outside Bun's kill-on-close job, so the host still survives a broker
+				// crash or restart.
+				return spawnDetachedChild(cmd.file, cmd.args, {
 					cwd: launch.cwd,
-					detached: true,
+					hiddenConsole: true,
 					// The detached drainer owns the read side, so the host's stderr remains
 					// usable after this broker exits while the artifact stays bounded.
 					stdio: ["ignore", "ignore", childStderrSink?.drainer.stdin ?? "ignore"],

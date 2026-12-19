@@ -12,7 +12,7 @@
  * only; it is never loaded into sessions without an explicit import action.
  */
 import * as path from "node:path";
-import { hasFsCode, tryParseJson } from "@gajae-code/utils";
+import { hasFsCode, normalizePathForComparison, tryParseJson } from "@gajae-code/utils";
 import type { ExtensionModule } from "../capability/extension-module";
 import { readFile } from "../capability/fs";
 import type { Hook } from "../capability/hook";
@@ -45,6 +45,7 @@ function isMissingDirectoryError(error: unknown): boolean {
 export async function scanClaudeProjectSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	const projectScans: Promise<LoadResult<Skill>>[] = [];
 	let current = ctx.cwd;
+	const stopDirectory = normalizePathForComparison(ctx.repoRoot ?? ctx.home);
 	while (true) {
 		projectScans.push(
 			scanSkillsFromDir(ctx, {
@@ -54,7 +55,7 @@ export async function scanClaudeProjectSkills(ctx: LoadContext): Promise<LoadRes
 				requireDescription: true,
 			}),
 		);
-		if (current === (ctx.repoRoot ?? ctx.home)) break;
+		if (normalizePathForComparison(current) === stopDirectory) break;
 		const parent = path.dirname(current);
 		if (parent === current) break;
 		current = parent;
