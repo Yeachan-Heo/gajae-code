@@ -1208,6 +1208,63 @@ describe("PR 7930 public routing regressions", () => {
 		}
 	});
 
+	test("R21 colon-bearing custom provider credentials survive restart and replacement in ordinary storage", async () => {
+		const customDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr7930-colon-provider-"));
+		const dbPath = path.join(customDir, "agent.db");
+		const customProvider = "custom-vendor:provider";
+		try {
+			let storage = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+			try {
+				await storage.reload();
+				await storage.set(customProvider, { type: "api_key", key: "custom-old" });
+			} finally {
+				storage.close();
+			}
+
+			storage = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+			try {
+				await storage.reload();
+				expect(storage.listCredentialInventory()).toContainEqual(
+					expect.objectContaining({ provider: customProvider, credentialKind: "api_key", disabled: false }),
+				);
+				expect(await storage.getApiKey(customProvider)).toBe("custom-old");
+				await storage.set(customProvider, { type: "api_key", key: "custom-new" });
+			} finally {
+				storage.close();
+			}
+
+			const raw = new Database(dbPath, { readonly: true });
+			try {
+				expect(
+					raw.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM auth_broker_local_credentials").get()
+						?.count,
+				).toBe(0);
+				const active = raw
+					.query<{ data: string }, [string]>(
+						"SELECT data FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL",
+					)
+					.all(customProvider);
+				expect(active).toHaveLength(1);
+				expect(active[0]?.data).toContain("custom-new");
+			} finally {
+				raw.close();
+			}
+
+			storage = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+			try {
+				await storage.reload();
+				expect(
+					storage.listCredentialInventory().filter(row => row.provider === customProvider && !row.disabled),
+				).toHaveLength(1);
+				expect(await storage.getApiKey(customProvider)).toBe("custom-new");
+			} finally {
+				storage.close();
+			}
+		} finally {
+			await fs.rm(customDir, { recursive: true, force: true });
+		}
+	});
+
 	test("R20 schema v10 migration moves pre-existing fallback rows out of auth_credentials", async () => {
 		const migrationDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr7930-migration-"));
 		const dbPath = path.join(migrationDir, "agent.db");

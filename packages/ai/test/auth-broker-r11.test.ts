@@ -66,10 +66,9 @@ describe("R11 hybrid identity, inventory and disable contracts", () => {
 		for (const operation of ["upsert", "replace", "ifAbsent"] as const) {
 			test(`F3 ${provider} ${operation} preserves email identity under authority scoping`, async () => {
 				const scoped = `${AUTHORITY}:${provider}`;
-				// Seed the old account-first identity before adding its routing marker.
-				const [original] = local.upsertAuthCredentialForProvider(scoped, oauth("old-account"));
 				local.markBrokerLocalProvider(AUTHORITY, provider);
 				local.markBrokerLocalProvider("other-authority", provider);
+				const [original] = local.upsertAuthCredentialForProvider(scoped, oauth("old-account"));
 				local.upsertAuthCredentialForProvider(`other-authority:${provider}`, oauth("other-account"));
 				const updated = oauth("new-account");
 				const rows =

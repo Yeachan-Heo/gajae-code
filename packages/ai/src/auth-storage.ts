@@ -8937,11 +8937,6 @@ interface SqliteAuthCredentialStoreOptions {
 	skipSchemaInitialization?: boolean;
 }
 
-function isBrokerQualifiedProvider(provider: string): boolean {
-	const separator = provider.indexOf(":");
-	return separator > 0 && separator < provider.length - 1;
-}
-
 function normalizeStoredAccountId(accountId: string | null | undefined): string | null {
 	const normalized = accountId?.trim();
 	return normalized && normalized.length > 0 ? normalized : null;
@@ -9332,9 +9327,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return this.#brokerLocalView;
 	}
 
+	/** Only persisted broker-local markers reserve qualified provider names; arbitrary custom IDs keep their colon. */
+	#isBrokerQualifiedProvider(provider: string): boolean {
+		if (!provider.includes(":")) return false;
+		return this.#withStatement(
+			`SELECT 1 AS present FROM auth_broker_local_providers WHERE broker_authority || ':' || provider = ?1
+			 UNION ALL
+			 SELECT 1 AS present FROM auth_broker_local_provider_scopes WHERE broker_authority || ':' || provider = ?1
+			 LIMIT 1`,
+			statement => statement.get(provider) !== null,
+		);
+	}
+
 	#routeProviderStore(provider: string): SqliteAuthCredentialStore {
 		if (this.#credentialTable !== AUTH_CREDENTIALS_TABLE) return this;
-		return isBrokerQualifiedProvider(provider) ? this.#brokerLocalStore() : this;
+		return this.#isBrokerQualifiedProvider(provider) ? this.#brokerLocalStore() : this;
 	}
 
 	#routeIdStore(id: number): SqliteAuthCredentialStore {
@@ -9349,7 +9356,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	#credentialTableForProvider(provider: string): string {
 		if (this.#credentialTable !== AUTH_CREDENTIALS_TABLE) return this.#credentialTable;
-		return isBrokerQualifiedProvider(provider) ? BROKER_LOCAL_CREDENTIALS_TABLE : AUTH_CREDENTIALS_TABLE;
+		return this.#isBrokerQualifiedProvider(provider) ? BROKER_LOCAL_CREDENTIALS_TABLE : AUTH_CREDENTIALS_TABLE;
 	}
 
 	#prepareOwnedStatement(sql: string): Statement {
@@ -10012,7 +10019,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (
 			this.#credentialTable === AUTH_CREDENTIALS_TABLE &&
 			provider !== undefined &&
-			isBrokerQualifiedProvider(provider)
+			this.#isBrokerQualifiedProvider(provider)
 		) {
 			return this.#brokerLocalStore().listAuthCredentials(provider);
 		}
@@ -10054,7 +10061,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (
 			this.#credentialTable === AUTH_CREDENTIALS_TABLE &&
 			provider !== undefined &&
-			isBrokerQualifiedProvider(provider)
+			this.#isBrokerQualifiedProvider(provider)
 		) {
 			return this.#brokerLocalStore().listCredentialInventory(provider);
 		}
@@ -10073,7 +10080,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (
 			this.#credentialTable === AUTH_CREDENTIALS_TABLE &&
 			provider !== undefined &&
-			isBrokerQualifiedProvider(provider)
+			this.#isBrokerQualifiedProvider(provider)
 		) {
 			return this.#brokerLocalStore().listCredentialRemovalTargets(provider);
 		}

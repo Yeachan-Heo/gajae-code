@@ -78,7 +78,8 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 	async function pin(
 		selector: string,
 		logout = false,
-	): Promise<{ ok: boolean; provider?: string; selector?: string }> {
+		provider = "anthropic",
+	): Promise<{ ok: boolean; provider?: string; selector?: string; error?: { message: string } }> {
 		const chunks: string[] = [];
 		const original = process.stdout.write;
 		const exitCode = process.exitCode;
@@ -89,7 +90,7 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		try {
 			await runAccountsCommand({
 				action: logout ? "logout" : "pin",
-				provider: "anthropic",
+				provider,
 				selectors: [selector],
 				flags: logout ? { account: selector, json: true } : { persistent: true, json: true },
 			});
@@ -98,6 +99,21 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 			process.exitCode = exitCode ?? 0;
 		}
 		return JSON.parse(chunks.join(""));
+	}
+
+	function legacyBrokerWithoutIncarnation(): Disposable {
+		return hookFetch(async (input, init, next) => {
+			const url = String(input);
+			if (url.startsWith(`${server.url}/v1/snapshot/stream`)) return new Response(null, { status: 404 });
+			if (url.startsWith(`${server.url}/v1/snapshot`)) {
+				const response = await next(input, init);
+				if (!response.ok) return response;
+				const body = (await response.json()) as Record<string, unknown>;
+				delete body.incarnation;
+				return Response.json(body, { status: response.status });
+			}
+			return next(input, init);
+		});
 	}
 
 	for (const prefix of ["", "id:"]) {
@@ -503,6 +519,39 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		} finally {
 			await settings.close();
 		}
+	});
+
+	test("R21 broker without incarnation stores a verified portable selector instead of a numeric pin", async () => {
+		await brokerStorage.set("openai", oauth("broker-unique@example.com", "org-broker"));
+		const id = brokerStorage.listCredentialInventory("openai")[0]!.id;
+		using _legacyBroker = legacyBrokerWithoutIncarnation();
+		expect(await pin(`id:${id}`, false, "openai")).toEqual({
+			ok: true,
+			provider: "openai",
+			selector: "email:broker-unique@example.com",
+		});
+		const startup = await resolveStartupAuthConfig(dir);
+		expect(startup.credentialPins).toEqual({ openai: "email:broker-unique@example.com" });
+		expect(startup.credentialPinStoreIdentity).toBeUndefined();
+	});
+
+	test("R21 broker without incarnation rejects a nonportable numeric pin without changing settings", async () => {
+		await brokerStorage.set("openai", {
+			type: "oauth",
+			access: "broker-access",
+			refresh: "broker-refresh",
+			expires: Date.now() + 3_600_000,
+			organizationName: "Display Only",
+		});
+		const id = brokerStorage.listCredentialInventory("openai")[0]!.id;
+		using _legacyBroker = legacyBrokerWithoutIncarnation();
+		const result = await pin(`id:${id}`, false, "openai");
+		expect(result.ok).toBe(false);
+		expect(result.error?.message).toContain("durable incarnation");
+		expect(result.error?.message).toContain("no pin was written");
+		const startup = await resolveStartupAuthConfig(dir);
+		expect(startup.credentialPins).toEqual({});
+		expect(startup.credentialPinStoreIdentity).toBeUndefined();
 	});
 
 	test("R18 unproved numeric fallback pin fails closed with repin guidance", async () => {

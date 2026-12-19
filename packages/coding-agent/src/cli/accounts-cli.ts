@@ -30,6 +30,7 @@ import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../session/credential-store
 import {
 	type CredentialPreferenceEntryValue,
 	isValidCredentialPreferenceCap,
+	parseBrokerCredentialStoreIncarnation,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	parsePreferenceAccount,
@@ -219,8 +220,17 @@ async function writePersistentPin(
 	provider: string,
 	pin?: { storage: AuthStorage; target: OAuthPinTarget; credentialStoreIdentity: string; canonicalSelector: string },
 ): Promise<void> {
-	const settings = await Settings.init();
 	const credentialStoreIdentity = pin?.credentialStoreIdentity;
+	if (
+		pin?.canonicalSelector.startsWith("id:") &&
+		credentialStoreIdentity?.startsWith("broker:") &&
+		parseBrokerCredentialStoreIncarnation(credentialStoreIdentity) === undefined
+	) {
+		throw new AccountsCommandError(
+			"Numeric persistent pins require a broker with a durable incarnation; no pin was written.",
+		);
+	}
+	const settings = await Settings.init();
 	await settings.commitAtomicBatchWithCurrent(current => {
 		// A removal can win after selector resolution. Recheck the exact row under
 		// the YAML writer lock so a reused email cannot retarget the pin.
@@ -297,15 +307,21 @@ async function runPin(
 		} catch (error) {
 			throw toAccountsCommandError(error) ?? error;
 		}
+		const credentialStoreIdentity = storage.credentialStoreIdentity ?? startupAuth.credentialStoreIdentity;
+		const brokerLacksDurableIncarnation =
+			credentialStoreIdentity?.startsWith("broker:") === true &&
+			parseBrokerCredentialStoreIncarnation(credentialStoreIdentity) === undefined;
 		let canonicalSelector = `${target.canonicalSelector.kind}:${target.canonicalSelector.value}`;
-		if (target.credentialId < 0) {
+		if (target.credentialId < 0 || brokerLacksDurableIncarnation) {
 			const rows = storage.listCredentialInventory(resolveOAuthStorageProvider(provider));
 			const row = rows.find(row => row.id === target.credentialId);
 			const portable = row && portablePreferenceAccount(row, rows);
 			const identity = portable ? parsePreferenceAccount(portable) : undefined;
 			if (!identity || !parsePersistedCredentialSelector(`${identity.kind}:${identity.value}`)) {
 				throw new AccountsCommandError(
-					"This fallback account has no unique portable identity; no pin was written.",
+					target.credentialId < 0
+						? "This fallback account has no unique portable identity; no pin was written."
+						: "This broker does not report a durable incarnation, so numeric row IDs cannot be pinned safely. Pin this account with a unique email, account:<id>, or org:<id> identity, or upgrade the broker to report an incarnation; no pin was written.",
 				);
 			}
 			canonicalSelector = `${identity.kind}:${identity.value}`;
@@ -314,7 +330,7 @@ async function runPin(
 			storage,
 			target,
 			canonicalSelector,
-			credentialStoreIdentity: storage.credentialStoreIdentity ?? startupAuth.credentialStoreIdentity,
+			credentialStoreIdentity,
 		});
 		if (flags.json) writeJson({ ok: true, provider, selector: canonicalSelector });
 		else writeText([`Pinned ${provider} to ${canonicalSelector}.`]);
