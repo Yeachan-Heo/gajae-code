@@ -7476,7 +7476,10 @@ async function validateHostStoreDelete(
 	return { storage, target, metadataRoot: canonicalRequestedRoot };
 }
 
-async function hostStoreTranscriptAbsent(storage: SessionStorage, target: VerifiedSessionDeleteTarget): Promise<boolean> {
+async function hostStoreTranscriptAbsent(
+	storage: SessionStorage,
+	target: VerifiedSessionDeleteTarget,
+): Promise<boolean> {
 	const candidates = [
 		target.transcriptPath,
 		target.detachedTranscriptPath,
@@ -7560,8 +7563,7 @@ async function executeHostStoreDelete(
 				// completion was recorded. Absence in the host store is completion evidence; any other
 				// verification failure stays replayable instead of becoming an immutable terminal error.
 				const transcriptGone =
-					error.kind === "stat" &&
-					(await hostStoreTranscriptAbsent(validated.storage, target));
+					error.kind === "stat" && (await hostStoreTranscriptAbsent(validated.storage, target));
 				if (!transcriptGone) {
 					const receipt = hostStoreDeleteReceipt({
 						target,
