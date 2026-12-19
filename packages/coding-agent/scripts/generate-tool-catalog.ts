@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { toolWireSchema } from "@gajae-code/ai/utils/schema";
 import { safeRm } from "../../../scripts/safe-cleanup";
 import { TaskTool } from "../src/task";
+import { SubsessionTool } from "../src/tools/subsession";
 import { TOOL_CATALOG } from "../src/tools/tool-catalog.generated";
 
 export interface GeneratedToolCatalogEntry {
@@ -361,7 +362,9 @@ export async function generateToolCatalogData(
 			const platformExcluded = excludedOnPlatform(descriptor.metadata.platformExclusions, platform, arch);
 			if (!platformExcluded) {
 				try {
-					tool = name === "task" ? await TaskTool.createForToolCatalog(session) : await descriptor.load(session);
+					if (name === "task") tool = await TaskTool.createForToolCatalog(session);
+					else if (name === "subsession") tool = new SubsessionTool(() => undefined);
+					else tool = await descriptor.load(session);
 				} catch (cause) {
 					throw new ToolCatalogGenerationError(
 						`Failed to load descriptor "${name}": ${formatCause(cause)}`,

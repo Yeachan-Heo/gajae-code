@@ -172,6 +172,7 @@ import {
 	MCPManager,
 	type MCPToolCache,
 	resolveMCPToolCache,
+	resolveMCPToolImplementationIdentity,
 } from "../runtime-mcp";
 import { createMCPFormInputHandler } from "../runtime-mcp/elicitation";
 import { type MCPLoadResult, omitUnapprovedProjectStdio } from "../runtime-mcp/manager";
@@ -189,7 +190,11 @@ import { createReconciliationStore, type ReconciliationStore } from "../sdk/bus/
 import { NotificationSessionController } from "../sdk/bus/session-control";
 import { shouldHostSdk } from "../sdk/host";
 import { markAutoroutingInactive } from "../sdk/host/internal-autorouting-state";
-import { createSdkSessionRuntimeExtension, registerSdkOnlyNotificationCommand } from "../sdk/host/session-runtime";
+import {
+	createSdkSessionRuntimeExtension,
+	registerParentHostCleanup,
+	registerSdkOnlyNotificationCommand,
+} from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
 import { withAcpWorkspace } from "../session/acp-workspace";
@@ -203,7 +208,7 @@ import {
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
-import { primaryControlSurfaceFor } from "../session/primary-control-surface";
+import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -247,7 +252,7 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
-	type LazyAgentTool,
+	LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
 	type ToolSession,
@@ -258,6 +263,8 @@ import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
+import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
+import { credentialStoreFingerprint, type InheritedContextGate } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
 import {
@@ -272,6 +279,7 @@ import {
 	lifecycleStartupCapabilityOption,
 	type SdkStartupCapability,
 } from "./startup-capability";
+import { bindSessionSubsessions, sessionSubsessions } from "./subsession-bootstrap";
 
 export type { AutomationToolName, AutomationTools } from "../tools";
 
@@ -511,6 +519,11 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 }
 // Types
 export interface CreateAgentSessionOptions {
+	/** Trusted per-invocation consent for saved children of an in-memory parent. Default: false.
+	 * Internal until hosted children are usable; never inherited from settings or child payloads. */
+	allowPersistedChildren?: boolean;
+	/** @internal Broker-owned child gate, constructed before SDK host registration. */
+	inheritedContext?: InheritedContextGate;
 	/** Broker-owned temporary session; retained on runtime registration. */
 	ephemeral?: boolean;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
@@ -1718,8 +1731,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			masterModeContext: undefined,
 		};
 	}
+	// The later parent challenge must report the policy used at discovery, not mutable caller options.
+	const enableMcpAutoload =
+		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
+	const inheritedModel =
+		options.inheritedContext && options.modelPattern ? parseModelString(options.modelPattern) : undefined;
+	if (options.inheritedContext && (!inheritedModel?.provider || options.authStorage || options.modelRegistry))
+		throw new Error(
+			"Inherited children require a pinned model and independently discovered persisted authentication.",
+		);
 	const automationTools = validateAutomationTools(options);
 	const primaryControlSurface = primaryControlSurfaceFor(options);
+	const allowPersistedChildren = options.allowPersistedChildren === true;
 	const masterModeContext = options.masterModeContext;
 	const lifecycleStartupCapability = (
 		options as CreateAgentSessionOptions & { [lifecycleStartupCapabilityOption]?: SdkStartupCapability }
@@ -1846,6 +1869,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
+	if (inheritedModel) authStorage.requirePersistedCredentials(inheritedModel.provider);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -1948,6 +1972,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let session!: AgentSession;
 	let sessionManager!: SessionManager;
 	let hasSession = false;
+	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
 	let releaseExtensionResources: (() => Promise<void>) | undefined;
 	let processCwdClaimed = false;
 	let hasRegistered = false;
@@ -4257,7 +4282,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const projectMcp = nativeProjectMcpAutoload(settings);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
-			if (options.enableMcpAutoload !== false) {
+			if (enableMcpAutoload) {
 				try {
 					const loaded = await loadAllMCPConfigs(cwd, {
 						// User scope is this session's agent directory, the same file
@@ -4312,7 +4337,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const grant =
 					isIssuedSessionMcpControlGrant(options.sessionMcpControlGrant) &&
 					options.deferMcpConfigStartup === true &&
-					options.enableMcpAutoload !== false &&
+					enableMcpAutoload &&
 					options.mcpManager === undefined &&
 					explicitMcpConfigPath === undefined &&
 					!isCanonicalSubSession &&
@@ -4549,6 +4574,150 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const sdkHostEligible =
 			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
+		// Enrollment is private to this exact interactive session. The service
+		// checks persistence consent before opening the parent connection.
+		const parentSessionId = sessionManager.getSessionId();
+		const parentSessionFile = sessionManager.getSessionFile();
+		if (options.inheritedContext) {
+			if (!startupAuthConfig?.credentialStoreIdentity)
+				throw new Error("Inherited persisted credential authority is unavailable.");
+			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
+		}
+		const createParentGrant = async (cwdRoot: string): Promise<ParentCapabilityGrant> => {
+			const expectedSessionFile = sessionManager.getSessionFile();
+			return await createParentCapabilityGrant(
+				parentSessionId,
+				cwdRoot,
+				() =>
+					hasSession &&
+					(Boolean(expectedSessionFile) || allowPersistedChildren) &&
+					!session.isDisposed &&
+					sessionManager.getSessionId() === parentSessionId &&
+					sessionManager.getSessionFile() === expectedSessionFile,
+				() => {
+					if (
+						// Root CLI discovers persisted auth before calling the SDK. Other
+						// injected registries do not establish credential-store provenance.
+						(hasInjectedAuth && options.modelRegistryStartupMutation?.owner !== "cli-root") ||
+						session.clientBridge ||
+						session.getSdkPermissionProvider() ||
+						options.credentialSelector ||
+						options.preferredCredentialSelector ||
+						options.customTools?.length ||
+						options.hookPaths?.length ||
+						!isInteractiveParent(options) ||
+						!session.model ||
+						!session.credentialStoreIdentity
+					)
+						throw new Error("Hosted children require persisted authentication and transferable tools.");
+					authStorage.assertPersistedCredentialContext(
+						session.model.provider,
+						session.credentialSessionId,
+						modelRegistry.getAuthStorageOwner(),
+					);
+					const activeToolNames = session
+						.getActiveToolNames()
+						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
+					const mcpToolEntries: Array<[string, string]> = [];
+					for (const name of activeToolNames) {
+						const tool = session.getToolByName(name);
+						if (!tool || !isMCPBridgeTool(tool)) continue;
+						const identity = resolveMCPToolImplementationIdentity(
+							tool as typeof tool & { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+							serverName => mcpManager?.getServerImplementationIdentity(serverName),
+						);
+						if (typeof identity !== "string")
+							throw new Error("Hosted children require MCP server implementation identity.");
+						mcpToolEntries.push([name, identity]);
+					}
+					return {
+						version: 1,
+						agentDir,
+						auth: "persisted",
+						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
+						enableMcpAutoload,
+						modelId: `${session.model.provider}/${session.model.id}`,
+						tools: activeToolNames,
+						mcpTools: Object.fromEntries(mcpToolEntries),
+						readOnly: Boolean(
+							options.bashRestrictionProfile ||
+								options.bashAllowedPrefixes?.length ||
+								session.sdkPermissionMode !== "allow",
+						),
+						plan: session.getPlanModeState()?.enabled === true,
+					};
+				},
+			);
+		};
+		if (
+			isTopLevelSdkSession &&
+			sdkHostEligible &&
+			isInteractiveParent(options) &&
+			options.hasUI &&
+			!notificationsExtensionEligible &&
+			(parentSessionFile || allowPersistedChildren) &&
+			(!options.toolNames || options.toolNames.some(name => name.toLowerCase() === "subsession")) &&
+			startupAuthConfig?.credentialStoreIdentity &&
+			model &&
+			!options.credentialSelector &&
+			!options.preferredCredentialSelector &&
+			!options.customTools?.length &&
+			!options.hookPaths?.length &&
+			!options.additionalExtensionPaths?.length &&
+			!options.mcpConfigPath &&
+			asyncJobManagerOwned &&
+			asyncJobManager &&
+			!masterModeContext &&
+			!lifecycleStartupCapability &&
+			!options.ephemeral &&
+			!options.inheritedContext
+		) {
+			parentCapabilityGrant = await createParentGrant(cwd);
+			// Only the SDK WebSocket host currently supports the private handshake.
+			// Check credentials before advertising, then again at Broker challenge.
+			try {
+				authStorage.assertPersistedCredentialContext(
+					model.provider,
+					credentialSessionId,
+					modelRegistry.getAuthStorageOwner(),
+				);
+			} catch {
+				parentCapabilityGrant.revoke();
+				parentCapabilityGrant = undefined;
+			}
+			if (parentCapabilityGrant) {
+				// The tool registry precedes AgentSession construction. Never hand
+				// out a capability before binding or cache it across transitions.
+				toolSession.getSubsessions = () => (hasSession ? sessionSubsessions(session) : undefined);
+				const descriptor = BUILTIN_TOOL_DESCRIPTORS.subsession;
+				builtinTools.push(
+					wrapToolWithMetaNotice(
+						new LazyAgentTool(descriptor, undefined, () => descriptor.load(toolSession), toolSession),
+					),
+				);
+			}
+		}
+		const parentCapabilityVerify: ParentCapabilityGrant["verify"] | undefined = parentCapabilityGrant
+			? challenge =>
+					parentCapabilityGrant
+						? parentCapabilityGrant.verify(challenge)
+						: Promise.resolve({ ok: false, nonce: "", epoch: "" })
+			: undefined;
+		let closeSubsessions: (() => Promise<void>) | undefined;
+		let unregisterSubsessionMoveListener: (() => void) | undefined;
+		let parentHostStopped = false;
+		let subsessionsActive = false;
+		if (parentCapabilityVerify) {
+			registerParentHostCleanup(parentCapabilityVerify, async () => {
+				parentHostStopped = true;
+				subsessionsActive = false;
+				unregisterSubsessionMoveListener?.();
+				unregisterSubsessionMoveListener = undefined;
+				parentCapabilityGrant?.revoke();
+				parentCapabilityGrant = undefined;
+				await closeSubsessions?.();
+			});
+		}
 		const ownerEndpointGeneration = masterModeContext
 			? createOwnerEndpointGenerationTracker(
 					masterModeContext.ownerSessionId,
@@ -4580,6 +4749,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							ephemeral: options.ephemeral,
 							settings,
 							primaryControlSurface,
+							parentCapabilityVerify,
+							inheritedContext: options.inheritedContext,
+							abortInheritedSeed: token => session?.abortInheritedSeed(token) ?? false,
 
 							controller: notificationSessionController,
 							spawnedByGjc,
@@ -4674,6 +4846,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							settings,
 							configOverrides: new Map(),
 							primaryControlSurface,
+							parentCapabilityVerify,
+							inheritedContext: options.inheritedContext,
+							abortInheritedSeed: token => session?.abortInheritedSeed(token) ?? false,
 							...(masterModeContext
 								? {
 										masterCapability: masterModeContext.getCapability(),
@@ -6285,6 +6460,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			: undefined;
 
 		session = new AgentSession({
+			inheritedContext: options.inheritedContext,
 			agent,
 			thinkingLevel,
 			sessionManager,
@@ -6362,6 +6538,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			rebuildSystemPrompt,
 			getMcpServerInstructions:
 				explicitMcpConfigPath === undefined ? () => mcpManager?.getServerInstructions() : undefined,
+			resolveMcpServerIdentity: serverName => mcpManager?.getServerImplementationIdentity(serverName),
 			workspaceTree:
 				options.workspaceTree ??
 				(workspaceTreeMode === "eager" || noWorkspaceScan ? resolvedWorkspaceTree : undefined),
@@ -6434,6 +6611,92 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
 		hasSession = true;
+		if (parentCapabilityGrant && asyncJobManager && !parentHostStopped) {
+			const jobs = { manager: asyncJobManager, ownerId: resolvedAgentId };
+			const bindSubsessions = (grant: ParentCapabilityGrant, sessionCwd: string): (() => Promise<void>) =>
+				bindSessionSubsessions(session, {
+					agentDir,
+					cwd: sessionCwd,
+					sessionManager,
+					allowPersistedChildren,
+					grant,
+					jobs,
+				});
+			subsessionsActive = true;
+			closeSubsessions = bindSubsessions(parentCapabilityGrant, cwd);
+			// Every committed cwd rescope must retire the launch-root grant and
+			// rebind the service/grant to the narrowed cwd before any later spawn.
+			unregisterSubsessionMoveListener = sessionManager.registerAfterMoveListener(async move => {
+				if (
+					!subsessionsActive ||
+					parentHostStopped ||
+					!hasSession ||
+					session.isDisposed ||
+					sessionManager.getSessionId() !== parentSessionId
+				)
+					return;
+				const previousGrant = parentCapabilityGrant;
+				const retire = closeSubsessions;
+				parentCapabilityGrant = undefined;
+				closeSubsessions = undefined;
+				previousGrant?.revoke();
+				// Calling cleanup synchronously removes the service binding and
+				// revokes the old grant before awaiting child/socket disposal.
+				await retire?.();
+				if (
+					!subsessionsActive ||
+					parentHostStopped ||
+					!hasSession ||
+					session.isDisposed ||
+					sessionManager.getSessionId() !== parentSessionId
+				) {
+					subsessionsActive = false;
+					return;
+				}
+				let nextGrant: ParentCapabilityGrant;
+				try {
+					nextGrant = await createParentGrant(move.newCwd);
+				} catch (error) {
+					subsessionsActive = false;
+					logger.warn("Failed to rebind subsession authority after committed session move", {
+						cwd: move.newCwd,
+						error: safeErrorForLog(error),
+					});
+					return;
+				}
+				if (
+					!subsessionsActive ||
+					parentHostStopped ||
+					!hasSession ||
+					session.isDisposed ||
+					sessionManager.getSessionId() !== parentSessionId
+				) {
+					subsessionsActive = false;
+					nextGrant.revoke();
+					return;
+				}
+				parentCapabilityGrant = nextGrant;
+				try {
+					closeSubsessions = bindSubsessions(nextGrant, move.newCwd);
+				} catch (error) {
+					parentCapabilityGrant = undefined;
+					subsessionsActive = false;
+					nextGrant.revoke();
+					logger.warn("Failed to bind subsession service after committed session move", {
+						cwd: move.newCwd,
+						error: safeErrorForLog(error),
+					});
+					throw error;
+				}
+			});
+			session.registerToolSessionTransitionCleanup(() => {
+				subsessionsActive = false;
+				parentCapabilityGrant?.revoke();
+				parentCapabilityGrant = undefined;
+				unregisterSubsessionMoveListener?.();
+				unregisterSubsessionMoveListener = undefined;
+			});
+		}
 		if (taskFacade) {
 			const unregisterTaskMoveListener = sessionManager.registerAfterMoveListener(move =>
 				taskFacade.invalidateForSessionMove(move.newCwd),
@@ -7148,6 +7411,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		bindSessionClientControlResources(creationResult);
 		return creationResult;
 	} catch (error) {
+		parentCapabilityGrant?.revoke();
 		releaseSavedModelRestore?.();
 		// Capture pending owner work before asynchronous startup teardown can yield.
 		const startupPythonCleanup = disposeKernelSessionsByOwner(evalKernelOwnerId);

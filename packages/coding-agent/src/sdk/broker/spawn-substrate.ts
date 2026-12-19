@@ -24,13 +24,20 @@ import {
 import { resolveGjcTmuxProviderContext } from "../../gjc-runtime/tmux-provider-context";
 import {
 	createManagedGjcTmuxSession,
+	findManagedGjcTmuxLaunchProofBySessionId,
 	forceCloseManagedGjcTmuxSession,
 	type ManagedTmuxLaunchProof,
 	verifyManagedGjcTmuxSession,
 } from "../../gjc-runtime/tmux-sessions";
 import { observeProcessIncarnation, processIncarnation } from "./process-incarnation";
-import type { SpawnSubstrateLaunchSpec, SpawnSubstrateProof, SpawnSubstrateProvider } from "./spawn-authority";
-import { isPositiveInteger, isTimestamp } from "./spawn-authority";
+import type {
+	SpawnLaunchLocator,
+	SpawnLaunchRecovery,
+	SpawnSubstrateLaunchSpec,
+	SpawnSubstrateProof,
+	SpawnSubstrateProvider,
+} from "./spawn-authority";
+import { isPositiveInteger, isSpawnSubstrateProof, isTimestamp } from "./spawn-authority";
 
 export type SpawnMultiplexerSelection = "none" | "tmux" | "proof_failed";
 
@@ -79,6 +86,8 @@ export interface SpawnSubstrateProviderDependencies {
 	sleep?: (milliseconds: number) => Promise<void>;
 	/** @internal Test seam for non-secret inherited-environment launch diagnostics. */
 	onInheritedEnvironmentDrop?: (names: readonly string[]) => void;
+	/** Durable broker-owned root for crash-recovery launch markers and proofs. */
+	launchStateRoot?: string;
 }
 
 type HeadlessState = {
@@ -177,7 +186,10 @@ function validLaunchSpec(spec: SpawnSubstrateLaunchSpec, platform: NodeJS.Platfo
 	);
 }
 
-function filterInheritedEnvironment(environment: NodeJS.ProcessEnv | Readonly<Record<string, string>>): {
+function filterInheritedEnvironment(
+	environment: NodeJS.ProcessEnv | Readonly<Record<string, string>>,
+	platform: NodeJS.Platform,
+): {
 	environment: NodeJS.ProcessEnv;
 	dropped: string[];
 } {
@@ -186,7 +198,8 @@ function filterInheritedEnvironment(environment: NodeJS.ProcessEnv | Readonly<Re
 	for (const [name, value] of Object.entries(environment).sort(([left], [right]) =>
 		left < right ? -1 : left > right ? 1 : 0,
 	)) {
-		if (ENVIRONMENT_NAME.test(name) && isBoundedString(value) && !value.includes("\0")) filtered[name] = value;
+		const allowedName = ENVIRONMENT_NAME.test(name) || (platform === "win32" && name === "ProgramFiles(x86)");
+		if (allowedName && isBoundedString(value) && !value.includes("\0")) filtered[name] = value;
 		else dropped.push(name);
 	}
 	return { environment: filtered, dropped };
@@ -288,15 +301,27 @@ function isHeadlessState(value: unknown): value is HeadlessState {
 	);
 }
 
-function stateFileFor(spec: SpawnSubstrateLaunchSpec, providerIdentity: string): string {
-	return path.join(sessionRuntimeDir(spec.cwd, spec.childSessionId), "spawn-substrates", `${providerIdentity}.json`);
+const PENDING_LAUNCH_FILE = "pending.json";
+const LAUNCH_PROOF_FILE = "proof.json";
+
+function launchRecoveryDirectory(stateRoot: string, childSessionId: string): string {
+	const digest = crypto.createHash("sha256").update(childSessionId, "utf8").digest("hex");
+	return path.join(stateRoot, "sdk", "spawn-launches", digest);
 }
 
-async function writeHeadlessState(file: string, value: HeadlessState, platform: NodeJS.Platform): Promise<void> {
+function headlessStateDirectory(locator: SpawnLaunchLocator): string {
+	return path.join(sessionRuntimeDir(locator.cwd, locator.childSessionId), "spawn-substrates");
+}
+
+function stateFileFor(spec: SpawnSubstrateLaunchSpec, providerIdentity: string): string {
+	return path.join(headlessStateDirectory(spec), `${providerIdentity}.json`);
+}
+
+async function writeDurableExclusiveFile(file: string, contents: string, platform: NodeJS.Platform): Promise<void> {
 	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
 	const handle = await fs.open(file, "wx", 0o600);
 	try {
-		await handle.writeFile(`${JSON.stringify(value)}\n`);
+		await handle.writeFile(contents);
 		await handle.sync();
 	} finally {
 		await handle.close();
@@ -311,6 +336,62 @@ async function writeHeadlessState(file: string, value: HeadlessState, platform: 
 	} finally {
 		await directory.close();
 	}
+}
+
+async function writeHeadlessState(file: string, value: HeadlessState, platform: NodeJS.Platform): Promise<void> {
+	await writeDurableExclusiveFile(file, `${JSON.stringify(value)}\n`, platform);
+}
+
+async function writePendingLaunch(
+	stateRoot: string,
+	locator: SpawnLaunchLocator,
+	platform: NodeJS.Platform,
+): Promise<string> {
+	const file = path.join(launchRecoveryDirectory(stateRoot, locator.childSessionId), PENDING_LAUNCH_FILE);
+	await writeDurableExclusiveFile(
+		file,
+		`${JSON.stringify({ version: 1, childSessionId: locator.childSessionId })}\n`,
+		platform,
+	);
+	return file;
+}
+
+async function writeLaunchProof(
+	stateRoot: string,
+	locator: SpawnLaunchLocator,
+	proof: SpawnSubstrateProof,
+	platform: NodeJS.Platform,
+): Promise<void> {
+	await writeDurableExclusiveFile(
+		path.join(launchRecoveryDirectory(stateRoot, locator.childSessionId), LAUNCH_PROOF_FILE),
+		`${JSON.stringify(proof)}\n`,
+		platform,
+	);
+}
+
+async function clearPendingLaunch(file: string): Promise<void> {
+	await fs.rm(file, { force: true }).catch(() => undefined);
+}
+
+function proofMatchesLaunchChild(proof: SpawnSubstrateProof, childSessionId: string): boolean {
+	return proof.substrateKind === "headless"
+		? proof.stateFileProof?.childSessionId === childSessionId
+		: proof.stateFileProof?.sessionId === childSessionId;
+}
+
+function proofChildSessionId(proof: SpawnSubstrateProof): string | undefined {
+	const value =
+		proof.substrateKind === "headless" ? proof.stateFileProof?.childSessionId : proof.stateFileProof?.sessionId;
+	return typeof value === "string" ? value : undefined;
+}
+
+async function clearLaunchRecoveryForProof(stateRoot: string | undefined, proof: SpawnSubstrateProof): Promise<void> {
+	if (stateRoot === undefined) return;
+	const childSessionId = proofChildSessionId(proof);
+	if (!childSessionId) return;
+	await fs
+		.rm(launchRecoveryDirectory(stateRoot, childSessionId), { recursive: true, force: true })
+		.catch(() => undefined);
 }
 
 async function readHeadlessState(file: string): Promise<HeadlessState | null> {
@@ -491,6 +572,7 @@ export function createSpawnSubstrateProvider(
 ): SpawnSubstrateProvider {
 	const platform = dependencies.platform ?? process.platform;
 	const env = dependencies.env ?? brokerEnvironment();
+	const launchStateRoot = dependencies.launchStateRoot;
 	const selectMultiplexer = dependencies.selectMultiplexer ?? (() => defaultMultiplexerSelection(platform, env));
 	const launchManaged =
 		dependencies.launchManaged ??
@@ -526,6 +608,22 @@ export function createSpawnSubstrateProvider(
 		}
 		// Its process still runs, so the session has not ended, whatever server was asked.
 		return { verdict: "mismatch" as const, env };
+	};
+	const completeLaunch = async (
+		spec: SpawnSubstrateLaunchSpec,
+		proof: SpawnSubstrateProof,
+	): Promise<{ ok: true; proof: SpawnSubstrateProof }> => {
+		if (launchStateRoot !== undefined) {
+			try {
+				await writeLaunchProof(launchStateRoot, spec, proof, platform);
+				await clearPendingLaunch(
+					path.join(launchRecoveryDirectory(launchStateRoot, spec.childSessionId), PENDING_LAUNCH_FILE),
+				);
+			} catch {
+				// Keep the pending launch marker so recovery remains conservative.
+			}
+		}
+		return { ok: true as const, proof };
 	};
 	const launchHeadlessSubstrate = async (spec: SpawnSubstrateLaunchSpec, launchEnv: NodeJS.ProcessEnv) => {
 		let child: SpawnHeadlessProcess;
@@ -567,23 +665,20 @@ export function createSpawnSubstrateProvider(
 				message: messageFor("substrate_proof_failed"),
 			};
 		}
-		return {
-			ok: true as const,
-			proof: {
-				substrateKind: "headless" as const,
-				providerIdentity,
-				pid: child.pid,
-				processIncarnation: incarnation,
-				stateFileProof: { stateFile, childSessionId: spec.childSessionId },
-			},
-		};
+		return await completeLaunch(spec, {
+			substrateKind: "headless" as const,
+			providerIdentity,
+			pid: child.pid,
+			processIncarnation: incarnation,
+			stateFileProof: { stateFile, childSessionId: spec.childSessionId },
+		});
 	};
 
 	const provider: SpawnSubstrateProvider = {
 		async launch(spec) {
 			if (!validLaunchSpec(spec, platform))
 				return { ok: false, code: "substrate_proof_failed", message: messageFor("substrate_proof_failed") };
-			const inherited = filterInheritedEnvironment(spec.inheritedEnv ?? env);
+			const inherited = filterInheritedEnvironment(spec.inheritedEnv ?? env, platform);
 			if (inherited.dropped.length > 0) {
 				if (dependencies.onInheritedEnvironmentDrop) dependencies.onInheritedEnvironmentDrop(inherited.dropped);
 				else
@@ -595,12 +690,27 @@ export function createSpawnSubstrateProvider(
 			const selected = managedLifecycleOwnerPlatform(platform) ? selectMultiplexer() : "none";
 			if (selected === "proof_failed")
 				return { ok: false, code: "substrate_proof_failed", message: messageFor("substrate_proof_failed") };
+			if (launchStateRoot !== undefined) {
+				try {
+					await writePendingLaunch(launchStateRoot, spec, platform);
+				} catch {
+					return { ok: false, code: "substrate_unavailable", message: messageFor("substrate_unavailable") };
+				}
+			}
 			if (selected === "tmux") {
 				// The session reads the user's own `.env` files itself, so it does not inherit them. The
 				// multiplexer command does need the settings there, as `verify` and close use them.
 				const multiplexerEnv: NodeJS.ProcessEnv = { ...launchEnv, ...multiplexerSettings(env) };
 				let managed: ManagedTmuxLaunchProof;
 				try {
+					// systemd-run --user needs broker bus discovery even when a hosted
+					// child has a restricted inheritedEnv. Keep headless launches unchanged.
+					if (platform === "linux") {
+						for (const name of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] as const) {
+							const value = env[name];
+							if (isBoundedString(value) && !value.includes("\0")) multiplexerEnv[name] ??= value;
+						}
+					}
 					managed = launchManaged(spec, multiplexerEnv, platform);
 				} catch (error) {
 					const failure = launchFailureMessage(selected, error);
@@ -655,19 +765,90 @@ export function createSpawnSubstrateProvider(
 						message: `${failure}; headless substrate failed: ${fallback.message}`,
 					};
 				}
-				return {
-					ok: true,
-					proof: {
-						substrateKind: selected,
-						providerIdentity: managed.providerIdentity,
-						nativeSessionId: managed.nativeSessionId,
-						pid: managed.pid,
-						processIncarnation: incarnation,
-						stateFileProof: managedStateProof(managed),
-					},
-				};
+				return await completeLaunch(spec, {
+					substrateKind: selected,
+					providerIdentity: managed.providerIdentity,
+					nativeSessionId: managed.nativeSessionId,
+					pid: managed.pid,
+					processIncarnation: incarnation,
+					stateFileProof: managedStateProof(managed),
+				});
 			}
 			return launchHeadlessSubstrate(spec, launchEnv);
+		},
+		async recoverLaunch(locator): Promise<SpawnLaunchRecovery> {
+			try {
+				let pending = launchStateRoot === undefined;
+				if (launchStateRoot !== undefined) {
+					const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, locator.childSessionId);
+					let names: string[];
+					try {
+						names = (await fs.readdir(recoveryDirectory)).sort();
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { kind: "uncertain" };
+						names = [];
+					}
+					if (names.includes(LAUNCH_PROOF_FILE)) {
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(await fs.readFile(path.join(recoveryDirectory, LAUNCH_PROOF_FILE), "utf8"));
+						} catch {
+							return { kind: "uncertain" };
+						}
+						if (!isSpawnSubstrateProof(parsed) || !proofMatchesLaunchChild(parsed, locator.childSessionId))
+							return { kind: "uncertain" };
+						return { kind: "found", proof: parsed };
+					}
+					pending = names.includes(PENDING_LAUNCH_FILE);
+				}
+				const proofs: SpawnSubstrateProof[] = [];
+				const headlessDirectory = headlessStateDirectory(locator);
+				let headlessNames: string[];
+				try {
+					headlessNames = (await fs.readdir(headlessDirectory)).sort();
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { kind: "uncertain" };
+					headlessNames = [];
+				}
+				for (const name of headlessNames) {
+					if (!name.endsWith(".json")) continue;
+					const stateFile = path.join(headlessDirectory, name);
+					const state = await readHeadlessState(stateFile);
+					if (!state || state.childSessionId !== locator.childSessionId) return { kind: "uncertain" };
+					proofs.push({
+						substrateKind: "headless",
+						providerIdentity: state.providerIdentity,
+						pid: state.pid,
+						processIncarnation: state.processIncarnation,
+						stateFileProof: { stateFile, childSessionId: state.childSessionId },
+					});
+				}
+				if (pending && proofs.length === 0) {
+					try {
+						const managed = findManagedGjcTmuxLaunchProofBySessionId(locator.childSessionId, env);
+						if (managed === "ambiguous") return { kind: "uncertain" };
+						if (managed) {
+							const incarnation = readIncarnation(managed.pid);
+							if (!incarnation) return { kind: "uncertain" };
+							proofs.push({
+								substrateKind: managed.psmuxIncarnation ? "psmux" : "tmux",
+								providerIdentity: managed.providerIdentity,
+								nativeSessionId: managed.nativeSessionId,
+								pid: managed.pid,
+								processIncarnation: incarnation,
+								stateFileProof: managedStateProof(managed),
+							});
+						}
+					} catch {
+						return { kind: "uncertain" };
+					}
+				}
+				if (proofs.length > 1) return { kind: "uncertain" };
+				if (proofs.length === 1) return { kind: "found", proof: proofs[0]! };
+				return pending ? { kind: "uncertain" } : { kind: "absent" };
+			} catch {
+				return { kind: "uncertain" };
+			}
 		},
 		async verify(proof) {
 			const managed = managedProofFrom(proof);
@@ -766,13 +947,20 @@ export function createSpawnSubstrateProvider(
 			}
 		},
 		async close(proof) {
+			const closed = async () => {
+				await clearLaunchRecoveryForProof(launchStateRoot, proof);
+				return { ok: true };
+			};
 			const verification = await provider.verify(proof);
-			if (verification !== "verified") return { ok: false, code: `substrate_${verification}` };
+			if (verification !== "verified") {
+				if (verification === "gone") await clearLaunchRecoveryForProof(launchStateRoot, proof);
+				return { ok: false, code: `substrate_${verification}` };
+			}
 			const managed = managedProofFrom(proof);
 			if (managed) {
 				try {
 					await closeManaged(managed, findManaged(managed, proof).env);
-					return { ok: true };
+					return await closed();
 				} catch {
 					return { ok: false, code: "substrate_close_failed" };
 				}
@@ -792,17 +980,19 @@ export function createSpawnSubstrateProvider(
 			// Delivery starts shutdown; only a later exact proof of absence completes it.
 			if (!signalHeadless(proof.pid, proof.processIncarnation, platform, "SIGTERM")) {
 				const afterSignalFailure = await verifyAfterSignal();
-				return afterSignalFailure === "gone" ? { ok: true } : closeFailure(afterSignalFailure);
+				if (afterSignalFailure === "gone") return await closed();
+				return closeFailure(afterSignalFailure);
 			}
 			const afterTerm = await waitForHeadlessExit(proof, verifyAfterSignal, sleep);
-			if (afterTerm === "gone") return { ok: true };
+			if (afterTerm === "gone") return await closed();
 			if (afterTerm !== "verified") return closeFailure(afterTerm);
 			if (!signalHeadless(proof.pid, proof.processIncarnation, platform, "SIGKILL")) {
 				const afterSignalFailure = await verifyAfterSignal();
-				return afterSignalFailure === "gone" ? { ok: true } : closeFailure(afterSignalFailure);
+				if (afterSignalFailure === "gone") return await closed();
+				return closeFailure(afterSignalFailure);
 			}
 			const afterKill = await waitForHeadlessExit(proof, verifyAfterSignal, sleep);
-			return afterKill === "gone" ? { ok: true } : closeFailure(afterKill);
+			return afterKill === "gone" ? await closed() : closeFailure(afterKill);
 		},
 	};
 	return provider;

@@ -359,6 +359,7 @@ describe("Broker spawn substrate provider", () => {
 			inheritedEnv: {
 				FOO_BAR: "retained",
 				"FOO-BAR": "dropped",
+				"ProgramFiles(x86)": "windows-only",
 				TOO_LARGE: "x".repeat(4097),
 			},
 			env: { CHILD_SETTING: "enabled" },
@@ -367,7 +368,39 @@ describe("Broker spawn substrate provider", () => {
 		expect(receivedEnvironment).toMatchObject({ FOO_BAR: "retained", CHILD_SETTING: "enabled" });
 		expect(receivedEnvironment?.["FOO-BAR"]).toBeUndefined();
 		expect(receivedEnvironment?.TOO_LARGE).toBeUndefined();
-		expect(drops).toEqual([["FOO-BAR", "TOO_LARGE"]]);
+		expect(receivedEnvironment?.["ProgramFiles(x86)"]).toBeUndefined();
+		expect(drops).toEqual([["FOO-BAR", "ProgramFiles(x86)", "TOO_LARGE"]]);
+	});
+
+	it("allows ProgramFiles(x86) only as a bounded inherited Windows entry", async () => {
+		const key = "ProgramFiles(x86)";
+		const directory = "C:\\Program Files (x86)";
+		const environments: NodeJS.ProcessEnv[] = [];
+		const drops: string[][] = [];
+		const provider = createSpawnSubstrateProvider({
+			platform: "win32",
+			env: { [key]: directory, "ProgramFiles(x64)": "unsupported" },
+			onInheritedEnvironmentDrop: names => drops.push([...names]),
+			startHeadless: (_spec, environment) => {
+				environments.push(environment);
+				throw new Error("stop after capturing the launch environment");
+			},
+		});
+		const spec = { ...launchSpec("C:\\workspace"), env: { CHILD_SETTING: "enabled" } };
+		await provider.launch(spec);
+		for (const value of ["bad\0value", "x".repeat(4097)]) {
+			await provider.launch({ ...spec, inheritedEnv: { [key]: value } });
+		}
+		expect(await provider.launch({ ...spec, env: { [key]: directory } })).toMatchObject({
+			ok: false,
+			code: "substrate_proof_failed",
+		});
+		expect(environments).toEqual([
+			{ [key]: directory, CHILD_SETTING: "enabled" },
+			{ CHILD_SETTING: "enabled" },
+			{ CHILD_SETTING: "enabled" },
+		]);
+		expect(drops).toEqual([["ProgramFiles(x64)"], [key], [key]]);
 	});
 
 	it("launches tmux with the settings that verify and close use, and keeps them out of a headless session", async () => {
@@ -743,6 +776,42 @@ describe("Broker spawn substrate provider", () => {
 		expect(stateText).not.toContain("known-low-entropy-task");
 		expect(stateText).not.toContain("transient-capability");
 		expect(terminated).toBeFalse();
+	});
+
+	it("proves an unproved launch absent and returns the exact persisted launch proof", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-cwd-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-launch-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		const provider = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "none",
+			startHeadless: () => ({ pid: 995, terminate() {} }),
+			processIncarnation: () => "darwin:995",
+			launchStateRoot,
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "absent-child", cwd })).toEqual({ kind: "absent" });
+		const launched = await provider.launch({ ...launchSpec(cwd), childSessionId: "launched-child" });
+		expect(launched.ok).toBeTrue();
+		if (!launched.ok) throw new Error("headless substrate did not launch");
+		expect(await provider.recoverLaunch!({ childSessionId: "launched-child", cwd })).toEqual({
+			kind: "found",
+			proof: launched.proof,
+		});
+
+		const interrupted = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "none",
+			startHeadless: () => {
+				throw new Error("launch interrupted before process start");
+			},
+			processIncarnation: () => "darwin:996",
+			launchStateRoot,
+		});
+		const failed = await interrupted.launch({ ...launchSpec(cwd), childSessionId: "pending-child" });
+		expect(failed.ok).toBeFalse();
+		expect(await interrupted.recoverLaunch!({ childSessionId: "pending-child", cwd })).toEqual({
+			kind: "uncertain",
+		});
 	});
 
 	it("returns gone only after the durable headless proof matches an absent process", async () => {

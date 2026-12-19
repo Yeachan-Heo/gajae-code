@@ -23,6 +23,22 @@ async function tempRoot(label: string): Promise<{ root: string; cwd: string; age
 	await fs.mkdir(cwd, { recursive: true });
 	return { root, cwd, agentDir };
 }
+async function removeTempRoot(root: string): Promise<void> {
+	// Windows can transiently retain handles after the spawned host exits, so
+	// cleanup of the temporary root needs a short retry on sharing violations.
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await fs.rm(root, { recursive: true, force: true });
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			const transient = code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY";
+			if (process.platform !== "win32" || !transient || attempt >= 24) throw error;
+			await Bun.sleep(100);
+		}
+	}
+}
+
 function bunEval(source: string): { file: string; args: string[] } {
 	return { file: process.execPath, args: ["-e", source] };
 }
@@ -134,7 +150,7 @@ test("endpoint probe classifies malformed, unreadable, foreign, and absent endpo
 		await fs.rm(path.join(root, "sdk", `${id}.json`));
 		expect(await probePublishedReadyAuthorityForTest(root, id, marker)).toEqual({ kind: "absent_unindexed" });
 	} finally {
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 });
 
@@ -156,7 +172,7 @@ test.skipIf(process.platform === "win32")("endpoint probe keeps EACCES fail-clos
 		if (probe.kind === "io_error") expect(probe.code).toBe("EACCES");
 	} finally {
 		await fs.chmod(endpointPath, 0o700).catch(() => {});
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 });
 
@@ -194,7 +210,7 @@ test("owned-artifact cleanup never unlinks a successor endpoint after marker tak
 		expect(await removeOwnedLifecycleArtifactsForTest(root, id, deadChild)).toBe(false);
 		await fs.access(endpointPath);
 	} finally {
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 });
 
@@ -229,7 +245,7 @@ test("non-Windows ready-then-exit stays fail-closed as terminal_uncertain", asyn
 		setLifecycleCommandResolverForTest(broker, undefined);
 		setLifecycleHostPlatformForTest(undefined);
 		await broker.stop();
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 }, 25_000);
 
@@ -260,7 +276,7 @@ test("win32 ready-then-exit is typed ready_then_exited with exit evidence and sa
 		setLifecycleCommandResolverForTest(broker, undefined);
 		setLifecycleHostPlatformForTest(undefined);
 		await broker.stop();
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 }, 25_000);
 
@@ -290,7 +306,7 @@ test("win32 production host exit after ready is ready_then_exited, not spawn_fai
 		else process.env.GJC_SDK_TEST_IN_MEMORY_SESSION = previousInMemory;
 		setLifecycleHostPlatformForTest(undefined);
 		await broker.stop();
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 }, 30_000);
 test("win32 host that rejects after ready is ready_then_exited, never spawn_failed via a post-ready receipt", async () => {
@@ -322,7 +338,7 @@ test("win32 host that rejects after ready is ready_then_exited, never spawn_fail
 		else process.env.GJC_SDK_TEST_IN_MEMORY_SESSION = previousInMemory;
 		setLifecycleHostPlatformForTest(undefined);
 		await broker.stop();
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 }, 30_000);
 
@@ -350,7 +366,7 @@ test("win32 corrupt endpoint after ready is endpoint_unreadable, never ready_the
 		setLifecycleCommandResolverForTest(broker, undefined);
 		setLifecycleHostPlatformForTest(undefined);
 		await broker.stop();
-		await fs.rm(root, { recursive: true, force: true });
+		await removeTempRoot(root);
 	}
 }, 25_000);
 
