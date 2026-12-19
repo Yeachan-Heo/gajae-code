@@ -838,7 +838,12 @@ export async function runSessionHost(
 	}
 
 	const rollback = new SdkStartupRollbackTracker();
-	const capability = new SdkStartupCapability(rollback, request.readiness ?? "immediate", effectMarker);
+	const capability = new SdkStartupCapability(
+		rollback,
+		request.readiness ?? "immediate",
+		effectMarker,
+		request.hostSessionStorageModule,
+	);
 	const startupOwner: SdkLifecycleStartupOwner = { capability, rollback };
 	let startupComplete = false;
 	let readinessPublicationCleanupComplete = true;

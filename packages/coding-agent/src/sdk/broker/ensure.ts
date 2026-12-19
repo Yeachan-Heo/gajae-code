@@ -764,6 +764,12 @@ export interface EnsureBrokerSettings {
 	 * broker and the child that attaches to it share one owned root.
 	 */
 	env?: NodeJS.ProcessEnv;
+	/**
+	 * Host session storage module already verified by the broker that launched this
+	 * session host. The lifecycle request carries it instead of the host environment,
+	 * so reuse must compare the incumbent broker against this provider.
+	 */
+	verifiedHostSessionStorageModule?: string;
 }
 
 const BROKER_PUBLICATION_TIMEOUT_MS = 15_000;
@@ -918,6 +924,8 @@ function brokerSpawnBaseEnvironment(command: SdkInternalSpawnCommand, override?:
 }
 
 function hostSessionStorageExpectation(settings: EnsureBrokerSettings): BrokerHostSessionStorageExpectation {
+	if (settings.verifiedHostSessionStorageModule !== undefined)
+		return { specifier: settings.verifiedHostSessionStorageModule, rejected: false };
 	if (settings.env === undefined) {
 		// In-process readers resolve the store through `brokerLaunchEnvironment` first, so a
 		// launch environment set by the application demands the same store from a reused broker
@@ -1562,9 +1570,10 @@ export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDi
 function brokerSpawnLaunch(
 	command: SdkInternalSpawnCommand,
 	override?: NodeJS.ProcessEnv,
+	verifiedHostSessionStorageModule?: string,
 ): BrokerLaunchEnvironmentConfig {
 	const provenance: ProjectEnvLaunchProvenance =
-		override !== undefined
+		override !== undefined || verifiedHostSessionStorageModule !== undefined
 			? { kind: "trusted" }
 			: (defaultBrokerLaunchEnvironment?.provenance ?? projectEnvLaunchProvenance(command.env, "live"));
 	const environment = brokerSpawnBaseEnvironment(command, override);
@@ -1578,7 +1587,10 @@ function brokerSpawnLaunch(
 	// The process-wide host storage module is preserved only from trusted operator
 	// configuration, never from a project dotenv. A configured-but-rejected module keeps
 	// explicit rejection state instead of becoming indistinguishable from unset.
-	const hostStorageModule = hostSessionStorageModuleLaunchState(environment);
+	const hostStorageModule =
+		verifiedHostSessionStorageModule !== undefined
+			? { specifier: verifiedHostSessionStorageModule, rejected: false }
+			: hostSessionStorageModuleLaunchState(environment);
 	for (const name of Object.keys(environment)) {
 		const normalizedName = name.toUpperCase();
 		if (
@@ -1890,7 +1902,7 @@ async function ensureBrokerOnce(
 		// Generate a nonce to bind refusal records to this specific spawn attempt,
 		// preventing false attribution from foreign brokers with colliding PIDs.
 		const spawnAttemptNonce = (await import("node:crypto")).randomUUID();
-		const launch = brokerSpawnLaunch(command, settings.env);
+		const launch = brokerSpawnLaunch(command, settings.env, settings.verifiedHostSessionStorageModule);
 		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir, BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG];
 		const env = launch.environment;
 		const cwd = brokerWorkingDirectory(command, settings.agentDir);

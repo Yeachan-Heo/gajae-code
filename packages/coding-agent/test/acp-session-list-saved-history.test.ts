@@ -282,7 +282,13 @@ test("session/list loads a host store configured only in the broker launch envir
 		resetHostSessionStorageForTests();
 	});
 	resetHostSessionStorageForTests();
-	setBrokerLaunchEnvironment({ ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule });
+	// The launch snapshot must be accounted for as an operator export. Keep the
+	// module live while it is captured, then leave it only in the launch environment.
+	const launchEnvironment = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+	delete launchEnvironment.NODE_ENV;
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+	setBrokerLaunchEnvironment(launchEnvironment);
+	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 	const storage = createSessionStorage();
 	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
 	manager.appendMessage({ role: "user", content: "launch env saved history", timestamp: Date.now() });

@@ -164,8 +164,12 @@ describe("broker session.resume with a host-supplied session store", () => {
 	it("loads a store from the broker launch environment for host launch and offline tail", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
 		const launchEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
-		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		// Bun's test runner sets NODE_ENV after launch, so it cannot be part of an
+		// accounted startup snapshot; the module stays live only while it is captured.
+		delete launchEnv.NODE_ENV;
+		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
 		setBrokerLaunchEnvironment(launchEnv);
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 		cleanups.push(async () => {
 			setBrokerLaunchEnvironment(undefined);
 		});
