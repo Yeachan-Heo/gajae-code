@@ -36,7 +36,7 @@ import {
 	type WorkflowStateMutationOwner,
 	type WorkflowStateReceipt,
 } from "../skill-state/workflow-state-contract";
-import { readAutoresearchHandoffState } from "./autoresearch-runtime";
+import { getAutoresearchPaths, readAutoresearchHandoffState } from "./autoresearch-runtime";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { applyAmbiguityFloorToEnvelope } from "./deep-interview-ambiguity";
 import { crystalMarkdown, crystalSnapshotDigest, type DeepInterviewCrystal } from "./deep-interview-crystallize";
@@ -2968,7 +2968,7 @@ interface NonCrystalExecutionApprovalRecord {
 	transcript_path: string;
 	transcript_sha256: string;
 	transcript_boundary: ExecutionApprovalTranscriptBoundary;
-	answer_provenance: ExecutionApprovalAnswerProvenance;
+	answer_provenance?: ExecutionApprovalAnswerProvenance;
 	created_at: string;
 	expires_at: string;
 }
@@ -3188,7 +3188,7 @@ async function readNonCrystalApproval(
 		!path.isAbsolute(value.transcript_path) ||
 		!isSha256(value.transcript_sha256) ||
 		!isExecutionApprovalTranscriptBoundary(value.transcript_boundary) ||
-		!isExecutionApprovalAnswerProvenance(value.answer_provenance) ||
+		(value.answer_provenance !== undefined && !isExecutionApprovalAnswerProvenance(value.answer_provenance)) ||
 		typeof value.expires_at !== "string" ||
 		!Number.isFinite(Date.parse(value.expires_at))
 	)
@@ -3378,7 +3378,7 @@ export interface DeepInterviewExecutionApprovalRecord {
 	transcript_path: string;
 	transcript_sha256: string;
 	transcript_boundary: ExecutionApprovalTranscriptBoundary;
-	answer_provenance: ExecutionApprovalAnswerProvenance;
+	answer_provenance?: ExecutionApprovalAnswerProvenance;
 	approval_stage?: "deep-interview" | "ralplan";
 	ralplan_state_path?: string;
 	ralplan_state_revision?: number;
@@ -3464,7 +3464,7 @@ function assertExecutionApprovalRecordShape(value: unknown): asserts value is De
 		!path.isAbsolute(value.transcript_path) ||
 		!isSha256(value.transcript_sha256) ||
 		!isExecutionApprovalTranscriptBoundary(value.transcript_boundary) ||
-		!isExecutionApprovalAnswerProvenance(value.answer_provenance) ||
+		(value.answer_provenance !== undefined && !isExecutionApprovalAnswerProvenance(value.answer_provenance)) ||
 		typeof value.created_at !== "string" ||
 		typeof value.expires_at !== "string"
 	)
@@ -3794,6 +3794,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 				recordPath,
 				async () => {
 					const existing = await readDeepInterviewExecutionApprovalRecord(recordPath);
+					const existingTrusted = isExecutionApprovalAnswerProvenance(existing?.answer_provenance);
 					if (existing?.status === "consumed") {
 						if (record.gate_id === existing.gate_id)
 							throw new StateCommandError(2, "deep-interview execution approval record is already consumed");
@@ -3825,7 +3826,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 							);
 						}
 					}
-					if (existing?.status === "pending") {
+					if (existing?.status === "pending" && existingTrusted) {
 						await assertExecutionApprovalSpecIdentity(existing);
 						try {
 							await assertExecutionApprovalRecordMatchesCurrentState(existing, {
@@ -4529,7 +4530,8 @@ async function assertDeepInterviewHandoffReady(
 				approval.crystal_source_digest !== (crystal.source as Record<string, unknown>).digest ||
 				typeof approval.transcript_path !== "string" ||
 				!path.isAbsolute(approval.transcript_path) ||
-				!isSha256(approval.transcript_sha256)
+				!isSha256(approval.transcript_sha256) ||
+				!isExecutionApprovalAnswerProvenance(approval.answer_provenance)
 			)
 				throw new StateCommandError(2, "deep-interview execution approval lacks explicit provenance");
 			await assertExecutionApprovalTranscriptBoundary(
@@ -5230,6 +5232,11 @@ async function handleHandoffUnlocked(
 	if (cliExecutionBoundary && !(caller === "autoresearch" && callee === "ralplan")) {
 		throw new StateCommandError(2, "--execution-boundary is only supported on autoresearch handoff to ralplan");
 	}
+	const expectedAutoresearchMissionId = flagValue(args, "--mission-id")?.trim() || undefined;
+	if (args.includes("--mission-id") && !expectedAutoresearchMissionId)
+		throw new StateCommandError(2, "--mission-id requires a non-empty mission id");
+	if (expectedAutoresearchMissionId && caller !== "autoresearch")
+		throw new StateCommandError(2, "--mission-id is only supported on autoresearch handoff");
 	const callerRead = await readExistingStateForMutation(callerPath);
 	if (callerRead.kind === "corrupt" && !forced) {
 		throw new StateCommandError(
@@ -5255,6 +5262,14 @@ async function handleHandoffUnlocked(
 	let ralplanHandoffBoundary: RalplanExecutionBoundary | undefined;
 	if (caller === "autoresearch") {
 		const handoffState = await readAutoresearchHandoffState(cwd, sessionId);
+		if (expectedAutoresearchMissionId) {
+			if (!handoffState.missionExists || handoffState.missionId !== expectedAutoresearchMissionId) {
+				throw new StateCommandError(
+					2,
+					"autoresearch mission generation changed; refusing handoff for a different mission",
+				);
+			}
+		}
 		const selection = handoffState.selection;
 		if (selection) {
 			if (selection.target !== callee) {
@@ -6126,12 +6141,18 @@ async function handleHandoff(args: readonly string[], cwd: string): Promise<Stat
 	// `{ cwd }` so the sentinel resolves against the handoff cwd rather than
 	// `process.cwd()`.
 	const handoffLock = path.join(sessionStateDir(cwd, selectors.gjcSessionId), "handoff");
+	const runHandoff = () =>
+		withWorkflowStateLock(callerPath, () => handleHandoffUnlocked(args, cwd, resolved, { callerLockHeld: true }), {
+			cwd,
+		});
 	return withWorkflowStateLock(
 		handoffLock,
 		() =>
-			withWorkflowStateLock(callerPath, () => handleHandoffUnlocked(args, cwd, resolved, { callerLockHeld: true }), {
-				cwd,
-			}),
+			resolved.caller === "autoresearch"
+				? withWorkflowStateLock(getAutoresearchPaths(cwd, selectors.gjcSessionId).missionPath, runHandoff, {
+						cwd,
+					})
+				: runHandoff(),
 		{ cwd },
 	);
 }
@@ -6396,7 +6417,8 @@ async function handleApproveExecutionRecordLocked(
 	const approvalRecord = await readDeepInterviewExecutionApprovalRecord(approvalRecordPath);
 	if (!approvalRecord)
 		throw new StateCommandError(2, "approve-execution requires a user-origin execution approval record");
-	if (!isExecutionApprovalAnswerProvenance(approvalRecord.answer_provenance))
+	const approvalProvenance = approvalRecord.answer_provenance;
+	if (!isExecutionApprovalAnswerProvenance(approvalProvenance))
 		throw new StateCommandError(2, "approve-execution requires authenticated human-origin approval provenance");
 	await assertExecutionApprovalSpecIdentity(approvalRecord);
 	await assertExecutionApprovalTranscriptBoundary(
@@ -6432,7 +6454,7 @@ async function handleApproveExecutionRecordLocked(
 			!(await isSamePathIdentity(existingReceipt.transcript_path, approvalRecord.transcript_path)) ||
 			existingReceipt.transcript_sha256 !== approvalRecord.transcript_sha256 ||
 			JSON.stringify(existingReceipt.transcript_boundary) !== JSON.stringify(approvalRecord.transcript_boundary) ||
-			existingReceipt.answer_provenance !== approvalRecord.answer_provenance ||
+			existingReceipt.answer_provenance !== approvalProvenance ||
 			existingReceipt.target !== approvalRecord.target ||
 			existingReceipt.approval_stage !== (approvalRecord.approval_stage ?? "deep-interview") ||
 			!(await samePathIdentityOrBothAbsent(existingReceipt.ralplan_state_path, approvalRecord.ralplan_state_path)) ||
@@ -6561,7 +6583,7 @@ async function handleApproveExecutionRecordLocked(
 		transcript_path: approvalRecord.transcript_path,
 		transcript_sha256: approvalRecord.transcript_sha256,
 		transcript_boundary: approvalRecord.transcript_boundary,
-		answer_provenance: approvalRecord.answer_provenance,
+		answer_provenance: approvalProvenance,
 		target: approvalRecord.target,
 		approval_stage: approvalRecord.approval_stage ?? "deep-interview",
 		...(approvalRecord.approval_stage === "ralplan"

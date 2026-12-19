@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	autoresearchRecordCritic,
+	autoresearchWrite,
 	getAutoresearchPaths,
 } from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import { deepInterviewCharacterCount } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
@@ -767,7 +768,7 @@ describe("native gjc state runtime", () => {
 				slug: "legacy-mission",
 				intake: "cold",
 				createdAt: "2026-01-01T00:00:00.000Z",
-				updatedAt: "2026-01-01T00:03:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
 			}),
 		);
 		await fs.writeFile(
@@ -816,7 +817,7 @@ describe("native gjc state runtime", () => {
 				slug: "legacy-mission",
 				intake: "cold",
 				createdAt: "2026-01-01T00:00:00.000Z",
-				updatedAt: "2026-01-01T00:03:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
 			}),
 		);
 		await fs.writeFile(
@@ -859,6 +860,61 @@ describe("native gjc state runtime", () => {
 		);
 		expect(result.status).toBe(2);
 		expect(result.stderr).toContain("requires a selected Ralplan execution boundary");
+	});
+
+	it("rejects a handoff whose captured missionId no longer matches the active mission", async () => {
+		const root = await tempDir();
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+		const mission = await autoresearchWrite({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			objective: "Bound mission",
+			mode: "web",
+			slug: "bound-mission",
+		});
+		const stale = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--mission-id",
+				"other-generation",
+				"--execution-boundary",
+				"plan-only",
+				"--json",
+			],
+			root,
+		);
+		expect(stale.status).toBe(2);
+		expect(stale.stderr).toContain("mission generation changed");
+		expect(await Bun.file(modeStatePath(root, TEST_SESSION_ID, "ralplan")).exists()).toBe(false);
+
+		const matched = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--mission-id",
+				mission.mission.missionId!,
+				"--execution-boundary",
+				"plan-only",
+				"--json",
+			],
+			root,
+		);
+		expect(matched.status, matched.stderr).toBe(0);
 	});
 
 	it("still errors when no mode is supplied and no active workflow exists", async () => {

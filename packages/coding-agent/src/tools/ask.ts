@@ -2045,6 +2045,14 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					stopGateObservation?.();
 				}
 				const decoded = gateAnswerToResult(gateQuestion, answer);
+				const brokerOrigin =
+					isExecutionApprovalQuestion && executionGateId
+						? gateEmitter.resolutionOriginForGate?.(executionGateId)
+						: undefined;
+				const executionApprovalProvenance: ExecutionApprovalAnswerProvenance | undefined =
+					brokerOrigin?.kind === "human_approval" && brokerOrigin.channel === "sdk"
+						? "sdk-human-approval"
+						: undefined;
 				return {
 					optionLabels: rawOptionLabels,
 					selectedOptions: decoded.selectedOptions,
@@ -2052,7 +2060,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					clarificationQuestion: decoded.clarificationQuestion,
 					executionGateId,
 					executionPresentation,
-					executionApprovalProvenance: isExecutionApprovalQuestion ? ("sdk-human-approval" as const) : undefined,
+					executionApprovalProvenance,
 					navigation: undefined as NavigationControls | undefined,
 					cancelled: false,
 					timedOut: false,

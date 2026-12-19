@@ -787,7 +787,7 @@ export class SessionSdkHost {
 					frame.connectionId === connectionId &&
 					this.#options.secureLocalAuthority &&
 					verifyExecutionApprovalFrame(this.#options.secureLocalAuthority, this.#options.token, frame)
-						? this.#executionApprovalGrants.consume(frame)
+						? this.#executionApprovalGrants.consume(frame, EXECUTION_APPROVAL_PROOF_FIELD)
 						: "rejected";
 				if (grant !== "accepted") {
 					await this.#send(connectionId, {

@@ -2909,7 +2909,7 @@ async function resolveSdkWorkflowGate(
 		pendingGate !== undefined &&
 		((pendingGate.stage === "deep-interview" && pendingGate.kind === "execution") ||
 			(pendingGate.stage === "ralplan" && pendingGate.kind === "approval"));
-	if (operation === "workflow.gate_answer" && executionApprovalGate && options.executionApprovalVerified !== true) {
+	if (executionApprovalGate && options.executionApprovalVerified !== true) {
 		throw Object.assign(
 			new Error("Execution approval gates require authenticated human-origin proof from a trusted local client."),
 			{ code: "operation_prohibited" },
@@ -2917,7 +2917,7 @@ async function resolveSdkWorkflowGate(
 	}
 	const response = { gate_id: id, answer, idempotency_key: idempotencyKey };
 	const resolutionOptions =
-		operation === "workflow.gate_answer" && executionApprovalGate && options.executionApprovalVerified === true
+		executionApprovalGate && options.executionApprovalVerified === true
 			? { resolutionOrigin: { kind: "human_approval" as const, channel: "sdk" as const } }
 			: undefined;
 	return await withWorkflowGateTransaction(workflowGate, id, async () => {

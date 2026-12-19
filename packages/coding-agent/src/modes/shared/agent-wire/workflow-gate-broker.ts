@@ -141,6 +141,8 @@ export interface WorkflowGateEmitter {
 	recoverAcceptedGates?(): Promise<string[]>;
 	/** Reads a durable completed resolution before any presentation claim. */
 	lookupCompletedResolution?(response: WorkflowGateResponse): WorkflowGateCompletedResolutionLookup;
+	/** Returns the broker-recorded origin for an accepted gate, if any. */
+	resolutionOriginForGate?(gateId: string): PersistedResolutionOrigin | undefined;
 	/** Supplies the active runtime turn captured immediately before a gate is opened. */
 	setRuntimeTurnProvider?(provider: (() => string | undefined) | null): void;
 	/** Permanently revoke all in-process continuation authority and reject their waiters. */
@@ -294,6 +296,10 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 	}
 	lookupCompletedResolution(response: WorkflowGateResponse): WorkflowGateCompletedResolutionLookup {
 		return this.#broker.lookupCompletedResolution(response);
+	}
+
+	resolutionOriginForGate(gateId: string): PersistedResolutionOrigin | undefined {
+		return this.#broker.resolutionOriginForGate(gateId);
 	}
 
 	prepareTerminalization(gateId: string, proof: WorkflowGateTerminalProof, owner?: object): boolean {
@@ -1377,6 +1383,11 @@ export class WorkflowGateBroker {
 		if (record?.status !== "accepted")
 			throw new WorkflowGateBrokerError("unknown_gate", `no accepted gate ${gateId}`);
 		this.store.put({ ...record, ackPolicy });
+	}
+
+	resolutionOriginForGate(gateId: string): PersistedResolutionOrigin | undefined {
+		const record = this.store.get(gateId);
+		return record?.status === "accepted" ? record.resolutionOrigin : undefined;
 	}
 
 	lookupCompletedResolution(response: WorkflowGateResponse): WorkflowGateCompletedResolutionLookup {

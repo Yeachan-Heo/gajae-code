@@ -87,10 +87,13 @@ export function verifySecureLocalFrame(
 /** Bounded host-local replay fence; contains only short-lived attestations, never request bodies or credentials. */
 export class SecureLocalGrantReplayFence {
 	readonly #used = new Map<string, number>();
-	consume(frame: Record<string, unknown>): "accepted" | "rejected" | "capacity" {
+	consume(
+		frame: Record<string, unknown>,
+		proofField = SECURE_LOCAL_PROOF_FIELD,
+	): "accepted" | "rejected" | "capacity" {
 		const now = Date.now();
 		for (const [proof, expiry] of this.#used) if (expiry < now) this.#used.delete(proof);
-		const proof = frame[SECURE_LOCAL_PROOF_FIELD];
+		const proof = frame[proofField];
 		if (typeof proof !== "string" || this.#used.has(proof)) return "rejected";
 		if (this.#used.size >= 256) return "capacity";
 		this.#used.set(proof, Number(proof.split(".", 1)[0]));

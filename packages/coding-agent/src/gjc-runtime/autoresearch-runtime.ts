@@ -849,7 +849,6 @@ async function ensureAutoresearchMissionGenerationUnderLock(input: {
 	const upgraded: AutoresearchMission = {
 		...mission,
 		missionId: crypto.randomUUID(),
-		updatedAt: new Date().toISOString(),
 	};
 	await persistAutoresearchMission({
 		cwd: input.cwd,
@@ -913,13 +912,15 @@ function latestLegacyConclusiveVerdictForMission(
 	const latest = findLatestAutoresearchVerdictEventInLedger(ledger);
 	if (!latest || verdictEventDisposition(latest) !== "conclusive") return undefined;
 	if (!isUnidentifiedLegacyConclusiveVerdict(latest)) return undefined;
-	if (latest.slug !== undefined && latest.slug !== mission.slug) return undefined;
-	if (mission.missionId) {
-		const eventTime = Date.parse(latest.timestamp);
-		const missionCreatedAt = Date.parse(mission.createdAt);
-		if (!Number.isFinite(eventTime) || !Number.isFinite(missionCreatedAt) || eventTime < missionCreatedAt)
-			return undefined;
-	}
+	// An untagged legacy verdict proves the current generation only when it names
+	// this slug and was issued after the mission's last write. Base-era rewrites
+	// retained createdAt across slug reuse, so an older verdict predating the
+	// latest mission write is ambiguous and requires a fresh verdict or clear.
+	if (latest.slug !== mission.slug) return undefined;
+	const eventTime = Date.parse(latest.timestamp);
+	const missionUpdatedAt = Date.parse(mission.updatedAt);
+	if (!Number.isFinite(eventTime) || !Number.isFinite(missionUpdatedAt) || eventTime < missionUpdatedAt)
+		return undefined;
 	return latest;
 }
 
@@ -984,6 +985,7 @@ function assertSuccessorIntakeAllowed(
 export async function autoresearchRetireConclusiveMissionAfterHandoff(
 	cwd: string,
 	sessionId?: string | null,
+	expectedMissionId?: string,
 ): Promise<AutoresearchClearReceipt | undefined> {
 	const resolvedSessionId =
 		sessionId?.trim() ||
@@ -996,6 +998,7 @@ export async function autoresearchRetireConclusiveMissionAfterHandoff(
 			if (recovery.recovered) return undefined;
 			const mission = await readAutoresearchMission(cwd, resolvedSessionId);
 			if (!mission) return undefined;
+			if (expectedMissionId !== undefined && mission.missionId !== expectedMissionId) return undefined;
 			const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
 			const latestLedgerVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
 			if (

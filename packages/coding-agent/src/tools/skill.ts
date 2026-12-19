@@ -217,6 +217,7 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				throw new ToolError(`skill tool: unknown skill "${requestedName}".${hint}`);
 			}
 
+			let autoresearchMissionId: string | undefined;
 			// Phase guard + atomic native handoff only apply to canonical workflow
 			// skills. Runtime project/user skills do not have a native mode-state,
 			// so there is no `gjc state <skill>` command to run for them.
@@ -235,6 +236,7 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 					const handoffState = resolutionSessionId
 						? await readAutoresearchHandoffState(cwd, resolutionSessionId)
 						: { missionExists: false, conclusive: false };
+					autoresearchMissionId = handoffState.missionId;
 					const selection = handoffState.selection;
 					if (selection && selection.target !== requestedName) {
 						throw new ToolError(
@@ -298,6 +300,9 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				if (autoresearchExecutionBoundary) {
 					handoffArgs.push("--execution-boundary", autoresearchExecutionBoundary);
 				}
+				if (autoresearchMissionId) {
+					handoffArgs.push("--mission-id", autoresearchMissionId);
+				}
 				const handoff = await runNativeStateCommand(handoffArgs, cwd);
 				if (handoff.status !== 0) {
 					throw new ToolError(
@@ -343,7 +348,11 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				const sessionId = activeState?.session_id?.trim() || this.#session.getSessionId?.()?.trim();
 				if (sessionId) {
 					try {
-						await autoresearchRetireConclusiveMissionAfterHandoff(this.#session.cwd, sessionId);
+						await autoresearchRetireConclusiveMissionAfterHandoff(
+							this.#session.cwd,
+							sessionId,
+							autoresearchMissionId,
+						);
 					} catch (error) {
 						autoresearchMissionRetirementFailed = true;
 						logger.warn("Autoresearch mission retirement failed after handoff dispatch", {

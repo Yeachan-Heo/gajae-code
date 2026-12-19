@@ -4334,6 +4334,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
 			hasExecutionApprovalAnswerChannel: () => true,
+			resolutionOriginForGate: () => ({ kind: "human_approval" as const, channel: "sdk" as const }),
 			emitGate: vi.fn(async () => ({ selected: ["Execute with ultragoal"] })),
 		};
 		const remote = await new AskTool(
@@ -4842,6 +4843,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 			supportsRemoteGateAnswers: () => true,
 			hasRemoteGateAnswerChannel: () => true,
 			hasExecutionApprovalAnswerChannel: () => true,
+			resolutionOriginForGate: () => ({ kind: "human_approval" as const, channel: "sdk" as const }),
 			onGateEmitted: (onGate: (gate: WorkflowGate) => void) => {
 				listener = onGate;
 				return stopObservation;
@@ -6383,7 +6385,7 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 				slug: "legacy-mission",
 				intake: "cold",
 				createdAt: "2026-01-01T00:00:00.000Z",
-				updatedAt: "2026-01-01T00:03:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
 			}),
 			"utf-8",
 		);
@@ -6433,6 +6435,64 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 			executionBoundary: "plan-only",
 			selectedOption: "ralplan",
 		});
+	});
+
+	it("does not capture a legacy verdict after an A->B->A slug history", async () => {
+		const sessionId = "ask-autoresearch-recycled-legacy";
+		const cwd = askFixture.path("recycled-legacy");
+		const paths = getAutoresearchPaths(cwd, sessionId);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy A mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+			"utf-8",
+		);
+		const legacyVerdict = {
+			eventId: "legacy-verdict",
+			event: "verdict_issued",
+			timestamp: "2026-01-01T00:01:00.000Z",
+			slug: "tokenizer-mission",
+			verdictReceipt: {
+				receiptId: "legacy-receipt",
+				status: { disposition: "conclusive" },
+				evidence: ["stale legacy verdict"],
+				caveats: [],
+				evaluator: "mission-agent",
+				issuedAt: "2026-01-01T00:01:00.000Z",
+			},
+		};
+		await fs.writeFile(paths.ledgerPath, `${JSON.stringify(legacyVerdict)}\n`, "utf-8");
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+
+		const result = await tool.execute(
+			"ask-autoresearch-recycled-legacy",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [{ label: "ralplan" }, { label: "stop" }],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toBeUndefined();
 	});
 
 	it("does not persist a custom Other answer as a handoff choice", async () => {
@@ -6588,6 +6648,60 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 });
 
 describe("AskTool execution approval review regressions", () => {
+	it("does not mint execution approval provenance from a generic broker origin", async () => {
+		const sessionId = "ask-approval-generic-origin";
+		spyOn(stateRuntime, "executionApprovalLineage").mockResolvedValue("crystal");
+		spyOn(stateRuntime, "captureExecutionApprovalPresentation").mockResolvedValue({
+			state_path: askFixture.path("generic-state.json"),
+			state_revision: 1,
+			artifact_path: askFixture.path("generic-spec.md"),
+			artifact_sha256: "b".repeat(64),
+			run_id: null,
+		});
+		spyOn(deepInterviewRuntime, "assertDeepInterviewCrystalCoversLiveTranscript").mockResolvedValue({
+			transcriptPath: askFixture.path("session.jsonl"),
+			transcriptSha256: "a".repeat(64),
+		});
+		const record = spyOn(stateRuntime, "recordDeepInterviewExecutionApproval").mockResolvedValue({
+			path: askFixture.path("deep-interview-execution-approval.json"),
+			record: { transcript_boundary: { byte_length: 1, leaf_id: null } } as DeepInterviewExecutionApprovalRecord,
+		});
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
+			resolutionOriginForGate: () => ({ kind: "generic" as const, channel: "sdk" as const }),
+			emitGate: vi.fn(async () => ({ selected: ["Execute with ultragoal"] })),
+		};
+		const tool = new AskTool(
+			createSession({
+				cwd: askFixture.path("approval-generic-origin"),
+				hasUI: false,
+				getSessionId: () => sessionId,
+				getWorkflowGateEmitter: () => gateEmitter,
+			} as Partial<ToolSession>),
+		);
+		await expect(
+			tool.execute(
+				"generic-origin-execution-choice",
+				{
+					questions: [
+						{
+							id: "deep-interview-execution",
+							question: "Choose the execution path",
+							options: [{ label: "Execute with ultragoal" }, { label: "Stop here" }],
+							workflowGate: { stage: "deep-interview", kind: "execution" } as const,
+						},
+					],
+				},
+				undefined,
+				undefined,
+				undefined,
+			),
+		).rejects.toThrow("authenticated human-origin answer provenance");
+		expect(record).not.toHaveBeenCalled();
+	});
+
 	it("rejects a headless execution approval when only a generic gate channel exists", async () => {
 		const sessionId = "ask-approval-no-human-channel";
 		const gateEmitter = {

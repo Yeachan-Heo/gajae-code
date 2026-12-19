@@ -1008,7 +1008,7 @@ describe("SkillTool", () => {
 					slug: "tokenizer-mission",
 					intake: "cold",
 					createdAt,
-					updatedAt: "2026-01-01T00:03:00.000Z",
+					updatedAt: "2026-01-01T00:00:30.000Z",
 				}),
 			);
 			const legacyLedger = [
@@ -1344,7 +1344,7 @@ describe("SkillTool", () => {
 					slug: "legacy-mission",
 					intake: "cold",
 					createdAt: "2026-01-01T00:00:00.000Z",
-					updatedAt: "2026-01-01T00:03:00.000Z",
+					updatedAt: "2026-01-01T00:00:30.000Z",
 				}),
 			);
 			await Bun.write(

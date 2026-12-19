@@ -377,7 +377,7 @@ test.each(["settled", "deadline"] as const)("canonical gate drain warns only whe
 	try {
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
-		continuation = emitter.emitGate({ stage: "ralplan", kind: "approval", schema: { type: "string" } });
+		continuation = emitter.emitGate({ stage: "deep-interview", kind: "question", schema: { type: "string" } });
 		void continuation.catch(() => {});
 		const gateId = await gateEmitted.promise;
 		expect(gateId).not.toBe("");
@@ -499,8 +499,8 @@ test.each([
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
 		const continuation = emitter.emitGate({
-			stage: "ralplan",
-			kind: "approval",
+			stage: "deep-interview",
+			kind: "question",
 			schema: { type: "string", enum: ["approve"] },
 		});
 		void continuation.catch(() => {});
@@ -16013,4 +16013,70 @@ describe("gateway prompt lifecycle attribution across host-initiated runs", () =
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});
+});
+
+test("execution-approval gates reject both workflow.plan_approve and unverified gate_answer", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-execution-gate-alias-"));
+	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>>();
+	const transport = memoryTransport(frame => {
+		if (frame.type === "control_response" && typeof frame.id === "string") {
+			pending.get(frame.id)?.resolve(frame);
+			pending.delete(frame.id);
+		}
+	});
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const gateEmitted = Promise.withResolvers<string>();
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	void continuation.catch(() => {});
+	try {
+		createSdkSessionRuntimeExtension(api, {
+			agentDir: cwd,
+			createTransport: async () => transport,
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		await handlers.get("session_start")!({}, ctx);
+		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+		const gateId = await gateEmitted.promise;
+		const ask = async (id: string, operation: "workflow.gate_answer" | "workflow.plan_approve", input: unknown) => {
+			const response = Promise.withResolvers<Record<string, unknown>>();
+			pending.set(id, response);
+			transport.feed("client", {
+				type: "control_request",
+				id,
+				operation,
+				input,
+			} as SdkFrame);
+			return await response.promise;
+		};
+		expect(
+			await ask("plan-approve", "workflow.plan_approve", {
+				id: gateId,
+				choice: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+		expect(
+			await ask("gate-answer", "workflow.gate_answer", {
+				id: gateId,
+				response: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+	} finally {
+		emitter.fence();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
 });

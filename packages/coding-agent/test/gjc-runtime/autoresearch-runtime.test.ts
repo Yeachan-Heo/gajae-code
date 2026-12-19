@@ -84,6 +84,7 @@ async function writeLegacyConclusiveMission(root: string, slug = "tokenizer-miss
 	const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
 	await fs.mkdir(paths.dir, { recursive: true });
 	const createdAt = "2026-01-01T00:00:00.000Z";
+	const updatedAt = "2026-01-01T00:00:30.000Z";
 	await Bun.write(
 		paths.missionPath,
 		JSON.stringify({
@@ -95,7 +96,7 @@ async function writeLegacyConclusiveMission(root: string, slug = "tokenizer-miss
 			slug,
 			intake: "cold",
 			createdAt,
-			updatedAt: "2026-01-01T00:03:00.000Z",
+			updatedAt,
 		}),
 	);
 	const legacyVerdict = {
@@ -903,6 +904,10 @@ describe("autoresearch ledger", () => {
 			/gjc autoresearch clear/,
 		);
 		expect((await autoresearchRead(root, TEST_SESSION_ID)).mission?.slug).toBe("tokenizer-mission");
+		const handoffState = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(handoffState.missionExists).toBe(true);
+		expect(handoffState.conclusive).toBe(false);
+		expect(handoffState.selection).toBeUndefined();
 
 		const cleared = await autoresearchClear(root, TEST_SESSION_ID);
 		expect(cleared.cleared).toBe(true);
@@ -984,6 +989,31 @@ describe("autoresearch ledger", () => {
 		const recycledState = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
 		expect(recycledState.missionId).not.toBe(first.mission.missionId);
 		expect(recycledState.conclusive).toBe(false);
+	});
+
+	it("does not retire a mission whose generation differs from the captured handoff generation", async () => {
+		const root = await tempDir();
+		const mission = await autoresearchWrite(baseMission(root));
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+
+		expect(
+			await autoresearchRetireConclusiveMissionAfterHandoff(root, TEST_SESSION_ID, "other-generation"),
+		).toBeUndefined();
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(true);
+		const retired = await autoresearchRetireConclusiveMissionAfterHandoff(
+			root,
+			TEST_SESSION_ID,
+			mission.mission.missionId!,
+		);
+		expect(retired?.cleared).toBe(true);
+		expect((await autoresearchRead(root, TEST_SESSION_ID)).exists).toBe(false);
 	});
 
 	it("does not retire a recycled slug from a previous mission generation", async () => {
