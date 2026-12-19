@@ -109,6 +109,7 @@ import {
 } from "../startup-capability";
 import type { Broker, BrokerCleanupEvidence, BrokerCleanupIdentity, BrokerResponse } from "./broker";
 import { endpointIncarnation, matchesIndexedEndpointFile, readEndpointFile } from "./endpoint-authority";
+import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import { decodeLifecycleUtf8, parseLifecycleJson } from "./lifecycle-codec";
 import type {
 	LifecycleCleanupProof,
@@ -6462,6 +6463,7 @@ async function launchInput(
 	operation: "session.create" | "session.fork" | "session.resume",
 	input: Input,
 ): Promise<SessionLaunch | BrokerResponse> {
+	if (!broker.settings.embeddedLaunchEnvVerified) return fail("unavailable", UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 	if (input.body !== undefined)
 		return fail("invalid_input", "Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const requestedCwd = lifecycleCwd(input);
