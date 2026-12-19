@@ -1760,6 +1760,27 @@ function mergeCompat<TBase extends object, TOverride extends object>(
 	return merged as TBase & TOverride;
 }
 
+function hasReasoningEffortMap(
+	compat: Model<Api>["compat"] | undefined,
+): compat is Model<Api>["compat"] & { reasoningEffortMap: Record<string, string> } {
+	if (!isRecord(compat) || !("reasoningEffortMap" in compat) || !isRecord(compat.reasoningEffortMap)) return false;
+	return Object.keys(compat.reasoningEffortMap).length > 0;
+}
+
+function omitReasoningEffortMap(compat: Model<Api>["compat"] | undefined): Model<Api>["compat"] | undefined {
+	if (!isRecord(compat) || !("reasoningEffortMap" in compat)) return compat;
+	const { reasoningEffortMap: _reasoningEffortMap, ...rest } = compat as Record<string, unknown>;
+	return rest as Model<Api>["compat"];
+}
+
+function replaceReasoningEffortMap(
+	compat: Model<Api>["compat"] | undefined,
+	reasoningEffortMap: Record<string, string>,
+): NonNullable<Model<Api>["compat"]> {
+	const withoutMap = omitReasoningEffortMap(compat);
+	return { ...(isRecord(withoutMap) ? withoutMap : {}), reasoningEffortMap } as NonNullable<Model<Api>["compat"]>;
+}
+
 function mergeProviderCompat(
 	baseCompat: Model<Api>["compat"],
 	overrideCompat: Model<Api>["compat"],
@@ -2216,14 +2237,18 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const output = resolvedModel.output ?? reference?.output;
+	const modelReasoningEffortMap = hasReasoningEffortMap(resolvedModel.compat);
+	const referenceCompat = modelReasoningEffortMap ? omitReasoningEffortMap(reference?.compat) : reference?.compat;
 	return enrichModelThinking({
 		id: resolvedModel.id,
 		name: resolvedModel.name ?? reference?.name ?? (options.useDefaults ? resolvedModel.id : undefined),
 		api: resolvedModel.api,
 		provider: resolvedModel.provider,
 		baseUrl: resolvedModel.baseUrl,
-		reasoning: resolvedModel.reasoning ?? reference?.reasoning ?? (options.useDefaults ? false : undefined),
-		thinking: resolvedModel.thinking ?? reference?.thinking,
+		reasoning:
+			resolvedModel.reasoning ??
+			(modelReasoningEffortMap ? true : (reference?.reasoning ?? (options.useDefaults ? false : undefined))),
+		thinking: resolvedModel.thinking ?? (modelReasoningEffortMap ? undefined : reference?.thinking),
 		input: input as ("text" | "image")[],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
@@ -2233,7 +2258,7 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		maxTokensSource:
 			resolvedModel.maxTokensSource ?? (reference?.maxTokensSource === "configured" ? "configured" : undefined),
 		headers: resolvedModel.headers,
-		compat: mergeCompat(reference?.compat, resolvedModel.compat),
+		compat: mergeCompat(referenceCompat, resolvedModel.compat),
 		contextPromotionTarget: resolvedModel.contextPromotionTarget,
 		wireModelId: resolvedModel.wireModelId,
 		requestTransform: resolvedModel.requestTransform,
@@ -4511,6 +4536,7 @@ export class ModelRegistry {
 	/** Merge custom models with built-in, replacing by provider+id match */
 	#mergeCustomModels(builtInModels: Model<Api>[], customModels: CustomModelOverlay[]): Model<Api>[] {
 		const merged = [...builtInModels];
+		const discoveryProviders = new Set(this.#discoveryManager.providers.map(provider => provider.provider));
 		const indexByKey = new Map<string, number>();
 		for (let i = 0; i < merged.length; i += 1) {
 			const m = merged[i];
@@ -4527,7 +4553,18 @@ export class ModelRegistry {
 				const streamIdleTimeoutMs = isRequestTransformApi(customModel.api)
 					? (customModel.streamIdleTimeoutMs ?? existingStreamIdleTimeoutMs)
 					: undefined;
-				merged[existingIndex] = enrichModelThinking({
+				// A discovered endpoint's effort map stays authoritative over seeded fallback
+				// metadata; #finalizeModels rebuilds thinking from that map. An explicit
+				// supportsReasoningEffort:false opt-out still wins.
+				const modelReasoningEffortOptOut =
+					isRecord(customModel.compat) && customModel.compat.supportsReasoningEffort === false;
+				const endpointReasoningEffortMap =
+					!modelReasoningEffortOptOut &&
+					discoveryProviders.has(customModel.provider) &&
+					hasReasoningEffortMap(existingModel.compat)
+						? existingModel.compat.reasoningEffortMap
+						: undefined;
+				const mergedModel = {
 					...existingModelWithoutStreamIdleTimeout,
 					id: customModel.id,
 					provider: customModel.provider,
@@ -4553,7 +4590,14 @@ export class ModelRegistry {
 					requestTransform: customModel.requestTransform,
 					premiumMultiplier: customModel.premiumMultiplier ?? existingModel.premiumMultiplier,
 					...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
-				} as Model<Api>);
+				} as Model<Api>;
+				merged[existingIndex] = endpointReasoningEffortMap
+					? ({
+							...mergedModel,
+							thinking: undefined,
+							compat: replaceReasoningEffortMap(mergedModel.compat, endpointReasoningEffortMap),
+						} as Model<Api>)
+					: enrichModelThinking(mergedModel);
 			} else {
 				merged.push(finalizeCustomModel(customModel, { useDefaults: true }));
 				indexByKey.set(key, merged.length - 1);
@@ -6990,10 +7034,11 @@ export class ModelRegistry {
 		let defaultEffort: string | undefined;
 
 		for (const effort of reasoningEfforts) {
-			if (impactRelay && typeof effort === "string") {
+			// Entries are `{ value, default }` records or bare effort strings
+			// (e.g. `["none", "low", "high", "max"]`).
+			if (typeof effort === "string") {
 				const value = effort.trim().toLowerCase();
-				if (!value) continue;
-				efforts.push({ value, default: false });
+				if (value) efforts.push({ value });
 				continue;
 			}
 			if (!isRecord(effort)) continue;
@@ -7004,6 +7049,10 @@ export class ModelRegistry {
 				defaultEffort = value;
 			}
 		}
+		// `none` is the endpoint's reasoning-off value, not an effort tier. When the
+		// row has no `minimal` tier, expose it as the lowest level (as the Fireworks
+		// map does with `minimal: "none"`), so disabling reasoning sends `none`.
+		const advertisesMinimal = efforts.some(e => e.value === "minimal" || e.value === "minimal-think");
 
 		if (efforts.length === 0) return undefined;
 
@@ -7019,6 +7068,9 @@ export class ModelRegistry {
 				case "minimal":
 				case "minimal-think":
 					mapped = Effort.Minimal;
+					break;
+				case "none":
+					mapped = advertisesMinimal ? undefined : Effort.Minimal;
 					break;
 				case "low":
 				case "low-think":
