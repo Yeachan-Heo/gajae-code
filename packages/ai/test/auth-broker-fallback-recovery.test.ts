@@ -140,9 +140,8 @@ describe("Auth broker fallback with recovery", () => {
 			expect(allB.every(c => !c.provider.includes(brokerAuthorityA))).toBe(true);
 
 			// Verify: direct local store access with qualified names shows isolation
-			const allLocal = localStore.listAuthCredentials();
-			const aRows = allLocal.filter(c => c.provider === `${brokerAuthorityA}:${UNSERVED_PROVIDER}`);
-			const bRows = allLocal.filter(c => c.provider === `${brokerAuthorityB}:${UNSERVED_PROVIDER}`);
+			const aRows = localStore.listAuthCredentials(`${brokerAuthorityA}:${UNSERVED_PROVIDER}`);
+			const bRows = localStore.listAuthCredentials(`${brokerAuthorityB}:${UNSERVED_PROVIDER}`);
 			expect(aRows).toHaveLength(1);
 			expect(bRows).toHaveLength(1);
 			expect((aRows[0].credential as ApiKeyCredential).key).toBe("key-from-broker-a");

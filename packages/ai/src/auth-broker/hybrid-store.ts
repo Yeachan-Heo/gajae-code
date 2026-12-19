@@ -1018,10 +1018,20 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/** Resolve a proved broker-id translation whose portable selector still selects one active local row. */
-	resolveFallbackCredentialPin(provider: string, brokerCredentialId: number): AuthCredentialSelector | undefined {
+	resolveFallbackCredentialPin(
+		provider: string,
+		brokerCredentialId: number,
+		expectedBrokerIncarnation?: string,
+	): AuthCredentialSelector | undefined {
 		if (!this.#brokerAuthority) return undefined;
 		const incarnation = this.#resolutionBrokerIncarnation;
 		if (!incarnation) return undefined;
+		if (
+			expectedBrokerIncarnation !== undefined &&
+			(!expectedBrokerIncarnation.trim() || expectedBrokerIncarnation !== incarnation)
+		) {
+			return undefined;
+		}
 		this.#refreshLocalProviders();
 		if (!this.#localProviders.has(provider)) return undefined;
 		const local = this.#local;

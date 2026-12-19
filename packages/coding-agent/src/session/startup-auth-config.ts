@@ -118,6 +118,14 @@ export function brokerCredentialStoreIdentity(url: string, incarnation?: string)
 	return incarnation ? `broker:${url}#${incarnation}` : `broker:${url}`;
 }
 
+/** Extract the durable incarnation suffix from a broker store identity, if present. */
+export function parseBrokerCredentialStoreIncarnation(identity: string | undefined): string | undefined {
+	if (!identity?.startsWith("broker:")) return undefined;
+	const separator = identity.lastIndexOf("#");
+	if (separator <= "broker:".length || separator === identity.length - 1) return undefined;
+	return identity.slice(separator + 1);
+}
+
 export function isValidPersistedCredentialSelector(value: string): boolean {
 	return parsePersistedCredentialSelector(value) !== undefined;
 }

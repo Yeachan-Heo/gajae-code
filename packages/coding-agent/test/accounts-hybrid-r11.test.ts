@@ -4,9 +4,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	AuthBrokerClient,
 	type AuthBrokerServerHandle,
 	AuthStorage,
 	getBundledModel,
+	HybridAuthCredentialStore,
 	RemoteAuthCredentialStore,
 	SqliteAuthCredentialStore,
 	startAuthBroker,
@@ -316,13 +318,89 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 				expect(reconciled.credentialPinStoreIdentity).toBe(legacyIdentity);
 				const sessionStorage = session.modelRegistry.authStorage;
 				expect(sessionStorage.hasSessionCredentialUnavailable("anthropic", session.credentialSessionId)).toBe(true);
-				await expect(sessionStorage.getApiKey("anthropic", session.credentialSessionId)).rejects.toThrow(
-					/unavailable/,
-				);
+				await expect(
+					session.modelRegistry.getApiKeyForProvider("anthropic", session.credentialSessionId),
+				).rejects.toThrow(/unavailable/);
 			} finally {
 				await session.dispose();
 			}
 		} finally {
+			await settings.close();
+		}
+	});
+
+	test("R20 delayed snapshot cannot reconcile a legacy URL-only pin against a replacement incarnation", async () => {
+		const url = new URL(server.url);
+		await server.close();
+		brokerStorage.close();
+		brokerStorage = new AuthStorage(await SqliteAuthCredentialStore.open(path.join(dir, "delayed-replacement.db")));
+		server = startAuthBroker({
+			storage: brokerStorage,
+			bind: `${url.hostname}:${url.port}`,
+			bearerTokens: ["token"],
+			disableRefresher: true,
+		});
+		const replacementIncarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const legacyIdentity = `broker:${server.url}`;
+		local.replaceAuthCredentialsForProvider(`${authority}:anthropic`, [oauth("replacement@example.com", "org-b")]);
+		local.writeFallbackPinReconciliation(
+			authority,
+			"anthropic",
+			42,
+			{ kind: "email", value: "replacement@example.com" },
+			replacementIncarnation,
+		);
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		const client = new AuthBrokerClient({ url: server.url, token: "token" });
+		const brokerStore = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		const hybridStore = new HybridAuthCredentialStore({
+			broker: brokerStore,
+			local,
+			brokerAuthority: authority,
+		});
+		const authStorage = new AuthStorage(hybridStore, {
+			sourceLabel: `broker ${server.url}`,
+			credentialStoreIdentity: legacyIdentity,
+		});
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:42" } },
+				{ path: "auth.credentialPinStoreIdentity", op: "set", value: legacyIdentity },
+			]);
+			await brokerStore.refreshSnapshot();
+			expect(brokerStore.brokerIncarnation).toBe(replacementIncarnation);
+			using _offline = hookFetch((input, init, next) =>
+				String(input).startsWith(server.url) ? next(input, init) : Response.json({ data: [] }),
+			);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				authStorage,
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt() {} },
+				startupAuthConfig: await resolveStartupAuthConfig(dir),
+				settings,
+				sessionManager: SessionManager.inMemory(dir),
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				deferOptionalModelRefresh: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+			});
+			try {
+				const reconciled = await resolveStartupAuthConfig(dir);
+				expect(reconciled.credentialPins).toEqual({ anthropic: "id:42" });
+				expect(reconciled.credentialPinStoreIdentity).toBe(legacyIdentity);
+				const sessionStorage = session.modelRegistry.authStorage;
+				expect(sessionStorage.hasSessionCredentialUnavailable("anthropic", session.credentialSessionId)).toBe(true);
+				await expect(
+					session.modelRegistry.getApiKeyForProvider("anthropic", session.credentialSessionId),
+				).rejects.toThrow(/unavailable/);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			authStorage.close();
 			await settings.close();
 		}
 	});

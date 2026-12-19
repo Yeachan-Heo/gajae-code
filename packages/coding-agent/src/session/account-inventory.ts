@@ -676,21 +676,25 @@ function selectorMatchesRemovedRow(
 	removedIds: ReadonlySet<number>,
 ): boolean {
 	if (parsed.kind === "id") return removedIds.has(Number(parsed.value));
-	const removedRows = inventory.filter(row => row.provider === provider && removedIds.has(row.id));
-	if (removedRows.length === 0) return false;
-	if (parsed.kind === "email") {
-		return removedRows.some(row => row.email?.trim().toLowerCase() === parsed.value.trim().toLowerCase());
-	}
-	if (parsed.kind === "account") return removedRows.some(row => row.accountId === parsed.value);
 	if (parsed.kind === "org") {
+		// Follow the resolver's exact-ID precedence across the whole inventory: a
+		// removed row's display name must not clear a pin that names another row's ID.
 		const wanted = parsed.value.trim().toLowerCase();
-		const exactRows = inventory.filter(
-			row => row.provider === provider && row.organizationId?.trim().toLowerCase() === wanted,
-		);
-		if (exactRows.length > 0) return exactRows.some(row => removedIds.has(row.id));
-		return removedRows.some(row => row.organizationName?.trim().toLowerCase() === wanted);
+		const providerRows = inventory.filter(row => row.provider === provider);
+		const exactIdRows = providerRows.filter(row => row.organizationId?.trim().toLowerCase() === wanted);
+		if (exactIdRows.length > 0) return exactIdRows.some(row => removedIds.has(row.id));
+		return providerRows.some(row => removedIds.has(row.id) && row.organizationName?.trim().toLowerCase() === wanted);
 	}
-	return removedRows.some(row => row.projectId === parsed.value);
+	return inventory.some(
+		row =>
+			row.provider === provider &&
+			removedIds.has(row.id) &&
+			(parsed.kind === "email"
+				? row.email?.trim().toLowerCase() === parsed.value.trim().toLowerCase()
+				: parsed.kind === "account"
+					? row.accountId === parsed.value
+					: row.projectId === parsed.value),
+	);
 }
 
 /**
