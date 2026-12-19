@@ -15,6 +15,7 @@ import {
 	exactRestore,
 	exactUnlinkDirect,
 	exactUnlinkOpenFile,
+	linkNoReplacePathAsync,
 	openRecoveryFsRoot,
 	renameDirectoryNoReplacePathAsync,
 	renameNoReplacePathAsync,
@@ -260,11 +261,13 @@ export const FileLockTestHooks: {
 	afterForeignTransitionMissing?: (transitionPath: string) => void | Promise<void>;
 	beforeRemovalRecordUnlink?: (recordPath: string) => boolean | Promise<boolean>;
 	beforeRemovalOwnerPublish?: (transitionPath: string) => void | Promise<void>;
+	beforeFencedOwnerTempOpen?: (lockPath: string) => void | Promise<void>;
 	cleanupPendingStaging?: (stagingPath: string) => Promise<void>;
 	stagingRootIdentity?: (stagingPath: string) => FileLockStagingRootIdentity | Promise<FileLockStagingRootIdentity>;
 	nativePublicationBindings?: () => {
 		renameNoReplacePathAsync: typeof renameNoReplacePathAsync;
 		renameDirectoryNoReplacePathAsync: typeof renameDirectoryNoReplacePathAsync;
+		linkNoReplacePathAsync?: typeof linkNoReplacePathAsync;
 	};
 	stagingIdentityEvidence?: () => {
 		processIncarnation: string | null;
@@ -2310,9 +2313,10 @@ function isValidNativeNoReplaceResult(value: unknown): value is NativeNoReplaceR
 	return value.mutationState === "unknown" && value.durabilityState === "not_provable";
 }
 
-function isSuccessfulNativePublication(value: unknown, operation: "primary" | "directory"): boolean {
+function isSuccessfulNativePublication(value: unknown, operation: "primary" | "directory" | "link"): boolean {
 	if (!isValidNativeNoReplaceResult(value) || !value.ok) return false;
 	if (operation === "directory") return value.primitive === "mkdirat_renameat_noreplace";
+	if (operation === "link") return value.primitive === "linkat_noreplace";
 	// Native code records the primitive it actually invoked in the receipt. That
 	// primitive is the producer-platform evidence; process.platform is only ambient
 	// capability metadata and may be overridden by a coordinator discovery test.
@@ -3871,6 +3875,7 @@ async function publishFencedOwnerRecord(
 		infoDir,
 		`${LOCK_FENCED_OWNER_TEMP_PREFIX}${process.pid}.${crypto.randomBytes(12).toString("base64url")}.tmp`,
 	);
+	await FileLockTestHooks.beforeFencedOwnerTempOpen?.(lockPath);
 	try {
 		const handle = await fs.open(staged, "wx", 0o600);
 		try {
@@ -3881,17 +3886,19 @@ async function publishFencedOwnerRecord(
 		}
 	} catch (error) {
 		await fs.rm(staged, { force: true }).catch(() => undefined);
-		if ((error as NodeJS.ErrnoException).code === "EEXIST" || isTransientReleaseError(error)) return false;
+		if ((error as NodeJS.ErrnoException).code === "EEXIST" || isEnoent(error) || isTransientReleaseError(error))
+			return false;
 		throw error;
 	}
 	try {
-		const published = await publishNoReplaceWithTransientRetry(
-			renameNoReplacePathAsync,
-			staged,
-			ownerPath,
-			retryBudget.signal,
-		);
-		return published.ok;
+		const publication = FileLockTestHooks.nativePublicationBindings?.();
+		const rename = publication?.renameNoReplacePathAsync ?? renameNoReplacePathAsync;
+		const published = await publishNoReplaceWithTransientRetry(rename, staged, ownerPath, retryBudget.signal);
+		if (isSuccessfulNativePublication(published, "primary")) return true;
+		if (!isPreMutationUnsupportedRenameResult(published)) return false;
+		const link = publication?.linkNoReplacePathAsync ?? linkNoReplacePathAsync;
+		const linked = await publishNoReplaceWithTransientRetry(link, staged, ownerPath, retryBudget.signal);
+		return isSuccessfulNativePublication(linked, "link");
 	} finally {
 		await fs.rm(staged, { force: true }).catch(() => undefined);
 	}
@@ -4171,7 +4178,14 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 				const state: LocalLockState = { owner: claimed.owner, status: "held" };
 				localLockStates.set(localKey, state);
 				fileLockDirIdentities.set(claimed.owner, claimed.identity);
-				opts.onAcquired?.();
+				try {
+					opts.onAcquired?.();
+				} catch (error) {
+					state.releasePath = lockPath;
+					state.status = "release_pending";
+					scheduleReleasePendingRetry(lockPath, localKey, state);
+					throw error;
+				}
 				return () => releaseLock(lockPath, claimed.owner, localKey);
 			}
 		}

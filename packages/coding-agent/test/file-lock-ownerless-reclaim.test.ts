@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { acquireFileLock, FileLockTestHooks } from "@gajae-code/coding-agent/config/file-lock";
+import type { NativeNoReplaceResult } from "@gajae-code/natives";
 import { registerOwnedDeletionRoot } from "../../../scripts/safe-cleanup";
 
 const tempDirs: { path: string; forget: () => void }[] = [];
@@ -15,6 +16,8 @@ beforeEach(() => {
 
 afterEach(async () => {
 	FileLockTestHooks.cleanupPendingStaging = undefined;
+	FileLockTestHooks.nativePublicationBindings = undefined;
+	FileLockTestHooks.beforeFencedOwnerTempOpen = undefined;
 	if (origEnv) process.env.GJC_CODING_AGENT_DIR = origEnv;
 	else delete process.env.GJC_CODING_AGENT_DIR;
 
@@ -248,6 +251,126 @@ test("serializes concurrent acquirers over an aged ownerless lock when fencing i
 	};
 	await Promise.all([run(), run()]);
 	expect(maxActive).toBe(1);
+	expect(await fs.exists(lockPath)).toBe(false);
+});
+
+test("uses the regular-file link fallback when fenced owner rename is unsupported", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "8-link-fallback", "index.jsonl");
+	const lockPath = `${filePath}.lock`;
+	await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(lockPath, { mode: 0o700 });
+	const past = new Date(Date.now() - 60_000);
+	await fs.utimes(lockPath, past, past);
+
+	const unsupportedRename: NativeNoReplaceResult = {
+		ok: false,
+		code: "atomic_unavailable",
+		mutationState: "not_committed",
+		durabilityState: "not_attempted",
+		reason: "atomic_unavailable",
+		primitive: "renameat2_noreplace",
+		phase: "rename",
+		diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+	};
+	const destinationExists: NativeNoReplaceResult = {
+		...unsupportedRename,
+		code: "destination_exists",
+		reason: "destination_exists",
+	};
+	const linkSuccess: NativeNoReplaceResult = {
+		ok: true,
+		mutationState: "committed",
+		durabilityState: "not_attempted",
+		reason: "none",
+		primitive: "linkat_noreplace",
+		phase: "complete",
+		diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+	};
+	const ownerPath = path.join(lockPath, "info", "owner");
+	let linkCalls = 0;
+	FileLockTestHooks.nativePublicationBindings = () => ({
+		renameNoReplacePathAsync: async (_source, destination) =>
+			path.resolve(destination) === path.resolve(ownerPath) ? unsupportedRename : destinationExists,
+		renameDirectoryNoReplacePathAsync: async () => {
+			throw new Error("directory fallback must not be used for owner records");
+		},
+		linkNoReplacePathAsync: async (source, destination) => {
+			linkCalls += 1;
+			await fs.link(source, destination);
+			return linkSuccess;
+		},
+	});
+
+	const release = await acquireFileLock(filePath, {
+		retries: 2,
+		retryDelayMs: 5,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	try {
+		expect(linkCalls).toBe(1);
+		expect(await fs.readdir(path.join(lockPath, "info"))).toEqual(["owner"]);
+		expect(JSON.parse(await fs.readFile(ownerPath, "utf8"))).toMatchObject({ pid: process.pid });
+	} finally {
+		await release();
+	}
+	expect(await fs.exists(lockPath)).toBe(false);
+});
+
+test("retries when a competing claim removes the lock before fenced owner staging", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "9-claim-race", "index.jsonl");
+	const lockPath = `${filePath}.lock`;
+	await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(lockPath, { mode: 0o700 });
+	const past = new Date(Date.now() - 60_000);
+	await fs.utimes(lockPath, past, past);
+
+	let raced = 0;
+	FileLockTestHooks.beforeFencedOwnerTempOpen = async lock => {
+		if (raced++ > 0) return;
+		await fs.rm(lock, { recursive: true, force: true });
+	};
+	const release = await acquireFileLock(filePath, {
+		retries: 3,
+		retryDelayMs: 5,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	try {
+		expect(raced).toBe(1);
+		expect(await fs.exists(lockPath)).toBe(true);
+	} finally {
+		await release();
+	}
+	expect(await fs.exists(lockPath)).toBe(false);
+});
+
+test("releases a fenced claim when onAcquired throws", async () => {
+	const tempRoot = await createTempDir();
+	const filePath = path.join(tempRoot, "10-on-acquired", "index.jsonl");
+	const lockPath = `${filePath}.lock`;
+	await fs.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+	await fs.mkdir(lockPath, { mode: 0o700 });
+	const past = new Date(Date.now() - 60_000);
+	await fs.utimes(lockPath, past, past);
+
+	const failure = new Error("claim callback failed");
+	await expect(
+		acquireFileLock(filePath, {
+			retries: 2,
+			retryDelayMs: 5,
+			reclaimEmptyOwnerlessAfterMs: 5_000,
+			onAcquired: () => {
+				throw failure;
+			},
+		}),
+	).rejects.toBe(failure);
+	const release = await acquireFileLock(filePath, {
+		retries: 5,
+		retryDelayMs: 5,
+		reclaimEmptyOwnerlessAfterMs: 5_000,
+	});
+	await release();
 	expect(await fs.exists(lockPath)).toBe(false);
 });
 
