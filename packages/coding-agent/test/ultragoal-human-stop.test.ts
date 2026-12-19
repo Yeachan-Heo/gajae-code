@@ -948,6 +948,76 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).not.toBe("held");
 	});
 
+	test("force-stop confirmation suppresses a fired continuation and re-arms it only when declined", async () => {
+		const h = await harness();
+		let continuation: (() => void) | undefined;
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void) => {
+			continuation = callback;
+			return 1;
+		}) as unknown as typeof setTimeout);
+		try {
+			h.goal.scheduleContinuation();
+		} finally {
+			timer.mockRestore();
+		}
+		expect(continuation).toBeDefined();
+		const approval = Promise.withResolvers<boolean>();
+		h.setConfirm(approval.promise);
+		const dropping = h.goal.handleCommand("drop --force");
+		expect(h.confirmations()).toBe(1);
+
+		// A callback that fires while the confirmation is open must not start a hidden turn.
+		continuation!();
+		expect(h.submissions).toEqual([]);
+
+		const rearm = vi.spyOn(globalThis, "setTimeout");
+		try {
+			approval.resolve(false);
+			await dropping;
+			expect(rearm).toHaveBeenCalledTimes(1);
+		} finally {
+			rearm.mockRestore();
+			h.goal.cancelContinuation();
+		}
+		expect(h.errors).toEqual([]);
+		expect(h.session.getGoalModeState()?.goal.status).toBe("active");
+		expect(h.session.getGoalModeState()?.enabled).toBe(true);
+	});
+
+	test("force-stop confirmation completes after suppressing a fired continuation callback", async () => {
+		const h = await harness();
+		let continuation: (() => void) | undefined;
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void) => {
+			continuation = callback;
+			return 1;
+		}) as unknown as typeof setTimeout);
+		try {
+			h.goal.scheduleContinuation();
+		} finally {
+			timer.mockRestore();
+		}
+		expect(continuation).toBeDefined();
+		const approval = Promise.withResolvers<boolean>();
+		h.setConfirm(approval.promise);
+		const dropping = h.goal.handleCommand("drop --force");
+		expect(h.confirmations()).toBe(1);
+		continuation!();
+		expect(h.submissions).toEqual([]);
+		const rearm = vi.spyOn(globalThis, "setTimeout");
+		try {
+			approval.resolve(true);
+			await dropping;
+			expect(rearm).not.toHaveBeenCalled();
+		} finally {
+			rearm.mockRestore();
+			h.goal.cancelContinuation();
+		}
+		expect(h.errors).toEqual([]);
+		expect(h.confirmations()).toBe(1);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(h.aborts()).toBe(1);
+	});
+
 	test("pending continuation callback and pending create request cannot recreate a cancelled run", async () => {
 		const h = await harness();
 		let continuation: (() => void) | undefined;

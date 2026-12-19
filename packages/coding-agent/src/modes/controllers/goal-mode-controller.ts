@@ -77,6 +77,7 @@ export class GoalModeController {
 	#turnHadToolCalls = false;
 	#continuationTurnInFlight = false;
 	#suppressNextContinuation = false;
+	#goalStopConfirmationPending = false;
 	#goalTurnToolStarts = new Map<string, { toolName: string; argsKey: string }>();
 	#goalTurnOutcomes: TimeoutToolOutcome[] = [];
 	#goalTurnUnpaired = false;
@@ -147,6 +148,7 @@ export class GoalModeController {
 
 	scheduleContinuation(): void {
 		this.cancelContinuation();
+		if (this.#goalStopConfirmationPending) return;
 		if (this.ctx.session.isAwaitingJobs) {
 			this.#continuationTurnInFlight = false;
 			return;
@@ -161,6 +163,7 @@ export class GoalModeController {
 		if (!prompt) return;
 		this.#continuationTimer = setTimeout(() => {
 			this.#continuationTimer = undefined;
+			if (this.#goalStopConfirmationPending) return;
 			if (this.ctx.session.isAwaitingJobs) return;
 			if (!this.ctx.inputCallback || !this.#enabled || this.#paused) return;
 			if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
@@ -632,16 +635,32 @@ export class GoalModeController {
 			const goalId = goal?.id;
 			const source = goal?.provenance?.source;
 			const runId = goal?.provenance?.source === "ultragoal" ? goal.provenance.runId : undefined;
-			const result = (await confirmInteractiveGoalStop(
-				() => this.ctx.session,
-				() =>
-					this.ctx.showHookConfirm(
-						"Stop and drop this goal?",
-						"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
-					),
-				() => this.cancelContinuation(),
-			)) as { execution?: { turn?: string; ownedWork?: string } } | undefined;
-			if (!result || this.ctx.session !== session) return;
+			this.cancelContinuation();
+			this.#goalStopConfirmationPending = true;
+			let result: { execution?: { turn?: string; ownedWork?: string } } | undefined;
+			try {
+				result = (await confirmInteractiveGoalStop(
+					() => this.ctx.session,
+					() =>
+						this.ctx.showHookConfirm(
+							"Stop and drop this goal?",
+							"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
+						),
+					() => this.cancelContinuation(),
+				)) as { execution?: { turn?: string; ownedWork?: string } } | undefined;
+			} finally {
+				this.#goalStopConfirmationPending = false;
+			}
+			if (!result) {
+				if (
+					this.ctx.session === session &&
+					session.sessionManager.getSessionId() === sessionId &&
+					session.sessionManager.getCwd() === cwd
+				)
+					this.scheduleContinuation();
+				return;
+			}
+			if (this.ctx.session !== session) return;
 			// Cleanup can outlive a switch on the same AgentSession. A successful drop clears the goal.
 			if (session.sessionManager.getSessionId() !== sessionId || session.sessionManager.getCwd() !== cwd) return;
 			const current = session.getGoalModeState()?.goal;
