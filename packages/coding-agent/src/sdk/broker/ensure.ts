@@ -25,6 +25,7 @@ import {
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
 import {
 	HOST_SESSION_STORAGE_MODULE_ENV,
+	normalizeHostSessionStorageModuleSpecifier,
 	resolveConfiguredHostSessionStorageModule,
 	setBrokerLaunchHostSessionStorageEnvironment,
 } from "../../session/host-session-storage";
@@ -727,7 +728,11 @@ function brokerMatchesHostStorageExpectation(
 		return discovery.hostSessionStorageRejected === 1 || discovery.hostSessionStorageModule !== undefined;
 	if (expected.specifier === undefined)
 		return discovery.hostSessionStorageModule === undefined && discovery.hostSessionStorageRejected !== 1;
-	return discovery.hostSessionStorageModule === expected.specifier && discovery.hostSessionStorageRejected !== 1;
+	if (discovery.hostSessionStorageModule === undefined || discovery.hostSessionStorageRejected === 1) return false;
+	return (
+		normalizeHostSessionStorageModuleSpecifier(discovery.hostSessionStorageModule) ===
+		normalizeHostSessionStorageModuleSpecifier(expected.specifier)
+	);
 }
 
 /**
@@ -908,7 +913,8 @@ function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
 			}
 			trustedValue = trusted;
 		}
-		if (!rejected && trustedValue !== undefined) trustedValues.add(trustedValue);
+		if (!rejected && trustedValue !== undefined)
+			trustedValues.add(normalizeHostSessionStorageModuleSpecifier(trustedValue));
 	}
 	if (trustedValues.size === 0) return { rejected: true };
 	if (trustedValues.size > 1)
@@ -1540,7 +1546,7 @@ export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | unde
 			: undefined,
 	);
 	defaultBrokerLaunchEnvironment = { environment: filtered, provenance };
-	setBrokerLaunchHostSessionStorageEnvironment(environment);
+	setBrokerLaunchHostSessionStorageEnvironment(filtered);
 }
 
 /**

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { brokerSpawnEnvironmentForTest } from "../src/sdk/broker/ensure";
 
 const ENV = "GJC_SESSION_STORAGE_MODULE";
@@ -102,6 +103,11 @@ describe.each([
 
 	it("loads a trusted operator module path the project does not declare", async () => {
 		expect(await probe({ inherited: MODULE, autoload })).toEqual({ result: "loaded", marker: true });
+	});
+
+	it("loads a trusted operator module named by a case-insensitive file URL", async () => {
+		const fileUrl = pathToFileURL(MODULE).href.replace(/^file:/iu, "FILE:");
+		expect(await probe({ inherited: fileUrl, autoload })).toEqual({ result: "loaded", marker: true });
 	});
 
 	it("loads a trusted operator module path that overrides a different project declaration", async () => {

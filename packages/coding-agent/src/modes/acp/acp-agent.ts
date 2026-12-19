@@ -90,6 +90,7 @@ import {
 	type AcpIndexedSessionRow,
 	type AcpSessionHistoryRow,
 	AcpSessionListCursors,
+	type AcpSessionListPage,
 	acpSessionInfos,
 	listAcpSavedTranscripts,
 	mergeAcpSessionHistory,
@@ -442,6 +443,7 @@ type BrokerSession = {
 	sessionId: string;
 	locator?: { cwd?: string; worktreeRoot?: string | null; stateRoot?: string };
 	live?: boolean;
+	terminal?: boolean;
 	endpointGeneration?: number;
 	endpointMtimeMs?: number;
 	title?: string;
@@ -568,6 +570,7 @@ function acpIndexedSessionRows(
 		rows.push({
 			sessionId: value.sessionId,
 			cwd: value.locator.cwd,
+			...(value.terminal === true ? { terminal: true } : {}),
 			...(typeof value.title === "string" && value.title ? { title: value.title } : {}),
 			...(activityMs === undefined ? {} : { activityMs }),
 		});
@@ -2295,15 +2298,20 @@ export class AcpAgent implements AcpAgentHandlers {
 	async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
 		if (params.cwd) this.#assertAbsoluteCwd(params.cwd);
 		const canonicalCwd = params.cwd ? await canonicalSessionCwd(params.cwd) : undefined;
-		const connection = await this.#brokerConnection();
-		const page = params.cursor
-			? this.#sessionListCursors.resume(params.cursor, canonicalCwd)
-			: this.#sessionListCursors.start(
-					canonicalCwd,
-					await this.#sessionHistory(connection, params.cwd, canonicalCwd),
-				);
+		let page: AcpSessionListPage;
+		if (params.cursor) {
+			// A continuation serves its immutable local snapshot; it must not require a live broker.
+			page = this.#sessionListCursors.resume(params.cursor, canonicalCwd);
+		} else {
+			const connection = await this.#brokerConnection();
+			page = this.#sessionListCursors.start(
+				canonicalCwd,
+				await this.#sessionHistory(connection, params.cwd, canonicalCwd),
+				connection.hostSessionStorageModule,
+			);
+		}
 		return {
-			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata, connection.hostSessionStorageModule),
+			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata, page.hostSessionStorageModule),
 			...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
 		};
 	}
@@ -2346,7 +2354,7 @@ export class AcpAgent implements AcpAgentHandlers {
 			scopedIds.add(candidate.sessionId);
 			scoped.push(session);
 		}
-		const transcripts = await listAcpSavedTranscripts({
+		const saved = await listAcpSavedTranscripts({
 			agentDir: this.#agentDir,
 			...(cwd ? { cwd, canonicalCwd } : {}),
 			...(connection.hostSessionStorageModule ? { brokerVerifiedModule: connection.hostSessionStorageModule } : {}),
@@ -2354,7 +2362,8 @@ export class AcpAgent implements AcpAgentHandlers {
 		return mergeAcpSessionHistory(
 			acpIndexedSessionRows(scoped, this.#knownSessionMetadata),
 			indexedIds,
-			transcripts.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
+			saved.rows.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
+			{ hostStored: saved.hostStored },
 		);
 	}
 

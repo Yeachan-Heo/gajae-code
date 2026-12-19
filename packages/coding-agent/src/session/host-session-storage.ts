@@ -13,7 +13,7 @@
  * falls back to plaintext file storage when a store was asked for.
  */
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
@@ -104,18 +104,52 @@ export function resolveHostSessionStorageModule(
 			}
 			trustedValue = trusted;
 		}
-		if (!rejected && trustedValue !== undefined) trustedValues.add(trustedValue);
+		if (!rejected && trustedValue !== undefined)
+			trustedValues.add(normalizeHostSessionStorageModuleSpecifier(trustedValue));
 	}
 	if (trustedValues.size === 0) return { kind: "untrusted" };
 	if (trustedValues.size > 1) return { kind: "ambiguous" };
 	return { kind: "trusted", specifier: [...trustedValues][0]! };
 }
 
+const INVALID_MODULE_SPECIFIER_MESSAGE = `${HOST_SESSION_STORAGE_MODULE_ENV} must be an absolute path or a file: URL.`;
+
 function moduleUrl(specifier: string): string {
-	if (specifier.startsWith("file:")) return specifier;
-	if (!path.isAbsolute(specifier))
-		throw new Error(`${HOST_SESSION_STORAGE_MODULE_ENV} must be an absolute path or a file: URL.`);
-	return pathToFileURL(specifier).href;
+	const trimmed = specifier.trim();
+	if (path.isAbsolute(trimmed)) return pathToFileURL(trimmed).href;
+	let url: URL;
+	try {
+		url = new URL(trimmed);
+	} catch {
+		throw new Error(INVALID_MODULE_SPECIFIER_MESSAGE);
+	}
+	if (url.protocol !== "file:") throw new Error(INVALID_MODULE_SPECIFIER_MESSAGE);
+	return url.href;
+}
+
+/**
+ * One identity for every spelling of the same module specifier. Absolute paths and their
+ * equivalent `file:` URLs (URL schemes are case-insensitive) collapse to the same path when the
+ * URL names a local file, so broker discovery, reuse checks, and the module cache compare one
+ * value while genuinely different modules keep distinct identities.
+ */
+export function normalizeHostSessionStorageModuleSpecifier(specifier: string): string {
+	const trimmed = specifier.trim();
+	if (trimmed.length === 0) return trimmed;
+	if (path.isAbsolute(trimmed)) return path.resolve(trimmed);
+	try {
+		const url = new URL(trimmed);
+		if (url.protocol === "file:") {
+			try {
+				return path.resolve(fileURLToPath(url));
+			} catch {
+				return url.href;
+			}
+		}
+	} catch {
+		// Not URL syntax; keep the literal spelling so it still fails validation consistently.
+	}
+	return trimmed;
 }
 
 export function isValidHostSessionStorageModuleSpecifier(specifier: unknown): specifier is string {
@@ -161,10 +195,11 @@ export function resolveConfiguredHostSessionStorageModule(): HostStorageModuleRe
 }
 
 function loadHostSessionStorageSpecifier(specifier: string): Promise<HostSessionStorage> {
-	let pending = cache.get(specifier);
+	const identity = normalizeHostSessionStorageModuleSpecifier(specifier);
+	let pending = cache.get(identity);
 	if (!pending) {
 		pending = (async () => {
-			const loaded = (await import(moduleUrl(specifier))) as {
+			const loaded = (await import(moduleUrl(identity))) as {
 				createSessionStorage?: unknown;
 				default?: unknown;
 			};
@@ -173,8 +208,8 @@ function loadHostSessionStorageSpecifier(specifier: string): Promise<HostSession
 				throw new Error(`Host session storage module ${specifier} must export createSessionStorage().`);
 			return assertHostSessionStorage(await (factory as HostSessionStorageFactory)(), specifier);
 		})();
-		cache.set(specifier, pending);
-		pending.catch(() => cache.delete(specifier));
+		cache.set(identity, pending);
+		pending.catch(() => cache.delete(identity));
 	}
 	return pending;
 }
@@ -196,10 +231,8 @@ export function loadHostSessionStorage(
 ): Promise<HostSessionStorage> | undefined {
 	if (options.brokerVerifiedModule !== undefined) {
 		if (!isValidHostSessionStorageModuleSpecifier(options.brokerVerifiedModule))
-			return Promise.reject(
-				new Error(`${HOST_SESSION_STORAGE_MODULE_ENV} must be an absolute path or a file: URL.`),
-			);
-		return loadHostSessionStorageSpecifier(options.brokerVerifiedModule.trim());
+			return Promise.reject(new Error(INVALID_MODULE_SPECIFIER_MESSAGE));
+		return loadHostSessionStorageSpecifier(options.brokerVerifiedModule);
 	}
 	const resolvedEnv = env ?? brokerLaunchEnvironment ?? process.env;
 	const resolution =

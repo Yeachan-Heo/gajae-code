@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Broker } from "../src/sdk/broker/broker";
 import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { ensureBroker, isBrokerReusable, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
@@ -657,6 +658,41 @@ describe("broker host session storage configuration reuse", () => {
 			// attach to a broker launched with one; an unconfigured incumbent stays reusable.
 			expect(await isBrokerReusable(fresh, { rejected: false })).toBe(false);
 			expect(await isBrokerReusable(old, { rejected: false })).toBe(true);
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
+
+	it("reuses a broker across equivalent file URL and absolute path host-store spellings", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-spelling-"));
+		const agentDir = path.join(root, "agent");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const incumbent = new Broker({ agentDir });
+		try {
+			const old = await incumbent.start();
+			const fileUrl = pathToFileURL(vaultModule).href;
+			const byUrl: NodeJS.ProcessEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: fileUrl };
+			delete byUrl.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const fresh = await ensureBroker({ agentDir, env: byUrl });
+			expect(fresh.ownerId).not.toBe(old.ownerId);
+			expect(fresh.hostSessionStorageModule).toBe(vaultModule);
+			const byPath: NodeJS.ProcessEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+			delete byPath.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const reused = await ensureBroker({ agentDir, env: byPath });
+			expect(reused.ownerId).toBe(fresh.ownerId);
+			expect(reused.pid).toBe(fresh.pid);
+			expect(await isBrokerReusable(fresh, { specifier: fileUrl, rejected: false })).toBe(true);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
 		} finally {
 			await incumbent.stop().catch(() => {});
 			await shutdownPublishedBroker(agentDir).catch(() => {});
