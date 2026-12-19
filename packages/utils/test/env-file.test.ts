@@ -3,7 +3,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import fc from "fast-check";
-import { canonicalEnvKey, parseEnvFileContent, projectEnvSnapshot } from "../src/env-file";
+import {
+	type CapturedProjectEnvFiles,
+	canonicalEnvKey,
+	PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES,
+	PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES,
+	PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES,
+	parseEnvFileContent,
+	projectEnvSnapshot,
+} from "../src/env-file";
 import { lcgUnit } from "./helpers/prng";
 
 const tempDirs: string[] = [];
@@ -718,5 +726,219 @@ describe("getAgentDir quote provenance", () => {
 		fs.writeFileSync(path.join(cwd, ".env"), 'GJC_CODING_AGENT_DIR="/tmp/planted-plain"\n');
 		const agentDir = await printedAgentDir(cwd, { HOME: home, GJC_CODING_AGENT_DIR: operatorDir });
 		expect(agentDir).toBe(operatorDir);
+	});
+});
+
+describe("projectEnvSnapshot saved startup environment", () => {
+	test("limits declarations to layers that could supply the saved mode", () => {
+		const cwd = tempDir("gjc-env-saved-mode-layers-");
+		fs.writeFileSync(path.join(cwd, ".env.development"), "DEV_DYNAMIC=$HOME/dev-hook.sh\n");
+		fs.writeFileSync(path.join(cwd, ".env.production"), "PROD_DYNAMIC=$HOME/prod-hook.sh\nPROD_VALUE=prod\n");
+		const previousNodeEnv = process.env.NODE_ENV;
+		delete process.env.NODE_ENV;
+		try {
+			const snapshot = projectEnvSnapshot(cwd, { startupEnv: { NODE_ENV: "production" } });
+			expect(snapshot.dynamic.has(canonicalEnvKey("DEV_DYNAMIC"))).toBe(false);
+			expect(snapshot.dynamic.has(canonicalEnvKey("PROD_DYNAMIC"))).toBe(true);
+			expect(snapshot.values.PROD_VALUE).toBe("prod");
+		} finally {
+			if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+			else process.env.NODE_ENV = previousNodeEnv;
+		}
+	});
+
+	test("reads a Windows saved mode and value key case-insensitively, preferring canonical spelling", () => {
+		const cwd = tempDir("gjc-env-saved-win-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAVED_HOOK=base-hook\n");
+		fs.writeFileSync(path.join(cwd, ".env.production"), "SAVED_HOOK=production-hook\n");
+		const original = process.platform;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		try {
+			expect(
+				projectEnvSnapshot(cwd, {
+					startupEnv: { node_env: "production", saved_hook: "production-hook" },
+				}).values.SAVED_HOOK,
+			).toBe("production-hook");
+			expect(
+				projectEnvSnapshot(cwd, {
+					startupEnv: { NODE_ENV: "production", node_env: "development", saved_hook: "production-hook" },
+				}).values.SAVED_HOOK,
+			).toBe("production-hook");
+		} finally {
+			Object.defineProperty(process, "platform", { value: original, configurable: true });
+		}
+	});
+});
+
+describe("startup project dotenv capture", () => {
+	interface CaptureProbe {
+		entries: Record<string, { incomplete: boolean; hasContent: boolean; length: number }>;
+		unlistedDirs: string[];
+		caseInsensitiveDirs: string[];
+	}
+
+	async function capturedEntries(cwd: string): Promise<CaptureProbe> {
+		const runner = tempDir("gjc-env-capture-runner-");
+		const source = path.resolve(import.meta.dir, "../src/env-file.ts");
+		const script = path.join(runner, "capture-probe.ts");
+		await Bun.write(
+			script,
+			`import * as path from "node:path";\n` +
+				`import { startupProjectEnvCapturedFiles } from ${JSON.stringify(source)};\n` +
+				`const captured = startupProjectEnvCapturedFiles();\n` +
+				`console.log(JSON.stringify({ entries: Object.fromEntries([...captured.files].map(([file, value]) => [path.basename(file), { incomplete: value.incomplete, hasContent: value.content !== undefined, length: value.content?.length ?? 0 }])), unlistedDirs: [...captured.unlistedDirs], caseInsensitiveDirs: [...captured.caseInsensitiveDirs] }));\n`,
+		);
+		const proc = Bun.spawn([process.execPath, "--no-env-file", script], {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 10_000,
+			killSignal: "SIGKILL",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout.trim());
+	}
+
+	test("bounds per-file reads and marks an oversized inactive layer incomplete", async () => {
+		const cwd = tempDir("gjc-env-capture-file-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAFE=1\n");
+		fs.writeFileSync(path.join(cwd, ".env.backup"), "x".repeat(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES + 1));
+
+		expect((await capturedEntries(cwd)).entries).toEqual({
+			".env": { incomplete: false, hasContent: true, length: 7 },
+			".env.backup": { incomplete: true, hasContent: false, length: 0 },
+		});
+	});
+
+	test("prioritizes active layers when an inactive file would exhaust the capture bytes", async () => {
+		const cwd = tempDir("gjc-env-capture-priority-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAFE=1\n");
+		fs.writeFileSync(path.join(cwd, ".env.backup"), "x".repeat(PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES));
+
+		expect((await capturedEntries(cwd)).entries).toEqual({
+			".env": { incomplete: false, hasContent: true, length: 7 },
+			".env.backup": { incomplete: true, hasContent: false, length: 0 },
+		});
+	});
+
+	test("caps aggregate capture bytes across many layers", async () => {
+		const cwd = tempDir("gjc-env-capture-total-");
+		const layerCount = 5;
+		for (let index = 0; index < layerCount; index++) {
+			fs.writeFileSync(path.join(cwd, `.env.layer${index}`), "x".repeat(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES));
+		}
+
+		const entries = Object.values((await capturedEntries(cwd)).entries);
+		const capturedBytes = entries.reduce((sum, entry) => sum + entry.length, 0);
+		expect(capturedBytes).toBeLessThanOrEqual(PROJECT_STARTUP_CAPTURE_TOTAL_MAX_BYTES);
+		expect(entries.some(entry => entry.incomplete)).toBe(true);
+	});
+
+	test("bounds candidate reads while prioritizing active layers", async () => {
+		const cwd = tempDir("gjc-env-capture-count-");
+		fs.writeFileSync(path.join(cwd, ".env"), "SAFE=1\n");
+		for (let index = 0; index <= PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES; index++) {
+			fs.writeFileSync(path.join(cwd, `.env.candidate${index}`), "");
+		}
+
+		const probe = await capturedEntries(cwd);
+		expect(Object.keys(probe.entries)).toHaveLength(PROJECT_STARTUP_CAPTURE_MAX_CANDIDATE_FILES);
+		expect(probe.entries[".env"]).toEqual({ incomplete: false, hasContent: true, length: 7 });
+		expect(probe.unlistedDirs).toEqual([]);
+	});
+
+	test("keeps an oversized active layer incomplete", async () => {
+		const cwd = tempDir("gjc-env-capture-active-oversized-");
+		fs.writeFileSync(path.join(cwd, ".env"), "x".repeat(PROJECT_STARTUP_CAPTURE_FILE_MAX_BYTES + 1));
+		fs.writeFileSync(path.join(cwd, ".env.backup"), "SAFE=1\n");
+
+		expect((await capturedEntries(cwd)).entries).toEqual({
+			".env": { incomplete: true, hasContent: false, length: 0 },
+			".env.backup": { incomplete: false, hasContent: true, length: 7 },
+		});
+	});
+
+	test("marks an unlistable startup directory incomplete and refuses its saved startup filter", async () => {
+		if (process.platform === "win32" || typeof process.getuid !== "function" || process.getuid() === 0) return;
+		const cwd = tempDir("gjc-env-capture-unlistable-");
+		fs.writeFileSync(path.join(cwd, ".env.production"), "BASH_ENV=/project-hook\n");
+		fs.chmodSync(cwd, 0o111);
+		try {
+			const probe = await capturedEntries(cwd);
+			expect(probe.unlistedDirs).toContain(fs.realpathSync(cwd));
+			expect(probe.entries).toEqual({});
+
+			const shellConfig = path.resolve(import.meta.dir, "../src/shell-config.ts");
+			const runner = tempDir("gjc-env-unlistable-filter-");
+			const script = path.join(runner, "filter-probe.ts");
+			await Bun.write(
+				script,
+				`import { projectEnvLaunchProvenance, projectEnvLaunchProvenanceMatches, withoutProjectEnv } from ${JSON.stringify(shellConfig)};\n` +
+					`const saved = { NODE_ENV: "production", BASH_ENV: "/project-hook" };\n` +
+					`const provenance = projectEnvLaunchProvenance(saved, "startup");\n` +
+					`if (provenance.kind !== "filtered") throw new Error("expected filtered provenance");\n` +
+					`const filtered = withoutProjectEnv(saved, process.platform, "startup", saved, { dirs: provenance.dirs, skippedAutoloadMode: provenance.skippedAutoloadMode ?? null, declarations: provenance.declarations });\n` +
+					`console.log(JSON.stringify({ declarationsIncomplete: provenance.declarations?.incomplete === true, keptBashEnv: filtered.BASH_ENV ?? null, matches: projectEnvLaunchProvenanceMatches(filtered, provenance) }));\n`,
+			);
+			const proc = Bun.spawn([process.execPath, "--no-env-file", script], {
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 10_000,
+				killSignal: "SIGKILL",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout.trim())).toEqual({
+				declarationsIncomplete: true,
+				keptBashEnv: null,
+				matches: false,
+			});
+		} finally {
+			fs.chmodSync(cwd, 0o755);
+		}
+	});
+
+	test("matches case-variant dotenv filenames only when the directory is case-insensitive", () => {
+		const cwd = tempDir("gjc-env-capture-case-");
+		const files = new Map([
+			[path.join(cwd, ".ENV.production"), { content: "PROBE_CASE=variant\n", incomplete: false }],
+		]);
+		const caseInsensitive: CapturedProjectEnvFiles = {
+			files,
+			unlistedDirs: new Set(),
+			caseInsensitiveDirs: new Set([cwd]),
+		};
+		const caseSensitive: CapturedProjectEnvFiles = {
+			files,
+			unlistedDirs: new Set(),
+			caseInsensitiveDirs: new Set(),
+		};
+		const options = { startupEnv: { NODE_ENV: "production" } };
+		expect(projectEnvSnapshot(cwd, { ...options, capturedFiles: caseInsensitive }).values.PROBE_CASE).toBe("variant");
+		expect(projectEnvSnapshot(cwd, { ...options, capturedFiles: caseSensitive }).values.PROBE_CASE).toBeUndefined();
+	});
+
+	test("treats every layer of an unlisted captured directory as incomplete", () => {
+		const cwd = tempDir("gjc-env-capture-unlisted-");
+		const captured: CapturedProjectEnvFiles = {
+			files: new Map([[path.join(cwd, ".env.production"), { content: "BASH_ENV=/hook\n", incomplete: false }]]),
+			unlistedDirs: new Set([cwd]),
+			caseInsensitiveDirs: new Set(),
+		};
+		const snapshot = projectEnvSnapshot(cwd, {
+			startupEnv: { NODE_ENV: "production" },
+			capturedFiles: captured,
+		});
+		expect(snapshot.incomplete).toBe(true);
 	});
 });

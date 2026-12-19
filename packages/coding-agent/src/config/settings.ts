@@ -22,6 +22,8 @@ import {
 	getConfigRootDir,
 	getCustomThemesDir,
 	getProjectDir,
+	hasFsCode,
+	isEacces,
 	isEnoent,
 	logger,
 	setDefaultTabWidth,
@@ -925,6 +927,17 @@ export class Settings implements NotificationSettingsReader {
 	static loadForScope(options: { cwd: string; agentDir?: string }): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
+	}
+	/** Rebind the global settings singleton to another workspace's project settings. */
+	static async switchGlobalToCwd(cwd: string): Promise<Settings> {
+		if (!globalInstance) {
+			throw new Error("Settings not initialized. Call Settings.init() first.");
+		}
+		const next = await globalInstance.cloneForCwd(cwd);
+		globalInstance = next;
+		globalInstancePromise = Promise.resolve(next);
+		if (globalInitOptions) globalInitOptions = { ...globalInitOptions, cwd };
+		return next;
 	}
 	/**
 	 * Load settings for read-only inspection without any persistence side-effects:
@@ -4412,8 +4425,32 @@ export class Settings implements NotificationSettingsReader {
 	 * commands (which trigger Settings via {@link ensureWorkflowSettingsMigrated})
 	 * migrate before any resolver reads config.yml.
 	 */
+	/**
+	 * A project `.gjc` directory that is owned by another account (for example
+	 * `/tmp/.gjc` on a multi-user host) or cannot be traversed is not this
+	 * process's project configuration. Treat it as absent instead of throwing
+	 * EACCES during startup; checks that run after this gate still fail closed
+	 * on unreadable files inside a directory this account owns.
+	 */
+	async #projectConfigDirIsUsable(projectDir: string): Promise<boolean> {
+		if (process.platform === "win32") return true;
+		const uid = process.getuid?.();
+		try {
+			const stat = await fs.promises.stat(projectDir);
+			if (uid !== undefined && stat.uid !== uid) return false;
+			if (stat.isDirectory()) {
+				await fs.promises.access(projectDir, fs.constants.R_OK | fs.constants.X_OK);
+			}
+			return true;
+		} catch (error) {
+			if (isEnoent(error) || isEacces(error) || hasFsCode(error, "EPERM")) return false;
+			return true;
+		}
+	}
+
 	async #migrateProjectWorkflowSettings(): Promise<void> {
 		const projectDir = path.resolve(this.#cwd, ".gjc");
+		if (!(await this.#projectConfigDirIsUsable(projectDir))) return;
 		const source = path.resolve(projectDir, "settings.json");
 		const target = path.resolve(projectDir, "config.yml");
 

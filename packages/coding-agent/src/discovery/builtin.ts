@@ -3,8 +3,9 @@
  *
  * Primary provider for GJC native configs. Supports all capabilities.
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger, parseFrontmatter, tryParseJson } from "@gajae-code/utils";
+import { logger, normalizePathForComparison, parseFrontmatter, tryParseJson } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
@@ -77,11 +78,12 @@ async function readBuiltinFile(ctx: LoadContext, filePath: string, scope: ReadSc
 
 function getProjectStopDirectory(ctx: LoadContext): string | undefined {
 	if (ctx.repoRoot) return ctx.repoRoot;
-	const homeRelative = path.relative(ctx.home, ctx.cwd);
+	const normalizedHome = normalizePathForComparison(ctx.home);
+	const homeRelative = path.relative(normalizedHome, normalizePathForComparison(ctx.cwd));
 	const cwdIsWithinHome =
 		homeRelative === "" ||
 		(homeRelative !== ".." && !homeRelative.startsWith(`..${path.sep}`) && !path.isAbsolute(homeRelative));
-	return ctx.isolatedHome || cwdIsWithinHome ? ctx.home : undefined;
+	return ctx.isolatedHome || cwdIsWithinHome ? normalizedHome : undefined;
 }
 
 function getProjectConfigDirs(): string[] {
@@ -91,9 +93,23 @@ function getProjectConfigDirs(): string[] {
 	return [".gjc"];
 }
 
+async function projectDirBelongsToCurrentUser(dir: string): Promise<boolean> {
+	if (process.platform === "win32") return true;
+	const uid = process.getuid?.();
+	if (uid === undefined) return true;
+	try {
+		return (await fs.stat(dir)).uid === uid;
+	} catch {
+		return false;
+	}
+}
+
 async function ifNonEmptyDir(ctx: LoadContext, scope: ReadScope, ...seg: string[]): Promise<string | null> {
 	const dir = await canonicalBuiltinPath(ctx, path.join(...seg), scope);
 	if (!dir) return null;
+	// Another account's project `.gjc` (for example `/tmp/.gjc` on a shared
+	// host) is not this user's project configuration, even if it is readable.
+	if (scope === "project" && !(await projectDirBelongsToCurrentUser(dir))) return null;
 	const entries = await readDirEntries(dir, getReadOptions(ctx, scope));
 	if (entries.length > 0) {
 		return dir;
@@ -336,20 +352,25 @@ registerProvider<SystemPrompt>(systemPromptCapability.id, {
 // Skills
 async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	// Walk up from cwd finding .gjc/skills/ in ancestors (closest first)
+	const normalizedHome = normalizePathForComparison(ctx.home);
 	const ancestors = getAncestorDirs(ctx.cwd, getProjectStopDirectory(ctx)).filter(
-		({ dir }) => path.resolve(dir) !== path.resolve(ctx.home),
+		({ dir }) => normalizePathForComparison(dir) !== normalizedHome,
 	);
 	const projectScans = ancestors.flatMap(({ dir }) =>
-		getProjectConfigDirs().map(projectConfigDir =>
-			scanSkillsFromDir(ctx, {
+		getProjectConfigDirs().map(async projectConfigDir => {
+			const configDir = await canonicalBuiltinPath(ctx, path.join(dir, projectConfigDir), "project");
+			if (!configDir || !(await projectDirBelongsToCurrentUser(configDir))) {
+				return { items: [], warnings: [] } as LoadResult<Skill>;
+			}
+			return await scanSkillsFromDir(ctx, {
 				dir: path.join(dir, projectConfigDir, "skills"),
 				linkContainmentRoot: ctx.repoRoot ?? undefined,
 				providerId: PROVIDER_ID,
 				level: "project",
 				scope: "project",
 				requireDescription: true,
-			}),
-		),
+			});
+		}),
 	);
 
 	// User-level scan from the selected agent-directory profile plus documented
