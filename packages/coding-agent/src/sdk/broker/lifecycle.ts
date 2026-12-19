@@ -10021,10 +10021,11 @@ export function sessionHostWorkLeaseActive(): boolean {
 export const BROKER_DEAD_REGISTRATION_SWEEP_MS = 60_000;
 
 /**
- * Registrations reaped per sweep. Every reap is its own locked index transaction,
- * so an uncapped sweep over a long-lived index turns one broker into a continuous
- * holder of the shared session-index lock and starves unrelated `gjc` launches out
- * of their bounded retry budget. Surplus dead rows are reaped by later sweeps.
+ * Dead rows processed per sweep (reaps and terminal-uncertain receipts). Each
+ * receipt or reap is its own locked index transaction, so an uncapped sweep
+ * over a long-lived index turns one broker into a continuous holder of the
+ * shared session-index lock and starves unrelated `gjc` launches out of their
+ * bounded retry budget. Surplus dead rows are handled by later sweeps.
  */
 export const BROKER_DEAD_REGISTRATION_SWEEP_LIMIT = 64;
 
@@ -10063,14 +10064,13 @@ export async function reapDeadSessionRegistrations(
 		);
 	});
 	const reaped: ReapedSessionRegistration[] = [];
-	for (const session of dead) {
-		if (session.terminalUncertain) {
-			// Terminal-uncertain rows stay fenced from authority changes, but positive
-			// process-exit proof still yields its exact idempotent receipt.
-			await broker.index.recordTerminalUncertainExitReceipt(session);
-		}
+	const maxRows = Math.max(0, limit);
+	for (const session of dead.filter(session => session.terminalUncertain).slice(0, maxRows)) {
+		// Terminal-uncertain rows stay fenced from authority changes, but positive
+		// process-exit proof still yields its exact idempotent receipt.
+		await broker.index.recordTerminalUncertainExitReceipt(session);
 	}
-	for (const session of dead.filter(session => !session.terminalUncertain).slice(0, Math.max(0, limit))) {
+	for (const session of dead.filter(session => !session.terminalUncertain).slice(0, maxRows)) {
 		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) {
 			// A process-proven dead superseded generation stays fenced from current
 			// authority, but its exact exit receipt must still be recorded.

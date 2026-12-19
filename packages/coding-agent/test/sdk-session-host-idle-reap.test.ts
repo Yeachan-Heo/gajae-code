@@ -464,6 +464,36 @@ test("the broker drops registrations whose host process is gone, keeps live ones
 	}
 });
 
+test("a dead-registration sweep bounds terminal-uncertain receipt work", async () => {
+	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-host-reap-uncertain-"));
+	const deadPid = 4_194_304;
+	expect(() => process.kill(deadPid, 0)).toThrow();
+	try {
+		const index = await new SessionIndex(agentDir).open();
+		const locator = { cwd: agentDir, worktreeRoot: null, stateRoot: agentDir };
+		const limit = 3;
+		for (let i = 0; i < limit * 3; i++) {
+			await index.append({
+				type: "lifecycle_terminal",
+				sessionId: `uncertain-${i}`,
+				locator,
+				endpointGeneration: i + 1,
+				pid: deadPid,
+				terminalUncertain: true,
+			});
+		}
+		const receipt = vi.spyOn(index, "recordTerminalUncertainExitReceipt").mockResolvedValue(true);
+		try {
+			await reapDeadSessionRegistrations({ index }, limit);
+			expect(receipt).toHaveBeenCalledTimes(limit);
+		} finally {
+			receipt.mockRestore();
+		}
+	} finally {
+		await fs.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
 test("a dead-registration sweep stays bounded so another client can still take the index lock", async () => {
 	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-host-reap-bound-"));
 	const deadPid = 4_194_304;
