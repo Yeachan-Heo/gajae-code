@@ -402,8 +402,30 @@ test("cloud-sync hinted long access-denied markers keep validated startup lock c
 		expect(marker).toBeDefined();
 		expect(marker?.reason.length).toBeLessThanOrEqual(512);
 		expect(marker?.reason.endsWith(manualCleanupCommand)).toBe(true);
+		expect(marker?.cloudSyncHint).toBe(true);
 		expect(brokerStartupFailureCleanupTargetsLock(marker, lockPath)).toBe(true);
 		expect(brokerStartupFailureIndicatesStartupFenceForTest(marker, startupLockPath)).toBe(true);
+		const reconstructedReason = brokerStartupFailureReasonForTest(marker);
+		expect(reconstructedReason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(reconstructedReason).toContain(manualCleanupCommand);
+
+		const trustedRecord: BrokerStartupExitRecord = {
+			version: 1,
+			mode: "startup",
+			reason: "startup-lock-unavailable",
+			fenceReason: null,
+			fencedForMs: 0,
+			uptimeMs: 100,
+			pid: process.pid,
+			signal: null,
+			exitCode: 1,
+			timeoutMs: null,
+			writtenAt: Date.now(),
+			blockingLockPath: lockPath,
+		};
+		const restored = brokerStartupFailureReasonsForTest(trustedRecord, marker);
+		expect(restored.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(restored.detailedReason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
 	} finally {
 		await fs.rm(agentDir, { recursive: true, force: true });
 	}

@@ -31,7 +31,7 @@ import { buildInitialMessage } from "./cli/initial-message";
 import { resolveLaunchDisposition } from "./cli/launch-disposition";
 import { runListModelsCommand } from "./cli/list-models";
 import { promptHeldSession, selectSession } from "./cli/session-picker";
-import { FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
+import { FILE_LOCK_CLOUD_SYNC_HINT, FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
 import { ConfigDirectoryError } from "./config/machine-identity";
 import {
 	activateModelProfile,
@@ -2276,8 +2276,12 @@ function directSessionIndexLockFailureMessage(error: unknown, agentDir: string):
 				"Session index is busy (validated lock-publication contention). Retry in a few seconds.\n" +
 				`Lock: ${error.lockPath}\nCode: ${code}\n${error.message}`
 			);
+		const cloudSyncHint =
+			error.publicationFailureCode === "access_denied" && !error.holderIsLive
+				? `${FILE_LOCK_CLOUD_SYNC_HINT}\n`
+				: "";
 		return (
-			"Session index lock acquisition failed; no session was registered.\n" +
+			`${cloudSyncHint}Session index lock acquisition failed; no session was registered.\n` +
 			`Lock: ${error.lockPath}\nCode: ${code}\nHolder: ${error.holder}`
 		);
 	}

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { stripFileLockCloudSyncHint } from "../../config/file-lock";
+import { FILE_LOCK_CLOUD_SYNC_HINT, stripFileLockCloudSyncHint } from "../../config/file-lock";
 import { BROKER_LOCK_REFUSAL_CODES, type BrokerLockRefusalCode } from "./lock-refusal";
 import { processIncarnation } from "./process-incarnation";
 
@@ -16,6 +16,11 @@ export interface BrokerStartupFailureMarker {
 	 * the 512-character `reason` bound does not erase the startup-fence identity.
 	 */
 	lockTargetPath?: string;
+	/**
+	 * Set when the bounded `reason` no longer begins with the cloud-sync hint but the
+	 * original lock failure carried it. Restored ahead of the reason on readback.
+	 */
+	cloudSyncHint?: true;
 	/**
 	 * Set only when startup failed with a `BrokerLockRefusedError`. It carries the refusal
 	 * when the typed startup-exit record could not be published.
@@ -94,17 +99,28 @@ function validatedFileLockCleanupCommand(reason: string): string | undefined {
 	return undefined;
 }
 
-function boundedFailureDetails(reason: string): { reason: string; cleanupCommand?: string } {
+function boundedFailureDetails(reason: string): { reason: string; cleanupCommand?: string; cloudSyncHint?: true } {
 	if (reason.length <= MAX_BROKER_STARTUP_FAILURE_REASON) return { reason };
 
+	const cloudSyncHint = reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) ? true : undefined;
 	const cleanupCommand = validatedFileLockCleanupCommand(reason);
 	if (cleanupCommand) {
 		const compactReason = `${COMPACT_FILE_LOCK_CLEANUP_GUIDANCE}${cleanupCommand}`;
-		if (compactReason.length <= MAX_BROKER_STARTUP_FAILURE_REASON) return { reason: compactReason };
-		return { reason: COMPACT_FILE_LOCK_CLEANUP_GUIDANCE, cleanupCommand };
+		if (compactReason.length <= MAX_BROKER_STARTUP_FAILURE_REASON) {
+			return { reason: compactReason, ...(cloudSyncHint ? { cloudSyncHint } : {}) };
+		}
+		return {
+			reason: COMPACT_FILE_LOCK_CLEANUP_GUIDANCE,
+			cleanupCommand,
+			...(cloudSyncHint ? { cloudSyncHint } : {}),
+		};
 	}
 
-	return { reason: reason.slice(0, MAX_BROKER_STARTUP_FAILURE_REASON) };
+	const boundedReason = reason.slice(0, MAX_BROKER_STARTUP_FAILURE_REASON);
+	return {
+		reason: boundedReason,
+		...(cloudSyncHint && !boundedReason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) ? { cloudSyncHint } : {}),
+	};
 }
 
 export function brokerStartupFailurePath(agentDir: string): string {
@@ -216,6 +232,7 @@ export async function readBrokerStartupFailureMarker(
 				(typeof marker.cleanupCommand !== "string" ||
 					marker.reason !== COMPACT_FILE_LOCK_CLEANUP_GUIDANCE ||
 					decodeFileLockCleanupCommand(marker.cleanupCommand) === undefined)) ||
+			(marker.cloudSyncHint !== undefined && marker.cloudSyncHint !== true) ||
 			(marker.lockTargetPath !== undefined &&
 				(typeof marker.lockTargetPath !== "string" ||
 					marker.lockTargetPath.length === 0 ||

@@ -613,10 +613,19 @@ function resolveExpectedBrokerGeneration(): string {
 	return typeof v === "string" && v.length > 0 ? v : "unknown";
 }
 
+function withCloudSyncHint(marker: BrokerStartupFailureMarker | undefined, reason: string): string {
+	return marker?.cloudSyncHint === true && !reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)
+		? `${FILE_LOCK_CLOUD_SYNC_HINT}${reason}`
+		: reason;
+}
+
 function brokerStartupFailureReason(marker: BrokerStartupFailureMarker | undefined): string {
 	if (!marker) return "Detached SDK broker exited before publishing discovery.";
-	if (marker.cleanupCommand && marker.reason.endsWith(": ")) return `${marker.reason}${marker.cleanupCommand}`;
-	return marker.reason;
+	const reason =
+		marker.cleanupCommand && marker.reason.endsWith(": ")
+			? `${marker.reason}${marker.cleanupCommand}`
+			: marker.reason;
+	return withCloudSyncHint(marker, reason);
 }
 
 function brokerStartupFailureIndicatesStartupFence(
@@ -638,7 +647,8 @@ function brokerStartupFailureReasons(
 	if (trustedStartupExitRecord !== undefined && recordReason !== undefined) {
 		const keepCloudSyncHint =
 			trustedStartupExitRecord.reason === "startup-lock-unavailable" &&
-			trustedMarker?.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) === true;
+			(trustedMarker?.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) === true ||
+				trustedMarker?.cloudSyncHint === true);
 		const hint = keepCloudSyncHint ? FILE_LOCK_CLOUD_SYNC_HINT : "";
 		return {
 			reason: `${hint}${brokerStartupExitReasonForApi(trustedStartupExitRecord) ?? recordReason}`,
@@ -654,13 +664,7 @@ function brokerStartupFailureReasons(
 /** Returns a path-free version of the startup failure reason for API contexts. */
 function brokerStartupFailureReasonForApi(marker: BrokerStartupFailureMarker | undefined): string {
 	if (!marker) return "Detached SDK broker exited before publishing discovery.";
-	if (marker.cleanupCommand && marker.reason.endsWith(": ")) {
-		// Strip cleanup command which may contain sensitive paths
-		const baseReason = marker.reason;
-		// Return just the base reason without the cleanup command
-		return baseReason;
-	}
-	return marker.reason;
+	return withCloudSyncHint(marker, marker.reason);
 }
 
 function brokerSpawnFailureError(spawnError: Error): Error {
