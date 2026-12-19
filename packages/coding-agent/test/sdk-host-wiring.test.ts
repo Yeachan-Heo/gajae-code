@@ -10107,6 +10107,78 @@ test("rejects malformed provider definitions without replacing a valid tools reg
 	expect(tools).toMatchObject({ ok: true, page: { items: [validTool] } });
 });
 
+test("idempotent startup join preserves host_tools provider installation and lease cleanup", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-tools-startup-join-"));
+	dirs.push(cwd);
+	const sessionId = `sdk-host-tools-startup-join-${Date.now()}`;
+	let installed: readonly AgentTool[] | undefined;
+	const sessionContext = {
+		...context(cwd, sessionId),
+		setSdkHostTools: (tools: readonly AgentTool[] | undefined) => {
+			installed = tools;
+		},
+	};
+	process.env.GJC_NOTIFICATIONS = "1";
+	const transportBound = Promise.withResolvers<void>();
+	const releaseStartup = Promise.withResolvers<void>();
+	let heldStart = false;
+	const serverStartImpl = NotificationServer.prototype.start;
+	const serverStart = spyOn(NotificationServer.prototype, "start").mockImplementation(async function (
+		this: NotificationServer,
+		...args: Parameters<NotificationServer["start"]>
+	) {
+		const endpoint = await serverStartImpl.apply(this, args);
+		if (!heldStart) {
+			heldStart = true;
+			transportBound.resolve();
+			await releaseStartup.promise;
+		}
+		return endpoint;
+	});
+	let handlers: ReturnType<typeof start> | undefined;
+	try {
+		handlers = start(sessionContext, undefined, async () => {}, false, new Map(), undefined, false);
+		const first = Promise.resolve(handlers.get("session_start")!({ type: "session_start" }, sessionContext));
+		await transportBound.promise;
+		const joined = Promise.resolve(handlers.get("session_start")!({ type: "session_start" }, sessionContext));
+		releaseStartup.resolve();
+		await Promise.all([first, joined]);
+		const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+		await waitFor(() => fs.existsSync(endpointFile), "SDK endpoint");
+		const endpoint = JSON.parse(fs.readFileSync(endpointFile, "utf8")) as { url: string; token: string };
+		const frames: Record<string, unknown>[] = [];
+		const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+		sockets.push(socket);
+		socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+		await awaitSocketOpen(socket);
+		await waitFor(() => frames.some(frame => frame.type === "hello"), "SDK hello");
+		const connectionId = String(frames.find(frame => frame.type === "hello")!.connectionId);
+		socket.send(
+			JSON.stringify({
+				type: "register_provider",
+				id: "startup-join",
+				connectionId,
+				capability: "host_tools",
+				definitions: [{ name: "host_board", description: "Host board.", parameters: { type: "object" } }],
+			}),
+		);
+		await waitFor(
+			() => frames.some(frame => frame.type === "register_provider_result"),
+			"host tool registration after joined startup",
+		);
+		expect(installed?.map(tool => tool.name)).toEqual(["host_board"]);
+		await Promise.resolve(handlers.get("session_start")!({ type: "session_start" }, sessionContext));
+		const leaseId = String(frames.find(frame => frame.type === "register_provider_result")!.leaseId);
+		socket.send(JSON.stringify({ type: "lease_release", connectionId, leaseId }));
+		await waitFor(() => installed === undefined, "host tool cleanup on lease release");
+		socket.close();
+	} finally {
+		releaseStartup.resolve();
+		serverStart.mockRestore();
+		if (handlers) await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, sessionContext);
+	}
+});
+
 test("host_tools provider registration installs, invokes, cancels, replaces and removes session tools", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-host-tools-wiring-"));
 	dirs.push(cwd);
@@ -10146,7 +10218,8 @@ test("host_tools provider registration installs, invokes, cancels, replaces and 
 	expect(installed?.map(tool => tool.name)).toEqual(["host_board"]);
 	const tool = installed![0]!;
 
-	const pending = tool.execute("call-1", { value: "hello" } as never, undefined, undefined);
+	const updates: unknown[] = [];
+	const pending = tool.execute("call-1", { value: "hello" } as never, undefined, update => updates.push(update));
 	await waitFor(() => frames.some(frame => frame.type === "reverse_request"), "host tool invoke");
 	const invoke = frames.find(frame => frame.type === "reverse_request")!;
 	expect(invoke).toMatchObject({
@@ -10155,6 +10228,18 @@ test("host_tools provider registration installs, invokes, cancels, replaces and 
 			payload: { toolCallId: "call-1", toolName: "host_board", arguments: { value: "hello" } },
 		},
 	});
+	const progress = { content: [{ type: "text", text: "working" }] };
+	socket.send(
+		JSON.stringify({
+			type: "reverse_update",
+			id: invoke.id,
+			connectionId,
+			leaseId: invoke.leaseId,
+			update: progress,
+		}),
+	);
+	await waitFor(() => updates.length === 1, "host tool progress update");
+	expect(updates).toEqual([progress]);
 	socket.send(
 		JSON.stringify({
 			type: "reverse_response",

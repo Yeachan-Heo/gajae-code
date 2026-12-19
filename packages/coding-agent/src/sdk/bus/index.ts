@@ -4506,7 +4506,8 @@ function sdkInboundFrame(commandJson: string | undefined): Record<string, unknow
 			type === "register_provider" ||
 			type === "provider_heartbeat" ||
 			type === "lease_release" ||
-			type === "reverse_response"
+			type === "reverse_response" ||
+			type === "reverse_update"
 			? (frame as Record<string, unknown>)
 			: undefined;
 	} catch {
@@ -5151,8 +5152,6 @@ export function createNotificationsExtension(
 
 	async function startSession(ctx: ExtensionContext): Promise<SessionStartResult> {
 		const id = sessionId(ctx);
-		const runtimeGeneration = (sdkRuntimeGenerations.get(id) ?? 0) + 1;
-		sdkRuntimeGenerations.set(id, runtimeGeneration);
 		const { settings, cfg, settingsAvailable } = resolveSettings(options.settings);
 		const notificationStatus = controller.query(ctx);
 		let identityFile = ctx.sessionManager.getSessionFile?.();
@@ -5201,6 +5200,10 @@ export function createNotificationsExtension(
 			}
 			return { status: "already", runtime: existingRuntime };
 		}
+		// Advance the generation only for a genuinely new runtime. Joined startup
+		// callers must not invalidate the owning runtime's provider callbacks.
+		const runtimeGeneration = (sdkRuntimeGenerations.get(id) ?? 0) + 1;
+		sdkRuntimeGenerations.set(id, runtimeGeneration);
 
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
 		let isolateChatEndpoint = forceIsolatedChatSessions.delete(id);
@@ -5394,13 +5397,19 @@ export function createNotificationsExtension(
 			definitions: unknown,
 			registration: ProviderDefinitionRegistration,
 		): void | Promise<void> => {
-			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration) return;
+			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration)
+				throw Object.assign(new Error("SDK runtime was retired before provider definitions could be installed."), {
+					code: "resource_gone",
+				});
 			validateProviderDefinitions(capability, definitions);
 			if (capability === "host_tools") {
-				const hostTools = createHostToolAdapters(normalizeHostToolDefinitions(definitions), (call, signal) =>
-					registration.request("invoke", call, signal),
+				const hostTools = createHostToolAdapters(
+					normalizeHostToolDefinitions(definitions),
+					(call, signal, onUpdate) => registration.request("invoke", call, signal, onUpdate),
 				);
-				return ctx.setSdkHostTools?.(hostTools);
+				return ctx.setSdkHostTools?.(hostTools, {
+					isCurrent: () => sdkRuntimeGenerations.get(id) === runtimeGeneration,
+				});
 			}
 			if (capability === "permission") {
 				if (externalPermissions.enabled)
@@ -5486,8 +5495,9 @@ export function createNotificationsExtension(
 			ctx.setSdkClientBridge?.(bridge);
 		};
 		const removeProviderDefinitions = (capability: string): void | Promise<void> => {
-			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration) return;
 			if (capability === "host_tools") {
+				// The owning runtime must clear tools it installed even if a newer
+				// runtime generation has since been created.
 				const pending = ctx.setSdkHostTools?.(undefined);
 				if (!pending) return;
 				return Promise.resolve(pending).catch(error => {
@@ -5497,6 +5507,7 @@ export function createNotificationsExtension(
 					throw error;
 				});
 			}
+			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration) return;
 			if (capability === "permission") {
 				setPermissionProvider(undefined);
 				permissionCapabilityActive = false;

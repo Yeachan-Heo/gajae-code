@@ -6006,7 +6006,10 @@ test("host_tools reverse provider installs and removes tools through the SDK-onl
 		expect(registration).toMatchObject({ type: "register_provider_result" });
 		expect(installed?.map(tool => tool.name)).toEqual(["host_board"]);
 
-		const execution = installed![0]!.execute("call-1", { value: "hello" } as never, undefined, undefined);
+		const updates: unknown[] = [];
+		const execution = installed![0]!.execute("call-1", { value: "hello" } as never, undefined, update =>
+			updates.push(update),
+		);
 		const invoke = harness
 			.sent("host-tools-session")
 			.find(
@@ -6025,6 +6028,16 @@ test("host_tools reverse provider installs and removes tools through the SDK-onl
 			toolName: "host_board",
 			arguments: { value: "hello" },
 		});
+		const progress = { content: [{ type: "text", text: "working" }] };
+		harness.sendToSession("host-tools-session", {
+			type: "reverse_update",
+			id: invoke!.id,
+			connectionId: "client",
+			leaseId: invoke!.leaseId,
+			update: progress,
+		});
+		for (let attempt = 0; attempt < 100 && updates.length === 0; attempt++) await Bun.sleep(1);
+		expect(updates).toEqual([progress]);
 		harness.sendToSession("host-tools-session", {
 			type: "reverse_response",
 			id: invoke!.id,
@@ -6042,6 +6055,44 @@ test("host_tools reverse provider installs and removes tools through the SDK-onl
 		});
 		await Promise.resolve();
 		expect(installed).toBeUndefined();
+	} finally {
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only capability discovery tracks installed host_tools providers", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-capabilities-"));
+	const harness = await invocationHarness("host-tools-capabilities", cwd, {
+		setSdkHostTools: () => {},
+	});
+	const hostToolsCapability = async (): Promise<boolean | undefined> => {
+		const frame = await harness.query("runtime.capabilities", {});
+		return (frame as unknown as { page?: { items?: Array<{ hostTools?: boolean }> } }).page?.items?.[0]?.hostTools;
+	};
+	try {
+		expect(await hostToolsCapability()).toBe(false);
+		const registration = await harness.requestOnSession("host-tools-capabilities", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [
+				{
+					name: "host_board",
+					description: "Read the host board.",
+					parameters: { type: "object" },
+				},
+			],
+		});
+		expect(registration).toMatchObject({ type: "register_provider_result" });
+		expect(await hostToolsCapability()).toBe(true);
+		harness.sendToSession("host-tools-capabilities", {
+			type: "lease_release",
+			connectionId: "client",
+			leaseId: (registration as unknown as { leaseId: string }).leaseId,
+		});
+		for (let attempt = 0; attempt < 100 && (await hostToolsCapability()) !== false; attempt++) await Bun.sleep(1);
+		expect(await hostToolsCapability()).toBe(false);
 	} finally {
 		await harness.stop();
 		await fsPromises.rm(cwd, { recursive: true, force: true });
@@ -13434,6 +13485,47 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			// renewed lease while their cumulative duration exceeds the original.
 			for (let i = 0; i < 3; i += 1) {
 				await harness.emit("tool_execution_start");
+				await Bun.sleep(800);
+			}
+			const midRun = await harness.query("turn.prompt_status", ids);
+			expect(midRun.result?.status).not.toBe("failed");
+			await harness.emit("agent_end", { messages: [{ role: "assistant", content: "completed" }] });
+			const final = await harness.query("turn.prompt_status", ids);
+			expect(final.result?.status).toBe("terminal_ok");
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+	test("tool execution updates renew the prompt deadline", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-renew-tool-update-"));
+		try {
+			const renewalSettings = {
+				get: (key: string) =>
+					key === "sdk.promptDeadlineMs" ? 2_000 : key === "sdk.promptMaxRuntimeMs" ? 60_000 : undefined,
+			} as unknown as Settings;
+			const harness = await invocationHarness("renew-tool-update", cwd, {
+				settings: renewalSettings,
+				sendUserMessage: async (_content, options) => {
+					await options?.onPreflightAcceptCommit?.();
+					await neverSettlingPromise();
+				},
+			});
+			const submitted = await harness.control("turn.prompt", { text: "long tool" });
+			expect(submitted.ok).toBe(true);
+			await harness.emit("agent_start");
+			const ids = { commandId: submitted.result?.commandId, turnId: submitted.result?.turnId };
+			// Progress updates past the initial 2s lease keep the prompt alive while
+			// their cumulative duration exceeds that original lease.
+			for (let i = 0; i < 3; i += 1) {
+				await harness.emit("tool_execution_update", {
+					type: "tool_execution_update",
+					toolCallId: "call-1",
+					toolName: "host_board",
+					args: {},
+					partialResult: { content: [{ type: "text", text: `chunk-${i}` }] },
+				});
 				await Bun.sleep(800);
 			}
 			const midRun = await harness.query("turn.prompt_status", ids);

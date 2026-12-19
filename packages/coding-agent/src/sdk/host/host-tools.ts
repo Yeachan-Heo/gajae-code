@@ -73,11 +73,19 @@ class HostToolAdapter implements AgentTool {
 	readonly hidden: boolean;
 	readonly strict = true;
 	readonly concurrency = "shared" as const;
-	readonly #invoke: (request: HostToolInvokeRequest, signal?: AbortSignal) => Promise<unknown>;
+	readonly #invoke: (
+		request: HostToolInvokeRequest,
+		signal?: AbortSignal,
+		onUpdate?: (update: unknown) => void,
+	) => Promise<unknown>;
 
 	constructor(
 		definition: HostToolDefinition,
-		invoke: (request: HostToolInvokeRequest, signal?: AbortSignal) => Promise<unknown>,
+		invoke: (
+			request: HostToolInvokeRequest,
+			signal?: AbortSignal,
+			onUpdate?: (update: unknown) => void,
+		) => Promise<unknown>,
 	) {
 		this.name = definition.name;
 		this.label = definition.label;
@@ -91,11 +99,13 @@ class HostToolAdapter implements AgentTool {
 		toolCallId: string,
 		params: Static<TSchema>,
 		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<unknown>,
+		onUpdate?: AgentToolUpdateCallback<unknown>,
 	): Promise<AgentToolResult<unknown>> {
 		const args =
 			params && typeof params === "object" && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
-		const result = await this.#invoke({ toolCallId, toolName: this.name, arguments: args }, signal);
+		const result = await this.#invoke({ toolCallId, toolName: this.name, arguments: args }, signal, update => {
+			if (onUpdate && isAgentToolResult(update)) onUpdate(update);
+		});
 		if (!isAgentToolResult(result)) {
 			throw new Error(`Host tool "${this.name}" returned an invalid result.`);
 		}
@@ -105,7 +115,11 @@ class HostToolAdapter implements AgentTool {
 
 export function createHostToolAdapters(
 	definitions: readonly HostToolDefinition[],
-	invoke: (request: HostToolInvokeRequest, signal?: AbortSignal) => Promise<unknown>,
+	invoke: (
+		request: HostToolInvokeRequest,
+		signal?: AbortSignal,
+		onUpdate?: (update: unknown) => void,
+	) => Promise<unknown>,
 ): AgentTool[] {
 	return definitions.map(definition => new HostToolAdapter(definition, invoke));
 }

@@ -5342,7 +5342,7 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	if (frame.type === "session_activate")
 		return { type: "session_activate_result", id, ok: false, status: "authority_unavailable", error };
 	if (frame.type === "register_provider") return { type: "register_provider_result", id, ok: false, error };
-	if (frame.type === "reverse_response")
+	if (frame.type === "reverse_response" || frame.type === "reverse_update")
 		return { type: "transport_error", id, code: error.code, message: error.message };
 	if (frame.type === "provider_heartbeat" || frame.type === "lease_release")
 		return { type: "transport_error", code: "session_quiescing", message: error.message };
@@ -7715,6 +7715,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			steerStatusLookup: selector => steerReconciliation.lookupSteer(selector),
 			configOverrides: options.configOverrides,
 			settings: options.settings,
+			hostTools: () => runtime?.getProviderDefinitions("host_tools") !== undefined,
 			getRuntimeHost: () => runtime?.host,
 			externalPermissions,
 			// Origin is explicit at the session bootstrap boundary. The low-level
@@ -8192,8 +8193,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					code: "resource_gone",
 				});
 			if (capability === "host_tools") {
-				const hostTools = createHostToolAdapters(normalizeHostToolDefinitions(definitions), (call, signal) =>
-					registration.request("invoke", call, signal),
+				const hostTools = createHostToolAdapters(
+					normalizeHostToolDefinitions(definitions),
+					(call, signal, onUpdate) => registration.request("invoke", call, signal, onUpdate),
 				);
 				return ctx.setSdkHostTools?.(hostTools, {
 					isCurrent: () => !providerInstallationsRetired && runtimeGeneration === sdkRuntimeGeneration,

@@ -11,6 +11,10 @@ export const MAX_REVERSE_PAYLOAD_BYTES = 256 * 1024;
  * Reverse responses must fit after their protocol envelope is serialized.
  */
 export function assertReverseResponseFrame(frame: SdkFrame): void {
+	assertReverseFrameSize(frame);
+}
+
+function assertReverseFrameSize(frame: SdkFrame): void {
 	const encoded = JSON.stringify(frame);
 	if (encoded !== undefined && Buffer.byteLength(encoded) > MAX_REVERSE_PAYLOAD_BYTES)
 		throw new ReverseLeaseError("payload_too_large");
@@ -52,6 +56,7 @@ interface Outstanding {
 	reject: (reason: Error) => void;
 	signal?: AbortSignal;
 	onAbort?: () => void;
+	onUpdate?: (update: unknown) => void;
 }
 
 interface PendingRegistration {
@@ -79,7 +84,12 @@ interface DesiredInstall {
 
 export interface ProviderDefinitionRegistration {
 	readonly leaseId: string;
-	request(method: string, payload: unknown, signal?: AbortSignal): Promise<unknown>;
+	request(
+		method: string,
+		payload: unknown,
+		signal?: AbortSignal,
+		onUpdate?: (update: unknown) => void,
+	): Promise<unknown>;
 }
 
 export interface ReverseLeaseOptions {
@@ -350,7 +360,13 @@ export class ReverseLeaseRuntime {
 		if (removals.length > 0) return Promise.all(removals).then(() => undefined);
 	}
 
-	request(capability: string, method: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
+	request(
+		capability: string,
+		method: string,
+		payload: unknown,
+		signal?: AbortSignal,
+		onUpdate?: (update: unknown) => void,
+	): Promise<unknown> {
 		if (this.#disposing) throw new Error("reverse runtime is disposing");
 		this.#assertPayload(payload);
 		const lease = this.#liveLease(capability);
@@ -361,7 +377,7 @@ export class ReverseLeaseRuntime {
 				throw new ReverseLeaseError("lease_unavailable");
 			throw new ReverseLeaseError("provider_required");
 		}
-		return this.#issueRequest(lease, capability, method, payload, signal);
+		return this.#issueRequest(lease, capability, method, payload, signal, onUpdate);
 	}
 
 	#requestForGeneration(
@@ -370,6 +386,7 @@ export class ReverseLeaseRuntime {
 		method: string,
 		payload: unknown,
 		signal?: AbortSignal,
+		onUpdate?: (update: unknown) => void,
 	): Promise<unknown> {
 		if (this.#disposing) throw new Error("reverse runtime is disposing");
 		this.#assertPayload(payload);
@@ -383,7 +400,7 @@ export class ReverseLeaseRuntime {
 		}
 		if (this.#leaseTokens.get(lease) !== token)
 			throw new ReverseLeaseError("not_lease_owner", `provider lease for ${capability} was replaced`);
-		return this.#issueRequest(lease, capability, method, payload, signal);
+		return this.#issueRequest(lease, capability, method, payload, signal, onUpdate);
 	}
 
 	#issueRequest(
@@ -392,6 +409,7 @@ export class ReverseLeaseRuntime {
 		method: string,
 		payload: unknown,
 		signal?: AbortSignal,
+		onUpdate?: (update: unknown) => void,
 	): Promise<unknown> {
 		if (signal?.aborted)
 			return Promise.reject(Object.assign(new Error("request_cancelled"), { name: "request_cancelled" }));
@@ -405,6 +423,7 @@ export class ReverseLeaseRuntime {
 				resolve,
 				reject,
 				...(signal ? { signal } : {}),
+				...(onUpdate ? { onUpdate } : {}),
 			};
 			this.#outstanding.set(id, outstanding);
 			if (signal) {
@@ -470,6 +489,19 @@ export class ReverseLeaseRuntime {
 			rejection.code = error.code;
 			request.reject(rejection);
 		} else request.resolve(result);
+	}
+
+	update(connectionId: string, id: string, leaseId: string, update: unknown): void {
+		assertReverseFrameSize({ type: "reverse_update", id, connectionId, leaseId, update });
+		const request = this.#outstanding.get(id);
+		if (!request) throw new ReverseLeaseError("unknown_request");
+		if (request.connectionId !== connectionId || request.leaseId !== leaseId)
+			throw new ReverseLeaseError("not_lease_owner");
+		try {
+			request.onUpdate?.(update);
+		} catch {
+			// Progress delivery is best-effort and must never fail the invoke request.
+		}
 	}
 
 	getLease(capability: string): ProviderLease | undefined {
@@ -767,7 +799,8 @@ export class ReverseLeaseRuntime {
 	): void | Promise<void> {
 		const registration: ProviderDefinitionRegistration = {
 			leaseId,
-			request: (method, payload, signal) => this.#requestForGeneration(capability, token, method, payload, signal),
+			request: (method, payload, signal, onUpdate) =>
+				this.#requestForGeneration(capability, token, method, payload, signal, onUpdate),
 		};
 		const installed = this.#installDefinitions?.(capability, definitions, registration);
 		if (isPromiseLike(installed)) {
@@ -815,12 +848,10 @@ export class ReverseLeaseRuntime {
 	}
 	#handleRemovalFailure(capability: string): void {
 		if (this.#disposing) return;
-		if (
-			this.#desiredFor(capability) ||
-			this.#appliedTokens.has(capability) ||
-			this.#installedCapabilities.has(capability)
-		)
-			return;
+		if (this.#appliedTokens.has(capability) || this.#installedCapabilities.has(capability)) return;
+		// The old definitions may still be installed in the session even while a
+		// successor is pending; retain the cleanup debt until replacement succeeds
+		// or removal is retried after the successor fails.
 		this.#installedCapabilities.add(capability);
 		this.#scheduleRemovalRetry(capability);
 	}

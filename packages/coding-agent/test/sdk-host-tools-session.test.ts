@@ -378,4 +378,39 @@ describe("AgentSession SDK host tool refresh", () => {
 			await editSession.dispose();
 		}
 	});
+
+	test("preserves an explicit active-tool selection made while host tools are refreshing", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const rebuildGate = Promise.withResolvers<void>();
+		const rebuildStarted = Promise.withResolvers<void>();
+		let rebuildCalls = 0;
+		const explicitSession = buildSession(model, [], {
+			rebuildSystemPrompt: async toolNames => {
+				rebuildCalls += 1;
+				if (rebuildCalls === 1) {
+					rebuildStarted.resolve();
+					await rebuildGate.promise;
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const refresh = explicitSession.refreshHostTools([makeHostTool("host_board")]);
+			const refreshResult = refresh.then(
+				() => undefined,
+				error => error,
+			);
+			await rebuildStarted.promise;
+			await explicitSession.setActiveToolsByName(["read"], { persistMCPSelection: false });
+			expect(explicitSession.getActiveToolNames()).toEqual(["read"]);
+			rebuildGate.resolve();
+			await expect(refreshResult).resolves.toBeUndefined();
+			expect(explicitSession.getActiveToolNames()).toEqual(["read", "host_board"]);
+			expect(explicitSession.getActiveToolNames()).not.toContain("bash");
+		} finally {
+			rebuildGate.resolve();
+			await explicitSession.dispose();
+		}
+	});
 });

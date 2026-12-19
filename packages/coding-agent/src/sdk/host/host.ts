@@ -998,6 +998,14 @@ export class SessionSdkHost {
 					await this.#send(connectionId, leaseState(undefined, lease));
 					break;
 				}
+				case "reverse_update": {
+					const id = requiredString(frame, "id");
+					requireConnection(connectionId, frame);
+					const leaseId = requiredString(frame, "leaseId");
+					if (!has(frame, "update")) throw invalidFrame("update is required.");
+					this.reverse.update(connectionId, id, leaseId, frame.update);
+					break;
+				}
 				case "reverse_response": {
 					const id = requiredString(frame, "id");
 					requireConnection(connectionId, frame);

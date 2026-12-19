@@ -606,4 +606,56 @@ describe("directed reverse RPC leases", () => {
 		expect(attempts).toBe(2);
 		await runtime.dispose();
 	});
+
+	test("retries failed async removal when a pending successor installation fails", async () => {
+		let removalAttempts = 0;
+		const runtime = new ReverseLeaseRuntime({
+			leaseTtlMs: 60_000,
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				if ((definitions as { name: string }).name === "invalid") {
+					return Promise.reject(Object.assign(new Error("invalid successor"), { code: "invalid_input" }));
+				}
+			},
+			onDefinitionsRemoved: async () => {
+				removalAttempts += 1;
+				if (removalAttempts === 1) throw new Error("cleanup failed");
+			},
+		});
+		const lease = await runtime.registerProvider("owner", "host_tools", { name: "first" });
+		const releasing = runtime.release("owner", lease.leaseId);
+		const successor = runtime.registerProvider("successor", "host_tools", { name: "invalid" });
+		await expect(successor).rejects.toMatchObject({ message: "invalid successor" });
+		await releasing;
+		expect(removalAttempts).toBe(2);
+		await runtime.dispose();
+	});
+
+	test("forwards reverse updates to the invoke progress callback", async () => {
+		const sent: Array<{ connectionId: string; frame: Record<string, unknown> }> = [];
+		const registrations: ProviderDefinitionRegistration[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: (connectionId, frame) => {
+				sent.push({ connectionId, frame });
+			},
+			installDefinitions: (_capability, _definitions, registration) => {
+				registrations.push(registration);
+			},
+		});
+		const lease = await runtime.registerProvider("owner", "host_tools", { name: "host_board" });
+		const updates: unknown[] = [];
+		const pending = registrations[0]!.request("invoke", { toolCallId: "call-1" }, undefined, update =>
+			updates.push(update),
+		);
+		const requestId = String(sent[0]!.frame.id);
+		const update = { content: [{ type: "text", text: "working" }] };
+		runtime.update("owner", requestId, lease.leaseId, update);
+		expect(updates).toEqual([update]);
+		expect(() => runtime.update("intruder", requestId, lease.leaseId, update)).toThrow("not_lease_owner");
+		expect(() => runtime.update("owner", requestId, "wrong-lease", update)).toThrow("not_lease_owner");
+		runtime.respond("owner", requestId, lease.leaseId, { content: [{ type: "text", text: "done" }] });
+		await expect(pending).resolves.toEqual({ content: [{ type: "text", text: "done" }] });
+		expect(() => runtime.update("owner", requestId, lease.leaseId, update)).toThrow("unknown_request");
+		await runtime.dispose();
+	});
 });

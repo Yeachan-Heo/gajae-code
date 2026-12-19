@@ -18023,19 +18023,24 @@ export class AgentSession {
 		// the new host tool set. (#applyActiveToolsByName also invalidates.)
 		this.#invalidateDiscoveryCaches();
 
-		const activeNonHostToolNames = previousActiveToolNames.filter(name => !previousHostToolNames.has(name));
-		const preservedHostToolNames = previousActiveToolNames.filter(name => {
-			if (!previousHostToolNames.has(name) || !this.#hostToolNames.has(name)) return false;
-			const nextTool = nextHostToolByName.get(name);
-			if (!nextTool) return false;
-			if (!nextTool.hidden) return true;
-			// A hidden replacement is only kept active when the prior active tool was
-			// itself hidden (i.e. explicitly activated), never from auto-activation.
-			return previousHostToolsHidden.get(name) === true;
-		});
 		const autoActivatedHostToolNames = hostTools
 			.filter(tool => !tool.hidden && !previousHostToolNames.has(tool.name))
 			.map(tool => tool.name);
+		const computeDesiredToolNames = (baseActiveToolNames: readonly string[]): string[] => {
+			const activeNonHostToolNames = baseActiveToolNames.filter(name => !previousHostToolNames.has(name));
+			const preservedHostToolNames = baseActiveToolNames.filter(name => {
+				if (!previousHostToolNames.has(name) || !this.#hostToolNames.has(name)) return false;
+				const nextTool = nextHostToolByName.get(name);
+				if (!nextTool) return false;
+				if (!nextTool.hidden) return true;
+				// A hidden replacement is only kept active when the prior active tool was
+				// itself hidden (i.e. explicitly activated), never from auto-activation.
+				return previousHostToolsHidden.get(name) === true;
+			});
+			return Array.from(
+				new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames]),
+			);
+		};
 		const restorePreviousHostTools = (): void => {
 			for (const name of Array.from(this.#hostToolNames)) this.#toolRegistry.delete(name);
 			this.#hostToolNames.clear();
@@ -18062,15 +18067,24 @@ export class AgentSession {
 			isCurrent: () => this.#isHostToolRefreshOwned(ownership),
 			onApplied: () => {},
 		};
-		let desiredToolNames = Array.from(
-			new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames]),
-		);
+		let explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
+		let desiredToolNames = computeDesiredToolNames(previousActiveToolNames);
+		const rebaseOnExplicitSelection = (): boolean => {
+			if (explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) return false;
+			explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
+			desiredToolNames = computeDesiredToolNames(this.getActiveToolNames());
+			return true;
+		};
 		try {
 			while (true) {
 				const attemptMcpCatalogGeneration = this.#mcpCatalogGeneration;
-				const applied = await this.#applyActiveToolsByName(desiredToolNames, { fence });
+				const applied = await this.#applyActiveToolsByName(desiredToolNames, {
+					fence,
+					explicitActiveToolSelectionGeneration,
+				});
 				if (applied !== undefined) return;
 				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				if (rebaseOnExplicitSelection()) continue;
 				if (attemptMcpCatalogGeneration === this.#mcpCatalogGeneration)
 					throw Object.assign(new Error("Host tool refresh was superseded before it could be applied."), {
 						code: "resource_gone",
@@ -18079,6 +18093,7 @@ export class AgentSession {
 				// admitted rebuild to settle, then retry against the latest MCP selection.
 				await this.#waitForAdmittedBaseSystemPromptRebuilds();
 				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				if (rebaseOnExplicitSelection()) continue;
 				const nonMCPToolNames = desiredToolNames.filter(name => {
 					const tool = this.#toolRegistry.get(name.toLowerCase());
 					return tool === undefined || !isMCPBridgeTool(tool);

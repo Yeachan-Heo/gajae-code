@@ -5,3 +5,4 @@
 ### Changed
 
 - The SDK reverse lease API (`ReverseLeaseRuntime.registerProvider`, `release`, `disconnect`, and `dispose`) documents that callers must handle both synchronous leases and Promises when provider definition installation or removal is asynchronous.
+- Host-tool providers can stream `reverse_update` progress frames that renew the SDK prompt deadline during long-running tool invocations.
