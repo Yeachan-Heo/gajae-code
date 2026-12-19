@@ -81,8 +81,10 @@ describe("--confine shell sandbox", () => {
 			const ownReused = path.join(tmpdir, `gjc-confine-${process.pid}-reused`);
 			const live = path.join(tmpdir, `gjc-confine-${process.ppid}-live`);
 			const reused = path.join(tmpdir, `gjc-confine-${process.ppid}-reused`);
+			// A live pid whose parent records no incarnation: whose it is cannot be told, so it stays.
+			const unrecorded = path.join(tmpdir, `gjc-confine-${process.ppid}-unrecorded`);
 			const unrelated = path.join(tmpdir, "gjc-confine-unrelated");
-			for (const dir of [dead, own, ownReused, live, reused, unrelated])
+			for (const dir of [dead, own, ownReused, live, reused, unrecorded, unrelated])
 				await fs.mkdir(path.join(dir, "c-1", "home"), { recursive: true });
 			const ownerFile = (dir: string) => path.join(dir, CONFINED_CONTAINER_OWNER_FILE);
 			await fs.writeFile(ownerFile(own), `${ownIncarnation}\n`);
@@ -91,7 +93,7 @@ describe("--confine shell sandbox", () => {
 			await fs.writeFile(ownerFile(reused), `${differentValidIncarnation(liveIncarnation!)}\n`);
 			removeStaleConfinedShellContainers(tmpdir);
 			expect((await fs.readdir(tmpdir)).sort()).toEqual(
-				[own, live, unrelated].map(dir => path.basename(dir)).sort(),
+				[own, live, unrecorded, unrelated].map(dir => path.basename(dir)).sort(),
 			);
 		} finally {
 			await fs.rm(tmpdir, { recursive: true, force: true });

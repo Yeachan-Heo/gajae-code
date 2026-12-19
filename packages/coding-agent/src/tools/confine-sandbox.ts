@@ -118,8 +118,10 @@ function createContainerParent(tmpdir: string): string {
 /**
  * Remove container parents left by gjc processes that died without running their
  * postmortem (a hard kill), ending the processes their shells detached first. A live
- * pid keeps its parent only when it still names the incarnation recorded at creation;
- * a reused pid's parent is swept like a dead one.
+ * pid keeps its parent unless it names another incarnation than the one recorded at
+ * creation: a reused pid's parent is swept like a dead one. When either incarnation
+ * cannot be read the parent stays, so a live session's processes are never ended on a
+ * guess.
  */
 export function removeStaleConfinedShellContainers(tmpdir: string): void {
 	let names: string[];
@@ -135,8 +137,11 @@ export function removeStaleConfinedShellContainers(tmpdir: string): void {
 		try {
 			const stat = fs.lstatSync(stale);
 			if (!stat.isDirectory() || stat.uid !== process.getuid?.()) continue;
-			const liveIncarnation = pidAlive(pid) ? processIncarnation(pid) : undefined;
-			if (liveIncarnation !== undefined && liveIncarnation === containerOwnerIncarnation(stale)) continue;
+			if (pidAlive(pid)) {
+				const live = processIncarnation(pid);
+				const recorded = containerOwnerIncarnation(stale);
+				if (live === undefined || recorded === undefined || live === recorded) continue;
+			}
 			removeContainerParent(stale);
 		} catch {
 			// Another process removed it first, or it is not ours to remove.
