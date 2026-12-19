@@ -1,55 +1,60 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { Settings } from "../src/config/settings";
-import { SessionManager } from "../src/session/session-manager";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
+import { stubBashExecutorSettings } from "./helpers/tool-session-settings";
 
-const WINDOWS_HINT = "This host is Windows, but this tool runs a bash-compatible shell";
-
-const tempDirs: string[] = [];
-
-async function bashDescriptionOn(platform: NodeJS.Platform | undefined): Promise<string> {
-	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-bash-hint-"));
-	tempDirs.push(cwd);
-	const owner = SessionManager.create(cwd, SessionManager.explicitDestination(cwd));
-	const session: ToolSession = {
-		cwd,
-		platform,
-		hasUI: false,
-		getSessionId: () => owner.getSessionId(),
-		getSessionFile: () => owner.getSessionFile() ?? null,
-		getSessionSpawns: () => "*",
-		getArtifactsDir: () => owner.getArtifactsDir(),
-		getArtifactManager: () => owner.getArtifactManager(),
-		captureArtifactPublication: () => owner.captureArtifactPublication(),
-		settings: Settings.isolated(),
-	};
-	return new BashTool(session).description;
+function createBashTool(): BashTool {
+	const session = {
+		cwd: process.cwd(),
+		getSessionFile: () => null,
+		getSessionId: () => "bash-description-test",
+		settings: {
+			has(key: string) {
+				return this.get(key) !== undefined;
+			},
+			get(key: string) {
+				if (key === "async.enabled") return false;
+				if (key === "bash.autoBackground.enabled") return false;
+				if (key === "bash.autoBackground.thresholdMs") return 60_000;
+				return undefined;
+			},
+			...stubBashExecutorSettings,
+		},
+	} as unknown as ToolSession;
+	return new BashTool(session);
 }
 
-afterEach(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+
+function bashDescriptionOn(platform: NodeJS.Platform): string {
+	Object.defineProperty(process, "platform", { configurable: true, value: platform });
+	try {
+		return createBashTool().description;
+	} finally {
+		if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+	}
+}
+
+afterEach(() => {
+	if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 });
 
-describe("bash tool description shell hint", () => {
-	it("tells the model to use bash syntax on Windows", async () => {
-		const description = await bashDescriptionOn("win32");
-		expect(description).toContain(WINDOWS_HINT);
-		expect(description).toContain("not PowerShell or cmd");
-	});
-
-	it("omits the Windows hint on other platforms", async () => {
-		for (const platform of ["linux", "darwin"] as const) {
-			const description = await bashDescriptionOn(platform);
-			expect(description).not.toContain(WINDOWS_HINT);
+describe("bash tool description shell guidance", () => {
+	it("renders bash-syntax guidance once on every platform without a duplicate Windows-only hint", () => {
+		for (const platform of ["win32", "linux", "darwin"] as const) {
+			const description = bashDescriptionOn(platform);
+			expect(description).toContain("Always use bash syntax for local commands, even on Windows");
+			expect(description.split("Always use bash syntax for local commands").length - 1).toBe(1);
+			expect(description).not.toContain("This host is Windows, but this tool runs a bash-compatible shell");
 		}
 	});
 
-	it("defaults to the host platform when the session does not pin one", async () => {
-		const description = await bashDescriptionOn(undefined);
-		expect(description.includes(WINDOWS_HINT)).toBe(process.platform === "win32");
+	it("renders the same bash description on every host platform", () => {
+		const descriptions = new Set([
+			bashDescriptionOn("win32"),
+			bashDescriptionOn("linux"),
+			bashDescriptionOn("darwin"),
+		]);
+		expect(descriptions.size).toBe(1);
 	});
 });

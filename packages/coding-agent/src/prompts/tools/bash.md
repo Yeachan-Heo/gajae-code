@@ -2,9 +2,6 @@ Executes commands in a bash-compatible shell session (or an ACP client terminal)
 
 <instruction>
 - Use `cwd` to set working directory, not `cd dir && …`
-{{#if isWindows}}
-- This host is Windows, but this tool runs a bash-compatible shell, not PowerShell or cmd. Use bash syntax: `VAR=value cmd` (not `$env:VAR=…` or `set VAR=…`), `rm`/`ls`/`cat` (not `Remove-Item`/`dir`/`type`).
-{{/if}}
 - Always use bash syntax for local commands, even on Windows where the local shell is bash-compatible, not PowerShell or cmd: use `VAR=value cmd`, `rm`, `ls`, `cat` (not `$env:VAR=…`, `set VAR=…`, `Remove-Item`, `dir`, `type`). Local non-PTY calls always run in the embedded bash-mode shell, even when `shellPath` is configured. Exceptions: a local PTY call (`pty: true`) uses the configured `shellPath` shell when set, and commands forwarded to an ACP client terminal run in the client's shell; use the syntax of that shell instead.
 {{#when restrictionProfile "==" "read-only"}}
 - Do not pass `env` overrides or `pty: true`; read-only bash rejects both.
