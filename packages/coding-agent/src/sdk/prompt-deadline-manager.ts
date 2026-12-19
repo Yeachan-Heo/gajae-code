@@ -1,5 +1,6 @@
 import type { ProviderDiagnostic } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
+import { MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "../setup/model-onboarding-guidance";
 import type { KindAwareReconciliation } from "./bus/kind-aware-reconciliation";
 import type { InvocationCorrelation, InvocationReconciliation } from "./host/session-runtime";
 import {
@@ -305,14 +306,16 @@ export class PromptDeadlineManager {
 				if (failureReason !== undefined) {
 					// Re-record the durable failure reason first: without it the terminal
 					// boundary below classifies the abandoned prompt as terminal_ok.
+					const failureError = Object.assign(new Error(failureReason.message), {
+						code: failureReason.code,
+						...(failureReason.providerDiagnostic === undefined
+							? {}
+							: { providerDiagnostic: failureReason.providerDiagnostic }),
+					});
+					if (failureReason.code === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(failureError);
 					await this.#reconciliation.noteTransition("prompt", correlation, {
 						type: "agent_failed",
-						error: Object.assign(new Error(failureReason.message), {
-							code: failureReason.code,
-							...(failureReason.providerDiagnostic === undefined
-								? {}
-								: { providerDiagnostic: failureReason.providerDiagnostic }),
-						}),
+						error: failureError,
 					} as never);
 				}
 				await this.#reconciliation.noteTransition("prompt", correlation, {
@@ -450,14 +453,16 @@ export class PromptDeadlineManager {
 			const failureReason = this.#pendingTerminalFailureReasons.get(key);
 			if (failureReason !== undefined) {
 				try {
+					const failureError = Object.assign(new Error(failureReason.message), {
+						code: failureReason.code,
+						...(failureReason.providerDiagnostic === undefined
+							? {}
+							: { providerDiagnostic: failureReason.providerDiagnostic }),
+					});
+					if (failureReason.code === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(failureError);
 					await this.#reconciliation.noteTransition("prompt", correlation, {
 						type: "agent_failed",
-						error: Object.assign(new Error(failureReason.message), {
-							code: failureReason.code,
-							...(failureReason.providerDiagnostic === undefined
-								? {}
-								: { providerDiagnostic: failureReason.providerDiagnostic }),
-						}),
+						error: failureError,
 					} as never);
 					this.#pendingTerminalFailureReasons.delete(key);
 				} catch {

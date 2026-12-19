@@ -11,11 +11,13 @@ import {
 	failureEvidence,
 	failureProviderDiagnostic,
 	hasLocalRefusalEvidence,
+	hasLocalRefusalProvenance,
 	isPreservedProviderFailure,
 	type PromptFailureEvidence,
 	providerDiagnosticField,
 	publicTerminalOutcome,
 	rephaseFailedOutcome,
+	sanitizeDurablePromptFailure,
 	sanitizePromptFailure,
 } from "../prompt-failure";
 import type {
@@ -103,7 +105,7 @@ const failedOutcomeForError = (
 			: error.code !== "prompt_failed"
 				? { providerCode: error.code }
 				: {}),
-		localRefusal: hasLocalRefusalEvidence(error),
+		localRefusal: hasLocalRefusalProvenance(error),
 		evidence,
 		...providerDiagnosticField(providerDiagnostic),
 	});
@@ -1011,7 +1013,7 @@ export function createKindAwareReconciliation(
 					};
 					let hydrated: DurableReconciliationRecord;
 					if (record.kind === "steer") {
-						const safeError = record.error === undefined ? undefined : sanitizePromptFailure(record.error);
+						const safeError = record.error === undefined ? undefined : sanitizeDurablePromptFailure(record.error);
 						if (
 							record.error !== undefined &&
 							(safeError?.code !== record.error.code || safeError.message !== record.error.message)
@@ -1039,7 +1041,7 @@ export function createKindAwareReconciliation(
 						hydrated = {
 							...rest,
 							...diagnosticField,
-							...(record.error === undefined ? {} : { error: sanitizePromptFailure(record.error) }),
+							...(record.error === undefined ? {} : { error: sanitizeDurablePromptFailure(record.error) }),
 							outcome: safeOutcome(record.outcome),
 							pendingOutcome: safeOutcome(record.pendingOutcome),
 						};

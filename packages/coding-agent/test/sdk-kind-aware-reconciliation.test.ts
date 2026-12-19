@@ -182,6 +182,35 @@ describe("kind-aware reconciliation", () => {
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
+	test("does not classify a provider-supplied model_unavailable error as the local refusal", async () => {
+		const rec = createKindAwareReconciliation({ now: () => 1_000 });
+		const correlation = {
+			commandId: "provider-model-unavailable-command",
+			turnId: "provider-model-unavailable-turn",
+		};
+		rec.admit("prompt", "provider-model-unavailable");
+		await rec.noteAccepted("prompt", correlation, "provider-model-unavailable");
+		await rec.noteTransition("prompt", correlation, { type: "agent_start" });
+		await rec.noteTransition("prompt", correlation, {
+			type: "agent_failed",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: "provider unavailable" },
+		});
+		await rec.noteTransition("prompt", correlation, { type: "agent_end" });
+		const result = rec.lookupResult("prompt", { clientRef: "provider-model-unavailable" });
+		expect(result).toMatchObject({
+			status: "failed",
+			outcome: {
+				kind: "failed",
+				category: "provider_rejected",
+				message: promptFailureMessage("post_start", "provider_rejected"),
+			},
+		});
+		expect(result.outcome?.kind === "failed" ? result.outcome.providerCode : undefined).not.toBe(
+			MODEL_UNAVAILABLE_CODE,
+		);
+		expect(JSON.stringify(result)).not.toContain("Choose the model again");
+	});
+
 	test("restart keeps the recorded classification of a model_unavailable classifier", async () => {
 		// An older writer persisted a provider HTTP 404 carrying `model_unavailable` as a provider
 		// failure with category `unknown`. Only the current writer's local admission refusal records

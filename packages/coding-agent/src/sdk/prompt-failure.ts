@@ -5,7 +5,12 @@
  */
 import type { ProviderDiagnostic } from "@gajae-code/ai/core";
 import { sanitizeProviderDiagnostic } from "@gajae-code/ai/core";
-import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../setup/model-onboarding-guidance";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../setup/model-onboarding-guidance";
 import type {
 	SdkPromptFailureCategory,
 	SdkPromptFailurePhase,
@@ -99,6 +104,15 @@ export function isSdkPromptFailurePhase(value: unknown): value is SdkPromptFailu
  */
 export function hasLocalRefusalEvidence(record: { code?: unknown; category?: unknown } | undefined): boolean {
 	return record?.code === MODEL_UNAVAILABLE_CODE || record?.category === "agent_runtime";
+}
+
+/**
+ * Identity- or classification-bound local-refusal evidence for in-memory error paths. Unlike
+ * {@link hasLocalRefusalEvidence}, a bare `model_unavailable` token is not enough: only an
+ * identity-marked local failure or an already-classified `agent_runtime` outcome qualifies.
+ */
+export function hasLocalRefusalProvenance(record: { code?: unknown; category?: unknown } | undefined): boolean {
+	return isLocalModelRefusal(record) || record?.category === "agent_runtime";
 }
 
 /**
@@ -355,7 +369,16 @@ export function sanitizePromptFailure(error: unknown): { code: string; message: 
 	// already reads for a held session, so a prompt record never carries a second spelling of it.
 	if (rawCode === "session_held") return { code: "live_session", message: "Prompt submission failed." };
 	// A model refused at admission keeps its fixed recovery: choosing the model again is the remedy.
-	if (rawCode === MODEL_UNAVAILABLE_CODE) return { code: rawCode, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
+	// Only the session's identity-bound refusal may publish the reserved token; a provider-supplied
+	// `model_unavailable` stays a provider failure.
+	if (rawCode === MODEL_UNAVAILABLE_CODE) {
+		if (isLocalModelRefusal(error)) {
+			const localRefusal = { code: rawCode, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
+			markLocalModelRefusal(localRefusal);
+			return localRefusal;
+		}
+		return { code: "provider_rejected", message: "Prompt submission failed." };
+	}
 	const code = rawCode.length <= PROMPT_FAILURE_CODE_MAX && /^[A-Za-z0-9._-]+$/.test(rawCode) ? rawCode : "internal";
 	return { code, message: "Prompt submission failed." };
 }
@@ -374,7 +397,22 @@ export function publishedPromptFailure(error: unknown): {
 	message: string;
 	providerDiagnostic?: ProviderDiagnostic;
 } {
-	return { ...sanitizePromptFailure(error), ...providerDiagnosticField(failureProviderDiagnostic(error)) };
+	const failure = sanitizePromptFailure(error);
+	const published = { ...failure, ...providerDiagnosticField(failureProviderDiagnostic(error)) };
+	if (isLocalModelRefusal(failure)) markLocalModelRefusal(published);
+	return published;
+}
+
+/**
+ * Sanitize a durable error row. The reserved `model_unavailable` primary code is written only by
+ * the session's local admission refusal; provider-originated failures are persisted under their
+ * provider classifier and never under this reserved token.
+ */
+export function sanitizeDurablePromptFailure(error: unknown): { code: string; message: string } {
+	if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === MODEL_UNAVAILABLE_CODE) {
+		markLocalModelRefusal(error);
+	}
+	return sanitizePromptFailure(error);
 }
 
 /** Best-effort local diagnostic text that never crosses the SDK boundary. */
