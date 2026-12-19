@@ -13,6 +13,7 @@
 
 use std::{
 	collections::{HashMap, HashSet},
+	fmt::Write as _,
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	path::PathBuf,
 	sync::{
@@ -93,12 +94,10 @@ impl ProviderHumanReplyCredentials {
 			mac.update(token.as_bytes());
 			mac.update(b"\0");
 			mac.update(connection_id.as_bytes());
-			let expected: String = mac
-				.finalize()
-				.into_bytes()
-				.iter()
-				.map(|byte| format!("{byte:02x}"))
-				.collect();
+			let mut expected = String::with_capacity(64);
+			for byte in mac.finalize().into_bytes() {
+				let _ = write!(expected, "{byte:02x}");
+			}
 			tokens_match(&expected, proof)
 		})
 	}
@@ -2714,10 +2713,9 @@ where
 					state
 						.provider_credentials
 						.verify(&state.token, connection_id, proof)
-				}) {
-				if let Some(connection) = state.connections.lock().get_mut(connection_id) {
-					connection.provider_human_reply = true;
-				}
+				}) && let Some(connection) = state.connections.lock().get_mut(connection_id)
+			{
+				connection.provider_human_reply = true;
 			}
 			return true;
 		}
