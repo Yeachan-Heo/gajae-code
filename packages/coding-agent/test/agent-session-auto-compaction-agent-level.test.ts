@@ -164,6 +164,23 @@ describe("AgentSession auto-compaction on agent-level providers", () => {
 		expect(sessionManager.getBranch().findLast(entry => entry.type === "compaction")).toBeUndefined();
 	});
 
+	it("manual compaction reports maintenance ineligibility instead of a credentials failure", async () => {
+		for (let index = 0; index < 8; index++) {
+			sessionManager.appendMessage({
+				role: "user",
+				content: "manual compaction context ".repeat(10_000),
+				timestamp: Date.now() + index,
+			});
+		}
+		const error = await session.compact().catch(err => err);
+
+		expect(error).toBeInstanceOf(Error);
+		const message = (error as Error).message;
+		expect(message).toContain("maintenance calls");
+		expect(message).toContain("eligible fallback");
+		expect(message).not.toContain("usable credentials");
+	});
+
 	it("session_before_compact hook keeps an agent-level session eligible", async () => {
 		await session.dispose();
 		await modelRegistry.dispose();
