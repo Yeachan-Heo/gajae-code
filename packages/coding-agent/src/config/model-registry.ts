@@ -1767,6 +1767,20 @@ function hasReasoningEffortMap(
 	return Object.keys(compat.reasoningEffortMap).length > 0;
 }
 
+function omitReasoningEffortMap(compat: Model<Api>["compat"] | undefined): Model<Api>["compat"] | undefined {
+	if (!isRecord(compat) || !("reasoningEffortMap" in compat)) return compat;
+	const { reasoningEffortMap: _reasoningEffortMap, ...rest } = compat as Record<string, unknown>;
+	return rest as Model<Api>["compat"];
+}
+
+function replaceReasoningEffortMap(
+	compat: Model<Api>["compat"] | undefined,
+	reasoningEffortMap: Record<string, string>,
+): NonNullable<Model<Api>["compat"]> {
+	const withoutMap = omitReasoningEffortMap(compat);
+	return { ...(isRecord(withoutMap) ? withoutMap : {}), reasoningEffortMap } as NonNullable<Model<Api>["compat"]>;
+}
+
 function mergeProviderCompat(
 	baseCompat: Model<Api>["compat"],
 	overrideCompat: Model<Api>["compat"],
@@ -2223,14 +2237,18 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const output = resolvedModel.output ?? reference?.output;
+	const modelReasoningEffortMap = hasReasoningEffortMap(resolvedModel.compat);
+	const referenceCompat = modelReasoningEffortMap ? omitReasoningEffortMap(reference?.compat) : reference?.compat;
 	return enrichModelThinking({
 		id: resolvedModel.id,
 		name: resolvedModel.name ?? reference?.name ?? (options.useDefaults ? resolvedModel.id : undefined),
 		api: resolvedModel.api,
 		provider: resolvedModel.provider,
 		baseUrl: resolvedModel.baseUrl,
-		reasoning: resolvedModel.reasoning ?? reference?.reasoning ?? (options.useDefaults ? false : undefined),
-		thinking: resolvedModel.thinking ?? reference?.thinking,
+		reasoning:
+			resolvedModel.reasoning ??
+			(modelReasoningEffortMap ? true : (reference?.reasoning ?? (options.useDefaults ? false : undefined))),
+		thinking: resolvedModel.thinking ?? (modelReasoningEffortMap ? undefined : reference?.thinking),
 		input: input as ("text" | "image")[],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
@@ -2240,7 +2258,7 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		maxTokensSource:
 			resolvedModel.maxTokensSource ?? (reference?.maxTokensSource === "configured" ? "configured" : undefined),
 		headers: resolvedModel.headers,
-		compat: mergeCompat(reference?.compat, resolvedModel.compat),
+		compat: mergeCompat(referenceCompat, resolvedModel.compat),
 		contextPromotionTarget: resolvedModel.contextPromotionTarget,
 		wireModelId: resolvedModel.wireModelId,
 		requestTransform: resolvedModel.requestTransform,
@@ -4496,12 +4514,13 @@ export class ModelRegistry {
 				const streamIdleTimeoutMs = isRequestTransformApi(customModel.api)
 					? (customModel.streamIdleTimeoutMs ?? existingStreamIdleTimeoutMs)
 					: undefined;
-				// A seeded id that declares no reasoning metadata keeps the effort levels its
-				// own provider's models-list advertised; #finalizeModels rebuilds thinking
-				// from that map, as it does for discovered models without a static entry.
+				// A discovered endpoint's effort map stays authoritative over seeded fallback
+				// metadata; #finalizeModels rebuilds thinking from that map. An explicit
+				// supportsReasoningEffort:false opt-out still wins.
+				const modelReasoningEffortOptOut =
+					isRecord(customModel.compat) && customModel.compat.supportsReasoningEffort === false;
 				const endpointReasoningEffortMap =
-					customModel.thinking === undefined &&
-					!hasReasoningEffortMap(customModel.compat) &&
+					!modelReasoningEffortOptOut &&
 					discoveryProviders.has(customModel.provider) &&
 					hasReasoningEffortMap(existingModel.compat)
 						? existingModel.compat.reasoningEffortMap
@@ -4537,7 +4556,7 @@ export class ModelRegistry {
 					? ({
 							...mergedModel,
 							thinking: undefined,
-							compat: mergeCompat(mergedModel.compat, { reasoningEffortMap: endpointReasoningEffortMap }),
+							compat: replaceReasoningEffortMap(mergedModel.compat, endpointReasoningEffortMap),
 						} as Model<Api>)
 					: enrichModelThinking(mergedModel);
 			} else {

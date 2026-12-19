@@ -93,6 +93,16 @@ function assertModelsConfigPath(modelsPath: string): void {
 export type ProviderCompatibility = "openai" | "anthropic";
 export type ProviderSetupApi = "openai-responses" | "openai-completions" | "anthropic-messages";
 type ProviderSetupInputModality = "text" | "image";
+type ProviderSetupReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type ProviderSetupReasoningEffortMap = Readonly<Partial<Record<ProviderSetupReasoningEffort, string>>>;
+const PROVIDER_SETUP_REASONING_EFFORTS: readonly ProviderSetupReasoningEffort[] = [
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+];
 
 export interface ProviderSetupInput {
 	compatibility?: ProviderCompatibility;
@@ -241,6 +251,8 @@ interface ProviderPreset {
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	/** Input modalities for seeded models that have no bundled reference (e.g. image-capable ids). */
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	/** Fallback effort map for seeded models when live discovery is unavailable. */
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
 	/**
@@ -571,6 +583,7 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	models: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
@@ -636,6 +649,7 @@ function resolvePresetInput(input: ProviderSetupInput): {
 		models: input.models && input.models.length > 0 ? input.models : (preset?.models ?? []),
 		modelApi: preset?.modelApi,
 		modelInput: preset?.modelInput,
+		modelReasoningEfforts: preset?.modelReasoningEfforts,
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
@@ -661,6 +675,36 @@ export function validateModelInput(
 		) {
 			throw new Error(
 				`Provider preset '${presetId}' declares invalid modelInput value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
+}
+
+export function validateModelReasoningEfforts(
+	modelReasoningEfforts: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelReasoningEfforts) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelReasoningEfforts)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelReasoningEfforts for unknown model '${key}'.`);
+		}
+		const entries =
+			value !== null && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : undefined;
+		if (
+			!entries ||
+			entries.length === 0 ||
+			!entries.every(
+				([effort, wireValue]) =>
+					PROVIDER_SETUP_REASONING_EFFORTS.includes(effort as ProviderSetupReasoningEffort) &&
+					typeof wireValue === "string" &&
+					wireValue.trim().length > 0,
+			)
+		) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelReasoningEfforts value '${String(value)}' for model '${key}'.`,
 			);
 		}
 	}
@@ -697,6 +741,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 	compat?: ProviderCompatConfig;
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	discovery?: ProviderDiscovery;
 	preset?: ProviderPreset;
 } {
@@ -742,6 +787,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 		throw new Error("At least one model id or model discovery is required. Use --model <id> or --discover.");
 	validateModelApi(resolved.modelApi, models, resolved.preset?.id ?? resolved.providerId);
 	validateModelInput(resolved.modelInput, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelReasoningEfforts(resolved.modelReasoningEfforts, models, resolved.preset?.id ?? resolved.providerId);
 
 	return {
 		providerId,
@@ -753,6 +799,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 		api: resolved.api,
 		modelApi: resolved.modelApi,
 		modelInput: resolved.modelInput,
+		modelReasoningEfforts: resolved.modelReasoningEfforts,
 		compat: resolved.compat,
 		discovery,
 		preset: resolved.preset,
@@ -988,10 +1035,14 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					models: validated.models.map(id => {
 						const api = validated.modelApi?.[id];
 						const modelInput = validated.modelInput?.[id];
+						const reasoningEfforts = validated.modelReasoningEfforts?.[id];
 						return {
 							id,
 							...(api ? { api } : {}),
 							...(modelInput ? { input: [...modelInput] } : {}),
+							...(reasoningEfforts
+								? { reasoning: true, compat: { reasoningEffortMap: { ...reasoningEfforts } } }
+								: {}),
 						};
 					}),
 				}
