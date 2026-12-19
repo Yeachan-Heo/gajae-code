@@ -9,6 +9,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "../../config/file-lock";
+import { assertOwnerProtectedPosixTempParent } from "../../gjc-runtime/owned-temp-root";
 
 import { tokenFingerprint } from "./config";
 import { sanitizeDiagnostic } from "./notification-service";
@@ -238,20 +239,36 @@ function toBot(value: unknown): TelegramBot | undefined {
 	};
 }
 
+/** Shared lease directory name used by releases before the per-uid directory. */
+const LEGACY_TELEGRAM_SETUP_LEASE_DIR = "gjc-telegram-setup";
+/**
+ * Historical direct publishers created the legacy lock directory and then wrote its
+ * `info` file; an interruption between those steps leaves an empty ownerless lock.
+ * Reclaim only after this age, and use fenced publication so a paused legacy
+ * publisher cannot write into the successor's lock.
+ */
+const TELEGRAM_SETUP_LEGACY_EMPTY_LOCK_RECLAIM_AGE_MS = 5_000;
+
 /**
  * Resolve the setup-lease directory under the shared temp root. POSIX hosts
  * share `/tmp` across users, so the name carries the uid and the directory must
  * be a real directory owned by this uid with no group/other access; a
- * pre-created, foreign, or symlinked path is refused rather than used.
+ * pre-created, foreign, or symlinked path is refused rather than used. The temp
+ * parent must also be owner-protected (sticky when shared), so another user
+ * cannot swap the validated directory before the lock file is created in it.
  */
 async function ensureTelegramSetupLeaseDir(): Promise<string> {
 	const uid = process.getuid?.();
 	if (uid === undefined) {
-		const dir = path.join(os.tmpdir(), "gjc-telegram-setup");
+		const dir = path.join(os.tmpdir(), LEGACY_TELEGRAM_SETUP_LEASE_DIR);
 		await fs.mkdir(dir, { recursive: true });
 		return dir;
 	}
-	const dir = path.join(os.tmpdir(), `gjc-telegram-setup-${uid}`);
+	const parent = await assertOwnerProtectedPosixTempParent(os.tmpdir(), "Telegram setup lease");
+	return await ensurePrivateLeaseDir(path.join(parent, `${LEGACY_TELEGRAM_SETUP_LEASE_DIR}-${uid}`), uid);
+}
+
+async function ensurePrivateLeaseDir(dir: string, uid: number): Promise<string> {
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 	const stat = await fs.lstat(dir);
 	if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== uid) {
@@ -267,9 +284,32 @@ async function ensureTelegramSetupLeaseDir(): Promise<string> {
 	return dir;
 }
 
+/**
+ * Releases before the per-uid directory lock only `$TMPDIR/gjc-telegram-setup`.
+ * During an upgrade an old and a new client for the same bot must still exclude
+ * each other, so the new client also takes the legacy lock. That directory is
+ * created when absent, but an existing invalid legacy path (foreign-owned,
+ * symlinked, or not a private directory) fails closed: proceeding without the
+ * legacy lock would let a pre-upgrade client poll concurrently, while writing
+ * through it would violate the no-write-through guarantee.
+ */
+async function resolveLegacyTelegramSetupLeaseDir(): Promise<string | undefined> {
+	const uid = process.getuid?.();
+	if (uid === undefined) return undefined;
+	const parent = await assertOwnerProtectedPosixTempParent(os.tmpdir(), "Telegram setup lease");
+	return await ensurePrivateLeaseDir(path.join(parent, LEGACY_TELEGRAM_SETUP_LEASE_DIR), uid);
+}
+
 export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
+	const lockName = tokenFingerprint(token.trim());
 	const dir = await ensureTelegramSetupLeaseDir();
-	return await withFileLock(path.join(dir, tokenFingerprint(token.trim())), operation);
+	return await withFileLock(path.join(dir, lockName), async () => {
+		const legacyDir = await resolveLegacyTelegramSetupLeaseDir();
+		if (!legacyDir) return await operation();
+		return await withFileLock(path.join(legacyDir, lockName), operation, {
+			reclaimEmptyOwnerlessAfterMs: TELEGRAM_SETUP_LEGACY_EMPTY_LOCK_RECLAIM_AGE_MS,
+		});
+	});
 }
 
 function threadedMode(bot: TelegramBot): TelegramThreadedModeState {
