@@ -697,6 +697,37 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(await Bun.file(modelsPath).exists()).toBe(false);
 	});
 
+	it("decomposes a Cloudflare gateway base URL with a mixed-case hostname", async () => {
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					"cloudflare-ai-gateway": {
+						baseUrl: "https://Gateway.AI.Cloudflare.com/v1/Acct_1/Gw-1/anthropic",
+					},
+				},
+			}),
+		);
+		expect(
+			(await controls.execute("provider.endpoint.get", {
+				provider: "cloudflare-ai-gateway",
+			})) as ProviderEndpointState,
+		).toMatchObject({ values: { accountId: "Acct_1", gatewayId: "Gw-1" } });
+	});
+
+	it.each([
+		"https://Gateway.AI.Cloudflare.com/V1/Acct_1/Gw-1/anthropic",
+		"https://Gateway.AI.Cloudflare.com/v1/Acct_1/Gw-1/Anthropic",
+		"https://Gateway.AI.Cloudflare.com/./v1/Acct_1/Gw-1/anthropic",
+		"https://Gateway.AI.Cloudflare.com/v1/Acct_1/Gw-1/x/../anthropic",
+	])("keeps the Cloudflare gateway path case-sensitive: %s", async baseUrl => {
+		await Bun.write(modelsPath, YAML.stringify({ providers: { "cloudflare-ai-gateway": { baseUrl } } }));
+		expect(await controls.execute("provider.endpoint.get", { provider: "cloudflare-ai-gateway" })).toMatchObject({
+			values: {},
+			source: {},
+		});
+	});
+
 	it("writes each endpoint shape the registry loader needs", async () => {
 		const set = (provider: string, values: Record<string, string>) =>
 			controls.execute("provider.endpoint.set", { provider, values });

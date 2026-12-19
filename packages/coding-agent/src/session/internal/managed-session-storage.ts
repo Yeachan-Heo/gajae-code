@@ -176,6 +176,48 @@ export class ManagedCommittedMutationError extends Error {
  * fence's refusal (a change found after the write is `identity_changed_after_write`), and
  * `transcript_busy` a bounded wait for another writer that ran out.
  */
+/**
+ * A managed append a full device or quota cut short. Part of the record may be on disk,
+ * written by this append under the transcript lock; `identity` is the file as it left
+ * it, so the caller's repair rewrite can expect its own bytes and still refuse any
+ * other writer's change.
+ */
+export class ManagedAppendNoSpaceError extends Error {
+	constructor(
+		readonly identity: ManagedFileIdentity,
+		options?: { cause?: unknown },
+	) {
+		super("no_space", options);
+		this.name = "ManagedAppendNoSpaceError";
+	}
+}
+
+/**
+ * The native append hit a full device without a validated predecessor identity (an
+ * unserialized NFS write). It may have partially mutated the file, but no safe repair
+ * fence can be captured; the session must surface repair as unavailable instead of
+ * arming a rewrite against its stale expected identity.
+ */
+export class ManagedAppendRepairUnavailableError extends Error {
+	constructor(options?: { cause?: unknown }) {
+		super("managed_append_no_space_repair_unavailable", options);
+		this.name = "ManagedAppendRepairUnavailableError";
+	}
+}
+
+/** The native append's failure as an error; a cut-short append keeps the file it left. */
+function nativeAppendFailure(result: RecoveryFsResult): Error {
+	if (result.code === "no_space") {
+		if (result.identity)
+			return new ManagedCommittedMutationError(
+				"append",
+				new ManagedAppendNoSpaceError(managedFileIdentityFromNative(result.identity)),
+			);
+		return new ManagedCommittedMutationError("append", new ManagedAppendRepairUnavailableError());
+	}
+	return managedAppendFailure(result.code);
+}
+
 const MANAGED_APPEND_PRE_WRITE_CODES = new Set([
 	"content_too_large",
 	"too_large",
@@ -287,6 +329,11 @@ export function classifyManagedTreePayloadRetirement(error: unknown):
 /** Test-only observation seam after the native effect and before binding verification. */
 export const ManagedTreeRemovalTestHooks: {
 	afterNativeRemoval?: (targetPath: string, outcome: ManagedTreeRemovalOutcome) => void;
+} = {};
+
+/** Test-only seam to run the path-backed (non-retained-authority) implementation on any platform. */
+export const ManagedSessionStorageTestHooks: {
+	forcePathBacked?: boolean;
 } = {};
 
 class ReplacementReceiptCaptureDeferredError extends Error {
@@ -1340,7 +1387,7 @@ export function retainManagedDirectoryAuthority(
 	assertManagedDirectoryRoot(root);
 	const resolved = canonicalizeManagedPathWithinRoot(root.canonicalPath, directory);
 	const relative = managedRelativePath(root, resolved).join("/");
-	if (process.platform !== "linux") return undefined;
+	if (process.platform !== "linux" || ManagedSessionStorageTestHooks.forcePathBacked) return undefined;
 	const named = fs.lstatSync(resolved, { bigint: true });
 	if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("Managed directory authority is unavailable");
 	if (expected && (canonicalFileId(named.dev) !== expected.dev || canonicalFileId(named.ino) !== expected.ino))
@@ -1773,7 +1820,7 @@ export class ManagedSessionDescendantStore {
 			dev: canonicalFileId(subtreeStat.dev),
 			ino: canonicalFileId(subtreeStat.ino),
 		});
-		if (process.platform === "linux" && access === "read-write") {
+		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
 			const before = fs.lstatSync(this.#baseDir, { bigint: true });
 			const authority = nativeSessionStorage().openRecoveryFsRoot(this.#baseDir);
 			const retained = authority.identity();
@@ -2836,7 +2883,7 @@ export class ManagedSessionDescendantStore {
 			appendExpectation.ctimeNs,
 			appendExpectation.sha256,
 		);
-		if (!appended.ok) throw managedAppendFailure(appended.code);
+		if (!appended.ok) throw nativeAppendFailure(appended);
 		if (!appended.identity)
 			throw new ManagedCommittedMutationError("append", new Error("managed_append_identity_unavailable"));
 		this.#assertBound();
@@ -2904,7 +2951,7 @@ export class ManagedSessionDescendantStore {
 				observed.identity.ctimeNs,
 				expectedSha256,
 			);
-			if (!appended.ok) throw managedAppendFailure(appended.code);
+			if (!appended.ok) throw nativeAppendFailure(appended);
 			if (!appended.identity)
 				throw new ManagedCommittedMutationError("append", new Error("managed_append_identity_unavailable"));
 			const receipt = managedAppendReceiptFromIdentity(managedFileIdentityFromNative(appended.identity));
@@ -4348,6 +4395,41 @@ function removeOwnEntry(file: string, expected: { dev: bigint; ino: bigint }, la
 	}
 }
 
+function isDiskFullManagedError(error: unknown): boolean {
+	for (let current = error, depth = 0; current instanceof Error && depth < 8; depth++) {
+		const code = (current as NodeJS.ErrnoException).code;
+		if (code === "ENOSPC" || code === "EDQUOT" || current.message === "no_space") return true;
+		current = current.cause;
+	}
+	return false;
+}
+
+/**
+ * A committed path-backed append or replacement failed after publication (for
+ * example a full parent directory during the durability fsync). If the canonical
+ * file still proves the exact staged successor, propagate that identity so the
+ * repair rewrite fences on the committed bytes; otherwise fail closed because no
+ * trustworthy successor identity can be reported.
+ */
+function committedManagedMutationFailure(
+	operation: "replace" | "append",
+	error: unknown,
+	destination: string,
+	expectedSuccessor: ManagedFileSnapshot["identity"] | undefined,
+): Error {
+	if (!isDiskFullManagedError(error)) return new ManagedCommittedMutationError(operation, error);
+	let successor: ManagedFileSnapshot["identity"] | undefined;
+	try {
+		successor = captureManagedFileIdentityStreamingNoFollow(destination);
+	} catch {
+		// Fall through to the fail-closed unavailable outcome.
+	}
+	if (expectedSuccessor && successor && sameReplacementIdentity(successor, expectedSuccessor)) {
+		return new ManagedCommittedMutationError(operation, new ManagedAppendNoSpaceError(successor, { cause: error }));
+	}
+	return new ManagedCommittedMutationError(operation, new ManagedAppendRepairUnavailableError({ cause: error }));
+}
+
 /** Replace one managed regular file while retaining the secured staging fd through publication. */
 function replaceManagedFileGeneratedSync(
 	destination: string,
@@ -4559,7 +4641,9 @@ function replaceManagedFileGeneratedSync(
 		}
 	} catch (error) {
 		failure =
-			publicationCommitted && !publishedIdentity ? new ManagedCommittedMutationError(operation, error) : error;
+			publicationCommitted && !publishedIdentity
+				? committedManagedMutationFailure(operation, error, destination, expectedSuccessor)
+				: error;
 	} finally {
 		if (fd !== undefined) {
 			try {

@@ -638,6 +638,8 @@ function resolveModelApiOverrideFromDiscovery(
 		}
 	}
 	if (prefixApi !== undefined) return prefixApi;
+	// Kunavo serves every admitted row on the same transport, even when owned_by is anthropic.
+	if (discovery.catalogFormat === "kunavo") return providerApi;
 
 	// An OpenAI-shaped models list can advertise Anthropic models that must use
 	// the Anthropic transport even when the provider's default is OpenAI-family.
@@ -1528,6 +1530,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
+		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -5591,7 +5594,15 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
-			if (authoritativeState) authoritativeConfiguredDiscoveryProviders.add(provider.provider);
+			// A verified offline Kunavo snapshot can retract dynamic IDs without
+			// establishing new online credential evidence.
+			const replacesOfflineCatalog =
+				provider.discovery.catalogFormat === "kunavo" &&
+				state?.status === "cached" &&
+				!state.stale &&
+				state.error === undefined;
+			if (authoritativeState || replacesOfflineCatalog)
+				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
 				authoritativeState &&
@@ -5608,10 +5619,18 @@ export class ModelRegistry {
 				this.#configuredDiscoveryEvidence.get(provider.provider)?.endpoint !== currentEndpoint
 			) {
 				this.#configuredDiscoveryEvidence.delete(provider.provider);
+			} else if (replacesOfflineCatalog && evidence) {
+				const previous = this.#configuredDiscoveryEvidence.get(provider.provider);
+				if (previous) {
+					this.#configuredDiscoveryEvidence.set(provider.provider, {
+						...previous,
+						modelIds: new Set([...previous.modelIds].filter(id => evidence.modelIds.has(id))),
+					});
+				}
 			}
 		}
 		this.#rebuildProviderActivity();
-		// A successful authoritative Impact Relay refresh replaces the provider's
+		// A successful authoritative Impact Relay or Kunavo refresh replaces the provider's
 		// discovered catalog, including a fresh authoritative cache hit consumed by
 		// online-if-uncached. Previously published discovered rows that disappeared
 		// or lost recognized pricing must stop being selectable (and must not keep
@@ -5620,13 +5639,12 @@ export class ModelRegistry {
 			if (!result.current || !authoritativeConfiguredDiscoveryProviders.has(result.provider)) continue;
 			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
 			if (providerConfig === undefined) continue;
-			let impactRelay = false;
 			try {
-				impactRelay = usesImpactRelayCatalog(this.#effectiveDiscoveryProviderConfig(providerConfig));
+				const effective = this.#effectiveDiscoveryProviderConfig(providerConfig);
+				if (!usesImpactRelayCatalog(effective) && effective.discovery.catalogFormat !== "kunavo") continue;
 			} catch {
-				impactRelay = false;
+				continue;
 			}
-			if (!impactRelay) continue;
 			const admittedIds = new Set(result.models.map(model => model.id));
 			const staticModelIds = this.#providerActivity.get(result.provider)?.staticModelIds;
 			const clearIds = new Set(clearPublishedModelIds.get(result.provider) ?? []);
@@ -5780,6 +5798,11 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 	): Promise<ConfiguredDiscoveryResult> {
 		const provider = providerConfig.provider;
+		// Resolve a changed environment reference before taking the generation
+		// snapshot so this offline refresh cannot invalidate its own eviction.
+		if (strategy === "offline" && providerConfig.discovery.catalogFormat === "kunavo") {
+			this.#refreshRotatingConfigApiKey(provider);
+		}
 		const preflightEpoch = this.#optionalAuthPreflightEpoch;
 		const preflightGeneration = (this.#optionalAuthPreflightGenerations.get(provider) ?? 0) + 1;
 		this.#optionalAuthPreflightGenerations.set(provider, preflightGeneration);
@@ -5891,6 +5914,16 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		// Match the offline eviction to the current credential. A removed key
+		// must not fall back to the previous key when computing cache provenance.
+		if (
+			strategy === "offline" &&
+			effectiveProviderConfig.discovery.catalogFormat === "kunavo" &&
+			preflightCompleted &&
+			!preflightFailed
+		) {
+			this.#providerEvidenceApiKeys.set(provider, preflightApiKey);
+		}
 		const authGenerationBeforeDiscovery = this.#getProviderEvidenceGeneration(provider, preflightApiKey);
 		const isCurrentEndpoint = () =>
 			endpoint ===
@@ -5924,28 +5957,35 @@ export class ModelRegistry {
 		// itself carries the current provenance. Rows from any other policy are
 		// refused instead of published, while generic providers retain stale-cache
 		// behavior for their offline refresh.
-		const requiresCurrentOfflineProvenance = requiresWireAdmission || usesImpactRelayCatalog(effectiveProviderConfig);
+		// Kunavo's endpoint discriminator also exists only on the wire.
+		const requiresCurrentOfflineProvenance =
+			requiresWireAdmission ||
+			usesImpactRelayCatalog(effectiveProviderConfig) ||
+			effectiveProviderConfig.discovery.catalogFormat === "kunavo";
+		// Read the shared cache once; the same verified snapshot seeds both offline
+		// admission and discovery, so a concurrent writer cannot invalidate the
+		// row between those two reads.
+		const offlineCacheSnapshot =
+			requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
+				? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+				: null;
 		const offlineCacheAdmitted =
-			requiresCurrentOfflineProvenance &&
-			cacheDynamicModelProvenance !== undefined &&
-			(() => {
-				const cached = readModelCache<Api>(
-					effectiveProviderConfig.provider,
-					24 * 60 * 60 * 1000,
-					Date.now,
-					this.#cacheDbPath,
-				);
-				return (
-					cached !== null &&
-					cached.dynamicModelIds !== undefined &&
-					cached.dynamicModelProvenance === cacheDynamicModelProvenance
-				);
-			})();
+			offlineCacheSnapshot !== null &&
+			offlineCacheSnapshot.dynamicModelIds !== undefined &&
+			offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
 		if (
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
-			const previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
+			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
+			if (effectiveProviderConfig.discovery.catalogFormat === "kunavo") {
+				this.#discoveryManager.invalidate(provider);
+				// A previous failed fetch may have cleared evidence but left rows visible.
+				// The final removal pass preserves static IDs.
+				previouslyPublishedModelIds = this.#models
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+			}
 			this.#configuredDiscoveryEvidence.delete(provider);
 			return {
 				provider: effectiveProviderConfig.provider,
@@ -6001,6 +6041,8 @@ export class ModelRegistry {
 			},
 			getEvidenceGeneration: provider => this.#getProviderEvidenceGeneration(provider.provider, preflightApiKey),
 			cacheDynamicModelProvenance: cacheLookupProvenance,
+			strictOfflineProvenance: effectiveProviderConfig.discovery.catalogFormat === "kunavo",
+			offlineCacheSnapshot,
 			canPublishCache: () => isCurrentAuthConfiguration() && isCurrentEndpoint() && isCurrentProviderRefresh(),
 		});
 		const authGeneration =
@@ -6074,7 +6116,7 @@ export class ModelRegistry {
 		apiKey: string | undefined,
 	): Promise<Model<Api>[]> {
 		let models: Model<Api>[];
-		let authoritativeImpactRelayEmpty = false;
+		let authoritativeEmpty = false;
 		switch (providerConfig.discovery.type) {
 			case "ollama":
 				models = await this.#discoverOllamaModels(providerConfig, apiKey);
@@ -6090,18 +6132,19 @@ export class ModelRegistry {
 			case "openai-models-list": {
 				const result = await this.#discoverOpenAIModelsList(providerConfig, apiKey);
 				models = result.models;
-				authoritativeImpactRelayEmpty = result.authoritativeEmpty;
+				authoritativeEmpty = result.authoritativeEmpty;
 				break;
 			}
 			case "models-dev":
 				models = await this.#discoverModelsDevProvider(providerConfig);
 				break;
 		}
-		if (
-			providerConfig.discovery.type === "openai-models-list" &&
-			models.length === 0 &&
-			!authoritativeImpactRelayEmpty
-		) {
+		if (providerConfig.discovery.type === "openai-models-list" && models.length === 0 && !authoritativeEmpty) {
+			if (providerConfig.discovery.catalogFormat === "kunavo") {
+				throw new Error(
+					"Kunavo returned no recognized models. Check /models for kunavo.endpoint values and retry.",
+				);
+			}
 			throw new Error(
 				`Model discovery for ${redactDiscoveryUrl(providerConfig.baseUrl ?? "")} returned no models; add --model <id> or fix the endpoint catalog.`,
 			);
@@ -7100,6 +7143,8 @@ export class ModelRegistry {
 		const models = payload.data;
 		const discovered: Model<Api>[] = [];
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
+		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
+		let recognizedKunavoRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7107,6 +7152,18 @@ export class ModelRegistry {
 			// check, so IDs that appear only between requests cannot enter
 			// the live catalog or cache unsanitized.
 			if (!isRecord(item) || !isSafeCatalogModelId(item.id)) continue;
+			const metadata = kunavo && isRecord(item.kunavo) ? item.kunavo : undefined;
+			if (kunavo) {
+				const endpoint = metadata?.endpoint;
+				if (
+					typeof endpoint !== "string" ||
+					!["chat", "image", "image_edit", "video", "tts", "stt", "embedding", "audio_music"].includes(endpoint)
+				) {
+					continue;
+				}
+				recognizedKunavoRows++;
+				if (endpoint !== "chat") continue;
+			}
 			if (!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)) continue;
 			// vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same
 			// loopback ports Rapid-MLX uses, so an unidentified response must not be
@@ -7134,6 +7191,7 @@ export class ModelRegistry {
 				item.max_completion_tokens,
 				item.max_tokens,
 				item.max_output_tokens,
+				metadata?.max_output_tokens,
 				topProvider?.max_completion_tokens,
 				topProvider?.max_output_tokens,
 				topProvider?.max_tokens,
@@ -7148,6 +7206,19 @@ export class ModelRegistry {
 				{ impactRelay },
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
+			const capabilities =
+				Array.isArray(metadata?.capabilities) && metadata.capabilities.every(value => typeof value === "string")
+					? metadata.capabilities
+					: undefined;
+			const kunavoInput: Model<Api>["input"] | undefined = capabilities
+				? capabilities.includes("vision")
+					? ["text", "image"]
+					: ["text"]
+				: undefined;
+			// https://kunavo.com/docs/chat forwards reasoning_effort only for GPT.
+			// Claude can also advertise thinking, but has no effort control here.
+			const kunavoGptEffort =
+				kunavo && api === "openai-completions" && /^gpt-\d/.test(id) && capabilities?.includes("thinking");
 			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
 			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
 			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
@@ -7167,11 +7238,12 @@ export class ModelRegistry {
 						? true
 						: advertisesReasoning
 							? true
-							: (referenceModel?.reasoning ?? false),
+							: (capabilities?.includes("thinking") ?? referenceModel?.reasoning ?? false),
 				thinking: hasEndpointReasoning
 					? (endpointReasoningConfig!.thinking as ThinkingConfig)
 					: referenceModel?.thinking,
-				input: advertisedDiscoveryInput(item) ??
+				input: kunavoInput ??
+					advertisedDiscoveryInput(item) ??
 					(impactRelay ? impactRelayInput(item) : undefined) ??
 					referenceModel?.input ?? ["text"],
 				output: referenceModel?.output,
@@ -7194,10 +7266,13 @@ export class ModelRegistry {
 					mergeProviderCompat(
 						{
 							supportsStore: false,
-							supportsDeveloperRole: false,
+							// Kunavo follows the published OpenAI Chat Completions contract and
+							// preserves developer-role history; other discovered relays keep the
+							// conservative downgrade unless their compat opts in.
+							...(kunavo ? {} : { supportsDeveloperRole: false }),
 							// An endpoint-advertised effort map is itself the capability signal; do not
 							// synthesize a false opt-out that would suppress it during finalization.
-							...(providerConfig.provider === "omlx"
+							...(providerConfig.provider === "omlx" || kunavoGptEffort
 								? { supportsReasoningEffort: true }
 								: hasEndpointReasoning
 									? {}
@@ -7235,14 +7310,13 @@ export class ModelRegistry {
 		}
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			// A valid nonempty Impact Relay catalog whose rows were all rejected for
-			// pricing is an authoritative empty admitted catalog, not a failed fetch.
+			// Count safe, recognized Kunavo rows before modality filters. A fully
+			// filtered list retires old chats, but media cannot mask a malformed row.
 			authoritativeEmpty:
-				impactRelay &&
-				models.length > 0 &&
 				discovered.length === 0 &&
-				validCatalogRows > 0 &&
-				pricingRejectedRows === validCatalogRows,
+				(kunavo
+					? recognizedKunavoRows === models.length
+					: impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows),
 		};
 	}
 
