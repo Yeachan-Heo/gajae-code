@@ -17,8 +17,10 @@ import type {
 	Tool,
 } from "@gajae-code/ai/types";
 import { getAgentDir, logger, setAgentDir, TempDir } from "@gajae-code/utils";
+import { withProviderSafetyStopAdapterInvocation } from "../src/adapter-internals/provider-safety-stop";
 import { getBundledModel } from "../src/models";
 import { classifyFallbackTrigger } from "../src/utils/fallback-transport";
+import { isProviderSafetyStopAuthenticated } from "../src/utils/provider-safety-stop";
 
 const RAW_SENTINEL = "RAW_SENTINEL_DO_NOT_SURFACE";
 const SUMMARY_SENTINEL = "SUMMARY_SENTINEL_SAFE_TO_SURFACE";
@@ -9222,5 +9224,67 @@ describe("openai-codex streaming", () => {
 		const streamResult = streamOpenAICodexResponses(model, context, { apiKey: token, sessionId });
 		const result = await streamResult.result();
 		expect(result.content).toContainEqual(expect.objectContaining({ text: "Hello" }));
+	});
+});
+
+describe("Codex Responses provider: structured refusal parts", () => {
+	it("classifies a completed refusal part as a provider safety stop instead of summary text", async () => {
+		const refusalText = "I cannot help with that.";
+		const messageItem = {
+			type: "message",
+			id: "msg_refusal",
+			role: "assistant",
+			status: "completed",
+			content: [{ type: "refusal", refusal: refusalText }],
+		};
+		global.fetch = vi.fn(
+			async () =>
+				new Response(
+					createCodexErrorSse([
+						{
+							type: "response.output_item.added",
+							output_index: 0,
+							item: { ...messageItem, status: "in_progress", content: [] },
+						},
+						{
+							type: "response.content_part.added",
+							output_index: 0,
+							item_id: "msg_refusal",
+							content_index: 0,
+							part: { type: "refusal", refusal: "" },
+						},
+						{
+							type: "response.refusal.delta",
+							output_index: 0,
+							item_id: "msg_refusal",
+							content_index: 0,
+							delta: refusalText,
+						},
+						{ type: "response.output_item.done", item: messageItem },
+						{
+							type: "response.completed",
+							response: {
+								id: "resp_refusal",
+								status: "completed",
+								output: [messageItem],
+								usage: DEFAULT_USAGE,
+							},
+						},
+					]),
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+		) as unknown as typeof fetch;
+
+		const result = await streamOpenAICodexResponses(
+			{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
+			createCodexTestContext(),
+			withProviderSafetyStopAdapterInvocation({ apiKey: createCodexTestToken() }),
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorKind).toBe("provider_safety_stop");
+		expect(result.errorMessage).toBe(`Refusal: ${refusalText}`);
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: refusalText }));
+		expect(isProviderSafetyStopAuthenticated(result)).toBe(true);
 	});
 });

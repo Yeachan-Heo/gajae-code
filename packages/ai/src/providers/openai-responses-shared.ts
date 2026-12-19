@@ -11,6 +11,11 @@ import type {
 	ResponseOutputMessage,
 	ResponseReasoningItem,
 } from "openai/resources/responses/responses";
+import {
+	mintProviderSafetyStop,
+	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+	type ProviderSafetyStopAdapterInvocation,
+} from "../adapter-internals/provider-safety-stop";
 import { modelSupportsPersistentReasoning, modelSupportsReasoningControl } from "../model-thinking";
 import { calculateCost } from "../models";
 import {
@@ -504,6 +509,44 @@ export interface ProcessResponsesStreamOptions {
 	onFirstToken?: () => void;
 	onOutputItemDone?: (item: ResponseOutputItem) => void;
 	serviceTier?: ServiceTier;
+	/** Adapter provenance for minting a terminal provider safety stop from a structured refusal part. */
+	providerSafetyStop?: {
+		callerTransport?: unknown;
+		adapterInvocation?: ProviderSafetyStopAdapterInvocation;
+	};
+}
+
+/**
+ * Extract the refusal text from structured Responses message content parts.
+ * Returns `undefined` when no refusal part is present, and `""` when a refusal
+ * part is present but carries no text.
+ */
+export function findResponsesRefusalText(value: unknown): string | undefined {
+	if (Array.isArray(value)) {
+		let found = false;
+		const texts: string[] = [];
+		for (const entry of value) {
+			const text = findResponsesRefusalText(entry);
+			if (text === undefined) continue;
+			found = true;
+			if (text.length > 0) texts.push(text);
+		}
+		return found ? texts.join("\n") : undefined;
+	}
+	if (!value || typeof value !== "object") return undefined;
+	const record = value as { type?: unknown; content?: unknown; output?: unknown; refusal?: unknown };
+	if (record.type === "refusal") return typeof record.refusal === "string" ? record.refusal : "";
+	if (record.type === "message" && Array.isArray(record.content)) {
+		return findResponsesRefusalText(record.content);
+	}
+	if (Array.isArray(record.output)) return findResponsesRefusalText(record.output);
+	return undefined;
+}
+
+/** Stable refusal label matching the session and compaction safety-stop classifiers. */
+export function formatResponsesRefusalMessage(refusalText: string | undefined): string {
+	const text = refusalText?.replace(/\s+/g, " ").trim();
+	return text ? `Refusal: ${text}` : "Refusal";
 }
 
 export async function processResponsesStream<TApi extends Api>(
@@ -656,6 +699,12 @@ export async function processResponsesStream<TApi extends Api>(
 		}
 	};
 	let sawFirstToken = false;
+	let refusalText: string | undefined;
+	const observeRefusal = (value: unknown): void => {
+		const found = findResponsesRefusalText(value);
+		if (found === undefined) return;
+		if (found.length > 0 || refusalText === undefined) refusalText = found;
+	};
 
 	let sawTerminalEvent = false;
 	for await (const event of openaiStream) {
@@ -668,6 +717,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 			const item = event.item;
 			const outputIndex = event.output_index;
+			observeRefusal(item);
 			if (item.type === "reasoning") {
 				const block: ThinkingContent = { type: "thinking", thinking: "", itemId: item.id };
 				const entry = registerEntry(item, block, outputIndex);
@@ -764,6 +814,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.content_part.added") {
 			const entry = resolveEntry(event.item_id, event.output_index, "always");
+			if (event.part.type === "refusal") observeRefusal(event.part);
 			if (entry?.item.type === "message") {
 				entry.item.content = entry.item.content || [];
 				if (event.part.type === "output_text" || event.part.type === "refusal") {
@@ -786,6 +837,7 @@ export async function processResponsesStream<TApi extends Api>(
 				}
 			}
 		} else if (event.type === "response.refusal.delta") {
+			if (refusalText === undefined) refusalText = "";
 			const entry = resolveEntry(event.item_id, event.output_index, "always");
 			if (entry?.item.type === "message" && entry.block.type === "text") {
 				const lastPart = entry.item.content?.[entry.item.content.length - 1];
@@ -838,6 +890,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.output_item.done") {
 			const item = structuredCloneJSON(event.item);
+			observeRefusal(item);
 			options?.onOutputItemDone?.(item);
 			// A tool item may be registered under its call id alone (relays that omit
 			// item ids in `added`) and then introduce an item id in the terminal event,
@@ -1032,6 +1085,10 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.completed" || event.type === "response.incomplete") {
 			sawTerminalEvent = true;
 			const response = event.response;
+			observeRefusal(response?.output);
+			if (refusalText === undefined) {
+				for (const entry of items.values()) observeRefusal(entry.item);
+			}
 			if (response?.id) {
 				output.responseId = response.id;
 			}
@@ -1094,6 +1151,17 @@ export async function processResponsesStream<TApi extends Api>(
 			flagTruncatedToolCalls(output, output.stopReason, block => !openBlocks.has(block));
 			if (output.content.some(block => block.type === "toolCall") && output.stopReason === "stop") {
 				output.stopReason = "toolUse";
+			}
+			if (refusalText !== undefined) {
+				output.stopReason = "error";
+				output.errorMessage = formatResponsesRefusalMessage(refusalText);
+				mintProviderSafetyStop(
+					output,
+					"refusal",
+					PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+					options?.providerSafetyStop?.callerTransport,
+					options?.providerSafetyStop?.adapterInvocation,
+				);
 			}
 		} else if (event.type === "error") {
 			throw createResponsesStreamFailureError(`Error Code ${event.code}: ${event.message}` || "Unknown error");
