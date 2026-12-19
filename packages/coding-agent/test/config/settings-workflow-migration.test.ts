@@ -3137,6 +3137,22 @@ describe("project workflow settings migration", () => {
 		expect(second.maxIterations).toBeNull();
 	});
 
+	test("ignores an inaccessible project .gjc directory instead of failing startup", async () => {
+		if (process.platform === "win32" || process.getuid?.() === 0) return;
+		const cwd = await tempDir();
+		const projectDir = path.join(cwd, ".gjc");
+		await fs.mkdir(projectDir, { recursive: true });
+		await fs.writeFile(path.join(projectDir, "settings.json"), JSON.stringify({ "gjc.ralplan.maxIterations": 7 }));
+		await fs.chmod(projectDir, 0o000);
+		try {
+			const result = await runProjectProbe(cwd);
+			expect(result.maxIterations).toBeNull();
+			expect(result.sourceExists).toBe(false);
+		} finally {
+			await fs.chmod(projectDir, 0o700);
+		}
+	});
+
 	test("an initially unreadable project source keeps the strict error observable", async () => {
 		const cwd = await tempDir();
 		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
