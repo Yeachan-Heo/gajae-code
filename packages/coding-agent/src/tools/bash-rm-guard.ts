@@ -853,6 +853,15 @@ const GLOB_CHARS = /[*?[\]\\]/gu;
  * the `[` test builtin and unmatched bracket characters do not count as globs.
  */
 function hasGlobPattern(text: string, escapeBackslash = false): boolean {
+	let lastClose = -1;
+	for (let index = 0; index < text.length; index += 1) {
+		const char = text[index]!;
+		if (escapeBackslash && char === "\\") {
+			index += 1;
+			continue;
+		}
+		if (char === "]") lastClose = index;
+	}
 	for (let index = 0; index < text.length; index += 1) {
 		const char = text[index]!;
 		if (escapeBackslash && char === "\\") {
@@ -865,11 +874,7 @@ function hasGlobPattern(text: string, escapeBackslash = false): boolean {
 		if (text[scan] === "!" || text[scan] === "^") scan += 1;
 		// A `]` immediately after the opening bracket is a literal member.
 		if (text[scan] === "]") scan += 1;
-		while (scan < text.length && text[scan] !== "]") {
-			if (escapeBackslash && text[scan] === "\\") scan += 1;
-			scan += 1;
-		}
-		if (scan < text.length) return true;
+		if (scan <= lastClose) return true;
 	}
 	return false;
 }
@@ -967,7 +972,8 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			return options.map(option => {
 				if (!whole && option.globbed) return unknown();
 				const { text } = option;
-				if (part.quoted || text === undefined) return option;
+				if (text === undefined) return option;
+				if (part.quoted) return literal(text);
 				// Field splitting precedes pathname expansion. Do not guess word boundaries.
 				const separators = lookupVariable("IFS", state);
 				if (
@@ -976,7 +982,10 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 						separators.some(({ text: ifs }) => ifs === undefined || [...ifs].some(char => text.includes(char))))
 				)
 					return unknown();
-				return hasGlobPattern(text) ? { ...option, glob: text, globbed: true } : option;
+				// An unquoted parameter expansion is active pattern text. A backslash in the
+				// value does not keep its literal-vs-pattern meaning in this model.
+				if (text.includes("\\")) return unknown();
+				return { ...option, glob: text, globbed: hasGlobPattern(text) };
 			});
 		}
 		default:

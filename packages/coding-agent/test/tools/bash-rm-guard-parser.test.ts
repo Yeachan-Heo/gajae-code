@@ -1431,6 +1431,27 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("x=n; rm -rf /home/age[$x]t", options).block).toBe(true);
 	});
 
+	it("treats unquoted assignment expansions as active pattern characters", () => {
+		for (const command of [
+			"x='t]'; rm -rf /home/agen[$x",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell syntax under test
+			"x='['; rm -rf /home/agen${x}t]",
+			"x=']'; rm -rf /home/agen[t$x",
+			// The assignment carries a backslash, so fail closed rather than guess its pattern provenance.
+			"x='t\\]'; rm -rf /home/agen\\[$x",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("x='t]'; rm -rf /tmp/build-output/[$x", options).block).toBe(false);
+	});
+
+	it("scans long unmatched-bracket words linearly", () => {
+		const command = `rm -rf /tmp/build-output/${"[".repeat(30000)}`;
+		const started = performance.now();
+		expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		expect(performance.now() - started).toBeLessThan(1000);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"continues PATH lookup past a non-executable decoy when classifying rm",
 		async () => {
