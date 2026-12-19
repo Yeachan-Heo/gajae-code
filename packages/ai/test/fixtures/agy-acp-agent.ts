@@ -417,6 +417,11 @@ agent()
 			process.exit(17);
 		}
 
+		if (activeText.includes("[null-prompt-result]")) {
+			await sendText("partial reply");
+			return null as unknown as PromptResponse;
+		}
+
 		if (activeText.includes("[hang-cancel]")) {
 			await sendText("started");
 			return await new Promise<PromptResponse>(() => {});

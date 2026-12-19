@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as util from "node:util";
 import { isRecord } from "@gajae-code/utils";
 import { listManagedSessionCandidates, resolveManagedSessionScope } from "../sdk/session-directory";
 import {
@@ -33,6 +34,7 @@ import {
 	type DeepInterviewIntentReview,
 	MAX_DEEP_INTERVIEW_STRUCTURED_RESPONSE_LENGTH,
 	MAX_INITIAL_CONTEXT_LENGTH,
+	matchesDeepInterviewIdentity,
 	normalizeDeepInterviewEnvelope,
 	reviewDeepInterviewIntent,
 } from "./deep-interview-state";
@@ -62,7 +64,9 @@ import {
 } from "./state-writer";
 import { anchorInputFileArgs, assertSafePathComponent, CommandError, flagValue, hasFlag } from "./workflow-cli-common";
 
-function assertNoFutureDeepInterviewEnvelope(value: Record<string, unknown>, surface: string): void {
+function assertDeepInterviewEnvelope(value: Record<string, unknown>, surface: string, sessionId: string): void {
+	if (!matchesDeepInterviewIdentity(value, sessionId))
+		throw new DeepInterviewCommandError(2, `${surface} has a deep-interview identity mismatch`);
 	if (
 		value.version !== undefined &&
 		(!Number.isSafeInteger(value.version) || (value.version as number) > WORKFLOW_STATE_VERSION)
@@ -1294,7 +1298,7 @@ async function handleCrystallizeUnlocked(
 			2,
 			`existing deep-interview state is corrupt or tampered (${existingRead.error})`,
 		);
-	if (existingRead.kind === "valid") assertNoFutureDeepInterviewEnvelope(existingRead.value, "crystallize state");
+	if (existingRead.kind === "valid") assertDeepInterviewEnvelope(existingRead.value, "crystallize state", sessionId);
 	const existing =
 		existingRead.kind === "valid"
 			? normalizeDeepInterviewEnvelope(existingRead.value)
@@ -2048,7 +2052,8 @@ async function persistDeepInterviewSpecUnlocked(
 			`existing deep-interview state is corrupt or tampered (${existingRead.error}); use --force to overwrite ${statePath}`,
 		);
 	}
-	if (existingRead.kind === "valid") assertNoFutureDeepInterviewEnvelope(existingRead.value, "spec publication state");
+	if (existingRead.kind === "valid")
+		assertDeepInterviewEnvelope(existingRead.value, "spec publication state", resolved.sessionId);
 	const existing = existingRead.kind === "valid" ? existingRead.value : {};
 	const existingInner =
 		existing.state && typeof existing.state === "object" && !Array.isArray(existing.state)
@@ -2147,11 +2152,18 @@ async function seedDeepInterviewStateUnlocked(cwd: string, resolved: ResolvedDee
 	const statePath = deepInterviewStatePath(cwd, resolved.sessionId);
 	assertDeepInterviewInputWithinLimit(resolved.idea, MAX_INITIAL_CONTEXT_LENGTH, "initial_idea");
 	const existingRead = await readExistingStateForMutation(statePath);
+	if (existingRead.kind === "corrupt")
+		throw new DeepInterviewCommandError(
+			2,
+			`existing deep-interview state is corrupt or tampered (${existingRead.error})`,
+		);
 	if (existingRead.kind === "valid") {
-		assertNoFutureDeepInterviewEnvelope(existingRead.value, "seed state");
+		assertDeepInterviewEnvelope(existingRead.value, "seed state", resolved.sessionId);
 		const existingInner = isRecord(existingRead.value.state) ? existingRead.value.state : undefined;
 		if (existingInner?.crystal !== undefined)
 			throw new DeepInterviewCommandError(2, "deep-interview seed cannot replace canonical Crystal state");
+		if (existingRead.value.active === false)
+			throw new DeepInterviewCommandError(2, "deep-interview seed cannot reactivate inactive state");
 	}
 	const now = new Date().toISOString();
 	const payload: Record<string, unknown> = {
@@ -2189,6 +2201,51 @@ async function seedDeepInterviewStateUnlocked(cwd: string, resolved: ResolvedDee
 		(payload.state as Record<string, unknown>).language = resolved.language;
 	}
 	if (resolved.sessionId) payload.session_id = resolved.sessionId;
+	if (existingRead.kind === "valid") {
+		// Only the activation shell and an identical initial seed are disposable.
+		// Comparing the entire payload also protects flattened or future audit fields.
+		const { receipt, updated_at, ...stored } = existingRead.value;
+		const shell = {
+			active: true,
+			current_phase: "interviewing",
+			skill: "deep-interview",
+			version: WORKFLOW_STATE_VERSION,
+			cwd: stored.cwd,
+			session_id: resolved.sessionId,
+			threshold: stored.threshold,
+			threshold_source: stored.threshold_source,
+			...(typeof stored.thread_id === "string" ? { thread_id: stored.thread_id } : {}),
+			...(typeof stored.turn_id === "string" ? { turn_id: stored.turn_id } : {}),
+			state_revision: 1,
+		};
+		const emptyActivation =
+			isRecord(receipt) &&
+			receipt.owner === "gjc-hook" &&
+			(await isSamePathIdentity(stored.cwd, cwd)) &&
+			typeof stored.threshold === "number" &&
+			stored.threshold > 0 &&
+			stored.threshold <= 1 &&
+			typeof stored.threshold_source === "string" &&
+			stored.threshold_source.trim() !== "" &&
+			util.isDeepStrictEqual(stored, shell);
+		const identicalSeed =
+			isRecord(receipt) &&
+			receipt.owner === "gjc-runtime" &&
+			receipt.command === "gjc deep-interview seed" &&
+			util.isDeepStrictEqual({ ...stored, updated_at: now }, payload);
+		if (
+			typeof updated_at !== "string" ||
+			!Number.isFinite(Date.parse(updated_at)) ||
+			(!emptyActivation && !identicalSeed) ||
+			!isRecord(receipt) ||
+			!(await isSamePathIdentity(receipt.storage_path, statePath)) ||
+			(await detectWorkflowEnvelopeIntegrityMismatch(statePath))
+		)
+			throw new DeepInterviewCommandError(
+				2,
+				"deep-interview seed cannot replace interview progress; resume the existing interview",
+			);
+	}
 	await writeWorkflowEnvelopeAtomic(statePath, payload, {
 		cwd,
 		lockHeld: true,

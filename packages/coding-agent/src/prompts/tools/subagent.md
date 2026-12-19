@@ -14,6 +14,7 @@ Inspect selected subagents by `ids`; omit `ids` to inspect current running subag
 
 ## `action: "await"`
 Wait for selected subagents by `ids`; omit `ids` to wait for current running subagents.
+- For new dependencies, prefer `tasks[].await:true` at launch and end the turn: it suspends autonomous goal/todo continuation until every awaited job settles. This observation tool cannot retroactively enroll existing jobs.
 - Always set `timeout_ms` when the result is not immediately required forever.
 - `heartbeat_ms` accepts integer intervals from 100 to 60,000 milliseconds (for example, 10,000 for ten seconds); `0` disables heartbeat updates and omission retains the 500 ms default. Terminal completion is event-driven, not delayed until the next heartbeat.
 - Await timeout only bounds this tool call's wait; it does not stop the subagent and is not a failure reason.

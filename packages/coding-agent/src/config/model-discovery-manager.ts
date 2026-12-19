@@ -1,6 +1,7 @@
 import {
 	type Api,
 	applyFinalCodexGpt56ContextCap,
+	type CacheEntry,
 	createModelManager,
 	type Model,
 	type ModelRefreshStrategy,
@@ -56,6 +57,14 @@ export interface ProviderDiscoveryCallbacks<TProvider extends DiscoveryProvider>
 	 * fresh cache instead of treating the ids as provenance-less and re-fetching.
 	 */
 	cacheDynamicModelProvenance?: string;
+	/** Use only the verified snapshot offline, even if another writer replaces it during authentication. */
+	strictOfflineProvenance?: boolean;
+	/**
+	 * Cache entry already verified for this offline refresh. When supplied with
+	 * strictOfflineProvenance, discovery uses this snapshot instead of re-reading
+	 * the shared cache, so admission and discovery share one cache read.
+	 */
+	offlineCacheSnapshot?: CacheEntry<Api> | null;
 }
 
 /** Owns configured discovery inputs, status, cache lifecycle, and refresh generations. */
@@ -116,8 +125,13 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		this.#lastWarnings.delete(provider);
 	}
 
-	loadCached(provider: TProvider, cacheDbPath?: string, expectedProvenance?: string): readonly Model<Api>[] {
-		const cache = readModelCache<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+	loadCached(
+		provider: TProvider,
+		cacheDbPath?: string,
+		expectedProvenance?: string,
+		cacheReader = readModelCache,
+	): readonly Model<Api>[] {
+		const cache = cacheReader<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
 		// A cache row whose dynamic models were discovered under a different
 		// request context (credential/endpoint/headers/shape fingerprint) must
 		// never seed the synchronous catalog: it belongs to a different
@@ -157,7 +171,10 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		callbacks: ProviderDiscoveryCallbacks<TProvider>,
 	): Promise<DiscoveryMergeInput> {
 		const token = this.beginRefresh(provider.provider);
-		const cached = readModelCache<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, callbacks.cacheDbPath);
+		const cached =
+			strategy === "offline" && callbacks.strictOfflineProvenance && callbacks.offlineCacheSnapshot !== undefined
+				? callbacks.offlineCacheSnapshot
+				: readModelCache<Api>(provider.provider, 24 * 60 * 60 * 1000, Date.now, callbacks.cacheDbPath);
 		const cacheEligible =
 			cached !== null &&
 			(callbacks.cacheDynamicModelProvenance === undefined ||
@@ -214,7 +231,19 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 				}
 			},
 		});
-		const result = await manager.refresh(strategy);
+		// The general-purpose manager intentionally serves unbound rows offline.
+		// A wire-filtered catalog cannot re-evaluate a replacement row after auth.
+		const result =
+			strategy === "offline" && callbacks.strictOfflineProvenance
+				? {
+						models: cachedModels,
+						fetched: false,
+						stale: eligibleCache !== null,
+						cacheFresh: eligibleCache?.fresh ?? false,
+						cacheAuthoritative: eligibleCache?.authoritative ?? false,
+						dynamicModelIds: eligibleCache?.dynamicModelIds,
+					}
+				: await manager.refresh(strategy);
 		if (
 			!this.isCurrent(token) ||
 			(callbacks.getEvidenceGeneration !== undefined && callbacks.getEvidenceGeneration(provider) !== authGeneration)
@@ -238,11 +267,18 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 						: // No fetch happened and no fresh authoritative empty row
 							// attested to this result, so the provider is unvalidated.
 							"unavailable";
+		// A queued offline refresh can be the only consumer of a just-published
+		// snapshot. Keep its cached status but preserve verified freshness.
+		const currentOfflineSnapshot =
+			strategy === "offline" &&
+			callbacks.strictOfflineProvenance &&
+			eligibleCache?.fresh &&
+			eligibleCache.authoritative;
 		const state: ProviderDiscoveryState = {
 			provider: provider.provider,
 			status,
 			optional: provider.optional ?? false,
-			stale: result.stale || status === "cached",
+			stale: !currentOfflineSnapshot && (result.stale || status === "cached"),
 			// Cache-served refreshes did not fetch now: report the row's actual
 			// fetch time instead of laundering it through Date.now().
 			fetchedAt: error || !result.fetched ? eligibleCache?.updatedAt : Date.now(),

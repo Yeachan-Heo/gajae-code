@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { VERSION } from "@gajae-code/utils/dirs";
 import { isCompiledBinary, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { tmuxLaunchProjectEnv } from "@gajae-code/utils/env-file";
 import { safeStderrWrite } from "@gajae-code/utils/safe-stderr";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { Args } from "../cli/args";
@@ -62,8 +63,12 @@ import {
 	persistGjcTmuxProviderAuthoritySync,
 	readGjcTmuxProviderAuthoritySync,
 	resolveGjcTmuxBinary,
-	resolveGjcTmuxCommand,
+	resolveGjcTmuxBinaryWithPath,
 	resolveGjcTmuxProviderContext,
+	tmuxLaunchExecutable,
+	tmuxPaneModeEnvironment,
+	tmuxServerEnvironment,
+	tmuxTrustedPathEnvironment,
 } from "./tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
@@ -129,6 +134,8 @@ export interface TmuxLaunchContext {
 	parsed: Args;
 	rawArgs: string[];
 	cwd?: string;
+	/** The directory gjc was launched in, when `cwd` is a worktree made for this launch. */
+	launchProjectDir?: string;
 	env?: NodeJS.ProcessEnv;
 	argv?: string[];
 	execPath?: string;
@@ -223,6 +230,8 @@ export interface TmuxLaunchPlan {
 	/** Safe server identity proven immediately after creation. */
 	createdServerIdentity?: { pid: number; startTime: string; pidProven?: boolean };
 	isPsmux: boolean;
+	/** Trusted executable resolved for this launch; probes spawn only this path. */
+	tmuxExecutable?: string | null;
 	authority?: ProviderAuthority;
 	platform: NodeJS.Platform;
 }
@@ -300,6 +309,7 @@ interface CommandResolutionContext {
 	tmuxExitMarkerPath?: string;
 	platform?: NodeJS.Platform;
 	managedOwnerSupervisor?: boolean;
+	launchProjectDir?: string;
 }
 
 function parseLaunchPolicy(env: NodeJS.ProcessEnv): LaunchPolicy {
@@ -522,8 +532,9 @@ function resolveCurrentGjcCommand(context: CommandResolutionContext): string[] {
 		// A macOS managed pane process must stay the pinned supervisor PID. Bun's cwd
 		// `.env` autoload could reintroduce the malloc variables the pane scrubs and
 		// make the CLI malloc guard re-exec below the pane PID, so source launches
-		// disable it like a compiled binary does.
-		return context.managedOwnerSupervisor && context.platform === "darwin"
+		// disable it like a compiled binary does. In a worktree, the autoloaded values
+		// would win over the `.env` of the checkout that gjc was launched from.
+		return (context.managedOwnerSupervisor && context.platform === "darwin") || context.launchProjectDir
 			? [executable, "--no-env-file", resolvedEntrypoint]
 			: [executable, resolvedEntrypoint];
 	}
@@ -849,8 +860,10 @@ function renameExistingTmuxWindowIfNeeded(context: TmuxLaunchContext): void {
 	const tty = context.tty ?? { stdin: Boolean(process.stdin.isTTY), stdout: Boolean(process.stdout.isTTY) };
 	if (!isInteractiveRootLaunch(context.parsed, tty)) return;
 
-	const tmuxCommand = resolveGjcTmuxCommand(env);
-	const tmuxAvailable = context.tmuxAvailable ?? Bun.which(tmuxCommand) !== null;
+	const platform = context.platform ?? process.platform;
+	const resolvedTmux = resolveGjcTmuxBinaryWithPath({ platform, env });
+	const tmuxCommand = resolvedTmux.binary.command;
+	const tmuxAvailable = context.tmuxAvailable ?? resolvedTmux.executablePath !== null;
 	if (!tmuxAvailable) return;
 
 	const paneId = env.TMUX_PANE?.trim();
@@ -861,7 +874,7 @@ function renameExistingTmuxWindowIfNeeded(context: TmuxLaunchContext): void {
 	const spawnSync = context.spawnSync ?? defaultSpawnSync;
 	renameExistingTmuxWindow(tmuxCommand, paneId, title, spawnSync, {
 		cwd,
-		env: context.env ?? projectSafeSpawnEnv(),
+		env: tmuxTrustedPathEnvironment(context.env ?? projectSafeSpawnEnv(), platform),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -1046,11 +1059,17 @@ function parseTmuxStatusLineCount(value: string): number {
 	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 1;
 }
 
-function readTmuxStatusLineCount(tmuxCommand: string, cwd: string, env: NodeJS.ProcessEnv): number {
-	if (resolveGjcTmuxBinary({ env }).isPsmux) return 0;
-	const result = Bun.spawnSync([tmuxCommand, "show-options", "-gqv", "status"], {
+function readTmuxStatusLineCount(
+	tmuxExecutable: string | null,
+	isPsmux: boolean,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+): number {
+	if (!tmuxExecutable || isPsmux) return 0;
+	const result = Bun.spawnSync([tmuxExecutable, "show-options", "-gqv", "status"], {
 		cwd,
-		env: coordinatorSidecarControlEnv(env),
+		env: tmuxTrustedPathEnvironment(coordinatorSidecarControlEnv(env), platform),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -1129,7 +1148,8 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 	// the resolver walks psmux / pmux / tmux and uses the first one present on
 	// PATH, so the default `gjc --tmux` flow lands on a real multiplexer even
 	// without an explicit GJC_TMUX_COMMAND override.
-	const resolvedBinary = resolveGjcTmuxBinary({ platform, env });
+	const resolvedTmux = resolveGjcTmuxBinaryWithPath({ platform, env });
+	const resolvedBinary = resolvedTmux.binary;
 	const tmuxCommand = resolvedBinary.command;
 	const sessionId = identityEnv[GJC_COORDINATOR_SESSION_ID_ENV]?.trim() || sessionName;
 	// The session ROOT is keyed by the active GJC session (GJC_SESSION_ID), NOT the
@@ -1153,7 +1173,7 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 	const coordinatorSidecarBootstrap = stageCoordinatorSidecarBootstrap(path.dirname(sessionStateFile), signingEnv);
 	const childSigningEnv = { ...signingEnv };
 	delete childSigningEnv[GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV];
-	const tmuxAvailable = context.tmuxAvailable ?? Bun.which(tmuxCommand) !== null;
+	const tmuxAvailable = context.tmuxAvailable ?? resolvedTmux.executablePath !== null;
 	if (!tmuxAvailable) {
 		(context.diagnosticWriter ?? safeStderrWrite)(formatTmuxUnavailableDiagnostic(platform));
 		return undefined;
@@ -1176,6 +1196,8 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 			execPath: context.execPath ?? process.execPath,
 			extraEnv: {
 				...childSigningEnv,
+				...tmuxPaneModeEnvironment(env),
+				...(context.launchProjectDir ? tmuxLaunchProjectEnv(cwd, context.launchProjectDir) : {}),
 				...childGjcSessionIdAssignment(env, identityEnv, cwd, gjcSessionId),
 				[GJC_COORDINATOR_SESSION_ID_ENV]: sessionId,
 				[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]: sessionStateFile,
@@ -1187,15 +1209,19 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 			},
 			tmuxExitMarkerPath: tmuxExitMarkerPath(sessionStateFile),
 			platform,
+			launchProjectDir: context.launchProjectDir,
 		},
 		context.rawArgs,
 	);
 	const tmuxStatusLines =
 		context.tmuxStatusLines ??
-		(context.tmuxAvailable === undefined ? readTmuxStatusLineCount(tmuxCommand, cwd, env) : 0);
+		(context.tmuxAvailable === undefined
+			? readTmuxStatusLineCount(resolvedTmux.executablePath, resolvedBinary.isPsmux, cwd, env, platform)
+			: 0);
 	const initialSize = resolveCallerTmuxTerminalSize(tty, tmuxStatusLines);
 	return {
 		tmuxCommand,
+		tmuxExecutable: resolvedTmux.executablePath,
 		isPsmux: resolvedBinary.isPsmux,
 		platform,
 		sessionName,
@@ -1235,6 +1261,7 @@ function assertRecoverableCommandFits(plan: TmuxLaunchPlan, context: TmuxLaunchC
 		argv: context.argv ?? process.argv,
 		execPath: context.execPath ?? process.execPath,
 		platform: plan.platform,
+		launchProjectDir: context.launchProjectDir,
 	});
 	const childArgv = [...command, ...stripRootTmuxFlag(context.rawArgs)];
 	if (Buffer.byteLength(JSON.stringify(childArgv)) > MANAGED_OWNER_RECOVERABLE_COMMAND_MAX_BYTES)
@@ -1285,6 +1312,8 @@ function prepareManagedOwnerLifecycle(plan: TmuxLaunchPlan, context: TmuxLaunchC
 							[GJC_COORDINATOR_SIDECAR_KEY_ID_ENV]: plan.coordinatorSidecarBootstrap.keyId,
 						}
 					: {}),
+				...tmuxPaneModeEnvironment(launchEnv),
+				...(context.launchProjectDir ? tmuxLaunchProjectEnv(plan.cwd, context.launchProjectDir) : {}),
 				...childGjcSessionIdAssignment(launchEnv, identityEnv, plan.cwd, gjcSessionId),
 				[GJC_COORDINATOR_SESSION_ID_ENV]: sessionId,
 				[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]: plan.sessionStateFile ?? "",
@@ -1329,6 +1358,7 @@ function prepareManagedOwnerLifecycle(plan: TmuxLaunchPlan, context: TmuxLaunchC
 			tmuxExitMarkerPath: supervised ? undefined : tmuxExitMarkerPath(plan.sessionStateFile ?? ""),
 			platform: plan.platform,
 			managedOwnerSupervisor: supervised,
+			launchProjectDir: context.launchProjectDir,
 		},
 		context.rawArgs,
 	);
@@ -1376,9 +1406,12 @@ function defaultOwnerIsolationProbe(
 				pidProven: false,
 			};
 		}
-		const probe = spawn(plan.tmuxCommand, ["display-message", "-p", "#{pid}"], {
+		const probeExecutable =
+			plan.tmuxExecutable ?? resolveGjcTmuxBinaryWithPath({ platform: plan.platform, env }).executablePath;
+		if (!probeExecutable) return { state: "unverifiable" };
+		const probe = spawn(probeExecutable, ["display-message", "-p", "#{pid}"], {
 			cwd: plan.cwd,
-			env: coordinatorSidecarControlEnv(env),
+			env: tmuxTrustedPathEnvironment(coordinatorSidecarControlEnv(env), plan.platform),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -1488,7 +1521,7 @@ function createIsolatedTmuxSession(
 			cwd: plan.cwd,
 			state_dir: stateDir,
 			socket_key: plan.tmuxCommand,
-			tmux_argv: [plan.tmuxCommand, ...plan.newSessionArgs],
+			tmux_argv: [tmuxLaunchExecutable(plan.tmuxCommand, process.env, options.env), ...plan.newSessionArgs],
 		},
 		probe,
 	);
@@ -1578,8 +1611,8 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 			stdout: Boolean(process.stdout.isTTY),
 		};
 		const platform = context.platform ?? process.platform;
-		const tmuxCommand = resolveGjcTmuxBinary({ platform, env }).command;
-		const tmuxAvailable = context.tmuxAvailable ?? Bun.which(tmuxCommand) !== null;
+		const resolvedTmux = resolveGjcTmuxBinaryWithPath({ platform, env });
+		const tmuxAvailable = context.tmuxAvailable ?? resolvedTmux.executablePath !== null;
 		if (
 			isExplicitTmuxRequest(context) &&
 			parseLaunchPolicy(env) !== "direct" &&
@@ -1665,7 +1698,8 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 			assertAuthority(authority);
 		}
 	};
-	const creationSpawn = plan.authority ? spawnSync : rawSpawnSync;
+	const creationSpawn: TmuxSpawnSync = (command, args, options) =>
+		(plan.authority ? spawnSync : rawSpawnSync)(tmuxLaunchExecutable(command, env, options.env), args, options);
 	const spawnEnv = { ...tmuxLaunchIdentityEnv(env, plan.cwd) };
 	dropProjectSuppliedHerdrBinPath(spawnEnv);
 	dropProjectSuppliedSessionOwnershipOverride(spawnEnv, startupProjectEnvSnapshot());
@@ -1702,8 +1736,10 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 	// sees the controlling TTY in an inconsistent state mid-spawn. Capturing
 	// both streams also gives the diagnostic writer the full error detail when
 	// new-session itself fails.
+	// This command starts the server if there is none, and a server keeps its environment.
 	const newSessionOptions: TmuxSpawnOptions = {
 		...options,
+		env: tmuxServerEnvironment(spawnEnv),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

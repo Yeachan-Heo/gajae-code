@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import { getModelDbPath } from "@gajae-code/utils/dirs";
 import type { Api, Model } from "./types";
 
-const CACHE_SCHEMA_VERSION = 6;
+export const MODEL_CACHE_SCHEMA_VERSION = 6;
 
 interface CacheRow {
 	provider_id: string;
@@ -24,7 +24,7 @@ interface TableInfoRow {
 	name: string;
 }
 
-interface CacheEntry<TApi extends Api = Api> {
+export interface CacheEntry<TApi extends Api = Api> {
 	models: Model<TApi>[];
 	fresh: boolean;
 	authoritative: boolean;
@@ -107,7 +107,7 @@ function migrateCacheSchema(db: Database): void {
 	if (!columns.some(column => column.name === "discovery_user_agent")) {
 		db.run("ALTER TABLE model_cache ADD COLUMN discovery_user_agent TEXT");
 	}
-	db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5)", [CACHE_SCHEMA_VERSION]);
+	db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5)", [MODEL_CACHE_SCHEMA_VERSION]);
 }
 
 export function readModelCache<TApi extends Api>(
@@ -118,7 +118,21 @@ export function readModelCache<TApi extends Api>(
 	expectedDiscoveryUserAgent?: string,
 ): CacheEntry<TApi> | null {
 	try {
-		const db = getDb(dbPath);
+		return readModelCacheFromDatabase<TApi>(getDb(dbPath), providerId, ttlMs, now, expectedDiscoveryUserAgent);
+	} catch {
+		return null;
+	}
+}
+
+/** Read an already-open database without opening files, changing pragmas, or migrating its schema. */
+export function readModelCacheFromDatabase<TApi extends Api>(
+	db: Database,
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	expectedDiscoveryUserAgent?: string,
+): CacheEntry<TApi> | null {
+	try {
 		const select = db.query<CacheRow, [string]>("SELECT * FROM model_cache WHERE provider_id = ?");
 		let row: CacheRow | null;
 		try {
@@ -126,7 +140,7 @@ export function readModelCache<TApi extends Api>(
 		} finally {
 			select.finalize();
 		}
-		if (!row || row.version !== CACHE_SCHEMA_VERSION) {
+		if (!row || row.version !== MODEL_CACHE_SCHEMA_VERSION) {
 			return null;
 		}
 		// Invalidate cache if discovery User-Agent has changed
@@ -169,7 +183,7 @@ export function writeModelCache<TApi extends Api>(
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			[
 				providerId,
-				CACHE_SCHEMA_VERSION,
+				MODEL_CACHE_SCHEMA_VERSION,
 				updatedAt,
 				authoritative ? 1 : 0,
 				staticFingerprint,
@@ -202,7 +216,7 @@ export function insertModelCacheIfAbsent<TApi extends Api>(
 			 ON CONFLICT(provider_id) DO NOTHING`,
 			[
 				providerId,
-				CACHE_SCHEMA_VERSION,
+				MODEL_CACHE_SCHEMA_VERSION,
 				updatedAt,
 				authoritative ? 1 : 0,
 				staticFingerprint,

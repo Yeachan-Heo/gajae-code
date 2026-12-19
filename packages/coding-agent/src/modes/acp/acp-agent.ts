@@ -236,6 +236,8 @@ interface PromptWaiter {
 	awaitingProviderPreflight: boolean;
 	/** Cancels the armed inactivity watchdog; re-armed by prompt-owned frames. */
 	cancelWatchdog?: () => void;
+	/** The owning prompt is parked at its explicit dependency checkpoint. */
+	awaitedJobsWaiting?: boolean;
 	/** What the host is observably doing — a tool running, a model call unanswered — and the bound that follows from it. */
 	activity: PromptActivity;
 	/** True once a prompt-owned progress frame (agent_start / message / tool) was observed; gates first-turn retries. */
@@ -2479,7 +2481,7 @@ export class AcpAgent implements AcpAgentHandlers {
 
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		if (typeof params.value !== "string")
-			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
+			throw new AcpSdkAdapterError("invalid_input", `Unsupported boolean ACP config option: ${params.configId}`);
 		let state: Pick<NewSessionResponse, "configOptions" | "modes"> | undefined;
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
@@ -2516,14 +2518,15 @@ export class AcpAgent implements AcpAgentHandlers {
 						thinkingOption?.type !== "select" ||
 						!thinkingOption.options.some(option => "value" in option && option.value === params.value)
 					)
-						throw new Error(`Unsupported thinking level: ${params.value}`);
+						throw new AcpSdkAdapterError("invalid_input", `Unsupported thinking level: ${params.value}`);
 					await this.#adapter(params.sessionId).control("thinking.set", { level: params.value });
 					const after = await this.#resolveSessionState(params.sessionId, false, before.catalog);
 					const currentValue = after.state.configOptions?.find(
 						option => option.id === THINKING_CONFIG_ID,
 					)?.currentValue;
 					if (currentValue !== params.value)
-						throw new Error(
+						throw new AcpSdkAdapterError(
+							"unavailable",
 							`Thinking level was not applied: requested ${params.value}, current ${currentValue ?? "unknown"}`,
 						);
 					state = after.state;
@@ -2531,7 +2534,8 @@ export class AcpAgent implements AcpAgentHandlers {
 				break;
 			default: {
 				const operation = ACP_CONFIG_CONTROL_OPERATIONS[params.configId];
-				if (!operation) throw new Error(`Unknown ACP config option: ${params.configId}`);
+				if (!operation)
+					throw new AcpSdkAdapterError("invalid_input", `Unknown ACP config option: ${params.configId}`);
 				await this.#adapter(params.sessionId).control(operation, { mode: params.value });
 			}
 		}
@@ -2744,6 +2748,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		const activePrompt = record.activePrompt;
 		if (activePrompt) {
 			const cancellationPending =
+				activePrompt.awaitedJobsWaiting === true ||
 				record.cancelRequested ||
 				activePrompt.cancelAttempt !== undefined ||
 				activePrompt.cancelAcknowledged === true;
@@ -2764,6 +2769,9 @@ export class AcpAgent implements AcpAgentHandlers {
 		try {
 			if (admissionReservation) {
 				if (activePrompt) {
+					if (activePrompt.awaitedJobsWaiting) {
+						await this.#cancel({ sessionId: params.sessionId, _meta: { gjc: { abortScope: "turn" } } }, true);
+					}
 					const settled = await this.#waitForPromptSettlement(activePrompt, admissionReservation);
 					const settlement = admissionReservation.settlement;
 					if (settlement?.kind === "rejected") throw settlement.error;
@@ -2978,7 +2986,7 @@ export class AcpAgent implements AcpAgentHandlers {
 				JSON.stringify({
 					type: "control_request",
 					operation: skillInvocation ? "skill.invoke" : "turn.prompt",
-					input: { ...input, clientRef },
+					input: { ...input, clientRef, holdAwaitedJobs: true },
 					// AcpSdkAdapter.control passes `confirm: false` to SdkClient, which serializes
 					// the field even though it is not part of the skill input payload.
 					...(skillInvocation ? { confirm: false } : {}),
@@ -3167,7 +3175,11 @@ export class AcpAgent implements AcpAgentHandlers {
 				if (waiter.settled || record.activePrompt !== waiter) return await response;
 				const submit = async (): Promise<unknown> =>
 					skillInvocation
-						? await promptAdapter.control("skill.invoke", { ...skillInvocation, clientRef })
+						? await promptAdapter.control("skill.invoke", {
+								...skillInvocation,
+								clientRef,
+								holdAwaitedJobs: true,
+							})
 						: stagedImages
 							? await stagedImages.submit(
 									promptAdapter,
@@ -3498,6 +3510,10 @@ export class AcpAgent implements AcpAgentHandlers {
 	}
 
 	async cancel(params: CancelNotification): Promise<void> {
+		return await this.#cancel(params);
+	}
+
+	async #cancel(params: CancelNotification, preserveSuccessorAdmission = false): Promise<void> {
 		const record = this.#sessions.get(params.sessionId);
 		// A session re-attaching in place is still there: cancel whatever prompt it carries once it settles.
 		const reattaching = record ? undefined : this.#reattachingSessions.get(params.sessionId);
@@ -3510,7 +3526,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		// mid-cancel (e.g. preflight `busy`) can still settle as `cancelled`.
 		record.cancelRequested = true;
 		const localCommand = !record.activePrompt && record.pendingPromptAdmission?.localCommand === true;
-		this.#settlePendingPromptAdmission(record, { kind: "cancelled" });
+		if (!preserveSuccessorAdmission) this.#settlePendingPromptAdmission(record, { kind: "cancelled" });
 		// C04 terminal abort: an external client cancel stops the current turn
 		// (`scope:"turn"`, the default, matching the SDK `turn.abort` default and
 		// other ACP clients' cancel behavior). A client that also wants exact owned
@@ -3781,15 +3797,19 @@ export class AcpAgent implements AcpAgentHandlers {
 		// result: it must reach the client as JSON-RPC -32601 rather than a resolved
 		// payload. Recognized `_gjc/*` methods keep their `{ok:false}` result contract.
 		if (!ACP_EXTENSION_METHODS.includes(method)) throw RequestError.methodNotFound(method);
+		// Standard ACP request: failures must reject so the connection boundary maps
+		// them to JSON-RPC errors rather than resolving to the `_gjc/sdk/*` `{ ok: false }` envelope.
+		if (method === "session/set_model") {
+			const input = object(params);
+			if (!input) throw new AcpSdkAdapterError("invalid_input", "params must be an object.");
+			const sessionId = typeof input.sessionId === "string" ? input.sessionId : undefined;
+			const modelId = typeof input.modelId === "string" ? input.modelId : undefined;
+			if (!sessionId) throw new AcpSdkAdapterError("invalid_input", "sessionId is required.");
+			if (!modelId) throw new AcpSdkAdapterError("invalid_input", "modelId is required.");
+			await this.setSessionConfigOption({ sessionId, configId: MODEL_CONFIG_ID, value: modelId });
+			return {};
+		}
 		try {
-			if (method === "session/set_model") {
-				const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-				const modelId = typeof params.modelId === "string" ? params.modelId : undefined;
-				if (!sessionId) throw new AcpSdkAdapterError("invalid_input", "sessionId is required.");
-				if (!modelId) throw new AcpSdkAdapterError("invalid_input", "modelId is required.");
-				await this.setSessionConfigOption({ sessionId, configId: MODEL_CONFIG_ID, value: modelId });
-				return {};
-			}
 			if (method === "_gjc/sdk/global") {
 				const result = await (await this.#brokerAdapter()).handle(method, params);
 				return object(result) ?? {};
@@ -5422,6 +5442,7 @@ export class AcpAgent implements AcpAgentHandlers {
 	#armPromptWatchdog(id: string, record: SessionRecord, waiter: PromptWaiter): void {
 		if (waiter.settled || record.statusRecovery === waiter) return;
 		waiter.cancelWatchdog?.();
+		if (waiter.awaitedJobsWaiting && !this.#promptTransportGone(id, record)) return;
 		// No frame can still arrive once the transport is known to be gone, so waiting out
 		// the full bound would only add dead time to an outcome that is already decided.
 		const delayMs = this.#promptTransportGone(id, record) ? 0 : waiter.activity.inactivityBoundMs;
@@ -5459,6 +5480,8 @@ export class AcpAgent implements AcpAgentHandlers {
 
 	#observePromptActivity(waiter: PromptWaiter, frame: JsonObject): void {
 		const event = receivedSdkEvent(frame)?.event;
+		if (event?.type === "notice" && event.source === "awaited-jobs-wait") waiter.awaitedJobsWaiting = true;
+		if (event?.type === "notice" && event.source === "awaited-jobs-resume") waiter.awaitedJobsWaiting = false;
 		waiter.lastFrameAt = this.#promptWatchdogClock.now();
 		waiter.lastFrameType =
 			typeof event?.type === "string" ? event.type : typeof frame.type === "string" ? frame.type : "unknown";

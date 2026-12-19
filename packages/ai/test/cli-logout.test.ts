@@ -5,10 +5,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDbPath } from "@gajae-code/utils";
 import { SqliteAuthCredentialStore } from "../src/auth-storage";
+import { getCredentialBaseUrl } from "../src/cli";
 
 const CLI_PATH = path.join(import.meta.dir, "..", "src", "cli.ts");
 
-describe("pi-ai cli logout", () => {
+test("search logins resolve fixed origins without a bundled model", () => {
+	expect(getCredentialBaseUrl("kagi")).toBe("https://kagi.com");
+	expect(getCredentialBaseUrl("parallel")).toBe("https://api.parallel.ai");
+});
+
+test("Codex login resolves bundled image transports before comparing origins", () => {
+	expect(getCredentialBaseUrl("openai-codex")).toBe("https://chatgpt.com/backend-api");
+	expect(getCredentialBaseUrl("openai-codex-device")).toBe("https://chatgpt.com/backend-api");
+});
+
+describe("pi-ai cli credential management", () => {
 	let agentDir = "";
 	let dbPath = "";
 
@@ -27,16 +38,37 @@ describe("pi-ai cli logout", () => {
 		await fs.rm(agentDir, { recursive: true, force: true });
 	});
 
-	async function runLogout(): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+	async function runCli(...args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
 		const proc = Bun.spawn({
-			cmd: [process.execPath, CLI_PATH, "logout", "anthropic"],
-			env: { ...process.env, GJC_CODING_AGENT_DIR: agentDir, ANTHROPIC_API_KEY: "", ANTHROPIC_OAUTH_TOKEN: "" },
+			cmd: [process.execPath, CLI_PATH, ...args],
+			env: {
+				...process.env,
+				GJC_CODING_AGENT_DIR: agentDir,
+				ANTHROPIC_API_KEY: "",
+				ANTHROPIC_OAUTH_TOKEN: "",
+				TAVILY_BASE_URL: "https://other.example",
+				TAVILY_API_KEY: "",
+			},
+			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 		});
+		async function readOutput() {
+			let output = "";
+			let answered = false;
+			for await (const chunk of proc.stdout) {
+				output += Buffer.from(chunk).toString();
+				if (!answered && output.includes("Paste your Tavily API key")) {
+					answered = true;
+					proc.stdin.write("tvly-test-key\n");
+					proc.stdin.end();
+				}
+			}
+			return output;
+		}
 		const [exitCode, stdout, stderr] = await Promise.all([
 			proc.exited,
-			new Response(proc.stdout).text(),
+			readOutput(),
 			new Response(proc.stderr).text(),
 		]);
 		return { exitCode, stdout, stderr };
@@ -56,8 +88,46 @@ describe("pi-ai cli logout", () => {
 		}
 	}
 
+	test("binds Tavily login to search and manages the bound row without resolving its key", async () => {
+		const login = await runCli("login", "tavily");
+		expect(login.exitCode).toBe(0);
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		try {
+			expect(store.getApiKey("tavily", "https://api.tavily.com/search")).toBe("tvly-test-key");
+			expect(store.getApiKey("tavily", "https://other.example")).toBeNull();
+		} finally {
+			store.close();
+		}
+		const status = await runCli("status");
+		expect(status.stdout).toMatch(/tavily\s+\(api key\)/);
+		expect(status.stdout).not.toContain("tvly-test-key");
+		expect((await runCli("logout", "tavily")).exitCode).toBe(0);
+		expect((await runCli("status")).stdout).not.toContain("tavily");
+		expect((await runCli("logout", "tavily")).exitCode).not.toBe(0);
+	});
+
+	test("shows expiry and logs out a bound OAuth account without a destination", async () => {
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		try {
+			store.upsertAuthCredentialForProvider("openai-codex", {
+				type: "oauth",
+				origin: "https://chatgpt.com",
+				access: "test-access",
+				refresh: "test-refresh",
+				expires: 1,
+			});
+		} finally {
+			store.close();
+		}
+		const status = await runCli("status");
+		expect(status.stdout).toMatch(/openai-codex\s+\(expired\)/);
+		expect(status.stdout).not.toContain("test-access");
+		expect((await runCli("logout", "openai-codex")).exitCode).toBe(0);
+		expect((await runCli("status")).stdout).not.toContain("openai-codex");
+	});
+
 	test("disables the provider's credentials and reports success", async () => {
-		const result = await runLogout();
+		const result = await runCli("logout", "anthropic");
 
 		expect(result.stdout).toContain("Logged out from anthropic");
 		expect(result.exitCode).toBe(0);
@@ -74,7 +144,7 @@ describe("pi-ai cli logout", () => {
 			admin.close();
 		}
 
-		const result = await runLogout();
+		const result = await runCli("logout", "anthropic");
 
 		expect(result.stdout).not.toContain("Logged out");
 		expect(result.stderr).toContain("disable rejected by test trigger");

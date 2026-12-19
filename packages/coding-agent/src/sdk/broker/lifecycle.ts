@@ -14,6 +14,7 @@ function nativeLifecycle(): typeof import("@gajae-code/natives") {
 }
 
 import { $credentialEnv, getSessionsDir, logger, resolveEquivalentPath } from "@gajae-code/utils";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import {
 	loadAcceptedModelPresetRegistry,
 	loadAcceptedModelPresetRegistryAsync,
@@ -84,6 +85,7 @@ import {
 	retireTaskArtifactOwner,
 	verifyTaskArtifactOwnerPhysicalRetirement,
 } from "../../session/task-artifact-owner-retirement";
+import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
 import { SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
@@ -107,6 +109,7 @@ import {
 } from "../startup-capability";
 import type { Broker, BrokerCleanupEvidence, BrokerCleanupIdentity, BrokerResponse } from "./broker";
 import { endpointIncarnation, matchesIndexedEndpointFile, readEndpointFile } from "./endpoint-authority";
+import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import { decodeLifecycleUtf8, parseLifecycleJson } from "./lifecycle-codec";
 import type {
 	LifecycleCleanupProof,
@@ -1866,6 +1869,15 @@ function command(broker: Broker, ephemeral = false): LifecycleCommand {
 	return override?.() ?? resolveSdkInternalSpawnCommand("session-host-internal");
 }
 
+/**
+ * What a session host inherits from this broker: not the `.env` files the broker loaded. A
+ * host reads the user's own files again, and the project `.env` of its own directory. Only a
+ * broker run in the foreground has a project `.env`, that of the directory it was started in.
+ */
+function sessionHostInheritedEnv(broker: Broker, cmd: LifecycleCommand): Record<string, string | undefined> {
+	return gjcChildInheritedEnv("kind" in cmd ? cmd.env : process.env, broker.settings.agentDir);
+}
+
 /** The authenticated status capability and launch admission share this authority. */
 export function supportsEphemeralSessions(broker: Broker): boolean {
 	try {
@@ -1936,7 +1948,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
 	};
 	const cmd = command(broker, input.ephemeral === true);
-	const inherited = "kind" in cmd ? cmd.env : process.env;
+	const inherited = sessionHostInheritedEnv(broker, cmd);
 	const inheritedEnv = Object.fromEntries(
 		Object.entries(inherited).filter(
 			(entry): entry is [string, string] => entry[0] !== "GJC_MASTER_CAPABILITY" && typeof entry[1] === "string",
@@ -6068,6 +6080,7 @@ async function waitForClose(
 	record: CloseRecord,
 	timeoutMs: number,
 	processExitObserver?: StableProcessExitObserver,
+	mode: "observe_only" | "retire_dead" = "retire_dead",
 ): Promise<boolean> {
 	const timing = lifecycleTiming(broker);
 	const deadline = timing.now() + timeoutMs;
@@ -6101,7 +6114,11 @@ async function waitForClose(
 		// That is exactly the evidence the dead-registration sweep retires records
 		// on, so retire it here too instead of escalating signals at a pid that no
 		// longer exists and then reporting the teardown as unfinished.
-		if (registration && observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) {
+		if (
+			mode === "retire_dead" &&
+			registration &&
+			observedProcessExited(record.pid, record.processIncarnation, processExitObserver)
+		) {
 			const expected =
 				typeof record.lifecycleRequestId === "string" && typeof record.processIncarnation === "string"
 					? {
@@ -6446,6 +6463,7 @@ async function launchInput(
 	operation: "session.create" | "session.fork" | "session.resume",
 	input: Input,
 ): Promise<SessionLaunch | BrokerResponse> {
+	if (!broker.settings.embeddedLaunchEnvVerified) return fail("unavailable", UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 	if (input.body !== undefined)
 		return fail("invalid_input", "Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const requestedCwd = lifecycleCwd(input);
@@ -7268,6 +7286,117 @@ function closeEndpoint(endpoint: unknown): { url: string; token: string } | unde
 		: undefined;
 }
 
+/**
+ * Distinct on both wires: neither an older broker nor an older host may interpret release as
+ * administrative close. V1 requires the host to atomically stop admission iff all activity,
+ * jobs and unresolved output are clear and persist checkpoint and receipts before acknowledging.
+ * The broker only observes teardown; it never signals, retires or cleans up the host.
+ */
+async function releaseIdleHost(
+	broker: Broker,
+	record: IndexedSession,
+	input: Input,
+	identity: string,
+): Promise<BrokerResponse> {
+	const requested = requestedCloseAuthority(input);
+	if ("error" in requested) return requested.error;
+	const authority = requested.authority;
+	if (!authority) return fail("invalid_input", "Idle release requires endpoint authority.");
+	const sessionId = record.sessionId;
+	const target = { sessionId, ...authority };
+	const receipt = { ...target, operationId: identity };
+	const refused = (message: string) => fail("close_refused", message, undefined, { ...receipt, outcome: "refused" });
+	const uncertain = () =>
+		fail("terminal_uncertain", "Idle release could not be confirmed; reconcile before retrying.", undefined, {
+			...receipt,
+			outcome: "uncertain",
+		});
+	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
+		if (
+			!current ||
+			!current.live ||
+			current.terminal ||
+			current.terminalUncertain ||
+			current.ephemeral ||
+			!current.endpointFileId ||
+			!isSessionAuthorityEligible(current) ||
+			!sameCloseAuthority(authority, current, sessionId) ||
+			!sameCloseStoredProcessIdentity(record, current) ||
+			!current.hostIncarnation ||
+			current.hostIncarnation !== record.hostIncarnation ||
+			observeProcess(current.pid, current.processIncarnation, pid => processIncarnationForBroker(broker, pid)) !==
+				"alive"
+		)
+			return refused("Live durable host identity could not be proven.");
+		if (current.activity?.state !== "idle")
+			return fail("busy", "Host has not reported idle.", undefined, { ...receipt, outcome: "busy" });
+		return undefined;
+	};
+	const initial = check(record);
+	if (initial) return initial;
+	let client: SdkClient | undefined;
+	let dispatched = false;
+	try {
+		const first = await broker.handleRequest("session.get_endpoint", target);
+		const endpoint = first.ok && closeEndpoint(first.result);
+		if (!endpoint) return refused("Session endpoint is unavailable.");
+		client = await SdkClient.connect(endpoint.url, endpoint.token, { timeoutMs: 2_000, reconnectAttempts: 0 });
+		if (!client.supportsIdleRelease) return refused("Host does not support atomic idle release v1.");
+		await broker.ledger.transition(identity, "effect_started", {
+			intendedSessionId: sessionId,
+			effectMarker: randomUUID(),
+			// Restart promotes this marker to terminal_uncertain. Preserve the original
+			// endpoint now, before dispatch can retire it or a resume can replace it.
+			response: uncertain(),
+		});
+		const second = await broker.handleRequest("session.get_endpoint", target);
+		const refreshed = second.ok && closeEndpoint(second.result);
+		if (!refreshed || refreshed.url !== endpoint.url || refreshed.token !== endpoint.token)
+			return refused("Session endpoint changed before release.");
+		await broker.index.refresh();
+		const stale = check(broker.index.listSessions().sessions.find(row => row.sessionId === sessionId));
+		if (stale) return stale;
+		const observer = stableProcessExitObserver(record);
+		const response = (await client.control(
+			"session.release_idle",
+			{
+				...receipt,
+				hostIncarnation: record.hostIncarnation,
+				[BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD]: record.lifecycleRequestId,
+			},
+			{
+				connectedOnly: true,
+				onDispatch: () => {
+					dispatched = true;
+				},
+			},
+		)) as {
+			ok?: boolean;
+			result?: { outcome?: string; operationId?: string; endpointIncarnation?: string };
+		};
+		if (
+			response?.ok !== true ||
+			response.result?.outcome !== "accepted" ||
+			response.result.operationId !== identity ||
+			response.result.endpointIncarnation !== authority.endpointIncarnation
+		)
+			return uncertain();
+		if (!(await waitForClose(broker, sessionId, record, CLOSE_TIMEOUT_MS, observer, "observe_only")))
+			return uncertain();
+		return { ok: true, result: { ...receipt, outcome: "released" } };
+	} catch (error) {
+		if (error instanceof SdkClientError && !error.transport) {
+			if (error.code === "busy")
+				return fail("busy", "Host refused idle release.", undefined, { ...receipt, outcome: "busy" });
+			if (error.code === "operation_prohibited" || error.code === "unknown_operation")
+				return refused("Host rejected idle release.");
+		}
+		return dispatched ? uncertain() : refused("Could not dispatch idle release.");
+	} finally {
+		await client?.close().catch(() => undefined);
+	}
+}
+
 /** Executes broker-owned global lifecycle effects. */
 async function executeLifecycleResponse(
 	broker: Broker,
@@ -7717,9 +7846,15 @@ async function executeLifecycleResponse(
 			const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
 				const cmd = command(broker, launch.ephemeral === true);
 				validateLifecycleExecutable(cmd.file);
-				return spawn(cmd.file, cmd.args, {
+				// hiddenConsole suppresses the console windows on Windows: the host owns
+				// a real hidden console (CREATE_NEW_CONSOLE + SW_HIDE) that its shell
+				// children and their console descendants inherit, whereas a detached host
+				// has none and allocates a visible one. The native Windows spawn runs
+				// outside Bun's kill-on-close job, so the host still survives a broker
+				// crash or restart.
+				return spawnDetachedChild(cmd.file, cmd.args, {
 					cwd: launch.cwd,
-					detached: true,
+					hiddenConsole: true,
 					// The detached drainer owns the read side, so the host's stderr remains
 					// usable after this broker exits while the artifact stays bounded.
 					stdio: ["ignore", "ignore", childStderrSink?.drainer.stdin ?? "ignore"],
@@ -7727,7 +7862,7 @@ async function executeLifecycleResponse(
 						// Master capability is process-local to direct Bash children and must
 						// never cross a broker lifecycle launch boundary. Per-session env
 						// (#6735) is layered here, below the broker-issued GJC_* keys.
-						...lifecycleSessionHostBaseEnv("kind" in cmd ? cmd.env : process.env, launch),
+						...lifecycleSessionHostBaseEnv(sessionHostInheritedEnv(broker, cmd), launch),
 						GJC_AGENT_DIR: broker.settings.agentDir,
 						GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 						GJC_SESSION_ID: launch.id,
@@ -8039,6 +8174,8 @@ async function executeLifecycleResponse(
 		return await executeStaleSessionRetirement(broker, input);
 	await broker.index.refresh();
 	let record = broker.index.listSessions().sessions.find(session => session.sessionId === id);
+	if (operation === "session.release_idle")
+		return record ? releaseIdleHost(broker, record, input, identity) : fail("not_found", "session is not indexed");
 	if (operation === "session.close") {
 		if (input.ifIdle !== undefined && typeof input.ifIdle !== "boolean")
 			return fail("invalid_input", "ifIdle must be a boolean.");
@@ -9596,6 +9733,8 @@ export async function executeLifecycle(
 	const response = await executeLifecycleResponse(broker, operation, input, identity, cleanup, record => {
 		idleHostExited = record;
 	});
+	// Release never owns launch artifacts, including after an ambiguous acknowledgement.
+	if (operation === "session.release_idle") return { response };
 	const entry = broker.ledger.get(identity);
 	if (!proofBudget) proofBudget = lifecycleProofBudgetFromEffectIntent(broker, entry?.effectIntent);
 	const priorDurableEffects = entry?.durableEffects;

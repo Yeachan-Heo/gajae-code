@@ -422,9 +422,17 @@ export class DsmlToolCallHealer {
 					// quoted by the model) and stays visible text.
 					if (!this.#inWrapper && tag.kind !== "wrapper") {
 						const rawTag = this.#buffer.slice(this.#offset, this.#offset + tag.length);
-						if (rawTag === '<｜DSML｜ invoke name="_i" string="true">') {
+						// An `_i` opener or a `parameter name="..."` opener in prose makes the
+						// next parameter close its literal pair, not an orphan to strip.
+						if (
+							rawTag === '<｜DSML｜ invoke name="_i" string="true">' ||
+							rawTag.startsWith('<｜DSML｜ parameter name="')
+						) {
 							this.#literalParameterClose = "</｜DSML｜ parameter>";
-						} else if (rawTag === '<|DSML| invoke name="_i" string="true">') {
+						} else if (
+							rawTag === '<|DSML| invoke name="_i" string="true">' ||
+							rawTag.startsWith('<|DSML| parameter name="')
+						) {
 							this.#literalParameterClose = "</|DSML| parameter>";
 						}
 						const literalClose = rawTag === this.#literalParameterClose;

@@ -257,8 +257,10 @@ describe("CLI entrypoints", () => {
 
 		// Release prep folds one fragment, then the tagged bump folds the other.
 		await git(root, ["checkout", "-q", "-b", "main"]);
+		await put(root, "packages/coding-agent/CHANGELOG.md", CHANGELOG.replace("## [1.0.0]", "## [1.0.1] - 2026-02-01\n\n### Fixed\n\n- Early.\n\n## [1.0.0]"));
 		await fs.rm(path.join(root, early));
 		await commit(root, "chore(release): normalize pending changelog sections");
+		await put(root, "packages/coding-agent/CHANGELOG.md", (await fs.readFile(path.join(root, "packages/coding-agent/CHANGELOG.md"), "utf8")).replace("- Early.", "- Early.\n- Late."));
 		await fs.rm(path.join(root, late));
 		await commit(root, "chore: bump version to 1.0.1");
 		expect((await git(root, ["tag", "v1.0.1"])).exitCode).toBe(0);
@@ -266,6 +268,70 @@ describe("CLI entrypoints", () => {
 		const backmerged = await run(["bun", historyGuardPath, "--base", base], root);
 		expect(backmerged.stderr).toBe("");
 		expect(backmerged.exitCode).toBe(0);
+	});
+
+	test("history guard rejects deleting base fragment additions the release tag did not consume", async () => {
+		const fragment = "packages/coding-agent/changelog.d/pending.md";
+		const root = await tempDir();
+		await init(root);
+		await put(root, fragment, "### Fixed\n\n- Shipped.\n");
+		await commit(root, "shipped note");
+		const fork = (await git(root, ["rev-parse", "HEAD"])).stdout.trim();
+
+		// The release folds only the older bullet and tags it.
+		await git(root, ["checkout", "-q", "-b", "main"]);
+		await put(root, "packages/coding-agent/CHANGELOG.md", CHANGELOG.replace("## [1.0.0]", "## [1.0.1] - 2026-02-01\n\n### Fixed\n\n- Shipped.\n\n## [1.0.0]"));
+		await fs.rm(path.join(root, fragment));
+		await commit(root, "chore: bump version to 1.0.1");
+		await git(root, ["tag", "v1.0.1"]);
+
+		// Dev adds a newer bullet to the same path before the backmerge.
+		await git(root, ["checkout", "-q", "-b", "dev", fork]);
+		await put(root, fragment, "### Fixed\n\n- Shipped.\n- Unshipped.\n");
+		await commit(root, "pending note");
+		const base = (await git(root, ["rev-parse", "HEAD"])).stdout.trim();
+
+		// The backmerge drops the fragment, losing the unshipped bullet.
+		await git(root, ["checkout", "-q", "-b", "backmerge"]);
+		await fs.rm(path.join(root, fragment));
+		await commit(root, "backmerge drops fragment");
+		expect((await git(root, ["merge", "-q", "--no-ff", "-m", "merge v1.0.1", "main"])).exitCode).toBe(0);
+
+		const dropped = await run(["bun", historyGuardPath, "--base", base], root);
+		expect(dropped.exitCode).toBe(1);
+		expect(dropped.stderr).toContain(`${fragment}::is deleted by this pull request`);
+	});
+
+	test("history guard rejects deleting a fragment whose bullet only matches older release history", async () => {
+		const fragment = "packages/coding-agent/changelog.d/historical.md";
+		const root = await tempDir();
+		await init(root);
+		await put(root, fragment, "### Fixed\n\n- Original.\n");
+		await commit(root, "initial note");
+		const fork = (await git(root, ["rev-parse", "HEAD"])).stdout.trim();
+
+		// The release trades the fragment for a new release section; the older
+		// section still contains the bullet that dev will repeat.
+		await git(root, ["checkout", "-q", "-b", "main"]);
+		await put(root, "packages/coding-agent/CHANGELOG.md", CHANGELOG.replace("## [1.0.0]", "## [1.0.1] - 2026-02-01\n\n### Fixed\n\n- Shipped.\n\n## [1.0.0]"));
+		await fs.rm(path.join(root, fragment));
+		await commit(root, "chore: bump version to 1.0.1");
+		await git(root, ["tag", "v1.0.1"]);
+
+		// Dev edits the same path after the release forked to repeat an older bullet.
+		await git(root, ["checkout", "-q", "-b", "dev", fork]);
+		await put(root, fragment, "### Fixed\n\n- Something shipped.\n");
+		await commit(root, "pending note repeats older history");
+		const base = (await git(root, ["rev-parse", "HEAD"])).stdout.trim();
+
+		await git(root, ["checkout", "-q", "-b", "backmerge"]);
+		await fs.rm(path.join(root, fragment));
+		await commit(root, "backmerge drops fragment");
+		expect((await git(root, ["merge", "-q", "--no-ff", "-m", "merge v1.0.1", "main"])).exitCode).toBe(0);
+
+		const dropped = await run(["bun", historyGuardPath, "--base", base], root);
+		expect(dropped.exitCode).toBe(1);
+		expect(dropped.stderr).toContain(`${fragment}::is deleted by this pull request`);
 	});
 
 	test("check rejects orphan fragments outside packages/*/changelog.d", async () => {

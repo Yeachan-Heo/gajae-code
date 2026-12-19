@@ -325,6 +325,7 @@ describe("credential corruption presentation", () => {
 			session: {
 				credentialSessionId: "credential-session",
 				modelRegistry: {
+					getCredentialBaseUrl: () => "https://api.example.test",
 					getApiKeyForProvider: async () => {
 						throw Object.assign(new Error("database disk image is malformed"), { code: "SQLITE_CORRUPT" });
 					},
@@ -339,6 +340,7 @@ describe("credential corruption presentation", () => {
 			session: {
 				credentialSessionId: "credential-session",
 				modelRegistry: {
+					getCredentialBaseUrl: () => "https://api.example.test",
 					getApiKeyForProvider: async () => {
 						throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
 					},
@@ -356,6 +358,7 @@ describe("credential corruption presentation", () => {
 				credentialSessionId: "credential-session",
 				modelRegistry: {
 					authStorage: { hasAuth: () => true },
+					getCredentialBaseUrl: () => "https://api.example.test",
 					getApiKeyForProvider: async () => {
 						throw arbitraryFailure;
 					},

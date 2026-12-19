@@ -96,6 +96,8 @@ async function createSessionListBroker(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -305,6 +307,8 @@ async function createEphemeralRouterFixture(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
@@ -792,6 +796,8 @@ test("production ACP routes zero-session SDK globals through the broker adapter"
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -1363,6 +1369,8 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
@@ -1536,6 +1544,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		{
 			name: "deep-interview",
 			args: "clarify ACP choices",
+			holdAwaitedJobs: true,
 			clientRef: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
 		},
 	]);
@@ -1635,6 +1644,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 	await waitFor(() => promptInputs.length === 1 && promptSocket !== undefined, "first prompt delivery");
 	expect(promptInputs[0]).toEqual({
 		text: "[Resource: README]\nURI: file:///workspace/README.md",
+		holdAwaitedJobs: true,
 		images: [{ data: "image-bytes", mimeType: "image/png" }],
 		clientRef: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
 	});

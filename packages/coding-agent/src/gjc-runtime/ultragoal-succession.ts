@@ -481,6 +481,17 @@ export async function readUltragoalSuccessionFence(
 	return parseFence(await readJsonOrNull(ultragoalSuccessionFencePath(cwd, sessionId)));
 }
 
+/** Check under source plan ownership before retiring the plan. An unreadable fence cannot authorize retirement. */
+export async function hasUltragoalSuccessionFenceUnderPlanOwnership(cwd: string, sessionId: string): Promise<boolean> {
+	try {
+		await fs.lstat(ultragoalSuccessionFencePath(cwd, sessionId));
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+}
+
 /** Read the durable adoption claim for a target session, if any. */
 export async function readUltragoalSuccessionAdoption(
 	cwd: string,
@@ -1526,7 +1537,9 @@ async function publishAdoptionUnderTargetOwnership(
 		}
 	}
 
-	await writePlan(input.cwd, plan, sessionId, { lockHeld: true });
+	// A resumed claim can only republish the exact successor content verified above.
+	if (existingPlan) plan.state_revision = existingPlan.state_revision;
+	await writePlan(input.cwd, plan, sessionId, { lockHeld: true, startNewRun: !existingPlan });
 
 	await appendJsonlIdempotent(
 		getUltragoalPaths(input.cwd, sessionId).ledgerPath,

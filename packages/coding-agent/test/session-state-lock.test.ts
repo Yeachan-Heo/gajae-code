@@ -676,6 +676,29 @@ describe("coordinator session state lock", () => {
 			expect(fsSync.existsSync(lockFile)).toBe(false);
 		}, 15_000);
 
+		it.skipIf(process.platform !== "linux")("checks Linux owner ticks without spawning ps", async () => {
+			const { stateFile } = await seededRunningSession("lock-proc-reused-pid");
+			const lockFile = `${stateFile}.lock`;
+			await Bun.write(
+				lockFile,
+				JSON.stringify({
+					pid: process.pid,
+					start_time: "-1",
+					start_time_format: "linux-proc-v1",
+					token: "reused-proc-owner",
+					owner_host_id: "local-host",
+				}),
+			);
+			const spawn = vi.spyOn(Bun, "spawnSync");
+			try {
+				await reclaimStaleSessionStateLock(lockFile);
+				expect(fsSync.existsSync(lockFile)).toBe(false);
+				expect(spawn.mock.calls.some(([cmd]) => Array.isArray(cmd) && cmd[0] === "ps")).toBe(false);
+			} finally {
+				spawn.mockRestore();
+			}
+		});
+
 		it("preserves an unversioned live owner when its start-time encoding mismatches", async () => {
 			const { stateFile } = await seededRunningSession("lock-legacy-mismatched-start");
 			const lockFile = `${stateFile}.lock`;
@@ -1684,7 +1707,7 @@ describe("coordinator session state lock", () => {
 		const readyFile = path.join(root, "holder-ready");
 		const releaseFile = path.join(root, "holder-release");
 		const enteredFile = path.join(root, "contender-entered");
-		const lockModule = path.resolve("packages/coding-agent/src/gjc-runtime/session-state-lock.ts");
+		const lockModule = path.join(import.meta.dir, "../src/gjc-runtime/session-state-lock.ts");
 		const holderScript = `
 			import { withSessionStateFileLock } from ${JSON.stringify(lockModule)};
 			const [stateFile, readyFile, releaseFile] = Bun.argv.slice(-3);

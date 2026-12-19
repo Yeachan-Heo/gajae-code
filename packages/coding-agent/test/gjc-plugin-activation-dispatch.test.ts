@@ -9,6 +9,8 @@ import {
 	resolveSubskillActivationForSkillInvocation,
 	toActiveSubskillEntry,
 } from "../src/extensibility/gjc-plugins";
+import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
+import { ensureWorkflowSkillActivationSeed } from "../src/hooks/skill-state";
 import { applyHandoffToActiveState, syncSkillActiveState } from "../src/skill-state/active-state";
 
 const fixturesRoot = path.join(import.meta.dir, "fixtures", "gjc-plugins");
@@ -122,6 +124,7 @@ describe("GJC sub-skill activation dispatch", () => {
 		expect(result.activation).toBeDefined();
 
 		const sessionId = "activation-pack-session";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "ralplan" });
 		await syncSkillActiveState({
 			cwd,
 			sessionId,
@@ -151,6 +154,7 @@ describe("GJC sub-skill activation dispatch", () => {
 	test("keeps agent-bound active sub-skills visible after workflow handoff", async () => {
 		const cwd = await tempProjectWithFixture("combined-pack");
 		const sessionId = "handoff-session";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "ralplan" });
 		const result = await resolveSubskillActivationForSkillInvocation({ cwd, skillName: "ralplan", args: "--design" });
 		expect(result.activation).toBeDefined();
 		const activeSubskills = result.activeSubskillsToPersist.map(toActiveSubskillEntry);
@@ -216,6 +220,7 @@ describe("GJC sub-skill activation dispatch", () => {
 		expect(result.activation).toBeDefined();
 
 		const sessionId = "active-subskill-writer-session";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill: "ralplan" });
 		await syncSkillActiveState({
 			cwd,
 			sessionId,
@@ -233,13 +238,11 @@ describe("GJC sub-skill activation dispatch", () => {
 			activationArg: "design",
 		});
 
-		await syncSkillActiveState({
+		const update = await runNativeStateCommand(
+			["write", "--mode", "ralplan", "--session-id", sessionId, "--input", '{"current_phase":"planner"}'],
 			cwd,
-			sessionId,
-			skill: "ralplan",
-			active: true,
-			phase: "planner",
-		});
+		);
+		expect(update.status, update.stderr).toBe(0);
 
 		const preserved = await readActiveSubskillsForParent({ cwd, sessionId, parent: "ralplan", phase: "planner" });
 		expect(preserved).toHaveLength(1);

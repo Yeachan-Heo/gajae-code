@@ -1,20 +1,34 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AuthBrokerServerHandle, AuthStorage, SqliteAuthCredentialStore, startAuthBroker } from "@gajae-code/ai";
-import { getAgentDbPath, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
+import {
+	type AuthBrokerServerHandle,
+	AuthStorage,
+	getBundledModel,
+	SqliteAuthCredentialStore,
+	startAuthBroker,
+} from "@gajae-code/ai";
+import { getAgentDbPath, hookFetch, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
-import { runAccountsCommand } from "../src/cli/accounts-cli";
-import { resetSettingsForTest } from "../src/config/settings";
-import { discoverAuthStorage } from "../src/sdk/session";
+import { type AccountsCommandArgs, runAccountsCommand } from "../src/cli/accounts-cli";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { removeAccount } from "../src/sdk/authorization-accounts";
+import { createAgentSession, discoverAuthStorage } from "../src/sdk/session";
+import { SessionManager } from "../src/session/session-manager";
 import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
 // Each command run opens the credential store and refreshes the offline model registry, which exceeds the default
 // timeout when the suite runs alongside other files.
 const CLI_TIMEOUT_MS = 30_000;
 
-type PreferJson = { ok: boolean; preferences?: unknown[]; cleared?: boolean; error?: { message: string } };
+type AccountsJson = {
+	ok: boolean;
+	selector?: string;
+	preferences?: unknown[];
+	cleared?: boolean;
+	error?: { code: string; message: string };
+};
 
 function oauth(email: string, accountId: string, organizationId?: string) {
 	return {
@@ -28,7 +42,11 @@ function oauth(email: string, accountId: string, organizationId?: string) {
 	};
 }
 
-async function preferJson(selectors: string[] | undefined, clear = false, provider = "anthropic"): Promise<PreferJson> {
+function preferJson(selectors: string[] | undefined, clear = false, provider = "anthropic"): Promise<AccountsJson> {
+	return accountsJson({ action: "prefer", provider, selectors, flags: { json: true, clear } });
+}
+
+async function accountsJson(args: AccountsCommandArgs): Promise<AccountsJson> {
 	const chunks: string[] = [];
 	const original = process.stdout.write.bind(process.stdout);
 	process.stdout.write = ((chunk: Uint8Array | string): boolean => {
@@ -37,15 +55,18 @@ async function preferJson(selectors: string[] | undefined, clear = false, provid
 	}) as typeof process.stdout.write;
 	const priorExitCode = process.exitCode;
 	try {
-		await runAccountsCommand({ action: "prefer", provider, selectors, flags: { json: true, clear } });
+		process.exitCode = 0;
+		await runAccountsCommand(args);
+		const result: AccountsJson = JSON.parse(chunks.join(""));
+		expect(process.exitCode).toBe(result.ok ? 0 : 1);
+		return result;
 	} finally {
 		process.stdout.write = original as typeof process.stdout.write;
 		process.exitCode = priorExitCode ?? 0;
 	}
-	return JSON.parse(chunks.join(""));
 }
 
-describe("gjc accounts prefer", () => {
+describe("gjc accounts prefer and pin", () => {
 	let agentDir = "";
 	let originalAgentDir: string | undefined;
 	let ids: number[] = [];
@@ -79,6 +100,164 @@ describe("gjc accounts prefer", () => {
 		resetAgentDirFromEnvironment();
 		resetSettingsForTest();
 		await fs.rm(agentDir, { recursive: true, force: true });
+	});
+
+	describe("persistent pins and SDK removal", () => {
+		let cli: Settings;
+		let sdk: Settings;
+		let auth: AuthStorage;
+		let identity: string;
+
+		beforeEach(async () => {
+			cli = await Settings.init();
+			sdk = await Settings.loadForScope({ cwd: agentDir, agentDir });
+			expect(sdk).not.toBe(cli);
+			const startup = await resolveStartupAuthConfig(agentDir);
+			identity = startup.credentialStoreIdentity;
+			auth = await discoverAuthStorage(agentDir, startup);
+		});
+
+		afterEach(async () => {
+			auth.close();
+			await sdk.close();
+		});
+
+		function pin() {
+			return accountsJson({
+				action: "pin",
+				provider: "anthropic",
+				selectors: ["cheap@example.com"],
+				flags: { persistent: true, json: true },
+			});
+		}
+
+		function remove(id = ids[0]) {
+			return removeAccount(auth, sdk, "anthropic", String(id), identity);
+		}
+
+		async function expectRemoval() {
+			const startup = await resolveStartupAuthConfig(agentDir);
+			using _offline = hookFetch(() => Response.json({ data: [] }));
+			const { session } = await createAgentSession({
+				cwd: agentDir,
+				agentDir,
+				startupAuthConfig: startup,
+				sessionManager: SessionManager.inMemory(agentDir),
+				settings: Settings.isolated({ "marketplace.autoUpdate": "off", "startup.networkPrewarm": false }),
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				deferOptionalModelRefresh: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+			});
+			try {
+				const reopened = session.modelRegistry.authStorage;
+				expect(reopened.listCredentialInventory("anthropic").map(row => row.id)).toEqual(ids.slice(1));
+				expect(startup.credentialPins).toEqual({});
+				expect(startup.credentialPinStoreIdentity).toBeUndefined();
+				const sessionId = session.credentialSessionId;
+				expect(reopened.hasSessionCredentialUnavailable("anthropic", sessionId)).toBe(false);
+				expect(await reopened.peekApiKey("anthropic", { sessionId })).toMatch(
+					/^access-(shared|team)@example\.com-/,
+				);
+			} finally {
+				await session.dispose();
+			}
+		}
+
+		// Both pauses are outside the settings lock. A peer must be free to complete
+		// its own commit before we release the paused command.
+		async function pauseCommit<T>(
+			settings: Settings,
+			phase: "before" | "after",
+			run: () => Promise<T>,
+			interleave: () => Promise<void>,
+		): Promise<T> {
+			const reached = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const commit = settings.commitAtomicBatchWithCurrent.bind(settings);
+			using _pause = vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockImplementationOnce(async build => {
+				const receipt = phase === "after" ? await commit(build) : undefined;
+				reached.resolve();
+				await resume.promise;
+				return receipt ?? commit(build);
+			});
+			const pending = run();
+			try {
+				await Promise.race([
+					reached.promise,
+					pending.then(() => {
+						throw new Error("Command finished before the settings barrier");
+					}),
+				]);
+				await interleave();
+			} finally {
+				resume.resolve();
+				await pending;
+			}
+			return pending;
+		}
+
+		it(
+			"rejects a resolved target removed before the pin commits",
+			async () => {
+				const result = await pauseCommit(cli, "before", pin, remove);
+				await expectRemoval();
+				expect(result).toMatchObject({ ok: false, error: { code: "accounts-error" } });
+				expect(result.error?.message).toContain(`id:${ids[0]}`);
+			},
+			CLI_TIMEOUT_MS,
+		);
+
+		it(
+			"clears a repin committed between the SDK settings commit and row deletion",
+			async () => {
+				const selector = `id:${ids[0]}`;
+				expect(await pin()).toMatchObject({ ok: true, selector });
+				await pauseCommit(sdk, "after", remove, async () => {
+					expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual({});
+					expect(auth.listCredentialInventory("anthropic").map(row => row.id)).toEqual(ids);
+					expect(await pin()).toMatchObject({ ok: true, selector });
+					expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual({ anthropic: selector });
+				});
+				await expectRemoval();
+			},
+			CLI_TIMEOUT_MS,
+		);
+
+		it(
+			"clears a pin committed before normal removal",
+			async () => {
+				expect(await pin()).toMatchObject({ ok: true, selector: `id:${ids[0]}` });
+				expect((await resolveStartupAuthConfig(agentDir)).credentialPins).toEqual({ anthropic: `id:${ids[0]}` });
+				await remove();
+				await expectRemoval();
+			},
+			CLI_TIMEOUT_MS,
+		);
+
+		it(
+			"keeps a different account pinned when removing a row of the same provider",
+			async () => {
+				expect(await pin()).toMatchObject({ ok: true, selector: `id:${ids[0]}` });
+				await remove(ids[1]);
+				const startup = await resolveStartupAuthConfig(agentDir);
+				expect(startup.credentialPins).toEqual({ anthropic: `id:${ids[0]}` });
+				expect(startup.credentialPinStoreIdentity).toBe(identity);
+				const reopened = await discoverAuthStorage(agentDir, startup);
+				try {
+					expect(reopened.listCredentialInventory("anthropic").map(row => row.id)).toEqual([
+						ids[0],
+						ids[2],
+						ids[3],
+					]);
+				} finally {
+					reopened.close();
+				}
+			},
+			CLI_TIMEOUT_MS,
+		);
 	});
 
 	async function writtenPreferences(): Promise<unknown> {

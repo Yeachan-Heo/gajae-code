@@ -8,15 +8,31 @@ import {
 	toReasoningEffort,
 } from "../src/thinking";
 
-function bundled(provider: "anthropic", id: string) {
+function bundled(provider: "anthropic" | "minimax", id: string) {
 	const model = getBundledModel(provider, id as never);
 	if (!model) throw new Error(`Expected bundled ${provider}/${id}`);
 	return model;
 }
 
-describe("Off on always-on Fable 5.2", () => {
+describe("Off on always-on models", () => {
 	const fable52 = bundled("anthropic", "claude-fable-5-2");
 	const fable51 = bundled("anthropic", "claude-fable-5-1");
+
+	it("hides Off for MiniMax-M4 and maps saved or explicit Off to Low", () => {
+		const model = bundled("minimax", "MiniMax-M4[1m]");
+		expect(modelSupportsThinkingOff(model)).toBe(false);
+		const resolved = resolveThinkingLevelForModel(model, ThinkingLevel.Off);
+		expect(toReasoningEffort(resolved)).toBe(Effort.Low);
+		expect(clampExplicitThinkingLevelForModel(model, ThinkingLevel.Off)).toBe(Effort.Low);
+	});
+
+	it("does not apply the MiniMax always-on rule to a custom model with the same ID", () => {
+		const minimax = bundled("minimax", "MiniMax-M4[1m]");
+		const custom = { ...minimax, provider: "anthropic" as const, baseUrl: "https://gateway.invalid/anthropic" };
+
+		expect(modelSupportsThinkingOff(custom)).toBe(true);
+		expect(resolveThinkingLevelForModel(custom, ThinkingLevel.Off)).toBe(ThinkingLevel.Off);
+	});
 
 	it("does not offer Off for Fable 5.2 but keeps it for models that honor it", () => {
 		expect(modelSupportsThinkingOff(fable52)).toBe(false);

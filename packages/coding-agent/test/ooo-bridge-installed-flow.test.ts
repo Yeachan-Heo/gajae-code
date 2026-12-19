@@ -63,7 +63,7 @@ describe("installed ooo bridge flow", () => {
 			{} as never,
 		);
 		const visibleMessages: AgentMessage[] = [];
-		const editor = {} as InteractiveModeContext["editor"];
+		const editor = { getText: () => "" } as InteractiveModeContext["editor"];
 		const ctx = {
 			session: {
 				extensionRunner: runner,
@@ -136,7 +136,7 @@ describe("installed ooo bridge flow", () => {
 			{} as never,
 			{} as never,
 		);
-		const editor = {} as InteractiveModeContext["editor"];
+		const editor = { getText: () => "" } as InteractiveModeContext["editor"];
 		const onInputCallback = vi.fn();
 		const ctx = {
 			session: { extensionRunner: runner, isStreaming: false, isCompacting: false, queuedMessageCount: 0 },
@@ -236,7 +236,11 @@ describe("installed ooo bridge flow", () => {
 			extensionRunner: runner,
 		});
 		try {
-			const editor = { setText: vi.fn(), addToHistory: vi.fn() } as unknown as InteractiveModeContext["editor"];
+			const editor = {
+				getText: () => "",
+				setText: vi.fn(),
+				addToHistory: vi.fn(),
+			} as unknown as InteractiveModeContext["editor"];
 			const onInputCallback = vi.fn();
 			const ctx = {
 				session,
@@ -389,6 +393,7 @@ describe("installed ooo bridge flow", () => {
 			},
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
+			updatePendingMessagesDisplay: vi.fn(),
 			ui: { requestRender: vi.fn() },
 		} as unknown as InteractiveModeContext;
 		const controller = new InputController(ctx);

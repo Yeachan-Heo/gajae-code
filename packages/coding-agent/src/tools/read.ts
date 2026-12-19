@@ -71,6 +71,7 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	resolveReadPath,
+	specialFileKind,
 	splitInternalUrlSel,
 	splitPathAndSel,
 } from "./path-utils";
@@ -1485,7 +1486,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			} catch (error) {
 				if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 
-				const suffixMatch = await findUniqueSuffixMatch(candidate.archivePath, this.session.cwd, signal);
+				const suffixMatch = await this.#findUniqueSuffixMatch(candidate.archivePath, signal);
 				if (!suffixMatch) continue;
 
 				try {
@@ -1519,6 +1520,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			try {
 				const stat = await Bun.file(absolutePath).stat();
 				if (stat.isDirectory()) continue;
+				const kind = specialFileKind(stat);
+				if (kind) {
+					throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+				}
 				if (!(await isSqliteFile(absolutePath))) continue;
 
 				return {
@@ -1528,14 +1533,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					suffixResolution,
 				};
 			} catch (error) {
+				if (error instanceof ToolError) throw error;
 				if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 
-				const suffixMatch = await findUniqueSuffixMatch(candidate.sqlitePath, this.session.cwd, signal);
+				const suffixMatch = await this.#findUniqueSuffixMatch(candidate.sqlitePath, signal);
 				if (!suffixMatch) continue;
 
 				try {
 					const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
 					if (retryStat.isDirectory()) continue;
+					const kind = specialFileKind(retryStat);
+					if (kind) {
+						throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+					}
 					if (!(await isSqliteFile(suffixMatch.absolutePath))) continue;
 
 					absolutePath = suffixMatch.absolutePath;
@@ -2183,8 +2193,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const sqliteRoute: ReadRoute = selector.kind === "list" ? "sqlite-list" : "sqlite-rows";
 		const direction = resolveEffectiveDirection(truncationParam, sqliteRoute, this.session.settings);
 		// SQLite row/schema/query/raw selectors are row-selection routes: queryRows and
-		// executeReadQuery apply their SQL row limits, while renderRow/renderTable only
-		// cap individual cell width. No rendered-output truncator runs on these paths.
+		// executeReadQuery apply their SQL row limits, while renderTable caps cell width and
+		// single-row records (renderRow, or a one-row table whose cells did not fit) cap
+		// their own bytes. No rendered-output truncator runs on these paths.
 		// Keep explicit direction as a deliberate no-op there; sqlite-list below
 		// truncates only its rendered table listing.
 
@@ -2654,6 +2665,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const archivePath = await this.#resolveArchiveReadPath(readPath, signal);
 		if (archivePath) {
+			const kind = specialFileKind(await Bun.file(archivePath.absolutePath).stat());
+			if (kind) {
+				throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+			}
 			const archiveSubPath = splitPathAndSel(archivePath.archiveSubPath);
 			const archiveParsed = parseSel(archiveSubPath.sel);
 			return this.#readArchive(
@@ -2695,7 +2710,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (bridged) return bridged;
 				// Attempt unique suffix resolution before falling back to fuzzy suggestions
 				if (!isRemoteMountPath(absolutePath)) {
-					const suffixMatch = await findUniqueSuffixMatch(localReadPath, this.session.cwd, signal);
+					const suffixMatch = await this.#findUniqueSuffixMatch(localReadPath, signal);
 					if (suffixMatch) {
 						try {
 							const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
@@ -2734,6 +2749,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				dirResult.details.suffixResolution = suffixResolution;
 			}
 			return dirResult;
+		}
+
+		// Refuse special files (FIFOs, devices, sockets) before any path-backed reader: their reads
+		// can block indefinitely or never end.
+		const kind = specialFileKind(await Bun.file(absolutePath).stat());
+		if (kind) {
+			throw new ToolError(`Cannot open '${localReadPath}': it is a ${kind}, not a regular file or directory.`);
 		}
 
 		if (parsed.kind === "conflicts") {
@@ -3434,6 +3456,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			truncationDirection: direction,
 			bodyFooterPath: parsedSel.kind === "none" && !raw ? url : undefined,
 		});
+	}
+
+	/**
+	 * The suffix-match fallback for a missing path. It walks the whole workspace
+	 * applying its ignore files, so a session that reads no ignore file
+	 * (`skipIgnoreFiles`) gets no fallback: a missing path is reported missing.
+	 */
+	#findUniqueSuffixMatch(
+		rawPath: string,
+		signal?: AbortSignal,
+	): Promise<{ absolutePath: string; displayPath: string } | null> {
+		if (this.session.skipIgnoreFiles === true) return Promise.resolve(null);
+		return findUniqueSuffixMatch(rawPath, this.session.cwd, signal);
 	}
 
 	/** Read directory contents as a formatted listing */

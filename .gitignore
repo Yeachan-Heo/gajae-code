@@ -45,30 +45,8 @@ coverage/
 packages/ai/test/.temp-images/
 
 # Project specific
-!.gjc/
-!.gjc/agents/
-!.gjc/agents/**
-!.gjc/skills/
-!.gjc/skills/**
-.gjc/plugins/
-.gjc/context/
-.gjc/interviews/
-.gjc/plans/
-.gjc/ralplan/
-.gjc/specs/
-.gjc/ultragoal/
-.gjc/verification/
-.gjc/logs/
-.gjc/rlm/
-**/.gjc/state/
-.gjc/_session-*/
-.gjc/backlog-*/
-.gjc/rss-checkpoints/
-.gjc/profiles/
-.gjc/metrics.json
-**/.gjc/settings.json.fallback-invalid
-**/.gjc/settings.json.config-root.fallback-invalid
-**/.gjc/settings.json.strict-invalid
+# Local GJC runtime state and project overrides, including nested workspaces.
+.gjc/
 .pi_config/
 .opencode/
 .worktrees/

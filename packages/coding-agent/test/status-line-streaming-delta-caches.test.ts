@@ -339,6 +339,7 @@ describe("StatusLine and Editor streaming delta cache preservation", () => {
 			model: { id: "claude-sonnet-4-5", name: "claude-sonnet-4-5", provider: "anthropic", contextWindow: 200_000 },
 			isStreaming: true,
 			isFastModeActive: () => false,
+			isUltrafastActive: () => false,
 			modelRegistry: { isUsingOAuth: () => false },
 			settings: { get: () => false },
 			sessionManager: {

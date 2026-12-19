@@ -420,6 +420,7 @@ export class PlanModeController {
 	}
 	#localProtocolOptions() {
 		return {
+			getAgentDir: () => this.ctx.session.getSessionAgentDir(),
 			getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
 			isManagedDestination: () => this.ctx.sessionManager.isManagedDestination(),
 			getSessionId: () => this.ctx.sessionManager.getSessionId(),
@@ -513,7 +514,10 @@ export class PlanModeController {
 			if (result !== null) {
 				// Lexical checks do not see a symlink. Bind the save to the same root
 				// the read used so a link inside it cannot publish outside.
-				await writeFileAtomically(publishPath, result, { trustBoundary });
+				await writeFileAtomically(publishPath, result, {
+					trustBoundary,
+					localProtocolOptions: this.#localProtocolOptions(),
+				});
 				this.ctx.showStatus("Plan updated in external editor.");
 			}
 			return result;
@@ -553,11 +557,7 @@ export class PlanModeController {
 				sessionSwitchCompleted = await this.ctx.handleClearCommand();
 				if (sessionSwitchCompleted)
 					await Bun.write(
-						resolveLocalUrlToPath(options.finalPlanFilePath, {
-							getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
-							isManagedDestination: () => this.ctx.sessionManager.isManagedDestination(),
-							getSessionId: () => this.ctx.sessionManager.getSessionId(),
-						}),
+						resolveLocalUrlToPath(options.finalPlanFilePath, this.#localProtocolOptions()),
 						planContent,
 					);
 			} else if (options.compactBeforeExecute) {

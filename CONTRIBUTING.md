@@ -11,18 +11,35 @@ Do not target `main` unless a maintainer explicitly asks you to. `main` is reser
 
 ## Local setup
 
-This repository uses Bun workspaces.
+This repository uses Bun workspaces and Rust natives. Follow [AGENTS.md](./AGENTS.md) for the workspace map, dependency direction, and coding conventions.
 
 ```sh
-bun install
+bun run install:dev          # primary checkout only
 bun run dev:doctor
 ```
+
+For a Git worktree, use `bun run setup:worktree` and `bun run dev:doctor -- --worktree` instead. Do not run `install:dev` there: it repoints the global `gjc` and overwrites user-level defaults.
 
 To run Gajae-Code from the checkout:
 
 ```sh
 bun run dev
 ```
+
+Keep runtime state and plans under `.gjc/`, untracked test evidence under `artifacts/`, and tracked deterministic fixtures under `packages/*/test/fixtures/`. Change generators rather than generated files. Use the repository's Bun APIs, shared logger and rendering helpers, and compile-safe worker pattern from AGENTS.md; do not introduce parallel conventions.
+
+## Preparing a contribution draft
+
+Use `/contribute-pr [focus instructions]` in GJC to prepare a draft, not to submit a contribution. It writes local redacted context artifacts, a manifest, and a worker prompt under `.gjc/contribution-prep/`; it does not automatically launch a worker. Review the artifacts for sensitive information, then run the worker prompt in a fresh session in a separate terminal. Read the manifest and its relative artifact pointers rather than assuming the transcript is embedded in the prompt.
+
+The output should cover a title, problem, reproduction/context, proposed fix or plan, affected files, tests, and remaining risks. This is draft-only preparation: no automatic issue creation, PR opening, pushes, or other remote writes. Those actions require explicit confirmation in the fresh session. Redaction and bounded captures can omit relevant evidence; they are not proof that the dump is complete or safe to publish.
+
+## Implementation review
+
+- Trace the changed contract through every caller and public surface, including CLI, TUI, SDK, persisted data, configuration, bundled defaults, and upgrade behavior where applicable. Keep caller behavior consistent; update source defaults and their consumers, not local `.gjc` copies.
+- Keep documentation, help, examples, and runtime guidance true to the implemented behavior. Distinguish shipped behavior from proposals and record intentionally unchanged surfaces with a reason.
+- Check that failures propagate with actionable errors rather than false success. Exercise cancellation, timeouts, concurrent operations, stale ownership, and cleanup after partial failure where relevant; verify that resources and state are not leaked or removed while another caller still owns them.
+- For changes that process growing inputs or history, compare work and retained memory against the base branch as input size or repetition increases. Look for repeated scans or copies of earlier data.
 
 ## Focused tests
 
@@ -35,6 +52,16 @@ bun run check
 ```
 
 Use focused tests first for code changes, then broader checks when the change affects shared behavior or release-critical paths.
+
+For regressions, add an isolated behavior test and demonstrate red before the fix and green after it. Assert observable output, state transitions, error mapping, and boundary cases, not implementation trivia or broad `not.toThrow()` claims. Avoid `mock.module()` and long-lived global mutations; restore spies, environment changes, and temporary resources. Follow AGENTS.md for Bun home-directory semantics and repository check commands; do not invoke root `tsc` directly.
+
+## Independent AI QA
+
+Use a fresh-context AI reviewer, independent of the implementer, to compare the **original request and acceptance criteria against the complete diff** and relevant source/tests. Do not supply the implementer's narrative, conclusions, or self-review as the review's basis. Include all changed files and untracked additions; a bounded `/contribute-pr` dump alone is not a complete diff.
+
+Ask the reviewer to identify missing requirements, regressions, caller/default/upgrade mismatches, misleading docs, failure propagation, races, and cleanup gaps. Report findings with file/line references and concrete evidence, separating observed failures from hypotheses. Record commands and results, untested paths, unavailable evidence, and remaining risks; never turn an unrun check into a pass. After fixes, rerun affected tests and repeat fresh-context QA against the updated complete diff and original request.
+
+AI QA is advisory only: it does not approve or merge a PR, replace required checks, or satisfy the exact-head maintainer approval below.
 
 ## Changelog fragments
 
@@ -93,6 +120,8 @@ Metadata-only PR edits must not manufacture successful required checks by skippi
 
 ## Re-requesting reviews
 
-If you want reviewers to re-examine your PR after addressing feedback, comment with `/re-review`. Put `/re-review` alone on the first line of the comment; notes for the reviewers may follow on later lines. A comment where `/re-review` is not the whole first line does not trigger the workflow. The workflow will request reviews from all human reviewers whose latest review is `CHANGES_REQUESTED` or `COMMENTED` but are not currently requested. Authorized users are the PR author or anyone with `admin`, `maintain`, or `write` permission to the repository.
+To request another review after addressing feedback, put `/re-review` alone on the first line of a comment. Notes for reviewers may follow on later lines. Only the PR author or someone with `admin`, `maintain`, or `write` permission can trigger the workflow.
+
+The workflow considers each human reviewer's latest review. It re-requests `CHANGES_REQUESTED` and `COMMENTED` reviews, plus `DISMISSED` approvals only when the matching timeline event identifies the push that dismissed the approval. It skips manual or unverified dismissals, the PR author, reviewers without repository read access, and anyone already requested.
 
 **Note:** `issue_comment` workflows only activate once the triggering file (`.github/workflows/re-review.yml`) is present on the repository's default branch, `main`. Merging this PR to `dev` alone does not activate `/re-review`; the workflow will not trigger on comments until the file reaches `main`.

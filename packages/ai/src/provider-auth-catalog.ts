@@ -74,7 +74,7 @@ export interface ProviderAuthDescriptor {
 	category: ProviderCategory;
 	methods: ProviderAuthMethods;
 	docsUrl?: string;
-	/** Not offered by the desktop app (headless-only flows). */
+	/** Not offered by the desktop app: a headless-only flow, or a sign-in the app has no client for. */
 	desktopHidden?: true;
 }
 
@@ -200,13 +200,21 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 		category: "subscription",
 		key: "none",
 		external:
-			"Install Google Antigravity CLI (`agy`) and sign in via `agy` or `agy acp --login`, then restart the app.",
+			"Install Google Antigravity CLI (`agy`) and sign in via `agy login` (use `agy login --no-browser` over SSH / headless) or `agy acp --login`, then restart the app.",
 		docsUrl: "https://antigravity.google",
 	},
 	// API keys
 	openai: { name: "OpenAI API", category: "api-key", docsUrl: "https://platform.openai.com/api-keys" },
 	google: { name: "Google Gemini API", category: "api-key", docsUrl: "https://aistudio.google.com/apikey" },
-	"google-ai-ultra": { name: "Google AI Ultra", category: "subscription", signIn: browser, key: "none" },
+	// Google approves one OAuth client per app, and the desktop app has none of its own: its sign-in
+	// could only fail there. Drop the flag once the app carries an approved client.
+	"google-ai-ultra": {
+		name: "Google AI Ultra",
+		category: "subscription",
+		signIn: browser,
+		key: "none",
+		desktopHidden: true,
+	},
 	groq: { name: "Groq", category: "api-key", docsUrl: "https://console.groq.com/keys" },
 	mistral: { name: "Mistral", category: "api-key", docsUrl: "https://console.mistral.ai/api-keys" },
 	minimax: { name: "MiniMax API", category: "api-key" },

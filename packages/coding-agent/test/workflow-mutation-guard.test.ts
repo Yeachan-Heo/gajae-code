@@ -5,11 +5,13 @@ import * as path from "node:path";
 import type { AgentTool } from "@gajae-code/agent-core";
 import * as autoresearchGit from "@gajae-code/coding-agent/autoresearch/git";
 import {
+	activeEntryPath,
 	activeSnapshotPath,
 	modeStatePath,
 	sessionStateDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
+import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import {
 	assertWorkflowMutationAllowed,
 	assertWorkflowMutationRawPathsAllowed,
@@ -1542,6 +1544,58 @@ describe("workflow mutation guard", () => {
 		expect(Buffer.compare(modeBefore, modeAfter)).toBe(0);
 	});
 
+	it.each([
+		"deep-interview",
+		"ralplan",
+		"ultragoal",
+	] as const)("keeps the %s gate across interrupted entry publication", async skill => {
+		const cwd = await fs.realpath(await makeTempRoot());
+		const sessionId = "interrupted-planning";
+		const seed = await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill });
+		expect(seed.seeded).toBe(true);
+		const entryFile = activeEntryPath(cwd, sessionId, skill);
+		const entry = JSON.parse(await fs.readFile(entryFile, "utf8"));
+		const edit = { cwd, sessionId, tool: tool("write"), args: { path: "src/product.ts", content: "test" } };
+		for (const predecessor of [false, true]) {
+			if (predecessor) await fs.writeFile(entryFile, JSON.stringify({ ...entry, active: false }));
+			else await fs.unlink(entryFile);
+			const guardContext = await readWorkflowGuardContext(cwd, { sessionId });
+			expect((await getWorkflowMutationDecision({ ...edit, guardContext })).blocked).toBe(true);
+			await expect(
+				assertWorkflowMutationRawPathsAllowed({ cwd, sessionId, rawPaths: [edit.args.path], guardContext }),
+			).rejects.toBeInstanceOf(ToolError);
+		}
+		const clear = await runNativeStateCommand(["clear", "--mode", skill, "--session-id", sessionId, "--force"], cwd);
+		expect(clear.status, clear.stderr).toBe(0);
+		expect((await getWorkflowMutationDecision(edit)).blocked).toBe(false);
+	});
+
+	it.each([
+		["deep-interview", "ralplan"],
+		["ralplan", "ultragoal"],
+	] as const)("does not revive %s after the promoted %s finishes", async (upstream, successor) => {
+		const cwd = await fs.realpath(await makeTempRoot());
+		const sessionId = "finished-pipeline";
+		const input = { cwd, sessionId, tool: tool("write"), args: { path: "src/product.ts", content: "test" } };
+		for (const skill of [upstream, successor]) {
+			const activation = await ensureWorkflowSkillActivationSeed({ cwd, sessionId, skill });
+			expect(activation.seeded).toBe(true);
+			expect((await getWorkflowMutationDecision(input)).blocked).toBe(true);
+		}
+		const clear = await runNativeStateCommand(["clear", "--mode", successor, "--session-id", sessionId], cwd);
+		expect(clear.status, clear.stderr).toBe(0);
+		expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, upstream), "utf8")).active).toBe(true);
+		expect((await getWorkflowMutationDecision(input)).blocked).toBe(false);
+		// Reverse the order: an older completed successor cannot release a new activation.
+		const other = "later-planning";
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId: other, skill: successor });
+		const prior = await runNativeStateCommand(["clear", "--mode", successor, "--session-id", other], cwd);
+		expect(prior.status, prior.stderr).toBe(0);
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId: other, skill: upstream });
+		await fs.unlink(activeEntryPath(cwd, other, upstream));
+		expect((await getWorkflowMutationDecision({ ...input, sessionId: other })).blocked).toBe(true);
+	});
+
 	it("keeps the planning block when mode-state is forged out of band", async () => {
 		for (const [skill, phase] of [
 			["ralplan", "planner"],
@@ -1603,20 +1657,26 @@ describe("workflow mutation guard", () => {
 			);
 			await expect(assertWorkflowMutationAllowed(edit)).rejects.toBeInstanceOf(ToolError);
 
-			const restored = await runNativeStateCommand(
-				[
-					"write",
-					"--mode",
-					skill,
-					"--input",
-					JSON.stringify({ current_phase: phase }),
-					"--session-id",
-					sessionId,
-					"--force",
-					"--json",
-				],
-				cwd,
-			);
+			const restore = [
+				"write",
+				"--mode",
+				skill,
+				"--input",
+				JSON.stringify({ current_phase: phase }),
+				"--session-id",
+				sessionId,
+				"--force",
+				"--json",
+			];
+			// A deep-interview state that names another session is refused by `state write`, even with
+			// --force, so its own identity goes back out of band before the phase is restored.
+			if (skill === "deep-interview") {
+				const refused = await runNativeStateCommand(restore, cwd);
+				expect(refused.status, skill).toBe(2);
+				expect(refused.stderr, skill).toContain("state identity mismatch");
+				await fs.writeFile(statePath, `${JSON.stringify(stamped, null, 2)}\n`);
+			}
+			const restored = await runNativeStateCommand(restore, cwd);
 			expect(restored.status, skill).toBe(0);
 			await expect(assertWorkflowMutationAllowed(edit)).rejects.toBeInstanceOf(ToolError);
 

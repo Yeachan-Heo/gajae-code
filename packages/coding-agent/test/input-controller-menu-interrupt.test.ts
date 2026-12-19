@@ -59,6 +59,7 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 		isEvalRunning: false,
 		drainableQueuedMessageCount: 0,
 		hasQueuedSteering: false,
+		clearQueue: vi.fn(() => ({ steering: [], followUp: [] })),
 		abortCompaction,
 		abortHandoff,
 		retryNow,
@@ -77,6 +78,9 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 		sessionManager: { getSessionId: () => "test-session-id" },
 		settings: Settings.isolated(),
 		pendingImages: [],
+		locallySubmittedUserSignatures: new Set<string>(),
+		compactionQueuedMessages: [],
+		updatePendingMessagesDisplay: vi.fn(),
 		isInitialized: true,
 		chatContainer: new Container(),
 		statusContainer: new Container(),
@@ -129,6 +133,24 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 			ui.stop();
 		},
 	};
+}
+
+function expectNoInterrupt(h: ReturnType<typeof createHarness>) {
+	expect(h.session.clearQueue).not.toHaveBeenCalled();
+	expect(h.spies.abort).not.toHaveBeenCalled();
+	expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+}
+
+function expectUserInterrupt(h: ReturnType<typeof createHarness>) {
+	expect(h.spies.abort).toHaveBeenCalledTimes(1);
+	expect(h.spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+	expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+	expect(h.spies.abortHandoff).not.toHaveBeenCalled();
+}
+
+function expectCompactionInterrupt(h: ReturnType<typeof createHarness>) {
+	expectUserInterrupt(h);
+	expect(h.session.clearQueue).toHaveBeenCalledTimes(1);
 }
 
 function mountMenu(
@@ -243,8 +265,8 @@ describe("autocomplete owns Escape before background work", () => {
 					}
 					expect(h.editor.isShowingAutocomplete()).toBe(true);
 					h.terminal.sendInput(data);
-					expect(h.spies.abortCompaction).toHaveBeenCalledTimes(compacting ? 1 : 0);
-					expect(h.spies.abort).toHaveBeenCalledTimes(compacting ? 0 : 1);
+					if (compacting) expectCompactionInterrupt(h);
+					else expectUserInterrupt(h);
 				} finally {
 					h.close();
 				}
@@ -278,11 +300,10 @@ describe("autocomplete owns Escape before background work", () => {
 					h.terminal.sendInput("\x1b");
 					expect(h.editor.isShowingAutocomplete()).toBe(false);
 					expect(h.editor.getText()).toBe(draft);
-					expect(h.spies.abort).not.toHaveBeenCalled();
-					expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+					expectNoInterrupt(h);
 					h.terminal.sendInput("\x1b");
-					if (compacting) expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
-					else expect(h.spies.abort).toHaveBeenCalledTimes(1);
+					if (compacting) expectCompactionInterrupt(h);
+					else expectUserInterrupt(h);
 				} finally {
 					h.close();
 				}
@@ -306,7 +327,7 @@ describe("focused menus own interrupt before background work", () => {
 					const m = mountMenu(h, overlay);
 					h.terminal.sendInput("\x1b");
 					expect(m.cancel).toHaveBeenCalledTimes(1);
-					expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+					expectNoInterrupt(h);
 					expect(h.spies.abortHandoff).not.toHaveBeenCalled();
 					expect(h.spies.retryNow).not.toHaveBeenCalled();
 					h.terminal.sendInput("\x1b");
@@ -315,7 +336,7 @@ describe("focused menus own interrupt before background work", () => {
 						expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
 						h.terminal.sendInput("\x1b");
 						expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
-					} else expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+					} else expectCompactionInterrupt(h);
 				} finally {
 					h.close();
 				}
@@ -334,9 +355,9 @@ describe("focused menus own interrupt before background work", () => {
 					const active = m ?? mountMenu(h);
 					h.terminal.sendInput("\x1b");
 					expect(active.cancel).toHaveBeenCalledTimes(1);
-					expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+					expectNoInterrupt(h);
 					h.terminal.sendInput("\x1b");
-					expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+					expectCompactionInterrupt(h);
 				} finally {
 					h.close();
 				}
@@ -353,9 +374,9 @@ describe("focused menus own interrupt before background work", () => {
 			const m = mountMenu(h);
 			h.terminal.sendInput("\x1b");
 			expect(m.cancel).toHaveBeenCalledTimes(1);
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 			h.terminal.sendInput("\x1b");
-			expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expectCompactionInterrupt(h);
 		} finally {
 			h.close();
 		}
@@ -400,9 +421,9 @@ describe("focused menus own interrupt before background work", () => {
 			expect(lower.cancel).not.toHaveBeenCalled();
 			h.terminal.sendInput("\x1b");
 			expect(lower.cancel).toHaveBeenCalledTimes(1);
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 			h.terminal.sendInput("\x1b");
-			expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expectCompactionInterrupt(h);
 		} finally {
 			h.close();
 		}
@@ -418,7 +439,7 @@ describe("focused menus own interrupt before background work", () => {
 			h.terminal.sendInput("\x1b");
 			expect(m.cancel).toHaveBeenCalledTimes(1);
 			expect(h.spies.handleBtwEscape).not.toHaveBeenCalled();
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 			h.terminal.sendInput("\x1b");
 			expect(h.spies.handleBtwEscape).toHaveBeenCalledTimes(1);
 		} finally {
@@ -433,12 +454,13 @@ describe("focused menus own interrupt before background work", () => {
 			const remapped = mountMenu(h, false, "ctrl+x");
 			h.terminal.sendInput("\x18");
 			expect(remapped.cancel).toHaveBeenCalledTimes(1);
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 			const raw = mountMenu(h);
 			h.terminal.sendInput("\x1b");
 			expect(raw.cancel).toHaveBeenCalledTimes(1);
+			expectNoInterrupt(h);
 			h.terminal.sendInput("\x18");
-			expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expectCompactionInterrupt(h);
 		} finally {
 			h.close();
 		}
@@ -463,7 +485,7 @@ describe("focused menus own interrupt before background work", () => {
 					const m = mountMenu(h, true, binding.key);
 					h.terminal.sendInput(binding.data);
 					expect(m.cancel).not.toHaveBeenCalled();
-					if (state === "compaction") expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+					if (state === "compaction") expectCompactionInterrupt(h);
 					else if (state === "handoff") expect(h.spies.abortHandoff).toHaveBeenCalledTimes(1);
 					else {
 						expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
@@ -486,7 +508,7 @@ describe("focused menus own interrupt before background work", () => {
 			expect(h.ui.getFocusedComponent()).toBe(h.editor);
 			h.terminal.sendInput("\x1b");
 			expect(local).not.toHaveBeenCalled();
-			expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expectCompactionInterrupt(h);
 		} finally {
 			h.close();
 		}
@@ -516,7 +538,7 @@ describe("focused menus own interrupt before background work", () => {
 			h.session.isCompacting = true;
 			const m = mountMenu(h);
 			h.terminal.sendInput("\x03");
-			expect(h.spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expectCompactionInterrupt(h);
 			expect(m.cancel).not.toHaveBeenCalled();
 		} finally {
 			h.close();
@@ -544,7 +566,8 @@ describe("focused menus own interrupt before background work", () => {
 			h.session.isCompacting = true;
 			h.terminal.sendInput("\x1b");
 			expect(local).toHaveBeenCalledTimes(1);
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectUserInterrupt(h);
+			expect(h.session.clearQueue).not.toHaveBeenCalled();
 		} finally {
 			h.close();
 		}
@@ -628,7 +651,7 @@ describe("focused menus own interrupt before background work", () => {
 			});
 			h.terminal.sendInput("\x1b");
 			expect(paletteCancelled).toHaveBeenCalledTimes(1);
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 		} finally {
 			h.close();
 		}
@@ -659,7 +682,7 @@ describe("focused menus own interrupt before background work", () => {
 			h.terminal.sendInput("\x1b");
 			expect(preview).toBe("original");
 			expect(h.ui.getFocusedComponent()).toBe(h.editor);
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 		} finally {
 			h.close();
 		}
@@ -682,7 +705,7 @@ describe("focused menus own interrupt before background work", () => {
 			});
 			h.terminal.sendInput("\x1b");
 			expect(m.cancel).toHaveBeenCalledTimes(1);
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 		} finally {
 			h.close();
 		}
@@ -716,7 +739,7 @@ describe("focused menus own interrupt before background work", () => {
 			h.terminal.sendInput("\x1b");
 			expect(m.cancel).toHaveBeenCalledTimes(1);
 			expect(h.editor.getText()).toBe("preserved draft");
-			expect(h.spies.abortCompaction).not.toHaveBeenCalled();
+			expectNoInterrupt(h);
 		} finally {
 			h.close();
 		}

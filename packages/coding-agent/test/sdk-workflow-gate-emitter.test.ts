@@ -6,6 +6,7 @@ import type { AgentToolContext } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { registerAskAnswerSource } from "@gajae-code/coding-agent/tools/ask-answer-registry";
 import { Settings } from "../src/config/settings";
 import {
 	enrichDeepInterviewRoundScoring,
@@ -341,13 +342,19 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 				abort: () => {},
 			} as unknown as AgentToolContext;
 
-			const result = await askTool!.execute(
-				"call-headless",
-				{ questions: [{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] }] },
-				undefined,
-				undefined,
-				ctx,
-			);
+			const ask = (id: string) =>
+				askTool!.execute(
+					id,
+					{
+						questions: [
+							{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] },
+						],
+					},
+					undefined,
+					undefined,
+					ctx,
+				);
+			const result = await ask("call-headless");
 
 			expect(received).toHaveLength(1);
 			expect(received[0].options).toEqual([
@@ -355,6 +362,38 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 				{ value: { selected: ["OAuth2"] }, label: "OAuth2", description: undefined },
 			]);
 			expect(JSON.stringify(result.details)).toContain("JWT");
+			// A plain interactive source has no gate bridge; its own answer path stays authoritative.
+			const interactive = { awaitAnswer: vi.fn(async () => "OAuth2") };
+			let off = registerAskAnswerSource(session.sessionId, interactive, "interactive");
+			try {
+				expect(JSON.stringify((await ask("call-interactive")).details)).toContain("OAuth2");
+				expect(interactive.awaitAnswer).toHaveBeenCalledTimes(1);
+				expect(received).toHaveLength(1);
+			} finally {
+				off();
+			}
+			// Notification bindings present the gate themselves; don't ask chat twice (#7524).
+			const bridgingInteractive = {
+				bridgesWorkflowGates: () => true,
+				awaitAnswer: vi.fn(async () => "OAuth2"),
+			};
+			off = registerAskAnswerSource(session.sessionId, bridgingInteractive, "interactive");
+			try {
+				expect(JSON.stringify((await ask("call-notify")).details)).toContain("JWT");
+				expect(received).toHaveLength(2);
+				expect(bridgingInteractive.awaitAnswer).not.toHaveBeenCalled();
+				const protocol = { awaitAnswer: vi.fn(async () => "OAuth2") };
+				const disconnect = registerAskAnswerSource(session.sessionId, protocol, "protocol");
+				try {
+					expect(JSON.stringify((await ask("call-protocol")).details)).toContain("OAuth2");
+					expect(protocol.awaitAnswer).toHaveBeenCalledTimes(1);
+					expect(received).toHaveLength(2);
+				} finally {
+					disconnect();
+				}
+			} finally {
+				off();
+			}
 		} finally {
 			await session.dispose();
 		}

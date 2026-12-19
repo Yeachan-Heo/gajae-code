@@ -22,6 +22,8 @@ export type PublicFailureKind =
 	| "uncertain_after_send"
 	| "busy"
 	| "not_found"
+	| "unknown_selector"
+	| "unknown_profile"
 	| "daemon_unhealthy"
 	| "daemon_stale"
 	| "daemon_mixed"
@@ -208,6 +210,10 @@ const messages: Record<PublicFailureKind, string> = {
 	uncertain_after_send: "The request was sent but its outcome is uncertain. Reconcile before any replay.",
 	busy: "The session has pending work and refused the request.",
 	not_found: "The target was not found.",
+	unknown_selector:
+		"The model selector was not found in the available catalog. Check the selector or refresh the model cache through normal startup.",
+	unknown_profile:
+		"The model profile was not found. Check the profile name in models.yml or the accepted preset registry.",
 	daemon_unhealthy: "The selected daemon is unhealthy.",
 	daemon_stale: "The selected daemon has stale runtime state.",
 	daemon_mixed: "Some daemon targets failed. Do not repeat mutations that already succeeded.",
@@ -335,7 +341,7 @@ export function classifyPublicCommandFailure(
 	} else if (kind === "busy") {
 		category = "unavailable";
 		if (outcomeCertainty === "not-applied") retryability = "yes";
-	} else if (kind === "not_found") {
+	} else if (kind === "not_found" || kind === "unknown_selector" || kind === "unknown_profile") {
 		retryability = "no";
 	} else if (
 		[
