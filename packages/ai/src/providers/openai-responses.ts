@@ -368,6 +368,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 						dispatchedAuthorization = authorization;
 						observedDispatch = true;
 					},
+					persistentReasoning,
 				);
 			expectedCredentialAuthorization = expectedAuthorization;
 			const premiumRequestsTotal = copilotPremiumRequests;
@@ -578,6 +579,7 @@ function createClient(
 	effectiveIdleTimeoutOverride?: number,
 	endpointConfiguration?: EndpointConfiguration,
 	onAuthorization?: (authorization: string | undefined) => void,
+	persistentReasoning = false,
 ): {
 	client: OpenAI;
 	copilotPremiumRequests: number | undefined;
@@ -663,6 +665,7 @@ function createClient(
 		model.id,
 		model.streamIdleTimeoutMs,
 		effectiveIdleTimeoutOverride,
+		persistentReasoning,
 	);
 	return {
 		client: new OpenAI({

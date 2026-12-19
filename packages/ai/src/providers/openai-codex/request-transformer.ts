@@ -1,4 +1,4 @@
-import { Effort, requireSupportedEffort } from "../../model-thinking";
+import { Effort, modelSupportsPersistentReasoning, requireSupportedEffort } from "../../model-thinking";
 import type { Api, Model } from "../../types";
 import { sanitizeJsonStrings } from "../../utils";
 import { formatOrphanToolResultNote } from "../openai-responses-shared";
@@ -63,6 +63,9 @@ function getReasoningConfig(model: Model<Api>, options: CodexRequestOptions): Re
 	const summary = options.reasoningSummary !== null ? (options.reasoningSummary ?? "detailed") : undefined;
 	if (options.reasoningEffort === "persistent") {
 		requireSupportedEffort(model, Effort.Persistent);
+		if (!modelSupportsPersistentReasoning(model)) {
+			throw new Error(`Persistent reasoning is not supported by ${model.provider}/${model.id}`);
+		}
 		return {
 			experimental: { persistent: { deadline: "24h" } },
 			...(summary === undefined ? {} : { summary }),

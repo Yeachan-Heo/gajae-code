@@ -81,6 +81,20 @@ describe("persistent reasoning request shaping", () => {
 		).rejects.toThrow(/Thinking effort persistent is not supported/);
 	});
 
+	it("rejects persistent reasoning when custom metadata advertises it on an unsupported model", async () => {
+		const astra = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra");
+		const custom = { ...astra, id: "gpt-6.2-astra", name: "gpt-6.2-astra" };
+		await expect(
+			transformRequestBody({ model: "gpt-6.2-astra", input: [] }, custom, { reasoningEffort: "persistent" }),
+		).rejects.toThrow(/Persistent reasoning is not supported/);
+
+		const unsupportedOpenAI = getBundledModel<"openai-responses">("openai", "gpt-6.2-astra");
+		const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+		expect(() => buildParams(unsupportedOpenAI, context, { reasoning: "persistent" }, undefined, "short")).toThrow(
+			/Persistent reasoning is not supported/,
+		);
+	});
+
 	it("omits effort and adds the hosted clock tool for OpenAI Responses requests", () => {
 		const model = getBundledModel<"openai-responses">("openai", "gpt-6.3-astra");
 		const context: Context = {

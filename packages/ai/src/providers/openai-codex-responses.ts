@@ -744,12 +744,16 @@ function getCodexWebSocketRetryDelayMs(retry: number): number {
 	return baseDelay * Math.max(1, retry);
 }
 
-function getCodexWebSocketIdleTimeoutMs(overrideMs?: number, persistentReasoning = false): number {
+function getCodexWebSocketIdleTimeoutMs(
+	model: Model<"openai-codex-responses">,
+	overrideMs?: number,
+	persistentReasoning = false,
+): number {
 	return (
 		overrideMs ??
 		parseCodexPositiveInteger(
 			$env.GJC_OPENAI_CODE_WEBSOCKET_IDLE_TIMEOUT_MS ?? $env.PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS,
-			getOpenAIStreamIdleTimeoutMs(undefined, undefined, undefined, persistentReasoning) ??
+			getOpenAIStreamIdleTimeoutMs(model.provider, model.id, model.streamIdleTimeoutMs, persistentReasoning) ??
 				CODEX_WEBSOCKET_IDLE_TIMEOUT_MS,
 		)
 	);
@@ -1019,7 +1023,10 @@ function removeTransientBlockIndices(output: AssistantMessage): void {
 	}
 }
 
-function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): CodexRequestSetup {
+function createRequestSetup(
+	model: Model<"openai-codex-responses">,
+	options: OpenAICodexResponsesOptions | undefined,
+): CodexRequestSetup {
 	const requestAbortController = new AbortController();
 	const requestSignal = options?.signal
 		? AbortSignal.any([options.signal, requestAbortController.signal])
@@ -1027,7 +1034,7 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	const persistentReasoning = options?.reasoning === "persistent";
 	const idleTimeoutMs =
 		options?.streamIdleTimeoutMs ??
-		getOpenAIStreamIdleTimeoutMs(undefined, undefined, undefined, persistentReasoning);
+		getOpenAIStreamIdleTimeoutMs(model.provider, model.id, model.streamIdleTimeoutMs, persistentReasoning);
 	const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
@@ -1220,6 +1227,7 @@ async function openInitialCodexEventStream(
 		while (true) {
 			try {
 				return await openCodexWebSocketTransport(
+					model,
 					requestContext,
 					requestSetup,
 					options,
@@ -1256,6 +1264,7 @@ async function openInitialCodexEventStream(
 	return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 }
 async function openCodexWebSocketTransport(
+	model: Model<"openai-codex-responses">,
 	requestContext: CodexRequestContext,
 	requestSetup: CodexRequestSetup,
 	options: OpenAICodexResponsesOptions | undefined,
@@ -1296,6 +1305,7 @@ async function openCodexWebSocketTransport(
 	// Get the WebSocket connection. If it reconnects (closed, idle eviction, token
 	// refresh, or routing-hint change), canAppend will be reset to false.
 	const connection = await getOrCreateCodexWebSocketConnection(
+		model,
 		websocketState,
 		toWebSocketUrl(requestContext.url),
 		websocketHeaders,
@@ -1316,7 +1326,7 @@ async function openCodexWebSocketTransport(
 		websocketRequest,
 		requestSetup.requestSignal,
 		requestSetup.firstEventTimeoutMs,
-		getCodexWebSocketIdleTimeoutMs(options?.streamIdleTimeoutMs, options?.reasoning === "persistent"),
+		getCodexWebSocketIdleTimeoutMs(model, options?.streamIdleTimeoutMs, options?.reasoning === "persistent"),
 		options?.onStreamCreated,
 	);
 	return { eventStream, requestBodyForState, transport: "websocket", sentPreviousResponseId };
@@ -1375,6 +1385,7 @@ async function reopenCodexWebSocketRuntimeStream(
 ): Promise<void> {
 	try {
 		const next = await openCodexWebSocketTransport(
+			context.model,
 			context.requestContext,
 			context.requestSetup,
 			context.options,
@@ -3164,7 +3175,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 	(async () => {
 		const startTime = Date.now();
 		const output = createAssistantOutput(model);
-		const requestSetup = createRequestSetup(streamOptions);
+		const requestSetup = createRequestSetup(model, streamOptions);
 		let processingContext: CodexStreamProcessingContext | undefined;
 		let runtime: CodexStreamRuntime | undefined;
 
@@ -3310,6 +3321,7 @@ export async function prewarmOpenAICodexResponses(
 	const connectionPromise = logger.time(
 		"prewarmCodex:establishWs",
 		getOrCreateCodexWebSocketConnection,
+		model,
 		state,
 		toWebSocketUrl(url),
 		headers,
@@ -3934,6 +3946,7 @@ class CodexWebSocketConnection {
 }
 
 async function getOrCreateCodexWebSocketConnection(
+	model: Model<"openai-codex-responses">,
 	state: CodexWebSocketSessionState,
 	url: string,
 	headers: Headers,
@@ -3960,6 +3973,7 @@ async function getOrCreateCodexWebSocketConnection(
 	resetCodexWebSocketAppendState(state);
 	logger.time("codexWs:newSocket");
 	const idleTimeoutMs = getCodexWebSocketIdleTimeoutMs(
+		model,
 		options?.streamIdleTimeoutMs,
 		options?.reasoning === "persistent",
 	);

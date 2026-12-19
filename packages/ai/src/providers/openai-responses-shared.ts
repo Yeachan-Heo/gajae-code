@@ -11,7 +11,7 @@ import type {
 	ResponseOutputMessage,
 	ResponseReasoningItem,
 } from "openai/resources/responses/responses";
-import { modelSupportsReasoningControl } from "../model-thinking";
+import { modelSupportsPersistentReasoning, modelSupportsReasoningControl } from "../model-thinking";
 import { calculateCost } from "../models";
 import {
 	type Api,
@@ -1333,6 +1333,9 @@ export function applyResponsesReasoningParams<P extends OpenAI.Responses.Respons
 	messages: ResponseInput,
 	mapEffort?: (effort: string) => string,
 ): void {
+	if (options?.reasoning === "persistent" && !modelSupportsPersistentReasoning(model)) {
+		throw new Error(`Persistent reasoning is not supported by ${model.provider}/${model.id}`);
+	}
 	if (!model.reasoning) return;
 	// Always request encrypted reasoning content so reasoning items can be replayed in
 	// multi-turn conversations when store is false (items aren't persisted server-side, so

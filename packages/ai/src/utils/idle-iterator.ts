@@ -151,7 +151,8 @@ export function getStreamFirstEventTimeoutMs(
  *   nonzero override as-is, even when shorter than the fallback.
  * - Other providers floor an explicit override at the env/default first-event
  *   window so a short post-connect first-event budget cannot kill legitimate
- *   slow setup.
+ *   slow setup, unless the caller's persistent-reasoning window preserves the
+ *   explicit pre-header timeout as-is.
  */
 export function resolveOpenAISdkRequestTimeoutMs(
 	provider: string,
@@ -159,6 +160,7 @@ export function resolveOpenAISdkRequestTimeoutMs(
 	modelId?: string,
 	configuredIdleTimeoutMs?: number,
 	effectiveIdleTimeoutOverride?: number,
+	preserveExplicitFirstEventTimeout = false,
 ): number | undefined {
 	const providerFirstEventFallbackMs = getProviderFirstEventTimeoutFallbackMs(provider);
 	const envSdkTimeoutMs = getStreamFirstEventTimeoutMs(
@@ -169,7 +171,7 @@ export function resolveOpenAISdkRequestTimeoutMs(
 	let sdkTimeoutMs: number | undefined;
 	if (streamFirstEventTimeoutOverride !== undefined) {
 		sdkTimeoutMs =
-			providerFirstEventFallbackMs !== undefined
+			providerFirstEventFallbackMs !== undefined || preserveExplicitFirstEventTimeout
 				? streamFirstEventTimeoutOverride
 				: Math.max(envSdkTimeoutMs ?? 0, streamFirstEventTimeoutOverride);
 	} else {
