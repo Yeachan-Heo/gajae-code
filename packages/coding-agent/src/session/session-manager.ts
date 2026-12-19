@@ -649,6 +649,19 @@ const RESIDENT_CACHE_WRITE_FAILURE_REASONS = new Set([
 ]);
 const RESIDENT_CACHE_UNWRITABLE_CODES = ["EACCES", "EPERM", "EROFS"] as const;
 
+function confinedForkRootError(cwd: string): string {
+	return `Cannot fork a confined session into ${cwd}: the source is not confined to that root or does not record it.`;
+}
+
+/**
+ * Why a fork of `sourceHeader` cannot land in `cwd`, or `undefined` when it can: a
+ * confined source forks only into the root its header records.
+ */
+function confinedForkRootRefusal(sourceHeader: SessionHeader | undefined, cwd: string): string | undefined {
+	if (!sourceHeader || !isConfinedScope(sourceHeader) || recordsConfinedRoot(sourceHeader, cwd)) return undefined;
+	return confinedForkRootError(cwd);
+}
+
 function hasUnwritableResidentCacheFsCause(error: unknown): boolean {
 	const seen = new Set<unknown>();
 	let current: unknown = error;
@@ -19994,11 +20007,8 @@ export class SessionManager {
 	#inheritForkScope(sourceHeader: SessionHeader | undefined): void {
 		if (!sourceHeader || !isConfinedScope(sourceHeader)) return;
 		assertConfinementSupported();
-		if (!recordsConfinedRoot(sourceHeader, this.cwd)) {
-			throw new Error(
-				`Cannot fork a confined session into ${this.cwd}: the source is not confined to that root or does not record it.`,
-			);
-		}
+		const rootRefusal = confinedForkRootRefusal(sourceHeader, this.cwd);
+		if (rootRefusal) throw new Error(rootRefusal);
 		const refusal = this.#confinedStoragePlacementRefusal();
 		if (refusal) throw new Error(refusal);
 		this.#setFilesystemScope("cwd");
@@ -25261,13 +25271,8 @@ export class SessionManager {
 		}
 		if (rejected || !sourceHeader || !sawCompaction) return undefined;
 		applyHeaderPatch(sourceHeader, headerPatch);
-		if (isConfinedScope(sourceHeader) && !recordsConfinedRoot(sourceHeader, this.cwd)) {
-			return {
-				kind: "error",
-				reason: "malformed",
-				message: `Cannot fork a confined session into ${this.cwd}: the source is not confined to that root or does not record it.`,
-			};
-		}
+		const rootRefusal = confinedForkRootRefusal(sourceHeader, this.cwd);
+		if (rootRefusal) return { kind: "error", reason: "malformed", message: rootRefusal };
 		this.#inheritForkScope(sourceHeader);
 		const fresh = this.#freshSessionState({ parentSession: sourceHeader.id });
 		fresh.header.title = sourceHeader.title;
@@ -25377,9 +25382,7 @@ export class SessionManager {
 			if (refusal) throw new Error(refusal);
 			const [listed] = await readSessionMetadata([sourcePath], storage).catch(() => []);
 			if (!listed || !sessionMatchesConfinement(listed, true) || !recordsConfinedRoot(listed, cwd)) {
-				throw new Error(
-					`Cannot fork a confined session into ${cwd}: the source is not confined to that root or does not record it.`,
-				);
+				throw new Error(confinedForkRootError(cwd));
 			}
 		}
 		const manager = new SessionManager(
@@ -27243,14 +27246,8 @@ export class SessionManager {
 			return { kind: "error", reason: "malformed" };
 		}
 
-		const forkSourceHeader = forkEntries[0] as SessionHeader | undefined;
-		if (forkSourceHeader && isConfinedScope(forkSourceHeader) && !recordsConfinedRoot(forkSourceHeader, cwd)) {
-			return {
-				kind: "error",
-				reason: "malformed",
-				message: `Cannot fork a confined session into ${cwd}: the source is not confined to that root or does not record it.`,
-			};
-		}
+		const rootRefusal = confinedForkRootRefusal(forkEntries[0] as SessionHeader | undefined, cwd);
+		if (rootRefusal) return { kind: "error", reason: "malformed", message: rootRefusal };
 
 		const revalidated = snapshot.revalidate();
 		if (revalidated.kind !== "valid") return revalidated;
