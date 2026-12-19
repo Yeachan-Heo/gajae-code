@@ -1500,7 +1500,6 @@ type EagerTodoPrelude = { message: AgentMessage; toolChoice?: ToolChoice };
 type SkillPromptPrelude = {
 	eagerTodoPrelude?: EagerTodoPrelude;
 	workflowIntentDiff?: WorkflowIntentDiff;
-	onQueued?: () => void;
 };
 type SkillInvocationOptions = Pick<
 	PromptOptions,
@@ -20187,7 +20186,6 @@ export class AgentSession {
 				const eagerTodoPrelude =
 					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
 				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
-				let skillQueued = false;
 				const skillOptions: SkillInvocationOptions = {
 					holdAwaitedJobs: options?.holdAwaitedJobs,
 					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
@@ -20210,20 +20208,10 @@ export class AgentSession {
 					promptPrelude: {
 						...(eagerTodoPrelude ? { eagerTodoPrelude } : {}),
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
-						onQueued: () => {
-							skillQueued = true;
-						},
 					},
 				};
 				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
-				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
-				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
-				// active predecessor turn, so enforcing here would judge the wrong turn. A follow-up sent
-				// while idle runs at once and is enforced like any other prompt.
-				if (!options?.synthetic && !skillQueued) {
-					await this.#enforcePlanModeToolDecision();
-				}
 				return;
 			}
 		}
@@ -20712,7 +20700,6 @@ export class AgentSession {
 						WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
 						options.promptPrelude.workflowIntentDiff,
 					);
-				options.promptPrelude?.onQueued?.();
 			} catch (error) {
 				queuedOwner?.cancel();
 				throw error;
@@ -20788,6 +20775,12 @@ export class AgentSession {
 				} finally {
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
 					if (!preflightCancelled) await this.#syncSkillPromptActiveStateSafely(customMessage, false);
+				}
+				// A user skill prompt that ran as its own turn gets the same plan-mode check as an ordinary
+				// prompt, regardless of whether the TUI or the session resolved the skill. Queued skill prompts
+				// returned above; the running turn's last assistant message is not theirs to judge.
+				if (customMessage.customType === SKILL_PROMPT_MESSAGE_TYPE && customMessage.attribution === "user") {
+					await this.#enforcePlanModeToolDecision();
 				}
 			},
 			options?.preflightSignal,
