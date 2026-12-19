@@ -12,6 +12,7 @@
  */
 
 import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai";
+import { isProviderSafetyStopAuthenticated } from "@gajae-code/ai/agent-runtime";
 
 export class CompactionCancelledError extends Error {
 	readonly name = "CompactionCancelledError" as const;
@@ -70,19 +71,20 @@ export class SummarizationRefusedError extends SummarizationProviderError {
  * True when a maintenance summarization response is a provider refusal or
  * provider safety stop rather than an ordinary failure.
  *
- * First-party adapters mint `errorKind: "provider_safety_stop"` for structured
- * refusal signals. The same parse sites also stamp stable labels on
- * `errorMessage` ("Refusal (...)", "Content flagged by safety filters",
- * "Provider finish_reason: content_filter"), which stay recognizable when the
- * mint cannot authenticate the mark. The label match requires the complete
- * label through the end of the message, the same boundaries as the
- * session-layer `isLegacyProviderSafetyStopMessage`, so an incidental message
- * that merely begins with a label prefix
- * ("Content flagged by safety filtersXYZ", "Refusal (unterminated transient
- * transport error") stays an ordinary failure. Scoped to the provider
- * response object, never to arbitrary strings.
+ * Both `errorKind` and the legacy `errorMessage` labels are data a custom
+ * stream provider can fabricate, and the one-shot compaction path has no
+ * agent-loop provenance sanitizer before classifying the response. Only a
+ * response carrying the first-party adapter's authenticated safety-stop mark
+ * may grant refusal authority; unauthenticated custom-provider labels remain
+ * ordinary failures. The label match still requires the complete label through
+ * the end of the message, the same boundaries as the session-layer
+ * `isLegacyProviderSafetyStopMessage`, so an incidental message that merely
+ * begins with a label prefix ("Content flagged by safety filtersXYZ",
+ * "Refusal (unterminated transient transport error") stays an ordinary
+ * failure. Scoped to the provider response object, never to arbitrary strings.
  */
 export function isSummarizationRefusalResponse(response: { errorKind?: string; errorMessage?: string }): boolean {
+	if (!isProviderSafetyStopAuthenticated(response)) return false;
 	if (response.errorKind === "provider_safety_stop") return true;
 	const message = response.errorMessage ?? "";
 	return /^(?:refusal(?: \([^()\s\r\n](?:[^()\r\n]*[^()\s\r\n])?\))?(?:: \S(?:[^\r\n]*\S)?)?|content flagged by safety filters|provider finish_reason: content_filter)[ \t]*(?![\s\S])/i.test(

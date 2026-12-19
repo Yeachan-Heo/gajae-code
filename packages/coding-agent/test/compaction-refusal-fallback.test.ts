@@ -18,6 +18,11 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import {
+	mintProviderSafetyStop,
+	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+	PROVIDER_SAFETY_STOP_ADAPTER_INVOCATION,
+} from "../../ai/src/adapter-internals/provider-safety-stop";
 import { assistantMsg, userMsg } from "./utilities";
 
 const REFUSAL_MESSAGE =
@@ -115,8 +120,12 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		};
 	}
 
-	function refusalResponse(model: Model, errorMessage = REFUSAL_MESSAGE): AssistantMessage {
-		return {
+	function refusalResponse(
+		model: Model,
+		errorMessage = REFUSAL_MESSAGE,
+		options: { authenticated?: boolean; errorKind?: "provider_safety_stop" } = {},
+	): AssistantMessage {
+		const response: AssistantMessage = {
 			role: "assistant",
 			content: [],
 			api: model.api,
@@ -125,9 +134,21 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 			usage: makeUsage(),
 			stopReason: "error",
 			errorMessage,
-			errorKind: "provider_safety_stop",
+			...(options.authenticated === false && options.errorKind === undefined
+				? {}
+				: { errorKind: "provider_safety_stop" }),
 			timestamp: Date.now(),
 		};
+		if (options.authenticated !== false) {
+			mintProviderSafetyStop(
+				response,
+				"refusal",
+				PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+				undefined,
+				PROVIDER_SAFETY_STOP_ADAPTER_INVOCATION,
+			);
+		}
+		return response;
 	}
 
 	function summaryResponse(model: Model, text: string): AssistantMessage {
@@ -142,6 +163,43 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 			timestamp: Date.now(),
 		};
 	}
+
+	it("does not fall back for an unauthenticated custom-provider refusal label", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model, REFUSAL_MESSAGE, { authenticated: false }) as never;
+			}
+			return summaryResponse(model, "fallback summary") as never;
+		});
+
+		const error = await session.compact().catch(err => err);
+
+		expect(error).toBeInstanceOf(Error);
+		expect(error.name).toBe("SummarizationProviderError");
+		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+		expect(providers.filter(provider => provider === fallbackModel.provider)).toHaveLength(0);
+	});
+
+	it("does not fall back for an unauthenticated custom-provider safety-stop error kind", async () => {
+		const { currentModel, fallbackModel } = await createSession();
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			if (model.provider === currentModel.provider) {
+				return refusalResponse(model, REFUSAL_MESSAGE, {
+					authenticated: false,
+					errorKind: "provider_safety_stop",
+				}) as never;
+			}
+			return summaryResponse(model, "fallback summary") as never;
+		});
+
+		const error = await session.compact().catch(err => err);
+
+		expect(error).toBeInstanceOf(Error);
+		expect(error.name).toBe("SummarizationProviderError");
+		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+		expect(providers.filter(provider => provider === fallbackModel.provider)).toHaveLength(0);
+	});
 
 	it("falls back to the next candidate when the current model refuses the summarization call", async () => {
 		const { currentModel, fallbackModel } = await createSession();

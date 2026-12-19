@@ -14,6 +14,11 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Model, Usage } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
+import {
+	mintProviderSafetyStop,
+	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+	PROVIDER_SAFETY_STOP_ADAPTER_INVOCATION,
+} from "../../ai/src/adapter-internals/provider-safety-stop";
 import { generateBranchSummary } from "../src/compaction/branch-summarization";
 import { compact, DEFAULT_COMPACTION_SETTINGS, generateHandoff, generateSummary } from "../src/compaction/compaction";
 import { createFileOps } from "../src/compaction/utils";
@@ -66,6 +71,18 @@ function refusalResponse(errorMessage: string | undefined, errorKind?: "provider
 	};
 }
 
+function authenticateRefusal(response: AssistantMessage, keepErrorKind = true): AssistantMessage {
+	mintProviderSafetyStop(
+		response,
+		"refusal",
+		PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+		undefined,
+		PROVIDER_SAFETY_STOP_ADAPTER_INVOCATION,
+	);
+	if (!keepErrorKind) delete response.errorKind;
+	return response;
+}
+
 function mockResponse(response: AssistantMessage): void {
 	vi.spyOn(ai, "completeSimple").mockImplementation(async () => response as never);
 }
@@ -82,7 +99,9 @@ async function caught(promise: Promise<unknown>): Promise<Error> {
 describe("generateSummary classifies provider refusals (#8204)", () => {
 	it("raises the typed refusal error for an adapter-stamped provider safety stop", async () => {
 		mockResponse(
-			refusalResponse("Refusal (reasoning_extraction): This request was blocked.", "provider_safety_stop"),
+			authenticateRefusal(
+				refusalResponse("Refusal (reasoning_extraction): This request was blocked.", "provider_safety_stop"),
+			),
 		);
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
@@ -92,8 +111,10 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 		expect(error.message).toContain("Refusal (reasoning_extraction)");
 	});
 
-	it("raises the typed refusal error for the stable refusal label alone", async () => {
-		mockResponse(refusalResponse("Refusal (reasoning_extraction): This request was blocked."));
+	it("raises the typed refusal error for a stable refusal label with authenticated provenance", async () => {
+		mockResponse(
+			authenticateRefusal(refusalResponse("Refusal (reasoning_extraction): This request was blocked."), false),
+		);
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
 
@@ -101,8 +122,18 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 		expect(error.message).toContain("Refusal (reasoning_extraction)");
 	});
 
+	it("keeps a provider error for unauthenticated refusal labels and error kinds", async () => {
+		mockResponse(refusalResponse("Refusal (reasoning_extraction): This request was blocked."));
+		const labelError = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
+		expect(labelError.name).toBe("SummarizationProviderError");
+
+		mockResponse(refusalResponse(undefined, "provider_safety_stop"));
+		const kindError = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
+		expect(kindError.name).toBe("SummarizationProviderError");
+	});
+
 	it("raises the typed refusal error for a safety-flagged response without details", async () => {
-		mockResponse(refusalResponse("Content flagged by safety filters"));
+		mockResponse(authenticateRefusal(refusalResponse("Content flagged by safety filters"), false));
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
 
@@ -110,7 +141,7 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 	});
 
 	it("raises the typed refusal error when the safety stop carries no message", async () => {
-		mockResponse(refusalResponse(undefined, "provider_safety_stop"));
+		mockResponse(authenticateRefusal(refusalResponse(undefined, "provider_safety_stop")));
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
 
@@ -139,10 +170,8 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 		expect(error.message).toBe("Summarization failed: Refusal (unterminated transient transport error");
 	});
 
-	it("raises the typed refusal error for the OpenAI adapter content-filter label", async () => {
-		// Custom OpenAI-compatible identities do not mint provider_safety_stop, so
-		// the adapter's stable content-filter label must classify on its own.
-		mockResponse(refusalResponse("Provider finish_reason: content_filter"));
+	it("raises the typed refusal error for the authenticated OpenAI adapter content-filter label", async () => {
+		mockResponse(authenticateRefusal(refusalResponse("Provider finish_reason: content_filter"), false));
 
 		const error = await caught(generateSummary([userMessage("hello")], MODEL, 4096, "k"));
 
@@ -172,7 +201,9 @@ describe("generateSummary classifies provider refusals (#8204)", () => {
 describe("turn-prefix summarization classifies provider refusals (#8204)", () => {
 	it("compact() surfaces the typed refusal for a refused turn-prefix call", async () => {
 		mockResponse(
-			refusalResponse("Refusal (reasoning_extraction): This request was blocked.", "provider_safety_stop"),
+			authenticateRefusal(
+				refusalResponse("Refusal (reasoning_extraction): This request was blocked.", "provider_safety_stop"),
+			),
 		);
 
 		const error = await caught(
@@ -292,7 +323,7 @@ describe("split-turn summaries settle before compact() surfaces a refusal (#8204
 		const sibling = { settled: false, signalAborted: false, settle: () => {} };
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
 			if (isTurnPrefixCall(context) === refuseTurnPrefix) {
-				return refusalResponse(REFUSAL, "provider_safety_stop") as never;
+				return authenticateRefusal(refusalResponse(REFUSAL, "provider_safety_stop")) as never;
 			}
 			const { promise, resolve, reject } = Promise.withResolvers<AssistantMessage>();
 			sibling.settle = () => {
