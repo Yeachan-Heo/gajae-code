@@ -1744,6 +1744,7 @@ export async function createSessionManager(
 				sessionMemoryMode,
 				ownership,
 				activeSettings.getAgentDir(),
+				false,
 				legacyResumeCwds,
 				resolveLegacyScopePolicy,
 			);
