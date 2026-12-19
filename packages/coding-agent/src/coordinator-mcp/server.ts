@@ -3435,7 +3435,11 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 	const promptAckTimeoutMs = boundedRuntimePromptAckTimeoutMs(env.GJC_COORDINATOR_MCP_PROMPT_ACK_TIMEOUT_MS);
 	const services = options.services ?? {};
 	const routerAgentDir = services.getAgentDir?.() ?? getAgentDir();
-	const router = new SessionRouter({ agentDir: routerAgentDir, deps: services.routerDeps });
+	const router = new SessionRouter({
+		agentDir: routerAgentDir,
+		deps: services.routerDeps,
+		gateResponder: config.mutationClasses.has("questions"),
+	});
 	let routerReady: Promise<void> | null = null;
 	async function ensureRouterReady(): Promise<void> {
 		routerReady ??= router.start().catch(error => {
@@ -5659,10 +5663,7 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 
 		let client: SdkClient;
 		try {
-			client = await (services.connectBroker ?? ((url, token) => SdkClient.connect(url, token)))(
-				discovery.url,
-				discovery.token,
-			);
+			client = await (services.connectBroker ?? SdkClient.connect)(discovery.url, discovery.token);
 		} catch (error) {
 			throw toCoordinatorBrokerError("connect", error);
 		}

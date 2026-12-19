@@ -4,6 +4,12 @@ import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import {
+	autoresearchIssueVerdict,
+	autoresearchRead,
+	autoresearchWrite,
+	getAutoresearchPaths,
+} from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import type { AppendOrMergeResult } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import * as deepInterviewRecorder from "@gajae-code/coding-agent/gjc-runtime/deep-interview-recorder";
 import * as deepInterviewRuntime from "@gajae-code/coding-agent/gjc-runtime/deep-interview-runtime";
@@ -633,6 +639,85 @@ describe("ordinary attended ask public bridge", () => {
 });
 
 describe("AskTool execution integrity", () => {
+	it("reports the current UI state instead of the session startup snapshot", () => {
+		let uiAttached = true;
+		const tool = new AskTool(
+			createSession({
+				hasUI: true,
+				getToolUIContext: () => ({ hasUI: uiAttached, ui: uiAttached ? {} : undefined }),
+			}),
+		);
+
+		expect(tool.description).toContain("An interactive or remote answer channel is available");
+		uiAttached = false;
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		uiAttached = true;
+		expect(tool.description).toContain("An interactive or remote answer channel is available");
+	});
+
+	it("reports and enforces whether a headless answer channel is available", async () => {
+		const gateEmitter = new BrokerWorkflowGateEmitter("ask-answer-channel-test", new MemoryGateStore());
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getWorkflowGateEmitter: () => gateEmitter,
+			}),
+		);
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		await expect(
+			tool.execute(
+				"headless-without-answer-channel",
+				{ questions: [{ id: "confirm", question: "Proceed?", options: [{ label: "Yes" }] }] },
+				undefined,
+				undefined,
+				undefined,
+			),
+		).rejects.toBeInstanceOf(ToolAbortError);
+		expect(gateEmitter.listPendingGates()).toEqual([]);
+
+		const disposeObserver = gateEmitter.onGateEmitted(() => {});
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		const disposeResponder = gateEmitter.registerRemoteGateAnswerChannel();
+		expect(tool.description).toContain("An interactive or remote answer channel is available");
+		disposeResponder();
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		disposeObserver();
+		gateEmitter.fence();
+	});
+
+	it("rechecks a workflow-gate answer channel immediately before opening the gate", async () => {
+		const hasAnswerChannel = vi
+			.fn()
+			.mockReturnValueOnce(true)
+			.mockReturnValueOnce(true)
+			.mockReturnValueOnce(true)
+			.mockReturnValueOnce(true)
+			.mockReturnValueOnce(false);
+		const emitGate = vi.fn(async () => ({ selected: ["Yes"] }));
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getWorkflowGateEmitter: () => ({
+					supportsRemoteGateAnswers: () => true,
+					hasRemoteGateAnswerChannel: hasAnswerChannel,
+					emitGate,
+				}),
+			}),
+		);
+
+		await expect(
+			tool.execute(
+				"channel-disappeared",
+				{ questions: [{ id: "confirm", question: "Proceed?", options: [{ label: "Yes" }] }] },
+				undefined,
+				undefined,
+				undefined,
+			),
+		).rejects.toThrow("active workflow-gate answer channel");
+		expect(hasAnswerChannel).toHaveBeenCalledTimes(5);
+		expect(emitGate).not.toHaveBeenCalled();
+	});
+
 	it("rejects empty ordinary bodies before local or remote UI side effects", async () => {
 		const select = vi.fn(async () => "yes");
 		const awaitAnswer = vi.fn(async () => "yes");
@@ -1038,6 +1123,43 @@ describe("AskTool cancellation", () => {
 		expect(select.mock.calls[0]?.[2]?.timeout).toBeGreaterThan(0);
 	});
 
+	it("does not turn a timed-out explicit-answer question into a selection", async () => {
+		const tool = new AskTool(
+			createSession({
+				settings: Settings.isolated({ "ask.timeout": 0.001 }),
+			}),
+		);
+		const abort = vi.fn();
+		const select = vi.fn(
+			async (_prompt: string, _options: string[], dialogOptions?: { timeout?: number; onTimeout?: () => void }) => {
+				expect(dialogOptions?.timeout).toBeUndefined();
+				dialogOptions?.onTimeout?.();
+				return undefined;
+			},
+		);
+
+		await expect(
+			tool.execute(
+				"explicit-answer-timeout",
+				{
+					questions: [
+						{
+							id: "handoff",
+							question: "How should the research continue?",
+							options: [{ label: "ralplan" }, { label: "stop" }],
+							requireExplicitAnswer: true,
+						},
+					],
+				},
+				undefined,
+				undefined,
+				createContext({ select, abort }),
+			),
+		).rejects.toThrow("Ask timed out without an explicit user answer");
+		expect(abort).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
 	it("does not mark a single option as recommended", async () => {
 		const tool = new AskTool(createSession());
 		const select = vi.fn(async (_prompt: string, options: string[], dialogOptions) => {
@@ -1393,6 +1515,57 @@ describe("AskTool remote semantic settlements", () => {
 				}),
 			abort,
 		});
+
+	it("does not forward ask.timeout to a remote channel for explicit-answer questions", async () => {
+		const requests: AskAnswerRequest[] = [];
+		const source: AskAnswerSource = {
+			awaitAnswer: async () => undefined,
+			awaitAnswerRequest: request => {
+				requests.push(request);
+				return Promise.resolve({
+					source: "remote" as const,
+					interaction: { kind: "value" as const, value: "ralplan" },
+					settle: async () => ({
+						kind: "committed" as const,
+						ack: { status: "delivered" as const, messageId: 12 },
+					}),
+				});
+			},
+		};
+		const context = {
+			hasUI: false,
+			ui: undefined,
+			abort: vi.fn(),
+		} as unknown as AgentToolContext;
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				settings: Settings.isolated({ "ask.timeout": 0.001 }),
+				getAskAnswerSource: () => source,
+			}),
+		);
+
+		const result = await tool.execute(
+			"remote-explicit-answer",
+			{
+				questions: [
+					{
+						id: "handoff",
+						question: "How should the research continue?",
+						options: [{ label: "ralplan" }, { label: "stop" }],
+						requireExplicitAnswer: true,
+					},
+				],
+			},
+			undefined,
+			undefined,
+			context,
+		);
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.timeoutMs).toBeUndefined();
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+	});
 
 	it("bounds repeated remote whitespace custom answers and explains the retry", async () => {
 		const requests: AskAnswerRequest[] = [];
@@ -2337,6 +2510,8 @@ describe("AskTool custom input", () => {
 	it("keys the headless post-Other guard on the prompt published to the workflow gate", async () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async (gate: OpenGateInput) => {
 				const prompt = typeof gate.context?.prompt === "string" ? gate.context.prompt : "";
 				return prompt.includes("$100")
@@ -4157,6 +4332,9 @@ describe("AskTool deep-interview recorder persistence", () => {
 		record.mockClear();
 		const emitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
+			resolutionOriginForGate: () => ({ kind: "human_approval" as const, channel: "sdk" as const }),
 			emitGate: vi.fn(async () => ({ selected: ["Execute with ultragoal"] })),
 		};
 		const remote = await new AskTool(
@@ -4605,6 +4783,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Timeline"] })),
 		};
 		await new AskTool(
@@ -4633,6 +4813,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 		});
 		const defaultGateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Budget"] })),
 		};
 		await new AskTool(
@@ -4659,6 +4841,9 @@ describe("AskTool deep-interview recorder persistence", () => {
 		});
 		const ralplanGateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
+			resolutionOriginForGate: () => ({ kind: "human_approval" as const, channel: "sdk" as const }),
 			onGateEmitted: (onGate: (gate: WorkflowGate) => void) => {
 				listener = onGate;
 				return stopObservation;
@@ -4748,6 +4933,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("omits single-option recommendations from workflow gates", async () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Keep current"] })),
 		};
 
@@ -4788,6 +4975,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("fails a workflow-gate ask when its tool signal aborts and quarantines the gate", async () => {
 		const store = new MemoryGateStore();
 		const gateEmitter = new BrokerWorkflowGateEmitter("gate-abort-session", store);
+		gateEmitter.registerRemoteGateAnswerChannel();
 		const controller = new AbortController();
 		const failure = { value: undefined as unknown };
 		const outcome = new AskTool(
@@ -4884,6 +5072,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 			let gateSignal: AbortSignal | undefined;
 			const gateEmitter: WorkflowGateEmitter = {
 				supportsRemoteGateAnswers: () => true,
+				hasRemoteGateAnswerChannel: () => true,
 				emitGate: (_input, options) => {
 					gateSignal = options?.signal;
 					return new Promise(() => {});
@@ -4911,6 +5100,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("quarantines only its own gate when other gates are pending or open during its emission", async () => {
 		const store = new MemoryGateStore();
 		const gateEmitter = new BrokerWorkflowGateEmitter("gate-identity-session", store);
+		gateEmitter.registerRemoteGateAnswerChannel();
 		const plainGate: OpenGateInput = {
 			stage: "deep-interview",
 			kind: "question",
@@ -4957,6 +5147,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("quarantines its gate when a gate listener throws during emission", async () => {
 		const store = new MemoryGateStore();
 		const gateEmitter = new BrokerWorkflowGateEmitter("gate-listener-throw-session", store);
+		gateEmitter.registerRemoteGateAnswerChannel();
 		gateEmitter.onGateEmitted(() => {
 			throw new Error("listener failed");
 		});
@@ -4983,6 +5174,7 @@ describe("AskTool deep-interview recorder persistence", () => {
 			const abort = vi.fn();
 			const store = new MemoryGateStore();
 			const gateEmitter = new BrokerWorkflowGateEmitter("gate-deadline-session", store);
+			gateEmitter.registerRemoteGateAnswerChannel();
 			const abortError = { value: undefined as Error | undefined };
 
 			const outcome = await Promise.race([
@@ -5033,6 +5225,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 		// selector instead of stranding on emitGate() waiting for a remote responder.
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["no"] })),
 		};
 		const select = vi.fn(async () => "yes");
@@ -5057,6 +5251,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const gateAnswer = Promise.withResolvers<{ selected: string[] }>();
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(() => {
 				gateStarted.resolve();
 				return gateAnswer.promise;
@@ -5118,6 +5314,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 		});
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Approve"] })),
 		};
 		const tool = new AskTool(
@@ -5129,26 +5327,27 @@ describe("AskTool deep-interview recorder persistence", () => {
 			} as Partial<ToolSession>),
 		);
 		try {
-			const result = await tool.execute(
-				"call-approval-preflight-route",
-				{
-					questions: [
-						{
-							id: "ralplan-approval",
-							question: "Approve the plan?",
-							options: [{ label: "Approve" }, { label: "Revise" }],
-							workflowGate: { stage: "ralplan", kind: "approval" },
-						},
-					],
-				},
-				undefined,
-				undefined,
-				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
-			);
+			await expect(
+				tool.execute(
+					"call-approval-preflight-route",
+					{
+						questions: [
+							{
+								id: "ralplan-approval",
+								question: "Approve the plan?",
+								options: [{ label: "Approve" }, { label: "Revise" }],
+								workflowGate: { stage: "ralplan", kind: "approval" },
+							},
+						],
+					},
+					undefined,
+					undefined,
+					{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+				),
+			).rejects.toThrow("Execution approval requires interactive UI or an authenticated human-approval responder");
 			expect(gateEmitter.emitGate).not.toHaveBeenCalled();
-			expect(protocol.awaitAnswer).toHaveBeenCalledTimes(1);
+			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
 			expect(capture).toHaveBeenCalledTimes(2);
-			expect(result.details?.selectedOptions).toEqual(["Revise"]);
 		} finally {
 			disposeProtocol?.();
 		}
@@ -5190,6 +5389,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 		const sessionId = "ask-gate-interactive-bridge";
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["JWT"] })),
 		};
 		const interactive = {
@@ -5243,6 +5444,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 		});
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Approve"] })),
 		};
 		const tool = new AskTool(
@@ -5298,6 +5501,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 		spyOn(deepInterviewRecorder, "syncDeepInterviewRecorderHud").mockResolvedValue(undefined);
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Budget"] })),
 		};
 		const tool = new AskTool(
@@ -5325,7 +5530,12 @@ describe("AskTool deep-interview recorder persistence", () => {
 	});
 
 	it("bounds the complete legacy and multi-question ask payload before any gate emission", async () => {
-		const gateEmitter = { supportsRemoteGateAnswers: () => true, emitGate: vi.fn(async () => ({ selected: ["A"] })) };
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
+			emitGate: vi.fn(async () => ({ selected: ["A"] })),
+		};
 		const tool = new AskTool(
 			createSession({ hasUI: false, getWorkflowGateEmitter: () => gateEmitter } as Partial<ToolSession>),
 		);
@@ -5353,6 +5563,8 @@ describe("AskTool deep-interview recorder persistence", () => {
 	it("forwards bounded inert adapter context through the canonical gate", async () => {
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Continue"] })),
 		};
 		const adapterContext = {
@@ -5608,7 +5820,12 @@ describe("AskTool Round-0 intent recovery", () => {
 
 	it("normalizes strict-provider null placeholders and preserves bounded adapter context before exact Round-0 recovery", () => {
 		const pair = roundZeroPair();
-		Object.assign(pair.questions[0], { multi: null, recommended: null, workflowGate: null });
+		Object.assign(pair.questions[0], {
+			multi: null,
+			recommended: null,
+			requireExplicitAnswer: null,
+			workflowGate: null,
+		});
 		Object.assign(pair.questions[0].deepInterview, {
 			round_id: null,
 			confused_terms: ["eventual consistency"],
@@ -5628,6 +5845,7 @@ describe("AskTool Round-0 intent recovery", () => {
 		expect(question.deepInterview).not.toHaveProperty("round_id");
 		expect(question).not.toHaveProperty("multi");
 		expect(question).not.toHaveProperty("recommended");
+		expect(question).not.toHaveProperty("requireExplicitAnswer");
 		expect(question).not.toHaveProperty("workflowGate");
 	});
 
@@ -5650,6 +5868,54 @@ describe("AskTool Round-0 intent recovery", () => {
 		});
 
 		expect(result.questions[0]).not.toHaveProperty("deepInterview");
+	});
+
+	it("accepts requireExplicitAnswer: null on Round-0 topology ask and strips it", () => {
+		const pair = roundZeroPair();
+		Object.assign(pair.questions[0], { requireExplicitAnswer: null });
+		const question = validateAsk(pair).questions[0];
+		expect(question).not.toHaveProperty("requireExplicitAnswer");
+		expect(question).toMatchObject({
+			deepInterview: { intent_contract: expect.any(Object) },
+		});
+	});
+
+	it("accepts requireExplicitAnswer: true on Round-0 topology ask and preserves it", () => {
+		const pair = roundZeroPair();
+		Object.assign(pair.questions[0], { requireExplicitAnswer: true });
+		const question = validateAsk(pair).questions[0];
+		expect(question).toHaveProperty("requireExplicitAnswer", true);
+		expect(question).toMatchObject({
+			deepInterview: { intent_contract: expect.any(Object) },
+		});
+	});
+
+	it("accepts requireExplicitAnswer: null on post-topology intent_review ask and strips it", () => {
+		const postRoundReview = roundZeroPair();
+		Reflect.deleteProperty(postRoundReview.questions[0].deepInterview, "intent_contract");
+		postRoundReview.questions[0].deepInterview.round = 1;
+		postRoundReview.questions[0].deepInterview.component = "locked-intent";
+		postRoundReview.questions[0].deepInterview.dimension = "constraints";
+		Object.assign(postRoundReview.questions[0], { requireExplicitAnswer: null });
+		const question = validateAsk(postRoundReview, "post-topology").questions[0];
+		expect(question).not.toHaveProperty("requireExplicitAnswer");
+		expect(question).toMatchObject({
+			deepInterview: { intent_review: expect.any(Object) },
+		});
+	});
+
+	it("accepts requireExplicitAnswer: true on post-topology intent_review ask and preserves it", () => {
+		const postRoundReview = roundZeroPair();
+		Reflect.deleteProperty(postRoundReview.questions[0].deepInterview, "intent_contract");
+		postRoundReview.questions[0].deepInterview.round = 1;
+		postRoundReview.questions[0].deepInterview.component = "locked-intent";
+		postRoundReview.questions[0].deepInterview.dimension = "constraints";
+		Object.assign(postRoundReview.questions[0], { requireExplicitAnswer: true });
+		const question = validateAsk(postRoundReview, "post-topology").questions[0];
+		expect(question).toHaveProperty("requireExplicitAnswer", true);
+		expect(question).toMatchObject({
+			deepInterview: { intent_review: expect.any(Object) },
+		});
 	});
 
 	it("returns bounded corrections for strict-wire intent constraints that local validation must enforce", () => {
@@ -5807,6 +6073,8 @@ describe("AskTool Round-0 intent recovery", () => {
 		spyOn(deepInterviewRecorder, "syncDeepInterviewRecorderHud").mockResolvedValue(undefined);
 		const gateEmitter = {
 			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
 			emitGate: vi.fn(async () => ({ selected: ["Looks right"] })),
 		};
 		const tool = new AskTool(
@@ -5994,5 +6262,583 @@ describe("AskTool Round-0 intent recovery", () => {
 		).toThrow("requires every topology field");
 		expect(gateEmitter.emitGate).not.toHaveBeenCalled();
 		expect(recorder).not.toHaveBeenCalled();
+	});
+});
+
+describe("AskTool autoresearch handoff choice metadata", () => {
+	it("records the selected verdict-handoff restriction in trusted mission state", async () => {
+		const sessionId = "ask-autoresearch-handoff";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "asked-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const questions = [
+			{
+				id: "verdict-handoff",
+				question: "Choose the next step",
+				requireExplicitAnswer: true,
+				options: [
+					{
+						label: "ralplan",
+						handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+					},
+					{ label: "deep-interview", handoff_choice: { target: "deep-interview" as const } },
+					{
+						label: "Implementation plan (approval required)",
+						handoff_choice: { target: "ralplan" as const, execution_boundary: "approval-required" as const },
+					},
+					{ label: "stop", handoff_choice: { target: "stop" as const } },
+				],
+			},
+		];
+		const result = await tool.execute(
+			"ask-autoresearch-choice",
+			{ questions },
+			undefined,
+			undefined,
+			createContext({ select: async () => "Implementation plan (approval required)" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["Implementation plan (approval required)"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "approval-required",
+			selectedOption: "Implementation plan (approval required)",
+		});
+	});
+
+	it("records the canonical verdict-handoff labels for a conclusive mission without explicit metadata", async () => {
+		const sessionId = "ask-autoresearch-fallback";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "asked-fallback-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const result = await tool.execute(
+			"ask-autoresearch-fallback",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{ label: "ralplan" },
+							{ label: "deep-interview" },
+							{ label: "Implementation plan (approval required)" },
+							{ label: "stop" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+	});
+
+	it("establishes a generation and records the legacy canonical handoff choice", async () => {
+		const sessionId = "ask-autoresearch-legacy";
+		const cwd = askFixture.path(".");
+		const paths = getAutoresearchPaths(cwd, sessionId);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
+			}),
+			"utf-8",
+		);
+		const legacyVerdict = {
+			eventId: "legacy-verdict",
+			event: "verdict_issued",
+			timestamp: "2026-01-01T00:01:00.000Z",
+			slug: "legacy-mission",
+			verdictReceipt: {
+				receiptId: "legacy-receipt",
+				status: { disposition: "conclusive" },
+				evidence: ["legacy verdict"],
+				caveats: [],
+				evaluator: "mission-agent",
+				issuedAt: "2026-01-01T00:01:00.000Z",
+			},
+		};
+		await fs.writeFile(paths.ledgerPath, `${JSON.stringify(legacyVerdict)}\n`, "utf-8");
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+
+		const result = await tool.execute(
+			"ask-autoresearch-legacy",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{ label: "ralplan" },
+							{ label: "deep-interview" },
+							{ label: "Implementation plan (approval required)" },
+							{ label: "stop" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.missionId).toBeDefined();
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+	});
+
+	it("records a generation-bound canonical handoff choice for a slugless legacy conclusive verdict", async () => {
+		const sessionId = "ask-autoresearch-legacy-slugless";
+		const cwd = askFixture.path("legacy-slugless");
+		const paths = getAutoresearchPaths(cwd, sessionId);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
+			}),
+			"utf-8",
+		);
+		await fs.writeFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict-without-slug",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}\n`,
+			"utf-8",
+		);
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const result = await tool.execute(
+			"ask-autoresearch-legacy-slugless",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{ label: "ralplan" },
+							{ label: "deep-interview" },
+							{ label: "Implementation plan (approval required)" },
+							{ label: "stop" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.missionId).toBeDefined();
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+	});
+
+	it("does not capture a legacy verdict after an A->B->A slug history", async () => {
+		const sessionId = "ask-autoresearch-recycled-legacy";
+		const cwd = askFixture.path("recycled-legacy");
+		const paths = getAutoresearchPaths(cwd, sessionId);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy A mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+			"utf-8",
+		);
+		const legacyVerdict = {
+			eventId: "legacy-verdict",
+			event: "verdict_issued",
+			timestamp: "2026-01-01T00:01:00.000Z",
+			slug: "tokenizer-mission",
+			verdictReceipt: {
+				receiptId: "legacy-receipt",
+				status: { disposition: "conclusive" },
+				evidence: ["stale legacy verdict"],
+				caveats: [],
+				evaluator: "mission-agent",
+				issuedAt: "2026-01-01T00:01:00.000Z",
+			},
+		};
+		await fs.writeFile(paths.ledgerPath, `${JSON.stringify(legacyVerdict)}\n`, "utf-8");
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+
+		const result = await tool.execute(
+			"ask-autoresearch-recycled-legacy",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [{ label: "ralplan" }, { label: "stop" }],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toBeUndefined();
+	});
+
+	it("does not persist a custom Other answer as a handoff choice", async () => {
+		const sessionId = "ask-autoresearch-custom";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "asked-custom-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const result = await tool.execute(
+			"ask-autoresearch-custom",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+							{ label: "stop", handoff_choice: { target: "stop" as const } },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({
+				select: async () => "Other (type your own)",
+				editor: async () => "plan it without committing a fixed choice",
+			}),
+		);
+		expect(result.details?.customInput).toBe("plan it without committing a fixed choice");
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toBeUndefined();
+	});
+
+	it("rejects a delayed handoff answer after the mission generation changes", async () => {
+		const sessionId = "ask-autoresearch-stale-generation";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "origin-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["origin mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<string | undefined>();
+		const run = tool.execute(
+			"ask-autoresearch-stale-generation",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+							{ label: "stop", handoff_choice: { target: "stop" as const } },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({
+				select: async () => {
+					opened.resolve();
+					return await answer.promise;
+				},
+			}),
+		);
+		await opened.promise;
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Successor mission",
+			mode: "web",
+			slug: "successor-handoff-mission",
+		});
+		answer.resolve("ralplan");
+
+		await expect(run).rejects.toThrow("mission generation changed");
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.slug).toBe("successor-handoff-mission");
+		expect(state.mission?.handoffChoice).toBeUndefined();
+	});
+
+	it("validates complete handoff metadata and explicit answers", () => {
+		const validQuestion = {
+			id: "verdict-handoff",
+			question: "Choose the next step",
+			requireExplicitAnswer: true,
+			options: [
+				{ label: "ralplan", handoff_choice: { target: "ralplan", execution_boundary: "plan-only" } },
+				{ label: "stop", handoff_choice: { target: "stop" } },
+			],
+		};
+		expect(askSchema.safeParse({ questions: [validQuestion] }).success).toBe(true);
+		expect(
+			askSchema.safeParse({
+				questions: [{ ...validQuestion, requireExplicitAnswer: false }],
+			}).success,
+		).toBe(false);
+		expect(
+			askSchema.safeParse({
+				questions: [
+					{
+						...validQuestion,
+						options: [validQuestion.options[0], { label: "stop" }],
+					},
+				],
+			}).success,
+		).toBe(false);
+		expect(
+			askSchema.safeParse({
+				questions: [
+					{
+						...validQuestion,
+						options: [{ label: "ralplan", handoff_choice: { target: "ralplan" } }, validQuestion.options[1]],
+					},
+				],
+			}).success,
+		).toBe(false);
+	});
+});
+
+describe("AskTool execution approval review regressions", () => {
+	it("does not mint execution approval provenance from a generic broker origin", async () => {
+		const sessionId = "ask-approval-generic-origin";
+		spyOn(stateRuntime, "executionApprovalLineage").mockResolvedValue("crystal");
+		spyOn(stateRuntime, "captureExecutionApprovalPresentation").mockResolvedValue({
+			state_path: askFixture.path("generic-state.json"),
+			state_revision: 1,
+			artifact_path: askFixture.path("generic-spec.md"),
+			artifact_sha256: "b".repeat(64),
+			run_id: null,
+		});
+		spyOn(deepInterviewRuntime, "assertDeepInterviewCrystalCoversLiveTranscript").mockResolvedValue({
+			transcriptPath: askFixture.path("session.jsonl"),
+			transcriptSha256: "a".repeat(64),
+		});
+		const record = spyOn(stateRuntime, "recordDeepInterviewExecutionApproval").mockResolvedValue({
+			path: askFixture.path("deep-interview-execution-approval.json"),
+			record: { transcript_boundary: { byte_length: 1, leaf_id: null } } as DeepInterviewExecutionApprovalRecord,
+		});
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			hasExecutionApprovalAnswerChannel: () => true,
+			resolutionOriginForGate: () => ({ kind: "generic" as const, channel: "sdk" as const }),
+			emitGate: vi.fn(async () => ({ selected: ["Execute with ultragoal"] })),
+		};
+		const tool = new AskTool(
+			createSession({
+				cwd: askFixture.path("approval-generic-origin"),
+				hasUI: false,
+				getSessionId: () => sessionId,
+				getWorkflowGateEmitter: () => gateEmitter,
+			} as Partial<ToolSession>),
+		);
+		await expect(
+			tool.execute(
+				"generic-origin-execution-choice",
+				{
+					questions: [
+						{
+							id: "deep-interview-execution",
+							question: "Choose the execution path",
+							options: [{ label: "Execute with ultragoal" }, { label: "Stop here" }],
+							workflowGate: { stage: "deep-interview", kind: "execution" } as const,
+						},
+					],
+				},
+				undefined,
+				undefined,
+				undefined,
+			),
+		).rejects.toThrow("authenticated human-origin answer provenance");
+		expect(record).not.toHaveBeenCalled();
+	});
+
+	it("rejects a headless execution approval when only a generic gate channel exists", async () => {
+		const sessionId = "ask-approval-no-human-channel";
+		const gateEmitter = {
+			supportsRemoteGateAnswers: () => true,
+			hasRemoteGateAnswerChannel: () => true,
+			emitGate: vi.fn(async () => ({ selected: ["Approve"] })),
+		};
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getSessionId: () => sessionId,
+				getWorkflowGateEmitter: () => gateEmitter,
+			} as Partial<ToolSession>),
+		);
+		await expect(
+			tool.execute(
+				"call-approval-no-human-channel",
+				{
+					questions: [
+						{
+							id: "ralplan-approval",
+							question: "Approve the plan?",
+							options: [{ label: "Approve" }, { label: "Revise" }],
+							workflowGate: { stage: "ralplan", kind: "approval" },
+						},
+					],
+				},
+				undefined,
+				undefined,
+				{ hasUI: false, abort: () => {} } as unknown as AgentToolContext,
+			),
+		).rejects.toThrow("Execution approval requires interactive UI or an authenticated human-approval responder");
+		expect(gateEmitter.emitGate).not.toHaveBeenCalled();
+	});
+
+	it("does not record a marked verdict-handoff choice before a conclusive verdict", async () => {
+		const sessionId = "ask-autoresearch-pre-verdict";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "pre-verdict-mission",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		await tool.execute(
+			"ask-pre-verdict",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toBeUndefined();
 	});
 });
