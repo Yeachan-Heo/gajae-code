@@ -450,7 +450,7 @@ export async function collectMarkdownAgents(
 				source,
 				type: "agent",
 				status: "failed_invalid_source",
-				message: `Agent "${rawName}" tool restriction "${JSON.stringify(frontmatter.tools)}" maps to no supported GJC tools; agent skipped`,
+				message: `Agent "${rawName}" tool restriction maps to no supported GJC tools; agent skipped`,
 			});
 			continue;
 		}

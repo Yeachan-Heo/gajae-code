@@ -1194,6 +1194,200 @@ describe("legacy agent repair regressions", () => {
 		expect((await fs.stat(destination)).mode & 0o777).toBe(0o640);
 	});
 
+	test.skipIf(!POSIX_ACL_SUPPORTED)(
+		"legacy repair removes a destination-inherited POSIX ACL absent from the source",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const beforeMode = (await fs.stat(destination)).mode & 0o777;
+			expect(getTestXattr(destination, "system.posix_acl_access")).toBeNull();
+			expect(setTestXattr(dest.agentsDir, "system.posix_acl_default", posixAclValue())).toBe(true);
+			const probe = path.join(dest.agentsDir, "probe.md");
+			await fs.writeFile(probe, "probe", "utf-8");
+			expect(getTestXattr(probe, "system.posix_acl_access")).not.toBeNull();
+			await fs.rm(probe);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+			expect(getTestXattr(destination, "system.posix_acl_access")).toBeNull();
+			expect((await fs.stat(destination)).mode & 0o777).toBe(beforeMode);
+		},
+	);
+
+	test.skipIf(!POSIX_ACL_SUPPORTED)(
+		"interrupted-update recovery with a destination default ACL leaves no inherited ACL",
+		async () => {
+			const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", oldContent);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const beforeMode = (await fs.stat(destination)).mode & 0o777;
+			const moved = await moveDestinationToRetainedPredecessor(destination);
+			const candidate = agent("executor", oldContent);
+			await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, candidate.content);
+			expect(setTestXattr(dest.agentsDir, "system.posix_acl_default", posixAclValue())).toBe(true);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [candidate] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(moved.predecessorPath);
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+			expect(getTestXattr(destination, "system.posix_acl_access")).toBeNull();
+			expect((await fs.stat(destination)).mode & 0o777).toBe(beforeMode);
+			expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"preserves a differently owned destination's UID and GID across staged replacement",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			const currentUid = typeof process.getuid === "function" ? process.getuid() : 0;
+			const currentGid = typeof process.getgid === "function" ? process.getgid() : 0;
+			const destinationUid = currentUid + 111;
+			const destinationGid = currentGid + 222;
+			let stagedUid = currentUid;
+			let stagedGid = currentGid;
+			const chownCalls: Array<{ uid: number; gid: number }> = [];
+			const realLstat = fs.lstat;
+			const lstatSpy = spyOn(fs, "lstat").mockImplementation((async (
+				file: string,
+				options?: { bigint?: boolean },
+			) => {
+				const stats = await (realLstat as (path: string, opts?: { bigint?: boolean }) => Promise<fsSync.Stats>)(
+					file,
+					options,
+				);
+				if (!options?.bigint && file === destination) {
+					return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, {
+						uid: destinationUid,
+						gid: destinationGid,
+					}) as fsSync.Stats;
+				}
+				return stats;
+			}) as typeof fs.lstat);
+			const open = fs.open;
+			const openSpy = spyOn(fs, "open").mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+				const handle = await open(...args);
+				if (String(args[0]).includes(".gjc-migrate-agent-stage-")) {
+					const stat = handle.stat.bind(handle);
+					handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) => {
+						const stats = await stat(...statArgs);
+						return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, {
+							uid: stagedUid,
+							gid: stagedGid,
+						}) as fsSync.Stats;
+					}) as typeof handle.stat;
+					handle.chown = (async (uid, gid) => {
+						chownCalls.push({ uid: Number(uid), gid: Number(gid) });
+						stagedUid = Number(uid);
+						stagedGid = Number(gid);
+					}) as typeof handle.chown;
+				}
+				return handle;
+			}) as typeof fs.open);
+			try {
+				expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+			} finally {
+				openSpy.mockRestore();
+				lstatSpy.mockRestore();
+			}
+			expect(chownCalls).toEqual([{ uid: destinationUid, gid: destinationGid }]);
+			expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"fails closed when different destination ownership cannot be preserved",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			const currentUid = typeof process.getuid === "function" ? process.getuid() : 0;
+			const destinationUid = currentUid + 111;
+			const realLstat = fs.lstat;
+			const lstatSpy = spyOn(fs, "lstat").mockImplementation((async (
+				file: string,
+				options?: { bigint?: boolean },
+			) => {
+				const stats = await (realLstat as (path: string, opts?: { bigint?: boolean }) => Promise<fsSync.Stats>)(
+					file,
+					options,
+				);
+				if (!options?.bigint && file === destination) {
+					return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, {
+						uid: destinationUid,
+						gid: destinationUid,
+					}) as fsSync.Stats;
+				}
+				return stats;
+			}) as typeof fs.lstat);
+			const open = fs.open;
+			const openSpy = spyOn(fs, "open").mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+				const handle = await open(...args);
+				if (String(args[0]).includes(".gjc-migrate-agent-stage-")) {
+					handle.chown = (async () => {
+						throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+					}) as typeof handle.chown;
+				}
+				return handle;
+			}) as typeof fs.open);
+			try {
+				const [failed] = await executeActions(planned.actions, { project: true });
+				expect(failed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(failed.reason).toContain("failed to preserve destination ownership");
+			} finally {
+				openSpy.mockRestore();
+				lstatSpy.mockRestore();
+			}
+			expect(await fs.readFile(destination, "utf-8")).toBe(content);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		},
+	);
+
+	test.skipIf(process.platform === "win32" || typeof process.getuid !== "function" || process.getuid() !== 0)(
+		"preserves ownership of a differently owned shared agent destination",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const sharedUid = 12345;
+			const sharedGid = 12345;
+			await fs.chown(destination, sharedUid, sharedGid);
+			await fs.chmod(destination, 0o640);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+			const persisted = await fs.stat(destination);
+			expect({ uid: persisted.uid, gid: persisted.gid, mode: persisted.mode & 0o777 }).toEqual({
+				uid: sharedUid,
+				gid: sharedGid,
+				mode: 0o640,
+			});
+		},
+	);
+
 	test.skipIf(process.platform !== "darwin")(
 		"legacy repair preserves custom Darwin ACLs differing from parent defaults",
 		async () => {
@@ -2593,9 +2787,11 @@ describe("copyExtendedAttributes", () => {
 		sourceAttrs: Map<string, Buffer>,
 		targetAttrs: Map<string, Buffer>,
 		denySet: boolean,
+		denyRemove = false,
 	) {
 		let lastErrno = 0;
 		const setCalls: Array<{ path: string; name: string; size: number }> = [];
+		const removeCalls: Array<{ path: string; name: string }> = [];
 		const ops: XattrOps = {
 			listXattr(path, buffer, size) {
 				if (path !== source) return -1;
@@ -2632,9 +2828,21 @@ describe("copyExtendedAttributes", () => {
 				targetAttrs.set(name, buffer === null ? Buffer.alloc(0) : Buffer.from(buffer.subarray(0, size)));
 				return 0;
 			},
+			removeXattr(path, name) {
+				removeCalls.push({ path, name });
+				if (denyRemove) {
+					lastErrno = 13;
+					return -1;
+				}
+				if (path !== target || !targetAttrs.delete(name)) {
+					lastErrno = os.constants.errno.ENODATA ?? 61;
+					return -1;
+				}
+				return 0;
+			},
 			errno: () => lastErrno,
 		};
-		return { ops, setCalls };
+		return { ops, setCalls, removeCalls };
 	}
 
 	test.skipIf(process.platform !== "linux")(
@@ -2675,6 +2883,42 @@ describe("copyExtendedAttributes", () => {
 		} finally {
 			FsMetadataTestHooks.xattrOps = original;
 		}
+	});
+
+	test.skipIf(process.platform !== "linux")("removes an inherited access ACL when the source has none", () => {
+		const source = "/migrate-source";
+		const target = "/migrate-target";
+		const sourceAttrs = new Map<string, Buffer>();
+		const targetAttrs = new Map([["system.posix_acl_access", posixAclValue()]]);
+		const { ops, removeCalls } = createXattrTestOps(source, target, sourceAttrs, targetAttrs, false);
+		const original = FsMetadataTestHooks.xattrOps;
+		FsMetadataTestHooks.xattrOps = ops;
+		try {
+			expect(() => copyExtendedAttributes(source, target)).not.toThrow();
+		} finally {
+			FsMetadataTestHooks.xattrOps = original;
+		}
+		expect(targetAttrs.has("system.posix_acl_access")).toBe(false);
+		expect(removeCalls).toEqual([{ path: target, name: "system.posix_acl_access" }]);
+	});
+
+	test.skipIf(process.platform !== "linux")("fails closed when an inherited access ACL cannot be removed", () => {
+		const source = "/migrate-source";
+		const target = "/migrate-target";
+		const sourceAttrs = new Map<string, Buffer>();
+		const targetAttrs = new Map([["system.posix_acl_access", posixAclValue()]]);
+		const { ops, removeCalls } = createXattrTestOps(source, target, sourceAttrs, targetAttrs, false, true);
+		const original = FsMetadataTestHooks.xattrOps;
+		FsMetadataTestHooks.xattrOps = ops;
+		try {
+			expect(() => copyExtendedAttributes(source, target)).toThrow(
+				/failed to remove inherited access control list: errno 13/,
+			);
+		} finally {
+			FsMetadataTestHooks.xattrOps = original;
+		}
+		expect(removeCalls).toEqual([{ path: target, name: "system.posix_acl_access" }]);
+		expect(targetAttrs.has("system.posix_acl_access")).toBe(true);
 	});
 
 	test("preserves Windows owner, group, DACL, and SACL including protected states", () => {

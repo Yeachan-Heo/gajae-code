@@ -5,6 +5,7 @@ export interface XattrOps {
 	listXattr(path: string, buffer: Buffer | null, size: number): number;
 	getXattr(path: string, name: string, buffer: Buffer | null, size: number): number;
 	setXattr(path: string, name: string, buffer: Buffer | null, size: number): number;
+	removeXattr(path: string, name: string): number;
 	errno(): number;
 }
 
@@ -25,6 +26,8 @@ const NO_XATTR_ERRNOS = new Set(
 interface DarwinAclOps {
 	getFile(path: string, type: number): number | bigint | null;
 	setFile(path: string, type: number, acl: number | bigint): number;
+	init(count: number): number | bigint | null;
+	getEntry(acl: number | bigint, entryId: number, entry: BigUint64Array): number;
 	free(acl: number | bigint): number;
 	errno(): number;
 }
@@ -91,7 +94,11 @@ interface WindowsStreamOps {
 }
 
 const ACL_TYPE_EXTENDED = 0x00000100;
+const ACL_FIRST_ENTRY = 0;
 const ACL_ERRNO_NO_ACL = 2;
+const ACL_ERRNO_INVALID_ARGUMENT = 22;
+const ACL_ERRNO_UNSUPPORTED = 45;
+const POSIX_ACCESS_ACL_XATTR = "system.posix_acl_access";
 const SE_FILE_OBJECT = 1;
 const OWNER_SECURITY_INFORMATION = 0x00000001;
 const GROUP_SECURITY_INFORMATION = 0x00000002;
@@ -127,12 +134,16 @@ function darwinAclOps(): DarwinAclOps {
 	const lib = dlopen("/usr/lib/libSystem.B.dylib", {
 		acl_get_file: { args: [FFIType.cstring, FFIType.i32], returns: FFIType.ptr },
 		acl_set_file: { args: [FFIType.cstring, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+		acl_init: { args: [FFIType.i32], returns: FFIType.ptr },
+		acl_get_entry: { args: [FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
 		acl_free: { args: [FFIType.ptr], returns: FFIType.i32 },
 		__error: { args: [], returns: FFIType.ptr },
 	});
 	const symbols = lib.symbols as unknown as {
 		acl_get_file: (path: string, type: number) => number | bigint | null;
 		acl_set_file: (path: string, type: number, acl: number | bigint) => number;
+		acl_init: (count: number) => number | bigint | null;
+		acl_get_entry: (acl: number | bigint, entryId: number, entry: ReturnType<typeof ptr>) => number;
 		acl_free: (acl: number | bigint) => number;
 		__error: () => ErrnoPointer;
 	};
@@ -140,10 +151,50 @@ function darwinAclOps(): DarwinAclOps {
 	darwinAclOpsCache = {
 		getFile: (path, type) => symbols.acl_get_file(path, type),
 		setFile: (path, type, acl) => symbols.acl_set_file(path, type, acl),
+		init: count => symbols.acl_init(count),
+		getEntry: (acl, entryId, entry) => symbols.acl_get_entry(acl, entryId, ptr(entry)),
 		free: acl => symbols.acl_free(acl),
 		errno: () => read.i32(errnoPointer),
 	};
 	return darwinAclOpsCache;
+}
+
+function verifyDarwinAclAbsent(ops: DarwinAclOps, target: string): void {
+	const current = ops.getFile(target, ACL_TYPE_EXTENDED);
+	if (!current) {
+		const err = ops.errno();
+		if (err === ACL_ERRNO_NO_ACL || err === ACL_ERRNO_UNSUPPORTED) return;
+		throw new Error(`failed to verify destination ACL removal: errno ${err}`);
+	}
+	try {
+		const entry = new BigUint64Array(1);
+		const present = ops.getEntry(current, ACL_FIRST_ENTRY, entry);
+		if (present === 0) {
+			throw new Error("staged inode retained an inherited access control list");
+		}
+		const err = ops.errno();
+		if (present !== -1 || (err !== ACL_ERRNO_INVALID_ARGUMENT && err !== ACL_ERRNO_UNSUPPORTED)) {
+			throw new Error(`failed to verify destination ACL removal: errno ${err}`);
+		}
+	} finally {
+		ops.free(current);
+	}
+}
+
+function clearDarwinAcl(target: string): void {
+	const ops = darwinAclOps();
+	const empty = ops.init(1);
+	if (!empty) {
+		throw new Error(`failed to prepare empty destination ACL: errno ${ops.errno()}`);
+	}
+	try {
+		if (ops.setFile(target, ACL_TYPE_EXTENDED, empty) !== 0) {
+			throw new Error(`failed to remove inherited destination ACL: errno ${ops.errno()}`);
+		}
+	} finally {
+		ops.free(empty);
+	}
+	verifyDarwinAclAbsent(ops, target);
 }
 
 function copyDarwinAcl(source: string, target: string): void {
@@ -151,7 +202,11 @@ function copyDarwinAcl(source: string, target: string): void {
 	const acl = ops.getFile(source, ACL_TYPE_EXTENDED);
 	if (!acl) {
 		const err = ops.errno();
-		if (err === ACL_ERRNO_NO_ACL) return;
+		if (err === ACL_ERRNO_NO_ACL) {
+			clearDarwinAcl(target);
+			return;
+		}
+		if (err === ACL_ERRNO_UNSUPPORTED) return;
 		throw new Error(`failed to read destination ACL: errno ${err}`);
 	}
 	try {
@@ -575,12 +630,17 @@ function xattrOps(): XattrOps {
 				args: [FFIType.cstring, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.i32],
 				returns: FFIType.i32,
 			},
+			lremovexattr: {
+				args: [FFIType.cstring, FFIType.cstring],
+				returns: FFIType.i32,
+			},
 			__errno_location: { args: [], returns: FFIType.ptr },
 		});
 		const symbols = lib.symbols as unknown as {
 			llistxattr: (path: string, buffer: Buffer | null, size: number) => number | bigint;
 			lgetxattr: (path: string, name: string, buffer: Buffer | null, size: number) => number | bigint;
 			lsetxattr: (path: string, name: string, buffer: Buffer | null, size: number, flags: number) => number;
+			lremovexattr: (path: string, name: string) => number;
 			__errno_location: () => ErrnoPointer;
 		};
 		const errnoPointer = symbols.__errno_location();
@@ -588,6 +648,7 @@ function xattrOps(): XattrOps {
 			listXattr: (path, buffer, size) => Number(symbols.llistxattr(path, buffer, size)),
 			getXattr: (path, name, buffer, size) => Number(symbols.lgetxattr(path, name, buffer, size)),
 			setXattr: (path, name, buffer, size) => symbols.lsetxattr(path, name, buffer, size, 0),
+			removeXattr: (path, name) => symbols.lremovexattr(path, name),
 			errno: () => read.i32(errnoPointer),
 		};
 		return xattrOpsCache;
@@ -604,6 +665,10 @@ function xattrOps(): XattrOps {
 			},
 			setxattr: {
 				args: [FFIType.cstring, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.i32],
+				returns: FFIType.i32,
+			},
+			removexattr: {
+				args: [FFIType.cstring, FFIType.cstring, FFIType.i32],
 				returns: FFIType.i32,
 			},
 			__error: { args: [], returns: FFIType.ptr },
@@ -626,6 +691,7 @@ function xattrOps(): XattrOps {
 				position: number,
 				options: number,
 			) => number;
+			removexattr: (path: string, name: string, options: number) => number;
 			__error: () => ErrnoPointer;
 		};
 		const errnoPointer = symbols.__error();
@@ -633,6 +699,7 @@ function xattrOps(): XattrOps {
 			listXattr: (path, buffer, size) => Number(symbols.listxattr(path, buffer, size, 1)),
 			getXattr: (path, name, buffer, size) => Number(symbols.getxattr(path, name, buffer, size, 0, 1)),
 			setXattr: (path, name, buffer, size) => symbols.setxattr(path, name, buffer, size, 0, 0),
+			removeXattr: (path, name) => symbols.removexattr(path, name, 1),
 			errno: () => read.i32(errnoPointer),
 		};
 		return xattrOpsCache;
@@ -692,8 +759,37 @@ export function copyExtendedAttributes(source: string, target: string): void {
 			const err = ops.errno();
 			throw new Error(`failed to preserve destination extended attribute "${name}": errno ${err}`);
 		}
+		if (!xattrMatchesTarget(ops, target, name, value, valueSize)) {
+			throw new Error(`failed to verify destination extended attribute "${name}": value mismatch`);
+		}
+	}
+	if (process.platform === "linux" && !names.includes(POSIX_ACCESS_ACL_XATTR)) {
+		removeInheritedPosixAccessAcl(ops, target);
 	}
 	if (process.platform === "darwin") copyDarwinAcl(source, target);
+}
+
+function removeInheritedPosixAccessAcl(ops: XattrOps, target: string): void {
+	const size = ops.getXattr(target, POSIX_ACCESS_ACL_XATTR, null, 0);
+	if (size < 0) {
+		const err = ops.errno();
+		if (NO_XATTR_ERRNOS.has(err)) return;
+		throw new Error(`failed to inspect staged access control list: errno ${err}`);
+	}
+	if (ops.removeXattr(target, POSIX_ACCESS_ACL_XATTR) < 0) {
+		const err = ops.errno();
+		if (!NO_XATTR_ERRNOS.has(err)) {
+			throw new Error(`failed to remove inherited access control list: errno ${err}`);
+		}
+	}
+	const remaining = ops.getXattr(target, POSIX_ACCESS_ACL_XATTR, null, 0);
+	if (remaining >= 0) {
+		throw new Error("staged inode retained an inherited access control list");
+	}
+	const err = ops.errno();
+	if (!NO_XATTR_ERRNOS.has(err)) {
+		throw new Error(`failed to verify staged access control list removal: errno ${err}`);
+	}
 }
 
 function xattrMatchesTarget(

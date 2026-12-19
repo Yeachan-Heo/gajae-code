@@ -75,8 +75,24 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 		);
 		try {
 			await handle.writeFile(content, "utf-8");
-			await handle.chmod(original.mode & 0o777);
+			if (process.platform !== "win32") {
+				const staged = await handle.stat();
+				if (staged.uid !== original.uid || staged.gid !== original.gid) {
+					try {
+						await handle.chown(original.uid, original.gid);
+					} catch (error) {
+						throw new Error(`failed to preserve destination ownership: ${(error as Error).message}`);
+					}
+					const preserved = await handle.stat();
+					if (preserved.uid !== original.uid || preserved.gid !== original.gid) {
+						throw new Error(
+							"failed to preserve destination ownership: staged inode ownership does not match destination",
+						);
+					}
+				}
+			}
 			copyExtendedAttributes(destination, tempFile);
+			await handle.chmod(original.mode & 0o777);
 			await handle.sync();
 		} finally {
 			await handle.close();

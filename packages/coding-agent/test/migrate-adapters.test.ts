@@ -290,6 +290,25 @@ test("rejects agents with unsupported-only tool restrictions", async () => {
 	);
 });
 
+test("unsupported-tool diagnostics do not echo raw frontmatter values", async () => {
+	const secret = "sk-secret-tool-metadata";
+	await writeFile(
+		".claude/agents/unsupported-metadata.md",
+		`---\nname: unsupported-metadata\ndescription: Agent with unsupported tools\ntools:\n  - NotebookEdit\n  - token: "${secret}"\n---\n\nYou are an agent with mixed metadata.\n`,
+	);
+
+	const result = await getAdapter("claude-code").collect(adapterOptions());
+	const diagnostic = result.diagnostics.find(
+		diagnostic =>
+			diagnostic.type === "agent" &&
+			diagnostic.status === "failed_invalid_source" &&
+			diagnostic.message.includes("maps to no supported GJC tools"),
+	);
+	expect(diagnostic).toBeDefined();
+	expect(diagnostic?.message).not.toContain(secret);
+	expect(JSON.stringify(result)).not.toContain(secret);
+});
+
 test("accepts agents with mixed supported/unsupported tools, keeping only supported", async () => {
 	await writeFile(
 		".claude/agents/mixed-tools.md",
