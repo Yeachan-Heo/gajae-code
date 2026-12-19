@@ -1,8 +1,8 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
-import { Input, matchesKey, truncateToWidth } from "@gajae-code/tui";
-import { formatDuration, formatNumber, sanitizeText } from "@gajae-code/utils";
+import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@gajae-code/tui";
+import { formatDuration, formatNumber, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
 import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
@@ -10,6 +10,15 @@ import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
 import { parseSessionEntries } from "../../session/session-manager";
 import { type FocusService, HostedFocus } from "../hosted-focus";
+import {
+	type HubSessionKind,
+	type HubSessionState,
+	hostedHubState,
+	hubAttentionCount,
+	isTerminalHubState,
+	summarizeHubStates,
+	taskHubState,
+} from "../hub-model";
 import type { ObservableSession, SessionObserverRegistry } from "../session-observer-registry";
 import { theme } from "../theme/theme";
 import {
@@ -24,8 +33,21 @@ import {
 } from "./transcript-viewer-overlay";
 
 type HostedRow = HostedSessionSummary | HostedFocusTarget;
+type HubRow = {
+	key: string;
+	kind: "Main" | HubSessionKind;
+	label: string;
+	id: string;
+	state?: HubSessionState;
+	activity?: string;
+	cwd?: string;
+	hostState?: string;
+};
 function hostedKey(child: HostedRow) {
 	return `GJC:${"handle" in child ? child.handle : child.sessionId}`;
+}
+function singleLine(text: string): string {
+	return sanitizeDisplayLine(text).replace(/\t/g, " ");
 }
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -130,6 +152,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#service?: FocusService;
 	#detail?: HostedFocus;
 	#views = new Map<string, TranscriptViewState>();
+	#lastEntrySignatures = new Map<string, string | undefined>();
+	#hostedStates = new Map<string, { turnRef: string; state: HubSessionState }>();
+	#polledHostedTurns = new Set<string>();
+	#hostedPollTimer?: ReturnType<typeof setTimeout>;
 	#newOutput = false;
 	#disposed = false;
 	#recipient?: HostedFocus;
@@ -146,6 +172,51 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 
 	get childCount(): number {
 		return this.#rows().filter(row => row.key !== "main").length;
+	}
+	get mainLabel(): string {
+		return this.#registry.getSessions().find(row => row.kind === "main")?.label ?? "Main";
+	}
+	get rosterSelectionKey(): string | undefined {
+		return this.#rosterKey ?? this.#selectedKey;
+	}
+	get composerMode(): "steer" | "prompt" | undefined {
+		if (this.#selectedKey?.startsWith("GJC:")) {
+			const child = this.#child();
+			if (!child || !("handle" in child) || child.hostState !== "open" || !this.#detail) return undefined;
+			if (!this.#detail.loaded || this.#detail.turnState === "Unavailable") return undefined;
+			return this.#detail.running ? "steer" : "prompt";
+		}
+		return this.#task()?.status === "active" && this.#intervene ? "steer" : undefined;
+	}
+	get composerLabel(): string {
+		if (this.#recipient) {
+			const { target } = this.#recipient;
+			const name = singleLine(target.label || target.sessionId);
+			return this.#recipient.running ? `Steer ${name} · GJC` : `Prompt ${name} · GJC · idle`;
+		}
+		const task = this.#task();
+		if (task) return `Steer ${task.id} · Task`;
+		return "Steer";
+	}
+	get hubNewOutput(): boolean {
+		return this.#newOutput;
+	}
+	hubSummary(): {
+		states: HubSessionState[];
+		taskCount: number;
+		gjcCount: number;
+		attention: number;
+		summary: string;
+	} {
+		const rows = this.#hubRows().filter(row => row.kind !== "Main");
+		const states = rows.flatMap(row => (row.state ? [row.state] : []));
+		return {
+			states,
+			taskCount: rows.filter(row => row.kind === "Task").length,
+			gjcCount: rows.filter(row => row.kind === "GJC").length,
+			attention: hubAttentionCount(states),
+			summary: summarizeHubStates(states),
+		};
 	}
 	#sending = false;
 	#notice = "";
@@ -182,7 +253,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			get footerControls() {
 				const detail = box.component ? box.component.#detail : undefined;
 				if (detail)
-					return `${detail.running ? "i:steer  " : ""}Esc:roster  G:follow  [/]:sessions  j/k:select  Enter:expand`;
+					return `${detail.running ? "i:steer  " : "i:prompt  "}Esc:roster  G:follow  [/]:sessions  j/k:select  Enter:expand`;
 				const canSteer = box.component
 					? box.component.#intervene && box.component.#task()?.status === "active"
 					: false;
@@ -208,12 +279,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#startOnRoster = options.startOnRoster === true;
 		if (this.#startOnRoster) {
 			this.#rosterKey = this.#rows()[0]?.key ?? "main";
+			this.#pollHostedStates();
 			return;
 		}
 		const recent = this.#mostRecent();
 		this.#selectedKey = recent ? `Task:${recent.id}` : this.#rows().find(row => row.key !== "main")?.key;
 		if (!this.#selectedKey) queueMicrotask(onDone);
 		this.#refreshCurrentSource();
+		this.#pollHostedStates();
 	}
 	#rows() {
 		const rows = this.#registry.getSessions().map(session => ({
@@ -225,6 +298,110 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				key: hostedKey(child),
 				text: `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`,
 			});
+		return rows;
+	}
+	#hostedPollPending(): boolean {
+		return (this.#hosted?.() ?? []).some(child => {
+			if (!("handle" in child) || child.hostState !== "open") return false;
+			const cached = this.#hostedStates.get(child.handle);
+			return !(cached && cached.turnRef === child.turn.clientRef && isTerminalHubState(cached.state));
+		});
+	}
+	#scheduleHostedPoll(): void {
+		if (this.#disposed || this.#hostedPollTimer !== undefined || !this.#hostedPollPending()) return;
+		const timer = setTimeout(() => {
+			this.#hostedPollTimer = undefined;
+			if (!this.#disposed) this.#pollHostedStates();
+		}, 1_000);
+		timer.unref?.();
+		this.#hostedPollTimer = timer;
+	}
+	#pollHostedStates(): void {
+		const service = this.#service;
+		if (!service) return;
+		if (this.#hostedPollTimer !== undefined) {
+			clearTimeout(this.#hostedPollTimer);
+			this.#hostedPollTimer = undefined;
+		}
+		for (const child of this.#hosted?.() ?? []) {
+			if (!("handle" in child) || child.hostState !== "open") continue;
+			const turnRef = child.turn.clientRef;
+			const cached = this.#hostedStates.get(child.handle);
+			if (cached?.turnRef === turnRef && isTerminalHubState(cached.state)) continue;
+			const key = `${child.handle}:${turnRef}`;
+			if (this.#polledHostedTurns.has(key)) continue;
+			this.#polledHostedTurns.add(key);
+			const acceptResult = (state: HubSessionState) => {
+				if (this.#disposed) return;
+				const current = this.#hosted?.().find(candidate => hostedKey(candidate) === hostedKey(child));
+				if (!current || !("handle" in current) || current.turn.clientRef !== turnRef) return;
+				this.#hostedStates.set(child.handle, { turnRef, state });
+				this.#requestRender();
+			};
+			void service
+				.result(child.handle, child.turn)
+				.then(result => {
+					const state: HubSessionState =
+						result.status === "in_flight" || result.status === "accepted"
+							? "Running"
+							: result.status === "terminal_ok"
+								? "Finished"
+								: result.status === "failed"
+									? "Error"
+									: result.status === "unknown"
+										? "Unavailable"
+										: "Waiting";
+					acceptResult(state);
+				})
+				.catch(() => {
+					acceptResult("Unavailable");
+				})
+				.finally(() => {
+					this.#polledHostedTurns.delete(key);
+					if (!this.#disposed) this.#scheduleHostedPoll();
+				});
+		}
+		if (this.#hostedPollPending()) this.#scheduleHostedPoll();
+	}
+	#hubRows(): HubRow[] {
+		const rows: HubRow[] = [];
+		for (const session of this.#registry.getSessions()) {
+			if (session.kind === "main") {
+				rows.push({ key: "main", kind: "Main", label: session.label, id: session.id });
+				continue;
+			}
+			const progress = session.progress;
+			rows.push({
+				key: `Task:${session.id}`,
+				kind: "Task",
+				label: session.label,
+				id: session.id,
+				state: taskHubState(session.status),
+				activity: progress?.currentTool ?? progress?.lastIntent,
+			});
+		}
+		for (const child of this.#hosted?.() ?? []) {
+			const key = hostedKey(child);
+			const detail = key === this.#selectedKey ? this.#detail : undefined;
+			const running = detail?.running === true;
+			const handle = "handle" in child ? child.handle : undefined;
+			const cached = handle ? this.#hostedStates.get(handle) : undefined;
+			const cachedState =
+				cached && "turn" in child && cached.turnRef === child.turn.clientRef ? cached.state : undefined;
+			const state =
+				detail && child.hostState === "open"
+					? detail.turnState
+					: (cachedState ?? hostedHubState(child.hostState, running));
+			rows.push({
+				key,
+				kind: "GJC",
+				label: child.label,
+				id: handle ?? child.sessionId,
+				state,
+				cwd: child.cwd,
+				hostState: child.hostState,
+			});
+		}
 		return rows;
 	}
 	#task(): ObservableSession | undefined {
@@ -272,15 +449,62 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	dispose() {
 		this.#disposed = true;
+		if (this.#hostedPollTimer !== undefined) {
+			clearTimeout(this.#hostedPollTimer);
+			this.#hostedPollTimer = undefined;
+		}
 		this.#detail?.dispose();
 	}
 	#child() {
 		return this.#hosted?.().find(row => hostedKey(row) === this.#selectedKey);
 	}
 	#assertRecipient(detail: HostedFocus) {
-		if (this.#disposed || this.#detail !== detail || this.#child()?.hostState !== "open" || !detail.running)
+		if (
+			this.#disposed ||
+			this.#detail !== detail ||
+			this.#child()?.hostState !== "open" ||
+			!detail.loaded ||
+			!detail.running
+		)
 			throw new Error("Child or run unavailable; draft retained.");
 		detail.service.assertFocus(detail.target);
+	}
+	#assertPromptable(detail: HostedFocus) {
+		if (this.#disposed || this.#detail !== detail || this.#child()?.hostState !== "open")
+			throw new Error("Host closed or attachment unavailable; draft retained.");
+		if (!detail.idle) throw new Error("Target is not confirmed idle; draft retained.");
+		detail.service.assertFocus(detail.target);
+	}
+	#unavailableReason(): string {
+		if (this.#selectedKey?.startsWith("GJC:")) {
+			const child = this.#child();
+			if (!child) return "Session target is unavailable; draft retained.";
+			if (!("handle" in child)) return "Missing owned handle; controls are unavailable.";
+			if (child.hostState === "closed") return "Host closed; transcript retained.";
+			if (child.hostState === "closing") return "Host is closing; controls are unavailable.";
+			if (child.hostState === "uncertain") return "Host state is uncertain; controls are unavailable.";
+			if (!this.#service) return "Hosted controls are unavailable in this session.";
+			if (!this.#detail) return "Transcript attachment is not ready; draft retained.";
+			if (this.#detail.status === "Child attachment or run unavailable")
+				return "Lost child attachment; draft retained.";
+			if (!this.#detail.loaded) return "Waiting for target state; draft retained.";
+			if (this.#detail.turnState === "Unavailable") return "Target state unavailable; draft retained.";
+			return "";
+		}
+		const task = this.#task();
+		if (!task) return "Session target is unavailable; draft retained.";
+		switch (task.status) {
+			case "paused":
+				return "Paused Task cannot be steered; draft retained.";
+			case "completed":
+				return "Finished Task is read-only; draft retained.";
+			case "failed":
+				return "Failed Task is read-only; draft retained.";
+			case "aborted":
+				return "Cancelled Task is read-only; draft retained.";
+			case "active":
+				return this.#intervene ? "" : "Missing owned live handle; draft retained.";
+		}
 	}
 	async #send(text: string): Promise<void> {
 		const task = this.#task();
@@ -289,16 +513,27 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#sending = true;
 		this.#notice = "Sending… Navigation locked";
 		this.#requestRender();
+		let refreshAfter = false;
 		try {
 			if (recipient) {
-				this.#assertRecipient(recipient);
 				const { target } = recipient;
-				const status = await recipient.steer(text);
-				this.#assertRecipient(recipient);
-				this.#notice = `Steer ${status} for ${target.sessionId}${status === "queued" ? "; takes effect at its next steering boundary." : "."}`;
+				if (recipient.running) {
+					this.#assertRecipient(recipient);
+					const status = await recipient.steer(text);
+					this.#assertRecipient(recipient);
+					this.#notice =
+						status === "queued"
+							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
+							: `Steer acknowledged for ${target.sessionId}.`;
+				} else {
+					this.#assertPromptable(recipient);
+					const turn = await recipient.prompt(text);
+					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
+					refreshAfter = true;
+				}
 			} else {
 				if (!this.#intervene || task?.status !== "active")
-					throw new Error("Steering is unavailable in this session.");
+					throw new Error(this.#unavailableReason() || "Steering is unavailable in this session.");
 				await this.#intervene(task.id, text);
 				this.#notice = `Steer queued for ${task.id}; takes effect at its next steering boundary.`;
 			}
@@ -306,15 +541,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#composer.setValue("");
 			this.#composing = false;
 		} catch (error) {
-			this.#notice = error instanceof Error ? error.message : String(error);
+			const message = error instanceof Error ? error.message : String(error);
+			this.#notice = message.includes("unconfirmed") ? "Delivery unconfirmed; retry the same draft." : message;
+			if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 		} finally {
 			this.#sending = false;
+			if (refreshAfter && this.#selectedKey?.startsWith("GJC:"))
+				this.#refreshCurrentSource({ preserveNotice: true });
 			this.#requestRender();
 		}
 	}
 	override render(width: number): string[] {
-		const line = (text: string) =>
-			truncateToWidth(sanitizeText(Bun.stripANSI(text)).replace(/[\r\n\t]/g, " "), width);
+		const line = (text: string) => truncateToWidth(singleLine(Bun.stripANSI(text)), width);
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
@@ -343,25 +581,193 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const footer: string[] = [];
 		if (this.#notice) footer.push(line(this.#notice));
 		if (this.#composing) {
-			footer.push(
-				line(
-					`Steer ${this.#recipient ? `${this.#recipient.target.sessionId} · GJC` : this.#task()?.id} — Enter:send  Esc:cancel`,
-				),
-			);
+			footer.push(line(`${this.composerLabel} — ${this.hubHint()}`));
 			this.#composer.focused = true;
 			footer.push(...this.#composer.render(width));
 		}
 		return [...lines.slice(0, Math.max(0, lines.length - footer.length)), ...footer];
 	}
 
-	refreshFromRegistry(): void {
-		if (this.#composing && !this.#recipient && !this.#sending && this.#task()?.status !== "active") {
-			this.#composing = false;
-			this.#notice = "Steer unavailable; draft retained.";
+	hubHelp(): string {
+		if (this.#composing) return this.hubHint();
+		if (this.onRoster) return "Tab/Shift+Tab:tabs  j/k:select  Enter:focus  Esc:main  ?:close";
+		return `Tab/Shift+Tab:tabs  j/k:select  Enter:expand  PgUp/PgDn:page  g/G:top/bottom  y:copy  r:raw  ${this.composerMode === "prompt" ? "i:prompt" : this.composerMode === "steer" ? "i:steer" : "i:unavailable"}  [/]:cycle  s:roster  Esc:roster  ?:close`;
+	}
+	hubHint(): string {
+		if (this.#composing)
+			return `Enter:${this.#recipient && !this.#recipient.running ? "send prompt" : "queue steer"}  Esc:leave composer`;
+		if (this.onRoster) return "j/k:select  Enter:focus  Esc:main";
+		const action = this.composerMode === "prompt" ? "i:prompt  " : this.composerMode === "steer" ? "i:steer  " : "";
+		return `${action}j/k:select  Enter:expand  G:follow  [/]:cycle  s:roster  Esc:roster`;
+	}
+	#hubStyledHeader(left: string, right: string, width: number): string {
+		const rightWidth = right ? visibleWidth(right) : 0;
+		if (right && width > rightWidth + 4) {
+			const clipped = truncateToWidth(left, width - rightWidth - 1);
+			const gap = Math.max(1, width - visibleWidth(clipped) - rightWidth);
+			return `${clipped}${" ".repeat(gap)}${right}`;
 		}
+		return truncateToWidth(left, width);
+	}
+	#hubRowLine(row: HubRow, selected: boolean, focused: boolean, width: number): string {
+		const cursor = selected && focused ? theme.fg("accent", ">") : " ";
+		const suffix =
+			row.kind === "Main"
+				? ""
+				: ` [${row.kind}] [${row.state ?? "Unavailable"}]${row.kind === "GJC" && row.hostState === "open" && row.state === "Finished" ? " · open" : ""}`;
+		const available = Math.max(1, width - 2 - visibleWidth(suffix));
+		const label = truncateToWidth(singleLine(row.label), available);
+		const styled = selected ? theme.fg("accent", label) : row.kind === "Main" ? theme.bold(label) : label;
+		return `${cursor} ${styled}${theme.fg("dim", suffix)}`;
+	}
+	renderHubRoster(width: number, height: number, options: { focused?: boolean } = {}): string[] {
+		const rows = this.#hubRows();
+		const selectionKey = options.focused ? (this.#rosterKey ?? this.#selectedKey) : this.#selectedKey;
+		let selected = rows.findIndex(row => row.key === selectionKey);
+		if (selected < 0) selected = 0;
+		const children = rows.filter(row => row.kind !== "Main");
+		const capacity = Math.max(1, height - 2);
+		const start = Math.max(0, Math.min(selected - Math.floor(capacity / 2), Math.max(0, rows.length - capacity)));
+		const visible = rows.slice(start, start + capacity);
+		const lines = [
+			theme.bold(theme.fg("accent", `Sessions [${children.length}]`)),
+			...visible.map((row, index) =>
+				this.#hubRowLine(row, start + index === selected, options.focused !== false, width),
+			),
+			visible.length < capacity ? "" : "",
+		];
+		const taskCount = children.filter(row => row.kind === "Task").length;
+		const gjcCount = children.filter(row => row.kind === "GJC").length;
+		const footer =
+			children.length === 0
+				? "No child sessions yet"
+				: `${children.length} children · Task ${taskCount} / GJC ${gjcCount}`;
+		while (lines.length < Math.max(1, height - 1)) lines.push("");
+		lines.push(truncateToWidth(theme.fg("dim", footer), width));
+		return lines.slice(0, Math.max(1, height)).map(line => truncateToWidth(line, width));
+	}
+	#hubPreviewLines(key: string | undefined, width: number): string[] {
+		const row = this.#hubRows().find(candidate => candidate.key === key);
+		if (!row) return [theme.fg("dim", "Session unavailable.")];
+		if (row.kind === "Main")
+			return [
+				theme.bold(singleLine(row.label)),
+				theme.fg("dim", "Main remains running underneath; Esc restores the editor."),
+			];
+		const header = this.#hubStyledHeader(
+			`${theme.bold(singleLine(row.label))} ${theme.fg("muted", `[${row.kind}]`)} ${theme.fg(row.state === "Error" ? "error" : "accent", `[${row.state}]`)}`,
+			"",
+			width,
+		);
+		return [
+			header,
+			...(row.cwd ? [truncateToWidth(theme.fg("dim", `cwd: ${singleLine(row.cwd)}`), width)] : []),
+			theme.fg("dim", "Enter:focus to open transcript"),
+		];
+	}
+	renderHubDetail(
+		width: number,
+		height: number,
+		options: { previewKey?: string; parentLabel?: string } = {},
+	): string[] {
+		if (options.previewKey && options.previewKey !== this.#selectedKey) {
+			return this.#hubPreviewLines(options.previewKey, width).slice(0, height);
+		}
+		const key = this.#selectedKey;
+		if (!key || key === "main") {
+			return this.#hubPreviewLines(key ?? "main", width).slice(0, height);
+		}
+		const row = this.#hubRows().find(candidate => candidate.key === key);
+		const parentLabel = options.parentLabel ?? this.mainLabel;
+		if (key.startsWith("GJC:") && !this.#detail) {
+			const child = this.#child();
+			if (!child) {
+				return [truncateToWidth(theme.fg("error", `Session unavailable: ${sanitizeText(key)}`), width)];
+			}
+			const state = row?.state ?? hostedHubState(child.hostState);
+			return [
+				this.#hubStyledHeader(
+					`${theme.bold(singleLine(child.label))} ${theme.fg("muted", "[GJC]")} [${state}]`,
+					"",
+					width,
+				),
+				truncateToWidth(
+					theme.fg("dim", `cwd: ${singleLine(child.cwd)}   parent: ${singleLine(parentLabel)}`),
+					width,
+				),
+				theme.fg("dim", "Last recorded host state only. Transcript and controls unavailable."),
+				...(this.#notice ? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3) : []),
+			].slice(0, height);
+		}
+		const isGjc = key.startsWith("GJC:");
+		const state: HubSessionState | undefined = row?.state;
+		const left = `${theme.bold(singleLine(row?.label ?? key))} ${theme.fg("muted", `[${row?.kind ?? (isGjc ? "GJC" : "Task")}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" ? theme.fg("dim", " · prompt available") : ""}`;
+		const follow = this.followingTail
+			? theme.fg("accent", "FOLLOW")
+			: this.#newOutput
+				? theme.fg("warning", "G:follow")
+				: "";
+		const header = [this.#hubStyledHeader(left, follow, width)];
+		if (isGjc) {
+			const child = this.#child();
+			const cwd = this.#detail?.target.cwd ?? child?.cwd ?? row?.cwd ?? "";
+			header.push(
+				truncateToWidth(
+					`${theme.fg("muted", `cwd: ${singleLine(cwd)}`)}   ${theme.fg("dim", `parent: ${singleLine(parentLabel)}`)}`,
+					width,
+				),
+			);
+			if (this.#detail?.status && this.#detail.status !== "Loading transcript…")
+				header.push(truncateToWidth(theme.fg("dim", sanitizeText(this.#detail.status)), width));
+		} else {
+			const task = this.#task();
+			const info = [task?.agent, row?.activity].filter(Boolean).join(" · ");
+			if (info) header.push(truncateToWidth(theme.fg("dim", singleLine(info)), width));
+		}
+		const noticeLines = this.#notice
+			? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3)
+			: [];
+		const footerLines = this.#footerLines().map(text => truncateToWidth(singleLine(text), width));
+		const composerLines: string[] = [];
+		if (this.#composing) {
+			composerLines.push(truncateToWidth(theme.fg("accent", this.composerLabel), width));
+			this.#composer.focused = !this.#sending;
+			composerLines.push(...this.#composer.render(width));
+		}
+		const fixedRows = header.length + noticeLines.length + footerLines.length + composerLines.length + 1;
+		const transcriptHeight = Math.max(1, height - fixedRows);
+		const transcript = this.renderEmbedded(width, transcriptHeight);
+		const paddedTranscript = [
+			...transcript.lines,
+			...Array(Math.max(0, transcriptHeight - transcript.lines.length)).fill(""),
+		];
+		const rangeLine = transcript.range ? [theme.fg("dim", transcript.range)] : [];
+		const lines = [...header, ...paddedTranscript, ...rangeLine, ...noticeLines, ...footerLines, ...composerLines];
+		const total =
+			header.length +
+			transcriptHeight +
+			rangeLine.length +
+			noticeLines.length +
+			footerLines.length +
+			composerLines.length;
+		while (lines.length < Math.min(height, total + Math.max(0, height - total))) lines.push("");
+		return lines.slice(0, height).map(line => truncateToWidth(line, width));
+	}
+
+	refreshFromRegistry(): void {
+		if (this.#composing && !this.#sending) {
+			const reason = this.#unavailableReason();
+			if (reason) {
+				this.#composing = false;
+				this.#recipient = undefined;
+				this.#notice = reason;
+				if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+			}
+		}
+		this.#pollHostedStates();
 		this.#refreshCurrentSource();
 	}
-	#refreshCurrentSource(): void {
+	#refreshCurrentSource(options: { preserveNotice?: boolean } = {}): void {
 		const child = this.#child();
 		if (this.#detail) {
 			if (
@@ -373,11 +779,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				return;
 			this.#detail.dispose();
 			this.#detail.running = false;
+			this.#detail.turnState = "Unavailable";
 			this.#detail.status = "Child or run unavailable";
-			this.#notice = "Child or run unavailable; draft retained.";
+			if (!options.preserveNotice)
+				this.#notice = this.#unavailableReason() || "Child or run unavailable; draft retained.";
 			if (!this.#sending) {
 				this.#composing = false;
 				this.#recipient = undefined;
+				if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 			}
 			if (child?.hostState !== "open" || this.#sending) return;
 		}
@@ -402,10 +811,25 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (!session?.sessionFile) {
 			this.#clearSource();
 			this.refresh(undefined, false);
+			this.#trackOutput();
 			return;
 		}
 		const preserveLayoutCache = this.#load(session.sessionFile);
 		this.refresh(undefined, preserveLayoutCache && !session.liveMessage && !session.liveTools?.size);
+		this.#trackOutput();
+	}
+	#trackOutput(): void {
+		const key = this.#selectedKey;
+		if (!key) return;
+		const last = this.#entries().at(-1);
+		const signature = last
+			? `${last.id}\u0000${last.kind}\u0000${last.label ?? ""}\u0000${last.payload.text}`
+			: undefined;
+		if (this.#lastEntrySignatures.has(key)) {
+			const previous = this.#lastEntrySignatures.get(key);
+			if (previous !== signature && !this.followingTail) this.#newOutput = true;
+		}
+		this.#lastEntrySignatures.set(key, signature);
 	}
 	override handleInput(keyData: string): void {
 		if (this.#composing) {
@@ -426,19 +850,29 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		if (keyData === "s" || (this.#startOnRoster && matchesKey(keyData, "escape"))) {
-			this.#rosterKey = this.#startOnRoster ? this.#selectedKey : this.#rows()[0]?.key;
+			this.#rosterKey = this.#startOnRoster ? (this.#selectedKey ?? this.#rows()[0]?.key) : this.#rows()[0]?.key;
 			return;
 		}
 		if (keyData === "i") {
+			const reason = this.#unavailableReason();
+			if (reason) {
+				this.#notice = reason;
+				if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+				return;
+			}
 			if (this.#detail) {
 				try {
-					this.#assertRecipient(this.#detail);
+					if (this.#detail.running) this.#assertRecipient(this.#detail);
+					else this.#assertPromptable(this.#detail);
 				} catch {
-					this.#notice = "Steer unavailable; draft retained.";
+					this.#notice = "Target unavailable; draft retained.";
 					return;
 				}
 				this.#recipient = this.#detail;
-			} else if (this.#task()?.status !== "active" || !this.#intervene) return;
+			} else if (this.#task()?.status !== "active" || !this.#intervene) {
+				this.#notice = reason || "Steering is unavailable in this session.";
+				return;
+			}
 			this.#composing = true;
 			this.#notice = "";
 			return;

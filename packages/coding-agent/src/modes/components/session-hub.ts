@@ -1,13 +1,34 @@
-import { Container, type KeyId, matchesKey, truncateToWidth } from "@gajae-code/tui";
+import { Container, type KeyId, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
 import type { IrcObservationLedger } from "../irc-observation-ledger";
 import { theme } from "../theme/theme";
+import { DynamicBorder } from "./dynamic-border";
 import { getIrcHistorySemanticProjection } from "./irc-history";
 import { type JobsOverlayCallbacks, JobsOverlayComponent, type JobsOverlayController } from "./jobs-overlay";
-import { buildJobsListItems } from "./jobs-overlay-model";
+import { buildJobsListItems, isJobFailure } from "./jobs-overlay-model";
 import type { SessionObserverOverlayComponent } from "./session-observer-overlay";
 
 const tabs = ["Sessions", "Jobs", "IRC"] as const;
 export type HubTab = (typeof tabs)[number];
+export const HUB_SPLIT_MIN_WIDTH = 100;
+
+function padToWidth(line: string, width: number): string {
+	const clipped = truncateToWidth(line, width);
+	return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
+}
+
+function fitLeftRight(left: string, right: string, width: number): string {
+	const rightWidth = right ? visibleWidth(right) : 0;
+	if (right && width > rightWidth + 8) {
+		const clipped = truncateToWidth(left, width - rightWidth - 2);
+		const gap = Math.max(2, width - visibleWidth(clipped) - rightWidth);
+		return `${clipped}${" ".repeat(gap)}${right}`;
+	}
+	return truncateToWidth(left, width);
+}
+
+function clean(text: string): string {
+	return text.replace(/[\r\n\t]/g, " ");
+}
 
 /** One focus owner. Inactive tabs retain their components, never their keyboard routes. */
 export class SessionHub extends Container {
@@ -19,6 +40,8 @@ export class SessionHub extends Container {
 	#help = false;
 	#missing = false;
 	#unsubscribeJobs?: () => void;
+	readonly #parentLabel: string;
+	readonly #formatKey: (key: KeyId) => string;
 	constructor(
 		readonly sessions: SessionObserverOverlayComponent,
 		readonly ledger: IrcObservationLedger,
@@ -27,8 +50,11 @@ export class SessionHub extends Container {
 		readonly callbacks: JobsOverlayCallbacks,
 		initial: HubTab = "Sessions",
 		id?: string,
+		options: { parentLabel?: string; formatKey?: (key: KeyId) => string } = {},
 	) {
 		super();
+		this.#parentLabel = options.parentLabel ?? "Main";
+		this.#formatKey = options.formatKey ?? (key => key);
 		this.#activate(initial);
 		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
 		this.#unsubscribeJobs = observer?.onChange?.(() => {
@@ -47,12 +73,53 @@ export class SessionHub extends Container {
 		this.#tab = tab;
 		if (tab === "Jobs" && this.observer) {
 			if (this.#jobs) this.#jobs.resume();
-			else this.#jobs = new JobsOverlayComponent(this.observer, this.callbacks);
+			else
+				this.#jobs = new JobsOverlayComponent(this.observer, this.callbacks, {
+					embedded: true,
+					includeSessionBacked: false,
+				});
 		}
 	}
 	override invalidate() {
 		this.sessions.invalidate();
 		this.#jobs?.invalidate();
+	}
+	#hubKeyLabel(): string {
+		const key = this.observeKeys[0];
+		if (!key) return "Esc";
+		const formatted = this.#formatKey(key);
+		return formatted.toLowerCase() === "esc" || formatted.toLowerCase() === "escape"
+			? "Esc"
+			: `Esc/${clean(formatted)}`;
+	}
+	#backHint(destination: string): string {
+		return `${this.#hubKeyLabel()}:${destination}`;
+	}
+	#jobsData() {
+		const snapshot = this.observer?.getSnapshot();
+		if (!snapshot) return { count: 0, attention: 0, summary: "Jobs unavailable", running: 0, failed: 0 };
+		const items = buildJobsListItems(snapshot, { includeSessionBacked: false });
+		const failedKeys = new Set<string>();
+		for (const job of [...(snapshot.jobs ?? []), ...(snapshot.foldedJobs ?? [])]) {
+			if (job.kind === "task" && !isJobFailure(job)) continue;
+			if (isJobFailure(job)) failedKeys.add(`${job.id}\u0000${job.generation}`);
+		}
+		const runningKeys = new Set<string>();
+		const jobIdentity = (job: { id: string; generation?: string }) => `${job.id}\u0000${job.generation ?? ""}`;
+		for (const monitor of snapshot.monitors) {
+			if (monitor.status === "running" && !monitor.backgrounded) runningKeys.add(jobIdentity(monitor));
+		}
+		for (const job of snapshot.jobs ?? []) {
+			if (job.kind !== "task" && job.status === "running") runningKeys.add(jobIdentity(job));
+		}
+		const running = runningKeys.size + (snapshot.crons ?? []).filter(cron => cron.firing === true).length;
+		const failed = failedKeys.size;
+		const attention = snapshot.failedUnacknowledged || failed > 0 ? Math.max(1, failed) : 0;
+		const summary =
+			items.length === 0
+				? "No non-session jobs"
+				: `Running ${running} · Failed ${failed} · Monitors ${snapshot.activeMonitorCount} · Cron ${snapshot.activeCronCount}`;
+		return { count: items.length, attention, summary, running, failed };
 	}
 	handleInput(data: string) {
 		this.#missing = false;
@@ -81,11 +148,15 @@ export class SessionHub extends Container {
 			return;
 		}
 		if (this.#tab === "Sessions") this.sessions.handleInput(key);
-		else if (this.#tab === "Jobs" && this.#jobs) {
-			if (matchesKey(key, "escape")) this.#jobs.back();
-			else this.#jobs.handleInput(key);
+		else if (this.#tab === "Jobs") {
+			if (!this.#jobs) {
+				if (matchesKey(key, "escape")) this.callbacks.close();
+			} else if (matchesKey(key, "escape")) {
+				if (this.#jobs.inDetail || this.#jobs.confirming) this.#jobs.back();
+				else this.#jobs.handleInput(key);
+			} else this.#jobs.handleInput(key);
 		} else if (matchesKey(key, "escape")) this.callbacks.close();
-		else if (this.#tab === "IRC") {
+		else {
 			const current = this.#ircTop ?? this.#ircEnd;
 			if (key === "g") this.#ircTop = 0;
 			else if (key === "G") this.#ircTop = undefined;
@@ -95,69 +166,141 @@ export class SessionHub extends Container {
 			else if (matchesKey(key, "pageDown")) this.#ircTop = Math.min(this.#ircEnd, current + this.#ircHeight);
 		}
 	}
-	#history(width: number) {
+	#renderIrc(width: number, height: number): string[] {
 		const { lines } = getIrcHistorySemanticProjection(this.ledger, width);
-		if (!lines.length) return ["No IRC observations  Esc:main"];
-		this.#ircHeight = Math.max(1, (process.stdout.rows || 40) - 2);
+		if (!lines.length) return [truncateToWidth(theme.fg("dim", "No IRC observations yet"), width)];
+		this.#ircHeight = Math.max(1, height);
 		this.#ircEnd = Math.max(0, lines.length - this.#ircHeight);
 		const top = Math.min(this.#ircTop ?? this.#ircEnd, this.#ircEnd);
 		const visible = lines.slice(top, top + this.#ircHeight).map(line => {
 			if (line.kind === "body" && line.observationId) this.ledger.markPresented(line.observationId);
-			return truncateToWidth(line.kind === "header" ? theme.fg("accent", line.text) : line.text, width);
+			const text = clean(line.text);
+			if (line.kind === "header") return truncateToWidth(theme.fg("accent", text), width);
+			if (line.kind === "elision") return truncateToWidth(theme.fg("warning", text), width);
+			return truncateToWidth(text, width);
 		});
+		return visible;
+	}
+	#renderSessions(width: number, height: number): string[] {
+		if (width >= HUB_SPLIT_MIN_WIDTH) {
+			const rosterWidth = Math.min(34, Math.max(26, Math.floor(width * 0.27)));
+			const detailWidth = Math.max(10, width - rosterWidth - 3);
+			const focused = this.sessions.onRoster;
+			const roster = this.sessions.renderHubRoster(rosterWidth, height, { focused });
+			const detail = this.sessions.renderHubDetail(detailWidth, height, {
+				previewKey: focused ? this.sessions.rosterSelectionKey : undefined,
+				parentLabel: this.#parentLabel,
+			});
+			const separator = theme.fg("border", ` ${theme.boxSharp.vertical} `);
+			const lines: string[] = [];
+			for (let index = 0; index < height; index++) {
+				const left = padToWidth(roster[index] ?? "", rosterWidth);
+				const right = truncateToWidth(detail[index] ?? "", detailWidth);
+				lines.push(truncateToWidth(`${left}${separator}${right}`, width));
+			}
+			return lines;
+		}
+		if (this.sessions.onRoster) return this.sessions.renderHubRoster(width, height, { focused: true });
+		return this.sessions.renderHubDetail(width, height, { parentLabel: this.#parentLabel });
+	}
+	#renderJobs(width: number, height: number): string[] {
+		if (!this.observer)
+			return [truncateToWidth(theme.fg("dim", "Jobs observer unavailable in this session."), width)];
+		if (!this.#jobs) return [truncateToWidth(theme.fg("dim", "Jobs unavailable"), width)];
+		this.#jobs.setViewportHeight(height);
+		const lines = this.#jobs.render(width);
+		return Array.from({ length: height }, (_, index) => truncateToWidth(lines[index] ?? "", width));
+	}
+	#hint(): string {
+		if (this.#tab === "Sessions") {
+			const sessionHint = this.sessions.hubHint().replace("Esc:", `${this.#hubKeyLabel()}:`);
+			if (this.sessions.composing) return this.#help ? this.sessions.hubHelp() : sessionHint;
+			return this.#help
+				? `${this.sessions.hubHelp().replace("Esc:", `${this.#hubKeyLabel()}:`)}  Tab:tabs  ?:close`
+				: `${sessionHint}  Tab:tabs  ?:help`;
+		}
+		if (this.#tab === "Jobs") {
+			const back = this.#backHint("main");
+			if (!this.#jobs) return `${back}  Tab:tabs  ?:help`;
+			if (this.#jobs.confirming) return "y:confirm  n/Esc:cancel";
+			if (this.#jobs.inDetail)
+				return this.#help
+					? "Tab/Shift+Tab:tabs  j/k:select  Enter:choose  Esc:list  ?:close"
+					: "j/k:select  Enter:choose  Esc:list  Tab:tabs  ?:help";
+			return this.#help
+				? "Tab/Shift+Tab:tabs  j/k:select  Enter:detail  Esc:main  ?:close"
+				: `j/k:select  Enter:detail  ${this.#backHint("main")}  Tab:tabs  ?:help`;
+		}
+		return this.#help
+			? "Tab/Shift+Tab:tabs  j/k:scroll  PgUp/PgDn:page  g:first  G:follow  Esc:main  ?:close"
+			: `j/k:scroll  g:first  G:follow  ${this.#backHint("main")}  Tab:tabs  ?:help`;
+	}
+	#headerLines(width: number): string[] {
+		const sessions = this.sessions.hubSummary();
+		const jobs = this.#jobsData();
+		const title = `Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
+		const rightHint = this.sessions.composing || this.#jobs?.confirming ? "" : "Tab:tabs  ?:help";
+		const tabEntries: { name: HubTab; label: string }[] = [
+			{
+				name: "Sessions",
+				label: `Sessions ${sessions.states.length}${sessions.attention > 0 ? ` !${sessions.attention}` : ""}`,
+			},
+			{ name: "Jobs", label: `Jobs ${jobs.count}${jobs.attention > 0 ? ` !${jobs.attention}` : ""}` },
+			{ name: "IRC", label: `IRC ${this.ledger.unreadCount} unread` },
+		];
+		const tabsLine = tabEntries
+			.map(tab => {
+				if (tab.name === this.#tab) return theme.bg("selectedBg", theme.bold(theme.fg("text", `[${tab.label}]`)));
+				return theme.fg("muted", tab.label);
+			})
+			.join("  ");
+		const summary =
+			this.#tab === "Sessions"
+				? sessions.summary
+				: this.#tab === "Jobs"
+					? jobs.summary
+					: `${this.ledger.unreadCount} unread · ${this.ledger.getHistoryRecords().length} retained`;
 		return [
-			...visible,
-			truncateToWidth(
-				`${top + 1}-${top + visible.length}/${lines.length}  j/k:scroll  g:first  G:follow  Esc:main`,
-				width,
-			),
+			fitLeftRight(` ${theme.bold(clean(title))}`, rightHint ? `${rightHint} ` : "", width),
+			` ${truncateToWidth(tabsLine, Math.max(1, width - 1))}`,
+			` ${truncateToWidth(theme.fg("muted", clean(summary)), Math.max(1, width - 1))}`,
 		];
 	}
 	override render(width: number) {
-		const body =
-			this.#tab === "Sessions"
-				? this.sessions.render(width)
-				: this.#tab === "Jobs"
-					? (this.#jobs?.render(width) ?? ["Jobs unavailable"])
-					: this.#history(width);
-		const snapshot = this.observer?.getSnapshot();
-		const counts = [
-			this.sessions.childCount,
-			snapshot ? `${buildJobsListItems(snapshot).length}${snapshot.failedUnacknowledged ? " !" : ""}` : "—",
-			`${this.ledger.unreadCount} unread`,
+		const height = Math.max(1, process.stdout.rows || 40);
+		const bordered = height >= 10;
+		const headerRows = bordered ? 0 : height >= 4 ? 1 : 0;
+		const hintVisible = bordered || height >= 6;
+		const bodyHeight = bordered ? Math.max(1, height - 7) : Math.max(1, height - headerRows - (hintVisible ? 1 : 0));
+		let body: string[];
+		if (this.#tab === "Sessions") body = this.#renderSessions(width, bodyHeight);
+		else if (this.#tab === "Jobs") body = this.#renderJobs(width, bodyHeight);
+		else body = this.#renderIrc(width, bodyHeight).map(line => truncateToWidth(line, width));
+		if (this.#missing) {
+			body = [
+				truncateToWidth(theme.fg("warning", "Target unavailable or ambiguous; select a row."), width),
+				...body.slice(0, Math.max(0, bodyHeight - 1)),
+			];
+		}
+		body = Array.from({ length: bodyHeight }, (_, index) => truncateToWidth(body[index] ?? "", width));
+		let header: string[];
+		let hint: string | undefined;
+		if (bordered) {
+			header = this.#headerLines(width);
+			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
+		} else {
+			const tabsLine = this.#headerLines(width)[1] ?? "";
+			header = height >= 4 ? [tabsLine] : [];
+			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
+		}
+		const lines = [
+			...(bordered ? new DynamicBorder().render(width) : []),
+			...header,
+			...(bordered ? new DynamicBorder().render(width) : []),
+			...body,
+			...(hint ? [hint] : []),
+			...(bordered ? new DynamicBorder().render(width) : []),
 		];
-		const header = tabs
-			.map((name, i) => {
-				const label = `${name} ${counts[i]}`;
-				return this.#tab === name ? theme.fg("accent", `[${label}]`) : label;
-			})
-			.join("  ");
-		const local = this.#tab === "Sessions" ? this.sessions.composing : this.#tab === "Jobs" && this.#jobs?.confirming;
-		const hints = local ? "" : "  ?:help  Tab/Shift+Tab:switch";
-		const help =
-			this.#tab === "Sessions"
-				? this.sessions.onRoster
-					? "j/k:select  Enter:focus  Esc:main"
-					: "[/]:cycle  s:roster  G:follow  Esc:roster"
-				: this.#tab === "Jobs"
-					? "j/k:select  Enter:choose  Esc:back"
-					: "j/k:scroll  g:first  G:follow  Esc:main";
-		const footer =
-			this.#tab !== "Jobs"
-				? ""
-				: !this.#jobs
-					? "Esc:main"
-					: this.#jobs.confirming
-						? "y:confirm  n/Esc:cancel"
-						: this.#jobs.inDetail
-							? "j/k:select  Enter:choose  Esc:list"
-							: "j/k:select  Enter:detail  Esc:main";
-		return [
-			truncateToWidth(`${header}${hints}`, width),
-			...(this.#missing ? [truncateToWidth("Target unavailable or ambiguous; select a row.", width)] : []),
-			...(this.#help ? [truncateToWidth(`Left/Right:tabs  ${help}`, width)] : []),
-			...body.map(row => truncateToWidth(row, width)),
-			...(footer ? [truncateToWidth(footer, width)] : []),
-		];
+		return lines.slice(0, height).map(line => truncateToWidth(line, width));
 	}
 }

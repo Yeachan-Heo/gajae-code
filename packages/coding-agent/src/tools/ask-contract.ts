@@ -730,7 +730,11 @@ export function recoverRoundZeroIntentContract(
 
 	if (
 		!question.options.every(
-			option => isPlainRecord(option) && hasExactOwnKeys(option, ["label"]) && typeof option.label === "string",
+			option =>
+				isPlainRecord(option) &&
+				hasExactOwnKeys(option, ["label", "is_approval_option"], ["label"]) &&
+				typeof option.label === "string" &&
+				(!Object.hasOwn(option, "is_approval_option") || typeof option.is_approval_option === "boolean"),
 		)
 	)
 		return { outcome: "reject" };

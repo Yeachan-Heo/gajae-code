@@ -300,4 +300,26 @@ describe("focused sub-session", () => {
 		expect(overlay.render(100).join("\n")).toContain("steer was not sent");
 		expect(overlay.render(100).join("\n")).toContain("hello");
 	});
+
+	test("streamed Task live message updates show the off-tail notice", () => {
+		const { bus, registry } = setup();
+		emit(bus, "a", { type: "message_start", message: assistant("first phrase") });
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
+		overlay.focusSession("a");
+		overlay.render(100);
+		overlay.handleInput("g");
+		emit(bus, "a", {
+			type: "message_update",
+			message: assistant("first phrase expanded"),
+			assistantMessageEvent: {
+				type: "text_delta",
+				contentIndex: 0,
+				delta: " expanded",
+				partial: assistant("first phrase expanded"),
+			},
+		} as AgentEvent);
+		overlay.refreshFromRegistry();
+		expect(overlay.hubNewOutput).toBe(true);
+		expect(overlay.render(100).join("\n")).toContain("New output — G to follow");
+	});
 });
