@@ -29,6 +29,24 @@ export class MCPPoolConfigError extends Error {
  * Excludes session/environment-specific pool fields so a hosted child can bind
  * its live connection to the server the parent actually authorized.
  */
+function commandResolvesThroughPath(command: string): boolean {
+	return !command.includes("/") && !command.includes("\\") && !/^[A-Za-z]:/.test(command);
+}
+
+function commandResolutionEnvironment(config: MCPServerConfig): { path: string; pathExt: string } {
+	const environment = effectiveEnvironment(config, {});
+	const read = (name: string): string => {
+		const platformName = process.platform === "win32" ? name.toUpperCase() : name;
+		let value = "";
+		for (const [key, entry] of Object.entries(environment)) {
+			const normalized = process.platform === "win32" ? key.toUpperCase() : key;
+			if (normalized === platformName) value = entry;
+		}
+		return sha256(value);
+	};
+	return { path: read("PATH"), pathExt: read("PATHEXT") };
+}
+
 export function computeMCPImplementationIdentity(serverName: string, config: MCPServerConfig): string {
 	if (config.type === "http" || config.type === "sse") {
 		const headers = Object.entries(config.headers ?? {})
@@ -53,7 +71,7 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 	return sha256(
 		JSON.stringify({
-			schemaVersion: 1,
+			schemaVersion: 2,
 			serverName,
 			transport: "stdio",
 			command: config.command,
@@ -61,6 +79,9 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 			cwd: config.cwd ?? "",
 			env,
 			noInheritEnv: config.noInheritEnv === true,
+			...(commandResolvesThroughPath(config.command)
+				? { commandResolutionEnvironment: commandResolutionEnvironment(config) }
+				: {}),
 		}),
 	);
 }
