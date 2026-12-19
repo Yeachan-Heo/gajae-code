@@ -10,6 +10,7 @@ import { SessionObserverRegistry } from "../src/modes/session-observer-registry"
 import { initTheme } from "../src/modes/theme/theme";
 import {
 	type SubsessionChild,
+	SubsessionError,
 	SubsessionService,
 	type SubsessionTranscriptPage,
 	type SubsessionTurn,
@@ -479,6 +480,57 @@ test("a definite pre-effect prompt rejection releases the retry identity", async
 	await flush();
 	expect(refs).toHaveLength(2);
 	expect(refs[1]).not.toBe(refs[0]);
+	await f.dispose();
+});
+
+test("a retained preflight rejection surfaces definitively while preserving the draft for a fresh attempt", async () => {
+	const f = await fixture({ withTasks: false });
+	f.focus(f.beta.handle);
+	await flush();
+	const refs: string[] = [];
+	f.children.get("beta")!.prompt = async (_text, clientRef) => {
+		refs.push(clientRef);
+		if (refs.length === 1)
+			throw new SubsessionError(
+				"prompt_rejected",
+				"The submission was rejected before it was accepted. It never ran and was not recorded in the transcript; submit it again.",
+			);
+		return { clientRef, turnId: "next", commandId: "next" };
+	};
+	f.keys("i");
+	for (const char of "summarize") f.keys(char);
+	f.keys("\r");
+	await flush();
+	expect(f.view(120, 36)).toContain("rejected before it was accepted");
+	expect(f.view(120, 36)).toContain("summarize");
+	expect(f.view(120, 36)).not.toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).not.toBe(refs[0]);
+	expect(f.view(120, 36)).toContain("Prompt accepted for beta");
+	await f.dispose();
+});
+
+test("short terminals size the embedded Jobs selector to the Hub body and keep selection visible", async () => {
+	const f = await fixture({
+		initial: "Jobs",
+		withTasks: false,
+		jobs: {
+			...EMPTY_JOBS_SNAPSHOT,
+			monitors: [
+				{ id: "job-1", label: "first job", status: "running", startTime: 1 },
+				{ id: "job-2", label: "second job", status: "running", startTime: 2 },
+				{ id: "job-3", label: "third job", status: "running", startTime: 3 },
+				{ id: "job-4", label: "fourth job", status: "running", startTime: 4 },
+			],
+		},
+	});
+	f.keys("j", "j", "j");
+	const view = f.view(80, 10);
+	expect(view).toContain("fourth job");
+	f.keys("\r");
+	expect(f.view(80, 10)).toContain("fourth job");
 	await f.dispose();
 });
 
