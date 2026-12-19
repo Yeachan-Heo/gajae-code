@@ -9,3 +9,4 @@
 - Artifact-only crash-gap repair preserves a bounded Ralplan run's execution boundary without enabling automatic handoff.
 - Verdict-handoff Ask selections are recorded in trusted mission state and carried through the autoresearch-to-Ralplan handoff; conflicting or missing boundaries are rejected before final admission.
 - Same-slug conclusive autoresearch intake and slugless legacy conclusive receipts require explicit clear before reuse, and interrupted retirement recovers dotted-prefix mission slugs.
+- Slugless base-era conclusive verdicts stay handoff-conclusive across generation upgrades, and every conclusive autoresearch handoff requires a persisted post-verdict choice authorizing the requested target before dispatch.

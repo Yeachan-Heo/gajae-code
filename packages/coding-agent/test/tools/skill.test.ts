@@ -18,6 +18,7 @@ import {
 	autoresearchRunsStore,
 	autoresearchWrite,
 	getAutoresearchPaths,
+	prepareAutoresearchHandoffState,
 	recordAutoresearchHandoffChoice,
 } from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import * as stateRuntime from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
@@ -851,7 +852,7 @@ describe("SkillTool", () => {
 				mode: "web" as const,
 				slug: "completed-research",
 			};
-			await autoresearchWrite(mission);
+			const written = await autoresearchWrite(mission);
 			await autoresearchLogRun({
 				cwd,
 				sessionId,
@@ -876,6 +877,14 @@ describe("SkillTool", () => {
 				evaluator: "mission-agent",
 			});
 			expect(verdict.criticReceipt).toEqual(critic);
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				expectedMissionId: written.mission.missionId!,
+				target: "ralplan",
+				executionBoundary: "plan-only",
+				selectedOption: "ralplan",
+			});
 
 			const paths = getAutoresearchPaths(cwd, sessionId);
 			const captured: CapturedSend[] = [];
@@ -1028,6 +1037,17 @@ describe("SkillTool", () => {
 				},
 			];
 			await Bun.write(paths.ledgerPath, `${legacyLedger.map(row => JSON.stringify(row)).join("\n")}\n`);
+			const opened = await prepareAutoresearchHandoffState(cwd, sessionId);
+			expect(opened.missionId).toBeDefined();
+			expect(opened.conclusive).toBe(true);
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				expectedMissionId: opened.missionId!,
+				target: "ralplan",
+				executionBoundary: "plan-only",
+				selectedOption: "ralplan",
+			});
 			const captured: CapturedSend[] = [];
 			const session = createSession(cwd, [autoresearch, ralplan], captured, {
 				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
@@ -1063,7 +1083,7 @@ describe("SkillTool", () => {
 			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
 			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
 			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
-			await autoresearchWrite({
+			const written = await autoresearchWrite({
 				cwd,
 				sessionId,
 				objective: "Measure the tokenizer hot path",
@@ -1077,6 +1097,14 @@ describe("SkillTool", () => {
 				evidence: ["mission completed"],
 				caveats: [],
 				evaluator: "mission-agent",
+			});
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				expectedMissionId: written.mission.missionId!,
+				target: "ralplan",
+				executionBoundary: "plan-only",
+				selectedOption: "ralplan",
 			});
 			const session = createSession(cwd, [autoresearch, ralplan], [], {
 				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
@@ -1261,6 +1289,195 @@ describe("SkillTool", () => {
 					args: "--execution-boundary plan-only measure the tokenizer hot path",
 				}),
 			).rejects.toThrow('the user selected "deep-interview" for this handoff, not "ralplan"');
+			expect(captured).toHaveLength(0);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a conclusive autoresearch handoff without a recorded post-verdict choice", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ultragoal: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ultragoal = await makeSkill("ultragoal", "---\nname: ultragoal\n---\nGo");
+			await autoresearchWrite({
+				cwd,
+				sessionId,
+				objective: "Measure the tokenizer hot path",
+				mode: "web",
+				slug: "missing-choice-research",
+			});
+			await autoresearchIssueVerdict({
+				cwd,
+				sessionId,
+				status: { disposition: "conclusive" },
+				evidence: ["mission completed"],
+				caveats: [],
+				evaluator: "mission-agent",
+			});
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ultragoal], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(tool.execute("missing-choice-ultragoal", { name: "ultragoal" })).rejects.toThrow(
+				"requires a recorded post-verdict handoff choice",
+			);
+			expect(captured).toHaveLength(0);
+			expect((await autoresearchRead(cwd, sessionId)).exists).toBe(true);
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ultragoal) await safeRm(ultragoal.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("fails closed for a slugless legacy conclusive mission until a bound choice is recorded", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			const paths = getAutoresearchPaths(cwd, sessionId);
+			await fs.mkdir(paths.dir, { recursive: true });
+			await Bun.write(
+				paths.missionPath,
+				JSON.stringify({
+					objective: "Legacy mission",
+					mode: "web",
+					deliverables: [],
+					constraints: [],
+					assumptions: [],
+					slug: "legacy-mission",
+					intake: "cold",
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-01-01T00:00:30.000Z",
+				}),
+			);
+			await Bun.write(
+				paths.ledgerPath,
+				`${JSON.stringify({
+					eventId: "legacy-verdict",
+					event: "verdict_issued",
+					timestamp: "2026-01-01T00:01:00.000Z",
+					verdictReceipt: {
+						receiptId: "legacy-receipt",
+						status: { disposition: "conclusive" },
+						evidence: ["legacy verdict"],
+						caveats: [],
+						evaluator: "mission-agent",
+						issuedAt: "2026-01-01T00:01:00.000Z",
+					},
+				})}\n`,
+			);
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(
+				tool.execute("slugless-boundaryless", {
+					name: "ralplan",
+					args: "--execution-boundary plan-only measure the tokenizer hot path",
+				}),
+			).rejects.toThrow("requires a bound execution boundary");
+			expect(captured).toHaveLength(0);
+
+			const opened = await prepareAutoresearchHandoffState(cwd, sessionId);
+			expect(opened.missionId).toBeDefined();
+			expect(opened.conclusive).toBe(true);
+			expect(opened.selection).toBeUndefined();
+			await recordAutoresearchHandoffChoice({
+				cwd,
+				sessionId,
+				expectedMissionId: opened.missionId!,
+				target: "ralplan",
+				executionBoundary: "plan-only",
+				selectedOption: "ralplan",
+			});
+
+			const result = await tool.execute("slugless-bound", { name: "ralplan" });
+			expect(captured).toHaveLength(1);
+			expect(result.details).toMatchObject({ name: "ralplan", autoresearchMissionRetirementFailed: true });
+			expect(await readModeState(cwd, "ralplan", sessionId)).toMatchObject({
+				active: true,
+				execution_boundary: "plan-only",
+				handoff_from: "autoresearch",
+			});
+		} finally {
+			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });
+			if (ralplan) await safeRm(ralplan.baseDir, { recursive: true, force: true });
+			await safeRm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("fails closed for a stale slugless legacy conclusive handoff in the skill tool", async () => {
+		const cwd = await makeTempCwd();
+		const sessionId = "s1";
+		let autoresearch: Skill | undefined;
+		let ralplan: Skill | undefined;
+		try {
+			await writeCallerModeState(cwd, "autoresearch", "verdict", sessionId);
+			autoresearch = await makeSkill("autoresearch", "---\nname: autoresearch\n---\nResearch");
+			ralplan = await makeSkill("ralplan", "---\nname: ralplan\n---\nPlan");
+			const paths = getAutoresearchPaths(cwd, sessionId);
+			await fs.mkdir(paths.dir, { recursive: true });
+			await Bun.write(
+				paths.missionPath,
+				JSON.stringify({
+					objective: "Legacy mission",
+					mode: "web",
+					deliverables: [],
+					constraints: [],
+					assumptions: [],
+					slug: "legacy-mission",
+					intake: "cold",
+					createdAt: "2026-01-01T00:00:00.000Z",
+					updatedAt: "2026-01-01T00:03:00.000Z",
+				}),
+			);
+			await Bun.write(
+				paths.ledgerPath,
+				`${JSON.stringify({
+					eventId: "legacy-verdict-without-slug",
+					event: "verdict_issued",
+					timestamp: "2026-01-01T00:01:00.000Z",
+					verdictReceipt: {
+						receiptId: "legacy-receipt",
+						status: { disposition: "conclusive" },
+						evidence: ["legacy verdict"],
+						caveats: [],
+						evaluator: "mission-agent",
+						issuedAt: "2026-01-01T00:01:00.000Z",
+					},
+				})}\n`,
+			);
+			const captured: CapturedSend[] = [];
+			const session = createSession(cwd, [autoresearch, ralplan], captured, {
+				getActiveSkillState: () => ({ skill: "autoresearch", session_id: sessionId }),
+				getActiveSkillPhase: () => "verdict",
+			});
+			const tool = SkillTool.createIf(session);
+			if (!tool) throw new Error("Expected skill tool");
+
+			await expect(tool.execute("stale-slugless", { name: "ralplan" })).rejects.toThrow(
+				"ambiguous legacy conclusive autoresearch verdict",
+			);
 			expect(captured).toHaveLength(0);
 		} finally {
 			if (autoresearch) await safeRm(autoresearch.baseDir, { recursive: true, force: true });

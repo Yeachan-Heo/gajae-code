@@ -237,10 +237,30 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 						? await readAutoresearchHandoffState(cwd, resolutionSessionId)
 						: { missionExists: false, conclusive: false };
 					autoresearchMissionId = handoffState.missionId;
+					if (handoffState.ambiguousLegacyConclusive && !handoffState.conclusive) {
+						throw new ToolError(
+							"skill tool: ambiguous legacy conclusive autoresearch verdict cannot be identity-matched; issue a fresh verdict or run `gjc autoresearch clear` before handoff",
+						);
+					}
 					const selection = handoffState.selection;
 					if (selection && selection.target !== requestedName) {
 						throw new ToolError(
 							`skill tool: the user selected "${selection.target}" for this handoff, not "${requestedName}"`,
+						);
+					}
+					if (handoffState.conclusive && !selection) {
+						if (requestedName === "ralplan") {
+							throw new ToolError(
+								"skill tool: conclusive autoresearch handoff to ralplan requires a bound execution boundary; answer the verdict handoff with a ralplan option before handoff",
+							);
+						}
+						throw new ToolError(
+							`skill tool: conclusive autoresearch handoff to ${requestedName} requires a recorded post-verdict handoff choice; answer the verdict handoff ask before handoff`,
+						);
+					}
+					if (selection && !handoffState.missionId) {
+						throw new ToolError(
+							"skill tool: recorded autoresearch handoff choice is not bound to the active mission generation",
 						);
 					}
 					if (requestedName === "ralplan") {
@@ -268,10 +288,6 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 							}
 						} else if (argsBoundary) {
 							autoresearchExecutionBoundary = argsBoundary;
-						} else if (handoffState.conclusive) {
-							throw new ToolError(
-								"skill tool: conclusive autoresearch handoff to ralplan requires a bound execution boundary; answer the verdict handoff with a ralplan option before handoff",
-							);
 						}
 					}
 				}

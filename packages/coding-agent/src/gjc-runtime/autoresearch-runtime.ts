@@ -96,6 +96,8 @@ export interface AutoresearchHandoffState {
 	missionExists: boolean;
 	missionId?: string;
 	conclusive: boolean;
+	/** Latest conclusive receipt is an unidentified legacy event whose ownership cannot be proven. */
+	ambiguousLegacyConclusive?: boolean;
 	selection?: AutoresearchHandoffChoice;
 }
 
@@ -485,9 +487,11 @@ export async function recordAutoresearchHandoffChoice(input: {
 				);
 			}
 			const now = new Date().toISOString();
+			// Preserve updatedAt: legacy verdict freshness compares against the last
+			// mission-content write, so recording the post-verdict choice must not
+			// make an already-fresh legacy verdict look stale at handoff.
 			const updated: AutoresearchMission = {
 				...existing,
-				updatedAt: now,
 				handoffChoice: {
 					target: input.target,
 					...(input.executionBoundary ? { executionBoundary: input.executionBoundary } : {}),
@@ -524,10 +528,17 @@ export async function readAutoresearchHandoffState(
 				event.event === "verdict_issued" && event.verdictReceipt && belongsToAutoresearchMission(event, mission),
 		);
 	const latestLegacyVerdict = latestVerdict ?? latestLegacyConclusiveVerdictForMission(ledger, mission);
+	const latestLedgerVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+	const ambiguousLegacyConclusive =
+		!latestVerdict &&
+		latestLedgerVerdict !== undefined &&
+		verdictEventDisposition(latestLedgerVerdict) === "conclusive" &&
+		isUnidentifiedLegacyConclusiveVerdict(latestLedgerVerdict);
 	return {
 		missionExists: true,
 		...(mission.missionId ? { missionId: mission.missionId } : {}),
 		conclusive: verdictEventDisposition(latestLegacyVerdict) === "conclusive",
+		...(ambiguousLegacyConclusive ? { ambiguousLegacyConclusive: true } : {}),
 		...(mission.handoffChoice ? { selection: mission.handoffChoice } : {}),
 	};
 }
@@ -912,11 +923,14 @@ function latestLegacyConclusiveVerdictForMission(
 	const latest = findLatestAutoresearchVerdictEventInLedger(ledger);
 	if (!latest || verdictEventDisposition(latest) !== "conclusive") return undefined;
 	if (!isUnidentifiedLegacyConclusiveVerdict(latest)) return undefined;
-	// An untagged legacy verdict proves the current generation only when it names
-	// this slug and was issued after the mission's last write. Base-era rewrites
-	// retained createdAt across slug reuse, so an older verdict predating the
-	// latest mission write is ambiguous and requires a fresh verdict or clear.
-	if (latest.slug !== mission.slug) return undefined;
+	// An untagged legacy verdict proves the current generation only when it was
+	// issued after the mission's last content write; base-era rewrites retained
+	// createdAt across slug reuse, so an older verdict predating the latest
+	// mission write is ambiguous and requires a fresh verdict or clear. A
+	// slugless verdict from the same fresh base-era mission remains ambiguous,
+	// but handoff must see it as conclusive and require a bound user choice
+	// rather than treating the mission as having no verdict at all.
+	if (latest.slug !== undefined && latest.slug !== mission.slug) return undefined;
 	const eventTime = Date.parse(latest.timestamp);
 	const missionUpdatedAt = Date.parse(mission.updatedAt);
 	if (!Number.isFinite(eventTime) || !Number.isFinite(missionUpdatedAt) || eventTime < missionUpdatedAt)

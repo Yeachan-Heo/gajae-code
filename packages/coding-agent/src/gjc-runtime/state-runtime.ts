@@ -5270,7 +5270,16 @@ async function handleHandoffUnlocked(
 				);
 			}
 		}
+		if (handoffState.ambiguousLegacyConclusive && !handoffState.conclusive) {
+			throw new StateCommandError(
+				2,
+				"ambiguous legacy conclusive autoresearch verdict cannot be identity-matched; issue a fresh verdict or run `gjc autoresearch clear` before handoff",
+			);
+		}
 		const selection = handoffState.selection;
+		if (selection && !handoffState.missionId) {
+			throw new StateCommandError(2, "autoresearch handoff choice is not bound to the active mission generation");
+		}
 		if (selection) {
 			if (selection.target !== callee) {
 				throw new StateCommandError(
@@ -5294,15 +5303,19 @@ async function handleHandoffUnlocked(
 				}
 				ralplanHandoffBoundary = selectedBoundary;
 			}
-		} else if (callee === "ralplan") {
-			if (cliExecutionBoundary) {
-				ralplanHandoffBoundary = cliExecutionBoundary;
-			} else if (handoffState.conclusive) {
+		} else if (handoffState.conclusive) {
+			if (callee === "ralplan") {
 				throw new StateCommandError(
 					2,
-					"autoresearch handoff to ralplan requires a selected Ralplan execution boundary",
+					"autoresearch handoff to ralplan requires a selected Ralplan execution boundary; answer the verdict handoff choice first",
 				);
 			}
+			throw new StateCommandError(
+				2,
+				`conclusive autoresearch handoff to ${callee} requires a recorded post-verdict handoff choice`,
+			);
+		} else if (callee === "ralplan" && cliExecutionBoundary) {
+			ralplanHandoffBoundary = cliExecutionBoundary;
 		}
 	}
 	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;

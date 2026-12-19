@@ -18,6 +18,7 @@ import {
 	autoresearchRunsStore,
 	autoresearchWrite,
 	getAutoresearchPaths,
+	prepareAutoresearchHandoffState,
 	readAutoresearchHandoffState,
 	recordAutoresearchHandoffChoice,
 	runNativeAutoresearchCommand,
@@ -907,6 +908,7 @@ describe("autoresearch ledger", () => {
 		const handoffState = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
 		expect(handoffState.missionExists).toBe(true);
 		expect(handoffState.conclusive).toBe(false);
+		expect(handoffState.ambiguousLegacyConclusive).toBe(true);
 		expect(handoffState.selection).toBeUndefined();
 
 		const cleared = await autoresearchClear(root, TEST_SESSION_ID);
@@ -933,6 +935,63 @@ describe("autoresearch ledger", () => {
 		const state = await autoresearchRead(root, TEST_SESSION_ID);
 		expect(state.mission?.slug).toBe("successor-mission");
 		expect(state.mission?.handoffChoice).toBeUndefined();
+	});
+
+	it("treats a fresh slugless base-era conclusive verdict as handoff-conclusive through generation upgrade", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await Bun.write(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
+			}),
+		);
+		await Bun.write(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict-without-slug",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy conclusive verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}\n`,
+		);
+
+		const before = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(before.missionId).toBeUndefined();
+		expect(before.conclusive).toBe(true);
+		expect(before.selection).toBeUndefined();
+
+		const opened = await prepareAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(opened.missionId).toBeDefined();
+		expect(opened.conclusive).toBe(true);
+		await recordAutoresearchHandoffChoice({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			expectedMissionId: opened.missionId!,
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+		const after = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(after.missionId).toBe(opened.missionId);
+		expect(after.conclusive).toBe(true);
+		expect(after.selection).toMatchObject({ target: "ralplan", executionBoundary: "plan-only" });
 	});
 
 	it("treats a base-era conclusive verdict without mission identity as conclusive", async () => {
