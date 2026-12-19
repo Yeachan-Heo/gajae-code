@@ -81,7 +81,7 @@ export const RESUME_REJECTED_OPERATOR_MESSAGE =
 	"Session was resumed by another process; this resume did not run. Retry, or resume a different session.";
 
 /** A pre-mutation append fence rejection: no bytes from this append were written. */
-	export class ManagedAppendIdentityMismatchError extends Error {
+export class ManagedAppendIdentityMismatchError extends Error {
 	readonly code = "managed_append_identity_mismatch";
 	readonly relativePath: string;
 	readonly operatorMessage =
