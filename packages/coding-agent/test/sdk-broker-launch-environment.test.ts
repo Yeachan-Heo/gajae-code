@@ -233,6 +233,43 @@ test("an embedding application's pre-import snapshot drops a project-declared ho
 	}
 });
 
+test("a project dotenv lowercase host-storage rejection marker does not reject launches", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-project-lower-storage-marker-"));
+	try {
+		const lower = "gjc_session_storage_module_rejected";
+		await Bun.write(path.join(cwd, ".env"), `${lower}=1\n`);
+		const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+		const hostStorage = import.meta.resolve("../src/session/host-session-storage");
+		const script = `
+			const snapshot = { ...process.env };
+			const { brokerSpawnEnvironmentForTest } = await import(${JSON.stringify(ensure)});
+			const { resolveConfiguredHostSessionStorageModule } = await import(${JSON.stringify(hostStorage)});
+			const broker = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+			process.stdout.write(
+				JSON.stringify({
+					snapshot: snapshot[${JSON.stringify(lower)}] ?? null,
+					live: process.env[${JSON.stringify(lower)}] ?? null,
+					broker: broker[${JSON.stringify(lower)}] ?? broker.GJC_SESSION_STORAGE_MODULE_REJECTED ?? null,
+					resolution: resolveConfiguredHostSessionStorageModule().kind,
+				}),
+			);
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd,
+			env: { HOME: cwd, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(JSON.parse(result.stdout.toString())).toEqual({
+			snapshot: "1",
+			live: null,
+			broker: null,
+			resolution: "unset",
+		});
+	} finally {
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("an embedding application's snapshot keeps a launcher-exported host-storage rejection marker", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-storage-launcher-"));
 	try {

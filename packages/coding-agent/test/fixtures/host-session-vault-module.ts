@@ -127,6 +127,11 @@ export function createSessionStorage(): SessionStorage {
 				return () => {
 					throw new Error("full transcript snapshot read denied");
 				};
+			if (
+				(property === "readRangeSync" || property === "readRange") &&
+				process.env.GJC_TEST_VAULT_NO_RANGE_READ === "1"
+			)
+				return undefined;
 			const member = Reflect.get(target, property, target) as unknown;
 			if (typeof member !== "function") return member;
 			return (...args: unknown[]) => {

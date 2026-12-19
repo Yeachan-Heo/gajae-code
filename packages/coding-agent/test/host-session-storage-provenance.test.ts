@@ -8,6 +8,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { brokerSpawnEnvironmentForTest } from "../src/sdk/broker/ensure";
+import {
+	isValidHostSessionStorageModuleSpecifier,
+	normalizeHostSessionStorageModuleSpecifier,
+} from "../src/session/host-session-storage";
 
 const ENV = "GJC_SESSION_STORAGE_MODULE";
 const REJECTED_ENV = "GJC_SESSION_STORAGE_MODULE_REJECTED";
@@ -110,6 +114,34 @@ describe.each([
 		expect(await probe({ inherited: fileUrl, autoload })).toEqual({ result: "loaded", marker: true });
 	});
 
+	it("ignores a lowercase project dotenv rejection marker with no module configured", async () => {
+		expect(await probe({ projectEnv: `${REJECTED_ENV.toLowerCase()}=1\n`, autoload })).toEqual({
+			result: "unset",
+			marker: false,
+		});
+	});
+
+	it("ignores a project dotenv rejection marker with no module configured", async () => {
+		expect(await probe({ projectEnv: `${REJECTED_ENV}=1\n`, autoload })).toEqual({
+			result: "unset",
+			marker: false,
+		});
+	});
+
+	it("rejects a file URL query before importing the module", async () => {
+		expect(await probe({ inherited: `${pathToFileURL(MODULE).href}?backend=sealed`, autoload })).toEqual({
+			result: "error",
+			marker: false,
+		});
+	});
+
+	it("rejects a file URL fragment before importing the module", async () => {
+		expect(await probe({ inherited: `${pathToFileURL(MODULE).href}#sealed`, autoload })).toEqual({
+			result: "error",
+			marker: false,
+		});
+	});
+
 	it("loads a trusted operator module path that overrides a different project declaration", async () => {
 		expect(
 			await probe({
@@ -126,6 +158,16 @@ describe.each([
 			marker: false,
 		});
 	});
+});
+
+it("rejects file URL query and fragment specifiers and keeps them distinct from the unsuffixed module", () => {
+	const base = pathToFileURL(MODULE).href;
+	expect(isValidHostSessionStorageModuleSpecifier(base)).toBe(true);
+	expect(isValidHostSessionStorageModuleSpecifier(`${base}?backend=sealed`)).toBe(false);
+	expect(isValidHostSessionStorageModuleSpecifier(`${base}#sealed`)).toBe(false);
+	expect(normalizeHostSessionStorageModuleSpecifier(`${base}?backend=sealed`)).not.toBe(
+		normalizeHostSessionStorageModuleSpecifier(base),
+	);
 });
 
 const spawnCommand = { kind: "compiled" as const, file: "gjc", args: [], env: {} };
@@ -171,6 +213,11 @@ describe("broker auto-start environment host storage module provenance", () => {
 		expect(environment).not.toHaveProperty(ENV);
 		expect(environment).not.toHaveProperty(lower);
 		expect(environment[REJECTED_ENV]).toBe("1");
+	});
+
+	it("does not trust a rejection marker repeated by the project declaration", async () => {
+		const environment = await brokerChildEnv(`${REJECTED_ENV}=1\n`, "1", REJECTED_ENV);
+		expect(environment).not.toHaveProperty(REJECTED_ENV);
 	});
 
 	it("fails broker startup when a configured operator module has incomplete provenance", async () => {

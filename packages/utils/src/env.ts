@@ -495,12 +495,15 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 	}
 }
 const inheritedHostSessionStorageRejected = launchingEnvValue(HOST_SESSION_STORAGE_MODULE_REJECTED_ENV);
+const hostSessionStorageRejectionKeyLower = HOST_SESSION_STORAGE_MODULE_REJECTED_ENV.toLowerCase();
+for (const name of Object.keys(Bun.env)) {
+	if (name.toLowerCase() === hostSessionStorageRejectionKeyLower) delete Bun.env[name];
+}
 if (
 	hostSessionStorageModuleRejected ||
 	(typeof inheritedHostSessionStorageRejected === "string" && inheritedHostSessionStorageRejected.length > 0)
 )
 	Bun.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
-else delete Bun.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV];
 if (hindsightSpawnBaseline !== undefined) installHindsightDefaultSpawnEnv(hindsightSpawnBaseline);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
 
@@ -560,6 +563,7 @@ for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
+		if (key.toLowerCase() === hostSessionStorageRejectionKeyLower) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
 			if (file !== projectSnapshot.loadedValues) {

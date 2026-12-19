@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV } from "@gajae-code/utils/env";
-import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import {
 	gjcChildInheritedEnv,
@@ -878,9 +878,31 @@ function trustedBrokerTestSignalDirectory(
  * to plaintext file storage. Provenance is checked under the original key spelling (POSIX
  * environment names are case-sensitive) before the accepted value is normalized.
  */
-function hasHostSessionStorageModuleRejection(environment: NodeJS.ProcessEnv): boolean {
+function hostSessionStorageModuleRejectionMarkers(environment: NodeJS.ProcessEnv): string[] {
+	const markers: string[] = [];
 	for (const name of Object.keys(environment)) {
-		if (name.toUpperCase() === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV && environment[name]) return true;
+		if (canonicalEnvKey(name) === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV && environment[name]) markers.push(name);
+	}
+	return markers;
+}
+
+function hasTrustedHostSessionStorageModuleRejection(
+	environment: NodeJS.ProcessEnv,
+	snapshots: readonly ProjectEnvSnapshot[],
+	markers: readonly string[],
+): boolean {
+	for (const marker of markers) {
+		let trustedValue: string | undefined;
+		let rejected = false;
+		for (const snapshot of snapshots) {
+			const trusted = trustedCoordinatorEnv(marker, environment, snapshot);
+			if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) {
+				rejected = true;
+				break;
+			}
+			trustedValue = trusted;
+		}
+		if (!rejected && trustedValue !== undefined) return true;
 	}
 	return false;
 }
@@ -889,7 +911,22 @@ function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
 	specifier?: string;
 	rejected: boolean;
 } {
-	if (hasHostSessionStorageModuleRejection(environment) || hasHostSessionStorageModuleRejection(process.env))
+	let snapshots: readonly ProjectEnvSnapshot[] | undefined;
+	const getSnapshots = (): readonly ProjectEnvSnapshot[] => {
+		snapshots ??= brokerSignalSnapshots();
+		if (snapshots.some(snapshot => snapshot.incomplete))
+			throw new Error("Host session storage module provenance is incomplete; refusing to start the SDK broker.");
+		return snapshots;
+	};
+	// process.env is sanitized by the startup env module: any canonical marker there came from
+	// the launcher or from scrubbing a rejected operator module. Other launch environments must
+	// prove the marker was not supplied by a project dotenv.
+	if (hostSessionStorageModuleRejectionMarkers(process.env).length > 0) return { rejected: true };
+	const environmentMarkers = hostSessionStorageModuleRejectionMarkers(environment);
+	if (
+		environmentMarkers.length > 0 &&
+		hasTrustedHostSessionStorageModuleRejection(environment, getSnapshots(), environmentMarkers)
+	)
 		return { rejected: true };
 	const candidates: Array<{ name: string; value: string }> = [];
 	for (const name of Object.keys(environment)) {
@@ -898,14 +935,11 @@ function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
 		if (value) candidates.push({ name, value });
 	}
 	if (candidates.length === 0) return { rejected: false };
-	const snapshots = brokerSignalSnapshots();
-	if (snapshots.some(snapshot => snapshot.incomplete))
-		throw new Error("Host session storage module provenance is incomplete; refusing to start the SDK broker.");
 	const trustedValues = new Set<string>();
 	for (const candidate of candidates) {
 		let trustedValue: string | undefined;
 		let rejected = false;
-		for (const snapshot of snapshots) {
+		for (const snapshot of getSnapshots()) {
 			const trusted = trustedCoordinatorEnv(candidate.name, environment, snapshot);
 			if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) {
 				rejected = true;

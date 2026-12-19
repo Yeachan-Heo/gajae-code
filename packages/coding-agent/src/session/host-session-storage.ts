@@ -3,7 +3,8 @@
  *
  * An SDK host that launches the broker (and so the session hosts it spawns) cannot hand a
  * JavaScript object across the process boundary. It names a module instead: when the
- * launching shell exports `GJC_SESSION_STORAGE_MODULE` (an absolute path or a `file:` URL),
+ * launching shell exports `GJC_SESSION_STORAGE_MODULE` (an absolute path or a `file:` URL
+ * without query or fragment components),
  * the session host imports that module and uses the {@link SessionStorage} it builds for every
  * transcript it creates or resumes, so the host can, for example, seal transcripts at rest.
  *
@@ -15,7 +16,7 @@
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
-import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import type { SessionStorage } from "./session-storage";
@@ -67,24 +68,37 @@ export type HostStorageModuleResolution =
 	| { kind: "ambiguous" }
 	| { kind: "rejected" };
 
+function trustedHostStorageEnvValue(
+	environment: Record<string, string | undefined>,
+	name: string,
+	snapshots: readonly ProjectEnvSnapshot[],
+): string | undefined {
+	let trustedValue: string | undefined;
+	for (const snapshot of snapshots) {
+		const trusted = trustedCoordinatorEnv(name, environment, snapshot);
+		if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) return undefined;
+		trustedValue = trusted;
+	}
+	return trustedValue;
+}
+
 export function resolveHostSessionStorageModule(
 	env: Record<string, string | undefined>,
 	snapshots?: readonly ProjectEnvSnapshot[],
 ): HostStorageModuleResolution {
+	const rejectionMarkers: string[] = [];
 	const candidates: Array<{ name: string; value: string }> = [];
-	let rejectedBySanitization = false;
 	for (const name of Object.keys(env)) {
-		const normalized = name.toUpperCase();
-		if (normalized === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV) {
-			if (env[name]) rejectedBySanitization = true;
+		const key = canonicalEnvKey(name);
+		if (key === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV) {
+			if (env[name]) rejectionMarkers.push(name);
 			continue;
 		}
-		if (normalized !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		if (key !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
 		const value = env[name];
 		if (value) candidates.push({ name, value });
 	}
-	if (rejectedBySanitization) return { kind: "rejected" };
-	if (candidates.length === 0) return { kind: "unset" };
+	if (rejectionMarkers.length === 0 && candidates.length === 0) return { kind: "unset" };
 	let environmentSnapshots: readonly ProjectEnvSnapshot[];
 	try {
 		environmentSnapshots = snapshots ?? [projectEnvSnapshot(process.cwd()), startupProjectEnvSnapshot()];
@@ -92,27 +106,26 @@ export function resolveHostSessionStorageModule(
 		return { kind: "unprovable" };
 	}
 	if (environmentSnapshots.some(snapshot => snapshot.incomplete)) return { kind: "unprovable" };
+	if (rejectionMarkers.length > 0) {
+		// The current process environment has already been sanitized by the startup env loader;
+		// any other environment must prove the marker did not come from a project dotenv.
+		const trustedMarker =
+			env === process.env ||
+			rejectionMarkers.some(name => trustedHostStorageEnvValue(env, name, environmentSnapshots) !== undefined);
+		if (trustedMarker) return { kind: "rejected" };
+	}
+	if (candidates.length === 0) return { kind: "unset" };
 	const trustedValues = new Set<string>();
 	for (const candidate of candidates) {
-		let trustedValue: string | undefined;
-		let rejected = false;
-		for (const snapshot of environmentSnapshots) {
-			const trusted = trustedCoordinatorEnv(candidate.name, env, snapshot);
-			if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) {
-				rejected = true;
-				break;
-			}
-			trustedValue = trusted;
-		}
-		if (!rejected && trustedValue !== undefined)
-			trustedValues.add(normalizeHostSessionStorageModuleSpecifier(trustedValue));
+		const trustedValue = trustedHostStorageEnvValue(env, candidate.name, environmentSnapshots);
+		if (trustedValue !== undefined) trustedValues.add(normalizeHostSessionStorageModuleSpecifier(trustedValue));
 	}
 	if (trustedValues.size === 0) return { kind: "untrusted" };
 	if (trustedValues.size > 1) return { kind: "ambiguous" };
 	return { kind: "trusted", specifier: [...trustedValues][0]! };
 }
 
-const INVALID_MODULE_SPECIFIER_MESSAGE = `${HOST_SESSION_STORAGE_MODULE_ENV} must be an absolute path or a file: URL.`;
+const INVALID_MODULE_SPECIFIER_MESSAGE = `${HOST_SESSION_STORAGE_MODULE_ENV} must be an absolute path or a file: URL without query or fragment.`;
 
 function moduleUrl(specifier: string): string {
 	const trimmed = specifier.trim();
@@ -124,6 +137,7 @@ function moduleUrl(specifier: string): string {
 		throw new Error(INVALID_MODULE_SPECIFIER_MESSAGE);
 	}
 	if (url.protocol !== "file:") throw new Error(INVALID_MODULE_SPECIFIER_MESSAGE);
+	if (url.search || url.hash) throw new Error(INVALID_MODULE_SPECIFIER_MESSAGE);
 	return url.href;
 }
 
@@ -140,6 +154,7 @@ export function normalizeHostSessionStorageModuleSpecifier(specifier: string): s
 	try {
 		const url = new URL(trimmed);
 		if (url.protocol === "file:") {
+			if (url.search || url.hash) return url.href;
 			try {
 				return path.resolve(fileURLToPath(url));
 			} catch {
@@ -184,7 +199,7 @@ export function setBrokerLaunchHostSessionStorageEnvironment(environment: NodeJS
 
 function hasHostStorageModuleRejection(env: Record<string, string | undefined>): boolean {
 	for (const name of Object.keys(env)) {
-		if (name.toUpperCase() === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV && env[name]) return true;
+		if (canonicalEnvKey(name) === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV && env[name]) return true;
 	}
 	return false;
 }

@@ -52,7 +52,7 @@ import { adapterDispositionError, findOperation, type OperationKind } from "../p
 import { normalizeSdkRevisionInput } from "../protocol/revision-contracts";
 import { type SessionAttachment, SessionRouter, SessionRouterError, type SessionRouterFrame } from "../router";
 import { SessionListTraversalError, sessionListPageFromResponse, traverseSessionList } from "../session-list";
-import type { SessionStorageStat } from "../session-readonly/storage";
+import type { SessionStorageRangeSnapshot, SessionStorageStat } from "../session-readonly/storage";
 import { SESSION_REQUEST_TIMEOUT_MS } from "../session-reconnect";
 import {
 	type SdkCheckpointRecordV1,
@@ -1755,12 +1755,30 @@ async function readRetainedTranscriptTail(
 			const storage = await hostStorage;
 			if (savedSession.identity.size < 0 || !Number.isSafeInteger(savedSession.identity.size))
 				throw retainedTranscriptUnavailable();
-			const readRangeSnapshot = storage.readRangeSync
-				? async (start: number, length: number) => storage.readRangeSync!(savedSession.path, start, length)
-				: storage.readRange
-					? (start: number, length: number) => storage.readRange!(savedSession.path, start, length)
-					: undefined;
-			if (!readRangeSnapshot) throw retainedTranscriptUnavailable();
+			let readRangeSnapshot: ((start: number, length: number) => Promise<SessionStorageRangeSnapshot>) | undefined;
+			if (storage.readRangeSync) {
+				readRangeSnapshot = async (start, length) => storage.readRangeSync!(savedSession.path, start, length);
+			} else if (storage.readRange) {
+				readRangeSnapshot = (start, length) => storage.readRange!(savedSession.path, start, length);
+			} else {
+				// Host stores are required to provide readSnapshotSync. Serve bounded tail ranges
+				// from that exact descriptor snapshot when both optional range reads are omitted.
+				const snapshot = storage.readSnapshotSync(savedSession.path);
+				if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, snapshot.stat))
+					throw retainedTranscriptIdentityMismatch();
+				if (snapshot.bytes.byteLength !== savedSession.identity.size) throw retainedTranscriptUnavailable();
+				readRangeSnapshot = (start, length) => {
+					if (
+						!Number.isSafeInteger(start) ||
+						!Number.isSafeInteger(length) ||
+						start < 0 ||
+						length < 0 ||
+						start > snapshot.bytes.byteLength - length
+					)
+						return Promise.reject(retainedTranscriptUnavailable());
+					return Promise.resolve({ bytes: snapshot.bytes.subarray(start, start + length), stat: snapshot.stat });
+				};
+			}
 			const before = storage.statSync(savedSession.path);
 			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, before))
 				throw retainedTranscriptIdentityMismatch();

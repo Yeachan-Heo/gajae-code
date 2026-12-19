@@ -196,6 +196,16 @@ describe("broker session.resume with a host-supplied session store", () => {
 			if (tailPrevious === undefined) delete process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT;
 			else process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT = tailPrevious;
 		}
+		const noRangePrevious = process.env.GJC_TEST_VAULT_NO_RANGE_READ;
+		process.env.GJC_TEST_VAULT_NO_RANGE_READ = "1";
+		try {
+			const fallbackTail = await runTail(root, agentDir, sessionId, {});
+			expect(fallbackTail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
+			expect(JSON.stringify(fallbackTail)).toContain("launch env only");
+		} finally {
+			if (noRangePrevious === undefined) delete process.env.GJC_TEST_VAULT_NO_RANGE_READ;
+			else process.env.GJC_TEST_VAULT_NO_RANGE_READ = noRangePrevious;
+		}
 	}, 120_000);
 
 	it("deletes a host-store transcript through session.delete with durable cleanup replay", async () => {
