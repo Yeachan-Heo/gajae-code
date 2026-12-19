@@ -33,6 +33,7 @@ import {
 	type ModelMaxTokensSource,
 	type ModelRefreshStrategy,
 	type ModelRequestTransform,
+	modelSupportsPersistentReasoning,
 	modelSupportsReasoningControl,
 	openaiCodexModelManagerOptions,
 	PROVIDER_DESCRIPTORS,
@@ -40,6 +41,7 @@ import {
 	registerCustomApi,
 	resolveOAuthStorageProvider,
 	type SimpleStreamOptions,
+	sanitizeThinkingConfigForModel,
 	type ThinkingConfig,
 	UNK_CONTEXT_WINDOW,
 	UNK_MAX_TOKENS,
@@ -6983,9 +6985,10 @@ export class ModelRegistry {
 	#extractEndpointReasoningEffort(
 		item: unknown,
 		supportsReasoningEffort: boolean | undefined,
-		options: { impactRelay?: boolean } = {},
+		options: { impactRelay?: boolean; supportsPersistent?: boolean } = {},
 	) {
 		const impactRelay = options.impactRelay === true;
+		const supportsPersistent = options.supportsPersistent === true;
 		if ((!supportsReasoningEffort && !impactRelay) || !isRecord(item)) return undefined;
 
 		const reasoningEfforts = (item as { reasoning_efforts?: unknown }).reasoning_efforts;
@@ -7080,6 +7083,7 @@ export class ModelRegistry {
 			}
 
 			if (!mapped) continue;
+			if (mapped === Effort.Persistent && !supportsPersistent) continue;
 
 			// Preserve the original endpoint string for this effort level
 			if (!reasoningEffortMap[mapped]) {
@@ -7102,21 +7106,28 @@ export class ModelRegistry {
 		const minLevel: Effort = supportedEfforts[0] as Effort;
 		const maxLevel: Effort = supportedEfforts[supportedEfforts.length - 1] as Effort;
 
-		// Resolve the default effort
+		// Resolve the default effort. Persistent is opt-in, so inferred defaults
+		// only choose standard reasoning depths.
 		let resolvedDefaultEffort: Effort | undefined;
 		if (defaultEffort) {
 			const defaultEntry = mappedEfforts.find(e => e.original === defaultEffort);
-			if (defaultEntry && supportedEfforts.includes(defaultEntry.mapped)) {
+			if (
+				defaultEntry &&
+				supportedEfforts.includes(defaultEntry.mapped) &&
+				defaultEntry.mapped !== Effort.Persistent
+			) {
 				resolvedDefaultEffort = defaultEntry.mapped;
 			}
 		}
 		// If no explicit default or it wasn't found, use medium if available, else middle of range
 		if (!resolvedDefaultEffort) {
-			if (supportedEfforts.includes(Effort.Medium)) {
+			const depthLevels = supportedEfforts.filter(effort => effort !== Effort.Persistent);
+			const candidates = depthLevels.length > 0 ? depthLevels : supportedEfforts;
+			if (candidates.includes(Effort.Medium)) {
 				resolvedDefaultEffort = Effort.Medium;
 			} else {
-				const midIndex = Math.floor(supportedEfforts.length / 2);
-				resolvedDefaultEffort = supportedEfforts[midIndex];
+				const midIndex = Math.floor(candidates.length / 2);
+				resolvedDefaultEffort = candidates[midIndex];
 			}
 		}
 
@@ -7267,7 +7278,10 @@ export class ModelRegistry {
 			const endpointReasoningConfig = this.#extractEndpointReasoningEffort(
 				item,
 				(providerConfig.compat as { supportsReasoningEffort?: boolean } | undefined)?.supportsReasoningEffort,
-				{ impactRelay },
+				{
+					impactRelay,
+					supportsPersistent: modelSupportsPersistentReasoning({ id, provider: providerConfig.provider, api }),
+				},
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
 			const capabilities =
@@ -7668,6 +7682,8 @@ export class ModelRegistry {
 		const declaredThinking = this.#buildDeclaredThinkingIndex();
 		const finalized = models.map(model => {
 			const restored = { ...this.#restoreDeclaredThinking(model, declaredThinking) };
+			const sanitizedThinking = sanitizeThinkingConfigForModel(restored, restored.thinking);
+			if (sanitizedThinking !== restored.thinking) restored.thinking = sanitizedThinking;
 			// Preserve models with endpoint-provided reasoning effort maps to avoid overriding
 			// with inferred defaults. enrichModelThinking would infer wider ranges based on
 			// provider/API defaults rather than the endpoint's advertised values.
@@ -7701,15 +7717,19 @@ export class ModelRegistry {
 						Effort.Max,
 						Effort.Persistent,
 					];
+					const supportsPersistent = modelSupportsPersistentReasoning(restored);
 					const supportedEfforts = Object.keys(reasoningEffortMap)
 						.filter(effort => effort !== "undefined" && effort !== "null")
+						.filter(effort => effort !== Effort.Persistent || supportsPersistent)
 						.sort((a, b) => effortOrder.indexOf(a as Effort) - effortOrder.indexOf(b as Effort));
 					if (supportedEfforts.length > 0) {
 						const minLevel = supportedEfforts[0] as Effort;
 						const maxLevel = supportedEfforts[supportedEfforts.length - 1] as Effort;
-						const defaultLevel = supportedEfforts.includes(Effort.Medium)
+						const depthLevels = supportedEfforts.filter(effort => effort !== Effort.Persistent);
+						const defaultCandidates = depthLevels.length > 0 ? depthLevels : supportedEfforts;
+						const defaultLevel = defaultCandidates.includes(Effort.Medium)
 							? Effort.Medium
-							: (supportedEfforts[Math.floor(supportedEfforts.length / 2)] as Effort);
+							: (defaultCandidates[Math.floor(defaultCandidates.length / 2)] as Effort);
 						return {
 							...restored,
 							compat: endpointCompat,

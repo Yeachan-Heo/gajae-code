@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { clampThinkingLevelForModel, Effort, getSupportedEfforts } from "@gajae-code/ai/model-thinking";
+import {
+	clampThinkingLevelForModel,
+	Effort,
+	enrichModelThinking,
+	getSupportedEfforts,
+} from "@gajae-code/ai/model-thinking";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { type RequestBody, transformRequestBody } from "@gajae-code/ai/providers/openai-codex/request-transformer";
 import { buildParams } from "@gajae-code/ai/providers/openai-responses";
-import type { Context } from "@gajae-code/ai/types";
+import type { Context, Model } from "@gajae-code/ai/types";
 import {
 	FirstEventTimeoutError,
 	getOpenAIStreamIdleTimeoutMs,
@@ -145,6 +150,29 @@ describe("persistent reasoning model support", () => {
 		const ordinary = createCodexModel("gpt-5.1-codex");
 		expect(getSupportedEfforts(ordinary)).not.toContain(Effort.Persistent);
 		expect(clampThinkingLevelForModel(ordinary, Effort.Persistent)).not.toBe(Effort.Max);
+	});
+
+	it("filters persistent effort maps on unsupported transports and does not infer it as a default", () => {
+		const completionsModel: Model<"openai-completions"> = {
+			id: "gpt-6.3-astra",
+			name: "gpt-6.3-astra",
+			api: "openai-completions",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: {
+				supportsReasoningEffort: true,
+				reasoningEffortMap: { high: "high", persistent: "persistent" },
+			},
+		};
+		const enriched = enrichModelThinking(completionsModel);
+		expect(enriched.thinking?.levels).toEqual([Effort.High]);
+		expect(enriched.thinking?.maxLevel).toBe(Effort.High);
+		expect(enriched.thinking?.defaultLevel).toBe(Effort.High);
 	});
 });
 
