@@ -60,10 +60,14 @@ test("reverse transport keeps typed lease frames isolated across reconnect and h
 		const aHello = await waitFor(() => messagesA.find(frame => frame.type === "hello"), "A hello");
 		const bHello = await waitFor(() => messagesB.find(frame => frame.type === "hello"), "B hello");
 		// SDK frame routing alone provides neither release admission nor durable checkpoints.
-		for (const hello of [aHello, bHello]) {
+		const expectRoutingCapabilities = (hello: Record<string, unknown>) => {
 			expect(hello.capabilities).toBeArray();
+			expect(hello.capabilities).toContain("parent_capability_verify_v1");
+			expect(hello.capabilities).toContain("inherited_context_install_v1");
 			expect(hello.capabilities).not.toContain("session.release_idle.v1");
-		}
+		};
+		expectRoutingCapabilities(aHello);
+		expectRoutingCapabilities(bHello);
 		const aConnectionId = String(aHello.connectionId);
 		const bConnectionId = String(bHello.connectionId);
 		a.send(
@@ -125,7 +129,7 @@ test("reverse transport keeps typed lease frames isolated across reconnect and h
 			"reconnected A hello",
 		);
 		const reclaimedConnectionId = String(reclaimedHello.connectionId);
-		expect(reclaimedHello.capabilities).not.toContain("session.release_idle.v1");
+		expectRoutingCapabilities(reclaimedHello);
 		reclaimedA.send(
 			JSON.stringify({
 				type: "register_provider",

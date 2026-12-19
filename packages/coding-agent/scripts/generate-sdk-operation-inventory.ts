@@ -43,6 +43,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal committed-switch subscription used by the interactive mode to reconcile plan and goal controllers; not a user-facing SDK control seam",
 	"agent_session:clearPlanModeBinding":
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
+	"agent_session:publishRestartCleanupWarning":
+		"internal restart-cleanup warning delivery shared by live restart and open-time recovery; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
 	"slash_command:mcp":
@@ -54,6 +56,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:copy": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:changelog": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:help": "visual/local-only command, not a user-facing SDK control seam",
+	"slash_command:hub": "local Agent Hub navigation only; opening a tab does not dispatch an SDK operation",
 	"slash_command:hotkeys": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:agents": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:monitors": "visual/local-only command, not a user-facing SDK control seam",
@@ -359,6 +362,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:runIdleCompaction": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:abortBranchSummary": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:abortHandoff": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:abortInheritedSeed":
+		"internal inherited-child compare-and-cancel seam, reachable only after Broker lease/run authentication; not public turn.abort authority",
 	"agent_session:abortPromptAndWait":
 		"internal SDK prompt-terminalization resource fence over a host-captured run handle, not an independent public SDK control seam",
 	"agent_session:prepareContributionPrep": "internal accessor/plumbing, not a user-facing control seam",

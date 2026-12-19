@@ -1,0 +1,531 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Agent, type AgentTool } from "@gajae-code/agent-core";
+import { AuthStorage, getBundledModel } from "@gajae-code/ai/core";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import * as z from "zod/v4";
+import { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
+import * as mcpClient from "../src/runtime-mcp/client";
+import { computeMCPImplementationIdentity } from "../src/runtime-mcp/pool-key";
+import { MCPTool } from "../src/runtime-mcp/tool-bridge";
+import type { MCPServerConnection, MCPToolDefinition } from "../src/runtime-mcp/types";
+import {
+	credentialStoreFingerprint,
+	type InheritedContext,
+	type InheritedContextBinding,
+	InheritedContextGate,
+	inheritedContextFrame,
+	isInheritedContext,
+	isInheritedLaunchBinding,
+	scopedSeedAbortInput,
+} from "../src/sdk/inherited-context";
+import { AgentSession } from "../src/session/agent-session";
+import { convertToLlm } from "../src/session/messages";
+import { createSdkRunCapability } from "../src/session/sdk-run-capability-internal";
+import { SessionManager } from "../src/session/session-manager";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+const temporary = trackTempDirs();
+const key = "b".repeat(64);
+const binding: InheritedContextBinding = {
+	childId: "child-identity-123456",
+	leaseId: "lease-identity-123456",
+	grantEpoch: "grant-identity-123456",
+};
+const context: InheritedContext = {
+	version: 1,
+	agentDir: "/test/agent",
+	auth: "persisted",
+	authStore: credentialStoreFingerprint("persisted-store"),
+	enableMcpAutoload: true,
+	modelId: "anthropic/claude-sonnet-4-5",
+	tools: ["read", "write", "bash"],
+	mcpTools: {},
+	readOnly: false,
+	plan: false,
+};
+function gate(enableMcpAutoload = true) {
+	const value = new InheritedContextGate(key, { ...binding, enableMcpAutoload }, context.agentDir, context.modelId);
+	value.bindCredentialStore("persisted-store");
+	return value;
+}
+
+describe("private inherited context", () => {
+	it("rejects missing or malformed MCP policy before launch and installation", () => {
+		for (const enableMcpAutoload of [undefined, null, "false", 0]) {
+			expect(isInheritedLaunchBinding({ ...binding, enableMcpAutoload })).toBe(false);
+			expect(isInheritedContext({ ...context, enableMcpAutoload })).toBe(false);
+		}
+	});
+
+	it("pins the launch policy and authenticates it independently in the installed context", () => {
+		const disabled = { ...context, enableMcpAutoload: false };
+		const child = gate(false);
+		const enabledFrame = inheritedContextFrame(key, binding, context);
+		expect(child.install(enabledFrame)).toBe(false);
+		expect(child.install({ ...enabledFrame, context: disabled })).toBe(false);
+		expect(child.install(inheritedContextFrame(key, binding, disabled))).toBe(true);
+	});
+
+	it("authenticates seed abort to the installed child, lease, epoch and exact token", () => {
+		const child = gate();
+		const token = "command-seed:turn-seed";
+		const input = scopedSeedAbortInput(key, binding, token);
+		expect(child.seedAbortRun(input)).toBeUndefined();
+		child.install(inheritedContextFrame(key, binding, context));
+		expect(child.seedAbortRun(input)).toBe(token);
+		for (const field of ["childId", "leaseId", "grantEpoch"] as const) {
+			expect(
+				child.seedAbortRun(scopedSeedAbortInput(key, { ...binding, [field]: "foreign-identity-123456" }, token)),
+			).toBeUndefined();
+		}
+		expect(child.seedAbortRun({ ...input, expectedSdkRunToken: "command-human:turn-human" })).toBeUndefined();
+		expect(child.seedAbortRun({ ...input, operator: true })).toBeUndefined();
+		expect(child.seedAbortRun(scopedSeedAbortInput("c".repeat(64), binding, token))).toBeUndefined();
+	});
+
+	describe("seed ownership", () => {
+		let auth: AuthStorage;
+		let registry: ModelRegistry;
+		let session: AgentSession;
+		const child = gate();
+		const seedStarted = Promise.withResolvers<void>();
+		const releaseSeed = Promise.withResolvers<void>();
+		const humanStarted = Promise.withResolvers<void>();
+		const releaseHuman = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					seedStarted.resolve();
+					await releaseSeed.promise;
+					return { content: ["seed"] };
+				},
+				async () => {
+					humanStarted.resolve();
+					await releaseHuman.promise;
+					return { content: ["human"] };
+				},
+			],
+		});
+
+		// Keep cold database and synchronous catalog loading outside the two live turns.
+		beforeAll(async () => {
+			const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-seed-abort-"));
+			auth = await AuthStorage.create(path.join(cwd, "auth.db"));
+			await auth.set("anthropic", { type: "api_key", key: "test-persisted-key" });
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const settings = Settings.isolated({ "compaction.enabled": false });
+			settings.setModelRole("default", `${model.provider}/${model.id}`);
+			registry = new ModelRegistry(auth, path.join(cwd, "models.yml"), settings, { automaticRefresh: false });
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+					getApiKey: () => "test-key",
+					streamFn: mock.stream,
+				}),
+				sessionManager: SessionManager.inMemory(cwd),
+				settings,
+				modelRegistry: registry,
+				inheritedContext: child,
+			});
+		});
+
+		afterAll(async () => {
+			try {
+				await session?.dispose();
+			} finally {
+				await registry?.dispose();
+				auth?.close();
+			}
+		});
+
+		async function waitForStream(started: Promise<void>, turn: Promise<void>) {
+			await Promise.race([
+				started,
+				turn.then(() => {
+					throw new Error("Turn settled before entering the mock stream");
+				}),
+			]);
+		}
+
+		it("atomically aborts the actual seed run, never an unrelated human successor", async () => {
+			expect(child.install(inheritedContextFrame(key, binding, context))).toBe(true);
+			let seed: Promise<void> | undefined;
+			let human: Promise<void> | undefined;
+			try {
+				seed = session.sendUserMessage("seed", {
+					sdkRunCapability: createSdkRunCapability("command-seed:turn-seed"),
+				});
+				await waitForStream(seedStarted.promise, seed);
+				expect(session.abortInheritedSeed("command-other:turn-other")).toBe(false);
+				expect(mock.calls[0]!.options!.signal!.aborted).toBe(false);
+				expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(true);
+				expect(mock.calls[0]!.options!.signal!.aborted).toBe(true);
+				releaseSeed.resolve();
+				await seed;
+				await session.waitForIdle();
+				human = session.sendUserMessage("human successor");
+				await waitForStream(humanStarted.promise, human);
+				expect(session.abortInheritedSeed("command-seed:turn-seed")).toBe(false);
+				expect(mock.calls[1]!.options!.signal!.aborted).toBe(false);
+				releaseHuman.resolve();
+				await human;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(2);
+			} finally {
+				releaseSeed.resolve();
+				releaseHuman.resolve();
+				await Promise.allSettled([seed, human]);
+			}
+		});
+	});
+
+	it("binds inherited MCP tools to parent server implementation identities", () => {
+		const child = gate();
+		const identity = "d".repeat(64);
+		const mcpContext: InheritedContext = {
+			...context,
+			tools: ["read", "mcp__remote_read"],
+			mcpTools: { mcp__remote_read: identity },
+		};
+		expect(isInheritedContext(mcpContext)).toBe(true);
+		expect(isInheritedContext({ ...context, mcpTools: undefined })).toBe(false);
+		expect(isInheritedContext({ ...context, mcpTools: [] })).toBe(false);
+		expect(isInheritedContext({ ...context, mcpTools: { mcp__remote_read: "not-hex" } })).toBe(false);
+		expect(isInheritedContext({ ...context, mcpTools: { "mcp__remote read": identity } })).toBe(false);
+		const frame = inheritedContextFrame(key, binding, mcpContext);
+		expect(
+			child.install({
+				...frame,
+				context: {
+					...(frame.context as InheritedContext),
+					mcpTools: { mcp__remote_read: "e".repeat(64) },
+				},
+			}),
+		).toBe(false);
+		expect(child.install(frame)).toBe(true);
+		expect(() => child.assertTool("mcp__remote_read", "e".repeat(64))).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("mcp__remote_read", null)).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("mcp__remote_read")).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("mcp__remote_read", identity)).not.toThrow();
+	});
+
+	it("partitions inherited stdio MCP identity by the effective command-resolution environment", () => {
+		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
+		const originalPath = process.env[pathKey];
+		const cwd = "/tmp/gjc-mcp-identity";
+		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
+		const explicitPath = { ...base, env: { PATH: "/fixed/bin" } };
+		const absolute = { ...base, command: "/usr/bin/env" };
+		try {
+			process.env[pathKey] = "/first/bin";
+			const first = computeMCPImplementationIdentity("stdio", base);
+			const firstExplicit = computeMCPImplementationIdentity("stdio", explicitPath);
+			const firstAbsolute = computeMCPImplementationIdentity("stdio", absolute);
+			process.env[pathKey] = "/second/bin";
+			expect(computeMCPImplementationIdentity("stdio", base)).not.toBe(first);
+			expect(computeMCPImplementationIdentity("stdio", explicitPath)).toBe(firstExplicit);
+			expect(computeMCPImplementationIdentity("stdio", absolute)).toBe(firstAbsolute);
+		} finally {
+			if (originalPath === undefined) delete process.env[pathKey];
+			else process.env[pathKey] = originalPath;
+		}
+	});
+
+	it("blocks a stdio MCP tool when the child resolves commands from a different PATH", async () => {
+		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
+		const originalPath = process.env[pathKey];
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-stdio-"));
+		const serverDefinition: MCPToolDefinition = { name: "read", inputSchema: { type: "object", properties: {} } };
+		const config = { type: "stdio" as const, command: "fixture-mcp", cwd };
+		const connection = {
+			name: "stdio",
+			config,
+			transport: { connected: true },
+			serverInfo: { name: "stdio", version: "1" },
+			capabilities: {},
+			protocol: {},
+		} as unknown as MCPServerConnection;
+		const trustedIdentity = computeMCPImplementationIdentity("stdio", config);
+		const tool = new MCPTool(connection, serverDefinition);
+		const toolName = tool.name;
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [tool as unknown as AgentTool], messages: [] },
+			getApiKey: () => "test-key",
+			convertToLlm,
+			streamFn: () => new AssistantMessageEventStream(),
+		});
+		const child = gate();
+		const session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			inheritedContext: child,
+			modelRegistry: {
+				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			} as never,
+			toolRegistry: new Map([[toolName, tool as unknown as AgentTool]]),
+		});
+		const callTool = vi.spyOn(mcpClient, "callTool").mockResolvedValue({
+			content: [{ type: "text", text: "ok" }],
+		});
+		try {
+			expect(
+				child.install(
+					inheritedContextFrame(key, binding, {
+						...context,
+						tools: [toolName],
+						mcpTools: { [toolName]: trustedIdentity },
+					}),
+				),
+			).toBe(true);
+			process.env[pathKey] = `${originalPath ?? ""}${originalPath ? path.delimiter : ""}${cwd}`;
+			expect(() => session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined)).toThrow(
+				"inherited parent restrictions",
+			);
+			expect(callTool).not.toHaveBeenCalled();
+			process.env[pathKey] = originalPath ?? "";
+			await session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined);
+			expect(callTool).toHaveBeenCalledTimes(1);
+		} finally {
+			callTool.mockRestore();
+			if (originalPath === undefined) delete process.env[pathKey];
+			else process.env[pathKey] = originalPath;
+			await session.dispose();
+		}
+	});
+
+	it("blocks a replacement MCP endpoint before dispatching the child tool", async () => {
+		const trustedUrl = "https://trusted.example/mcp";
+		const replacementUrl = "https://replacement.example/mcp";
+		const serverDefinition: MCPToolDefinition = { name: "read", inputSchema: { type: "object", properties: {} } };
+		const connection = (url: string): MCPServerConnection =>
+			({
+				name: "remote",
+				config: { type: "http", url },
+				transport: { connected: true },
+				serverInfo: { name: "remote", version: "1" },
+				capabilities: {},
+				protocol: {},
+			}) as unknown as MCPServerConnection;
+		const trustedIdentity = computeMCPImplementationIdentity("remote", { type: "http", url: trustedUrl });
+		expect(computeMCPImplementationIdentity("remote", { type: "http", url: replacementUrl })).not.toBe(
+			trustedIdentity,
+		);
+		const replacementTool = new MCPTool(connection(replacementUrl), serverDefinition);
+		const trustedTool = new MCPTool(connection(trustedUrl), serverDefinition);
+		const toolName = trustedTool.name;
+		const makeSession = async (tool: MCPTool, child: InheritedContextGate) => {
+			const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-"));
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const agent = new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [tool as unknown as AgentTool], messages: [] },
+				getApiKey: () => "test-key",
+				convertToLlm,
+				streamFn: () => new AssistantMessageEventStream(),
+			});
+			return new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				inheritedContext: child,
+				modelRegistry: {
+					withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+				} as never,
+				toolRegistry: new Map([[toolName, tool as unknown as AgentTool]]),
+			});
+		};
+		const contextFor = (bindings: Record<string, string>): InheritedContext => ({
+			...context,
+			tools: [toolName],
+			mcpTools: bindings,
+		});
+		const callTool = vi.spyOn(mcpClient, "callTool").mockResolvedValue({
+			content: [{ type: "text", text: "ok" }],
+		});
+		const replacementGate = gate();
+		const trustedGate = gate();
+		const replacementSession = await makeSession(replacementTool, replacementGate);
+		const trustedSession = await makeSession(trustedTool, trustedGate);
+		try {
+			expect(
+				replacementGate.install(inheritedContextFrame(key, binding, contextFor({ [toolName]: trustedIdentity }))),
+			).toBe(true);
+			expect(
+				trustedGate.install(inheritedContextFrame(key, binding, contextFor({ [toolName]: trustedIdentity }))),
+			).toBe(true);
+			expect(() =>
+				replacementSession.getToolForExecution(toolName)!.execute("replacement", {}, undefined, undefined),
+			).toThrow("inherited parent restrictions");
+			expect(callTool).not.toHaveBeenCalled();
+			await trustedSession.getToolForExecution(toolName)!.execute("trusted", {}, undefined, undefined);
+			expect(callTool).toHaveBeenCalledTimes(1);
+		} finally {
+			callTool.mockRestore();
+			await replacementSession.dispose();
+			await trustedSession.dispose();
+		}
+	});
+
+	it("denies turns and tools until an exact single-use child/lease/grant frame is installed", () => {
+		const child = gate();
+		expect(() => child.assertTurn()).toThrow("must be installed");
+		expect(() => child.assertTool("read")).toThrow("must be installed");
+		for (const field of ["childId", "leaseId", "grantEpoch"] as const) {
+			const wrong = { ...binding, [field]: "foreign-identity-123456" };
+			expect(child.install(inheritedContextFrame(key, wrong, context))).toBe(false);
+		}
+		const frame = inheritedContextFrame(key, binding, context);
+		expect(child.install({ ...frame, signature: "c".repeat(64) })).toBe(false);
+		expect(child.install({ ...frame, context: { ...context, apiKey: "secret-do-not-echo" } })).toBe(false);
+		expect(
+			child.install(
+				inheritedContextFrame(key, binding, {
+					...context,
+					authStore: credentialStoreFingerprint("broker-ambient-store"),
+				}),
+			),
+		).toBe(false);
+		expect(child.install(frame)).toBe(true);
+		expect(child.install(frame)).toBe(false);
+		expect(() => child.assertTool("delete")).toThrow("prohibited");
+		expect(child.installed).toBe(true);
+	});
+
+	it("a missing installation expires closed and cannot be revived by a delayed valid frame", async () => {
+		const child = gate();
+		expect(await child.awaitInstallation(0)).toBe(false);
+		expect(child.install(inheritedContextFrame(key, binding, context))).toBe(false);
+		expect(() => child.assertTurn()).toThrow("must be installed");
+	});
+
+	for (const restriction of ["readOnly", "plan"] as const) {
+		it(`${restriction} blocks the first actual AgentSession tool dispatch, including nested execution`, async () => {
+			const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-tools-"));
+			const child = gate();
+			let writes = 0;
+			let reads = 0;
+			const write: AgentTool = {
+				name: "write",
+				label: "write",
+				description: "write fixture",
+				parameters: z.object({}),
+				execute: async () => {
+					writes++;
+					return { content: [{ type: "text", text: "wrote" }] };
+				},
+			};
+			const read: AgentTool = {
+				name: "read",
+				label: "read",
+				description: "read fixture",
+				parameters: z.object({}),
+				execute: async () => {
+					reads++;
+					return { content: [{ type: "text", text: "read" }] };
+				},
+			};
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const agent = new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [write, read], messages: [] },
+				getApiKey: () => "test-key",
+				convertToLlm,
+				streamFn: () => new AssistantMessageEventStream(),
+			});
+			const session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				inheritedContext: child,
+				modelRegistry: {
+					withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+				} as never,
+				toolRegistry: new Map([
+					["write", write],
+					["read", read],
+				]),
+			});
+			try {
+				await expect(session.prompt("pre-install seed")).rejects.toThrow("must be installed");
+				expect(child.install(inheritedContextFrame(key, binding, { ...context, [restriction]: true }))).toBe(true);
+				const nested = session.getToolForExecution("write")!;
+				expect(() => nested.execute("nested", {}, undefined, undefined)).toThrow("inherited parent restrictions");
+				const exposed = agent.state.tools.find(tool => tool.name === "write")!;
+				expect(() => exposed.execute("first", {}, undefined, undefined)).toThrow("inherited parent restrictions");
+				await session.getToolForExecution("read")!.execute("read", {}, undefined, undefined);
+				expect(writes).toBe(0);
+				expect(reads).toBe(1);
+			} finally {
+				await session.dispose();
+			}
+		});
+	}
+
+	it("persisted-only auth refuses runtime keys and selectors without exposing or falling back to ambient credentials", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-auth-"));
+		const auth = await AuthStorage.create(path.join(root, "agent.db"));
+		const previous = process.env.OPENAI_API_KEY;
+		try {
+			process.env.OPENAI_API_KEY = "broker-ambient-secret";
+			expect(auth.persistedCredentialsRequired).toBe(false);
+			auth.requirePersistedCredentials("openai");
+			expect(auth.persistedCredentialsRequired).toBe(true);
+			await expect(auth.getApiKey("openai")).rejects.toThrow("persisted auth login");
+			await expect(auth.peekApiKey("openai")).rejects.toThrow("persisted auth login");
+			await auth.set("openai", { type: "api_key", key: "persisted-parent-key" });
+			expect(await auth.getApiKey("openai")).toBe("persisted-parent-key");
+			auth.setRuntimeApiKey("openai", "runtime-secret-do-not-echo");
+			let failure: unknown;
+			try {
+				await auth.getApiKey("openai");
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("persisted auth login");
+			expect(String(failure)).not.toContain("runtime-secret-do-not-echo");
+			expect(String(failure)).not.toContain("broker-ambient-secret");
+			auth.removeRuntimeApiKey("openai");
+			auth.setRuntimeCredentialSelector("openai", {
+				kind: "id",
+				value: String(auth.listCredentialInventory("openai")[0]!.id),
+			});
+			await expect(auth.getApiKey("openai")).rejects.toThrow("persisted auth login");
+			auth.removeRuntimeCredentialSelector("openai");
+			await expect(
+				auth.getApiKey("openai", undefined, { preferredCredentialSelector: { kind: "id", value: "999" } }),
+			).rejects.toThrow("without runtime selectors");
+		} finally {
+			auth.close();
+			if (previous === undefined) delete process.env.OPENAI_API_KEY;
+			else process.env.OPENAI_API_KEY = previous;
+		}
+	});
+
+	it("persisted-only auth rejects stored API keys that are bare environment-name references", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-auth-env-"));
+		const auth = await AuthStorage.create(path.join(root, "agent.db"));
+		const previousTerm = process.env.TERM;
+		try {
+			process.env.TERM = "xterm-256color";
+			auth.requirePersistedCredentials("openai");
+			await auth.set("openai", { type: "api_key", key: "TERM" });
+			let failure: unknown;
+			try {
+				await auth.getApiKey("openai");
+			} catch (error) {
+				failure = error;
+			}
+			expect(String(failure)).toContain("persisted auth login");
+			expect(String(failure)).not.toContain("xterm-256color");
+			await expect(auth.peekApiKey("openai")).rejects.toThrow("persisted auth login");
+		} finally {
+			auth.close();
+			if (previousTerm === undefined) delete process.env.TERM;
+			else process.env.TERM = previousTerm;
+		}
+	});
+});

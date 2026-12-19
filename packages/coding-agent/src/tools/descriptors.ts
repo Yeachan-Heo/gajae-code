@@ -17,6 +17,7 @@ import {
 	searchToolDescriptionForSession,
 	taskParametersForSession,
 } from "./session-descriptions";
+import { SubsessionTool } from "./subsession";
 import { TOOL_CATALOG, type ToolCatalogEntry } from "./tool-catalog.generated";
 import { ToolAbortError, ToolError } from "./tool-errors";
 
@@ -310,6 +311,7 @@ function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityConte
 }
 
 function availableFor(name: string, session: ToolSession, context = defaultAvailabilityContext(session)): boolean {
+	if (name === "subsession") return session.getSubsessions?.() !== undefined;
 	if (name === "goal") return context.goalEnabled === true;
 	if (name === "move_session") return typeof session.rescopeSessionCwd === "function";
 	if (context.goalStateToolNames?.includes(name)) return context.goalEnabled === true;
@@ -400,6 +402,11 @@ const loaders: Record<string, Loader> = {
 		cached("checkpoint", () => import("./checkpoint")).then(module => module.RewindTool.createIf(session)),
 	task: session => cached("task", () => import("../task")).then(module => module.TaskTool.create(session)),
 	subagent: session => cached("subagent", () => import("./subagent")).then(module => new module.SubagentTool(session)),
+	subsession: session => {
+		const getService = session.getSubsessions;
+		if (!getService?.()) return null;
+		return new SubsessionTool(getService);
+	},
 	python: session =>
 		cached("python", () => import("./python")).then(module =>
 			module.createSessionPythonTool({
@@ -521,6 +528,7 @@ const names: Array<[name: string, label: string, summary: string | undefined, lo
 		["rewind", "Rewind", "Rewind to a previously created checkpoint", "discoverable"],
 		["task", "Task", "Spawn a subagent to complete a parallel task", "discoverable"],
 		["subagent", "Subagent", "Manage detached task subagents", "discoverable"],
+		["subsession", "Subsession", "Delegate to a hosted GJC session and control its turns", "discoverable"],
 		["job", "Job", "Manage long-running background jobs", "discoverable"],
 		["monitor", "Monitor", "Start a background monitor", "discoverable"],
 		["cron", "Cron", "Schedule, list, and cancel cron-style prompts", "discoverable"],

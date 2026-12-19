@@ -67,11 +67,29 @@ async function resolveLoaderImplementationPaths(descriptorsSource: string): Prom
 		throw new Error("The loaders table must be an object literal");
 	}
 
+	const valueImports = new Map<string, string>();
+	for (const statement of parsed.program.body) {
+		if (statement.type !== "ImportDeclaration" || statement.importKind === "type") continue;
+		for (const binding of statement.specifiers) {
+			if (binding.type === "ImportNamespaceSpecifier") continue;
+			if (binding.type === "ImportSpecifier" && binding.importKind === "type") continue;
+			valueImports.set(binding.local.name, statement.source.value);
+		}
+	}
+
 	const specifiers = new Set<string>();
 	const visit = (node: object, found: Set<string>, visited: WeakSet<object>): void => {
 		if (visited.has(node)) return;
 		visited.add(node);
-		const value = node as { type?: unknown; callee?: { type?: unknown }; arguments?: unknown[] };
+		const value = node as { type?: unknown; callee?: { type?: unknown; name?: unknown }; arguments?: unknown[] };
+		if (
+			value.type === "NewExpression" &&
+			value.callee?.type === "Identifier" &&
+			typeof value.callee.name === "string"
+		) {
+			const source = valueImports.get(value.callee.name);
+			if (source) found.add(source);
+		}
 		if (value.type === "CallExpression" && value.callee?.type === "Import") {
 			const firstArgument = value.arguments?.[0] as { type?: unknown; value?: unknown } | undefined;
 			if (firstArgument?.type === "StringLiteral" && typeof firstArgument.value === "string") {
@@ -124,10 +142,19 @@ function isWithinSrc(sourcePath: string): boolean {
 }
 
 describe("session descriptions import boundaries", () => {
+	it("identifies static tool implementations even when the constructor is aliased", async () => {
+		const paths = await resolveLoaderImplementationPaths(`
+			import { SubsessionTool as Hosted } from "./subsession";
+			const loaders = { subsession: session => new Hosted(session.getSubsessions) };
+		`);
+		expect(paths).toEqual([path.join(srcRoot, "tools", "subsession.ts")]);
+	});
+
 	it("keeps direct imports and transitive value imports outside tool implementations", async () => {
 		for (const loaderPath of await resolveLoaderImplementationPaths(await Bun.file(descriptorsPath).text())) {
 			forbiddenPaths.add(loaderPath);
 		}
+		expect(forbiddenPaths.has(path.join(srcRoot, "tools", "subsession.ts"))).toBe(true);
 
 		for (const specifier of await directSpecifiers(sessionDescriptionsPath)) {
 			const resolved = specifier.startsWith(".")
