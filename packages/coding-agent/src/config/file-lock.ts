@@ -4244,6 +4244,55 @@ async function removeStagedFileLockTransition(
 	}
 }
 
+type StagedRemovalReceiptInspection =
+	| { ok: true; recordedOwner: RemovalTransitionOwnerRecord | null }
+	| { ok: false; reason: string };
+
+/** Read-only validation of the sibling `.removing.owner` receipt before classifying a transition. */
+async function inspectStagedRemovalReceipt(
+	transitionPath: string,
+	snapshot: NativeDirectoryTreeSnapshot,
+	ownerHostId: string | undefined,
+	previousOwnerHostIds: readonly string[],
+): Promise<StagedRemovalReceiptInspection> {
+	const recordPath = removalRecordPath(transitionPath);
+	let recordExists: boolean;
+	try {
+		await fs.lstat(recordPath);
+		recordExists = true;
+	} catch (error) {
+		if (isEnoent(error)) recordExists = false;
+		else if (isLockInfoChangingError(error)) return { ok: false, reason: "removal_record_busy" };
+		else return { ok: false, reason: "removal_record_unreadable" };
+	}
+	let recordedOwner: RemovalTransitionOwnerRecord | null = null;
+	if (recordExists) {
+		// A malformed/symlinked/oversized/multiply-linked record fails the bounded
+		// reader; it still exists, so never treat it as an ownerless transition.
+		recordedOwner = await readRemovalTransitionOwnerRecord(transitionPath);
+		if (!recordedOwner) return { ok: false, reason: "removal_record_unreadable" };
+		if (recordedOwner.rootDev !== snapshot.rootDev || recordedOwner.rootIno !== snapshot.rootIno)
+			return { ok: false, reason: "removal_owner_mismatch" };
+		if (
+			await retainedRemovalRecordIsForeignHost(
+				transitionPath,
+				recordedOwner.owner,
+				FILE_LOCK_STAGING_UNVERIFIED_GRACE_MS,
+				ownerHostId,
+				previousOwnerHostIds,
+			)
+		)
+			return { ok: false, reason: "removal_owner_foreign_host" };
+		if (isLocalRemovalInFlight(transitionPath, recordedOwner)) return { ok: false, reason: "removal_record_busy" };
+		if (
+			!isResumableLocalRemoval(transitionPath, recordedOwner) &&
+			(ownerIsAlive(recordedOwner.owner) || ownerLiveness(recordedOwner.owner.pid) === "unknown")
+		)
+			return { ok: false, reason: "removal_owner_active" };
+	}
+	return { ok: true, recordedOwner };
+}
+
 /** Observe identity before probing; neither a replacement nor a symlink inherits the verdict. */
 export async function inspectFileLockStagingDir(
 	stagingPath: string,
@@ -4266,10 +4315,6 @@ export async function inspectFileLockStagingDir(
 		ownerHostId,
 		previousOwnerHostIds,
 	);
-	// Strictly legacy UUID names carry no host hash and no generation identity.
-	// They cannot prove their host; apply the narrow legacy local-PID policy
-	// below only after the local name PID is proven dead and the empty tree aged.
-	const unqualifiedLegacyStagingName = nameOwner.ownerHostIdHash === undefined && nameOwner.identity === undefined;
 	if (nameOwner.ownerHostIdHash !== undefined && !nameHostIdentityIsLocal)
 		return { ...kept, pid: namePid, reason: "host_qualified_staging_owner" };
 	const canonical = await canonicalLockPathPreservingFinal(stagingPath);
@@ -4344,15 +4389,10 @@ export async function inspectFileLockStagingDir(
 		// An empty or missing info file has no owner identity. Reclaim it only after
 		// the directory and its empty info file, if any, have been unchanged long
 		// enough for an interrupted publisher to be safely distinguished from a
-		// slow or paused live owner. The staging name must either prove its host or
-		// be a strictly legacy hostless UUID name covered by the narrow local
-		// dead-PID compatibility policy; host-qualified foreign PIDs and
-		// generation-encoded hostless names retain their fail-closed rules.
-		// Non-empty malformed info remains fail-closed.
-		if (
-			(!nameHostIdentityIsLocal && !unqualifiedLegacyStagingName) ||
-			!fileLockStagingIsOldUnverifiedDirectory(captured.snapshot)
-		)
+		// slow or paused live owner. The staging name must also prove its host,
+		// because the PID in a foreign or hostless name has no local liveness
+		// meaning. Non-empty malformed info remains fail-closed.
+		if (!nameHostIdentityIsLocal || !fileLockStagingIsOldUnverifiedDirectory(captured.snapshot))
 			return { ...kept, pid: namePid, reason: "unverified_staging_directory" };
 		pid = namePid;
 		status = namePidStatus;
@@ -4366,43 +4406,21 @@ export async function inspectFileLockStagingDir(
 		removed: false,
 		reason: observation ? `file_lock_staging_owner_${status}` : `unverified_staging_directory_owner_${status}`,
 	};
-	if (status !== "dead" || !remove) return result;
-	if (path.basename(canonical).endsWith(FILE_LOCK_STAGING_REMOVING_SUFFIX)) {
-		const recordPath = removalRecordPath(canonical);
-		let recordExists: boolean;
-		try {
-			await fs.lstat(recordPath);
-			recordExists = true;
-		} catch (error) {
-			if (isEnoent(error)) recordExists = false;
-			else if (isLockInfoChangingError(error)) return { ...result, reason: "removal_record_busy" };
-			else return { ...result, reason: "removal_record_unreadable" };
-		}
-		let recordedOwner: RemovalTransitionOwnerRecord | null = null;
-		if (recordExists) {
-			// A malformed/symlinked/oversized/multiply-linked record fails the bounded
-			// reader; it still exists, so never treat it as an ownerless transition.
-			recordedOwner = await readRemovalTransitionOwnerRecord(canonical);
-			if (!recordedOwner) return { ...result, reason: "removal_record_unreadable" };
-			if (recordedOwner.rootDev !== captured.snapshot.rootDev || recordedOwner.rootIno !== captured.snapshot.rootIno)
-				return { ...result, reason: "removal_owner_mismatch" };
-			if (
-				await retainedRemovalRecordIsForeignHost(
-					canonical,
-					recordedOwner.owner,
-					FILE_LOCK_STAGING_UNVERIFIED_GRACE_MS,
-					ownerHostId,
-					previousOwnerHostIds,
-				)
-			)
-				return { ...result, reason: "removal_owner_foreign_host" };
-			if (isLocalRemovalInFlight(canonical, recordedOwner)) return { ...result, reason: "removal_record_busy" };
-			if (
-				!isResumableLocalRemoval(canonical, recordedOwner) &&
-				(ownerIsAlive(recordedOwner.owner) || ownerLiveness(recordedOwner.owner.pid) === "unknown")
-			)
-				return { ...result, reason: "removal_owner_active" };
-		}
+	if (status !== "dead") return result;
+	const isRemovalTransition = path.basename(canonical).endsWith(FILE_LOCK_STAGING_REMOVING_SUFFIX);
+	let recordedOwner: RemovalTransitionOwnerRecord | null = null;
+	if (isRemovalTransition) {
+		const receipt = await inspectStagedRemovalReceipt(
+			canonical,
+			captured.snapshot,
+			ownerHostId,
+			previousOwnerHostIds,
+		);
+		if (!receipt.ok) return { ...result, status: "unknown", reason: receipt.reason };
+		recordedOwner = receipt.recordedOwner;
+	}
+	if (!remove) return result;
+	if (isRemovalTransition) {
 		const removal = await removeStagedFileLockTransition(canonical, captured.snapshot, ownerHostId, recordedOwner);
 		return { ...result, removed: removal.removed, reason: removal.reason };
 	}

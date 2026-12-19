@@ -63,10 +63,14 @@ function deadPid() {
 function context(root: string): GcContext {
 	return { cwd: root, env: {}, force: false, probe: () => ({ status: "dead" }) };
 }
-async function legacyFixture(kind: "missing" | "empty" = "missing", suffix = "") {
+async function legacyFixture(kind: "missing" | "empty" = "missing", suffix = "", hostId?: string) {
 	const base = await fixture(DEAD_PID, null);
 	await fs.rm(base.staging, { recursive: true });
-	const staging = `${base.file}.lock.pending.${DEAD_PID}.${uuid}${suffix}`;
+	const hostIdentity =
+		hostId === undefined
+			? ""
+			: `h${crypto.createHash("sha256").update(hostId, "utf8").digest("base64url").slice(0, 16)}.`;
+	const staging = `${base.file}.lock.pending.${DEAD_PID}.${hostIdentity}${uuid}${suffix}`;
 	await fs.mkdir(staging);
 	if (kind === "empty") await fs.writeFile(path.join(staging, "info"), "");
 	return { ...base, staging };
@@ -85,6 +89,12 @@ async function writeStagingRemovalRecord(
 			rootIno: rootOverride?.rootIno ?? stat.ino.toString(),
 		}),
 	);
+}
+async function removingStagingWithDeadInfo() {
+	const base = await fixture(DEAD_PID, { pid: DEAD_PID, timestamp: 1 });
+	const staging = `${base.staging}.removing`;
+	await fs.rename(base.staging, staging);
+	return { ...base, staging };
 }
 
 test.each([true, false])("acquisition reaps dead staging (info=%s)", async hasInfo => {
@@ -517,7 +527,7 @@ test("opportunistic reaping processes at most 64 candidates", async () => {
 	expect((await fs.readdir(root)).filter(entry => entry.includes(".pending."))).toHaveLength(0);
 });
 
-test("reaps bounded legacy UUID staging names for long lock basenames", async () => {
+test("retains hostless bounded legacy UUID staging names for long lock basenames", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "staging-orphan-legacy-long-name-"));
 	roots.push(root);
 	const file = path.join(root, "x".repeat(220));
@@ -529,9 +539,9 @@ test("reaps bounded legacy UUID staging names for long lock basenames", async ()
 	deadPid();
 
 	const summary = await reapOrphanedLockStagingDirs(lockPath, { ownerHostId: LOCAL_HOST_ID });
-	expect(summary.removed).toEqual([staging]);
-	expect(summary.retained).toEqual([]);
-	expect(await fs.exists(staging)).toBe(false);
+	expect(summary.removed).toEqual([]);
+	expect(summary.retained).toMatchObject([{ path: staging, reason: "unverified_staging_directory" }]);
+	expect(await fs.exists(staging)).toBe(true);
 });
 
 test("reaper advances beyond a 64-entry window of foreign-host staging owners", async () => {
@@ -567,36 +577,39 @@ test("reaper advances beyond a 64-entry window of foreign-host staging owners", 
 test.each([
 	"missing",
 	"empty",
-] as const)("reaps old legacy UUID staging with %s info via opportunistic reaper", async kind => {
+] as const)("retains old legacy UUID staging with %s info via opportunistic reaper", async kind => {
 	const { file, staging } = await legacyFixture(kind);
 	await ageStaging(staging);
 	deadPid();
 
 	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
-	expect(summary.removed).toEqual([staging]);
-	expect(summary.retained).toEqual([]);
-	expect(await fs.exists(staging)).toBe(false);
+	expect(summary.removed).toEqual([]);
+	expect(summary.retained).toMatchObject([{ path: staging, reason: "unverified_staging_directory" }]);
+	expect(await fs.exists(staging)).toBe(true);
 });
 
-test.each(["missing", "empty"] as const)("acquisition reaps old legacy UUID staging with %s info", async kind => {
+test.each(["missing", "empty"] as const)("acquisition retains old legacy UUID staging with %s info", async kind => {
 	const { file, staging } = await legacyFixture(kind);
 	await ageStaging(staging);
 	deadPid();
 
 	expect(await withFileLock(file, async () => "acquired", { ownerHostId: LOCAL_HOST_ID })).toBe("acquired");
-	expect(await fs.exists(staging)).toBe(false);
+	expect(await fs.exists(staging)).toBe(true);
 });
 
-test.each(["missing", "empty"] as const)("GC prunes old legacy UUID staging with %s info", async kind => {
+test.each(["missing", "empty"] as const)("GC retains old legacy UUID staging with %s info", async kind => {
 	const { root, staging } = await legacyFixture(kind);
 	await ageStaging(staging);
 	const ctx = context(root);
 	const collected = await collectFileLocksForGc(ctx, { roots: [root] });
 	expect(collected.errors).toEqual([]);
 	expect(collected.records).toHaveLength(1);
-	expect(collected.records[0]?.removable).toBe(true);
-	expect(await fileLocksGcAdapter.prune(collected.records[0]!, ctx)).toEqual({ removed: true });
-	expect(await fs.exists(staging)).toBe(false);
+	expect(collected.records[0]?.removable).toBe(false);
+	expect(await fileLocksGcAdapter.prune(collected.records[0]!, ctx)).toEqual({
+		removed: false,
+		skipped: "unverified_staging_directory",
+	});
+	expect(await fs.exists(staging)).toBe(true);
 });
 
 test.each(["missing", "empty"] as const)("retains young legacy UUID staging with %s info", async kind => {
@@ -714,8 +727,8 @@ test("legacy UUID symlink candidate is untouched", async () => {
 	expect(await fs.exists(target)).toBe(true);
 });
 
-test("legacy UUID staging replacement during probe never inherits deletion authority", async () => {
-	const { staging } = await legacyFixture("empty");
+test("host-qualified legacy UUID staging replacement during probe never inherits deletion authority", async () => {
+	const { staging } = await legacyFixture("empty", "", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	const original = `${staging}.old`;
 	const probe = vi.fn(() => {
@@ -728,22 +741,23 @@ test("legacy UUID staging replacement during probe never inherits deletion autho
 	expect(await fs.exists(staging)).toBe(true);
 });
 
-test("reaper drains more than 64 legacy UUID orphan candidates", async () => {
+test("reaper drains more than 64 host-qualified legacy UUID orphan candidates", async () => {
 	const { root, file, staging } = await fixture(DEAD_PID, null);
 	await fs.rm(staging, { recursive: true });
+	const hostHash = crypto.createHash("sha256").update(LOCAL_HOST_ID, "utf8").digest("base64url").slice(0, 16);
 	for (let index = 0; index < 65; index++) {
 		const suffix = `${index.toString(16).padStart(8, "0")}-1234-1234-1234-123456789abc`;
-		const candidate = `${file}.lock.pending.${DEAD_PID}.${suffix}`;
+		const candidate = `${file}.lock.pending.${DEAD_PID}.h${hostHash}.${suffix}`;
 		await fs.mkdir(candidate);
 		if (index % 2 === 0) await fs.writeFile(path.join(candidate, "info"), "");
 		await ageStaging(candidate);
 	}
 	deadPid();
 
-	const first = await reapOrphanedLockStagingDirs(`${file}.lock`);
+	const first = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
 	expect(first.removed).toHaveLength(64);
 	expect((await fs.readdir(root)).filter(entry => entry.includes(".pending."))).toHaveLength(1);
-	const second = await reapOrphanedLockStagingDirs(`${file}.lock`);
+	const second = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
 	expect(second.removed).toHaveLength(1);
 	expect((await fs.readdir(root)).filter(entry => entry.includes(".pending."))).toHaveLength(0);
 });
@@ -752,7 +766,7 @@ test.each([
 	"missing",
 	"empty",
 ] as const)("reaps old legacy UUID .removing staging with %s info and clears paired claim record", async kind => {
-	const { file, staging } = await legacyFixture(kind, ".removing");
+	const { file, staging } = await legacyFixture(kind, ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	deadPid();
 
@@ -763,7 +777,7 @@ test.each([
 });
 
 test("retains young legacy UUID .removing staging without a removal record", async () => {
-	const { staging } = await legacyFixture("missing", ".removing");
+	const { staging } = await legacyFixture("missing", ".removing", LOCAL_HOST_ID);
 
 	const result = await inspectFileLockStagingDir(staging, () => "dead", true, LOCAL_HOST_ID);
 	expect(result).toMatchObject({ pid: DEAD_PID, status: "unknown", removed: false });
@@ -772,8 +786,71 @@ test("retains young legacy UUID .removing staging without a removal record", asy
 	expect(await fs.exists(`${staging}.owner`)).toBe(false);
 });
 
+test("read-only inspection retains legacy .removing staging blocked by live receipt", async () => {
+	const { staging } = await removingStagingWithDeadInfo();
+	const recordPid = 646464;
+	await writeStagingRemovalRecord(staging, { pid: recordPid, timestamp: Date.now() });
+	vi.spyOn(process, "kill").mockImplementation(pid => {
+		if (pid === DEAD_PID) throw Object.assign(new Error("dead"), { code: "ESRCH" });
+		return true;
+	});
+
+	const result = await inspectFileLockStagingDir(staging, () => "dead", false);
+	expect(result).toMatchObject({ status: "unknown", removed: false, reason: "removal_owner_active" });
+	expect(await fs.exists(staging)).toBe(true);
+});
+
+test.each([
+	"live",
+	"foreign",
+	"malformed",
+	"mismatched",
+] as const)("GC dry-run retains legacy .removing staging blocked by %s receipt", async kind => {
+	const { root, staging } = await removingStagingWithDeadInfo();
+	const recordPid = 616161;
+	const recordPath = `${staging}.owner`;
+	const expectedReason =
+		kind === "live"
+			? "removal_owner_active"
+			: kind === "foreign"
+				? "removal_owner_foreign_host"
+				: kind === "malformed"
+					? "removal_record_unreadable"
+					: "removal_owner_mismatch";
+	if (kind === "live") await writeStagingRemovalRecord(staging, { pid: recordPid, timestamp: Date.now() });
+	else if (kind === "foreign")
+		await writeStagingRemovalRecord(staging, {
+			pid: DEAD_PID,
+			timestamp: 1,
+			owner_host_id: "different-host",
+		});
+	else if (kind === "malformed") await Bun.write(recordPath, "{not-json");
+	else {
+		const stat = await fs.lstat(staging, { bigint: true });
+		await writeStagingRemovalRecord(
+			staging,
+			{ pid: DEAD_PID, timestamp: 1 },
+			{ rootDev: stat.dev.toString(), rootIno: (stat.ino + 1n).toString() },
+		);
+	}
+	vi.spyOn(process, "kill").mockImplementation(pid => {
+		if (pid === DEAD_PID) throw Object.assign(new Error("dead"), { code: "ESRCH" });
+		if (pid === recordPid) return true;
+		return true;
+	});
+	const ctx = context(root);
+	const collected = await collectFileLocksForGc(ctx, { roots: [root] });
+	expect(collected.errors).toEqual([]);
+	expect(collected.records).toHaveLength(1);
+	const record = collected.records[0]!;
+	expect(record.removable).toBe(false);
+	expect(record.reason).toBe(expectedReason);
+	expect(await fileLocksGcAdapter.prune(record, ctx)).toEqual({ removed: false, skipped: expectedReason });
+	expect(await fs.exists(staging)).toBe(true);
+});
+
 test("reaps old legacy .removing staging with dead matching local removal record", async () => {
-	const { staging } = await legacyFixture("empty", ".removing");
+	const { staging } = await legacyFixture("empty", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	await writeStagingRemovalRecord(staging, { pid: DEAD_PID, timestamp: 1, owner_host_id: LOCAL_HOST_ID });
 	deadPid();
@@ -785,7 +862,7 @@ test("reaps old legacy .removing staging with dead matching local removal record
 });
 
 test("legacy .removing staging retains foreign removal record without probing its pid", async () => {
-	const { staging } = await legacyFixture("missing", ".removing");
+	const { staging } = await legacyFixture("missing", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	const recordPid = 616161;
 	await writeStagingRemovalRecord(staging, {
@@ -806,7 +883,7 @@ test("legacy .removing staging retains foreign removal record without probing it
 });
 
 test.each(["live", "eperm", "unknown"] as const)("legacy .removing staging retains %s removal record", async kind => {
-	const { staging } = await legacyFixture("missing", ".removing");
+	const { staging } = await legacyFixture("missing", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	const recordPid = 636363;
 	await writeStagingRemovalRecord(staging, {
@@ -830,7 +907,7 @@ test.each(["live", "eperm", "unknown"] as const)("legacy .removing staging retai
 });
 
 test("host-qualified reaper applies the 60s quiescence gate to a hostless .removing receipt", async () => {
-	const { staging } = await legacyFixture("missing", ".removing");
+	const { staging } = await legacyFixture("missing", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	const recordPath = `${staging}.owner`;
 	await writeStagingRemovalRecord(staging, { pid: DEAD_PID, timestamp: 1 });
@@ -851,7 +928,7 @@ test("host-qualified reaper applies the 60s quiescence gate to a hostless .remov
 });
 
 test("legacy .removing staging retains removal record bound to another root", async () => {
-	const { staging } = await legacyFixture("missing", ".removing");
+	const { staging } = await legacyFixture("missing", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	const stat = await fs.lstat(staging, { bigint: true });
 	await writeStagingRemovalRecord(
@@ -873,7 +950,7 @@ test.each([
 	"oversized",
 	"multilink",
 ] as const)("legacy .removing staging retains %s removal record", async kind => {
-	const { staging } = await legacyFixture("missing", ".removing");
+	const { staging } = await legacyFixture("missing", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	const recordPath = `${staging}.owner`;
 	if (kind === "malformed") await Bun.write(recordPath, "{not-json");
@@ -904,7 +981,7 @@ test.each([
 });
 
 test("legacy .removing staging claim refuses a concurrently published removal record", async () => {
-	const { staging } = await legacyFixture("missing", ".removing");
+	const { staging } = await legacyFixture("missing", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	const recordPath = `${staging}.owner`;
 	FileLockTestHooks.beforeRemovalOwnerPublish = async transitionPath => {
@@ -924,7 +1001,7 @@ test.each([
 	"not-found-with-retained",
 	"scrub-with-successor",
 ] as const)("staging transition refuses incomplete native receipt: %s", async kind => {
-	const { staging } = await legacyFixture("empty", ".removing");
+	const { staging } = await legacyFixture("empty", ".removing", LOCAL_HOST_ID);
 	await ageStaging(staging);
 	deadPid();
 	const receipt: NativeExactUnlinkResult =
