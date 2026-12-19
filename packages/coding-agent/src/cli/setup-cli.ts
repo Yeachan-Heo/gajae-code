@@ -954,6 +954,7 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset airub
   ${APP_NAME} setup provider --preset straitly
   ${APP_NAME} setup provider --preset hopscotch
+  ${APP_NAME} setup provider --preset morse
   ${APP_NAME} setup provider --preset kunavo
   ${APP_NAME} setup provider --preset litellm --base-url https://litellm.example.com/v1
   ${APP_NAME} setup provider --preset openai-compatible-proxy --base-url https://gateway.example.com/v1
