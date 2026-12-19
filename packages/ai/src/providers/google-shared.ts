@@ -183,9 +183,13 @@ function getGeminiMajorVersion(modelId: string): number | undefined {
 
 function supportsNativeArgumentStreaming(model: Model<GoogleApiType>): boolean {
 	// Vertex v1 documents `streamFunctionCallArguments` (with FunctionCall.partialArgs /
-	// willContinue). The native generativelanguage v1beta contract does not, so keep the
-	// request field off that route regardless of model generation.
-	return model.api === "google-vertex" && (getGeminiMajorVersion(model.id) ?? 0) >= 3;
+	// willContinue), but Google excludes Flash-Lite models. The native generativelanguage
+	// v1beta contract does not support the field at all, so keep it off that route too.
+	return (
+		model.api === "google-vertex" &&
+		(getGeminiMajorVersion(model.id) ?? 0) >= 3 &&
+		!model.id.toLowerCase().includes("flash-lite")
+	);
 }
 
 function supportsGeminiToolCallIds(model: Model<GoogleApiType>): boolean {

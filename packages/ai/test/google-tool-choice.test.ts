@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { buildGoogleGenerateContentParams, mapToolChoice, streamGoogleGenAI } from "../src/providers/google-shared";
+import { streamGoogleVertex } from "../src/providers/google-vertex";
 import type { Context, Model, Tool } from "../src/types";
 import {
 	clearToolChoiceIncapabilityRegistryForTests,
@@ -89,9 +90,43 @@ describe("Google shared tool choice", () => {
 		"gemini-1.5-pro",
 		"claude-sonnet",
 		"gemini-test",
+		"gemini-3.1-flash-lite",
+		"gemini-3.5-flash-lite",
 	])("does not enable argument streaming on Vertex for unsupported %s", id => {
 		const params = buildGoogleGenerateContentParams({ ...vertexModel, id }, context, { toolChoice: "required" });
 		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({ mode: "ANY" });
+	});
+
+	it("keeps streamFunctionCallArguments off Vertex Flash-Lite request bodies and on Argon", async () => {
+		for (const [id, expectedStreaming] of [
+			["gemini-3.1-flash-lite", false],
+			["gemini-4-argon", true],
+		] as const) {
+			const bodies: Record<string, unknown>[] = [];
+			const stream = streamGoogleVertex({ ...vertexModel, id }, context, {
+				apiKey: "vertex-test-key",
+				toolChoice: "required",
+				fetch: async (_input, init) => {
+					bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+					return createSseResponse([
+						{
+							candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+							usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+						},
+					]);
+				},
+			});
+			await collectEvents(stream);
+			await stream.result();
+			expect(bodies).toHaveLength(1);
+			expect(bodies[0]?.tools).toBeDefined();
+			expect(bodies[0]?.toolConfig).toEqual({
+				functionCallingConfig: {
+					mode: "ANY",
+					...(expectedStreaming ? { streamFunctionCallArguments: true } : {}),
+				},
+			});
+		}
 	});
 
 	it("keeps streaming with auto-only capability and explicit NONE", () => {
