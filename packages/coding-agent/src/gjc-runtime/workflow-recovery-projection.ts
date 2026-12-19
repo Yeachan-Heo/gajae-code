@@ -21,6 +21,7 @@ import * as path from "node:path";
 import { prompt } from "@gajae-code/utils";
 import indexedReviewRecoveryPrompt from "../prompts/system/ralplan-indexed-review-recovery.md" with { type: "text" };
 import orphanReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-review-recovery.md" with { type: "text" };
+import reviewJoinBlockerPrompt from "../prompts/system/ralplan-review-join-blocker.md" with { type: "text" };
 import reviewRecoveryBlockerPrompt from "../prompts/system/ralplan-review-recovery-blocker.md" with { type: "text" };
 import { modeStatePath, sessionPlansDir } from "./session-layout";
 import { getUltragoalPaths, readProjectedUltragoalPlan, readUltragoalLedger } from "./ultragoal-runtime";
@@ -360,19 +361,21 @@ async function orphanCriticRecovery(
 		Number.isInteger(plannerReceipt.stageN) &&
 		plannerReceipt.stageN >= 1 &&
 		plannerReceipt.stageN <= 999;
-	const latestStageN = validPlannerPass
-		? Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)))
-		: 0;
+	const plannerStages = rows
+		.filter(row => row.stage === "planner" || row.stage === "revision")
+		.map(row => row.stage_n)
+		.filter((stageN): stageN is number => typeof stageN === "number" && Number.isInteger(stageN));
+	const plannerPassStageN = validPlannerPass ? Math.max(plannerReceipt.stageN as number, ...plannerStages) : 0;
 	const candidates = names.filter(name => {
 		const match = /^stage-(\d{2,3})-critic\.md$/.exec(name);
 		if (!match) return false;
 		const stageN = Number(match[1]);
 		return (
-			stageN >= latestStageN &&
 			stageN >= 1 &&
 			stageN <= 999 &&
 			name === `stage-${String(stageN).padStart(2, "0")}-critic.md` &&
-			!rows.some(row => row.stage === "critic" && row.stage_n === stageN)
+			!rows.some(row => row.stage === "critic" && row.stage_n === stageN) &&
+			(!validPlannerPass || stageN > plannerPassStageN)
 		);
 	});
 	if (candidates.length === 0) return undefined;
@@ -386,8 +389,16 @@ async function orphanCriticRecovery(
 	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
 	const verdict = token?.[1] ?? token?.[2] ?? token?.[3];
 	if (sections.length !== 1 || !verdict || !["OKAY", "ITERATE", "REJECT"].includes(verdict)) return blocker;
-	const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 	const stageN = Number(candidates[0].split("-")[1]);
+	// Older same-pass receipts stay visible, but an indexed newer stage or a newer
+	// persisted verdict means replaying them would rewind routing state; fail closed
+	// with the recovery blocker instead of reporting the artifact absent.
+	const latestIndexedStageN = Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)));
+	if (
+		stageN < latestIndexedStageN ||
+		(typeof input.lastReviewVerdictStageN === "number" && input.lastReviewVerdictStageN > stageN)
+	)
+		return blocker;
 	return {
 		actionClass: "run-plan-review",
 		detail: prompt
@@ -397,10 +408,9 @@ async function orphanCriticRecovery(
 				plannerStageN: plannerReceipt.stageN,
 				artifactPath,
 				sha256: artifact.sha256,
-				runId: quote(input.runId),
-				sessionId: quote(input.sessionId),
+				runId: input.runId,
+				sessionId: input.sessionId,
 				stageN,
-				artifactArgument: quote(artifactPath),
 				verdict,
 			})
 			.trim(),
@@ -494,6 +504,20 @@ async function projectRalplanRunInternal(
 			input.lastReviewVerdictLane === "critic" &&
 			Number.isInteger(input.lastReviewVerdictStageN) &&
 			input.lastReviewVerdictStageN === rows.at(-1)?.stage_n;
+		const plannerStageN =
+			artifactRow.stage === "planner" || artifactRow.stage === "revision" ? artifactRow.stage_n : undefined;
+		const hasArchitectReceipt =
+			typeof plannerStageN === "number" &&
+			Number.isInteger(plannerStageN) &&
+			rows.some(
+				row =>
+					row.stage === "architect" &&
+					typeof row.stage_n === "number" &&
+					row.stage_n > plannerStageN &&
+					typeof row.path === "string" &&
+					row.path.trim().length > 0 &&
+					typeof row.sha256 === "string",
+			);
 		nextAction =
 			!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")
 				? {
@@ -501,7 +525,12 @@ async function projectRalplanRunInternal(
 						detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
 					}
 				: input.lastReviewVerdict === "OKAY"
-					? { actionClass: "reconcile-intent" }
+					? hasArchitectReceipt
+						? { actionClass: "reconcile-intent" }
+						: {
+								actionClass: "awaiting-approval",
+								detail: prompt.render(reviewJoinBlockerPrompt).trim(),
+							}
 					: { actionClass: "revise-plan" };
 	} else if (latestStage === "planner" || latestStage === "revision") {
 		// The manifest requires planner -> intent before Architect/Critic consensus.

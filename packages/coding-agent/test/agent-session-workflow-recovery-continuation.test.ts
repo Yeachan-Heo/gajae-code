@@ -336,16 +336,19 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 
 	it.each([
 		"review-run",
+		"review's-run",
 		"review&run",
 		"a".repeat(90),
 	])("preserves complete orphan Critic replay for %s", async runId => {
 		const { text, artifactPath, artifact } = await compactOrphan(runId);
 		expect(text).toContain("Recover the unindexed Critic receipt");
-		expect(text).toContain(`--artifact '${artifactPath}'`);
-		expect(text).toContain(`--run-id '${runId}'`);
+		expect(text).toContain(`GJC_RALPLAN_ARTIFACT set to the exact artifact bytes`);
+		expect(text).toContain(`GJC_RALPLAN_RUN_ID set to ${runId}`);
+		expect(text).toContain(`GJC_SESSION_ID set to ${session.sessionId}`);
 		expect(text).toContain(crypto.createHash("sha256").update(artifact).digest("hex"));
-		expect(text).toContain("--stage_n 2");
-		expect(text).toContain("--lane-verdict OKAY --json");
+		expect(text).toContain("--stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict OKAY --json");
+		expect(text).not.toContain("'\\''");
+		expect(text).not.toContain(`--artifact ${artifactPath}`);
 		expect(text).toContain("Require the returned lane_verdict and reload durable state");
 		expect(text).toContain("stop and report a recovery blocker; do not start a fresh review.");
 	});

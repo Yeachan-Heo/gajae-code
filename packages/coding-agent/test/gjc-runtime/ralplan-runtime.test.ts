@@ -3653,6 +3653,48 @@ describe("ralplan HUD lane verdict carriage", () => {
 		}
 	});
 
+	it("replays an unindexed Critic receipt through the shell-independent env route with an apostrophe workspace path", async () => {
+		const root = await tempDir();
+		const workspace = path.join(root, "apostrophe's workspace");
+		await fs.mkdir(workspace, { recursive: true });
+		const runId = "apostrophe-env-run";
+		expect((await writeRalplanArtifact(workspace, runId, "planner", 1, "# plan")).status).toBe(0);
+		const runDir = ralplanRunDir(workspace, runId);
+		const content = "## Verdict\n**OKAY**\n";
+		await fs.writeFile(path.join(runDir, "stage-02-critic.md"), content, "utf-8");
+		const previousRunId = process.env.GJC_RALPLAN_RUN_ID;
+		const previousArtifact = process.env[GJC_RALPLAN_ARTIFACT_ENV];
+		try {
+			process.env.GJC_RALPLAN_RUN_ID = runId;
+			process.env[GJC_RALPLAN_ARTIFACT_ENV] = content;
+			const replay = await runNativeRalplanCommand(
+				[
+					"--write",
+					"--stage",
+					"critic",
+					"--stage_n",
+					"2",
+					"--artifact-env",
+					GJC_RALPLAN_ARTIFACT_ENV,
+					"--lane-verdict",
+					"OKAY",
+					"--json",
+				],
+				workspace,
+			);
+			expect(replay.status, replay.stderr).toBe(0);
+			const receipt = JSON.parse(replay.stdout ?? "{}");
+			expect(receipt.path).toBe(path.join(runDir, "stage-02-critic.md"));
+			expect(receipt.path).toContain("apostrophe's workspace");
+			expect(receipt.lane_verdict).toEqual({ lane: "critic", verdict: "OKAY" });
+		} finally {
+			if (previousRunId === undefined) delete process.env.GJC_RALPLAN_RUN_ID;
+			else process.env.GJC_RALPLAN_RUN_ID = previousRunId;
+			if (previousArtifact === undefined) delete process.env[GJC_RALPLAN_ARTIFACT_ENV];
+			else process.env[GJC_RALPLAN_ARTIFACT_ENV] = previousArtifact;
+		}
+	});
+
 	it("does not rewind a newer verdict or repair an obsolete indexed stage", async () => {
 		for (const newerVerdict of [true, false]) {
 			const root = await tempDir();

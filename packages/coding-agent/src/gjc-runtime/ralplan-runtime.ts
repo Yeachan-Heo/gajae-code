@@ -2001,7 +2001,7 @@ async function resolveArtifactArgs(
 		throw new RalplanCommandError(2, `--artifact-env must be ${GJC_RALPLAN_ARTIFACT_ENV}`);
 	}
 
-	const explicitRunId = flagValue(args, "--run-id")?.trim();
+	const explicitRunId = flagValue(args, "--run-id")?.trim() || process.env.GJC_RALPLAN_RUN_ID?.trim() || undefined;
 	if (explicitRunId) assertSafePathComponent(explicitRunId, "run-id");
 
 	const sessionId = await resolveArtifactSessionId(args, cwd, explicitRunId);
