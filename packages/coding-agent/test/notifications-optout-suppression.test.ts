@@ -18,6 +18,7 @@ import {
 	NOTIFICATION_ROUTER_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TOOL_ACTIVITY_CAPABILITY,
+	TURN_STREAM_CAPABILITY,
 } from "../src/sdk/host/host";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
@@ -513,13 +514,13 @@ describe("notification opt-out suppression (#8383)", () => {
 					);
 
 					// Legacy pre-router daemon: no router marker, but it advertises the
-					// role-specific observer capability base-version daemons negotiate.
+					// narrow observer+turn-stream signature base-version daemons negotiate.
 					const legacyRouter = await openSocket();
 					legacyRouter.ws.send(
 						JSON.stringify({
 							type: "hello",
 							protocolVersion: 3,
-							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY],
 						}),
 					);
 					legacyRouter.ws.send(
@@ -527,7 +528,7 @@ describe("notification opt-out suppression (#8383)", () => {
 							type: "event_replay",
 							id: "legacy-router-replay",
 							sinceSeq: 0,
-							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY],
 						}),
 					);
 					await waitFor(
@@ -644,7 +645,7 @@ describe("notification opt-out suppression (#8383)", () => {
 						JSON.stringify({
 							type: "hello",
 							protocolVersion: 3,
-							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY],
 						}),
 					);
 					reattachedLegacyRouter.ws.send(
@@ -652,7 +653,7 @@ describe("notification opt-out suppression (#8383)", () => {
 							type: "event_replay",
 							id: "legacy-router-replay-after-failure",
 							sinceSeq: 0,
-							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY],
 						}),
 					);
 					await waitFor(
@@ -1073,8 +1074,8 @@ describe("notification opt-out suppression (#8383)", () => {
 				const legacyDelivered: Array<Record<string, unknown>> = [];
 				let legacyAttached = false;
 				// Base-version notification adapters read the additive v4 registration
-				// with no opt-out filter and connect with only the observer/turn-stream
-				// capabilities (no NOTIFICATION_ROUTER_CAPABILITY).
+				// with no opt-out filter and connect with the observer/turn-stream
+				// legacy signature (no NOTIFICATION_ROUTER_CAPABILITY).
 				const legacyRouter = new SessionRouter({
 					agentDir,
 					observer: true,
@@ -1624,7 +1625,8 @@ describe("notification opt-out suppression (#8383)", () => {
 				const legacyDelivered: Array<Record<string, unknown>> = [];
 				let legacyAttached = false;
 				// Base-version notification routers have no opt-out filter and do not
-				// advertise NOTIFICATION_ROUTER_CAPABILITY; they attach by observer marker.
+				// advertise NOTIFICATION_ROUTER_CAPABILITY; they attach by the legacy
+				// observer+turn-stream signature.
 				const legacyRouter = new SessionRouter({
 					agentDir,
 					observer: true,
@@ -1723,6 +1725,114 @@ describe("notification opt-out suppression (#8383)", () => {
 		);
 	}, 30_000);
 
+	test("observer-only non-notification SDK client retains replay and live events when opted out", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-observer-only-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+
+				createSdkSessionRuntimeExtension(api, {
+					agentDir,
+					notificationsOptOut: true,
+					createTransport: input => createSdkWebSocketTransport(input),
+				});
+
+				const sessionId = `optout-observer-only-${Date.now()}`;
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Observer-only opted-out",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+				const frames: Array<Record<string, unknown>> = [];
+
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "observer-only endpoint file");
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", ev => frames.push(JSON.parse(String((ev as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+					ws.send(
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+						}),
+					);
+					ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "observer-only-lifecycle-replay",
+							fromSeq: 0,
+							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY],
+						}),
+					);
+					await waitFor(
+						() =>
+							frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "observer-only-lifecycle-replay",
+							),
+						4_000,
+						"observer-only replay",
+					);
+					const replay = frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "observer-only-lifecycle-replay",
+					);
+					const replayed = (replay?.events ?? []) as Array<{
+						kind?: string;
+						name?: string;
+						payload?: { type?: string; name?: string };
+					}>;
+					expect(replay?.ok).toBe(true);
+					expect(
+						replayed.some(
+							ev =>
+								ev.kind === "session_ready" ||
+								ev.name === "session_ready" ||
+								ev.payload?.name === "session_ready",
+						),
+					).toBe(true);
+
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await handlers.get("agent_end")!({ type: "agent_end", stopReason: "complete", messages: [] }, ctx);
+					await waitFor(
+						() =>
+							frames.some(
+								frame =>
+									frame.kind === "agent_end" ||
+									(frame.payload as { type?: string } | undefined)?.type === "agent_end",
+							),
+						4_000,
+						"observer-only live agent_end",
+					);
+				} finally {
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
+
 	test("opted-out host rejects control and query dispatch from classified notification adapters", async () => {
 		await withNotificationEnv(
 			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
@@ -1775,7 +1885,7 @@ describe("notification opt-out suppression (#8383)", () => {
 						return { ws, frames };
 					};
 
-					const legacy = await connect([SESSION_HOST_OBSERVER_CAPABILITY]);
+					const legacy = await connect([SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]);
 					legacy.ws.send(
 						JSON.stringify({
 							type: "control_request",
@@ -1861,6 +1971,39 @@ describe("notification opt-out suppression (#8383)", () => {
 						frame => frame.type === "query_response" && frame.id === "tool-activity-query",
 					) as { error?: { code?: string } } | undefined;
 					expect(toolActivityQuery?.error?.code).not.toBe("operation_prohibited");
+
+					// An observer-only SDK client (no turn stream) is not a legacy
+					// notification adapter: its replay and requests stay intact.
+					const observerOnly = await connect([SESSION_HOST_OBSERVER_CAPABILITY]);
+					observerOnly.ws.send(JSON.stringify({ type: "event_replay", id: "observer-only-replay", fromSeq: 0 }));
+					observerOnly.ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "observer-only-query",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					await waitFor(
+						() =>
+							observerOnly.frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "observer-only-replay",
+							) &&
+							observerOnly.frames.some(
+								frame => frame.type === "query_response" && frame.id === "observer-only-query",
+							),
+						4_000,
+						"observer-only SDK responses",
+					);
+					const observerOnlyReplay = observerOnly.frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "observer-only-replay",
+					) as { ok?: boolean; events?: unknown[] } | undefined;
+					expect(observerOnlyReplay?.ok).toBe(true);
+					expect((observerOnlyReplay?.events ?? []).length).toBeGreaterThan(0);
+					const observerOnlyQuery = observerOnly.frames.find(
+						frame => frame.type === "query_response" && frame.id === "observer-only-query",
+					) as { error?: { code?: string } } | undefined;
+					expect(observerOnlyQuery?.error?.code).not.toBe("operation_prohibited");
 				} finally {
 					for (const ws of openSockets.splice(0)) ws.close();
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);

@@ -118,8 +118,8 @@ import {
 import {
 	canDeliverSdkEvent,
 	createSdkSurfaceFactory,
+	isNotificationAdapterCapabilities,
 	masterAttestationForEffectiveHost,
-	NOTIFICATION_ADAPTER_CAPABILITIES,
 	notificationOptOutFrame,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	reattestMasterSessionIdentity,
@@ -5189,9 +5189,10 @@ export function createNotificationsExtension(
 		let identityFile = ctx.sessionManager.getSessionFile?.();
 		const ownsIdentity = () => identityFile === ctx.sessionManager.getSessionFile?.();
 		const notificationsEnabledForSession = notificationStatus.genericSessionEnabled;
-		// Registration opt-out is also the host-side delivery fence: legacy notification
-		// adapters (which do not advertise NOTIFICATION_ROUTER_CAPABILITY) must be
-		// blocked from replay and live delivery while this host is opted out.
+		// Registration opt-out is also the host-side delivery fence: notification
+		// adapter connections (explicit router role or the narrow legacy
+		// observer+turn-stream signature) must be blocked from replay and live
+		// delivery while this host is opted out.
 		const notificationsOptOut = hardOptOut || !notificationsEnabledForSession;
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
@@ -5576,11 +5577,8 @@ export function createNotificationsExtension(
 				? entry.capabilities
 				: undefined;
 		};
-		const notificationAdapterConnection = (connectionId: string): boolean => {
-			const capabilities = liveHostCapabilities(connectionId);
-			if (!capabilities) return false;
-			return NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability));
-		};
+		const notificationAdapterConnection = (connectionId: string): boolean =>
+			isNotificationAdapterCapabilities(liveHostCapabilities(connectionId));
 		const notificationRouterDeliveryBlocked = (connectionId: string): boolean =>
 			runtime?.notificationDeliveryRevoked === true && notificationAdapterConnection(connectionId);
 		const closeHostConnection = (connectionId: string): void => {

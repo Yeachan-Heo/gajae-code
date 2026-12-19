@@ -250,10 +250,14 @@ running tool produced no output.
 other connection that negotiates `turn_stream` receives an uncorrelated copy, including
 turns typed in the host's terminal; an owner that also negotiated it receives no
 duplicate. `session_host_observer_v1` marks the connection as a non-demanding observer,
-so it does not keep a detached host alive; it does not gate delivery except that an
-opted-out host withholds replay and live frames from notification-adapter observer
-connections. ACP attaches with `turn_stream` alone and stays demanding; notification
-daemons send both. On the internal
+so it does not keep a detached host alive; it does not gate delivery. An opted-out host
+withholds replay and live frames from notification-adapter connections: current adapters
+negotiate the explicit `notification_router_v1` role (chat adapters also negotiate
+`positioned_notification_effects_v1`), while legacy pre-router adapters are recognized
+by the narrow `session_host_observer_v1` plus `turn_stream` pair. An observer-only SDK
+client negotiating `session_host_observer_v1` alone remains an ordinary client and keeps
+ordinary replay and live delivery. ACP attaches with `turn_stream` alone and stays
+demanding; notification daemons send both. On the internal
 wire, `hello` or `event_replay.capabilities` declares these opt-ins on the authenticated
 connection, and replay negotiation merges with existing caps. Capabilities confer no
 lifecycle or session identity authority.

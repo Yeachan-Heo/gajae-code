@@ -155,28 +155,43 @@ export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
 /**
- * Identifies a notification-adapter router that must honor opt-out consent.
- * A host withholds live and replayed session frames from this connection while
- * its local opt-out is revoked, independently of a stale persisted index row.
- * Pre-capability adapters are still fenced through the observer/positioned
- * capabilities they do advertise, so a resident legacy daemon cannot bypass
- * the host-side opt-out gate during replay or live delivery.
+ * Explicit notification-adapter role that must honor opt-out consent. A host
+ * withholds live and replayed session frames from this connection while its
+ * local opt-out is revoked, independently of a stale persisted index row.
  */
 export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 /**
- * Role-specific capability markers that identify a notification-adapter
- * connection. Shared feature capabilities (tool activity, ping/pong, ask
- * controls, ephemeral turns) are negotiated by ordinary SDK clients too and
- * must never classify such a client as a notification adapter.
- * Legacy pre-router daemons advertise the observer/positioned markers they
- * already use, so they remain fenced at the host-side opt-out gate.
+ * Explicit notification-adapter markers that classify a connection on their
+ * own: the current router role and the notification-specific positioned-effects
+ * capability. Shared feature capabilities (tool activity, ping/pong, ask
+ * controls, ephemeral turns, turn streaming) are negotiated by ordinary SDK
+ * clients too and must never classify such a client as a notification adapter
+ * on their own.
  */
 export const NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
 	NOTIFICATION_ROUTER_CAPABILITY,
-	SESSION_HOST_OBSERVER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 ];
+/**
+ * Narrow legacy-adapter signature for pre-router daemons: notification daemons
+ * from before the explicit router role negotiate the non-demanding observer
+ * marker together with turn streaming. The observer capability alone marks a
+ * general SDK observer, so an observer-only client must stay an ordinary client.
+ */
+export const LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	SESSION_HOST_OBSERVER_CAPABILITY,
+	TURN_STREAM_CAPABILITY,
+];
+
+/** True when negotiated capabilities identify a notification-adapter connection. */
+export function isNotificationAdapterCapabilities(capabilities: ReadonlySet<string> | undefined): boolean {
+	if (capabilities === undefined) return false;
+	return (
+		NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability)) ||
+		LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES.every(capability => capabilities.has(capability))
+	);
+}
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],

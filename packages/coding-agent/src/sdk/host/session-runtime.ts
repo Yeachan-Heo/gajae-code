@@ -140,7 +140,7 @@ import {
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
 	canDeliverSdkEvent,
-	NOTIFICATION_ADAPTER_CAPABILITIES,
+	isNotificationAdapterCapabilities,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
 	TURN_STREAM_CAPABILITY,
@@ -727,6 +727,11 @@ export class SessionSdkSessionRuntime {
 	/** Whether a connection negotiated a specific capability. */
 	hasConnectionCapability(connectionId: string, capability: string): boolean {
 		return this.#connectionCapabilitiesProvider(connectionId)?.has(capability) === true;
+	}
+
+	/** Snapshot negotiated capabilities for one connection, if still live. */
+	connectionCapabilities(connectionId: string): ReadonlySet<string> | undefined {
+		return this.#connectionCapabilitiesProvider(connectionId);
 	}
 
 	/** Snapshot connections that negotiated every capability in the requirement set. */
@@ -5573,13 +5578,10 @@ function isNotificationsEnvOptedOut(env: NodeJS.ProcessEnv): boolean {
 
 /** True when this SDK-only host must withhold delivery from notification-adapter connections. */
 function isNotificationAdapterConnection(
-	runtime: Pick<SessionSdkSessionRuntime, "hasConnectionCapability"> | undefined,
+	runtime: Pick<SessionSdkSessionRuntime, "connectionCapabilities"> | undefined,
 	connectionId: string,
 ): boolean {
-	return (
-		runtime !== undefined &&
-		NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => runtime.hasConnectionCapability(connectionId, capability))
-	);
+	return isNotificationAdapterCapabilities(runtime?.connectionCapabilities(connectionId));
 }
 
 /** Install a complete SDK host for a session when notifications are inactive. */
