@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { YAML } from "bun";
+import { safeRm } from "../../../../scripts/safe-cleanup";
 import { parseArgs } from "../../src/cli/args";
 import { Settings } from "../../src/config/settings";
 import { createSessionManager } from "../../src/main";
@@ -15,7 +16,7 @@ const originalTmuxPane = process.env.TMUX_PANE;
 afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const root of roots.splice(0)) {
-		await fs.rm(root, { recursive: true, force: true });
+		await safeRm(root, { recursive: true, force: true });
 	}
 	if (originalTmux === undefined) delete process.env.TMUX;
 	else process.env.TMUX = originalTmux;

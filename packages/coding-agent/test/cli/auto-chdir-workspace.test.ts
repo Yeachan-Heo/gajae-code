@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getProjectDir, setProjectDir } from "@gajae-code/utils";
+import { safeRm } from "../../../../scripts/safe-cleanup";
 import {
 	resolveAutoChdirWorkspace,
 	resolveLegacyAutoChdirResumeCwds,
@@ -15,7 +16,7 @@ async function withSandbox<T>(fn: (sandbox: string) => Promise<T>): Promise<T> {
 	try {
 		return await fn(sandbox);
 	} finally {
-		await fs.rm(sandbox, { recursive: true, force: true });
+		await safeRm(sandbox, { recursive: true, force: true });
 	}
 }
 

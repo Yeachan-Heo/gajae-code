@@ -9,6 +9,7 @@ import {
 	type DurableModelProfileOwnership,
 	type DurableModelProfileOwnershipStore,
 	InvalidModelProfileOwnershipError,
+	MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS,
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
@@ -147,6 +148,42 @@ describe("model-profile ownership contract", () => {
 		expect(
 			validateSettingPatch({ "modelProfile.ownership": { schemaVersion: 1, version: 1, marker: profileA } }),
 		).toHaveLength(1);
+		expect(
+			validateSettingPatch({
+				"modelProfile.roleWrites": { schemaVersion: 1, generations: { "modelRoles:default": 1 } },
+			}),
+		).toEqual([
+			{
+				path: "modelProfile.roleWrites",
+				detail: "The model-profile role-write record is internal and cannot be patched generically.",
+			},
+		]);
+	});
+
+	it("bounds the durable role-write ledger and rejects new role writes at the limit", async () => {
+		const generations = Object.fromEntries(
+			Array.from({ length: MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS }, (_, index) => [
+				`modelRoles:role-${index}`,
+				1,
+			]),
+		);
+		const settings = Settings.isolated({
+			modelRoles: { default: "provider/model" },
+			"modelProfile.roleWrites": { schemaVersion: 1, generations },
+		});
+		settings.setGlobalModelRole("role-0", "provider/updated");
+		expect(settings.getGlobal("modelRoles")?.["role-0"]).toBe("provider/updated");
+		const before = structuredClone(settings.getGlobal("modelProfile.roleWrites"));
+		expect(() => settings.setGlobalModelRole("fresh-role", "provider/fresh")).toThrow(/ledger exceeds/);
+		expect(settings.getGlobal("modelRoles")?.fresh).toBeUndefined();
+		expect(settings.getGlobal("modelProfile.roleWrites")).toEqual(before);
+		await expect(
+			settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "modelRoles", op: "set", value: { fresh: "provider/fresh" } },
+			]),
+		).rejects.toThrow(/ledger exceeds/);
+		expect(settings.getGlobal("modelRoles")).toEqual({ default: "provider/model", "role-0": "provider/updated" });
+		expect(settings.getGlobal("modelProfile.roleWrites")).toEqual(before);
 	});
 
 	it("rejects extra patches that could overwrite the owner record or its projection", async () => {
