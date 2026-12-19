@@ -155,6 +155,53 @@ describe("buildConversationTitleInputWithFallback", () => {
 		});
 	}
 
+	it("clears title history trust on existing-session switch and history-preserving fork", async () => {
+		const storage = new MemorySessionStorage();
+		const source = SessionManager.create("/cwd", "/sessions", storage);
+		source.setSessionMemoryMode("off");
+		const kept = source.appendMessage(makeAssistantMessage());
+		source.appendCompaction("compacted secret summary", "short", kept, 123);
+		await source.flush();
+		const file = source.getSessionFile()!;
+		await source.close();
+
+		const switched = SessionManager.create("/cwd", "/sessions", storage);
+		try {
+			await switched.setSessionFile(file);
+			expect(switched.isTitleHistoryPolicyCurrent()).toBe(false);
+		} finally {
+			await switched.close();
+		}
+
+		const forked = SessionManager.create("/cwd", "/sessions", storage);
+		forked.setSessionMemoryMode("off");
+		const forkKept = forked.appendMessage(makeAssistantMessage());
+		forked.appendCompaction("compacted secret summary", "short", forkKept, 123);
+		await forked.flush();
+		try {
+			expect(forked.isTitleHistoryPolicyCurrent()).toBe(true);
+			expect(await forked.fork()).toBeDefined();
+			expect(forked.isTitleHistoryPolicyCurrent()).toBe(false);
+		} finally {
+			await forked.close();
+		}
+
+		const preparedFork = SessionManager.create("/cwd", "/sessions", storage);
+		preparedFork.setSessionMemoryMode("off");
+		const preparedKept = preparedFork.appendMessage(makeAssistantMessage());
+		preparedFork.appendCompaction("compacted secret summary", "short", preparedKept, 123);
+		await preparedFork.flush();
+		try {
+			expect(preparedFork.isTitleHistoryPolicyCurrent()).toBe(true);
+			const prepared = await preparedFork.prepareFork();
+			if (!prepared) throw new Error("expected a prepared fork");
+			preparedFork.commitPreparedNewSession(prepared);
+			expect(preparedFork.isTitleHistoryPolicyCurrent()).toBe(false);
+		} finally {
+			await preparedFork.close();
+		}
+	});
+
 	it("bounds the query to first and latest five eligible messages on the active branch", () => {
 		const session = persisted(...Array.from({ length: 100 }, (_, index) => `message ${index}`));
 		const leaf = session.getLeafId()!;

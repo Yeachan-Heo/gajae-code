@@ -9,7 +9,8 @@ import { CommandController } from "../src/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 import type { AgentSession } from "../src/session/agent-session";
 import type { SessionManager } from "../src/session/session-manager";
-import { SessionManager as RealSessionManager } from "../src/session/session-manager";
+import { SessionManager as RealSessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { MemorySessionStorage } from "../src/session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../src/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "../src/slash-commands/types";
 import { makeAssistantMessage } from "./session-manager/helpers";
@@ -183,13 +184,31 @@ interface RenameOutboundOptions {
 	messages?: AgentMessage[];
 	persistedUserTexts?: string[];
 	onManager?: (manager: ReturnType<typeof createManager>) => void;
+	manager?: SessionManager;
 }
 
 interface RenameOutboundAttempt {
 	sent: string | undefined;
-	manager: ReturnType<typeof createManager>;
+	manager: SessionManager;
 	completeSimpleCalls: number;
 	notices: string[];
+}
+
+async function writeCompactedTranscript(
+	cwd: string,
+	sessionDir: string,
+	storage: MemorySessionStorage,
+	summary: string,
+): Promise<string> {
+	const manager = RealSessionManager.create(cwd, sessionDir, storage);
+	manager.setSessionMemoryMode("off");
+	const kept = manager.appendMessage(makeAssistantMessage());
+	manager.appendCompaction(summary, undefined, kept, 123);
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("expected a persisted session file");
+	await manager.close();
+	return file;
 }
 
 async function attemptRenameOutbound(
@@ -212,8 +231,14 @@ async function attemptRenameOutbound(
 			.spyOn(ai, "completeSimple")
 			.mockResolvedValue(titleResponse("Generated Title") as never);
 		const session = createTitleSession(options?.messages ?? [user(text)], secretsEnabled);
-		const manager = createManager(options?.persistedUserTexts);
-		options?.onManager?.(manager);
+		let manager: SessionManager;
+		if (options?.manager) {
+			manager = options.manager;
+		} else {
+			const created = createManager(options?.persistedUserTexts);
+			options?.onManager?.(created);
+			manager = created;
+		}
 		bindSessionManager(session, manager);
 		if (movedCwd) await manager.moveTo(movedCwd);
 		const notices: string[] = [];
@@ -480,5 +505,95 @@ describe("rename digest secret boundary", () => {
 		const text = "Plan the weekly release notes";
 		const sent = await renameOutbound("tui", true, text);
 		expect(sent).toBe(`<user-message>\n${text}\n</user-message>`);
+	});
+});
+
+describe("rename summary scope across session adoption", () => {
+	it("refuses secret summaries after resuming a compacted transcript in enabled and auto modes", async () => {
+		const root = await fs.mkdtemp(join(tmpdir(), "title-regen-resume-modes-"));
+		tempDirs.push(root);
+		SessionManagerTestHooks.autoModeMinTranscriptBytesOverride = 1;
+		try {
+			for (const mode of ["enabled", "auto"] as const) {
+				const cwd = join(root, mode);
+				const sessionDir = join(cwd, "sessions");
+				await fs.mkdir(cwd, { recursive: true });
+				const storage = new MemorySessionStorage();
+				const secret = `resumed-summary-secret-${mode}-7970`;
+				const file = await writeCompactedTranscript(
+					cwd,
+					sessionDir,
+					storage,
+					`Compacted source work with ${secret}`,
+				);
+				for (let reopen = 0; reopen < 2; reopen++) {
+					const resumed = await RealSessionManager.open(file, sessionDir, storage, "copy-retain", mode);
+					try {
+						expect(resumed.isTitleHistoryPolicyCurrent()).toBe(false);
+						for (const entry of ["tui", "acp"] as const) {
+							const result = await attemptRenameOutbound(
+								entry,
+								true,
+								STRADDLE_SECRET,
+								STRADDLE_SECRET,
+								undefined,
+								{
+									messages: resumed.buildSessionContext().messages,
+									manager: resumed,
+								},
+							);
+							expect(result.sent).toBeUndefined();
+							expect(result.completeSimpleCalls).toBe(0);
+							expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
+						}
+					} finally {
+						await resumed.close();
+					}
+				}
+			}
+		} finally {
+			SessionManagerTestHooks.autoModeMinTranscriptBytesOverride = undefined;
+		}
+	});
+
+	it("refuses secret summaries after a cross-project fork with secrets enabled", async () => {
+		const root = await fs.mkdtemp(join(tmpdir(), "title-regen-cross-project-fork-"));
+		tempDirs.push(root);
+		for (const mode of ["shadow", "enabled"] as const) {
+			const sourceCwd = join(root, `${mode}-project-a`);
+			const destinationCwd = join(root, `${mode}-project-b`);
+			await fs.mkdir(sourceCwd, { recursive: true });
+			await fs.mkdir(destinationCwd, { recursive: true });
+			const storage = new MemorySessionStorage();
+			const secret = `forked-summary-secret-${mode}-7970`;
+			const sourceFile = await writeCompactedTranscript(
+				sourceCwd,
+				join(sourceCwd, "sessions"),
+				storage,
+				`Compacted source work with ${secret}`,
+			);
+			const forked = await RealSessionManager.forkFrom(
+				sourceFile,
+				destinationCwd,
+				RealSessionManager.explicitDestination(join(destinationCwd, "sessions")),
+				storage,
+				"copy-retain",
+				mode,
+			);
+			try {
+				expect(forked.isTitleHistoryPolicyCurrent()).toBe(false);
+				for (const entry of ["tui", "acp"] as const) {
+					const result = await attemptRenameOutbound(entry, true, STRADDLE_SECRET, STRADDLE_SECRET, undefined, {
+						messages: forked.buildSessionContext().messages,
+						manager: forked,
+					});
+					expect(result.sent).toBeUndefined();
+					expect(result.completeSimpleCalls).toBe(0);
+					expect(result.notices.join("\n")).toContain("Nothing to summarize yet");
+				}
+			} finally {
+				await forked.close();
+			}
+		}
 	});
 });

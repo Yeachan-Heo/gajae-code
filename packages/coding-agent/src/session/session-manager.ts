@@ -395,6 +395,7 @@ interface PreparedNewSessionState extends PreparedNewSession {
 	readonly fileEntries: FileEntry[];
 	readonly sessionName: string | undefined;
 	readonly titleSource: "auto" | "user" | undefined;
+	readonly titleHistoryPolicyTrusted: boolean;
 	residentFileEntries?: FileEntry[];
 	residentTextBlobStore?: BlobStore;
 	index?: PreparedSessionIndex;
@@ -10327,6 +10328,7 @@ export class SessionManager {
 			this.#bindSessionId(header.id);
 			this.#sessionName = header.title;
 			this.#titleSource = header.titleSource;
+			this.#titleHistoryPolicyTrusted = false;
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;
@@ -10542,6 +10544,7 @@ export class SessionManager {
 			this.#bindSessionId(discovery.header.id);
 			this.#sessionName = discovery.header.title;
 			this.#titleSource = discovery.header.titleSource;
+			this.#titleHistoryPolicyTrusted = false;
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;
@@ -11361,6 +11364,7 @@ export class SessionManager {
 		this.#bindSessionId(sessionId);
 		this.#sessionName = header?.title;
 		this.#titleSource = header?.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 		this.#commitResidentTextStoreTransition(prepared);
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
@@ -11726,6 +11730,7 @@ export class SessionManager {
 				this.#bindSessionId(sessionId);
 				this.#sessionName = header?.title;
 				this.#titleSource = header?.titleSource;
+				this.#titleHistoryPolicyTrusted = false;
 				this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 				this.#managedPersistExpectedIdentity = expectedIdentity;
 				this.#artifactManager = null;
@@ -11775,6 +11780,7 @@ export class SessionManager {
 				sessionName: this.#sessionName,
 				titleSource: this.#titleSource,
 				sessionFile: this.#sessionFile,
+				titleHistoryPolicyTrusted: this.#titleHistoryPolicyTrusted,
 				flushed: this.#flushed,
 				needsFullRewriteOnNextPersist: this.#needsFullRewriteOnNextPersist,
 				ensuredOnDisk: this.#ensuredOnDisk,
@@ -11803,6 +11809,7 @@ export class SessionManager {
 				this.#sessionName = previous.sessionName;
 				this.#titleSource = previous.titleSource;
 				this.#sessionFile = previous.sessionFile;
+				this.#titleHistoryPolicyTrusted = previous.titleHistoryPolicyTrusted;
 				this.#flushed = previous.flushed;
 				this.#needsFullRewriteOnNextPersist = previous.needsFullRewriteOnNextPersist;
 				this.#ensuredOnDisk = previous.ensuredOnDisk;
@@ -11882,6 +11889,7 @@ export class SessionManager {
 			fileEntries: [header],
 			sessionName: undefined,
 			titleSource: undefined,
+			titleHistoryPolicyTrusted: true,
 			flushed: false,
 			committed: false,
 			discarded: false,
@@ -12100,6 +12108,7 @@ export class SessionManager {
 			fileEntries: entries,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
+			titleHistoryPolicyTrusted: false,
 			flushed: true,
 			committed: false,
 			discarded: false,
@@ -12186,6 +12195,7 @@ export class SessionManager {
 			fileEntries: entries,
 			sessionName: undefined,
 			titleSource: undefined,
+			titleHistoryPolicyTrusted: false,
 			flushed: this.persist,
 			committed: false,
 			discarded: false,
@@ -12282,6 +12292,7 @@ export class SessionManager {
 		this.#bindSessionId(stage.sessionId);
 		this.#sessionName = stage.sessionName;
 		this.#titleSource = stage.titleSource;
+		this.#titleHistoryPolicyTrusted = stage.titleHistoryPolicyTrusted;
 		this.#sessionFile = stage.sessionFile;
 		this.#flushed = stage.flushed;
 		this.#needsFullRewriteOnNextPersist = false;
@@ -12673,6 +12684,7 @@ export class SessionManager {
 		this.#sessionFile = newSessionFile;
 		this.#sessionName = newHeader.title;
 		this.#titleSource = newHeader.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		this.#flushed = true;
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
@@ -17632,6 +17644,7 @@ export class SessionManager {
 		this.#bindSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
+		this.#titleHistoryPolicyTrusted = false;
 		if (migrationApplied) this.#needsFullRewriteOnNextPersist ||= "migration";
 		this.#clearColdRuntimeAfterHydration(runtime);
 	}
@@ -25159,6 +25172,8 @@ export class SessionManager {
 			"memory-fallback",
 		);
 		manager.#applyFreshSessionMetadata(fresh);
+		// A fork copies source history; it is never the summary-origin secret scope.
+		manager.#titleHistoryPolicyTrusted = false;
 		manager.#commitResidentTextStoreTransition(transition);
 		manager.#retireEphemeralArtifacts();
 		if (fresh.sessionFile && !manager.#deferForkBreadcrumb) writeTerminalBreadcrumb(manager.cwd, fresh.sessionFile);
@@ -26710,6 +26725,8 @@ export class SessionManager {
 				"memory-fallback",
 			);
 			manager.#applyFreshSessionMetadata(fresh);
+			// A fork copies source history; it is never the summary-origin secret scope.
+			manager.#titleHistoryPolicyTrusted = false;
 			manager.#commitResidentTextStoreTransition(transition);
 			manager.#retireEphemeralArtifacts();
 			manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
