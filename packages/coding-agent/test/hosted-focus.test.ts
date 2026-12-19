@@ -246,6 +246,28 @@ test("bounded transcript previews remain readable without losing the subscriptio
 	await f.service.dispose();
 });
 
+test("turn_not_active steer rejection releases the retry identity and preserves the draft", async () => {
+	const f = await fixture();
+	const child = f.children.get("alpha")!;
+	const refs: string[] = [];
+	child.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1)
+			throw Object.assign(new Error("The expected run is not active."), { code: "turn_not_active" });
+		return "queued";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("The expected run is not active.");
+	expect(f.view()).toContain("retain");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	f.keys("!", "\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[0]).not.toBe(refs[1]);
+	expect(f.view()).toContain("Steer queued");
+});
+
 test("confirmed busy rejection releases prompt identity so an edited draft can be sent", async () => {
 	const f = await fixture();
 	const child = f.children.get("alpha")!;

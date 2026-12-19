@@ -5,7 +5,12 @@ import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import * as lockModule from "../src/config/file-lock";
 import * as incarnationModule from "../src/sdk/broker/process-incarnation";
-import { SessionIndex, type SessionIndexEvent, sessionIndexChecksum } from "../src/sdk/broker/session-index";
+import {
+	SessionIndex,
+	type SessionIndexEvent,
+	sessionIndexChecksum,
+	sessionIndexStartupLockOptions,
+} from "../src/sdk/broker/session-index";
 import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
@@ -700,6 +705,143 @@ describe("SDK session index lock contention (#4544)", () => {
 		holderDone.resolve();
 		expect(outcome).toBeInstanceOf(Error);
 		expect(Date.now() - started).toBeLessThan(5_000);
+	});
+
+	it("reclaims an abandoned aged empty session-index lock with a fenced owner record", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(os.tmpdir(), "gjc-8565-abandoned-"));
+		const logPath = path.join(dir, "sdk", "sessions", "index.jsonl");
+		const lockDir = `${logPath}.lock`;
+		await fs.mkdir(lockDir, { recursive: true });
+		const past = new Date(Date.now() - 60_000);
+		await fs.utimes(lockDir, past, past);
+		const originalIdentity = await fs.stat(lockDir, { bigint: true });
+		let enteredCriticalSection = false;
+		let observedOwnerToken: string | undefined;
+		let successorOwnerToken: string | undefined;
+		try {
+			await lockModule.withFileLock(
+				logPath,
+				async () => {
+					enteredCriticalSection = true;
+					const identityWhileHeld = await fs.stat(lockDir, { bigint: true });
+					expect(identityWhileHeld.dev).toBe(originalIdentity.dev);
+					expect(identityWhileHeld.ino).toBe(originalIdentity.ino);
+					const infoStat = await fs.lstat(path.join(lockDir, "info"), { bigint: true });
+					expect(infoStat.isDirectory()).toBe(true);
+					const owner = JSON.parse(await fs.readFile(path.join(lockDir, "info", "owner"), "utf8")) as {
+						pid: number;
+						owner_token?: string;
+					};
+					expect(owner.pid).toBe(process.pid);
+					observedOwnerToken = owner.owner_token;
+				},
+				sessionIndexStartupLockOptions(performance.now() + 5_000),
+			);
+			expect(enteredCriticalSection).toBe(true);
+			expect(observedOwnerToken).toBeString();
+			expect(await fs.exists(lockDir)).toBe(false);
+
+			await lockModule.withFileLock(
+				logPath,
+				async () => {
+					const infoStat = await fs.lstat(path.join(lockDir, "info"), { bigint: true });
+					expect(infoStat.isDirectory()).toBe(true);
+					const ownerRecordPath = path.join(lockDir, "info", "owner");
+					const ownerRecordBefore = await fs.readFile(ownerRecordPath, "utf8");
+					successorOwnerToken = (JSON.parse(ownerRecordBefore) as { owner_token?: string }).owner_token;
+					const legacyWrite = fs.writeFile(
+						path.join(lockDir, "info"),
+						JSON.stringify({ pid: process.pid, timestamp: Date.now() }),
+					);
+					await expect(legacyWrite).rejects.toBeInstanceOf(Error);
+					expect(await fs.readFile(ownerRecordPath, "utf8")).toBe(ownerRecordBefore);
+				},
+				sessionIndexStartupLockOptions(performance.now() + 5_000),
+			);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+		expect(successorOwnerToken).toBeString();
+	});
+
+	it("does not reclaim a fresh empty session-index lock directory", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(os.tmpdir(), "gjc-8565-fresh-"));
+		const logPath = path.join(dir, "sdk", "sessions", "index.jsonl");
+		const lockDir = `${logPath}.lock`;
+		await fs.mkdir(lockDir, { recursive: true });
+		try {
+			await expect(
+				lockModule.withFileLock(
+					logPath,
+					async () => undefined,
+					sessionIndexStartupLockOptions(performance.now() + 50),
+				),
+			).rejects.toMatchObject({ code: "acquire_timeout" });
+			expect(await fs.readdir(lockDir)).toEqual([]);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("reclaims an aged empty session-index lock while a paused legacy publisher is fenced out", async () => {
+		const dir = await trackedTemp.mkdtemp(path.join(os.tmpdir(), "gjc-8565-legacy-paused-"));
+		const logPath = path.join(dir, "sdk", "sessions", "index.jsonl");
+		const lockDir = `${logPath}.lock`;
+		await fs.mkdir(lockDir, { recursive: true });
+		const past = new Date(Date.now() - 60_000);
+		await fs.utimes(lockDir, past, past);
+		const originalIdentity = await fs.stat(lockDir, { bigint: true });
+		const infoPath = path.join(lockDir, "info");
+		const ownerBytes = JSON.stringify({ pid: process.pid, timestamp: past.getTime() });
+		let resumeLegacyPublisher!: () => void;
+		const publisherMayResume = new Promise<void>(resolve => {
+			resumeLegacyPublisher = resolve;
+		});
+		const legacyPublish = (async () => {
+			await publisherMayResume;
+			await fs.writeFile(infoPath, ownerBytes);
+		})().then(
+			() => null,
+			(error: unknown) => error,
+		);
+		const enteredCriticalSection = deferred();
+		const releaseCriticalSection = deferred();
+		let acquisitionError: unknown = null;
+		const acquisition = lockModule
+			.withFileLock(
+				logPath,
+				async () => {
+					enteredCriticalSection.resolve();
+					await releaseCriticalSection.promise;
+				},
+				sessionIndexStartupLockOptions(performance.now() + 5_000),
+			)
+			.then(
+				() => null,
+				(error: unknown) => {
+					acquisitionError = error;
+					return null;
+				},
+			);
+		try {
+			await enteredCriticalSection.promise;
+			const ownerRecordPath = path.join(lockDir, "info", "owner");
+			const ownerRecordBefore = await fs.readFile(ownerRecordPath, "utf8");
+			expect(JSON.parse(ownerRecordBefore)).toMatchObject({ pid: process.pid });
+			resumeLegacyPublisher();
+			const legacyError = await legacyPublish;
+			expect(legacyError).toBeInstanceOf(Error);
+			expect(["EISDIR", "EPERM", "EACCES"]).toContain((legacyError as NodeJS.ErrnoException).code ?? "");
+			expect(await fs.readFile(ownerRecordPath, "utf8")).toBe(ownerRecordBefore);
+			const identityWhileHeld = await fs.stat(lockDir, { bigint: true });
+			expect(identityWhileHeld.dev).toBe(originalIdentity.dev);
+			expect(identityWhileHeld.ino).toBe(originalIdentity.ino);
+		} finally {
+			releaseCriticalSection.resolve();
+			await acquisition;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+		expect(acquisitionError).toBeNull();
 	});
 
 	it("bounds concurrent launches behind a legitimate holder and converges after release", async () => {
