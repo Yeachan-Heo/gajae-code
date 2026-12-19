@@ -103,7 +103,7 @@ const createTaskItemSchema = (_contextEnabled: boolean) =>
 			.boolean()
 			.optional()
 			.describe("Wait without model polling for this child and all other awaited jobs; end the launching turn."),
-		description: z.string().describe("ui label, not seen by subagent"),
+		description: z.string().describe("ui label in the user's reply language, not seen by subagent"),
 		assignment: z.string().describe(assignmentDescription),
 		tier: z
 			.enum(["fast", "balanced", "strong"])

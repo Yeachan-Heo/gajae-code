@@ -287,16 +287,39 @@ export function filterEnv(env: Record<string, string | undefined>): Record<strin
  * `CONDA_PREFIX`: an activated `.venv` that the project `.env` also declares
  * must not lose to the Conda base environment.
  */
-export function resolveVenvPath(cwd: string): string | undefined {
+function selectPythonEnv(cwd: string): { venvPath: string; conda: boolean } | undefined {
 	const virtualEnv = $credentialEnv("VIRTUAL_ENV");
-	if (virtualEnv) return virtualEnv;
+	if (virtualEnv) return { venvPath: virtualEnv, conda: false };
 	const candidates = [path.join(cwd, ".venv"), path.join(cwd, "venv")];
 	const declared = $env.VIRTUAL_ENV ? pathIdentityKey(path.resolve(cwd, $env.VIRTUAL_ENV)) : undefined;
 	const named = candidates.find(candidate => declared === pathIdentityKey(candidate));
-	if (named && isAutoDetectedWorkspaceVenv(named, cwd)) return named;
+	if (named && isAutoDetectedWorkspaceVenv(named, cwd)) return { venvPath: named, conda: false };
 	const condaPrefix = $credentialEnv("CONDA_PREFIX");
-	if (condaPrefix) return condaPrefix;
-	return candidates.find(candidate => isAutoDetectedWorkspaceVenv(candidate, cwd));
+	if (condaPrefix) return { venvPath: condaPrefix, conda: true };
+	const venvPath = candidates.find(candidate => isAutoDetectedWorkspaceVenv(candidate, cwd));
+	return venvPath ? { venvPath, conda: false } : undefined;
+}
+
+export function resolveVenvPath(cwd: string): string | undefined {
+	return selectPythonEnv(cwd)?.venvPath;
+}
+
+function resolveSelectedRuntime(cwd: string, env: Record<string, string | undefined>): PythonRuntime | undefined {
+	const selected = selectPythonEnv(cwd);
+	if (!selected) return;
+	const { venvPath, conda } = selected;
+	if (conda && process.platform === "win32") {
+		const pythonPath = path.join(venvPath, "python.exe");
+		if (!fs.existsSync(pythonPath)) return;
+		const key = resolvePathKey(env);
+		const dirs = [venvPath, path.join(venvPath, "Library", "bin"), path.join(venvPath, "Scripts")];
+		if (env[key]) dirs.push(env[key]);
+		env[key] = dirs.join(path.delimiter);
+		env.CONDA_PREFIX = venvPath;
+		return { venvPath, pythonPath, env };
+	}
+	const { pythonPath, binDir } = resolvePythonCandidateInVenv(venvPath);
+	if (fs.existsSync(pythonPath)) return runtimeFromVenv(venvPath, pythonPath, binDir, env);
 }
 
 function createRuntimeCancellationError(timedOut: boolean): Error {
@@ -558,14 +581,8 @@ export function resolvePythonRuntime(
 	options: PythonRuntimeOptions = {},
 ): PythonRuntime {
 	const env = { ...baseEnv };
-	const venvPath = resolveVenvPath(cwd);
-
-	if (venvPath) {
-		const candidate = resolvePythonCandidateInVenv(venvPath);
-		if (fs.existsSync(candidate.pythonPath)) {
-			return runtimeFromVenv(candidate.venvPath, candidate.pythonPath, candidate.binDir, env);
-		}
-	}
+	const selected = resolveSelectedRuntime(cwd, env);
+	if (selected) return selected;
 
 	if (options.managedWorkspaceVenv) {
 		const workspaceManaged = resolveWorkspaceManagedPythonCandidate(cwd);
@@ -596,14 +613,8 @@ export async function ensurePythonRuntime(
 	lifecycle?: PythonRuntimeLifecycleOptions,
 ): Promise<PythonRuntime> {
 	if (options.managedWorkspaceVenv) {
-		const env = { ...baseEnv };
-		const venvPath = resolveVenvPath(cwd);
-		if (venvPath) {
-			const candidate = resolvePythonCandidateInVenv(venvPath);
-			if (fs.existsSync(candidate.pythonPath)) {
-				return runtimeFromVenv(candidate.venvPath, candidate.pythonPath, candidate.binDir, env);
-			}
-		}
+		const selected = resolveSelectedRuntime(cwd, { ...baseEnv });
+		if (selected) return selected;
 		await ensureWorkspaceManagedVenv(cwd, baseEnv, options.seedPackages ?? RLM_MANAGED_PYTHON_PACKAGES, lifecycle);
 	}
 	return resolvePythonRuntime(cwd, baseEnv, options);

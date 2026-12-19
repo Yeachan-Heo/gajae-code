@@ -49,6 +49,7 @@ function fakeSessionResult(): CreateAgentSessionResult {
 		setModelTemporary: async (model: typeof testModel) => {
 			activeModel = model;
 		},
+		getBackgroundActivity: () => undefined,
 		dispose: async () => {},
 	} as unknown as AgentSession;
 	return {

@@ -42,13 +42,18 @@ describe("Kiro OAuth provider advertisement is coherent with wiring", () => {
 					options.onAuth("https://device.sso.us-east-1.amazonaws.com/", "Enter code: TEST-CODE");
 					return { access: "kiro-access-token", refresh: "kiro-refresh-token", expires: Date.now() + 3600_000 };
 				});
+				const baseUrl = "https://q.us-east-1.amazonaws.com/";
 				try {
-					await authStorage.login("kiro", {
-						onAuth: info => {
-							loginSpy.url = info.url;
+					await authStorage.login(
+						"kiro",
+						{
+							onAuth: info => {
+								loginSpy.url = info.url;
+							},
+							onPrompt: async () => "",
 						},
-						onPrompt: async () => "",
-					});
+						{ baseUrl },
+					);
 				} finally {
 					loginKiroSpy.mockRestore();
 				}
@@ -56,8 +61,10 @@ describe("Kiro OAuth provider advertisement is coherent with wiring", () => {
 				expect(loginSpy.called).toBe(true);
 				expect(loginSpy.url).toContain("amazonaws.com");
 
-				const oauth = store.getOAuth("kiro");
-				expect(oauth?.access).toBe("kiro-access-token");
+				expect(store.getOAuth("kiro", baseUrl)).toMatchObject({
+					origin: "https://q.us-east-1.amazonaws.com",
+					access: "kiro-access-token",
+				});
 			} finally {
 				store.close();
 			}
@@ -74,10 +81,11 @@ describe("Kiro OAuth provider advertisement is coherent with wiring", () => {
 			try {
 				const unknownProvider = "definitely-not-a-real-provider" as unknown as Parameters<AuthStorage["login"]>[0];
 				await expect(
-					authStorage.login(unknownProvider, {
-						onAuth: () => {},
-						onPrompt: async () => "",
-					}),
+					authStorage.login(
+						unknownProvider,
+						{ onAuth: () => {}, onPrompt: async () => "" },
+						{ baseUrl: "https://unknown.invalid/v1" },
+					),
 				).rejects.toThrow(/Unknown OAuth provider/);
 			} finally {
 				store.close();

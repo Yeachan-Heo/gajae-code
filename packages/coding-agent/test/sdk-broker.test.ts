@@ -57,6 +57,7 @@ import * as processIncarnation from "../src/sdk/broker/process-incarnation";
 import { resolveSdkInternalSpawnCommand, resolveSdkInternalSpawnCommandForTest } from "../src/sdk/broker/runtime";
 import { publishedRuntimeAbortCapability } from "../src/sdk/broker/runtime-abort-capability";
 import { readBrokerStartupFailureMarker, writeBrokerStartupFailureMarker } from "../src/sdk/broker/startup-failure";
+import { lifecycleFingerprint } from "../src/sdk/client";
 import {
 	BROKER_RUNTIME_ABORT_CAPABILITY_FIELD,
 	hasBrokerRuntimeAbortCapability,
@@ -3484,6 +3485,56 @@ describe("SDK broker identity and discovery", () => {
 					});
 				});
 			}
+
+			it("preserves idle release identity when the broker restarts after host acknowledgement", async () => {
+				await withLegacyLedger(seedPreEffectCreateFailures, async (broker, root) => {
+					const sessionId = "release-restart";
+					const frames: Array<Record<string, unknown>> = [];
+					const host = await registerLiveHost(broker, root, sessionId, frames, "accepted");
+					const agentDir = path.join(root, "agent");
+					const ledger = path.join(agentDir, "sdk", "lifecycle-ledger.jsonl");
+					let snapshot = "";
+					let now = Date.now();
+					setLifecycleTimingForTest(broker, {
+						now: () => now,
+						sleep: async () => {
+							snapshot = await Bun.file(ledger).text();
+							now += 60_000;
+						},
+					});
+					const restarted = new Broker({ agentDir });
+					try {
+						const record = broker.index.listSessions().sessions.find(row => row.sessionId === sessionId)!;
+						const target = {
+							sessionId,
+							endpointGeneration: 1,
+							endpointIncarnation: endpointIncarnation(record, sessionId),
+						};
+						const operation = "session.release_idle";
+						const key = "release-restart-key";
+						const response = await broker.handleRequest(operation, target, key);
+						expect(response).toMatchObject({
+							ok: false,
+							error: { code: "terminal_uncertain", details: { ...target, operationId: expect.any(String) } },
+						});
+						await broker.stop();
+						// Restore only the bytes durable while the broker was waiting for host exit.
+						expect(snapshot).not.toBe("");
+						await Bun.write(ledger, snapshot);
+						await restarted.start();
+						expect(await restarted.handleRequest(operation, target, key)).toEqual(response);
+						const fingerprint = lifecycleFingerprint(operation, target);
+						expect(
+							await restarted.handleRequest("broker.lookup_lifecycle", { operation, fingerprint }, key),
+						).toEqual(response);
+						expect(frames.map(frame => frame.operation)).toEqual([operation]);
+					} finally {
+						setLifecycleTimingForTest(broker, undefined);
+						await restarted.stop();
+						host.stop();
+					}
+				});
+			});
 
 			it("rejects idle release without matching endpoint authority before host control", async () => {
 				await withLegacyLedger(seedPreEffectCreateFailures, async (broker, root) => {

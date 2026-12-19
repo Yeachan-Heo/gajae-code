@@ -504,14 +504,40 @@ describe("freshAuditWorkspaceGuard through the extension runner", () => {
 			await expect(search.execute("search", { pattern: "a", paths: ["src\\**\\*.ts"] })).rejects.toThrow(
 				"use '/' in globs",
 			);
-			await expect(find.execute("find", { paths: ["src\\**\\*.ts"] })).rejects.toThrow(
-				"use a literal workspace path",
-			);
 			for (const target of ["src/index.db", "src/index.db?q=SELECT+1"]) {
 				await expect(read.execute("read", { path: target })).rejects.toThrow("SQLite reads are not available");
 			}
 			for (const target of ["src/a.ts:conflict://1", "artifact://12:conflict://1"]) {
 				await expect(read.execute("read", { path: target })).rejects.toThrow("use the file path with :conflicts");
+			}
+		});
+	});
+
+	it("lets find walk backslash-separated paths and confines the spelling it walks", async () => {
+		const { find } = await guardedTools();
+		const expected = (await find.execute("find", { paths: ["src/**/*.ts"] })).details?.files;
+		expect(expected).toContain("src/a.ts");
+		for (const paths of [["src\\**\\*.ts"], ["src\\a.ts", "src/**/*.ts"]]) {
+			const found = await find.execute("find", { paths });
+			expect(found.details?.files).toEqual(expected);
+		}
+		const outside = path.join(base, "outside");
+		fs.mkdirSync(outside, { recursive: true });
+		fs.writeFileSync(path.join(outside, "leak.ts"), "export const leak = 1;\n");
+		await withoutPathProbes(root, async () => {
+			// Only the normalized spelling shows this one leaves the workspace.
+			await expect(
+				find.execute("find", { paths: [`${outside.replaceAll("/", "\\")}\\*.ts`, "src/**/*.ts"] }),
+			).rejects.toThrow("outside the audited workspace");
+			for (const target of [
+				"src\\..\\..\\outside\\*.ts",
+				`${outside.replaceAll("/", "\\")}\\*.ts`,
+				"src\\{..,x}\\*.ts",
+				"\\\\server\\share\\*.ts",
+			]) {
+				await expect(find.execute("find", { paths: [target, "src/**/*.ts"] })).rejects.toBeInstanceOf(
+					ToolCallBlockedError,
+				);
 			}
 		});
 	});

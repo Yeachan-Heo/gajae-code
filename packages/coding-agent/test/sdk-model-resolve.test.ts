@@ -117,6 +117,7 @@ test("unknown required providers prevent resolution even with a valid pin", asyn
 			const { code, value } = await run(home, [...pin, "--profile", "broken"]);
 			expect(code).toBe(0);
 			expect(value.status).toBe("unverified");
+			expect(value.reason).toBe("unknown_profile_provider");
 			expect(value.message).toContain("required_providers");
 			expect(value.model).toBeUndefined();
 		}
@@ -161,6 +162,7 @@ for (const available of [false, true])
 				expect(value.error.code).toBe("unknown_selector");
 			} else {
 				expect(value.status).toBe("unverified");
+				expect(value.reason).toBe("model_cache_unavailable");
 				expect(value.message).toContain("cache");
 			}
 			expect(value.cache_status).toBe(available ? "available" : "unavailable");
@@ -190,6 +192,7 @@ test("profiles use shared bindings, explicit models win, fallback stays unverifi
 		const chain = await run(home, ["--profile", "chain"]);
 		expect(chain.code).toBe(0);
 		expect(chain.value.status).toBe("unverified");
+		expect(chain.value.reason).toBe("profile_default_chain");
 		expect(chain.value.message).toContain("credential");
 		const unknown = await run(home, ["--profile", "absent-profile"]);
 		expect(unknown.code).toBe(1);
@@ -351,6 +354,7 @@ for (const source of ["environment", "apiKey", "apiKeyEnv"])
 			expect(result.code).toBe(0);
 			expect(result.value.cache_status).toBe("available");
 			expect(result.value.status).toBe("unverified");
+			expect(result.value.reason).toBe("incomplete_model_catalog");
 			expect(result.value.message).toContain("discovery");
 			expect(await snapshot(home)).toEqual(before);
 		});
@@ -425,6 +429,7 @@ test("invalid profile registry is unverified, never silently replaced by bundled
 		const result = await run(home, ["openai/gpt-4o"]);
 		expect(result.code).toBe(0);
 		expect(result.value.status).toBe("unverified");
+		expect(result.value.reason).toBe("registry_error");
 		expect(result.value.message).toContain("registry");
 		expect(await snapshot(home)).toEqual(before);
 	});

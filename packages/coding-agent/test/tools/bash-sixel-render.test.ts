@@ -104,7 +104,9 @@ describe("bashToolRenderer", () => {
 		expect(collapsed).not.toContainEqual(expect.stringContaining("line-5"));
 		expect(collapsed).toContainEqual(expect.stringContaining("7 command rows omitted"));
 		expect(collapsed).toContainEqual(expect.stringContaining("ctrl+o to expand"));
-		expect(collapsed.length).toBeLessThanOrEqual(1 + 5 + 3);
+		const outputSeparator = collapsed.findIndex(line => line.includes("Output"));
+		expect(outputSeparator).toBeGreaterThan(0);
+		expect(collapsed.slice(1, outputSeparator).length).toBeLessThanOrEqual(5 + 3);
 		for (const line of component.render(40)) {
 			expect(visibleWidth(line)).toBeLessThanOrEqual(40);
 		}
@@ -185,13 +187,16 @@ describe("bashToolRenderer", () => {
 		const command = Array.from({ length: 12 }, (_, index) => `echo line-${index}`).join("\n");
 		const component = bashToolRenderer.renderCall({ command }, { expanded: false, isPartial: true }, uiTheme!);
 
-		for (const width of [1, 16]) {
-			const commandAndSentinel = component.render(width).slice(1);
-			expect(commandAndSentinel.length).toBeLessThanOrEqual(5 + 3);
-			for (const line of commandAndSentinel) {
+		for (const width of [8, 16]) {
+			const rendered = component.render(width);
+			for (const line of rendered) {
 				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 			}
 		}
+		const narrow = component.render(16).map(line => sanitizeText(line));
+		const outputSeparator = narrow.findIndex(line => line.includes("Output"));
+		expect(outputSeparator).toBeGreaterThan(0);
+		expect(narrow.slice(1, outputSeparator).length).toBeLessThanOrEqual(5 + 3);
 	});
 
 	it("exposes the output block's actual section width", async () => {

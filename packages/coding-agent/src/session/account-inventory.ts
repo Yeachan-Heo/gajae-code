@@ -96,6 +96,20 @@ interface SourceHealthStorage {
 	) => void;
 }
 
+/** Optional source-scoped usage cache and external CLI probe hooks on AuthStorage. */
+interface SourceUsageStorage {
+	peekCachedUsageForSource?: (provider: string, source: SyntheticAccountSource) => CachedUsageReport | undefined;
+	recordUsageForSource?: (
+		provider: string,
+		source: SyntheticAccountSource,
+		report: CachedUsageReport["report"],
+	) => void;
+	checkExternalCliProviderUsage?: (
+		provider: Provider,
+		signal?: AbortSignal,
+	) => Promise<{ provider: string; ok: boolean | null; reason?: string; report?: CachedUsageReport["report"] }>;
+}
+
 export interface AccountInventoryCheckResult {
 	rowId: string;
 	provider: string;
@@ -278,6 +292,7 @@ function redactUsageLimit(value: unknown, reportProvider: string): UsageLimit {
 			unit: safeUsageUnit(amount?.unit),
 		},
 		...(status !== undefined ? { status } : {}),
+		...(limit?.disabled === true ? { disabled: true } : {}),
 		...(notes !== undefined ? { notes } : {}),
 	};
 }
@@ -362,6 +377,27 @@ function recordSourceHealth(
 		checkedAt: now,
 		retainUntil: now + 24 * 60 * 60_000,
 	});
+}
+
+function sourceUsage(
+	authStorage: AuthStorage,
+	provider: string,
+	source: SyntheticAccountSource,
+): CachedUsageReport | undefined {
+	const getter = (authStorage as AuthStorage & SourceUsageStorage).peekCachedUsageForSource;
+	return typeof getter === "function" ? getter.call(authStorage, provider, source) : undefined;
+}
+
+function recordSourceUsage(
+	authStorage: AuthStorage,
+	provider: string,
+	source: SyntheticAccountSource,
+	report: CachedUsageReport["report"],
+): void {
+	const recorder = (authStorage as AuthStorage & SourceUsageStorage).recordUsageForSource;
+	if (typeof recorder === "function") {
+		recorder.call(authStorage, provider, source, report);
+	}
 }
 
 function addStoredRows(
@@ -471,7 +507,41 @@ function addSyntheticRows(
 		if (runtime) add("runtime");
 		if (config) add("config");
 		if (env) add("env");
+
+		// External credentialless CLI provider (`agy`): surface a cache-only row
+		// whenever `agy` models are available, without probing during snapshot builds.
+		if (provider === "agy" && !runtime && !config && !env && !rows.some(row => row.provider === "agy")) {
+			rows.push(agyExternalCliRow(authStorage));
+		}
 	}
+}
+
+/** Cache-only row for the `agy` CLI, which signs in outside GJC and has no stored credential. */
+function agyExternalCliRow(authStorage: AuthStorage): AccountInventoryRow {
+	const safeUsage = redactUsageCache(sourceUsage(authStorage, "agy", "runtime"));
+	return {
+		id: sourceId("agy", "runtime"),
+		provider: "agy",
+		credentialKind: "oauth",
+		source: "runtime",
+		sourceLabel: "external CLI",
+		identityLabel: null,
+		disabled: false,
+		disabledCause: null,
+		health: sourceHealth(authStorage, "agy", "runtime"),
+		...(safeUsage ? { usage: safeUsage } : {}),
+		capabilities: {
+			canCheck: true,
+			canPin: false,
+			canRemove: false,
+			hasCachedUsage: safeUsage !== undefined,
+		},
+		routing: {
+			active: false,
+			selected: true,
+			marker: "selected",
+		},
+	};
 }
 
 /** Build a redacted, cache-only account snapshot. This function never probes. */
@@ -534,6 +604,12 @@ export async function checkAccountInventory(input: AccountInventoryInput): Promi
 	const rows = input.provider ? fullSnapshot.rows.filter(row => row.provider === input.provider) : fullSnapshot.rows;
 	const snapshot: AccountInventorySnapshot = { ...fullSnapshot, rows };
 	const authStorage = input.authStorage;
+	// The snapshot lists `agy` only once its models are discovered. An explicit
+	// `agy` check must still reach the CLI, which is how a signed-in user with an
+	// empty model cache confirms the account works.
+	if (input.provider === "agy" && !rows.some(row => row.provider === "agy")) {
+		rows.push(agyExternalCliRow(authStorage));
+	}
 	const authStorageOwner = input.modelRegistry?.getAuthStorageOwner?.();
 	applyStoredCheck(
 		rows,
@@ -544,6 +620,24 @@ export async function checkAccountInventory(input: AccountInventoryInput): Promi
 	);
 	const syntheticRows = rows.filter(row => row.source !== "stored");
 	for (const row of syntheticRows) {
+		if (row.provider === "agy" && row.source === "runtime" && !authStorage.hasRuntimeApiKey("agy")) {
+			const checker = (authStorage as AuthStorage & SourceUsageStorage).checkExternalCliProviderUsage;
+			const result =
+				typeof checker === "function"
+					? await checker.call(authStorage, "agy")
+					: { provider: "agy", ok: null as boolean | null, reason: "External CLI check unavailable" };
+			row.health = {
+				status: result.ok === true ? "ok" : result.ok === false ? "failed" : "unverifiable",
+				reason: asSafeLabel(result.reason),
+			};
+			recordSourceHealth(authStorage, row.provider, "runtime", result.ok, result.reason);
+			if (result.report) {
+				row.usage = freshUsageCache(result.report);
+				row.capabilities.hasCachedUsage = true;
+				recordSourceUsage(authStorage, row.provider, "runtime", result.report);
+			}
+			continue;
+		}
 		let key: string | undefined;
 		if (row.source === "env") key = getEnvApiKey(row.provider);
 		else if (row.source === "runtime" && authStorage.hasRuntimeApiKey(row.provider))

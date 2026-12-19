@@ -421,6 +421,20 @@ export interface BrokerDiscovery {
 	 * it, since it would signal the whole process for one session.
 	 */
 	ownerSessionClose?: 1;
+	/**
+	 * The broker keeps the `.env` values it was started with out of the sessions it starts.
+	 * Absent on a broker that predates this, which would pass one project's values to the
+	 * others: `ensureBroker` replaces it, also when its package version is the same.
+	 */
+	filtersSessionEnv?: 1;
+	/**
+	 * The broker was launched by a caller that filtered project dotenv values from
+	 * the embedding application's startup snapshot. Absent on a broker built
+	 * before that filter: `ensureBroker` replaces it, also when its package version
+	 * is the same, so an incumbent started under the old policy cannot pass project
+	 * values to later session hosts.
+	 */
+	filtersEmbeddedLaunchEnv?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

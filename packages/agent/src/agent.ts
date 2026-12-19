@@ -1,28 +1,26 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
-import {
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type CursorExecHandlers,
-	type CursorToolResultHandler,
-	type Effort,
-	getBundledModel,
-	type ImageContent,
-	type Message,
-	type Model,
-	type ProviderDiagnostic,
-	type ProviderSessionState,
-	readProviderDiagnostic,
-	type ServiceTier,
-	type SimpleStreamOptions,
-	streamSimple,
-	type TextContent,
-	type ThinkingBudgets,
-	type ToolChoice,
-	type ToolResultMessage,
-	type UserMessage,
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	CursorExecHandlers,
+	CursorToolResultHandler,
+	Effort,
+	ImageContent,
+	Message,
+	Model,
+	ProviderDiagnostic,
+	ProviderSessionState,
+	ServiceTier,
+	SimpleStreamOptions,
+	TextContent,
+	ThinkingBudgets,
+	ToolChoice,
+	ToolResultMessage,
+	UserMessage,
 } from "@gajae-code/ai";
+import { getBundledModel, readProviderDiagnostic, streamSimple } from "@gajae-code/ai/agent-runtime";
 import {
 	CURSOR_COMPOSER_BASH_POLICY_RECOVERY_PROMPT,
 	isCurrentComposerBashPolicyBlockedError,
@@ -32,8 +30,10 @@ import { agentLoop, agentLoopContinue, managedLocalErrorDiagnostic } from "./age
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AttemptRunHandle, AttemptScope } from "./attempt-scope";
 import { createAttemptScopeAuthority } from "./attempt-scope";
+import { defaultConvertToLlm } from "./default-converter";
 import type { HarmonyAuditEvent } from "./harmony-leak";
 import { assertImagePlaceholdersHavePayload } from "./image-placeholder-guard";
+import { MessageQueue } from "./message-queue";
 import { PromptPrefixTracker } from "./prompt-prefix-telemetry";
 import { createRunResourceLedger } from "./run-resource-ledger";
 import type {
@@ -229,21 +229,27 @@ function isSuccessfulCursorNativeRepositoryToolResult(message: ToolResultMessage
 	return message.isError !== true && CURSOR_NATIVE_REPOSITORY_RECOVERY_TOOL_NAMES.has(message.toolName);
 }
 
+/** Find the effective tail without removing application-specific notices from history or bypassing an assistant. */
+export function getPersistedContinuationTail(
+	messages: readonly AgentMessage[],
+	ignoreTailMessage?: (message: AgentMessage) => boolean,
+): AgentMessage | undefined {
+	return ignoreTailMessage
+		? messages.findLast(message => message.role === "assistant" || !ignoreTailMessage(message))
+		: messages.at(-1);
+}
+
 /**
  * Whether persisted history ends at a point where a new model turn can resume.
  * Assistant-ended histories require an in-memory queued message and are handled
  * separately by `Agent.continue()`.
  */
-export function canContinuePersistedHistory(messages: readonly AgentMessage[]): boolean {
-	const lastMessage = messages.at(-1);
+export function canContinuePersistedHistory(
+	messages: readonly AgentMessage[],
+	ignoreTailMessage?: (message: AgentMessage) => boolean,
+): boolean {
+	const lastMessage = getPersistedContinuationTail(messages, ignoreTailMessage);
 	return lastMessage !== undefined && lastMessage.role !== "assistant";
-}
-
-/**
- * Default convertToLlm: Keep only LLM-compatible messages, convert attachments.
- */
-function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
-	return messages.filter((m): m is Message => m.role === "user" || m.role === "assistant" || m.role === "toolResult");
 }
 
 function refreshToolChoiceForActiveTools(
@@ -523,17 +529,7 @@ export type AgentQueueSnapshot = {
 export type SteerAdmission = { admitted: true; runId: number } | { admitted: false; reason: "idle" | "aborting" };
 
 export class Agent {
-	#state: AgentState = {
-		systemPrompt: [],
-		model: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
-		thinkingLevel: undefined,
-		tools: [],
-		messages: [],
-		isStreaming: false,
-		streamMessage: null,
-		pendingToolCalls: new Set<string>(),
-		error: undefined,
-	};
+	#state: AgentState;
 	#contextRevision = 0;
 	#historyRevision = 0;
 	#attemptAuthority = createAttemptScopeAuthority();
@@ -548,10 +544,10 @@ export class Agent {
 		signal?: AbortSignal,
 		scope?: AttemptScope,
 	) => Promise<AgentMessage[]>;
-	#steeringQueue: AgentMessage[] = [];
+	readonly #steeringQueue = new MessageQueue();
 	#steeringWaiters = new Set<() => void>();
 	#queueChangeWaiters = new Set<() => void>();
-	#followUpQueue: AgentMessage[] = [];
+	readonly #followUpQueue = new MessageQueue();
 	#followUpWaiters = new Set<() => void>();
 	#followUpForceOneAtATime = new WeakSet<AgentMessage>();
 	#followUpBatches = new WeakMap<AgentMessage, readonly AgentMessage[]>();
@@ -610,6 +606,7 @@ export class Agent {
 	/** While set and returning true, the run does not DEQUEUE steering (admission is unaffected). */
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
+	#beforeModelRequest?: (context: AgentContext) => void | Promise<void>;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#promptPrefixTracker = new PromptPrefixTracker();
@@ -675,7 +672,22 @@ export class Agent {
 	onMessageQueued?: (message: AgentMessage) => void;
 
 	constructor(opts: AgentOptions = {}) {
-		this.#state = { ...this.#state, ...opts.initialState };
+		const initial = opts.initialState;
+		this.#state = {
+			systemPrompt: [],
+			model:
+				initial && Object.prototype.propertyIsEnumerable.call(initial, "model")
+					? undefined
+					: getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17"),
+			thinkingLevel: undefined,
+			tools: [],
+			messages: [],
+			isStreaming: false,
+			streamMessage: null,
+			pendingToolCalls: new Set<string>(),
+			error: undefined,
+			...initial,
+		};
 		this.#convertToLlm = opts.convertToLlm || defaultConvertToLlm;
 		this.#transformContext = opts.transformContext;
 		this.#steeringMode = opts.steeringMode || "one-at-a-time";
@@ -1066,6 +1078,16 @@ export class Agent {
 	}
 
 	/**
+	 * Last seam before the loop hands the context to the provider: runs after
+	 * maintenance and after the prompt/tool refresh, on the exact context that is
+	 * about to be streamed. Mutations here are visible to this request and its
+	 * later in-run iterations.
+	 */
+	setBeforeModelRequest(fn: ((context: AgentContext) => void | Promise<void>) | undefined): void {
+		this.#beforeModelRequest = fn;
+	}
+
+	/**
 	 * Publish an event produced OUTSIDE the agent loop (a provider that executed the tool
 	 * itself, a host bridge, a replay).
 	 *
@@ -1077,7 +1099,12 @@ export class Agent {
 	 * identity for replays and host bridges that never executed an AgentTool at all. An
 	 * unbound external event stays unbound; unproven provenance is `custom`.
 	 */
-	emitExternalEvent(event: AgentEvent) {
+	emitExternalEvent(
+		event: Extract<AgentEvent, { type: "message_end" }>,
+		options: { awaitCanonical: true },
+	): Promise<void>;
+	emitExternalEvent(event: AgentEvent): void;
+	emitExternalEvent(event: AgentEvent, options?: { awaitCanonical: true }): Promise<void> | undefined {
 		switch (event.type) {
 			case "message_start":
 			case "message_update":
@@ -1101,7 +1128,16 @@ export class Agent {
 			}
 		}
 
-		this.#emit(event);
+		const hasCanonicalProcessor = this.#canonicalEventProcessor !== undefined;
+		const completion = this.#emit(event);
+		if (options) {
+			return (
+				completion ??
+				(hasCanonicalProcessor
+					? Promise.resolve()
+					: Promise.reject(new Error("The session transcript processor is unavailable")))
+			);
+		}
 	}
 
 	createExternalEventEmitterForCurrentRun(): ((event: AgentEvent) => void) | undefined {
@@ -1550,14 +1586,14 @@ export class Agent {
 
 	clearSteeringQueue() {
 		if (this.#steeringQueue.length > 0) {
-			this.#steeringQueue = [];
+			this.#steeringQueue.replace([]);
 			for (const notify of [...this.#queueChangeWaiters]) notify();
 		}
 	}
 
 	clearFollowUpQueue() {
 		if (this.#followUpQueue.length > 0) {
-			this.#followUpQueue = [];
+			this.#followUpQueue.replace([]);
 			for (const notify of [...this.#queueChangeWaiters]) notify();
 		}
 	}
@@ -1565,8 +1601,8 @@ export class Agent {
 	clearAllQueues() {
 		const hadSteering = this.#steeringQueue.length > 0;
 		const hadFollowUp = this.#followUpQueue.length > 0;
-		this.#steeringQueue = [];
-		this.#followUpQueue = [];
+		this.#steeringQueue.replace([]);
+		this.#followUpQueue.replace([]);
 		if (hadSteering || hadFollowUp) {
 			for (const notify of [...this.#queueChangeWaiters]) notify();
 		}
@@ -1585,7 +1621,7 @@ export class Agent {
 	 * steering across maintenance ops (compaction/handoff) that call reset().
 	 */
 	snapshotSteering(): AgentMessage[] {
-		return this.#steeringQueue.slice();
+		return this.#steeringQueue.toArray();
 	}
 
 	/**
@@ -1594,27 +1630,27 @@ export class Agent {
 	 */
 	restoreSteering(messages: AgentMessage[]): void {
 		if (messages.length === 0) return;
-		this.#steeringQueue = [...messages, ...this.#steeringQueue];
+		this.#steeringQueue.prepend(messages);
 		for (const notify of [...this.#queueChangeWaiters]) notify();
 	}
 
 	/** Snapshot the follow-up queue without mutating it. */
 	snapshotFollowUp(): AgentMessage[] {
-		return this.#followUpQueue.slice();
+		return this.#followUpQueue.toArray();
 	}
 
 	/** Restore previously snapshotted follow-up messages ahead of any newly queued ones. */
 	restoreFollowUp(messages: AgentMessage[]): void {
 		if (messages.length === 0) return;
-		this.#followUpQueue = [...messages, ...this.#followUpQueue];
+		this.#followUpQueue.prepend(messages);
 		for (const notify of [...this.#queueChangeWaiters]) notify();
 	}
 
 	/** Snapshot both executable queues as one atomic session-level view. */
 	snapshotQueues(): AgentQueueSnapshot {
 		return {
-			steering: this.#steeringQueue.slice(),
-			followUp: this.#followUpQueue.slice(),
+			steering: this.#steeringQueue.toArray(),
+			followUp: this.#followUpQueue.toArray(),
 		};
 	}
 
@@ -1622,85 +1658,59 @@ export class Agent {
 	restoreQueues(snapshot: AgentQueueSnapshot): void {
 		const steeringChanged =
 			this.#steeringQueue.length !== snapshot.steering.length ||
-			this.#steeringQueue.some((msg, i) => msg !== snapshot.steering[i]);
+			snapshot.steering.some((msg, i) => msg !== this.#steeringQueue.at(i));
 		const followUpChanged =
 			this.#followUpQueue.length !== snapshot.followUp.length ||
-			this.#followUpQueue.some((msg, i) => msg !== snapshot.followUp[i]);
-		this.#steeringQueue = snapshot.steering.slice();
-		this.#followUpQueue = snapshot.followUp.slice();
+			snapshot.followUp.some((msg, i) => msg !== this.#followUpQueue.at(i));
+		this.#steeringQueue.replace(snapshot.steering);
+		this.#followUpQueue.replace(snapshot.followUp);
 		if (steeringChanged || followUpChanged) {
 			for (const notify of [...this.#queueChangeWaiters]) notify();
 		}
 	}
 
-	/**
-	 * Steering units in queue order, up to `limit` units. A cohort queued together
-	 * counts as one unit, so the loop commits its members in the same step even
-	 * when the steering mode would otherwise take one record at a time.
-	 */
-	#steeringUnits(limit: number): AgentMessage[][] {
-		const units: AgentMessage[][] = [];
-		let index = 0;
-		while (index < this.#steeringQueue.length && units.length < limit) {
-			const message = this.#steeringQueue[index];
-			if (!message) break;
-			const batch = this.#steeringBatches.get(message);
-			const cohort =
-				batch && batch.length > 1 && batch.every((entry, offset) => this.#steeringQueue[index + offset] === entry)
-					? batch
-					: undefined;
-			units.push(cohort ? [...cohort] : [message]);
-			index += cohort ? cohort.length : 1;
-		}
-		return units;
-	}
-
 	#dequeueSteeringMessages(): AgentMessage[] {
-		const takes: AgentMessage[][] = [];
-		for (const unit of this.#steeringUnits(Number.POSITIVE_INFINITY)) {
-			const first = unit[0];
-			// A per-message sequential mark still delivers that message on its own,
-			// mirroring the follow-up override; a cohort holding it still travels whole.
-			const sequential = first !== undefined && this.#steeringForceOneAtATime.has(first);
-			if (takes.length > 0 && (sequential || this.#steeringMode === "one-at-a-time")) break;
-			takes.push(unit);
-			if (sequential || this.#steeringMode === "one-at-a-time") break;
+		// Scan only the deliverable prefix. A cohort counts as one unit even in sequential mode.
+		let count = 0;
+		while (count < this.#steeringQueue.length) {
+			const message = this.#steeringQueue.at(count);
+			if (!message) break;
+			const sequential = this.#steeringMode === "one-at-a-time" || this.#steeringForceOneAtATime.has(message);
+			if (count && sequential) break;
+			const batch = this.#steeringBatches.get(message);
+			count += batch?.every((entry, offset) => this.#steeringQueue.at(count + offset) === entry) ? batch.length : 1;
+			if (sequential) break;
 		}
-		const taken = takes.flat();
-		if (taken.length === 0) return [];
-		this.#steeringQueue = this.#steeringQueue.slice(taken.length);
+		if (!count) return [];
+		const taken = this.#steeringQueue.take(count);
 		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return taken;
 	}
 
 	#dequeueFollowUpMessages(): AgentMessage[] {
-		const first = this.#followUpQueue[0];
+		const first = this.#followUpQueue.at(0);
 		if (!first) return [];
 		const batch = this.#followUpBatches.get(first);
 		if (batch) {
 			this.#followUpBatches.delete(first);
-			if (batch.every((message, index) => this.#followUpQueue[index] === message)) {
-				this.#followUpQueue = this.#followUpQueue.slice(batch.length);
+			if (batch.every((message, index) => this.#followUpQueue.at(index) === message)) {
+				const taken = this.#followUpQueue.take(batch.length);
 				for (const notify of [...this.#queueChangeWaiters]) notify();
-				return [...batch];
+				return taken;
 			}
 		}
-		if (this.#followUpMode === "one-at-a-time") {
-			this.#followUpQueue = this.#followUpQueue.slice(1);
+		if (this.#followUpMode === "one-at-a-time" || this.#followUpForceOneAtATime.has(first)) {
+			const taken = this.#followUpQueue.take(1);
 			for (const notify of [...this.#queueChangeWaiters]) notify();
-			return [first];
+			return taken;
 		}
 
-		if (this.#followUpForceOneAtATime.has(first)) {
-			this.#followUpQueue = this.#followUpQueue.slice(1);
-			for (const notify of [...this.#queueChangeWaiters]) notify();
-			return [first];
+		let takeCount = 1;
+		while (takeCount < this.#followUpQueue.length) {
+			if (this.#followUpForceOneAtATime.has(this.#followUpQueue.at(takeCount)!)) break;
+			takeCount++;
 		}
-
-		const forcedIndex = this.#followUpQueue.findIndex(message => this.#followUpForceOneAtATime.has(message));
-		const takeCount = forcedIndex === -1 ? this.#followUpQueue.length : forcedIndex;
-		const followUp = this.#followUpQueue.slice(0, takeCount);
-		this.#followUpQueue = this.#followUpQueue.slice(takeCount);
+		const followUp = this.#followUpQueue.take(takeCount);
 		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return followUp;
 	}
@@ -1718,7 +1728,7 @@ export class Agent {
 	}
 	removeSteerAt(index: number): AgentMessage | undefined {
 		if (index < 0 || index >= this.#steeringQueue.length) return undefined;
-		const [removed] = this.#steeringQueue.splice(index, 1);
+		const removed = this.#steeringQueue.removeAt(index);
 		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return removed;
 	}
@@ -1744,7 +1754,7 @@ export class Agent {
 	}
 	removeFollowUpAt(index: number): AgentMessage | undefined {
 		if (index < 0 || index >= this.#followUpQueue.length) return undefined;
-		const [removed] = this.#followUpQueue.splice(index, 1);
+		const removed = this.#followUpQueue.removeAt(index);
 		for (const notify of [...this.#queueChangeWaiters]) notify();
 		return removed;
 	}
@@ -1757,13 +1767,15 @@ export class Agent {
 		return success;
 	}
 
-	#moveQueuedMessage<T>(queue: T[], fromIndex: number, toIndex: number): boolean {
+	#moveQueuedMessage(queue: MessageQueue, fromIndex: number, toIndex: number): boolean {
 		if (fromIndex < 0 || fromIndex >= queue.length) return false;
 		if (toIndex < 0 || toIndex >= queue.length) return false;
 		if (fromIndex === toIndex) return true;
-		const [item] = queue.splice(fromIndex, 1);
+		const messages = queue.toArray();
+		const [item] = messages.splice(fromIndex, 1);
 		if (item === undefined) return false;
-		queue.splice(toIndex, 0, item);
+		messages.splice(toIndex, 0, item);
+		queue.replace(messages);
 		return true;
 	}
 
@@ -1782,10 +1794,10 @@ export class Agent {
 		const beforeSteering = this.#steeringQueue.length;
 		const beforeFollowUp = this.#followUpQueue.length;
 		if (scope !== "followUp") {
-			this.#steeringQueue = this.#steeringQueue.filter(m => !predicate(m));
+			this.#steeringQueue.replace(this.#steeringQueue.toArray().filter(m => !predicate(m)));
 		}
 		if (scope !== "steering") {
-			this.#followUpQueue = this.#followUpQueue.filter(m => !predicate(m));
+			this.#followUpQueue.replace(this.#followUpQueue.toArray().filter(m => !predicate(m)));
 		}
 		const steering = beforeSteering - this.#steeringQueue.length;
 		const followUp = beforeFollowUp - this.#followUpQueue.length;
@@ -1929,8 +1941,8 @@ export class Agent {
 		this.#state.error = undefined;
 		const hadSteering = this.#steeringQueue.length > 0;
 		const hadFollowUp = this.#followUpQueue.length > 0;
-		this.#steeringQueue = [];
-		this.#followUpQueue = [];
+		this.#steeringQueue.replace([]);
+		this.#followUpQueue.replace([]);
 		if (hadSteering || hadFollowUp) {
 			for (const notify of [...this.#queueChangeWaiters]) notify();
 		}
@@ -1997,16 +2009,16 @@ export class Agent {
 	/**
 	 * Continue from current context (used for retries and resuming queued messages).
 	 */
-	async continue(options?: AgentPromptOptions) {
+	async continue(options?: AgentPromptOptions, ignoreTailMessage?: (message: AgentMessage) => boolean) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
 
-		const messages = this.#state.messages;
-		if (messages.length === 0) {
+		const tail = getPersistedContinuationTail(this.#state.messages, ignoreTailMessage);
+		if (!tail) {
 			throw new Error("No messages to continue from");
 		}
-		if (messages[messages.length - 1].role === "assistant") {
+		if (tail.role === "assistant") {
 			const queuedSteering = this.#dequeueSteeringMessages();
 			if (queuedSteering.length > 0) {
 				await this.#runLoop(queuedSteering, {
@@ -2040,10 +2052,6 @@ export class Agent {
 			}
 
 			throw new Error("Cannot continue from message role: assistant");
-		}
-
-		if (!canContinuePersistedHistory(messages)) {
-			throw new Error("No messages to continue from");
 		}
 
 		await this.#runLoop(undefined, options);
@@ -2323,6 +2331,7 @@ export class Agent {
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#state.tools;
+				await this.#beforeModelRequest?.(context);
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),
@@ -2350,6 +2359,8 @@ export class Agent {
 				if (this.#activeRunId !== runId) return;
 				this.#onAssistantMessageEvent?.(message, event);
 			},
+			isAssistantMessageEventConsumerActive: () =>
+				this.#activeRunId === runId && this.#onAssistantMessageEvent !== undefined,
 			onProvisionalAssistantMessageEvent: (message, event) => {
 				if (this.#activeRunId !== runId) return false;
 				this.#state.streamMessage = message;
@@ -2388,7 +2399,7 @@ export class Agent {
 				}
 				const queued = this.#dequeueSteeringMessages();
 				if (this.#activeRunId !== runId) {
-					this.#steeringQueue = [...queued, ...this.#steeringQueue];
+					this.#steeringQueue.prepend(queued);
 					return [];
 				}
 				// Mid-run consumption into the CURRENT turn: the batch never starts
@@ -2398,7 +2409,7 @@ export class Agent {
 			},
 			requeueSteeringMessages: (messages: AgentMessage[]) => {
 				if (messages.length === 0) return;
-				this.#steeringQueue = [...messages, ...this.#steeringQueue];
+				this.#steeringQueue.prepend(messages);
 			},
 			getFollowUpMessages: async () => {
 				if (this.#activeRunId !== runId) {
@@ -2406,7 +2417,7 @@ export class Agent {
 				}
 				const queued = this.#dequeueFollowUpMessages();
 				if (this.#activeRunId !== runId) {
-					this.#followUpQueue = [...queued, ...this.#followUpQueue];
+					this.#followUpQueue.prepend(queued);
 					return [];
 				}
 				if (queued.length > 0) {
@@ -2819,8 +2830,8 @@ export class Agent {
 		// and hand it to the owner on the terminal event to re-route, hold, or
 		// drop exactly once.
 		if (this.#steeringQueue.length > 0) {
-			terminalEvent.disownedSteering = this.#steeringQueue;
-			this.#steeringQueue = [];
+			terminalEvent.disownedSteering = this.#steeringQueue.toArray();
+			this.#steeringQueue.replace([]);
 			for (const notify of [...this.#queueChangeWaiters]) notify();
 		}
 		if (domain) {

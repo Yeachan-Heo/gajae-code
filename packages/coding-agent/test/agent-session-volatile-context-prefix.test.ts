@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, type AgentMessage, type AgentTool } from "@gajae-code/agent-core";
 import * as compactionModule from "@gajae-code/agent-core/compaction";
@@ -64,6 +65,7 @@ function createTextAssistantMessage(text: string): AssistantMessage {
 
 describe("AgentSession volatile context cache prefix extension", () => {
 	let tempDir: TempDir;
+	let workspaceDir: string;
 	let session: AgentSession;
 	let sessionManager: SessionManager;
 	let modelRegistry: ModelRegistry;
@@ -89,7 +91,10 @@ describe("AgentSession volatile context cache prefix extension", () => {
 		settings = Settings.isolated({
 			"compaction.enabled": false,
 		});
-		sessionManager = SessionManager.inMemory(tempDir.path());
+		// Keep the scanned workspace apart from the auth and model files the session writes.
+		workspaceDir = path.join(tempDir.path(), "workspace");
+		fs.mkdirSync(workspaceDir);
+		sessionManager = SessionManager.inMemory(workspaceDir);
 
 		const mockBashTool: AgentTool = {
 			name: "bash",
@@ -215,6 +220,63 @@ describe("AgentSession volatile context cache prefix extension", () => {
 		);
 		expect(hasVolatileInAgent).toBe(true);
 	});
+	it("re-embeds the workspace tree only when the workspace changed, not when time passed", async () => {
+		const file = path.join(workspaceDir, "notes.txt");
+		fs.writeFileSync(file, "first\n");
+		// Requests carry provider messages, where volatile context is already user-role text.
+		const treeCopies = (messages: AgentMessage[] | undefined): number =>
+			(messages ?? []).filter(msg => JSON.stringify(msg).includes("<workspace-tree>")).length;
+		const realNow = Date.now;
+		let offset = 0;
+		const now = spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+		try {
+			// Each turn lands past the rescan interval, so every turn rescans and the
+			// rendered ages differ while the files do not.
+			for (const question of ["first?", "second?", "third?"]) {
+				offset += 120_000;
+				await session.prompt(question);
+			}
+			expect(treeCopies(requestContexts[0])).toBe(1);
+			expect(treeCopies(requestContexts.at(-1))).toBe(1);
+			expect(JSON.stringify(requestContexts.at(-1))).toContain("notes.txt");
+
+			fs.writeFileSync(file, "first\nsecond\n");
+			offset += 120_000;
+			await session.prompt("fourth?");
+			expect(treeCopies(requestContexts.at(-1))).toBe(2);
+		} finally {
+			now.mockRestore();
+		}
+	});
+
+	it("re-embeds a tree whose rescan shows a size the first scan left out", async () => {
+		fs.writeFileSync(path.join(workspaceDir, "notes.txt"), "x".repeat(42));
+		const treeCopies = (messages: AgentMessage[] | undefined): number =>
+			(messages ?? []).filter(msg => JSON.stringify(msg).includes("<workspace-tree>")).length;
+		const realNow = Date.now;
+		// With the clock shifted back, the first scan sees the file at age zero, which
+		// renders its name without a size.
+		let offset = -60_000;
+		const now = spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+		try {
+			await session.prompt("first?");
+			expect(treeCopies(requestContexts.at(-1))).toBe(1);
+			expect(JSON.stringify(requestContexts.at(-1))).toContain("notes.txt");
+			expect(JSON.stringify(requestContexts.at(-1))).not.toContain("42B");
+
+			offset = 120_000;
+			await session.prompt("second?");
+			expect(treeCopies(requestContexts.at(-1))).toBe(2);
+			expect(JSON.stringify(requestContexts.at(-1))).toContain("42B");
+
+			offset += 120_000;
+			await session.prompt("third?");
+			expect(treeCopies(requestContexts.at(-1))).toBe(2);
+		} finally {
+			now.mockRestore();
+		}
+	});
+
 	it("hides retained ephemerals from session.messages but still counts them in context usage", async () => {
 		scriptedResponses = [createTextAssistantMessage("first response")];
 		await session.prompt("first question?");

@@ -64,7 +64,7 @@ export async function findApiKey(
 	sessionId: string | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<string | null> {
-	return (await authStorage.getApiKey("tavily", sessionId, { signal })) ?? null;
+	return (await authStorage.getApiKey("tavily", sessionId, { signal, baseUrl: TAVILY_SEARCH_URL })) ?? null;
 }
 
 /** Exported for testing. Builds the Tavily request body from unified params. */

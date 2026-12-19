@@ -2340,18 +2340,18 @@ async function publishNoReplaceWithTransientRetry(
 }
 
 async function localLockKey(lockPath: string): Promise<string> {
-	try {
-		return normalizeLockKey(await fs.realpath(lockPath));
-	} catch (error) {
-		// Windows raises EBADF instead of ENOENT while another process releases the lock;
-		// isTransientReleaseError covers it, so key derivation falls back to the parent.
-		if (!isEnoent(error) && !isTransientReleaseError(error)) throw error;
-	}
+	// Resolve only the parent. Another holder can rename the lock entry to its
+	// `.removing` transition while releasing, and realpath of the entry itself
+	// would follow that transient name into a different key. The lock entry is
+	// never a symlink: publication preserves its final component and every lock
+	// capture rejects a symlinked root.
 	const parent = path.dirname(lockPath);
 	let canonicalParent: string;
 	try {
 		canonicalParent = await fs.realpath(parent);
 	} catch (error) {
+		// Windows raises EBADF instead of ENOENT while another process releases the lock;
+		// isTransientReleaseError covers it, so key derivation falls back to the parent.
 		if (!isEnoent(error) && !isTransientReleaseError(error)) throw error;
 		canonicalParent = path.resolve(parent);
 	}

@@ -302,7 +302,7 @@ such as the daemon CLI raw control/query hatch, and the rest are prohibited.
 | Every operation not listed below: ordinary turn, ask, gate, skill, model, queue, compaction and `config.patch` controls, Q01–Q22 (including the legacy Q06–Q08 diff queries), Q34, `model.roles.get` (Q35), `composer.catalog` (Q43), `btw.read` (Q46), `btw.ask`, and `session.list` | `generic_safe` | `generic_safe` | `generic_safe` |
 | Saved-session lifecycle (`session.create`, `fork`, `resume`, `close`, `delete`, `reconcile_uncertain`), `bash.background`, Q23–Q27, Q29–Q32 | prohibited | `generic_safe` | `generic_safe` |
 | `session.lookup` | prohibited | prohibited | `generic_safe` |
-| `turn.image.*`, `permission.*`, `operator.*`, `activity.*`, `mcp.*`, `diff.scopes`/`diff.summary`/`diff.file`, `composer.complete`, `session.info`, `btw.open`/`submit`/`cancel`/`close`, `model.role.set`, `model.select`, `model.profile.select`, `config.write`, broker `session.revise` | prohibited | prohibited | `machine_only` |
+| `turn.image.*`, `permission.*`, `operator.*`, `activity.*`, `mcp.*`, `diff.scopes`/`diff.summary`/`diff.file`, `composer.complete`, `session.info`, `btw.open`/`submit`/`cancel`/`close`, `model.role.set`, `model.defaults.write`, `model.select`, `model.profile.select`, `config.write`, broker `session.revise` | prohibited | prohibited | `machine_only` |
 | `auth.*` and `provider.*` secure-local operations, `session.spawn`, and per-session controls equivalent to lifecycle or raw bash execution | prohibited | prohibited | prohibited |
 
 Three groups belong to the attaching host rather than to an adapter user:
@@ -1157,7 +1157,8 @@ cross-query or selector mismatches return `invalid_input`.
 
 Through the session Router:
 
-- `model.roles.get` observes configured/effective task roles, and `model.role.set` sets or clears a session-owned role.
+- `model.roles.get` observes configured/effective task roles, and `model.role.set` sets or clears a session-owned role. Its `defaults` field exposes the global `/model` role-editor draft: role/retry selectors for `modelRoles` and `task.agentModelOverrides`, `cycleOrder`, and `compactionThreshold` (the `compaction.thresholdTokens` value).
+- `model.defaults.write` atomically updates those global defaults. Role writes take `{ target, role, chain }`, where `chain` is an ordered `provider/modelId[:thinking]` array or `null` to clear. `cycleOrder` and `compactionThreshold` are optional; the threshold is in tokens, with `-1` restoring the percentage default and `0` meaning unlimited. It is durable-global only and never overwrites session, profile, or project overrides.
 - `model.select` and `model.profile.select` select native session or global defaults.
 - `config.write` supports session, global and project scopes. Project writes report `applied:false, application:"next-session"`; publication is not an engine reload.
 
@@ -1631,7 +1632,7 @@ deduplicate another generation's events.
 
 `SessionLifecycleService.revise` uses actor-scoped request keys and Broker lifecycle authority, never direct endpoint control authority. Sibling history and session identity remain intact. Concurrent identity/history advancement, busy work and cancellation are explicitly fenced.
 
-- **Edit.** Selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Completed edits return the accepted replacement/assistant entry IDs.
+- **Edit.** Selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Completed edits return the accepted replacement/assistant entry IDs. An edit whose turn starts a background job with `await:true` and stops to wait for it also returns `status:"completed"`: `assistantEntryId` is then the assistant's tool-call message, the branch ends at that call's result, and the job's result later starts its own turn on the revised branch.
 - **Select.** `action:"select"` accepts only `sessionId` and an answered user `entryId`, and navigates to that retained revision's remembered continuation without provider work. It returns `selected:true, status:"selected", leafEntryId`.
 
 `session.fork` is a separate new-session operation: omitted `sourceEntryId` copies the current branch, null forks the root, and an exact string copies inclusive ancestry through that entry.

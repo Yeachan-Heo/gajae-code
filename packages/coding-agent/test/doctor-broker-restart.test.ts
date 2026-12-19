@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as childProcess from "node:child_process";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS, FileLockAcquireError } from "../src/config/file-lock";
-import { Broker } from "../src/sdk/broker/broker";
+import { Broker, clearStartupRestartIntent } from "../src/sdk/broker/broker";
 import { readBrokerExitRecord, readBrokerStartupExitRecord } from "../src/sdk/broker/broker-exit";
 import { launchAuthorizedBrokerSuccessor, oldOwnerConfirmedExited } from "../src/sdk/broker/daemon-entry";
 import type { BrokerDiscovery, BrokerRestartIntentWithIdentity } from "../src/sdk/broker/discovery";
@@ -17,6 +17,7 @@ import {
 import { restartBrokerForDoctor } from "../src/sdk/broker/doctor-restart";
 import * as brokerEnsure from "../src/sdk/broker/ensure";
 import { SessionIndex, sessionIndexStartupLockOptions } from "../src/sdk/broker/session-index";
+import { SdkClient } from "../src/sdk/client/client";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const trackedTemp = trackTempDirs();
@@ -46,6 +47,203 @@ describe("doctor broker restart protocol", () => {
 		await fs.mkdir(path.join(dir, "sdk"), { recursive: true });
 		await fs.writeFile(brokerRestartIntentPath(dir), "{");
 		await expect(readBrokerRestartIntent(dir)).rejects.toThrow("Malformed broker restart intent.");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"proven startup owner clears expired leases or its exact committed request by file identity",
+		async () => {
+			const dir = await trackedTemp.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-doctor-stale-prepare-"));
+			const now = Date.now();
+			await fs.mkdir(path.join(dir, "sdk", "broker.lock"), { recursive: true });
+			await Bun.write(path.join(dir, "sdk", "broker.lock", "owner.json"), JSON.stringify({ ownerId: "fixture" }));
+			// Retain file authority without starting a broker, socket, or heartbeat timer.
+			const publication = await publishBrokerDiscovery(dir, {
+				version: 1,
+				protocolVersion: 3,
+				packageGeneration: "test",
+				ownerId: "fixture",
+				pid: process.pid,
+				host: "127.0.0.1",
+				port: 1,
+				url: "ws://127.0.0.1:1",
+				token: "fixture-token",
+				startedAt: now,
+				heartbeatAt: now,
+			});
+			const file = brokerRestartIntentPath(dir);
+			try {
+				for (const scenario of [
+					{ phase: "prepared", expiresAt: now - 1, restartRequestId: undefined, cleared: true },
+					{ phase: "prepared", expiresAt: now + 60_000, restartRequestId: "request", cleared: false },
+					{ phase: "committed", expiresAt: now - 1, restartRequestId: undefined, cleared: true },
+					{ phase: "committed", expiresAt: now + 60_000, restartRequestId: "other", cleared: false },
+					{ phase: "committed", expiresAt: now + 60_000, restartRequestId: "request", cleared: true },
+				]) {
+					await Bun.write(file, JSON.stringify({ requestId: "request", lease: "lease", ...scenario }));
+					await clearStartupRestartIntent(dir, publication, scenario.restartRequestId);
+					expect((await readBrokerRestartIntent(dir)) === null).toBe(scenario.cleared);
+				}
+
+				await Bun.write(
+					file,
+					JSON.stringify({ requestId: "stale", lease: "lease", phase: "prepared", expiresAt: now - 1 }),
+				);
+				const original = await readBrokerRestartIntent(dir);
+				expect(original).not.toBeNull();
+				let refused = false;
+				let observedIdentity: BrokerRestartIntentWithIdentity["identity"] | undefined;
+				await clearStartupRestartIntent(dir, {
+					async clearForeignRestartIntent(identity) {
+						observedIdentity = identity;
+						const replacement = `${file}.next`;
+						await Bun.write(
+							replacement,
+							JSON.stringify({
+								requestId: "replacement",
+								lease: "lease",
+								phase: "prepared",
+								expiresAt: now + 60_000,
+							}),
+						);
+						await fs.rename(replacement, file);
+						const cleared = await publication.clearForeignRestartIntent(identity);
+						refused = !cleared;
+						return cleared;
+					},
+				});
+				expect(observedIdentity).toEqual(original?.identity);
+				expect(refused).toBe(true);
+				expect((await readBrokerRestartIntent(dir))?.requestId).toBe("replacement");
+			} finally {
+				publication.close();
+			}
+		},
+	);
+
+	it.each([
+		{
+			name: "lock released at caller deadline",
+			lockTime: 100,
+			lockError: false,
+			prepareTime: 0,
+			leaseExpiry: 200,
+			kind: "prepare_refused",
+			code: "restart_expired",
+			operations: [],
+		},
+		{
+			name: "lock timeout at caller deadline",
+			lockTime: 100,
+			lockError: true,
+			prepareTime: 0,
+			leaseExpiry: 200,
+			kind: "prepare_refused",
+			code: "restart_expired",
+			operations: [],
+		},
+		{
+			name: "lock acquisition exhausted before deadline",
+			lockTime: 70,
+			lockError: true,
+			prepareTime: 0,
+			leaseExpiry: 200,
+			kind: "prepare_refused",
+			code: "startup_lock_unavailable",
+			operations: [],
+		},
+		{
+			name: "prepare replies at caller deadline",
+			lockTime: 70,
+			lockError: false,
+			prepareTime: 100,
+			leaseExpiry: 200,
+			kind: "commit_refused",
+			code: "restart_expired",
+			operations: ["broker.prepare_restart", "broker.cancel_restart"],
+		},
+		{
+			name: "prepare lease expires before caller deadline",
+			lockTime: 70,
+			lockError: false,
+			prepareTime: 80,
+			leaseExpiry: 80,
+			kind: "commit_refused",
+			code: "restart_expired",
+			operations: ["broker.prepare_restart", "broker.cancel_restart"],
+		},
+		{
+			name: "commit uses caller deadline despite longer returned lease",
+			lockTime: 70,
+			lockError: false,
+			prepareTime: 80,
+			leaseExpiry: 200,
+			kind: "commit_refused",
+			code: "restart_busy",
+			operations: ["broker.prepare_restart", "broker.commit_restart", "broker.cancel_restart"],
+		},
+	])("keeps one absolute deadline: $name", async scenario => {
+		// No broker, socket, native publication, or real clock waits: advance only
+		// the adapter's clock at the discovery/connect/fence/prepare boundaries.
+		const start = 1_000;
+		let now = start;
+		const discovery: BrokerDiscovery = {
+			version: 1,
+			protocolVersion: 3,
+			packageGeneration: "test",
+			ownerId: "fixture",
+			pid: process.pid,
+			incarnation: "fixture",
+			host: "127.0.0.1",
+			port: 1,
+			url: "ws://127.0.0.1:1",
+			token: "fixture",
+			startedAt: start,
+			heartbeatAt: start,
+		};
+		const operations: string[] = [];
+		const global = mock(async (operation: string, input: Record<string, unknown>) => {
+			operations.push(operation);
+			if (operation === "broker.prepare_restart") {
+				expect(input.deadlineAt).toBe(start + 100);
+				now = start + scenario.prepareTime;
+				return { ok: true, result: { lease: "lease", occupancyEpoch: 1, expiresAt: start + scenario.leaseExpiry } };
+			}
+			if (operation === "broker.commit_restart") {
+				expect(input.deadlineAt).toBe(start + 100);
+				return { ok: false, error: { code: "restart_busy", message: "fixture refusal" } };
+			}
+			return { ok: true };
+		});
+		const close = mock(async () => {});
+		const client = { onFrame: () => () => {}, global, close } as unknown as SdkClient;
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		const read = spyOn(brokerDiscovery, "readBrokerDiscovery").mockImplementation(async () => {
+			now = start + 10;
+			return discovery;
+		});
+		const connect = spyOn(SdkClient, "connect").mockImplementation(async (_url, _token, options) => {
+			expect(options?.timeoutMs).toBe(90);
+			now = start + 50;
+			return client;
+		});
+		const lock = spyOn(brokerEnsure, "withBrokerStartupLock").mockImplementation(async (_dir, operation, options) => {
+			expect(options?.deadlineAt).toBe(start + 100);
+			now = start + scenario.lockTime;
+			if (scenario.lockError) throw new FileLockAcquireError("fixture", "fixture.lock", 1, "live owner");
+			return operation(start + 100);
+		});
+		try {
+			expect(
+				await restartBrokerForDoctor({ agentDir: "fixture", deadlineMs: 100, requestId: "deadline" }),
+			).toMatchObject({ kind: scenario.kind, code: scenario.code });
+			expect(operations).toEqual([...scenario.operations]);
+			expect(close).toHaveBeenCalledTimes(1);
+		} finally {
+			lock.mockRestore();
+			connect.mockRestore();
+			read.mockRestore();
+			clock.mockRestore();
+		}
 	});
 
 	it("reads an intent cleared while it is being observed as absent", async () => {
@@ -958,6 +1156,14 @@ describe("doctor broker restart protocol", () => {
 			const firstLease = (first.result as { lease: string }).lease;
 			const secondLease = (second.result as { lease: string }).lease;
 			expect(secondLease).toBe(firstLease);
+			const replay = second.result as { lease: string; occupancyEpoch: number };
+			const expired = await broker.commitRestart({
+				...options,
+				lease: replay.lease,
+				occupancyEpoch: replay.occupancyEpoch,
+				deadlineAt: Date.now() - 1,
+			});
+			expect(expired.ok).toBe(false);
 		}
 		expect((await broker.cancelRestart("retry")).ok).toBe(true);
 		await broker.stop();

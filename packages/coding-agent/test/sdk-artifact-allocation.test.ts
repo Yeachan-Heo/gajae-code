@@ -73,7 +73,8 @@ describe("SDK output artifact allocation", () => {
 	});
 
 	it("keeps the existing stale-eval refusal when disposal starts during allocation", async () => {
-		const fixture = await createFixture();
+		// A managed store reserves nothing, so hold a real pathname-backed allocation.
+		const fixture = await createFixture("explicit");
 		const allocationStarted = Promise.withResolvers<ArtifactAllocation>();
 		const releaseAllocation = Promise.withResolvers<void>();
 		const allocateOriginal = fixture.sessionManager.allocateArtifactPath.bind(fixture.sessionManager);

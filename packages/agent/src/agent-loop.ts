@@ -4,10 +4,16 @@
  */
 
 import { types as nodeUtilTypes } from "node:util";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	ToolChoice,
+	ToolResultMessage,
+	TSchema,
+	UserMessage,
+} from "@gajae-code/ai";
 import {
-	type AssistantMessage,
-	type AssistantMessageEvent,
-	type Context,
 	classifyContextOverflow,
 	classifyFallbackTrigger,
 	EventStream,
@@ -16,14 +22,10 @@ import {
 	SERVER_OVERLOADED_PROVIDER_CODE,
 	sanitizeProviderDiagnostic,
 	streamSimple,
-	type ToolChoice,
-	type ToolResultMessage,
-	type TSchema,
 	transportFailureFacts,
-	type UserMessage,
 	validateToolArguments,
 	zodToWireSchema,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/agent-runtime";
 import {
 	COMPOSER_BASH_POLICY_RECOVERY_PROMPT,
 	isCurrentComposerBashPolicyBlockedError,
@@ -47,6 +49,7 @@ import { markDesignedError } from "@gajae-code/utils/error-classification";
 import * as logger from "@gajae-code/utils/logger";
 import { revokeProviderSafetyStop } from "../../ai/src/adapter-internals/provider-safety-stop";
 import type { AttemptScope } from "./attempt-scope";
+import { defaultConvertToLlm } from "./default-converter";
 import {
 	createHarmonyAuditEvent,
 	detectHarmonyLeakInAssistantMessage,
@@ -370,8 +373,6 @@ class ManagedAttemptSnapshotError extends Error {
 		this.name = "ManagedAttemptSnapshotError";
 	}
 }
-
-const managedAttemptTextEncoder = new TextEncoder();
 
 const ABORTED: unique symbol = Symbol("agent-loop-aborted");
 interface StandaloneOwnershipState {
@@ -1180,7 +1181,7 @@ export function agentLoop(
 		// has one stable scope for lifecycle events, transform hooks, and transport.
 		const scope = initialScope ?? config.initialScope ?? config.attemptMinter?.mint("main");
 		const transaction = config.fallbackManaged
-			? new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope)
+			? new ManagedAttemptTransaction(stream, config, config.model, scope)
 			: undefined;
 		const attemptStream = transaction ?? stream;
 		try {
@@ -1225,19 +1226,20 @@ export function agentLoopContinue(
 		throw new Error("Cannot continue from message role: assistant");
 	}
 
-	const stream = createAgentStream();
+	const currentContext: AgentContext = { ...context, messages: [...context.messages] };
+	const stream = new ContinuationHistoryStream(context.messages, currentContext);
 
 	(async () => {
 		const newMessages: AgentMessage[] = [];
-		const currentContext: AgentContext = { ...context };
 		// Allocate before constructing the provisional transaction so every first turn
 		// has one stable scope for lifecycle events, transform hooks, and transport.
 		const scope = initialScope ?? config.initialScope ?? config.attemptMinter?.mint("main");
 		const transaction = config.fallbackManaged
-			? new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope)
+			? new ManagedAttemptTransaction(stream, config, config.model, scope)
 			: undefined;
 		const attemptStream = transaction ?? stream;
 		try {
+			stream.assertWritableHistory();
 			prepareResourceOwnership(config, true);
 			if (emitAgentStart) stream.push({ type: "agent_start", ...(scope ? { scope } : {}) });
 			attemptStream.push({ type: "turn_start", ...(scope ? { scope } : {}) });
@@ -1251,11 +1253,97 @@ export function agentLoopContinue(
 	return stream;
 }
 
+const isAgentEndEvent = (event: AgentEvent): boolean => event.type === "agent_end";
+const agentEndMessages = (event: AgentEvent): AgentMessage[] => (event.type === "agent_end" ? event.messages : []);
+
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
-	return new EventStream<AgentEvent, AgentMessage[]>(
-		(event: AgentEvent) => event.type === "agent_end",
-		(event: AgentEvent) => (event.type === "agent_end" ? event.messages : []),
-	);
+	return new EventStream<AgentEvent, AgentMessage[]>(isAgentEndEvent, agentEndMessages);
+}
+
+/**
+ * Agent stream for `agentLoopContinue`. The loop runs on a private copy of the
+ * caller's history so staged shells are never aliased through the caller's
+ * array; the accepted history is copied back immediately before the stream
+ * completes (on `agent_end` or a bare `end`). Copying before completion means
+ * a caller never observes a finished run with stale history, and a failed copy
+ * throws into the loop and fails the still-open stream. A run that fails
+ * first keeps its provisional history private unless a local tool started
+ * or the provider executed a tool. Retrying without that history could
+ * repeat irreversible side effects.
+ */
+class ContinuationHistoryStream extends EventStream<AgentEvent, AgentMessage[]> {
+	#copyAttempted = false;
+	#toolStarted = false;
+	readonly #callerLength: number;
+
+	constructor(
+		private readonly callerMessages: AgentMessage[],
+		private readonly loopContext: AgentContext,
+	) {
+		super(isAgentEndEvent, agentEndMessages);
+		this.#callerLength = callerMessages.length;
+	}
+
+	assertWritableHistory(): void {
+		// Copy-back grows the array and rewrites existing slots. Check both
+		// without publishing provisional messages or invoking caller setters.
+		const target = this.callerMessages;
+		if (!Object.isExtensible(target) || !Object.getOwnPropertyDescriptor(target, "length")?.writable) {
+			throw new TypeError("Continuation history must be extendable");
+		}
+		for (let index = 0; index < target.length; index++) {
+			if (!Object.getOwnPropertyDescriptor(target, index)?.writable) {
+				throw new TypeError(`Continuation history entry ${index} must be writable`);
+			}
+		}
+	}
+
+	override push(event: AgentEvent): void {
+		if (event.type === "tool_execution_start") this.#toolStarted = true;
+		if (event.type === "agent_end") this.#copyBack();
+		super.push(event);
+	}
+
+	override end(result?: AgentMessage[]): void {
+		this.#copyBack();
+		super.end(result);
+	}
+
+	override fail(err: unknown): void {
+		if (!this.#copyAttempted && !this.done && (this.#toolStarted || this.#holdsProviderExecutedOutput())) {
+			try {
+				this.#copyBack();
+			} catch {
+				// The original failure is what the caller must see.
+			}
+		}
+		super.fail(err);
+	}
+
+	#holdsProviderExecutedOutput(): boolean {
+		const messages = this.loopContext.messages;
+		for (let index = this.#callerLength; index < messages.length; index++) {
+			if (managedMessageHasProviderResolvedToolCall(messages[index])) return true;
+		}
+		return false;
+	}
+
+	#copyBack(): void {
+		if (this.#copyAttempted || this.done) return;
+		// Retrying a partial copy could shift caller appends twice.
+		this.#copyAttempted = true;
+		// Element-wise rather than a variadic splice: spreading a long history into
+		// call arguments exceeds the engine's argument limit.
+		const messages = this.loopContext.messages;
+		const target = this.callerMessages;
+		// Keep caller appends made while the private continuation was settling.
+		const liveLength = target.length;
+		const appended = Math.max(0, liveLength - this.#callerLength);
+		if (appended && messages.length > this.#callerLength) target.length = messages.length + appended;
+		if (appended) target.copyWithin(messages.length, this.#callerLength, liveLength);
+		target.length = messages.length + appended;
+		for (let index = 0; index < messages.length; index++) target[index] = messages[index]!;
+	}
 }
 
 function prepareResourceOwnership(config: AgentLoopConfig, continuation: boolean): void {
@@ -1665,16 +1753,99 @@ const MANAGED_SIZE_SENTINEL = Symbol("gjc.managed-staging-size-exceeded");
  * surrogate keeps the per-code-point loop: JSON escapes the surrogate, UTF-8
  * replaces it.
  */
+const MANAGED_STRING_BYTE_CACHE_LIMIT = 64;
+const MANAGED_STRING_BYTE_CACHE_MAX_BYTES = 256 * 1024;
+
+/**
+ * Per-transaction LRU cache of measured serialized string byte lengths.
+ *
+ * Strictly bounded by both entry count AND aggregate retained string bytes
+ * (accounting `Math.max(text.length * 2, jsonBytes)` so neither UTF-16 backing
+ * nor JSON-escaped payload can exceed the ceiling), capped at the lesser of
+ * `256 KiB`, `maxStagedBytes / 8`, and the transaction's remaining staged-byte
+ * headroom. Cleared on compaction, flush, commit, and discard so compacted
+ * cumulative provider prefixes can never remain retained outside the budget.
+ */
+class ManagedStringByteCache {
+	readonly #entries = new Map<string, { jsonBytes: number; retainedBytes: number }>();
+	readonly #hardCapBytes: number;
+	#budgetBytes: number;
+	#retainedBytes = 0;
+
+	constructor(maxStagedBytes: number) {
+		this.#hardCapBytes = Math.min(MANAGED_STRING_BYTE_CACHE_MAX_BYTES, Math.max(0, Math.floor(maxStagedBytes / 8)));
+		this.#budgetBytes = this.#hardCapBytes;
+	}
+
+	get(text: string): number | undefined {
+		const entry = this.#entries.get(text);
+		if (entry === undefined) return undefined;
+		this.#entries.delete(text);
+		this.#entries.set(text, entry);
+		return entry.jsonBytes;
+	}
+
+	set(text: string, jsonBytes: number): void {
+		if (text.length < 64 || this.#budgetBytes <= 0) return;
+		const retainedBytes = Math.max(text.length * 2, jsonBytes);
+		if (retainedBytes > this.#budgetBytes) return;
+		const existing = this.#entries.get(text);
+		if (existing !== undefined) {
+			this.#retainedBytes -= existing.retainedBytes;
+			this.#entries.delete(text);
+		}
+		while (
+			this.#entries.size >= MANAGED_STRING_BYTE_CACHE_LIMIT ||
+			this.#retainedBytes + retainedBytes > this.#budgetBytes
+		) {
+			const oldest = this.#entries.entries().next().value;
+			if (oldest === undefined) break;
+			this.#entries.delete(oldest[0]);
+			this.#retainedBytes -= oldest[1].retainedBytes;
+		}
+		this.#entries.set(text, { jsonBytes, retainedBytes });
+		this.#retainedBytes += retainedBytes;
+	}
+
+	setAvailableBudget(remainingStagedBytes: number): void {
+		this.#budgetBytes = Math.min(this.#hardCapBytes, Math.max(0, remainingStagedBytes));
+		while (this.#retainedBytes > this.#budgetBytes) {
+			const oldest = this.#entries.entries().next().value;
+			if (oldest === undefined) break;
+			this.#entries.delete(oldest[0]);
+			this.#retainedBytes -= oldest[1].retainedBytes;
+		}
+	}
+
+	clear(): void {
+		this.#entries.clear();
+		this.#retainedBytes = 0;
+	}
+}
+
 const MANAGED_PLAIN_ASCII = /[^\x20-\x21\x23-\x5b\x5d-\x7e]/;
-function managedChargeStringBytes(text: string, add: (bytes: number) => void): void {
-	add(1);
+function managedChargeStringBytes(
+	text: string,
+	add: (bytes: number) => void,
+	stringByteCache?: ManagedStringByteCache,
+): void {
+	if (stringByteCache !== undefined && text.length >= 64) {
+		const cached = stringByteCache.get(text);
+		if (cached !== undefined) {
+			add(cached);
+			return;
+		}
+	}
 	if (!MANAGED_PLAIN_ASCII.test(text)) {
-		add(text.length);
-		add(1);
+		const total = text.length + 2;
+		add(total);
+		if (stringByteCache !== undefined) stringByteCache.set(text, total);
 		return;
 	}
+	add(1);
 	if (text.isWellFormed()) {
-		add(Buffer.byteLength(text, "utf8"));
+		const utf8Bytes = Buffer.byteLength(text, "utf8");
+		add(utf8Bytes);
 		let escapeBytes = 0;
 		for (let index = 0; index < text.length; index++) {
 			const code = text.charCodeAt(index);
@@ -1686,6 +1857,9 @@ function managedChargeStringBytes(text: string, add: (bytes: number) => void): v
 		}
 		add(escapeBytes);
 		add(1);
+		if (stringByteCache !== undefined) {
+			stringByteCache.set(text, 2 + utf8Bytes + escapeBytes);
+		}
 		return;
 	}
 	for (let index = 0; index < text.length; ) {
@@ -1711,16 +1885,64 @@ function managedChargeStringBytes(text: string, add: (bytes: number) => void): v
 	add(1);
 }
 
-function managedJsonByteLengthWithin(value: unknown, limit: number): number | undefined {
+/**
+ * Detached, budget-validated `AssistantMessage` shells minted in
+ * `streamAssistantResponse` for streaming provisional frames, mapped to cached
+ * serialized JSON byte lengths (`-1` until measured). Terminal/mutable messages
+ * are never registered here so post-mint mutations stay isolated.
+ */
+const managedDetachedShellJsonBytes = new WeakMap<object, number>();
+/** Same minted shells mapped to cached clone-surface byte lengths (`-1` until measured). */
+const managedDetachedShellCloneBytes = new WeakMap<object, number>();
+/** Detached `AssistantMessageEvent` shells minted in `streamAssistantResponse`. */
+const managedDetachedPartialEvents = new WeakSet<object>();
+/** Cached JSON byte lengths for minted `AssistantMessageEvent` shells (`-1` until measured). */
+const managedDetachedPartialEventBytes = new WeakMap<object, number>();
+/** Detached `message_start` / `message_update` envelopes minted in `streamAssistantResponse`. */
+const managedDetachedAgentEvents = new WeakSet<object>();
+
+function isDetachedPrimitiveRecord(value: unknown): boolean {
+	if (!isManagedPlainRecord(value)) return false;
+	for (const key of Object.keys(value)) {
+		if (key === "__proto__") return false;
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		if (!descriptor || !("value" in descriptor)) return false;
+		const field = descriptor.value;
+		if (field !== null && typeof field === "object") return false;
+		if (typeof field === "bigint" || typeof field === "function" || typeof field === "symbol") return false;
+	}
+	return true;
+}
+
+function hasTransientUnicodeEscapeEvidence(message: AssistantMessage): boolean {
+	for (let index = 0; index < message.content.length; index++) {
+		const block = message.content[index];
+		if (block?.type === "toolCall" && Object.hasOwn(block, "escapedUnicodeArgumentEvidence")) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function managedJsonByteLengthWithin(
+	value: unknown,
+	limit: number,
+	stringByteCache?: ManagedStringByteCache,
+	trustDetachedDag = false,
+): number | undefined {
 	let seen = 0;
 	const add = (bytes: number): void => {
 		seen += bytes;
 		if (seen > limit) throw MANAGED_SIZE_SENTINEL;
 	};
-	const addString = (text: string): void => managedChargeStringBytes(text, add);
+	const addString = (text: string): void => managedChargeStringBytes(text, add, stringByteCache);
 	const seenObjects = new WeakSet<object>();
+	const memo = trustDetachedDag ? new Map<object, number>() : undefined;
 	const prepare = (input: unknown, key: string): { omitted: boolean; value?: unknown } => {
 		if ((typeof input !== "object" || input === null) && typeof input !== "function") {
+			return { omitted: false, value: input };
+		}
+		if (managedDetachedShellJsonBytes.has(input) || managedDetachedPartialEventBytes.has(input)) {
 			return { omitted: false, value: input };
 		}
 		try {
@@ -1733,6 +1955,35 @@ function managedJsonByteLengthWithin(value: unknown, limit: number): number | un
 		} catch {
 			throw new Error("JSON toJSON failed");
 		}
+	};
+	const visitPreparedObject = (input: object): void => {
+		if (Array.isArray(input)) {
+			add(1);
+			for (let index = 0; index < input.length; index++) {
+				if (index > 0) add(1);
+				const prepared = prepare(input[index], String(index));
+				if (prepared.omitted) add(4);
+				else walkPrepared(prepared.value, true);
+			}
+			add(1);
+			return;
+		}
+		add(1);
+		let emitted = 0;
+		const record = input as Record<string, unknown>;
+		for (const property of Object.keys(input)) {
+			const prepared = prepare(record[property], property);
+			// `JSON.stringify` omits undefined-valued record properties
+			// entirely (key, colon, and separator); charging them would
+			// overestimate and falsely reject healthy payloads.
+			if (prepared.omitted || prepared.value === undefined) continue;
+			if (emitted > 0) add(1);
+			emitted++;
+			addString(property);
+			add(1);
+			walkPrepared(prepared.value, false);
+		}
+		add(1);
 	};
 	const walkPrepared = (input: unknown, inArray: boolean): boolean => {
 		if (input === null) {
@@ -1754,41 +2005,35 @@ function managedJsonByteLengthWithin(value: unknown, limit: number): number | un
 		if (typeof input === "number") {
 			const encoded = JSON.stringify(input);
 			if (encoded === undefined) throw new Error("JSON number failed");
-			add(managedAttemptTextEncoder.encode(encoded).byteLength);
+			add(encoded.length);
 			return true;
 		}
 		if (typeof input === "bigint") throw new Error("JSON bigint failed");
 		if (typeof input !== "object") throw new Error("JSON value failed");
 		if (seenObjects.has(input)) throw new Error("JSON cycle detected");
+		const memoBytes = memo?.get(input);
+		if (memoBytes !== undefined) {
+			add(memoBytes);
+			return true;
+		}
+		const cachedShellBytes = managedDetachedShellJsonBytes.get(input);
+		if (cachedShellBytes !== undefined && cachedShellBytes >= 0) {
+			add(cachedShellBytes);
+			return true;
+		}
+		const cachedEventBytes = managedDetachedPartialEventBytes.get(input);
+		if (cachedEventBytes !== undefined && cachedEventBytes >= 0) {
+			add(cachedEventBytes);
+			return true;
+		}
+		const startSeen = seen;
 		seenObjects.add(input);
 		try {
-			if (Array.isArray(input)) {
-				add(1);
-				for (let index = 0; index < input.length; index++) {
-					if (index > 0) add(1);
-					const prepared = prepare(input[index], String(index));
-					if (prepared.omitted) add(4);
-					else walkPrepared(prepared.value, true);
-				}
-				add(1);
-				return true;
-			}
-			add(1);
-			let emitted = 0;
-			const record = input as Record<string, unknown>;
-			for (const property of Object.keys(input)) {
-				const prepared = prepare(record[property], property);
-				// `JSON.stringify` omits undefined-valued record properties
-				// entirely (key, colon, and separator); charging them would
-				// overestimate and falsely reject healthy payloads.
-				if (prepared.omitted || prepared.value === undefined) continue;
-				if (emitted > 0) add(1);
-				emitted++;
-				addString(property);
-				add(1);
-				walkPrepared(prepared.value, false);
-			}
-			add(1);
+			visitPreparedObject(input);
+			const nodeBytes = seen - startSeen;
+			memo?.set(input, nodeBytes);
+			if (cachedShellBytes === -1) managedDetachedShellJsonBytes.set(input, nodeBytes);
+			if (cachedEventBytes === -1) managedDetachedPartialEventBytes.set(input, nodeBytes);
 			return true;
 		} finally {
 			seenObjects.delete(input);
@@ -1818,9 +2063,13 @@ function managedJsonByteLengthWithin(value: unknown, limit: number): number | un
  * all (cyclic or JSON-hostile), which callers treat exactly like the
  * existing `undefined` measurement results.
  */
-function managedSnapshotExceedsBytes(value: unknown, limit: number): "over" | "under" | "unknown" {
+function managedSnapshotExceedsBytes(
+	value: unknown,
+	limit: number,
+	stringByteCache?: ManagedStringByteCache,
+): "over" | "under" | "unknown" {
 	try {
-		const bytes = managedJsonByteLengthWithin(value, limit);
+		const bytes = managedJsonByteLengthWithin(value, limit, stringByteCache);
 		return bytes === undefined ? "unknown" : "under";
 	} catch (error) {
 		if (error === MANAGED_SIZE_SENTINEL) return "over";
@@ -1867,13 +2116,17 @@ function managedTypedArrayJsonDigits(view: unknown): number {
  * `"degrade"` when the surface cannot be bounded by walking it, and
  * `"under"` when the clone allocation is bounded.
  */
-function managedCloneSurfaceExceedsBudget(value: unknown, limit: number): "over" | "under" | "degrade" {
+function managedCloneSurfaceExceedsBudget(
+	value: unknown,
+	limit: number,
+	stringByteCache?: ManagedStringByteCache,
+): "over" | "under" | "degrade" {
 	let seen = 0;
 	const add = (bytes: number): void => {
 		seen += bytes;
 		if (seen > limit) throw MANAGED_SIZE_SENTINEL;
 	};
-	const addString = (text: string): void => managedChargeStringBytes(text, add);
+	const addString = (text: string): void => managedChargeStringBytes(text, add, stringByteCache);
 	const readOwnValue = (input: object, key: string): { accessor: boolean; value?: unknown } => {
 		const descriptor = Object.getOwnPropertyDescriptor(input, key);
 		if (descriptor === undefined) return { accessor: false, value: undefined };
@@ -1881,6 +2134,79 @@ function managedCloneSurfaceExceedsBudget(value: unknown, limit: number): "over"
 		return { accessor: false, value: descriptor.value };
 	};
 	const seenObjects = new WeakSet<object>();
+	const memo = new Map<object, number>();
+	const visitObject = (input: object): void => {
+		add(MANAGED_CLONE_NODE_OVERHEAD_BYTES);
+		if (nodeUtilTypes.isDate(input)) {
+			add(32);
+			return;
+		}
+		if (nodeUtilTypes.isRegExp(input)) {
+			add(2 + (input as RegExp).source.length);
+			return;
+		}
+		if (nodeUtilTypes.isMap(input)) {
+			for (const [entryKey, entryValue] of Map.prototype.entries.call(input as Map<unknown, unknown>)) {
+				add(MANAGED_CLONE_NODE_OVERHEAD_BYTES);
+				walk(entryKey);
+				walk(entryValue);
+			}
+			return;
+		}
+		if (nodeUtilTypes.isSet(input)) {
+			for (const element of Set.prototype.values.call(input as Set<unknown>)) {
+				add(MANAGED_CLONE_NODE_OVERHEAD_BYTES);
+				walk(element);
+			}
+			return;
+		}
+		if (nodeUtilTypes.isArrayBuffer(input)) {
+			add((input as ArrayBuffer).byteLength);
+			return;
+		}
+		if (nodeUtilTypes.isTypedArray(input)) {
+			const view = input as unknown as Uint8Array;
+			add(view.byteLength + view.length * managedTypedArrayJsonDigits(view));
+			return;
+		}
+		if (nodeUtilTypes.isDataView(input)) {
+			add((input as DataView).byteLength);
+			return;
+		}
+		if (Array.isArray(input)) {
+			add(2);
+			for (let index = 0; index < input.length; index++) {
+				if (index > 0) add(1);
+				const read = readOwnValue(input, String(index));
+				if (read.accessor) throw new Error("clone surface accessor");
+				if (!Object.hasOwn(input, String(index)))
+					add(4); // array hole
+				else walk(read.value);
+			}
+			// Non-index own enumerable keys are cloned (allocation) even
+			// though JSON.stringify omits them from arrays; charge their
+			// graph so the preflight stays an allocation bound.
+			for (const key of Object.keys(input)) {
+				if (String(Number(key)) === key && Number(key) >= 0) continue;
+				const read = readOwnValue(input, key);
+				if (read.accessor) throw new Error("clone surface accessor");
+				addString(key);
+				walk(read.value);
+			}
+			return;
+		}
+		add(2);
+		let emitted = 0;
+		for (const key of Object.keys(input)) {
+			const read = readOwnValue(input, key);
+			if (read.accessor) throw new Error("clone surface accessor");
+			if (emitted > 0) add(1);
+			emitted++;
+			addString(key);
+			add(1);
+			walk(read.value);
+		}
+	};
 	const walk = (input: unknown): void => {
 		if (input === null) {
 			add(4);
@@ -1897,7 +2223,7 @@ function managedCloneSurfaceExceedsBudget(value: unknown, limit: number): "over"
 			return;
 		}
 		if (typeof input === "number") {
-			add(managedAttemptTextEncoder.encode(JSON.stringify(input)).byteLength);
+			add((JSON.stringify(input) ?? "null").length);
 			return;
 		}
 		if (typeof input === "boolean") {
@@ -1916,79 +2242,23 @@ function managedCloneSurfaceExceedsBudget(value: unknown, limit: number): "over"
 		// sanitizer collapses proxies to a placeholder without dispatching traps.
 		if (nodeUtilTypes.isProxy(input)) throw new Error("clone surface proxy");
 		if (seenObjects.has(input)) throw new Error("clone surface cycle");
+		const memoBytes = memo.get(input);
+		if (memoBytes !== undefined) {
+			add(memoBytes);
+			return;
+		}
+		const cachedCloneBytes = managedDetachedShellCloneBytes.get(input);
+		if (cachedCloneBytes !== undefined && cachedCloneBytes >= 0) {
+			add(cachedCloneBytes);
+			return;
+		}
+		const startSeen = seen;
 		seenObjects.add(input);
 		try {
-			add(MANAGED_CLONE_NODE_OVERHEAD_BYTES);
-			if (nodeUtilTypes.isDate(input)) {
-				add(32);
-				return;
-			}
-			if (nodeUtilTypes.isRegExp(input)) {
-				add(2 + (input as RegExp).source.length);
-				return;
-			}
-			if (nodeUtilTypes.isMap(input)) {
-				for (const [entryKey, entryValue] of Map.prototype.entries.call(input as Map<unknown, unknown>)) {
-					add(MANAGED_CLONE_NODE_OVERHEAD_BYTES);
-					walk(entryKey);
-					walk(entryValue);
-				}
-				return;
-			}
-			if (nodeUtilTypes.isSet(input)) {
-				for (const element of Set.prototype.values.call(input as Set<unknown>)) {
-					add(MANAGED_CLONE_NODE_OVERHEAD_BYTES);
-					walk(element);
-				}
-				return;
-			}
-			if (nodeUtilTypes.isArrayBuffer(input)) {
-				add((input as ArrayBuffer).byteLength);
-				return;
-			}
-			if (nodeUtilTypes.isTypedArray(input)) {
-				const view = input as unknown as Uint8Array;
-				add(view.byteLength + view.length * managedTypedArrayJsonDigits(view));
-				return;
-			}
-			if (nodeUtilTypes.isDataView(input)) {
-				add((input as DataView).byteLength);
-				return;
-			}
-			if (Array.isArray(input)) {
-				add(2);
-				for (let index = 0; index < input.length; index++) {
-					if (index > 0) add(1);
-					const read = readOwnValue(input, String(index));
-					if (read.accessor) throw new Error("clone surface accessor");
-					if (!Object.hasOwn(input, String(index)))
-						add(4); // array hole
-					else walk(read.value);
-				}
-				// Non-index own enumerable keys are cloned (allocation) even
-				// though JSON.stringify omits them from arrays; charge their
-				// graph so the preflight stays an allocation bound.
-				for (const key of Object.keys(input)) {
-					if (String(Number(key)) === key && Number(key) >= 0) continue;
-					const read = readOwnValue(input, key);
-					if (read.accessor) throw new Error("clone surface accessor");
-					addString(key);
-					walk(read.value);
-				}
-				return;
-			}
-			add(2);
-			let emitted = 0;
-			for (const key of Object.keys(input)) {
-				const read = readOwnValue(input, key);
-				if (read.accessor) throw new Error("clone surface accessor");
-				if (emitted > 0) add(1);
-				emitted++;
-				addString(key);
-				add(1);
-				walk(read.value);
-			}
-			return;
+			visitObject(input);
+			const nodeBytes = seen - startSeen;
+			memo.set(input, nodeBytes);
+			if (cachedCloneBytes === -1) managedDetachedShellCloneBytes.set(input, nodeBytes);
 		} finally {
 			seenObjects.delete(input);
 		}
@@ -2027,14 +2297,83 @@ export function managedSnapshotJsonByteLength(value: unknown): number | undefine
 	return managedJsonByteLengthWithin(value, Number.POSITIVE_INFINITY);
 }
 
+function managedStringSerializedBytes(text: string, stringByteCache?: ManagedStringByteCache): number {
+	let total = 0;
+	managedChargeStringBytes(
+		text,
+		bytes => {
+			total += bytes;
+		},
+		stringByteCache,
+	);
+	return total;
+}
+
 function managedAttemptSnapshotDetailed<T>(
 	value: T,
 	byteLimit?: number,
+	computeJsonBytes = true,
+	stringByteCache?: ManagedStringByteCache,
 ): {
 	snapshot: T;
 	jsonBytes?: number;
 	sanitized: boolean;
 } {
+	if (value === null || typeof value !== "object") {
+		if (value === undefined) {
+			return { snapshot: value, jsonBytes: computeJsonBytes ? 0 : undefined, sanitized: false };
+		}
+		if (value === null) {
+			return {
+				snapshot: value,
+				jsonBytes: computeJsonBytes ? 4 : undefined,
+				sanitized: byteLimit !== undefined && 4 > byteLimit,
+			};
+		}
+		if (typeof value === "boolean") {
+			const bytes = value ? 4 : 5;
+			return {
+				snapshot: value,
+				jsonBytes: computeJsonBytes ? bytes : undefined,
+				sanitized: byteLimit !== undefined && bytes > byteLimit,
+			};
+		}
+		if (typeof value === "number") {
+			if (!computeJsonBytes && byteLimit === undefined) {
+				return { snapshot: value, sanitized: false };
+			}
+			const bytes = (JSON.stringify(value) ?? "null").length;
+			return {
+				snapshot: value,
+				jsonBytes: computeJsonBytes ? bytes : undefined,
+				sanitized: byteLimit !== undefined && bytes > byteLimit,
+			};
+		}
+		if (typeof value === "string") {
+			if (!computeJsonBytes && byteLimit === undefined) {
+				return { snapshot: value, sanitized: false };
+			}
+			const bytes = managedStringSerializedBytes(value, stringByteCache);
+			return {
+				snapshot: value,
+				jsonBytes: computeJsonBytes ? bytes : undefined,
+				sanitized: byteLimit !== undefined && bytes > byteLimit,
+			};
+		}
+		if (typeof value === "bigint") {
+			const text = String(value);
+			return {
+				snapshot: text as unknown as T,
+				jsonBytes: computeJsonBytes ? managedStringSerializedBytes(text, stringByteCache) : undefined,
+				sanitized: true,
+			};
+		}
+		return {
+			snapshot: "[unserializable]" as unknown as T,
+			jsonBytes: computeJsonBytes ? 18 : undefined,
+			sanitized: true,
+		};
+	}
 	// Preflight the CLONE-VISIBLE surface so the structuredClone allocation
 	// itself is bounded: a live class can serialize compactly through a
 	// prototype `toJSON()` that structuredClone drops, so a JSON-surface
@@ -2043,24 +2382,44 @@ function managedAttemptSnapshotDetailed<T>(
 	// (exact-head 078e22c0 finding 1). Degrade through the bounded sanitizer
 	// walk, which never clones, never dispatches accessors, and is
 	// node-budgeted, instead of allocating the duplicate.
-	if (managedCloneSurfaceExceedsBudget(value, byteLimit ?? currentStagedBytesCap()) !== "under") {
+	if (managedCloneSurfaceExceedsBudget(value, byteLimit ?? currentStagedBytesCap(), stringByteCache) !== "under") {
 		const bounded = sanitizedDetachedClone(value);
-		return { snapshot: bounded, jsonBytes: managedSnapshotJsonByteLength(bounded), sanitized: true };
+		return {
+			snapshot: bounded,
+			jsonBytes: computeJsonBytes
+				? managedJsonByteLengthWithin(bounded, Number.POSITIVE_INFINITY, stringByteCache, true)
+				: undefined,
+			sanitized: true,
+		};
 	}
 	try {
 		const snapshot = structuredClone(value);
-		const jsonBytes = managedSnapshotJsonByteLength(snapshot);
-		if (jsonBytes !== undefined) return { snapshot, jsonBytes, sanitized: false };
+		const jsonBytes = managedJsonByteLengthWithin(snapshot, Number.POSITIVE_INFINITY, stringByteCache, true);
+		if (jsonBytes !== undefined) {
+			return { snapshot, jsonBytes: computeJsonBytes ? jsonBytes : undefined, sanitized: false };
+		}
 		const sanitized = sanitizedDetachedClone(snapshot);
-		return { snapshot: sanitized, jsonBytes: managedSnapshotJsonByteLength(sanitized), sanitized: true };
+		return {
+			snapshot: sanitized,
+			jsonBytes: computeJsonBytes
+				? managedJsonByteLengthWithin(sanitized, Number.POSITIVE_INFINITY, stringByteCache, true)
+				: undefined,
+			sanitized: true,
+		};
 	} catch {
 		const snapshot = sanitizedDetachedClone(value);
-		return { snapshot, jsonBytes: managedSnapshotJsonByteLength(snapshot), sanitized: true };
+		return {
+			snapshot,
+			jsonBytes: computeJsonBytes
+				? managedJsonByteLengthWithin(snapshot, Number.POSITIVE_INFINITY, stringByteCache, true)
+				: undefined,
+			sanitized: true,
+		};
 	}
 }
 
 function managedAttemptSnapshot<T>(value: T): T {
-	return managedAttemptSnapshotDetailed(value).snapshot;
+	return managedAttemptSnapshotDetailed(value, undefined, false).snapshot;
 }
 
 const LOSSLESS_SNAPSHOT_KEYS = [
@@ -2108,8 +2467,13 @@ const LOSSLESS_SNAPSHOT_KEYS = [
  * sessions never see this, because their transaction flushes and streams the
  * live event through before reaching this clone.
  */
-function losslessDetachedClone<T>(value: T): T {
-	if (managedCloneSurfaceExceedsBudget(value, currentStagedBytesCap()) === "over") {
+function losslessDetachedClone<T>(value: T, byteLimit?: number, stringByteCache?: ManagedStringByteCache): T {
+	if (value === null || typeof value !== "object") {
+		if (typeof value === "bigint") return String(value) as unknown as T;
+		if (typeof value === "function" || typeof value === "symbol") return "[unserializable]" as unknown as T;
+		return value;
+	}
+	if (managedCloneSurfaceExceedsBudget(value, byteLimit ?? currentStagedBytesCap(), stringByteCache) === "over") {
 		return sanitizedDetachedClone(value);
 	}
 	try {
@@ -2119,7 +2483,9 @@ function losslessDetachedClone<T>(value: T): T {
 		// serialize successfully while its detached clone cannot be staged.
 		// Lossless staging still preserves every JSON-safe clone verbatim; only
 		// the non-serializable detached form is sanitized.
-		return managedSnapshotJsonByteLength(snapshot) !== undefined ? snapshot : sanitizedDetachedClone(snapshot);
+		return managedJsonByteLengthWithin(snapshot, Number.POSITIVE_INFINITY, stringByteCache, true) !== undefined
+			? snapshot
+			: sanitizedDetachedClone(snapshot);
 	} catch {
 		// The managed sanitizer is explicitly bounded and total. Use it only to
 		// identify which top-level assistant metadata surfaces are cloneable; the
@@ -2178,8 +2544,10 @@ function managedAssistantShell(
 	model: AgentLoopConfig["model"],
 	degradedFieldDiagnostics: Set<string> = new Set<string>(),
 	transferSafetyStopAuthority = false,
+	byteLimit?: number,
+	stringByteCache?: ManagedStringByteCache,
 ): AssistantMessage {
-	const detailed = managedAttemptSnapshotDetailed(value);
+	const detailed = managedAttemptSnapshotDetailed(value, byteLimit, false, stringByteCache);
 	const snapshotRecord = isManagedPlainRecord(detailed.snapshot) ? detailed.snapshot : undefined;
 	// Two benign root degradations are repaired by reading through the
 	// original object — the provider's own view — with every read guarded so
@@ -2198,8 +2566,11 @@ function managedAssistantShell(
 		(managedProperty(snapshotRecord, "content") !== undefined || managedProperty(value, "content") === undefined)
 			? snapshotRecord
 			: value;
+	const sourceDetached = source === snapshotRecord;
 	if (managedProperty(source, "role") !== "assistant") throw new ManagedAttemptSnapshotError("shell.role");
-	const rawContent = managedAttemptSnapshot(managedProperty(source, "content"));
+	const rawContent = sourceDetached
+		? managedProperty(source, "content")
+		: managedAttemptSnapshot(managedProperty(source, "content"));
 	// Providers may deliver `content` as a string, missing value, or a primitive
 	// scalar — all benign variance that degrades to an empty content array
 	// (an empty, side-effect-free assistant turn). A plain-object `content`
@@ -2223,7 +2594,9 @@ function managedAssistantShell(
 	const content = rawArray === undefined ? [] : rawArray.flatMap(managedContentBlock);
 	restoreTransientUnicodeEscapeEvidence(content, value);
 	restoreProviderResolvedMarkers(content, value);
-	const usage = managedAssistantUsage(managedAttemptSnapshot(managedProperty(source, "usage")));
+	const usage = managedAssistantUsage(
+		sourceDetached ? managedProperty(source, "usage") : managedAttemptSnapshot(managedProperty(source, "usage")),
+	);
 	const api = managedProperty(source, "api");
 	const provider = managedProperty(source, "provider");
 	const messageModel = managedProperty(source, "model");
@@ -2605,6 +2978,33 @@ function managedAssistantUsage(value: unknown): AssistantMessage["usage"] {
 	};
 }
 
+function stripEventMessageRefsForSnapshot<T>(event: T, mode: "managed" | "lossless"): T {
+	if (!isManagedPlainRecord(event)) return event;
+	const typeDescriptor = Object.getOwnPropertyDescriptor(event, "type");
+	const directType = typeDescriptor && "value" in typeDescriptor ? typeDescriptor.value : undefined;
+	if (mode === "lossless" && directType === "toolChoiceIncapability") return event;
+	const out: Record<string, unknown> = {};
+	let remaining = MANAGED_SNAPSHOT_MAX_NODES;
+	for (const key of Object.keys(event)) {
+		if (remaining-- <= 0) break;
+		if (mode === "managed") {
+			if (key === "partial" || key === "message" || key === "error") continue;
+		} else if (directType === "done") {
+			if (key === "message") continue;
+		} else if (directType === "error") {
+			if (key === "error") continue;
+		} else if (typeof directType === "string") {
+			if (key === "partial") continue;
+		} else if (key === "partial" || key === "message" || key === "error") {
+			continue;
+		}
+		const descriptor = Object.getOwnPropertyDescriptor(event, key);
+		if (!descriptor) continue;
+		Object.defineProperty(out, key, descriptor);
+	}
+	return out as T;
+}
+
 export function managedAssistantEventSnapshot(
 	event: AssistantMessageEvent,
 	message: AssistantMessage,
@@ -2624,7 +3024,7 @@ export function managedAssistantEventSnapshot(
 		if (!Number.isInteger(contentIndex) || (contentIndex as number) < 0) {
 			throw new ManagedAttemptSnapshotError("event.contentIndex");
 		}
-		const deltaSnapshot = managedAttemptSnapshotDetailed(managedProperty(event, "delta"));
+		const deltaSnapshot = managedAttemptSnapshotDetailed(managedProperty(event, "delta"), undefined, false);
 		const delta = deltaSnapshot.snapshot;
 		if (directType === "toolcall_delta" && (deltaSnapshot.sanitized || typeof delta !== "string")) {
 			throw new ManagedAttemptSnapshotError("event.delta");
@@ -2645,7 +3045,11 @@ export function managedAssistantEventSnapshot(
 			partial: message,
 		};
 	}
-	const eventSnapshot = managedAttemptSnapshotDetailed(event);
+	const eventSnapshot = managedAttemptSnapshotDetailed(
+		stripEventMessageRefsForSnapshot(event, "managed"),
+		undefined,
+		false,
+	);
 	const detached = eventSnapshot.snapshot;
 	const record = isManagedPlainRecord(detached) ? detached : undefined;
 	// Root repair, mirroring the shell: two benign degradations are re-read
@@ -2677,7 +3081,7 @@ export function managedAssistantEventSnapshot(
 	)
 		return { type, contentIndex: indexed(), partial: message };
 	if (type === "text_end" || type === "thinking_end" || type === "reasoning_summary_end") {
-		const contentSnapshot = managedAttemptSnapshotDetailed(managedProperty(source, "content"));
+		const contentSnapshot = managedAttemptSnapshotDetailed(managedProperty(source, "content"), undefined, false);
 		const content = contentSnapshot.snapshot;
 		if (contentSnapshot.sanitized && typeof content === "string" && SANITIZER_SENTINELS.has(content)) {
 			throw new ManagedAttemptSnapshotError("event.content");
@@ -2800,6 +3204,16 @@ function managedMessageHasProviderResolvedToolCall(message: unknown): boolean {
 	return content.some(block => typeof block === "object" && block !== null && isProviderResolvedToolCall(block));
 }
 
+type AssistantMessageEventConsumer = Pick<
+	AgentLoopConfig,
+	"onAssistantMessageEvent" | "isAssistantMessageEventConsumerActive"
+>;
+
+function assistantMessageEventConsumerActive(consumer: AssistantMessageEventConsumer): boolean {
+	if (!consumer.onAssistantMessageEvent) return false;
+	return consumer.isAssistantMessageEventConsumerActive?.() ?? true;
+}
+
 class ManagedAttemptTransaction {
 	#batch: ManagedAttemptBatchItem[] = [];
 	#hasObservableAssistantOutput = false;
@@ -2821,16 +3235,45 @@ class ManagedAttemptTransaction {
 	#committed = false;
 	#rejected = false;
 	#degradedFieldDiagnostics = new Set<string>();
+	readonly stringByteCache = new ManagedStringByteCache(this.#maxStagedBytes);
 
 	constructor(
 		private readonly stream: EventStream<AgentEvent, AgentMessage[]>,
-		private readonly onAssistantMessageEvent:
-			| ((message: AssistantMessage, event: AssistantMessageEvent) => void)
-			| undefined,
+		private readonly consumer: AssistantMessageEventConsumer,
 		private readonly model: AgentLoopConfig["model"],
 		readonly scope?: AttemptScope,
 		readonly snapshotMode: "managed" | "lossless" = "managed",
 	) {}
+
+	/**
+	 * Deliver one assistant message/event pair to the external consumer, reading
+	 * the consumer at delivery time so one installed mid-run still sees later
+	 * frames. A reusable streaming shell is the same object the public stream
+	 * publishes, so the consumer always receives a private copy of it and cannot
+	 * mutate published or staged state.
+	 */
+	#emitAssistantMessageEvent(message: AssistantMessage, event: AssistantMessageEvent): void {
+		if (!assistantMessageEventConsumerActive(this.consumer)) return;
+		if (managedDetachedShellJsonBytes.has(message)) {
+			const copy = managedAssistantShell(
+				message,
+				this.model,
+				this.#degradedFieldDiagnostics,
+				false,
+				this.#maxStagedBytes,
+			);
+			this.consumer.onAssistantMessageEvent?.(
+				copy,
+				managedAssistantEventSnapshot(event, copy, this.#degradedFieldDiagnostics),
+			);
+			return;
+		}
+		this.consumer.onAssistantMessageEvent?.(message, event);
+	}
+
+	#syncStringByteCacheBudget(): void {
+		this.stringByteCache.setAvailableBudget(this.#maxStagedBytes - this.#stagedBytes);
+	}
 
 	push(event: AgentEvent): void {
 		if (
@@ -2863,6 +3306,7 @@ class ManagedAttemptTransaction {
 			this.flush();
 		}
 		if (this.#committed) {
+			if (!assistantMessageEventConsumerActive(this.consumer)) return;
 			// Already published: nothing is retained, so the live pair can go
 			// straight to the consumer without a staging measurement. One
 			// snapshot serves as BOTH the callback message and the event's
@@ -2870,7 +3314,7 @@ class ManagedAttemptTransaction {
 			// callbacks were built on and avoiding a second full clone of the
 			// growing message.
 			const committedPartial = this.#assistantSnapshot(message);
-			this.onAssistantMessageEvent?.(committedPartial, this.#assistantEventSnapshot(event, committedPartial));
+			this.#emitAssistantMessageEvent(committedPartial, this.#assistantEventSnapshot(event, committedPartial));
 			return;
 		}
 		// Every retained batch item must be charged against the caps BEFORE it
@@ -2890,17 +3334,24 @@ class ManagedAttemptTransaction {
 		//      what the retained snapshot actually holds (same convention as
 		//      `#stage`).
 		const liveBudget = this.#maxStagedBytes - this.#stagedBytes;
-		const liveExcess = managedSnapshotExceedsBytes([message, event], liveBudget);
+		const liveExcess = managedSnapshotExceedsBytes([message, event], liveBudget, this.stringByteCache);
 		if (liveExcess === "over") {
 			this.#compactSupersededFrames();
-			if (managedSnapshotExceedsBytes([message, event], this.#maxStagedBytes - this.#stagedBytes) === "over") {
+			if (
+				managedSnapshotExceedsBytes(
+					[message, event],
+					this.#maxStagedBytes - this.#stagedBytes,
+					this.stringByteCache,
+				) === "over"
+			) {
 				if (this.snapshotMode === "lossless") {
 					this.flush();
+					if (!assistantMessageEventConsumerActive(this.consumer)) return;
 					// One snapshot for the whole callback pair (see the committed
 					// branch above): the callback message and `event.partial`
 					// must be the same object.
 					const flushedPartial = this.#assistantSnapshot(message);
-					this.onAssistantMessageEvent?.(flushedPartial, this.#assistantEventSnapshot(event, flushedPartial));
+					this.#emitAssistantMessageEvent(flushedPartial, this.#assistantEventSnapshot(event, flushedPartial));
 					return;
 				}
 				// Report the POST-compaction remaining budget + 1 (a valid lower
@@ -2920,7 +3371,12 @@ class ManagedAttemptTransaction {
 		const partial = this.#assistantSnapshot(message);
 		const snapshotEvent = this.#assistantEventSnapshot(event, partial);
 		// Walk-based exact measure (no JSON string or UTF-8 copy materialized).
-		const retainedBytes = managedSnapshotJsonByteLength([partial, snapshotEvent]);
+		const retainedBytes = managedJsonByteLengthWithin(
+			[partial, snapshotEvent],
+			Number.POSITIVE_INFINITY,
+			this.stringByteCache,
+			true,
+		);
 		if (retainedBytes === undefined) {
 			// Fail CLOSED, exactly like the #stage twin on the same condition: an
 			// unmeasurable retained pair must not be retained uncharged (a 0-byte
@@ -2932,7 +3388,7 @@ class ManagedAttemptTransaction {
 			// fail the attempt: flush what is staged and publish the live pair.
 			if (this.snapshotMode === "lossless") {
 				this.flush();
-				this.onAssistantMessageEvent?.(partial, snapshotEvent);
+				this.#emitAssistantMessageEvent(partial, snapshotEvent);
 				return;
 			}
 			this.discard();
@@ -2943,7 +3399,7 @@ class ManagedAttemptTransaction {
 			if (this.#wouldOverflow(retainedBytes)) {
 				if (this.snapshotMode === "lossless") {
 					this.flush();
-					this.onAssistantMessageEvent?.(partial, snapshotEvent);
+					this.#emitAssistantMessageEvent(partial, snapshotEvent);
 					return;
 				}
 				this.discard();
@@ -2963,6 +3419,7 @@ class ManagedAttemptTransaction {
 		});
 		this.#stagedEventCount += 1;
 		this.#stagedBytes += retainedBytes;
+		this.#syncStringByteCacheBudget();
 	}
 
 	/** Whether the provider executed tool calls during this attempt (see `#providerExecuted`). */
@@ -3022,7 +3479,7 @@ class ManagedAttemptTransaction {
 		if (this.#discarded) return;
 		for (const item of this.#batch) {
 			if (item.type === "assistant_event") {
-				this.onAssistantMessageEvent?.(item.message, item.event);
+				this.#emitAssistantMessageEvent(item.message, item.event);
 			} else {
 				this.stream.push(item.event);
 			}
@@ -3030,6 +3487,8 @@ class ManagedAttemptTransaction {
 		this.#batch = [];
 		this.#stagedBytes = 0;
 		this.#stagedEventCount = 0;
+		this.stringByteCache.clear();
+		this.#syncStringByteCacheBudget();
 		this.#committed = true;
 	}
 
@@ -3040,19 +3499,20 @@ class ManagedAttemptTransaction {
 			if (this.#isTerminalItem(item)) {
 				retained.push(item);
 			} else if (item.type === "assistant_event") {
-				this.onAssistantMessageEvent?.(item.message, item.event);
+				this.#emitAssistantMessageEvent(item.message, item.event);
 			} else {
 				this.stream.push(item.event);
 			}
 		}
 		this.#batch = retained;
+		this.stringByteCache.clear();
 	}
 
 	commitCallbacksAndUpdates(): void {
 		if (this.#discarded || this.#committed) return;
 		for (const item of this.#batch) {
 			if (item.type === "assistant_event") {
-				this.onAssistantMessageEvent?.(item.message, item.event);
+				this.#emitAssistantMessageEvent(item.message, item.event);
 			} else if (item.event.type !== "message_end" && item.event.type !== "turn_end") {
 				this.stream.push(item.event);
 			}
@@ -3060,6 +3520,7 @@ class ManagedAttemptTransaction {
 		this.#batch = this.#batch.filter(
 			item => item.type === "event" && (item.event.type === "message_end" || item.event.type === "turn_end"),
 		);
+		this.stringByteCache.clear();
 		this.#committed = true;
 	}
 
@@ -3165,6 +3626,8 @@ class ManagedAttemptTransaction {
 		this.#batch = [];
 		this.#stagedBytes = 0;
 		this.#stagedEventCount = 0;
+		this.stringByteCache.clear();
+		this.#syncStringByteCacheBudget();
 		this.#discarded = true;
 	}
 
@@ -3254,6 +3717,9 @@ class ManagedAttemptTransaction {
 	 * and keep failing fast on a single payload that cannot fit on its own.
 	 */
 	#compactSupersededFrames(): boolean {
+		// Release cached string keys whenever budget pressure triggers compaction so
+		// compacted cumulative prefixes can never remain retained outside the budget.
+		this.stringByteCache.clear();
 		if (this.#batch.length === 0) return false;
 		const retained: ManagedAttemptBatchItem[] = [];
 		let reclaimedBytes = 0;
@@ -3270,6 +3736,7 @@ class ManagedAttemptTransaction {
 		this.#batch = retained;
 		this.#stagedBytes -= reclaimedBytes;
 		this.#stagedEventCount -= reclaimedEvents;
+		this.#syncStringByteCacheBudget();
 		return true;
 	}
 
@@ -3321,6 +3788,7 @@ class ManagedAttemptTransaction {
 			this.#retain({ type: "event", event: detached, bytes: detachedBytes });
 			this.#stagedEventCount++;
 			this.#stagedBytes += detachedBytes;
+			this.#syncStringByteCacheBudget();
 			return;
 		}
 		// Walk the raw event FIRST so an oversized payload is rejected before the
@@ -3381,14 +3849,26 @@ class ManagedAttemptTransaction {
 			}
 		}
 		const repaired = this.#repairAssistantEvent(event);
-		const detailed = managedAttemptSnapshotDetailed(repaired, this.#maxStagedBytes - this.#stagedBytes);
-		const snapshot = detailed.snapshot;
-		// Always account the exact detached value. A live custom class can use
-		// prototype `toJSON()` to serialize compactly while structuredClone
-		// removes that serializer and exposes a larger or JSON-hostile own value.
-		// Reusing the live pre-measure would therefore accept an unserializable
-		// snapshot or undercount the retained bytes.
-		const bytes = detailed.jsonBytes;
+		let snapshot: AgentEvent;
+		let bytes: number | undefined;
+		if (managedDetachedAgentEvents.has(repaired)) {
+			snapshot = repaired;
+			bytes = managedJsonByteLengthWithin(repaired, Number.POSITIVE_INFINITY, this.stringByteCache, true);
+		} else {
+			const detailed = managedAttemptSnapshotDetailed(
+				repaired,
+				this.#maxStagedBytes - this.#stagedBytes,
+				true,
+				this.stringByteCache,
+			);
+			snapshot = detailed.snapshot;
+			// Always account the exact detached value. A live custom class can use
+			// prototype `toJSON()` to serialize compactly while structuredClone
+			// removes that serializer and exposes a larger or JSON-hostile own value.
+			// Reusing the live pre-measure would therefore accept an unserializable
+			// snapshot or undercount the retained bytes.
+			bytes = detailed.jsonBytes;
+		}
 		if (bytes === undefined) {
 			// The sanitizer's output is total (detached, JSON-safe), so this is
 			// unreachable unless the sanitizer itself regresses. Fail as a
@@ -3416,33 +3896,58 @@ class ManagedAttemptTransaction {
 		this.#stagedEventCount += 1;
 
 		this.#stagedBytes += bytes;
+		this.#syncStringByteCacheBudget();
 	}
 
 	#repairAssistantEvent(event: AgentEvent): AgentEvent {
 		if (this.snapshotMode === "lossless") return event;
+		if (managedDetachedAgentEvents.has(event)) return event;
 		if (event.type === "message_start" || event.type === "message_end" || event.type === "turn_end") {
-			return event.message.role === "assistant"
-				? { ...event, message: managedAssistantShell(event.message, this.model, this.#degradedFieldDiagnostics) }
+			return event.message.role === "assistant" && !managedDetachedShellJsonBytes.has(event.message)
+				? {
+						...event,
+						message: managedAssistantShell(
+							event.message,
+							this.model,
+							this.#degradedFieldDiagnostics,
+							false,
+							this.#maxStagedBytes,
+						),
+					}
 				: event;
 		}
 		if (event.type === "message_update") {
-			const message = managedAssistantShell(event.message, this.model, this.#degradedFieldDiagnostics);
-			return {
-				...event,
-				message,
-				assistantMessageEvent: managedAssistantEventSnapshot(
-					event.assistantMessageEvent,
-					message,
-					this.#degradedFieldDiagnostics,
-				),
-			};
+			const message: AssistantMessage =
+				event.message.role === "assistant" && managedDetachedShellJsonBytes.has(event.message)
+					? event.message
+					: managedAssistantShell(
+							event.message,
+							this.model,
+							this.#degradedFieldDiagnostics,
+							false,
+							this.#maxStagedBytes,
+						);
+			const assistantMessageEvent =
+				managedDetachedPartialEvents.has(event.assistantMessageEvent) &&
+				(event.assistantMessageEvent as { partial?: unknown }).partial === message
+					? event.assistantMessageEvent
+					: managedAssistantEventSnapshot(event.assistantMessageEvent, message, this.#degradedFieldDiagnostics);
+			return message === event.message && assistantMessageEvent === event.assistantMessageEvent
+				? event
+				: { ...event, message, assistantMessageEvent };
 		}
 		if (event.type === "agent_end") {
 			return {
 				...event,
 				messages: event.messages.map(message =>
-					message.role === "assistant"
-						? managedAssistantShell(message, this.model, this.#degradedFieldDiagnostics)
+					message.role === "assistant" && !managedDetachedShellJsonBytes.has(message)
+						? managedAssistantShell(
+								message,
+								this.model,
+								this.#degradedFieldDiagnostics,
+								false,
+								this.#maxStagedBytes,
+							)
 						: message,
 				),
 			};
@@ -3451,7 +3956,7 @@ class ManagedAttemptTransaction {
 	}
 
 	#losslessSnapshot<T>(value: T): T {
-		const snapshot = losslessDetachedClone(value);
+		const snapshot = losslessDetachedClone(value, this.#maxStagedBytes);
 		if (
 			isManagedPlainRecord(snapshot) &&
 			managedProperty(snapshot, "role") === "assistant" &&
@@ -3489,16 +3994,20 @@ class ManagedAttemptTransaction {
 	}
 
 	#assistantSnapshot(message: AssistantMessage): AssistantMessage {
-		return this.snapshotMode === "lossless"
-			? this.#losslessSnapshot(message)
-			: managedAssistantShell(message, this.model, this.#degradedFieldDiagnostics);
+		if (this.snapshotMode === "lossless") return this.#losslessSnapshot(message);
+		if (managedDetachedShellJsonBytes.has(message)) return message;
+		return managedAssistantShell(message, this.model, this.#degradedFieldDiagnostics, false, this.#maxStagedBytes);
 	}
 
 	#assistantEventSnapshot(event: AssistantMessageEvent, message: AssistantMessage): AssistantMessageEvent {
 		if (this.snapshotMode === "managed") {
+			if (managedDetachedPartialEvents.has(event) && (event as { partial?: unknown }).partial === message) {
+				return event;
+			}
 			return managedAssistantEventSnapshot(event, message, this.#degradedFieldDiagnostics);
 		}
-		const snapshot = this.#losslessSnapshot(event);
+		const stripped = stripEventMessageRefsForSnapshot(event, "lossless");
+		const snapshot = this.#losslessSnapshot(stripped);
 		if (snapshot.type === "done") return { ...snapshot, message };
 		if (snapshot.type === "error") return { ...snapshot, error: message };
 		if (snapshot.type === "toolChoiceIncapability") return snapshot;
@@ -3652,30 +4161,44 @@ export function normalizeMessagesForProvider(
 	model: AgentLoopConfig["model"],
 ): Context["messages"] {
 	const stripCerebrasThinking = model.provider === "cerebras";
-	let changed = false;
-	const normalized = messages.map(message => {
+	let normalized: Context["messages"] | undefined;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
 		let next = message;
 		if (message.role === "toolResult" && Array.isArray(message.content)) {
 			const content = annotateUntrustedToolImageContent(message.content);
 			if (content !== message.content) {
-				changed = true;
 				next = { ...message, content };
 			}
 		}
-		if (!stripCerebrasThinking || next.role !== "assistant" || !Array.isArray(next.content)) {
-			return next;
+		if (
+			stripCerebrasThinking &&
+			next.role === "assistant" &&
+			Array.isArray(next.content) &&
+			next.content.some(block => block.type === "thinking")
+		) {
+			next = { ...next, content: next.content.filter(block => block.type !== "thinking") };
 		}
-		const filtered = next.content.filter(block => block.type !== "thinking");
-		if (filtered.length === next.content.length) return next;
-		changed = true;
-		return { ...next, content: filtered };
-	});
-
-	return changed ? normalized : messages;
+		if (next !== message) {
+			normalized ??= messages.slice();
+			normalized[index] = next;
+		}
+	}
+	return normalized ?? messages;
 }
 
+interface TextMessageKey {
+	content: string;
+	timestamp: number;
+	block?: boolean;
+	toolCallId?: string;
+	toolName?: string;
+	isError?: boolean;
+}
+type ConversionKey = string | TextMessageKey;
+
 interface ConvertedContextCacheEntry {
-	messageHashes: string[];
+	messageHashes: ConversionKey[];
 	modelKey: string;
 	toolKey: string;
 	intentTracing: boolean;
@@ -3698,7 +4221,7 @@ function stableCacheString(value: unknown): string | undefined {
 }
 
 /**
- * Hash a message by full content serialization.
+ * Snapshot plain text fields directly; serialize arbitrary metadata in full.
  *
  * Deliberately NOT memoized by object identity: callers mutate messages in
  * place (compaction rewrites, obfuscation, abort markers) and the cache's
@@ -3707,7 +4230,77 @@ function stableCacheString(value: unknown): string | undefined {
  * convertToLlm + normalize on stable contexts, which dominates for
  * image-heavy histories.
  */
-function hashMessageContent(message: AgentMessage): string | undefined {
+function singleText(value: unknown): string | undefined {
+	if (nodeUtilTypes.isProxy(value) || !Array.isArray(value) || value.length !== 1 || "toJSON" in value)
+		return undefined;
+	const block: unknown = Object.getOwnPropertyDescriptor(value, "0")?.value;
+	if (
+		!block ||
+		typeof block !== "object" ||
+		nodeUtilTypes.isProxy(block) ||
+		Object.getPrototypeOf(block) !== Object.prototype ||
+		"toJSON" in block
+	)
+		return undefined;
+	const keys = Object.keys(block);
+	if (
+		keys.length !== 2 ||
+		keys[0] !== "type" ||
+		keys[1] !== "text" ||
+		Object.getOwnPropertyDescriptor(block, "type")?.value !== "text"
+	)
+		return undefined;
+	const text: unknown = Object.getOwnPropertyDescriptor(block, "text")?.value;
+	return typeof text === "string" ? text : undefined;
+}
+
+function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
+	if (
+		!nodeUtilTypes.isProxy(message) &&
+		Object.getPrototypeOf(message) === Object.prototype &&
+		!("toJSON" in message)
+	) {
+		const keys = Object.keys(message);
+		if (
+			keys.length === 3 &&
+			keys[0] === "role" &&
+			keys[1] === "content" &&
+			keys[2] === "timestamp" &&
+			Object.getOwnPropertyDescriptor(message, "role")?.value === "user"
+		) {
+			const content: unknown = Object.getOwnPropertyDescriptor(message, "content")?.value;
+			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
+			if (typeof content === "string" && typeof timestamp === "number" && Number.isFinite(timestamp))
+				return { content, timestamp };
+			const text = singleText(content);
+			if (text !== undefined && typeof timestamp === "number" && Number.isFinite(timestamp))
+				return { content: text, timestamp, block: true };
+		} else if (
+			keys.length === 6 &&
+			keys[0] === "role" &&
+			keys[1] === "toolCallId" &&
+			keys[2] === "toolName" &&
+			keys[3] === "content" &&
+			keys[4] === "isError" &&
+			keys[5] === "timestamp" &&
+			Object.getOwnPropertyDescriptor(message, "role")?.value === "toolResult"
+		) {
+			const content = singleText(Object.getOwnPropertyDescriptor(message, "content")?.value);
+			const toolCallId: unknown = Object.getOwnPropertyDescriptor(message, "toolCallId")?.value;
+			const toolName: unknown = Object.getOwnPropertyDescriptor(message, "toolName")?.value;
+			const isError: unknown = Object.getOwnPropertyDescriptor(message, "isError")?.value;
+			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
+			if (
+				content !== undefined &&
+				typeof toolCallId === "string" &&
+				typeof toolName === "string" &&
+				typeof isError === "boolean" &&
+				typeof timestamp === "number" &&
+				Number.isFinite(timestamp)
+			)
+				return { content, timestamp, toolCallId, toolName, isError };
+		}
+	}
 	return stableCacheString(message);
 }
 
@@ -3724,17 +4317,33 @@ function buildConvertedContextCacheKeys(
 		return undefined;
 	}
 	return {
-		messageHashes: messageHashes as string[],
+		messageHashes: messageHashes as ConversionKey[],
 		modelKey,
 		toolKey,
 		intentTracing,
 	};
 }
 
-function findStablePrefixLength(previous: string[], next: string[]): number {
+function findStablePrefixLength(previous: ConversionKey[], next: ConversionKey[]): number {
 	const max = Math.min(previous.length, next.length);
 	let index = 0;
-	while (index < max && previous[index] === next[index]) index++;
+	while (index < max) {
+		const a = previous[index];
+		const b = next[index];
+		if (
+			a !== b &&
+			(typeof a === "string" ||
+				typeof b === "string" ||
+				a.timestamp !== b.timestamp ||
+				a.content !== b.content ||
+				a.block !== b.block ||
+				a.toolCallId !== b.toolCallId ||
+				a.toolName !== b.toolName ||
+				a.isError !== b.isError)
+		)
+			break;
+		index++;
+	}
 	return index;
 }
 
@@ -3743,6 +4352,11 @@ async function convertAndNormalizeMessages(
 	context: AgentContext,
 	config: AgentLoopConfig,
 ): Promise<Context["messages"]> {
+	// Filtering roles costs less than fingerprinting the entire transcript. Only
+	// custom converters can benefit from reusing a prior conversion here.
+	if (config.convertToLlm === defaultConvertToLlm) {
+		return normalizeMessagesForProvider(defaultConvertToLlm(messages), config.model);
+	}
 	const keys = buildConvertedContextCacheKeys(messages, context, config);
 	if (!keys) {
 		return normalizeMessagesForProvider(await config.convertToLlm(messages), config.model);
@@ -3952,6 +4566,11 @@ async function runLoopBody(
 	let lastAttemptAcceptedFinalAssistantMessage = false;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	// A persisted tool-result tail resumes at the same boundary as a live tool
+	// step. Give steering the same precedence as in the in-run poll below.
+	if (!pendingMessages.length && currentContext.messages.at(-1)?.role === "toolResult" && !loopSignal.aborted) {
+		pendingMessages = config.getStepBoundaryMessages?.() ?? [];
+	}
 	let harmonyRetryAttempt = 0;
 	// Whether at least one assistant response has been produced in THIS run. The
 	// mid-run maintenance checkpoint only fires between tool iterations (after a
@@ -4034,12 +4653,10 @@ async function runLoopBody(
 			initialScope = undefined;
 			const managedTransaction =
 				initialTransaction ??
-				(config.fallbackManaged
-					? new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope)
-					: undefined);
+				(config.fallbackManaged ? new ManagedAttemptTransaction(stream, config, config.model, scope) : undefined);
 			const escapedToolTransaction = config.fallbackManaged
 				? undefined
-				: new ManagedAttemptTransaction(stream, config.onAssistantMessageEvent, config.model, scope, "lossless");
+				: new ManagedAttemptTransaction(stream, config, config.model, scope, "lossless");
 			const transaction = managedTransaction ?? escapedToolTransaction;
 			initialTransaction = undefined;
 			const attemptScope = transaction?.scope ?? scope;
@@ -4691,9 +5308,12 @@ async function runLoopBody(
 						});
 					}
 				} else {
+					// The caller may have locked history during provider streaming.
+					if (stream instanceof ContinuationHistoryStream) stream.assertWritableHistory();
 					const executionResult = await executeToolCalls(
 						currentContext,
 						message,
+						toolCalls,
 						loopSignal,
 						stream,
 						config,
@@ -4968,6 +5588,13 @@ async function streamAssistantResponse(
 	managedAttemptTransaction?: ManagedAttemptTransaction,
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
+	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
+	const hasProvisionalConsumer =
+		config.hasProvisionalAssistantMessageEventConsumer ?? config.onProvisionalAssistantMessageEvent !== undefined;
+	// External `onAssistantMessageEvent` consumers never gate reuse: the attempt
+	// transaction hands them a private copy of any reusable shell at delivery.
+	const canReuseProvisionalShells = !hasProvisionalConsumer;
+	const safeForReuseScope = canReuseProvisionalShells && (scope === undefined || isDetachedPrimitiveRecord(scope));
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	// Revoke before invoking any caller-controlled transform so it cannot retain
@@ -5338,17 +5965,44 @@ async function streamAssistantResponse(
 
 					switch (event.type) {
 						case "start": {
-							partialMessage = config.fallbackManaged
-								? managedAssistantShell(event.partial, config.model, managedDegradedFieldDiagnostics)
-								: event.partial;
-							context.messages.push(partialMessage);
+							let startShellReusable = false;
+							if (config.fallbackManaged) {
+								partialMessage = managedAssistantShell(
+									event.partial,
+									config.model,
+									managedDegradedFieldDiagnostics,
+									false,
+									managedStagedBytesCap,
+								);
+								startShellReusable =
+									canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
+								if (startShellReusable) {
+									managedDetachedShellJsonBytes.set(partialMessage, -1);
+									managedDetachedShellCloneBytes.set(partialMessage, -1);
+								}
+							} else {
+								partialMessage = event.partial;
+							}
+							context.messages.push(
+								config.fallbackManaged ? privatePartialHistory(partialMessage) : partialMessage,
+							);
 							addedPartial = true;
 							let acceptedStart = true;
 							if (provisionalToolTransaction) {
 								acceptedStart = config.onProvisionalAssistantMessageEvent?.(partialMessage, event) !== false;
 								if (!acceptedStart) provisionalToolTransaction.reject();
 							}
-							if (acceptedStart) stream.push({ type: "message_start", message: { ...partialMessage }, scope });
+							if (acceptedStart) {
+								const startEvent: AgentEvent = {
+									type: "message_start",
+									message: startShellReusable ? partialMessage : { ...partialMessage },
+									scope,
+								};
+								if (startShellReusable && safeForReuseScope) {
+									managedDetachedAgentEvents.add(startEvent);
+								}
+								stream.push(startEvent);
+							}
 							break;
 						}
 
@@ -5369,9 +6023,24 @@ async function streamAssistantResponse(
 						case "toolcall_delta":
 						case "toolcall_end":
 							if (partialMessage) {
-								partialMessage = config.fallbackManaged
-									? managedAssistantShell(event.partial, config.model, managedDegradedFieldDiagnostics)
-									: event.partial;
+								let updateShellReusable = false;
+								if (config.fallbackManaged) {
+									partialMessage = managedAssistantShell(
+										event.partial,
+										config.model,
+										managedDegradedFieldDiagnostics,
+										false,
+										managedStagedBytesCap,
+									);
+									updateShellReusable =
+										canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
+									if (updateShellReusable) {
+										managedDetachedShellJsonBytes.set(partialMessage, -1);
+										managedDetachedShellCloneBytes.set(partialMessage, -1);
+									}
+								} else {
+									partialMessage = event.partial;
+								}
 								// Normalize through the managed event snapshot instead of a
 								// naive `{ ...event }` spread: spreading copies only own
 								// enumerable properties, so a payload-class event carrying its
@@ -5379,10 +6048,23 @@ async function streamAssistantResponse(
 								// deterministically fail the whole run as `event.unknownType`
 								// downstream. The snapshot repairs benign class/prototype shapes
 								// and keeps the named fail-fast diagnostics for hostile ones.
-								const partialEvent = config.fallbackManaged
-									? managedAssistantEventSnapshot(event, partialMessage, managedDegradedFieldDiagnostics)
-									: event;
-								context.messages[context.messages.length - 1] = partialMessage;
+								let partialEvent: AssistantMessageEvent;
+								if (config.fallbackManaged) {
+									partialEvent = managedAssistantEventSnapshot(
+										event,
+										partialMessage,
+										managedDegradedFieldDiagnostics,
+									);
+									if (updateShellReusable) {
+										managedDetachedPartialEvents.add(partialEvent);
+										managedDetachedPartialEventBytes.set(partialEvent, -1);
+									}
+								} else {
+									partialEvent = event;
+								}
+								context.messages[context.messages.length - 1] = config.fallbackManaged
+									? privatePartialHistory(partialMessage)
+									: partialMessage;
 								let acceptedUpdate = true;
 								if (provisionalToolTransaction) {
 									acceptedUpdate =
@@ -5394,12 +6076,16 @@ async function streamAssistantResponse(
 									config.onAssistantMessageEvent?.(partialMessage, partialEvent);
 								}
 								if (!acceptedUpdate || signal?.aborted) continue;
-								stream.push({
+								const updateEvent: AgentEvent = {
 									type: "message_update",
 									assistantMessageEvent: partialEvent,
-									message: { ...partialMessage },
+									message: updateShellReusable ? partialMessage : { ...partialMessage },
 									scope,
-								});
+								};
+								if (updateShellReusable && safeForReuseScope) {
+									managedDetachedAgentEvents.add(updateEvent);
+								}
+								stream.push(updateEvent);
 								// Publish unmanaged content as it arrives, including reasoning and
 								// tool arguments. Publication does not accept or execute tools:
 								// terminal validation and the consumer drain still precede dispatch.
@@ -5416,7 +6102,13 @@ async function streamAssistantResponse(
 						case "error": {
 							const finished = sanitizeProviderSafetyStopProvenance(await finishResponse(), config.model);
 							const finalMessage = config.fallbackManaged
-								? managedAssistantShell(finished, config.model, managedDegradedFieldDiagnostics, true)
+								? managedAssistantShell(
+										finished,
+										config.model,
+										managedDegradedFieldDiagnostics,
+										true,
+										managedStagedBytesCap,
+									)
 								: finished;
 							promoteEmptyResponseStop(finalMessage, finished, managedAttemptTransaction);
 							if (promptPrefix) finalMessage.promptPrefix = promptPrefix;
@@ -5464,6 +6156,13 @@ async function streamAssistantResponse(
 		});
 		throw err;
 	}
+}
+
+function privatePartialHistory(message: AssistantMessage): AssistantMessage {
+	// Provider execution publishes frames immediately. Neither the public message
+	// nor its nested partial may own the marker used for failure recovery.
+	if (!managedMessageHasProviderResolvedToolCall(message)) return message;
+	return { ...message, content: cloneContentPreservingProviderResolved(message.content) };
 }
 
 function emitAbortedAssistantMessage(
@@ -5549,11 +6248,12 @@ function isToolDiscoveryCallable(tools: ReadonlyArray<{ name: string; customWire
 }
 
 /**
- * Execute tool calls from an assistant message.
+ * Execute the local calls already selected by the loop, in message order.
  */
 async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
+	toolCalls: readonly Extract<AssistantMessage["content"][number], { type: "toolCall" }>[],
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	config: AgentLoopConfig,
@@ -5575,13 +6275,9 @@ async function executeToolCalls(
 		beforeToolCall,
 		afterToolCall,
 	} = config;
-	type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
-	const toolCalls = assistantMessage.content.filter(
-		(c): c is ToolCallContent => c.type === "toolCall" && !isProviderResolvedToolCall(c),
-	);
 	const emittedToolResults: ToolResultMessage[] = [];
-	const toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));
-	const batchId = `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}`;
+	const toolCallInfos = getToolContext ? toolCalls.map(call => ({ id: call.id, name: call.name })) : undefined;
+	const batchId = getToolContext ? `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}` : "";
 	const shouldInterruptImmediately = toolInterruptPolicy !== "finish_tools";
 	const steeringAbortController = new AbortController();
 	const toolSignals = [
@@ -5960,14 +6656,15 @@ async function executeToolCalls(
 				// Reflect post-hook args so emitted tool results / afterToolCall see what actually executed.
 				record.args = effectiveArgs;
 
-				const baseToolContext = getToolContext
-					? getToolContext({
-							batchId,
-							index,
-							total: toolCalls.length,
-							toolCalls: toolCallInfos,
-						})
-					: undefined;
+				const baseToolContext =
+					getToolContext && toolCallInfos
+						? getToolContext({
+								batchId,
+								index,
+								total: toolCalls.length,
+								toolCalls: toolCallInfos,
+							})
+						: undefined;
 				const toolContext = scope
 					? (Object.assign(baseToolContext ?? {}, { attemptScope: scope }) as AgentToolContext)
 					: baseToolContext;
@@ -6185,11 +6882,12 @@ async function executeToolCalls(
 		}
 	}
 
-	const malformedToolCallSignatures = records.flatMap(record =>
-		record.argumentValidationFailed && record.toolResultMessage?.isError
-			? [`${record.toolCall.name}:${JSON.stringify(record.toolCall.arguments)}`]
-			: [],
-	);
+	const malformedToolCallSignatures: string[] = [];
+	for (const record of records) {
+		if (record.argumentValidationFailed && record.toolResultMessage?.isError) {
+			malformedToolCallSignatures.push(`${record.toolCall.name}:${JSON.stringify(record.toolCall.arguments)}`);
+		}
+	}
 	return { toolResults: emittedToolResults, steeringMessages, malformedToolCallSignatures };
 }
 

@@ -6,7 +6,7 @@
  * critic is the bundled role with a trusted premise-audit system prompt, run
  * as a fresh, non-resumed subagent with no forked parent context, no context
  * files, no IRC, no network tools, no shell, and file tools confined to the
- * workspace. The bundle does not include working-tree state.
+ * workspace. Only the runtime collects Git evidence, not the critic.
  */
 import * as path from "node:path";
 import { prompt, Snowflake } from "@gajae-code/utils";
@@ -24,12 +24,13 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { ArtifactManager } from "../session/artifacts";
 import { publishManagedFileNoReplaceSync } from "../session/internal/managed-session-storage";
-import type { SessionEntry } from "../session/session-manager";
+import type { SessionArtifactPublication, SessionEntry } from "../session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES } from "../session/streaming-output";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubprocess } from "../task/executor";
 import type { AgentDefinition, ModelSubstitutionWarning, SingleResult } from "../task/types";
 import {
+	checkedRedactor,
 	collectEvidenceBundle,
 	evidenceHashFromSections,
 	FRESH_AUDIT_ENTRY_TYPE,
@@ -39,8 +40,11 @@ import {
 	type FreshAuditImageStore,
 	findPriorAuditEntry,
 	hashEvidenceBundle,
+	hashWorkspaceState,
 	redactStrings,
 } from "./evidence";
+import { recordedRestartSeeds } from "./seed-provenance";
+import { assertFreshAuditAdmission } from "./seed-transition";
 import { freshAuditWorkspaceGuard } from "./workspace-guard";
 
 export const FRESH_AUDIT_RECORD_SCHEMA = "gjc.fresh_audit.v1";
@@ -51,7 +55,8 @@ export const FRESH_AUDIT_ROLE = "critic";
 export const FRESH_AUDIT_MODE = "premise-audit";
 export const FRESH_AUDIT_SHARED_MESSAGE_TYPE = "fresh-audit-shared";
 
-export type FreshAuditVerdictToken = "OKAY" | "ITERATE" | "REJECT";
+const verdictTokens = ["OKAY", "ITERATE", "REJECT", "INSUFFICIENT_EVIDENCE"] as const;
+export type FreshAuditVerdictToken = (typeof verdictTokens)[number];
 
 export interface FreshAuditVerdict {
 	verdict: FreshAuditVerdictToken;
@@ -60,6 +65,10 @@ export interface FreshAuditVerdict {
 	hidden_assumptions: string[];
 	goal_mismatches: string[];
 	alternative_strategy: string;
+	missing_fact?: string;
+	clarifying_question?: string;
+	reversible_comparison?: string;
+	stop_condition?: string;
 	repeats_prior_audit: boolean;
 	evidence_refs: string[];
 }
@@ -67,7 +76,7 @@ export interface FreshAuditVerdict {
 /** JTD schema the critic must satisfy through `yield`. */
 export const FRESH_AUDIT_OUTPUT_SCHEMA = {
 	properties: {
-		verdict: { enum: ["OKAY", "ITERATE", "REJECT"] },
+		verdict: { enum: verdictTokens },
 		goal: { type: "string" },
 		premise_assessment: { type: "string" },
 		hidden_assumptions: { elements: { type: "string" } },
@@ -75,6 +84,12 @@ export const FRESH_AUDIT_OUTPUT_SCHEMA = {
 		alternative_strategy: { type: "string" },
 		repeats_prior_audit: { type: "boolean" },
 		evidence_refs: { elements: { type: "string" } },
+	},
+	optionalProperties: {
+		missing_fact: { type: "string" },
+		clarifying_question: { type: "string" },
+		reversible_comparison: { type: "string" },
+		stop_condition: { type: "string" },
 	},
 } as const;
 
@@ -182,7 +197,9 @@ export function renderPremiseAuditAssignment(
 		bundleHash,
 		userFocus: userFocus ? encodeForTaggedBlock(userFocus) : "",
 		imageCount,
+		unverifiedSeeds: bundle.userRequests.unverifiedSeeds ?? 0,
 		omittedRequests: bundle.userRequests.omitted,
+		excludedSubmodules: bundle.workspace?.kind === "git" && !!bundle.workspace.excludedSubmodules?.length,
 	});
 }
 
@@ -202,7 +219,8 @@ export function parseFreshAuditVerdict(output: string): FreshAuditVerdict {
 	if (
 		!value ||
 		typeof value !== "object" ||
-		(value.verdict !== "OKAY" && value.verdict !== "ITERATE" && value.verdict !== "REJECT") ||
+		!value.verdict ||
+		!verdictTokens.includes(value.verdict) ||
 		typeof value.goal !== "string" ||
 		typeof value.premise_assessment !== "string" ||
 		!isStringArray(value.hidden_assumptions) ||
@@ -210,6 +228,21 @@ export function parseFreshAuditVerdict(output: string): FreshAuditVerdict {
 		typeof value.alternative_strategy !== "string" ||
 		typeof value.repeats_prior_audit !== "boolean" ||
 		!isStringArray(value.evidence_refs)
+	) {
+		throw new Error("Fresh audit critic output does not match the premise-audit contract.");
+	}
+	// Keep a flat yield schema across providers. Check decision-specific content
+	// after yield, before publication; OKAY may include advice without a pivot.
+	const uncertain = value.verdict === "INSUFFICIENT_EVIDENCE";
+	const pivot = value.verdict === "ITERATE" || value.verdict === "REJECT";
+	const fits = (field: unknown, required: boolean) =>
+		required ? typeof field === "string" && field.trim().length > 0 : field === undefined || field === "";
+	if (
+		!fits(value.missing_fact, uncertain) ||
+		!fits(value.clarifying_question, uncertain) ||
+		!fits(value.reversible_comparison, pivot) ||
+		!fits(value.stop_condition, pivot) ||
+		(value.verdict !== "OKAY" && !fits(value.alternative_strategy, pivot))
 	) {
 		throw new Error("Fresh audit critic output does not match the premise-audit contract.");
 	}
@@ -243,23 +276,27 @@ async function bundledCritic(): Promise<AgentDefinition> {
  * The session and branch an audit started on; persistence is
  * refused once the session changes or the branch no longer contains `leafId`.
  */
-interface FreshAuditSessionIdentity {
+export interface FreshAuditSessionIdentity {
 	sessionId: string;
 	sessionFile: string | undefined;
 	leafId: string | undefined;
 }
 
-function captureFreshAuditSessionIdentity(session: AgentSession): FreshAuditSessionIdentity {
+/** The durable transcript id; the provider-facing id can differ. */
+export function durableSessionId(session: AgentSession): string {
+	return session.sessionManager.getSessionId();
+}
+
+export function captureFreshAuditSessionIdentity(session: AgentSession): FreshAuditSessionIdentity {
 	return {
-		// The provider-facing session id can differ from the durable session-manager id.
-		sessionId: session.sessionManager.getSessionId(),
+		sessionId: durableSessionId(session),
 		sessionFile: session.sessionFile,
 		leafId: session.sessionManager.getLeafEntry()?.id,
 	};
 }
 
-function assertFreshAuditSessionIdentity(session: AgentSession, identity: FreshAuditSessionIdentity): void {
-	const sessionId = session.sessionManager.getSessionId();
+export function assertFreshAuditSessionIdentity(session: AgentSession, identity: FreshAuditSessionIdentity): void {
+	const sessionId = durableSessionId(session);
 	if (sessionId !== identity.sessionId || session.sessionFile !== identity.sessionFile) {
 		throw new Error(
 			`The session changed from ${identity.sessionId} to ${sessionId} during the fresh audit; nothing was persisted.`,
@@ -274,7 +311,13 @@ function assertFreshAuditSessionIdentity(session: AgentSession, identity: FreshA
 	}
 }
 
-function requestImageStore(session: AgentSession, stage: FreshAuditArtifactStage): FreshAuditImageStore {
+/** Request-image storage with writes bound to the current session lifecycle. */
+export function freshAuditImageStore(session: AgentSession): FreshAuditImageStore {
+	return requestImageStore(session, session.sessionManager.captureArtifactPublication());
+}
+
+function requestImageStore(session: AgentSession, publish: SessionArtifactPublication): FreshAuditImageStore {
+	const identity = captureFreshAuditSessionIdentity(session);
 	return {
 		async save(data) {
 			const size = Buffer.byteLength(data, "utf8");
@@ -283,14 +326,19 @@ function requestImageStore(session: AgentSession, stage: FreshAuditArtifactStage
 					`An inline request image is too large to persist (${size} base64 bytes, limit ${DEFAULT_ARTIFACT_MAX_BYTES}).`,
 				);
 			}
-			const id = await stage.reserve(data, FRESH_AUDIT_IMAGE_ARTIFACT_TYPE);
+			const id = await publish(data, FRESH_AUDIT_IMAGE_ARTIFACT_TYPE);
+			if (id === undefined)
+				throw new Error("Session artifacts are unavailable; request images cannot be persisted.");
 			return `artifact://${id}`;
 		},
 		async load(artifact) {
 			const match = /^artifact:\/\/(\d+)$/.exec(artifact);
 			if (!match) return undefined;
+			assertFreshAuditSessionIdentity(session, identity);
 			const artifactPath = await session.sessionManager.getArtifactPath(match[1]);
-			return artifactPath ? await Bun.file(artifactPath).text() : undefined;
+			const data = artifactPath ? await Bun.file(artifactPath).text() : undefined;
+			assertFreshAuditSessionIdentity(session, identity);
+			return data;
 		},
 	};
 }
@@ -384,11 +432,14 @@ class FreshAuditArtifactStage {
 		private readonly session: AgentSession,
 		private readonly identity: FreshAuditSessionIdentity,
 		private readonly signal?: AbortSignal,
+		private readonly assertCurrent?: () => void,
 	) {}
 
 	#check(): void {
 		assertAuditNotCancelled(this.signal);
 		assertFreshAuditSessionIdentity(this.session, this.identity);
+		this.session[assertFreshAuditAdmission]();
+		this.assertCurrent?.();
 		if (this.#manager && !this.session.sessionManager.isArtifactManagerAuthorized(this.#manager)) {
 			throw new Error("Session artifact continuation is no longer authorized.");
 		}
@@ -401,9 +452,11 @@ class FreshAuditArtifactStage {
 			throw new Error(`The ${type} artifact exceeds the session artifact size limit.`);
 		}
 		this.#manager ??= (await this.session.sessionManager.ensureArtifactManager()) ?? undefined;
+		this.#check();
 		const manager = this.#manager;
 		if (!manager) throw new Error("Session artifacts are unavailable; the fresh audit was not persisted.");
 		const { id } = await manager.allocatePath(type);
+		this.#check();
 		this.#artifacts.set(`${id}.${type}.log`, content);
 		return id;
 	}
@@ -466,6 +519,7 @@ export async function runFreshAudit(
 	session: AgentSession,
 	options: RunFreshAuditOptions = {},
 ): Promise<FreshAuditResult> {
+	session[assertFreshAuditAdmission]();
 	if (isFreshAuditRunning(session)) throw new Error("A fresh audit is already running in this session.");
 	if (session.isStreaming) {
 		throw new Error(
@@ -497,15 +551,16 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	// Mask configured secrets before the evidence is bounded or JSON-encoded; the model-boundary
 	// obfuscation only matches literal values, so it misses a secret once it is escaped or cut.
 	const obfuscator = session.secretObfuscator;
-	const redact = obfuscator?.hasSecrets() ? (text: string) => obfuscator.obfuscate(text) : undefined;
+	const redact = obfuscator?.hasSecrets() ? checkedRedactor(text => obfuscator.obfuscate(text)) : undefined;
 	const { bundle, bundleHash, evidenceHash, attachments } = await collectEvidenceBundle({
 		sessionId,
 		cwd,
 		entries,
-		images: requestImageStore(session, stage),
+		images: requestImageStore(session, (content, type) => stage.reserve(content, type)),
 		knownImages: await priorAuditImages(session, entries),
+		recordedSeeds: recordedRestartSeeds(session, entries),
 		userFocus: options.focus,
-		...(redact ? { redact } : {}),
+		...(redact && obfuscator ? { redact, redactGit: checkedRedactor(obfuscator.createGitRedactor()) } : {}),
 		signal: options.signal,
 	});
 	if (bundle.userRequests.entries.length === 0) {
@@ -519,6 +574,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	const planModeState = session.getPlanModeState();
 	assertAuditNotCancelled(options.signal);
 	assertFreshAuditSessionIdentity(session, identity);
+	session[assertFreshAuditAdmission]();
 	if (attachments.length > 0 && session.settings.get("images.blockImages")) {
 		throw new Error("Fresh audit cannot read the request images while images.blockImages is enabled.");
 	}
@@ -598,10 +654,10 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	// The critic's own session unmasks what its tools read, so its output is masked again before it is
 	// stored, string by string: in the raw JSON an escaped or multiline secret no longer matches.
 	const parsed = parseFreshAuditVerdict(result.output);
-	const verdict = redact ? redactStrings(parsed, redact, false) : parsed;
-	const criticOutput = redact
-		? JSON.stringify(redactStrings(JSON.parse(result.output) as unknown, redact, false))
-		: result.output;
+	const criticOutput = redact ? JSON.stringify(redactStrings(parsed, redact, false)) : result.output;
+	// Masking can rename fields, erase the question or even substitute a valid token.
+	const verdict = redact ? parseFreshAuditVerdict(criticOutput) : parsed;
+	if (verdict.verdict !== parsed.verdict) throw new Error("Secret masking changed the fresh audit verdict.");
 
 	const record: FreshAuditRecord = {
 		schema: FRESH_AUDIT_RECORD_SCHEMA,
@@ -631,7 +687,31 @@ function serializeFreshAuditRecord(record: FreshAuditRecord): string {
 	return `${JSON.stringify(record, null, 2)}\n`;
 }
 
-async function publishFreshAuditRecord(record: FreshAuditRecord, stage: FreshAuditArtifactStage): Promise<string> {
+/** Copy a verified record without changing its source evidence or its hashes. */
+export async function persistFreshAuditRecord(
+	session: AgentSession,
+	record: FreshAuditRecord,
+	options: {
+		identity: FreshAuditSessionIdentity;
+		copiedFrom: NonNullable<FreshAuditEntryData["copiedFrom"]>;
+		assertCurrent: () => void;
+		assertBeforePublish: (artifact: string) => void;
+	},
+): Promise<string> {
+	return publishFreshAuditRecord(
+		record,
+		new FreshAuditArtifactStage(session, options.identity, undefined, options.assertCurrent),
+		options.copiedFrom,
+		options.assertBeforePublish,
+	);
+}
+
+async function publishFreshAuditRecord(
+	record: FreshAuditRecord,
+	stage: FreshAuditArtifactStage,
+	copiedFrom?: FreshAuditEntryData["copiedFrom"],
+	assertBeforePublish?: (artifact: string) => void,
+): Promise<string> {
 	const id = await stage.reserve(serializeFreshAuditRecord(record), FRESH_AUDIT_ARTIFACT_TYPE);
 	const artifact = `artifact://${id}`;
 	const entry: FreshAuditEntryData = {
@@ -641,9 +721,42 @@ async function publishFreshAuditRecord(record: FreshAuditRecord, stage: FreshAud
 		createdAt: record.createdAt,
 		sectionHashes: record.bundle.sectionHashes,
 		traceTotal: record.bundle.trace.total,
+		...(copiedFrom ? { copiedFrom } : {}),
 	};
+	assertBeforePublish?.(artifact);
 	await stage.commit(entry);
 	return artifact;
+}
+
+/** Early v1 records have neither the workspace section nor its digest. */
+function workspaceMatchesDigest(bundle: FreshAuditEvidenceBundle): boolean {
+	const { workspace, sectionHashes } = bundle;
+	if (!sectionHashes) return false;
+	if (workspace === undefined) return sectionHashes.workspace === undefined;
+	if (!workspace || typeof sectionHashes.workspace !== "string") return false;
+	if (workspace.kind === "git") {
+		for (const count of [
+			workspace.statusTruncatedChars,
+			workspace.diffTruncatedChars,
+			workspace.excludedSubmodulesOmitted,
+		]) {
+			if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) return false;
+		}
+		if (
+			typeof workspace.root !== "string" ||
+			(workspace.head !== null && typeof workspace.head !== "string") ||
+			typeof workspace.status !== "string" ||
+			typeof workspace.diff !== "string" ||
+			(workspace.excludedSubmodules !== undefined && !isStringArray(workspace.excludedSubmodules))
+		)
+			return false;
+	} else if (
+		workspace.kind !== "not_git" &&
+		!(workspace.kind === "git_error" && typeof workspace.message === "string")
+	) {
+		return false;
+	}
+	return hashWorkspaceState(workspace) === sectionHashes.workspace;
 }
 
 /**
@@ -666,9 +779,13 @@ export async function loadFreshAuditRecord(session: AgentSession, artifact: stri
 	}
 	if (
 		hashEvidenceBundle(record.bundle) !== record.bundleHash ||
+		!workspaceMatchesDigest(record.bundle) ||
 		evidenceHashFromSections(record.bundle.sectionHashes) !== record.evidenceHash
 	) {
 		throw new Error(`${artifact} failed its evidence hash check.`);
+	}
+	if (record.verdict?.verdict === "INSUFFICIENT_EVIDENCE") {
+		parseFreshAuditVerdict(JSON.stringify(record.verdict));
 	}
 	return record;
 }
@@ -687,9 +804,25 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 			? `Model: ${model}${record.model.substitution ? ` (substituted for ${record.model.substitution.requested})` : ""}`
 			: `Model chain: ${record.model.requested.join(" > ")}`,
 	];
+	const workspace = record.bundle.workspace;
+	if (workspace?.kind === "git_error") lines.push(`No git evidence: ${workspace.message}`);
+	if (workspace?.kind === "git" && workspace.excludedSubmodules?.length) {
+		const count = workspace.excludedSubmodules.length + (workspace.excludedSubmodulesOmitted ?? 0);
+		lines.push(
+			`Incomplete git evidence: uncommitted changes inside ${count} submodule working ${count === 1 ? "tree" : "trees"} are not included. See the audit artifact for paths.`,
+		);
+	}
+	const unverified = record.bundle.userRequests.unverifiedSeeds;
+	if (unverified) {
+		lines.push(
+			`Incomplete: ${unverified} restart seed message(s) lacked verifiable provenance or appeared out of order, so their requests are missing from this audit.`,
+		);
+	}
 	const omitted = record.bundle.userRequests.omitted;
 	if (omitted > 0) {
-		lines.push(`Omitted: ${omitted} middle user request(s) were left out for size.`);
+		lines.push(
+			`Omitted: ${omitted} middle user request(s) were left out for size, here or in an earlier audit this session restarted from.`,
+		);
 	}
 	if (record.bundle.priorAudit) {
 		const prior = record.bundle.priorAudit;
@@ -711,11 +844,30 @@ export function renderFreshAuditMarkdown(result: FreshAuditResult): string {
 		"**Goal mismatches**",
 		list(verdict.goal_mismatches),
 		"",
-		"**Alternative strategy**",
-		verdict.alternative_strategy || "None",
-		"",
-		"**Evidence**",
-		list(verdict.evidence_refs),
 	);
+	if (verdict.verdict === "INSUFFICIENT_EVIDENCE") {
+		lines.push(
+			"**Missing fact**",
+			verdict.missing_fact!,
+			"",
+			"**Clarifying question**",
+			verdict.clarifying_question!,
+			"",
+			"Ask the user before changing strategy or restarting from this audit. Do not infer the answer.",
+		);
+	} else {
+		lines.push("**Alternative strategy**", verdict.alternative_strategy || "None");
+		if (verdict.reversible_comparison && verdict.stop_condition) {
+			lines.push(
+				"",
+				"**Reversible comparison**",
+				verdict.reversible_comparison,
+				"",
+				"**Stop condition**",
+				verdict.stop_condition,
+			);
+		}
+	}
+	lines.push("", "**Evidence**", list(verdict.evidence_refs));
 	return lines.join("\n");
 }

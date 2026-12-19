@@ -77,6 +77,7 @@ import {
 	getBrokerIdentityKey,
 	MAX_SPAWN_IDEMPOTENCY_KEY_LENGTH,
 } from "./identity";
+import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import {
 	canonicalDeleteLocatorPath,
 	executeLifecycle,
@@ -182,6 +183,8 @@ import { BrokerTransport } from "./transport";
 export interface BrokerSettings {
 	agentDir: string;
 	packageGeneration?: string;
+	/** Whether the launcher verified the embedded launch environment's project provenance. */
+	embeddedLaunchEnvVerified?: boolean;
 	/** Published runtime image; tests inject one to model a vanished executable. */
 	runtime?: string;
 	port?: number;
@@ -246,6 +249,7 @@ export interface BrokerSettings {
 type ResolvedBrokerSettings = {
 	agentDir: string;
 	packageGeneration: string;
+	embeddedLaunchEnvVerified: boolean;
 	runtime?: string;
 	port: number;
 	heartbeatTtlMs: number;
@@ -2046,6 +2050,25 @@ const heartbeatStallOverridesForTest = new WeakMap<Broker, PromiseWithResolvers<
 const heartbeatMainThreadBlockMsForTest = new WeakMap<Broker, number>();
 const managedCloseWaitOverridesForTest = new WeakMap<Broker, number>();
 
+/** Called only after startup has acquired retained publication authority. */
+export async function clearStartupRestartIntent(
+	agentDir: string,
+	publication: Pick<RetainedBrokerDiscovery, "clearForeignRestartIntent">,
+	restartRequestId?: string,
+): Promise<void> {
+	try {
+		const intent = await readBrokerRestartIntent(agentDir);
+		if (
+			intent &&
+			(intent.expiresAt <= Date.now() ||
+				(intent.phase === "committed" && restartRequestId !== undefined && intent.requestId === restartRequestId))
+		)
+			await publication.clearForeignRestartIntent(intent.identity);
+	} catch {
+		// Best effort: cleanup failure must not fail an otherwise successful startup.
+	}
+}
+
 export class Broker {
 	readonly settings: ResolvedBrokerSettings;
 	readonly index: SessionIndex;
@@ -2121,6 +2144,7 @@ export class Broker {
 		this.settings = {
 			agentDir: settings.agentDir,
 			packageGeneration: settings.packageGeneration ?? resolveBrokerPackageGeneration(),
+			embeddedLaunchEnvVerified: settings.embeddedLaunchEnvVerified !== false,
 			runtime: settings.runtime,
 			port: settings.port ?? 0,
 			heartbeatTtlMs: settings.heartbeatTtlMs ?? BROKER_HEARTBEAT_TTL_MS,
@@ -2184,6 +2208,7 @@ export class Broker {
 			: { allowed: false };
 	}
 	async #handleSpawn(input: Record<string, unknown>, idempotencyKey: string | undefined): Promise<BrokerResponse> {
+		if (!this.settings.embeddedLaunchEnvVerified) return error("unavailable", UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 		const admission = parseSpawnInput(input, idempotencyKey);
 		if (isBrokerResponse(admission)) return admission;
 		// session.spawn predates target-bound lifecycle identities and its durable
@@ -4912,6 +4937,8 @@ export class Broker {
 				// Owner-routed close (`runtime-close-capability.ts`). A test seam publishes a broker
 				// without it, standing in for one that predates it.
 				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
+				filtersSessionEnv: 1,
+				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,
@@ -4966,23 +4993,11 @@ export class Broker {
 				cadenceMs,
 			);
 			if (this.#startupPostPublicationDelayMs > 0) await Bun.sleep(this.#startupPostPublicationDelayMs);
-			// This process is now the independently verified successor: its own
-			// discovery just published under its own retained authority. Release the
-			// predecessor's reservation only now, keyed to the exact request this
-			// process was launched for -- never on a startup that carries no restart
-			// request, and never before this publish proved this is the real owner.
-			if (this.settings.restartRequestId !== undefined && this.#publication) {
-				try {
-					const intent = await readBrokerRestartIntent(this.settings.agentDir);
-					if (intent && intent.phase === "committed" && intent.requestId === this.settings.restartRequestId)
-						await this.#publication.clearForeignRestartIntent(intent.identity);
-				} catch {
-					// Best-effort reservation release. The admission gate in ensure.ts keys
-					// off requestId equality, which already matches this exact successor,
-					// so a retained committed intent here blocks nothing further; a failed
-					// clear must never fail this broker's own successful startup.
-				}
-			}
+			// Only the proven root owner may reclaim expired leases, including a
+			// committed handoff whose doctor timed out waiting for predecessor exit.
+			// A live commit still requires the exact launch request.
+			if (this.#publication)
+				await clearStartupRestartIntent(this.settings.agentDir, this.#publication, this.settings.restartRequestId);
 			return this.discovery;
 		} catch (error) {
 			disarmPublicationLivenessWatchdog(this);
@@ -5119,7 +5134,8 @@ export class Broker {
 			options.generation !== identity.generation ||
 			options.pid !== identity.pid ||
 			options.incarnation !== identity.incarnation ||
-			Date.now() >= current.expiresAt ||
+			!Number.isSafeInteger(options.deadlineAt) ||
+			Date.now() >= Math.min(current.expiresAt, options.deadlineAt) ||
 			this.#restartBusy()
 		)
 			return { ok: false, error: { code: "restart_commit_refused", message: "restart commit proof is invalid" } };
@@ -5881,8 +5897,16 @@ export class Broker {
 		if (!entry) return error("not_found", "lifecycle operation was not found");
 		if (entry.fingerprint !== acceptedFingerprint)
 			return error("idempotency_conflict", "lifecycle request fingerprint differs");
-		if (entry.state === "terminal_uncertain")
+		if (entry.state === "terminal_uncertain") {
+			if (
+				requestedOperation === "session.release_idle" &&
+				isBrokerResponse(entry.response) &&
+				!entry.response.ok &&
+				entry.response.error.code === "terminal_uncertain"
+			)
+				return entry.response;
 			return error("terminal_uncertain", "lifecycle outcome is still uncertain");
+		}
 		if (entry.state !== "terminal_ok" && entry.state !== "terminal_error")
 			return error("lifecycle_pending", "lifecycle outcome is still pending");
 		return isBrokerResponse(entry.response)

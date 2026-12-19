@@ -1954,6 +1954,7 @@ describe.skipIf(process.platform !== "darwin")("authority-absent managed replace
 			expect(replaceError.retainedSuccessorPath).toBe(destination);
 			expect(replaceError.retainedPlaceholderPath).toBe(predecessor);
 			expect(replaceError.retainedUnknownPath).toBe(unknown);
+			expect(replaceError.stage).toBe("replacement");
 			expect(replaceError.cleanupReceiptPath).toBeDefined();
 			expect(fs.readFileSync(replaceError.detachedPath!, "utf8")).toBe("predecessor\n");
 			expect(fs.readFileSync(replaceError.retainedSuccessorPath!, "utf8")).toBe("successor\n");
@@ -2003,6 +2004,7 @@ describe.skipIf(process.platform !== "darwin")("authority-absent managed replace
 
 			expect(error).toBeInstanceOf(ManagedReplaceError);
 			const replaceError = error as ManagedReplaceError;
+			expect(replaceError.stage).toBe("receipt_cleanup");
 			expect(replaceError.code).toBe("cleanup_pending");
 			expect(replaceError.detachedPath).toBe(detached);
 			expect(replaceError.retainedPlaceholderPath).toBe(replaceError.cleanupReceiptPath);
@@ -2011,6 +2013,74 @@ describe.skipIf(process.platform !== "darwin")("authority-absent managed replace
 			expect(fs.existsSync(replaceError.detachedPath!)).toBe(true);
 			expect(fs.existsSync(replaceError.retainedPlaceholderPath!)).toBe(true);
 			expect(fs.readFileSync(replaceError.retainedUnknownPath!, "utf8")).toBe("unknown\n");
+		} finally {
+			exactUnlink?.mockRestore();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+	it("marks a destination-open sharing refusal as a pre-mutation replacement failure", () => {
+		const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-managed-darwin-replace-open-")));
+		let exactReplace: Mock<typeof native.exactReplacePath> | undefined;
+		try {
+			const sessionDir = path.join(root, "session");
+			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), sessionDir);
+			store.publishNoReplaceSync("session.jsonl", Buffer.from("predecessor\n"));
+			const destination = path.join(sessionDir, "session.jsonl");
+			exactReplace = vi.spyOn(native, "exactReplacePath").mockReturnValue({ ok: false, code: "sharing_violation" });
+
+			let error: unknown;
+			try {
+				store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+			} catch (caught) {
+				error = caught;
+			}
+
+			expect(error).toBeInstanceOf(ManagedReplaceError);
+			const replaceError = error as ManagedReplaceError;
+			expect(replaceError.stage).toBe("replacement");
+			expect(replaceError.code).toBe("sharing_violation");
+			expect(replaceError.detachedPath).toBeUndefined();
+			expect(replaceError.retainedSuccessorPath).toBeUndefined();
+			expect(replaceError.retainedPlaceholderPath).toBeUndefined();
+			expect(replaceError.retainedUnknownPath).toBeUndefined();
+			expect(fs.readFileSync(destination, "utf8")).toBe("predecessor\n");
+		} finally {
+			exactReplace?.mockRestore();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+	it("marks a post-publication receipt cleanup sharing refusal with its stage", () => {
+		const root = fs.realpathSync.native(
+			fs.mkdtempSync(path.join(os.tmpdir(), "gjc-managed-darwin-receipt-cleanup-sharing-")),
+		);
+		let exactUnlink: Mock<typeof native.exactUnlink> | undefined;
+		try {
+			const sessionDir = path.join(root, "session");
+			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), sessionDir);
+			store.publishNoReplaceSync("session.jsonl", Buffer.from("predecessor\n"));
+			const destination = path.join(sessionDir, "session.jsonl");
+			exactUnlink = vi.spyOn(native, "exactUnlink").mockImplementation(pathname => {
+				if (!pathname.includes(".gjc-replace-cleanup-")) throw new Error(`Unexpected exact unlink: ${pathname}`);
+				return { ok: false, code: "sharing_violation" };
+			});
+
+			let error: unknown;
+			try {
+				store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+			} catch (caught) {
+				error = caught;
+			}
+
+			expect(error).toBeInstanceOf(ManagedReplaceError);
+			const replaceError = error as ManagedReplaceError;
+			expect(replaceError.stage).toBe("receipt_cleanup");
+			expect(replaceError.code).toBe("sharing_violation");
+			expect(replaceError.detachedPath).toBeUndefined();
+			expect(replaceError.retainedSuccessorPath).toBeUndefined();
+			expect(replaceError.retainedPlaceholderPath).toBeUndefined();
+			expect(replaceError.retainedUnknownPath).toBeUndefined();
+			expect(fs.readFileSync(destination, "utf8")).toBe("successor\n");
+			expect(fs.readdirSync(sessionDir).some(name => name.startsWith(".gjc-replace-cleanup-"))).toBe(true);
 		} finally {
 			exactUnlink?.mockRestore();
 			fs.rmSync(root, { recursive: true, force: true });

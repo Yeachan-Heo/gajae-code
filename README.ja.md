@@ -22,6 +22,12 @@
 </p>
 
 <p align="center">
+ <a href="https://www.star-history.com/yeachan-heo/gajae-code">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=rank" /></picture> <picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending&theme=dark" /><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=Yeachan-Heo/gajae-code&type=trending" /></picture>
+ </a>
+</p>
+
+<p align="center">
   <a href="https://github.com/devswha/gajae-code-app"><kbd><strong>🖥️ Gajae-Code App（非推奨）</strong></kbd></a>
   <br/>
   <sub>非推奨: このコミュニティ製サードパーティーアプリはメンテナンスされていません（最終リリース v2.0.0-beta.20、2026-09-25）。アプリ内アップデーターと同梱 SDK が古いため、新規インストールはしないでください。</sub>

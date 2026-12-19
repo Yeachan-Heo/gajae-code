@@ -20,8 +20,7 @@ import { SearchProvider } from "./base";
 import { addSource, extractTextSources } from "./text-citations";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
-const CODEX_BASE_URL = "https://chatgpt.com/backend-api";
-const CODEX_RESPONSES_PATH = "/codex/responses";
+const CODEX_SEARCH_URL = "https://chatgpt.com/backend-api/codex/responses";
 // Reviewed search candidates, additionally filtered by current account discovery.
 // Upstream Codex web-search metadata informs this policy, not bundle presence.
 const DEFAULT_MODEL_PREFERENCES = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"];
@@ -141,7 +140,7 @@ async function findCodexAuth(
 	sessionId: string | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<{ accessToken: string; accountId: string } | null> {
-	const access = await authStorage.getOAuthAccess("openai-codex", sessionId, { signal });
+	const access = await authStorage.getOAuthAccess("openai-codex", sessionId, { signal, baseUrl: CODEX_SEARCH_URL });
 	if (!access) return null;
 	const accountId = access.accountId ?? getAccountIdFromJwt(access.accessToken);
 	if (!accountId) return null;
@@ -185,7 +184,6 @@ async function callCodexSearch(
 	requestId: string;
 	usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
 }> {
-	const url = `${CODEX_BASE_URL}${CODEX_RESPONSES_PATH}`;
 	const headers = buildCodexHeaders(auth.accessToken, auth.accountId);
 
 	const requestedModel = options.modelId;
@@ -211,7 +209,7 @@ async function callCodexSearch(
 		instructions: options.systemPrompt ?? DEFAULT_INSTRUCTIONS,
 	};
 
-	const response = await fetch(url, {
+	const response = await fetch(CODEX_SEARCH_URL, {
 		method: "POST",
 		headers,
 		body: JSON.stringify(body),

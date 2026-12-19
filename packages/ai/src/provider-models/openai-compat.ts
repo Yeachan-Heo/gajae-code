@@ -2123,9 +2123,18 @@ export function isRapidMlxCatalogRecord(entry: Record<string, unknown>): boolean
 	return RAPID_MLX_NATIVE_MODEL_FIELDS.some(field => Object.hasOwn(entry, field));
 }
 
+const VLLM_BASE_URL = "http://127.0.0.1:8000/v1";
+const SGLANG_BASE_URL = "http://127.0.0.1:30000/v1";
+
+export function localInferenceDefaultBaseUrl(provider: string): string | undefined {
+	if (provider === "vllm") return VLLM_BASE_URL;
+	if (provider === "sglang") return SGLANG_BASE_URL;
+	return undefined;
+}
+
 export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
-	const baseUrl = config?.baseUrl ?? "http://127.0.0.1:8000/v1";
+	const baseUrl = config?.baseUrl ?? VLLM_BASE_URL;
 	// The same classifier as the direct transport, so *.localhost and `localhost.` count too.
 	const isLoopback = isDirectLoopbackEndpointUrl(baseUrl);
 	const references = createBundledReferenceMap<"openai-completions">("vllm" as Parameters<typeof getBundledModels>[0]);
@@ -2179,7 +2188,7 @@ export function sglangModelManagerOptions(
 	config?: SglangModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
-	const baseUrl = config?.baseUrl ?? "http://127.0.0.1:30000/v1";
+	const baseUrl = config?.baseUrl ?? SGLANG_BASE_URL;
 	// The same classifier as the direct transport, so *.localhost and `localhost.` count too.
 	const isLoopback = isDirectLoopbackEndpointUrl(baseUrl);
 	const references = createBundledReferenceMap<"openai-completions">(

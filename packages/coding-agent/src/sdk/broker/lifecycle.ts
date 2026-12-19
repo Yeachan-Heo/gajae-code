@@ -14,6 +14,7 @@ function nativeLifecycle(): typeof import("@gajae-code/natives") {
 }
 
 import { $credentialEnv, getSessionsDir, logger, resolveEquivalentPath } from "@gajae-code/utils";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import {
 	loadAcceptedModelPresetRegistry,
 	loadAcceptedModelPresetRegistryAsync,
@@ -84,6 +85,7 @@ import {
 	retireTaskArtifactOwner,
 	verifyTaskArtifactOwnerPhysicalRetirement,
 } from "../../session/task-artifact-owner-retirement";
+import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
 import { SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
@@ -107,6 +109,7 @@ import {
 } from "../startup-capability";
 import type { Broker, BrokerCleanupEvidence, BrokerCleanupIdentity, BrokerResponse } from "./broker";
 import { endpointIncarnation, matchesIndexedEndpointFile, readEndpointFile } from "./endpoint-authority";
+import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import { decodeLifecycleUtf8, parseLifecycleJson } from "./lifecycle-codec";
 import type {
 	LifecycleCleanupProof,
@@ -1866,6 +1869,15 @@ function command(broker: Broker, ephemeral = false): LifecycleCommand {
 	return override?.() ?? resolveSdkInternalSpawnCommand("session-host-internal");
 }
 
+/**
+ * What a session host inherits from this broker: not the `.env` files the broker loaded. A
+ * host reads the user's own files again, and the project `.env` of its own directory. Only a
+ * broker run in the foreground has a project `.env`, that of the directory it was started in.
+ */
+function sessionHostInheritedEnv(broker: Broker, cmd: LifecycleCommand): Record<string, string | undefined> {
+	return gjcChildInheritedEnv("kind" in cmd ? cmd.env : process.env, broker.settings.agentDir);
+}
+
 /** The authenticated status capability and launch admission share this authority. */
 export function supportsEphemeralSessions(broker: Broker): boolean {
 	try {
@@ -1936,7 +1948,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
 	};
 	const cmd = command(broker, input.ephemeral === true);
-	const inherited = "kind" in cmd ? cmd.env : process.env;
+	const inherited = sessionHostInheritedEnv(broker, cmd);
 	const inheritedEnv = Object.fromEntries(
 		Object.entries(inherited).filter(
 			(entry): entry is [string, string] => entry[0] !== "GJC_MASTER_CAPABILITY" && typeof entry[1] === "string",
@@ -6451,6 +6463,7 @@ async function launchInput(
 	operation: "session.create" | "session.fork" | "session.resume",
 	input: Input,
 ): Promise<SessionLaunch | BrokerResponse> {
+	if (!broker.settings.embeddedLaunchEnvVerified) return fail("unavailable", UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 	if (input.body !== undefined)
 		return fail("invalid_input", "Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const requestedCwd = lifecycleCwd(input);
@@ -7332,6 +7345,9 @@ async function releaseIdleHost(
 		await broker.ledger.transition(identity, "effect_started", {
 			intendedSessionId: sessionId,
 			effectMarker: randomUUID(),
+			// Restart promotes this marker to terminal_uncertain. Preserve the original
+			// endpoint now, before dispatch can retire it or a resume can replace it.
+			response: uncertain(),
 		});
 		const second = await broker.handleRequest("session.get_endpoint", target);
 		const refreshed = second.ok && closeEndpoint(second.result);
@@ -7830,9 +7846,15 @@ async function executeLifecycleResponse(
 			const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
 				const cmd = command(broker, launch.ephemeral === true);
 				validateLifecycleExecutable(cmd.file);
-				return spawn(cmd.file, cmd.args, {
+				// hiddenConsole suppresses the console windows on Windows: the host owns
+				// a real hidden console (CREATE_NEW_CONSOLE + SW_HIDE) that its shell
+				// children and their console descendants inherit, whereas a detached host
+				// has none and allocates a visible one. The native Windows spawn runs
+				// outside Bun's kill-on-close job, so the host still survives a broker
+				// crash or restart.
+				return spawnDetachedChild(cmd.file, cmd.args, {
 					cwd: launch.cwd,
-					detached: true,
+					hiddenConsole: true,
 					// The detached drainer owns the read side, so the host's stderr remains
 					// usable after this broker exits while the artifact stays bounded.
 					stdio: ["ignore", "ignore", childStderrSink?.drainer.stdin ?? "ignore"],
@@ -7840,7 +7862,7 @@ async function executeLifecycleResponse(
 						// Master capability is process-local to direct Bash children and must
 						// never cross a broker lifecycle launch boundary. Per-session env
 						// (#6735) is layered here, below the broker-issued GJC_* keys.
-						...lifecycleSessionHostBaseEnv("kind" in cmd ? cmd.env : process.env, launch),
+						...lifecycleSessionHostBaseEnv(sessionHostInheritedEnv(broker, cmd), launch),
 						GJC_AGENT_DIR: broker.settings.agentDir,
 						GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 						GJC_SESSION_ID: launch.id,

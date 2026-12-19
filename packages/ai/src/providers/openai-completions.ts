@@ -71,6 +71,7 @@ import {
 	finalizeErrorMessage,
 	type RawHttpRequestDump,
 	rewriteCopilotError,
+	wrapFetchForAuthorizationObservation,
 } from "../utils/http-inspector";
 import {
 	FirstEventTimeoutError,
@@ -433,6 +434,122 @@ function findFirstTag(text: string, tags: readonly string[]): { index: number; t
 	return { index: earliestIndex, tag: earliestTag };
 }
 
+interface MarkdownQuoteState {
+	/** Inside a ``` fence. */
+	fence: boolean;
+	/** Inside a single-backtick code span. */
+	inline: boolean;
+	/**
+	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
+	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
+	 * that starts a block ends it.
+	 *
+	 * This is an approximation by design. A streaming filter cannot know at the newline whether a
+	 * closer follows, so a matched span opened mid-line is treated as unquoted, and an unmatched
+	 * opener that ends its line quotes the rest of its paragraph. Telling them apart would mean
+	 * holding back every open span's text until its closer or a paragraph break (#8532).
+	 */
+	carries: boolean;
+	/** Only whitespace has followed the backticks that opened the span on this line. */
+	openerEndsLine: boolean;
+	/** Length of a backtick run that may continue in the next chunk. */
+	ticks: number;
+	/** Only whitespace precedes the pending backtick run or next character on this line. */
+	lineStart: boolean;
+	/** Digits that open the line while a span carries; `.` or `)` after them starts an ordered-list item. */
+	ordinalDigits: number;
+	/**
+	 * The previous character was an unescaped backslash outside any code, so the next backtick is
+	 * literal (CommonMark 6.1). Inside a span or fence a backslash is itself literal.
+	 */
+	escaped: boolean;
+}
+
+/** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
+const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
+
+const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false, ordinalDigits: 0, escaped: false } as const;
+
+function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
+	if (state.ticks === 0) return state;
+	// A line-leading fence interrupts the paragraph even with an unmatched inline backtick.
+	if (state.ticks >= 3 && (state.lineStart || !state.inline)) {
+		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false };
+	}
+	if (state.fence || state.inline) return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false };
+	return { ...CLOSED_SPAN, fence: false, inline: true, openerEndsLine: true, ticks: 0, lineStart: false };
+}
+
+function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
+	let next = state;
+	for (const char of text) {
+		if (char === "`") {
+			if (next.escaped) {
+				// A literal backtick: plain text that opens and closes nothing.
+				next = { ...next, escaped: false, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
+				continue;
+			}
+			next = { ...next, ticks: next.ticks + 1 };
+			continue;
+		}
+		next = closeBacktickRun(next);
+		const escapes = char === "\\" && !next.escaped && !next.fence && !next.inline;
+		next = { ...next, escaped: escapes };
+		if (char === "\n") {
+			if (next.inline) {
+				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
+				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
+				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
+			}
+			next = { ...next, lineStart: true };
+		} else if (char !== " " && char !== "\t" && char !== "\r") {
+			const opensLine = next.lineStart || next.ordinalDigits > 0;
+			if (next.carries && opensLine && char >= "0" && char <= "9" && next.ordinalDigits < 9) {
+				next = { ...next, lineStart: false, ordinalDigits: next.ordinalDigits + 1 };
+				continue;
+			}
+			const startsBlock =
+				(next.lineStart && MARKDOWN_BLOCK_START_CHARS.has(char)) ||
+				(next.ordinalDigits > 0 && (char === "." || char === ")"));
+			if (next.carries && startsBlock) next = { ...next, ...CLOSED_SPAN };
+			next = { ...next, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
+		} else if (next.ordinalDigits > 0) {
+			next = { ...next, ordinalDigits: 0 };
+		}
+	}
+	return next;
+}
+
+/**
+ * Whether DSML recovery is inside a function-calls wrapper. The recovery parser does not see
+ * Markdown quoting, so inside a wrapper a quote must not exempt a marker from the leak check.
+ */
+interface DsmlWrapperState {
+	open: boolean;
+	/** A trailing `<` that may begin a wrapper tag completed by the next chunk. */
+	tail: string;
+}
+
+const DSML_WRAPPER_TAG = /<(\/?)(?:｜DSML｜|\|DSML\|)\s*(?:tool_)?calls(?:\s[^>]*)?>/g;
+
+function advanceDsmlWrapperState(state: DsmlWrapperState, text: string): DsmlWrapperState {
+	const scan = state.tail + text;
+	let open = state.open;
+	let end = 0;
+	for (const match of scan.matchAll(DSML_WRAPPER_TAG)) {
+		open = match[1] !== "/";
+		end = match.index + match[0].length;
+	}
+	const lastOpen = scan.lastIndexOf("<");
+	const pending = lastOpen >= end ? scan.slice(lastOpen) : "";
+	return { open, tail: pending.length <= 64 && !pending.includes(">") ? pending : "" };
+}
+
+function isMarkdownQuoted(state: MarkdownQuoteState): boolean {
+	const settled = closeBacktickRun(state);
+	return settled.fence || settled.inline;
+}
+
 function getTrailingPartialTag(text: string, tags: readonly string[]): string {
 	let maxLength = 0;
 	for (const tag of tags) {
@@ -561,6 +678,9 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 
 		const output: AssistantMessage = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let dispatchedAuthorization: string | undefined;
+		let expectedCredentialAuthorization: string | undefined;
+		let observedDispatch = false;
 		const abortTracker = createAbortSourceTracker(options?.signal);
 		const { requestAbortController, requestSignal } = abortTracker;
 
@@ -624,6 +744,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				requestHeaders,
 				getCapturedErrorResponse: captureErrorResponse,
 				clearCapturedErrorResponse,
+				expectedAuthorization,
 			} = await createClient(
 				model,
 				context,
@@ -641,7 +762,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				options?.attemptScope,
 				options?.streamIdleTimeoutMs,
 				options?.endpointConfiguration,
+				authorization => {
+					dispatchedAuthorization = authorization;
+					observedDispatch = true;
+				},
 			);
+			expectedCredentialAuthorization = expectedAuthorization;
 			const premiumRequestsTotal = copilotPremiumRequests;
 			getCapturedErrorResponse = captureErrorResponse;
 			let appliedToolStrictMode: AppliedToolStrictMode = "mixed";
@@ -1085,6 +1211,15 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				requestedToolChoiceLevel(options?.toolChoice).requestedLevel !== "none";
 			let malformedVeniceTail = "";
 			let malformedVeniceCall = false;
+			// Markdown quote state of the text already emitted, so a marker inside a
+			// code span or fence is treated as a quoted example rather than a leak.
+			let veniceQuote: MarkdownQuoteState = { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true };
+			let veniceWrapper: DsmlWrapperState = { open: false, tail: "" };
+			const emitVenice = (output: string): string => {
+				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
+				veniceWrapper = advanceDsmlWrapperState(veniceWrapper, output);
+				return output;
+			};
 			const filterMalformedVenice = (delta: string): string => {
 				if (!checkMalformedVenice || !delta) return delta;
 				if (malformedVeniceCall) return "";
@@ -1096,13 +1231,24 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					marker;
 					marker = findFirstTag(remaining, malformedVeniceTags)
 				) {
+					const before = clean + remaining.slice(0, marker.index);
+					if (
+						!advanceDsmlWrapperState(veniceWrapper, before).open &&
+						isMarkdownQuoted(advanceMarkdownQuoteState(veniceQuote, before))
+					) {
+						const next = marker.index + marker.tag.length;
+						clean += remaining.slice(0, next);
+						remaining = remaining.slice(next);
+						continue;
+					}
 					const candidate = remaining.slice(marker.index + marker.tag.length);
 					// A standalone _i example is ambiguous. The observed broken payload
-					// continues with a separate command parameter after the mismatched close.
+					// continues with a separate named parameter (command, path, code,
+					// input, ...) after the mismatched close.
 					const closer = marker.tag.startsWith("<｜") ? "</｜DSML｜ parameter>" : "</|DSML| parameter>";
 					const nextParameter = marker.tag.startsWith("<｜")
-						? '<｜DSML｜ parameter name="command"'
-						: '<|DSML| parameter name="command"';
+						? '<｜DSML｜ parameter name="'
+						: '<|DSML| parameter name="';
 					const closeIndex = candidate.indexOf(closer);
 					const value = closeIndex < 0 ? "" : candidate.slice(0, closeIndex);
 					const suffix = closeIndex < 0 ? "" : candidate.slice(closeIndex + closer.length).trimStart();
@@ -1110,7 +1256,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					if (hasValue && suffix.startsWith(nextParameter)) {
 						malformedVeniceCall = true;
 						malformedVeniceTail = "";
-						return clean + remaining.slice(0, marker.index);
+						return emitVenice(clean + remaining.slice(0, marker.index));
 					}
 					const partialCloser = getTrailingPartialTag(candidate, [closer]);
 					if (
@@ -1120,14 +1266,14 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 						(hasValue && candidate.length <= 8192 && nextParameter.startsWith(suffix))
 					) {
 						malformedVeniceTail = remaining.slice(marker.index);
-						return clean + remaining.slice(0, marker.index);
+						return emitVenice(clean + remaining.slice(0, marker.index));
 					}
 					const next = marker.index + marker.tag.length;
 					clean += remaining.slice(0, next);
 					remaining = remaining.slice(next);
 				}
 				malformedVeniceTail = getTrailingPartialTag(remaining, malformedVeniceTags);
-				return clean + remaining.slice(0, remaining.length - malformedVeniceTail.length);
+				return emitVenice(clean + remaining.slice(0, remaining.length - malformedVeniceTail.length));
 			};
 
 			const kimiHealer = modelMayLeakKimiToolCalls(model.provider, model.id) ? new ToolCallHealer() : undefined;
@@ -1661,13 +1807,25 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			output.transportFailure = localAbortReason
 				? transportFailureFacts(localAbortReason)
 				: transportFailureFacts(normalizedError, capturedErrorResponse);
+			const authCredentialDisplaced =
+				observedDispatch &&
+				output.transportFailure !== undefined &&
+				dispatchedAuthorization !== expectedCredentialAuthorization;
+			if (authCredentialDisplaced && output.transportFailure) {
+				output.transportFailure.authCredentialDisplaced = true;
+			}
 			output.errorMessage =
 				localAbortReason?.message ??
 				(await finalizeErrorMessage(normalizedError, rawRequestDump, capturedErrorResponse));
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = (normalizedError as { error?: { metadata?: { raw?: string } } })?.error?.metadata?.raw;
 			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
-			output.errorMessage = rewriteCopilotError(output.errorMessage, normalizedError, model.provider);
+			output.errorMessage = rewriteCopilotError(
+				output.errorMessage,
+				normalizedError,
+				model.provider,
+				authCredentialDisplaced,
+			);
 			if (hasContentFilterSafetyCode(capturedErrorResponse)) {
 				// The structured content_filter code was parsed from the captured
 				// HTTP response body; mint adapter provenance for the terminal
@@ -1723,6 +1881,7 @@ async function createClient(
 	attemptScope?: import("../types.js").AttemptScopeRef,
 	effectiveIdleTimeoutOverride?: number,
 	endpointConfiguration?: EndpointConfiguration,
+	onAuthorization?: (authorization: string | undefined) => void,
 ): Promise<{
 	client: OpenAI;
 	copilotPremiumRequests: number | undefined;
@@ -1730,6 +1889,7 @@ async function createClient(
 	requestBaseUrl: string | undefined;
 	requestQuery: OpenAICompletionsQuery | undefined;
 	requestHeaders: Record<string, string>;
+	expectedAuthorization: string;
 	getCapturedErrorResponse: () => CapturedHttpErrorResponse | undefined;
 	clearCapturedErrorResponse: () => void;
 }> {
@@ -1826,7 +1986,11 @@ async function createClient(
 	// has an opaque identity owned by the agent's conversation lifecycle.
 	headers = applyOpenCodeGoSessionHeader(headers, openCodeGoSessionId);
 	let capturedErrorResponse: CapturedHttpErrorResponse | undefined;
-	const baseFetch = resolveProviderFetch(model.provider, fetchOverride);
+	const expectedAuthorization = `Bearer ${apiKey}`;
+	const resolvedBaseFetch = resolveProviderFetch(model.provider, fetchOverride);
+	const baseFetch = onAuthorization
+		? wrapFetchForAuthorizationObservation(resolvedBaseFetch, onAuthorization)
+		: resolvedBaseFetch;
 	const wrappedFetch = Object.assign(
 		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			const response = await baseFetch(
@@ -1895,6 +2059,7 @@ async function createClient(
 		requestBaseUrl: clientBaseUrl,
 		requestQuery,
 		requestHeaders: headers,
+		expectedAuthorization,
 		getCapturedErrorResponse: () => capturedErrorResponse,
 		clearCapturedErrorResponse: () => {
 			capturedErrorResponse = undefined;

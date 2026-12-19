@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { getSegmenter } from "@gajae-code/tui";
 import { sanitizeText } from "@gajae-code/utils";
+import { isTranscriptOnlyIrcMessage } from "../../session/messages";
 import { associateSessionMessageObservationId, getSessionMessageObservationId } from "../../session/session-manager";
 
 const graphemeSegmenter = getSegmenter();
@@ -75,10 +76,20 @@ export function isIrcCustomType(customType: string | undefined): customType is `
 	return customType === "irc:incoming" || customType === "irc:autoreply" || customType === "irc:relay";
 }
 
-function stringDetail(details: unknown, key: string): string {
-	if (!details || typeof details !== "object") return "";
+function stringDetail(details: unknown, key: string): string | undefined {
+	if (!details || typeof details !== "object") return undefined;
 	const value = (details as Record<string, unknown>)[key];
-	return typeof value === "string" ? value : "";
+	return typeof value === "string" ? value : undefined;
+}
+
+/** Older transcript rows may have a body only in the custom message content. */
+function legacyTranscriptText(message: IrcCustomMessage): string {
+	if (!isTranscriptOnlyIrcMessage(message)) return "";
+	if (typeof message.content === "string") return message.content;
+	return message.content
+		.filter(block => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
 }
 
 function legacyObservationId(fields: readonly string[]): string {
@@ -105,12 +116,8 @@ export function parseIrcMessage(message: IrcCustomMessage): ParsedIrcMessage | u
 	const timestamp = sourceTimestamp ?? Date.now();
 	const rawFrom = kind === "autoreply" ? "you" : stringDetail(message.details, "from") || "?";
 	const rawTo = kind === "incoming" ? "you" : stringDetail(message.details, "to") || "?";
-	const rawText =
-		kind === "incoming"
-			? stringDetail(message.details, "message")
-			: kind === "autoreply"
-				? stringDetail(message.details, "reply")
-				: stringDetail(message.details, "body");
+	const bodyKey = kind === "incoming" ? "message" : kind === "autoreply" ? "reply" : "body";
+	const rawText = stringDetail(message.details, bodyKey) ?? legacyTranscriptText(message);
 	const from = normalizeIrcIdentity(rawFrom);
 	const to = normalizeIrcIdentity(rawTo);
 	const text = sanitizeText(rawText);

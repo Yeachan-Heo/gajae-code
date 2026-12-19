@@ -136,7 +136,7 @@ const OVERSIZED_DIRECTED_FRAME_KIND: &str = "oversized";
 /// Commands serialized through the owning connection task.
 #[derive(Debug)]
 enum DirectCommand {
-	Deliver(Box<ServerMessage>, Option<oneshot::Sender<bool>>),
+	Deliver(Arc<ServerMessage>, Option<oneshot::Sender<bool>>),
 	DirectedFrame {
 		json:                  String,
 		connection_generation: String,
@@ -878,7 +878,7 @@ struct ServerState {
 	token:                String,
 	idle_release_v1:      bool,
 	registry:             Mutex<ActionRegistry>,
-	tx:                   broadcast::Sender<ServerMessage>,
+	tx:                   broadcast::Sender<Arc<ServerMessage>>,
 	resolver_available:   AtomicBool,
 	/// Present in forward mode: accepted replies are sent here for the host.
 	reply_tx:             Option<mpsc::UnboundedSender<crate::actions::ClaimedReply>>,
@@ -1105,7 +1105,7 @@ impl ServerHandle {
 			let _ = self
 				.state
 				.tx
-				.send(ServerMessage::ActionResolved(resolved.clone()));
+				.send(Arc::new(ServerMessage::ActionResolved(resolved.clone())));
 		}
 		outcome
 	}
@@ -1119,7 +1119,10 @@ impl ServerHandle {
 	/// Broadcast an ephemeral idle ping (not buffered, not repliable).
 	pub fn note_idle(&self, needed: ActionNeeded) {
 		let msg = self.state.registry.lock().note_idle(needed);
-		let _ = self.state.tx.send(ServerMessage::ActionNeeded(msg));
+		let _ = self
+			.state
+			.tx
+			.send(Arc::new(ServerMessage::ActionNeeded(msg)));
 	}
 
 	/// Broadcast an ephemeral threaded-session frame. `ActionNeeded` frames are
@@ -1135,7 +1138,7 @@ impl ServerHandle {
 		if matches!(msg, ServerMessage::ActionNeeded(_)) {
 			return Err(PushFrameError::ActionNeededProhibited);
 		}
-		let _ = self.state.tx.send(msg);
+		let _ = self.state.tx.send(Arc::new(msg));
 		Ok(())
 	}
 
@@ -1154,7 +1157,7 @@ impl ServerHandle {
 			return Err(PushFrameError::ActionNeededProhibited);
 		}
 		if excluded_connection_ids.is_empty() {
-			return Ok(self.state.tx.send(msg).is_ok());
+			return Ok(self.state.tx.send(Arc::new(msg)).is_ok());
 		}
 		let excluded = excluded_connection_ids
 			.iter()
@@ -1205,11 +1208,12 @@ impl ServerHandle {
 		if senders.is_empty() {
 			return Ok(false);
 		}
+		let msg = Arc::new(msg);
 		let mut receipts = Vec::with_capacity(senders.len());
 		for sender in senders {
 			let (delivered_tx, delivered_rx) = oneshot::channel();
 			if sender
-				.send(DirectCommand::Deliver(Box::new(msg.clone()), Some(delivered_tx)))
+				.send(DirectCommand::Deliver(Arc::clone(&msg), Some(delivered_tx)))
 				.is_err()
 			{
 				return Ok(false);
@@ -1237,7 +1241,10 @@ impl ServerHandle {
 	/// instead of treating WS-open as readiness.
 	pub fn push_session_ready(&self, ready: SessionReady) {
 		*self.state.session_ready.lock() = Some(ready.clone());
-		let _ = self.state.tx.send(ServerMessage::SessionReady(ready));
+		let _ = self
+			.state
+			.tx
+			.send(Arc::new(ServerMessage::SessionReady(ready)));
 	}
 
 	/// Resolve a pending action locally (e.g. the CLI/TUI answered it).
@@ -1247,7 +1254,10 @@ impl ServerHandle {
 	pub fn resolve_local(&self, id: &str, answer: Option<ReplyAnswer>) {
 		let resolved = self.state.registry.lock().resolve_local(id, answer);
 		if let Some(resolved) = resolved {
-			let _ = self.state.tx.send(ServerMessage::ActionResolved(resolved));
+			let _ = self
+				.state
+				.tx
+				.send(Arc::new(ServerMessage::ActionResolved(resolved)));
 		}
 	}
 
@@ -1606,7 +1616,10 @@ impl ServerHandle {
 			.lock()
 			.resolve_client(id, answer, idempotency_key);
 		if let Some(resolved) = resolved {
-			let _ = self.state.tx.send(ServerMessage::ActionResolved(resolved));
+			let _ = self
+				.state
+				.tx
+				.send(Arc::new(ServerMessage::ActionResolved(resolved)));
 			true
 		} else {
 			false
@@ -1627,7 +1640,10 @@ impl ServerHandle {
 			.lock()
 			.resolve_claim(receipt_id, answer, idempotency_key);
 		if let Some(resolved) = resolved {
-			let _ = self.state.tx.send(ServerMessage::ActionResolved(resolved));
+			let _ = self
+				.state
+				.tx
+				.send(Arc::new(ServerMessage::ActionResolved(resolved)));
 			true
 		} else {
 			false
@@ -1638,7 +1654,10 @@ impl ServerHandle {
 	pub fn close_claim_invalid(&self, receipt_id: &str) -> bool {
 		let resolved = self.state.registry.lock().close_claim_invalid(receipt_id);
 		if let Some(resolved) = resolved {
-			let _ = self.state.tx.send(ServerMessage::ActionResolved(resolved));
+			let _ = self
+				.state
+				.tx
+				.send(Arc::new(ServerMessage::ActionResolved(resolved)));
 			true
 		} else {
 			false
@@ -1649,7 +1668,10 @@ impl ServerHandle {
 	pub fn cancel_claim(&self, receipt_id: &str) -> bool {
 		let resolved = self.state.registry.lock().cancel_claim(receipt_id);
 		if let Some(resolved) = resolved {
-			let _ = self.state.tx.send(ServerMessage::ActionResolved(resolved));
+			let _ = self
+				.state
+				.tx
+				.send(Arc::new(ServerMessage::ActionResolved(resolved)));
 			true
 		} else {
 			false
@@ -1665,7 +1687,7 @@ impl ServerHandle {
 		let _ = self
 			.state
 			.tx
-			.send(ServerMessage::ReplyRejected(ReplyRejected { id: id.to_owned(), reason }));
+			.send(Arc::new(ServerMessage::ReplyRejected(ReplyRejected { id: id.to_owned(), reason })));
 		true
 	}
 
@@ -1828,7 +1850,7 @@ impl ServerHandle {
 		let queued = direct_tx.is_some_and(|direct_tx| {
 			direct_tx
 				.send(DirectCommand::Deliver(
-					Box::new(ServerMessage::AskSelectedAckRequest(request)),
+					Arc::new(ServerMessage::AskSelectedAckRequest(request)),
 					Some(dispatch_tx),
 				))
 				.is_ok()
@@ -1910,7 +1932,7 @@ impl ServerHandle {
 				.map(|connection| connection.tx.clone());
 			if let Some(direct_tx) = direct_tx {
 				let _ = direct_tx.send(DirectCommand::Deliver(
-					Box::new(ServerMessage::AskSelectedAckCancel(AskSelectedAckCancel {
+					Arc::new(ServerMessage::AskSelectedAckCancel(AskSelectedAckCancel {
 						request_id: request_id.to_owned(),
 						commit_key,
 						reason: cancel_reason,
@@ -1942,7 +1964,7 @@ impl ServerHandle {
 				.map(|connection| connection.tx.clone());
 			if let Some(direct_tx) = direct_tx {
 				let _ = direct_tx.send(DirectCommand::Deliver(
-					Box::new(ServerMessage::AskSelectedAckCancel(cancel)),
+					Arc::new(ServerMessage::AskSelectedAckCancel(cancel)),
 					None,
 				));
 			}
@@ -2497,7 +2519,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 				match broadcasted {
 					Ok(msg) => {
 						let allowed = !matches!(
-							&msg,
+							msg.as_ref(),
 							ServerMessage::ActionNeeded(needed)
 								if needed.kind != ActionKind::Idle || !needed.controls.is_empty()
 						)
@@ -2785,7 +2807,9 @@ where
 				if reply_tx.send(claim).is_err() {
 					let resolved = state.registry.lock().cancel_claim(&receipt_id);
 					if let Some(resolved) = resolved {
-						let _ = state.tx.send(ServerMessage::ActionResolved(resolved));
+						let _ = state
+							.tx
+							.send(Arc::new(ServerMessage::ActionResolved(resolved)));
 					}
 				}
 				true
@@ -2809,7 +2833,9 @@ where
 	match outcome {
 		ReplyOutcome::Resolved(resolved) => {
 			// Broadcast so every client (including this one) marks it non-repliable.
-			let _ = state.tx.send(ServerMessage::ActionResolved(resolved));
+			let _ = state
+				.tx
+				.send(Arc::new(ServerMessage::ActionResolved(resolved)));
 			true
 		},
 		ReplyOutcome::DuplicateAccepted => true,
@@ -3050,6 +3076,58 @@ mod tests {
 	// Tokio's mock clock is process-global. Acquire the lock before constructing
 	// a paused runtime so concurrent libtest workers cannot share its clock.
 	static PAUSED_TIME_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+	#[tokio::test]
+	async fn broadcast_shares_large_message_across_subscribers() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut a = handle.state.tx.subscribe();
+		let mut b = handle.state.tx.subscribe();
+		let message = ServerMessage::Pong(Pong { nonce: "x".repeat(128 * 1024) });
+		let expected = serde_json::to_string(&message).unwrap();
+		handle.push_frame(message).unwrap();
+		let first = a.try_recv().unwrap();
+		let second = b.try_recv().unwrap();
+		assert!(Arc::ptr_eq(&first, &second));
+		assert_eq!(serde_json::to_string(second.as_ref()).unwrap(), expected);
+		handle.stop_and_wait().await;
+	}
+
+	#[tokio::test]
+	async fn queued_delivery_shares_payload_but_keeps_independent_receipts() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let [mut a, mut b] = ["a", "b"].map(|id| {
+			let (tx, rx) = mpsc::unbounded_channel();
+			handle
+				.state
+				.connections
+				.lock()
+				.insert(id.into(), Connection {
+					generation: id.into(),
+					capabilities: Vec::new(),
+					negotiation: Negotiation::Negotiated,
+					delivered: None,
+					queued_directed_frames: Arc::new(AtomicUsize::new(0)),
+					tx,
+				});
+			rx
+		});
+		let message = ServerMessage::Pong(Pong { nonce: "x".repeat(128 * 1024) });
+		let delivery = handle.push_frame_and_wait(message, Duration::from_secs(2));
+		let writers = async {
+			let DirectCommand::Deliver(first, Some(ack_a)) = a.try_recv().unwrap() else {
+				panic!("missing first delivery");
+			};
+			let DirectCommand::Deliver(second, Some(ack_b)) = b.try_recv().unwrap() else {
+				panic!("missing second delivery");
+			};
+			assert!(Arc::ptr_eq(&first, &second));
+			ack_a.send(true).unwrap();
+			ack_b.send(false).unwrap();
+		};
+		let (result, ()) = tokio::join!(biased; delivery, writers);
+		assert!(!result.unwrap());
+		handle.stop_and_wait().await;
+	}
 
 	async fn partial_handshake(handle: &ServerHandle) -> TcpStream {
 		let mut stream = TcpStream::connect(handle.addr()).await.unwrap();
@@ -5017,7 +5095,7 @@ mod tests {
 		let _ = handle
 			.state
 			.tx
-			.send(ServerMessage::ActionNeeded(controlled_ask("injected")));
+			.send(Arc::new(ServerMessage::ActionNeeded(controlled_ask("injected"))));
 		assert!(
 			tokio::time::timeout(Duration::from_millis(50), ws.next())
 				.await

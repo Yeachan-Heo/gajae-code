@@ -6,6 +6,11 @@ export class AwaitedJobs {
 	#launchPending = false;
 	#delivery: PromiseWithResolvers<void> | undefined;
 	#generation = 0;
+	readonly #onEnroll?: (job: AsyncJob) => void;
+
+	constructor(onEnroll?: (job: AsyncJob) => void) {
+		this.#onEnroll = onEnroll;
+	}
 
 	get holding(): boolean {
 		return this.#jobs.size > 0;
@@ -33,6 +38,7 @@ export class AwaitedJobs {
 					this.#jobs.delete(generation);
 			}
 		}
+		this.#onEnroll?.(job);
 		this.#jobs.set(job.generation, job);
 		this.#launchPending = true;
 	}

@@ -52,7 +52,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 			`${JSON.stringify({ schema: "gjc.sdk.model-resolve", version: 1, ok: true, cache_status: cacheStatus, ...result })}\n`,
 		);
 	};
-	const unverified = (message: string) => emit({ status: "unverified", message });
+	const unverified = (reason: string, message: string) => emit({ status: "unverified", reason, message });
 	const cancellation = new AbortController();
 	const abort = () => cancellation.abort();
 	process.once("SIGINT", abort);
@@ -89,6 +89,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 			});
 			if (registry.getError()) {
 				unverified(
+					"registry_error",
 					"Model/profile registry is unavailable or invalid. Repair models.yml or the accepted preset registry and retry.",
 				);
 				return;
@@ -102,6 +103,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				if (!definition) {
 					if (snapshot.status === "unavailable") {
 						unverified(
+							"model_cache_unavailable",
 							"Profile catalog may be incomplete because the model cache is unavailable. Check the profile name and refresh the cache through normal startup.",
 						);
 						return;
@@ -110,6 +112,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				}
 				if (unknownProfileProviders(definition, registry).length > 0) {
 					unverified(
+						"unknown_profile_provider",
 						"Profile requires an unknown provider. Check required_providers and the provider configuration.",
 					);
 					return;
@@ -118,6 +121,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 					const selectors = normalizeModelSelectorValue(resolveProfileBindings(definition).defaultSelector);
 					if (selectors.length !== 1) {
 						unverified(
+							selectors.length ? "profile_default_chain" : "missing_profile_default",
 							"Profile default selection requires credential-dependent fallback or has no default. Supply an explicit model selector, or validate credentials through session startup.",
 						);
 						return;
@@ -140,11 +144,12 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 			const result = resolveCliModel({ cliModel: selector, modelRegistry: registry, aliasIntent });
 			if (!result.model) {
 				if (result.error === IMAGE_ONLY_CHAT_MESSAGE) {
-					unverified(IMAGE_ONLY_CHAT_MESSAGE);
+					unverified("image_only_model", IMAGE_ONLY_CHAT_MESSAGE);
 					return;
 				}
 				if (snapshot.status === "unavailable") {
 					unverified(
+						"model_cache_unavailable",
 						"Selector could not be verified because the model cache is unavailable. Check the selector or refresh the cache through normal startup, then retry.",
 					);
 					return;
@@ -154,6 +159,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 				const provider = selector!.includes("/") ? selector!.split("/", 1)[0] : undefined;
 				if (registry.mayDiscoverModels(provider) || (await hasUnobservedAuthSource(agentDir, settings))) {
 					unverified(
+						"incomplete_model_catalog",
 						"Dynamic discovery or credentials may expose models missing from the cache. Verify the selector through session startup.",
 					);
 					return;
@@ -229,6 +235,7 @@ export async function runSdkModelCli(argv: readonly string[]): Promise<void> {
 			error instanceof PublicHelpError ? new PublicCommandFailure({ kind: "usage", proof: "pre-effect" }) : error;
 		if (!(publicError instanceof PublicCommandFailure)) {
 			unverified(
+				cancellation.signal.aborted ? "cancelled" : "prerequisites_unavailable",
 				cancellation.signal.aborted
 					? "Resolution cancelled; retry the read-only command."
 					: "Model prerequisites could not be read. Check agent directory permissions and configuration, then retry.",

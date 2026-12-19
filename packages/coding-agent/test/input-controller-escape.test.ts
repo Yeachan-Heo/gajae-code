@@ -1,16 +1,19 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@gajae-code/agent-core";
+import { Agent, type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { KEYBINDINGS } from "@gajae-code/coding-agent/config/keybindings";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-agent/config/settings";
+import { submitInteractiveInput } from "@gajae-code/coding-agent/main";
+import { ExtensionUiController } from "@gajae-code/coding-agent/modes/controllers/extension-ui-controller";
 import {
 	AVAILABILITY_GATED_NAV_PALETTE_ACTIONS,
 	InputController,
 } from "@gajae-code/coding-agent/modes/controllers/input-controller";
+import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { PromptSuggestionController } from "@gajae-code/coding-agent/modes/prompt-suggestion-controller";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type {
@@ -18,6 +21,7 @@ import type {
 	InteractiveModeContext,
 	SubmittedUserInput,
 } from "@gajae-code/coding-agent/modes/types";
+import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import {
@@ -26,9 +30,13 @@ import {
 } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { SubagentTool } from "@gajae-code/coding-agent/tools/implementations";
-import type { SlashCommand } from "@gajae-code/tui";
+import { Container, type SlashCommand } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "../src/session/messages";
 import { SessionHeldError } from "../src/session/session-owner-holder";
+import { imageReferenceNumbers } from "../src/utils/pasted-image-path";
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -243,6 +251,7 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 			queuedMessageCount: 0,
 			drainableQueuedMessageCount: 0,
 			pendingMessageCounts: { steering: 0, followUp: 0, nextTurn: 0 },
+			getQueuedMessageEntries: () => [],
 			hasQueuedSteering: false,
 			messages: [],
 			extensionRunner: undefined,
@@ -337,6 +346,879 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 		},
 	};
 }
+
+describe("pending model switch submissions (#8340)", () => {
+	const sentinel = "pending-switch-sentinel";
+	let cleanup: (() => Promise<void>) | undefined;
+	afterEach(async () => {
+		await cleanup?.();
+		cleanup = undefined;
+		vi.restoreAllMocks();
+	});
+
+	async function start(mode: "queue" | "steer" = "queue", blockPreflight = false, blockSelection = false) {
+		const temp = TempDir.createSync("@gjc-pending-model-switch-");
+		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
+		auth.setRuntimeApiKey("anthropic", "test-key");
+		const registry = new ModelRegistry(auth);
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Missing bundled test model");
+		const target = { ...model, id: "switch-target", name: "Switch target" };
+		const validationEntered = Promise.withResolvers<void>();
+		const releaseValidation = Promise.withResolvers<void>();
+		const toolStarted = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		const preflightEntered = Promise.withResolvers<void>();
+		const releasePreflight = Promise.withResolvers<void>();
+		const submitted = Promise.withResolvers<void>();
+		const sessionManager = SessionManager.inMemory(temp.path());
+		const runner = new ExtensionRunner([], new ExtensionRuntime(), temp.path(), sessionManager, registry);
+		vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (text: string) => {
+			if (blockPreflight && text.startsWith(sentinel)) {
+				preflightEntered.resolve();
+				await releasePreflight.promise;
+			}
+			return {};
+		});
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", name: "blocks", arguments: {} }] },
+				{ content: ["done"] },
+				{ content: ["first accepted"] },
+				{ content: ["second accepted"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			// Agent's default converter drops custom messages, including skill steers.
+			convertToLlm,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				messages: [],
+				tools: [
+					{
+						name: "blocks",
+						description: "Wait for the test gate",
+						parameters: { type: "object", properties: {} },
+						execute: async () => {
+							toolStarted.resolve();
+							await releaseTool.promise;
+							return { content: [{ type: "text", text: "released" }] };
+						},
+					} as never,
+				],
+			},
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, busyPromptMode: mode });
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		sessionManager.setSessionName("test session");
+		const live = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry: registry,
+			extensionRunner: runner,
+		});
+		let first: Promise<void> | undefined;
+		let selection: Promise<unknown> | undefined;
+		cleanup = async () => {
+			releaseTool.resolve();
+			releasePreflight.resolve();
+			releaseValidation.resolve();
+			await live.abort();
+			await Promise.allSettled([first, selection]);
+			await live.dispose();
+			await registry.dispose();
+			auth.close();
+			temp.removeSync();
+		};
+		const { ctx, editor, spies } = createContext();
+		Object.assign(ctx, {
+			session: live,
+			sessionManager,
+			settings,
+			onInputCallback: undefined,
+			compactionQueuedMessages: [],
+			skillCommands: new Map(),
+			pendingMessagesContainer: new Container(),
+			pendingBashComponents: [],
+			pendingPythonComponents: [],
+			showError: vi.fn(),
+			showWarning: vi.fn(),
+			withLocalSubmission: async (_text: string, fn: () => Promise<void>) => {
+				const result = fn();
+				submitted.resolve();
+				return result;
+			},
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.updatePendingMessagesDisplay = () => helpers.updatePendingMessagesDisplay();
+		const controller = new InputController(ctx);
+		controller.setupKeyHandlers();
+		controller.setupEditorSubmitHandler();
+		first = live.prompt("run blocking tool");
+		await Promise.race([
+			toolStarted.promise,
+			first.then(() => {
+				throw new Error("Initial turn finished before tool gate");
+			}),
+		]);
+		// setDefaultModelSelection establishes its fence synchronously, before returning.
+		selection = live
+			.setDefaultModelSelection(target, ThinkingLevel.Off, {
+				onBeforeMutationAdmissionForTests: blockSelection
+					? async () => {
+							validationEntered.resolve();
+							await releaseValidation.promise;
+						}
+					: undefined,
+			})
+			.catch(() => {});
+		const submit = (text = sentinel) => {
+			// Reproduce Editor's real submit boundary, which clears before invoking onSubmit.
+			editor.setText("");
+			return editor.onSubmit!(text);
+		};
+		return {
+			ctx,
+			editor,
+			spies,
+			controller,
+			live,
+			registry,
+			runner,
+			mock,
+			agent,
+			model,
+			target,
+			first,
+			selection,
+			releaseTool,
+			preflightEntered,
+			releasePreflight,
+			validationEntered,
+			releaseValidation,
+			submitted,
+			submit,
+		};
+	}
+
+	it("distinguishes selection metadata appends from navigating away from the selected leaf", async () => {
+		const manager = SessionManager.inMemory(process.cwd());
+		const generation = manager.getBranchGeneration();
+		const stage = await manager.stageDefaultModelSelection("anthropic/switch-target", "off");
+		expect(manager.promoteDefaultModelSelection(stage).kind).toBe("promoted");
+		expect(manager.getLeafId()).not.toBeNull();
+		expect(manager.getBranchGeneration()).toBe(generation);
+		manager.resetLeaf();
+		expect(manager.getBranchGeneration()).toBeGreaterThan(generation);
+	});
+
+	for (const mode of ["queue", "steer"] as const) {
+		async function startSkill(holdDispatch?: Promise<void>) {
+			const h = await start(mode);
+			const baseDir = h.ctx.sessionManager.getCwd();
+			const filePath = path.join(baseDir, "SKILL.md");
+			await Bun.write(filePath, "---\nname: fenced\ndescription: Test skill\n---\nFollow these instructions.");
+			h.ctx.skillCommands.set("skill:fenced", {
+				name: "fenced",
+				description: "Test skill",
+				filePath,
+				baseDir,
+				source: "test",
+			});
+			const entered = Promise.withResolvers<void>();
+			const wait = h.live.waitForModelSelection.bind(h.live);
+			vi.spyOn(h.live, "waitForModelSelection").mockImplementation(() => {
+				entered.resolve();
+				return holdDispatch ? wait().then(() => holdDispatch) : wait();
+			});
+			const dispatch = vi.spyOn(h.live, "promptCustomMessage");
+			return { h, entered, dispatch };
+		}
+
+		for (const cancel of ["Esc", "newSession"] as const) {
+			it(`${cancel} revokes a ${mode} skill wait and restores both image drafts once`, async () => {
+				const { h, entered, dispatch } = await startSkill();
+				const image = { type: "image" as const, data: "skill-image", mimeType: "image/png" };
+				const newer = { ...image, data: "new-image" };
+				h.ctx.pendingImages = [image];
+				const sending = h.submit(`/skill:fenced ${sentinel} [image 1]`);
+				try {
+					await Promise.race([entered.promise, sending]);
+					expect(h.live.getQueuedMessageEntries()).toHaveLength(1);
+					h.editor.setText("newer [image 1]");
+					h.ctx.pendingImages = [newer];
+					if (cancel === "Esc") h.editor.onEscape?.();
+					const transition = cancel === "newSession" ? h.live.newSession() : undefined;
+					await sending;
+					h.releaseTool.resolve();
+					await transition;
+					expect(h.editor.getText()).toBe(`/skill:fenced ${sentinel} [image 2]\n\nnewer [image 1]`);
+					expect(h.ctx.pendingImages).toEqual([newer, image]);
+					expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+				} finally {
+					h.releaseTool.resolve();
+					await Promise.all([sending, h.first, h.selection]);
+				}
+				expect(dispatch).not.toHaveBeenCalled();
+			});
+		}
+
+		for (const navigate of [false, true]) {
+			it(`${mode} skill survives a sibling root but respects navigation (navigate=${navigate})`, async () => {
+				const release = Promise.withResolvers<void>();
+				const { h, entered, dispatch } = await startSkill(release.promise);
+				const sending = h.submit(`/skill:fenced ${sentinel}`);
+				try {
+					await Promise.race([entered.promise, sending]);
+					const plain = h.live.prompt("plain sibling", { streamingBehavior: "followUp" });
+					h.releaseTool.resolve();
+					await Promise.all([h.first, h.selection, plain]);
+					expect(JSON.stringify(h.agent.state.messages)).toContain("plain sibling");
+					if (navigate) h.ctx.sessionManager.resetLeaf();
+				} finally {
+					h.releaseTool.resolve();
+					release.resolve();
+					await Promise.all([sending, h.first, h.selection]);
+				}
+				expect(dispatch).toHaveBeenCalledTimes(navigate ? 0 : 1);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			});
+		}
+
+		it(`send-now steers a ${mode} skill with its image before selection settles`, async () => {
+			const { h, entered, dispatch } = await startSkill();
+			let payload: (typeof dispatch.mock.calls)[number][0];
+			const image = { type: "image" as const, data: "skill-image", mimeType: "image/png" };
+			h.ctx.pendingImages = [image];
+			const sending = h.submit(`/skill:fenced ${sentinel} [image 1]`);
+			try {
+				await Promise.race([entered.promise, sending]);
+				const run = h.live.activePromptHandle;
+				await h.controller.sendNow();
+				expect(h.live.isModelSelectionPending).toBe(true);
+				expect(h.live.activePromptHandle).toBe(run);
+				expect(h.agent.snapshotFollowUp()).toHaveLength(0);
+				payload = structuredClone(dispatch.mock.calls[0]![0]);
+				expect(structuredClone(h.agent.snapshotSteering())).toMatchObject([
+					{
+						role: "custom",
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						attribution: "user",
+						content: [
+							{ type: "text", text: expect.stringContaining(`User: ${sentinel} [image 1]`) },
+							{ type: "text", text: "[image 1]" },
+							image,
+						],
+					},
+				]);
+			} finally {
+				h.releaseTool.resolve();
+				await Promise.all([sending, h.first, h.selection]);
+			}
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(h.live.getQueuedMessageEntries()).toEqual([]);
+			expect(JSON.stringify(payload.content)).toContain("Follow these instructions.");
+			const committed = h.agent.state.messages.filter(
+				m => m.role === "custom" && m.customType === SKILL_PROMPT_MESSAGE_TYPE,
+			);
+			expect(committed).toEqual([expect.objectContaining({ ...payload, role: "custom" })]);
+			expect(h.mock.calls).toHaveLength(2);
+			const delivered = h.mock.calls[1]!.context.messages.filter(m => JSON.stringify(m.content).includes(sentinel));
+			expect(delivered).toEqual([expect.objectContaining({ role: "user", content: payload.content })]);
+		});
+
+		it(`fences ${mode} skill Enter until selection and delivers the custom message once`, async () => {
+			const { h, entered, dispatch } = await startSkill();
+			const sending = h.submit(`/skill:fenced ${sentinel}`);
+			try {
+				await Promise.race([entered.promise, sending]);
+				expect(h.ctx.showError).not.toHaveBeenCalled();
+				expect(h.live.waitForModelSelection).toHaveBeenCalled();
+				expect(dispatch).not.toHaveBeenCalled();
+				expect(h.live.getQueuedMessageEntries()).toMatchObject([
+					{
+						text: `/skill:fenced ${sentinel}`,
+						label: "Waiting for model switch",
+						mode: mode === "queue" ? "followUp" : "steer",
+					},
+				]);
+			} finally {
+				h.releaseTool.resolve();
+				await Promise.all([sending, h.first, h.selection]);
+			}
+			expect(h.live.model?.id).toBe(h.target.id);
+			expect(h.ctx.showError).not.toHaveBeenCalled();
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(
+				h.agent.state.messages.filter(m => m.role === "custom" && JSON.stringify(m.content).includes(sentinel)),
+			).toHaveLength(1);
+		});
+
+		it(`queues ${mode} Enter after streaming ends while selection is still pending`, async () => {
+			const h = await start(mode, false, true);
+			h.releaseTool.resolve();
+			await h.agent.waitForIdle();
+			await h.validationEntered.promise;
+			expect(h.live.isStreaming).toBe(false);
+			const sending = h.submit();
+			try {
+				await Promise.race([h.submitted.promise, sending]);
+				expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+					`Waiting for model switch: ${sentinel}`,
+				);
+				await h.controller.sendNow();
+				expect(h.ctx.showWarning).toHaveBeenCalledWith(
+					"No active run to steer. The message is still waiting for the model switch.",
+				);
+				h.editor.onEscape?.();
+				await sending;
+				expect(h.editor.getText()).toBe(sentinel);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			} finally {
+				h.releaseValidation.resolve();
+				await Promise.all([sending, h.first, h.selection]);
+			}
+			expect(JSON.stringify(h.agent.state.messages)).not.toContain(sentinel);
+		});
+
+		it(`keeps Enter withdrawable in ${mode} mode when an input hook outlives the stream`, async () => {
+			const h = await start(mode, false, true);
+			const inputEntered = Promise.withResolvers<void>();
+			const releaseInput = Promise.withResolvers<void>();
+			vi.spyOn(h.runner, "hasHandlers").mockReturnValue(true);
+			vi.spyOn(h.runner, "emitInput").mockImplementation(async () => {
+				inputEntered.resolve();
+				await releaseInput.promise;
+				return { text: sentinel };
+			});
+			const sending = h.submit();
+			try {
+				await inputEntered.promise;
+				h.releaseTool.resolve();
+				await h.agent.waitForIdle();
+				await h.validationEntered.promise;
+				expect(h.live.isStreaming).toBe(false);
+				releaseInput.resolve();
+				await Promise.race([h.submitted.promise, sending]);
+				expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+					`Waiting for model switch: ${sentinel}`,
+				);
+				h.editor.onEscape?.();
+				await sending;
+				expect(h.editor.getText()).toBe(sentinel);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			} finally {
+				releaseInput.resolve();
+				h.releaseValidation.resolve();
+				await sending;
+				await h.selection;
+			}
+			expect(
+				h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toBe(false);
+		});
+
+		it(`shows a ${mode} submission in the existing queue display before selection resolves`, async () => {
+			const h = await start(mode);
+			const sending = h.submit();
+			await h.submitted.promise;
+			try {
+				expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+					`Waiting for model switch: ${sentinel}`,
+				);
+				expect(h.live.getQueuedMessageEntries()).toEqual([expect.objectContaining({ text: sentinel })]);
+				expect(h.live.drainableQueuedMessageCount).toBe(1);
+				expect(h.agent.hasQueuedMessages()).toBe(false);
+				expect(h.live.model?.id).toBe(h.model.id);
+			} finally {
+				h.releaseTool.resolve();
+				await sending;
+			}
+			await h.first;
+			await h.selection;
+			expect(h.live.model?.id).toBe(h.target.id);
+			expect(
+				h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toHaveLength(1);
+		});
+	}
+
+	it("disposes the model registry during fixture cleanup", async () => {
+		const h = await start();
+		const dispose = vi.spyOn(h.registry, "dispose");
+		await cleanup?.();
+		cleanup = undefined;
+		expect(dispose).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps an image follow-up withdrawable when its input hook outlives the stream", async () => {
+		const h = await start("queue", false, true);
+		const draft = `${sentinel} [image 1]`;
+		const inputEntered = Promise.withResolvers<void>();
+		const releaseInput = Promise.withResolvers<void>();
+		vi.spyOn(h.runner, "hasHandlers").mockReturnValue(true);
+		vi.spyOn(h.runner, "emitInput").mockImplementation(async () => {
+			inputEntered.resolve();
+			await releaseInput.promise;
+			return { text: draft };
+		});
+		const image = { type: "image" as const, data: "follow-up-image", mimeType: "image/png" };
+		h.editor.setText(draft);
+		h.ctx.pendingImages = [image];
+		const sending = h.controller.handleFollowUp().then(
+			() => undefined,
+			error => error,
+		);
+		try {
+			await inputEntered.promise;
+			h.releaseTool.resolve();
+			await h.agent.waitForIdle();
+			await h.validationEntered.promise;
+			expect(h.live.isStreaming).toBe(false);
+			releaseInput.resolve();
+			await h.submitted.promise;
+			expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(sentinel);
+			expect(h.live.getQueuedMessageEntries()).toEqual([expect.objectContaining({ text: draft })]);
+			h.editor.onEscape?.();
+			expect(await sending).toMatchObject({ name: "PromptPreflightCancelledError" });
+			expect(h.editor.getText()).toBe(draft);
+			expect(h.ctx.pendingImages).toEqual([image]);
+			expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		} finally {
+			releaseInput.resolve();
+			h.releaseValidation.resolve();
+			await sending;
+			await h.selection;
+		}
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	it("rejects SDK edits before withdrawing a pending image prompt and keeps Esc recovery intact", async () => {
+		const h = await start();
+		const image = { type: "image" as const, data: "pending-image", mimeType: "image/png" };
+		const draft = `${sentinel} [image 1]`;
+		h.ctx.pendingImages = [image];
+		const sending = h.submit(draft);
+		try {
+			await h.submitted.promise;
+			const entries = h.live.getQueuedMessageEntries();
+			h.ctx.updateEditorChrome = vi.fn();
+			const ui = new ExtensionUiController(h.ctx);
+			ui.initializeHookRunner(ui.createBackgroundUiContext(), false);
+			const sdkControl = h.runner.createContext().sdkControl!;
+			await expect(
+				sdkControl("queue.message.update", { id: entries[0]!.id, patch: { text: "replacement" } }),
+			).rejects.toMatchObject({ code: "invalid_message" });
+			expect(h.live.getQueuedMessageEntries()).toEqual(entries);
+			h.editor.onEscape?.();
+			await sending;
+			expect(h.editor.getText()).toBe(draft);
+			expect(h.ctx.pendingImages).toEqual([image]);
+		} finally {
+			h.releaseTool.resolve();
+			await Promise.all([sending, h.first, h.selection]);
+		}
+	});
+
+	it("rejects SDK moves of pending rows without changing admission or losing submissions", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		const second = h.live.prompt("second pending row", { streamingBehavior: "followUp" });
+		const entries = h.live.getQueuedMessageEntries();
+		h.ctx.updateEditorChrome = vi.fn();
+		const ui = new ExtensionUiController(h.ctx);
+		ui.initializeHookRunner(ui.createBackgroundUiContext(), false);
+		const sdkControl = h.runner.createContext().sdkControl!;
+		try {
+			expect(entries).toHaveLength(2);
+			for (const [index, direction] of [
+				[0, "down"],
+				[1, "up"],
+			] as const) {
+				const id = entries[index]!.id;
+				await expect(
+					sdkControl("queue.message.move", {
+						id,
+						...(direction === "up" ? { before: entries[0]!.id } : { after: entries[1]!.id }),
+					}),
+				).rejects.toMatchObject({
+					code: "queue_not_movable",
+					message: "Cannot move a submission before queue admission",
+				});
+			}
+			expect(h.live.getQueuedMessageEntries()).toEqual(entries);
+		} finally {
+			h.releaseTool.resolve();
+			await Promise.all([sending, second, h.first, h.selection]);
+		}
+		for (const text of [sentinel, "second pending row"]) {
+			expect(
+				h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(text)),
+			).toHaveLength(1);
+		}
+	});
+
+	it("force-sends the waiting item into the current run without switching first or duplicating it", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		try {
+			await h.controller.sendNow();
+			expect(h.agent.snapshotSteering()).toHaveLength(1);
+			expect(JSON.stringify(h.agent.snapshotSteering())).toContain(sentinel);
+			expect(h.live.model?.id).toBe(h.model.id);
+			expect(h.live.getQueuedMessageEntries()).toHaveLength(1);
+			expect(h.live.getQueuedMessageEntries()[0]?.label).toBe("Steer");
+			await h.controller.sendNow();
+			expect(h.ctx.showWarning).toHaveBeenCalledWith(
+				"This message is bound to its original run. Restore it to the editor to retry.",
+			);
+			expect(h.agent.snapshotSteering()).toHaveLength(1);
+		} finally {
+			h.releaseTool.resolve();
+			await sending;
+			await h.first;
+			await h.selection;
+		}
+		expect(
+			h.agent.state.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+		).toHaveLength(1);
+		expect(h.live.getQueuedMessageEntries()).toEqual([]);
+	});
+
+	for (const newerImage of [false, true]) {
+		it(`Esc preserves idle fenced images beside a newer ${newerImage ? "image" : "text"} draft`, async () => {
+			const h = await start();
+			h.releaseTool.resolve();
+			await h.first;
+			await h.selection;
+			const target = { ...h.target, id: "idle-switch-target" };
+			const validation = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, ...args) => {
+				if (model === target) {
+					validation.resolve();
+					await release.promise;
+				}
+				return getApiKey(model, ...args);
+			});
+			const selection = h.live.setDefaultModelSelection(target, ThinkingLevel.Off);
+			await validation.promise;
+			const image = { type: "image" as const, data: "cancelled-image", mimeType: "image/png" };
+			const draftImage = { ...image, data: "newer-image" };
+			const input = createSubmission({ text: `${sentinel} [image 3] source="/tmp/[image 3].png"`, images: [image] });
+			const mode = {
+				markPendingSubmissionStarted: () => true,
+				finishPendingSubmission: vi.fn(),
+				showError: h.ctx.showError,
+				checkShutdownRequested: async () => {},
+				waitForAgentEnd: () => ({ promise: Promise.withResolvers<void>().promise, dispose: () => {} }),
+				handleRefusedSessionTurn: (error: unknown, submitted: SubmittedUserInput) =>
+					InteractiveMode.prototype.handleRefusedSessionTurn.call(
+						h.ctx as unknown as InteractiveMode,
+						error,
+						submitted,
+					),
+			};
+			h.ctx.rebuildChatFromMessages = vi.fn();
+			Object.assign(h.ctx, { updateEditorChrome: vi.fn() });
+			h.spies.hasPendingSubmission.mockReturnValue(true);
+			h.ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+			const sending = submitInteractiveInput(mode, h.live, input);
+			h.editor.setText(newerImage ? "newer draft [image 1]" : "newer draft");
+			h.ctx.pendingImages = newerImage ? [draftImage] : [];
+			try {
+				h.editor.onEscape?.();
+				await sending;
+				const restored = h.editor.getText();
+				expect(restored).toBe(
+					`${sentinel} [image 1] source="/tmp/[image 3].png"\n\n${newerImage ? "newer draft [image 2]" : "newer draft"}`,
+				);
+				expect(h.ctx.pendingImages).toHaveLength(newerImage ? 2 : 1);
+				const attachments = imageReferenceNumbers(restored).map(slot => h.ctx.pendingImages[slot - 1]);
+				expect(attachments).toEqual(newerImage ? [image, draftImage] : [image]);
+				expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
+			} finally {
+				release.resolve();
+				await selection;
+				await sending;
+			}
+			expect(
+				h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toBe(false);
+		});
+	}
+
+	it("refreshes the pending bar while a compaction retry waits for selection", async () => {
+		const h = await start();
+		h.ctx.compactionQueuedMessages = [{ text: sentinel, mode: "steer" }];
+		const flushing = new UiHelpers(h.ctx).flushCompactionQueue({ willRetry: true });
+		await h.submitted.promise;
+		try {
+			expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).toContain(
+				`Waiting for model switch: ${sentinel}`,
+			);
+			h.live.clearQueue();
+			expect(h.ctx.pendingMessagesContainer.render(160).join("\n")).not.toContain(sentinel);
+		} finally {
+			h.releaseTool.resolve();
+			await Promise.all([flushing, h.first, h.selection]);
+		}
+	});
+
+	it("withdrawal remaps both images around edited source text without rebinding the newer draft", async () => {
+		const h = await start();
+		const draft = { type: "image" as const, data: "draft", mimeType: "image/png" };
+		const first = { ...draft, data: "first" };
+		const second = { ...draft, data: "second" };
+		const sending = h.live.prompt('[image 1] source=edited and [image 2]\n[image 1] source="/tmp/[image 2].png"', {
+			images: [first, second],
+			streamingBehavior: "followUp",
+		});
+		h.ctx.pendingImages = [draft];
+		h.editor.setText("draft [image 1] [image 3]");
+		expect(h.controller.restoreLatestQueuedMessageToEditor()).toBe(1);
+		h.releaseTool.resolve();
+		await Promise.all([sending, h.first, h.selection]);
+		expect(h.editor.getText()).toBe(
+			'[image 2] source=edited and [image 4]\n[image 2] source="/tmp/[image 2].png"\n\ndraft [image 1] [image 3]',
+		);
+		expect(h.ctx.pendingImages.slice(0, 2)).toEqual([draft, first]);
+		expect(h.ctx.pendingImages[2]).toBeUndefined();
+		expect(h.ctx.pendingImages[3]).toEqual(second);
+	});
+
+	it("withdrawal leaves unresolved draft references empty and ignores numbers inside source paths", async () => {
+		const h = await start();
+		const image = { type: "image" as const, data: "withdrawn", mimeType: "image/png" };
+		const sending = h.live.prompt('note [image 1] source="/tmp/[image 1].png"', {
+			images: [image],
+			streamingBehavior: "followUp",
+		});
+		const draft = 'draft [image 1] source="/tmp/[image 2].png" [image 1]';
+		h.editor.setText(draft);
+		expect(h.controller.restoreLatestQueuedMessageToEditor()).toBe(1);
+		h.releaseTool.resolve();
+		await Promise.all([sending, h.first, h.selection]);
+		expect(h.editor.getText()).toBe(`note [image 2] source="/tmp/[image 1].png"\n\n${draft}`);
+		expect(h.ctx.pendingImages[0]).toBeUndefined();
+		expect(h.ctx.pendingImages[1]).toEqual(image);
+	});
+
+	it("bulk restoration skips missing slots in the supplied draft even on later image-only rows", async () => {
+		const h = await start();
+		const draft = { type: "image" as const, data: "draft", mimeType: "image/png" };
+		const steer = { ...draft, data: "steer" };
+		const follow = { ...draft, data: "follow" };
+		const first = h.live.prompt("", { images: [follow], streamingBehavior: "followUp" });
+		const second = h.live.prompt("note [image 1]", { images: [steer], streamingBehavior: "steer" });
+		h.ctx.pendingImages = [draft];
+		const currentText = "draft [image 1] [image 3] [image 9999999999]";
+		expect(h.controller.restoreQueuedMessagesToEditor({ currentText })).toBe(2);
+		h.releaseTool.resolve();
+		await Promise.all([first, second, h.first, h.selection]);
+		expect(h.editor.getText()).toBe(`note [image 2]\n\n[image 4]\n\n${currentText}`);
+		expect(h.ctx.pendingImages).toHaveLength(4);
+		expect(h.ctx.pendingImages.slice(0, 2)).toEqual([draft, steer]);
+		expect(h.ctx.pendingImages[2]).toBeUndefined();
+		expect(h.ctx.pendingImages[3]).toEqual(follow);
+	});
+
+	it("bulk restoration keeps identical pending rows and the newer draft bound to their own images", async () => {
+		const h = await start();
+		const draft = { type: "image" as const, data: "draft", mimeType: "image/png" };
+		const steer = { ...draft, data: "steer" };
+		const follow = { ...draft, data: "follow" };
+		const text = "note [image 1]";
+		const first = h.live.prompt(text, { images: [follow], streamingBehavior: "followUp" });
+		const second = h.live.prompt(text, { images: [steer], streamingBehavior: "steer" });
+		h.editor.setText("draft [image 1]");
+		h.ctx.pendingImages = [draft];
+		expect(h.controller.restoreQueuedMessagesToEditor()).toBe(2);
+		h.releaseTool.resolve();
+		await Promise.all([first, second, h.first, h.selection]);
+		expect(h.editor.getText()).toBe("note [image 2]\n\nnote [image 3]\n\ndraft [image 1]");
+		expect(h.ctx.pendingImages).toEqual([draft, steer, follow]);
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+	});
+
+	it("Esc restores a fence-waiting submission alongside a newer draft (path B)", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.editor.setText("newer draft");
+		h.editor.onEscape?.();
+		await sending;
+		expect(h.editor.getText()).toContain(sentinel);
+		expect(h.editor.getText()).toContain("newer draft");
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	for (const imageOnly of [true, false]) {
+		for (const latest of [true, false]) {
+			it(`restores ${imageOnly ? "image-only" : "text and image"} pending input with newer attachments via ${latest ? "latest" : "selected"} dequeue`, async () => {
+				const h = await start();
+				const image = { type: "image" as const, data: "withdrawn-image", mimeType: "image/png" };
+				const newer = { ...image, data: "newer-image" };
+				const text = imageOnly ? "" : "queued note [image 1]";
+				const sending = h.live.prompt(text, { images: [image], streamingBehavior: "followUp" });
+				expect(h.live.getQueuedMessageEntries()[0]).not.toHaveProperty("images");
+				h.editor.setText("newer draft [image 1]");
+				h.ctx.pendingImages = [newer];
+				if (latest) expect(h.controller.restoreLatestQueuedMessageToEditor()).toBe(1);
+				else h.controller.handleDequeue();
+				await sending;
+				expect(h.editor.getText()).toBe(
+					`${imageOnly ? "[image 2]" : "queued note [image 2]"}\n\nnewer draft [image 1]`,
+				);
+				expect(h.ctx.pendingImages).toEqual([newer, image]);
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+				h.releaseTool.resolve();
+				await h.first;
+				await h.selection;
+				expect(JSON.stringify(h.agent.state.messages)).not.toContain("withdrawn-image");
+				await h.controller.handleFollowUp();
+				const admitted = h.agent.state.messages.filter(
+					message => message.role === "user" && JSON.stringify(message.content).includes("withdrawn-image"),
+				);
+				expect(admitted).toHaveLength(1);
+				expect(JSON.stringify(admitted)).toContain("newer-image");
+				expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			});
+		}
+	}
+
+	it("dequeues a fence-waiting item for editing without delivering or restoring a second copy", async () => {
+		const h = await start();
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.controller.handleDequeue();
+		h.releaseTool.resolve();
+		await sending;
+		await h.selection;
+		expect(h.editor.getText()).toBe(sentinel);
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	it("dispatches only the edited content once after dequeuing a Preparing follow-up", async () => {
+		const h = await start("queue", true);
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.releaseTool.resolve();
+		await h.preflightEntered.promise;
+		try {
+			expect(h.live.getQueuedMessageEntries()).toEqual([
+				expect.objectContaining({ label: "Preparing", text: sentinel }),
+			]);
+			h.controller.handleDequeue();
+			expect(h.editor.getText()).toBe(sentinel);
+			h.editor.setText(`${sentinel} edited`);
+		} finally {
+			h.releasePreflight.resolve();
+			await sending;
+		}
+		expect(h.editor.getText()).toBe(`${sentinel} edited`);
+		await h.controller.handleFollowUp();
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+		const delivered = h.agent.state.messages.filter(
+			m => m.role === "user" && JSON.stringify(m.content).includes(sentinel),
+		);
+		expect(delivered).toHaveLength(1);
+		expect(JSON.stringify(delivered[0])).toContain(`${sentinel} edited`);
+	});
+
+	it("preflight cancellation preserves both the submitted image and a newer draft attachment", async () => {
+		const h = await start("queue", true);
+		const submitted = { type: "image" as const, data: "submitted", mimeType: "image/png" };
+		const draft = { ...submitted, data: "draft" };
+		h.ctx.pendingImages = [submitted];
+		const sending = h.submit(`${sentinel} [image 1]`);
+		await h.submitted.promise;
+		h.releaseTool.resolve();
+		await h.preflightEntered.promise;
+		h.editor.setText("draft [image 1]");
+		h.ctx.pendingImages = [draft];
+		// Interrupt without withdrawing the row: the submitting controller owns handback.
+		await h.live.abort({ cause: "user_interrupt" });
+		await sending;
+		expect(h.editor.getText()).toBe(`${sentinel} [image 2]\n\ndraft [image 1]`);
+		expect(h.ctx.pendingImages).toEqual([draft, submitted]);
+	});
+
+	it("Esc behind the busy indicator restores the pending item only once with a notice", async () => {
+		const h = await start("queue", true);
+		const sending = h.submit();
+		await h.submitted.promise;
+		h.releaseTool.resolve();
+		await h.preflightEntered.promise;
+		h.ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		h.editor.setText("newer draft");
+		h.editor.onEscape?.();
+		await sending;
+		expect(h.editor.getText()).toBe(`${sentinel}\n\nnewer draft`);
+		expect(h.spies.showStatus).toHaveBeenCalledWith("Restored unsent queued messages to the editor");
+		expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+	});
+
+	it("callback-free local preflight cancellation rejects instead of reporting acceptance", async () => {
+		const h = await start("queue", true);
+		h.releaseTool.resolve();
+		await h.first;
+		await h.selection;
+		const result = h.live.prompt(sentinel).then(
+			() => undefined,
+			error => error,
+		);
+		await h.preflightEntered.promise;
+		await h.live.abort({ cause: "user_interrupt" });
+		expect(await result).toMatchObject({ name: "PromptPreflightCancelledError", code: "busy" });
+		expect(h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel))).toBe(
+			false,
+		);
+	});
+
+	for (const cancel of ["Esc", "newSession"] as const) {
+		it(`${cancel} restores a successor cancelled during preflight and shows a notice (path C)`, async () => {
+			const h = await start("queue", true);
+			const sending = h.submit();
+			await h.submitted.promise;
+			h.releaseTool.resolve();
+			await h.preflightEntered.promise;
+			expect(h.live.model?.id).toBe(h.target.id);
+			if (cancel === "Esc") h.editor.onEscape?.();
+			else await h.live.newSession();
+			await sending;
+			expect(h.editor.getText()).toBe(sentinel);
+			expect(h.live.getQueuedMessageEntries()).toHaveLength(0);
+			expect(
+				h.agent.state.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes(sentinel)),
+			).toBe(false);
+			expect(h.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("cancelled before execution"));
+		});
+	}
+
+	for (const text of [".", "c"]) {
+		it(`reports busy '${text}' instead of silently consuming it`, async () => {
+			const h = await start();
+			await h.submit(text);
+			expect(h.spies.showStatus).toHaveBeenCalledWith(expect.stringContaining("already running"));
+		});
+	}
+});
 
 describe("InputController escape behavior", () => {
 	it("prefers canceling a pending optimistic submission before aborting the session", async () => {
@@ -603,6 +1485,30 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("");
 	});
 
+	it("keeps duplicate queued rows and repeated image references distinct on maintenance Escape", () => {
+		const { ctx, editor, spies } = createContext();
+		(ctx.session as { isCompacting: boolean }).isCompacting = true;
+		const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
+		const newer = image("bmV3");
+		ctx.pendingImages = [newer];
+		editor.setText("draft [image 1]");
+		const row = "inspect [image 5] [image 2] [image 5]";
+		const first = [image("YQ=="), image("Yg==")];
+		const second = [image("Yw=="), image("ZA==")];
+		spies.clearQueue.mockImplementation((removed: NonNullable<Parameters<typeof ctx.session.clearQueue>[0]>) => {
+			removed("steer", 1, first);
+			removed("followUp", 0, second);
+			return { steering: ["plain", row], followUp: [row] };
+		});
+		new InputController(ctx).setupKeyHandlers();
+		editor.onEscape?.();
+		expect(editor.getText()).toBe(
+			"plain\n\ninspect [image 2] [image 3] [image 2]\n\ninspect [image 4] [image 5] [image 4]\n\ndraft [image 1]",
+		);
+		expect(ctx.pendingImages).toEqual([newer, ...first, ...second]);
+		expect(spies.clearQueue).toHaveBeenCalledTimes(1);
+	});
+
 	it("still restores queued work behind a loader after the turn ended (#4741)", () => {
 		const { ctx, editor, spies } = createContext();
 		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
@@ -786,6 +1692,27 @@ describe("InputController escape behavior", () => {
 		expect(ctx.showTreeSelector).toHaveBeenCalledTimes(1);
 	});
 
+	for (const processFlag of ["isBashRunning", "isEvalRunning"] as const) {
+		it(`returns queued input without interrupting a standalone command (${processFlag})`, () => {
+			const { ctx, editor, spies } = createContext();
+			Object.assign(ctx.session, { isCompacting: true, [processFlag]: true });
+			const onUserInterrupt = vi.fn();
+			Object.assign(ctx, { goalModeController: { onUserInterrupt } });
+			ctx.compactionQueuedMessages = [{ text: "queued", mode: "followUp" }];
+			new InputController(ctx).setupKeyHandlers();
+			editor.setText("draft");
+			editor.onEscape?.();
+
+			expect(onUserInterrupt).toHaveBeenCalledTimes(1);
+			expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.abortBash).not.toHaveBeenCalled();
+			expect(spies.abortEval).not.toHaveBeenCalled();
+			expect(ctx.compactionQueuedMessages).toHaveLength(0);
+			expect(editor.getText()).toBe("queued\n\ndraft");
+		});
+	}
+
 	it("cancels compaction even when the composer contains a draft", () => {
 		const { ctx, editor, spies } = createContext();
 		(ctx.session as { isCompacting: boolean }).isCompacting = true;
@@ -795,9 +1722,10 @@ describe("InputController escape behavior", () => {
 		editor.setText("draft while compacting");
 		editor.onEscape?.();
 
-		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
-		expect(spies.abort).not.toHaveBeenCalled();
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 		expect(spies.clearEditor).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft while compacting");
 	});
@@ -818,7 +1746,7 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("draft while handing off");
 	});
 
-	it("cancels auto-handoff through the compaction controller", () => {
+	it("cancels auto-handoff through the full user interrupt", () => {
 		const { ctx, editor, spies } = createContext();
 		(ctx.session as { isCompacting: boolean; isGeneratingHandoff: boolean }).isCompacting = true;
 		(ctx.session as { isGeneratingHandoff: boolean }).isGeneratingHandoff = true;
@@ -827,7 +1755,9 @@ describe("InputController escape behavior", () => {
 		controller.setupKeyHandlers();
 		editor.onEscape?.();
 
-		expect(spies.abortCompaction).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
 	});
 
@@ -934,8 +1864,10 @@ describe("InputController escape behavior", () => {
 				setup: (ctx: InteractiveModeContext) => {
 					(ctx.session as { isCompacting: boolean }).isCompacting = true;
 				},
-				assert: (spies: ReturnType<typeof createContext>["spies"]) =>
-					expect(spies.abortCompaction).toHaveBeenCalledTimes(1),
+				assert: (spies: ReturnType<typeof createContext>["spies"]) => {
+					expect(spies.abort).toHaveBeenCalledTimes(1);
+					expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+				},
 			},
 			{
 				name: "retry",
@@ -1605,7 +2537,7 @@ describe("InputController deferred submissions", () => {
 
 		expect(submission).toEqual(createSubmission({ text: "[image 1] deferred message", images }));
 		expect(spies.startPendingSubmission).toHaveBeenCalledWith(
-			{ text: "[image 1] deferred message", images },
+			{ text: "[image 1] deferred message", images, imageSlots: [1] },
 			{ ownsComposer: false, editor: ctx.editor },
 		);
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0].images).not.toBe(images);
@@ -1901,14 +2833,134 @@ describe("InputController command palette", () => {
 
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "transformed prompt",
+			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
-		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
+		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({
+			ownsComposer: false,
+			editor,
+			inputRewritten: true,
+		});
 		expect(editor.getText()).toBe("new draft");
 		expect(editor.getCursor()).toEqual({ line: 0, col: 4 });
 		expect(ctx.pendingImages).toEqual([successorImage]);
 		expect(editor.addToHistory).not.toHaveBeenCalled();
 	});
+	it("does not restore an accepted follow-up on a later cancellation error", async () => {
+		const { ctx, editor, spies } = createContext();
+		ctx.withLocalSubmission = async (_text, submit) => submit();
+		editor.setText("already admitted");
+		const error = Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+		spies.prompt.mockImplementation(async (_text, options) => {
+			options.onPreflightAccepted();
+			throw error;
+		});
+		await expect(new InputController(ctx).handleFollowUp()).rejects.toBe(error);
+		expect(editor.getText()).toBe("");
+	});
+	for (const [replacement, suffix] of [
+		["same draft", ""],
+		["new text", "\n\nnew [image 1]"],
+		["new image", "\n\ninspect [image 2]"],
+	] as const) {
+		it(`restores a cancelled follow-up once after an input hook edit: ${replacement}`, async () => {
+			const { ctx, editor, spies } = createContext();
+			ctx.withLocalSubmission = async (_text, submit) => submit();
+			const original = { type: "image" as const, data: "b2xk", mimeType: "image/png" };
+			const newer = { ...original, data: "bmV3" };
+			const draft = "inspect [image 1]";
+			editor.setText(draft);
+			ctx.pendingImages = [original];
+			Object.assign(ctx.session, {
+				isStreaming: true,
+				extensionRunner: {
+					hasHandlers: () => true,
+					getShortcuts: () => [],
+					emitInput: async () => {
+						Object.assign(ctx.session, { isStreaming: false });
+						if (replacement === "new text") editor.setText("new [image 1]");
+						ctx.pendingImages = [replacement === "new image" ? newer : original];
+						return { text: `prefix: ${draft}` };
+					},
+				},
+			});
+			spies.prompt.mockImplementation(async () => {
+				throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+			});
+			await new InputController(ctx).handleFollowUp();
+			expect(spies.prompt).toHaveBeenCalledTimes(1);
+			expect(editor.getText()).toBe(draft + suffix);
+			expect(ctx.pendingImages).toEqual(replacement === "new image" ? [original, newer] : [original]);
+		});
+	}
+	it("hands back a follow-up when its hook outlasts the stream and fresh preflight is cancelled", async () => {
+		const { ctx, editor, spies } = createContext();
+		ctx.withLocalSubmission = async (_text, submit) => submit();
+		const hookEntered = Promise.withResolvers<void>();
+		const hookRelease = Promise.withResolvers<void>();
+		const emitInput = vi.fn(async (text: string) => {
+			hookEntered.resolve();
+			await hookRelease.promise;
+			return { text: `prefix: ${text}` };
+		});
+		Object.assign(ctx.session, {
+			isStreaming: true,
+			extensionRunner: { hasHandlers: () => true, getShortcuts: () => [], emitInput },
+		});
+		const original = { type: "image" as const, data: "b2xk", mimeType: "image/png" };
+		const newer = { ...original, data: "bmV3" };
+		editor.setText("inspect [image 2]");
+		ctx.pendingImages = [newer, original];
+		spies.prompt.mockImplementation(async () => {
+			expect(editor.getText()).toBe("");
+			editor.setText("new [image 1]");
+			ctx.pendingImages = [newer];
+			throw Object.assign(new Error("cancelled"), { name: "PromptPreflightCancelledError" });
+		});
+		const pending = new InputController(ctx).handleFollowUp();
+		await hookEntered.promise;
+		Object.assign(ctx.session, { isStreaming: false });
+		hookRelease.resolve();
+		await pending;
+		expect(emitInput).toHaveBeenCalledTimes(1);
+		expect(spies.prompt).toHaveBeenCalledWith("prefix: inspect [image 2]", {
+			streamingBehavior: "followUp",
+			images: [original],
+			followUpQueuePolicy: "sequential",
+			inputRewritten: true,
+			onPendingSubmissionChange: expect.any(Function),
+			onPreflightAccepted: expect.any(Function),
+		});
+		expect(editor.getText()).toBe("inspect [image 1]\n\nnew [image 2]");
+		expect(ctx.pendingImages).toEqual([original, newer]);
+	});
+	for (const mode of ["steer", "followUp"] as const) {
+		it(`reapplies the input hook only once after cancelling a compaction ${mode}`, async () => {
+			const { ctx, editor, spies } = createContext();
+			const helpers = new UiHelpers(ctx);
+			ctx.compactionQueuedMessages = [];
+			ctx.queueCompactionMessage = helpers.queueCompactionMessage.bind(helpers);
+			const emitInput = vi.fn(async (text: string) => ({ text: `prefix: ${text}` }));
+			Object.assign(ctx.session, {
+				isCompacting: true,
+				extensionRunner: { hasHandlers: () => true, getShortcuts: () => [], emitInput },
+			});
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+			const composer = { ownsComposer: true, editor: ctx.editor };
+			editor.setText("check status");
+			if (mode === "steer") await controller.submitText(editor.getText(), composer);
+			else await controller.handleFollowUp();
+			expect(ctx.compactionQueuedMessages[0]).toMatchObject({ text: "prefix: check status", mode });
+			expect(editor.getText()).toBe("");
+			editor.onEscape?.();
+			expect(editor.getText()).toBe("check status");
+			Object.assign(ctx.session, { isCompacting: false });
+			await controller.submitText(editor.getText(), composer);
+			expect(emitInput).toHaveBeenCalledTimes(2);
+			expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toMatchObject({ text: "prefix: check status" });
+		});
+	}
 	it("preserves successor composer state for transformed streaming and compaction paths", async () => {
 		for (const mode of ["streaming", "compacting"] as const) {
 			const { ctx, editor, spies } = createContext();
@@ -1950,6 +3002,8 @@ describe("InputController command palette", () => {
 				expect(spies.prompt).toHaveBeenCalledTimes(1);
 			} else {
 				expect(queueCompactionMessage).toHaveBeenCalledWith("transformed prompt", "steer", {
+					inputRewritten: true,
+					originalText: "/delayed",
 					ownsComposer: false,
 					editor,
 				});
@@ -1986,9 +3040,14 @@ describe("InputController command palette", () => {
 		await execution;
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "replacement prompt",
+			originalDraft: { text: "/delayed", images: undefined },
 			images: undefined,
 		});
-		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({ ownsComposer: false, editor });
+		expect(spies.startPendingSubmission.mock.calls[0]?.[1]).toEqual({
+			ownsComposer: false,
+			editor,
+			inputRewritten: true,
+		});
 
 		expect(replacement.setText).not.toHaveBeenCalled();
 		expect(replacement.addToHistory).not.toHaveBeenCalled();
@@ -2226,6 +3285,53 @@ describe("InputController availability-gated navigation palette entries", () => 
 		expect(revealViewportAnchor).toHaveBeenCalledWith("anchor-2", "top");
 	});
 
+	for (const view of ["pane", "selector"]) {
+		it(`refreshes the stale ${view} on move without moving a replacement row`, () => {
+			const { ctx } = createContext();
+			stubQueueKeyFormatting(ctx);
+			const move = vi.fn(() => false);
+			let admitted = false;
+			Object.assign(ctx.session, {
+				getQueuedMessageEntries: () => [
+					{
+						id: admitted ? "followUp:3" : "followUp:2",
+						text: "draft",
+						mode: "followUp",
+						label: admitted ? "Queued" : "Waiting",
+						moveDisabledReason: admitted ? undefined : "Waiting for admission",
+					},
+					{ id: "followUp:1", text: "other", mode: "followUp", label: "Queued" },
+				],
+				moveQueuedMessageForEditing: move,
+			});
+			Object.assign(ctx, {
+				compactionQueuedMessages: [],
+				editorContainer: new Container(),
+				updatePendingMessagesDisplay: vi.fn(),
+			});
+			const focused: { handleInput(key: string): void }[] = [];
+			Object.assign(ctx.ui, {
+				showOverlay: () => ({ hide: vi.fn() }),
+				setFocus: (component: (typeof focused)[number]) => focused.push(component),
+			});
+			if (view === "pane")
+				listPalette(ctx)
+					.find(action => action.id === "app.queue.togglePane")
+					?.handler();
+			else new InputController(ctx).handleDequeue();
+			const initial = focused.at(-1)!;
+			initial.handleInput("\x1b[1;5B");
+			expect(focused.at(-1)).toBe(initial);
+			admitted = true;
+			initial.handleInput("\x1b[1;5B");
+			expect(focused.at(-1)).not.toBe(initial);
+			expect(move).not.toHaveBeenCalled();
+			focused.at(-1)!.handleInput("\x1b[1;5B");
+			expect(move).toHaveBeenCalledTimes(1);
+			expect(move).toHaveBeenCalledWith("followUp:3", "down");
+		});
+	}
+
 	it("opens the queue overlay from the palette with a queued entry present", () => {
 		const { ctx } = createContext();
 		const overlay = { hide: vi.fn() };
@@ -2268,6 +3374,23 @@ describe("InputController availability-gated navigation palette entries", () => 
 			created.ctx.updatePendingMessagesDisplay = vi.fn();
 			return created;
 		}
+
+		it("directs recovery of an unsent run-bound row to the editor", async () => {
+			const { ctx, editor } = streamingContextWithDraft();
+			editor.setText("");
+			ctx.showWarning = vi.fn();
+			Object.assign(ctx.session, {
+				drainableQueuedMessageCount: 1,
+				getQueuedMessageEntries: () => [{ id: "followUp:1", text: "recover me" }],
+				cancelAndSubmit: async () => ({ kind: "refused", reason: "run_bound" }),
+			});
+			await listPalette(ctx)
+				.find(action => action.id === "app.message.sendNow")
+				?.handler();
+			expect(ctx.showWarning).toHaveBeenCalledWith(
+				"This message is bound to its original run. Restore it to the editor to retry.",
+			);
+		});
 
 		it("passes the trimmed draft to cancelAndSubmit exactly once and clears on submitted", async () => {
 			const { ctx, editor, spies } = streamingContextWithDraft();

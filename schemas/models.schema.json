@@ -294,6 +294,13 @@
 									]
 								}
 							},
+							"catalogFormat": {
+								"type": "string",
+								"enum": [
+									"impact-relay",
+									"kunavo"
+								]
+							},
 							"modelsDevProvider": {
 								"type": "string",
 								"minLength": 1

@@ -29,19 +29,30 @@ describe("ACP extension methods over a connection", () => {
 
 		expect(await request(1, "initialize", { protocolVersion: 1 })).toMatchObject({ id: 1, result: {} });
 
-		// gjc's own validation answered, so each request reached the agent.
-		const missingSession = { ok: false, error: { code: "invalid_input", message: "sessionId is required." } };
-		for (const method of ["session/set_model", "_gjc/sdk/control", "_gjc/sdk/query"])
-			expect(await request(2, method, {})).toEqual({ jsonrpc: "2.0", id: 2, result: missingSession });
+		// Standard ACP request: validation failures reach the client as JSON-RPC errors.
+		expect(await request(2, "session/set_model", {})).toEqual({
+			jsonrpc: "2.0",
+			id: 2,
+			error: {
+				code: -32602,
+				message: "Invalid params: sessionId is required.",
+				data: { code: "invalid_input", details: "sessionId is required." },
+			},
+		});
 
-		expect(await request(3, "_gjc/unknown", {})).toMatchObject({
-			id: 3,
+		// Custom `_gjc/sdk/*` extensions keep the result-envelope failure contract.
+		const missingSession = { ok: false, error: { code: "invalid_input", message: "sessionId is required." } };
+		for (const method of ["_gjc/sdk/control", "_gjc/sdk/query"])
+			expect(await request(3, method, {})).toEqual({ jsonrpc: "2.0", id: 3, result: missingSession });
+
+		expect(await request(4, "_gjc/unknown", {})).toMatchObject({
+			id: 4,
 			error: { code: -32601, data: { method: "_gjc/unknown" } },
 		});
 
 		// An unknown notification has no reply and must not end the connection.
 		await writer.write({ jsonrpc: "2.0", method: "_vendor/unknown", params: {} });
-		expect(await request(4, "authenticate", { methodId: "agent" })).toEqual({ jsonrpc: "2.0", id: 4, result: {} });
+		expect(await request(5, "authenticate", { methodId: "agent" })).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
 
 		connection.close();
 		await connection.closed;

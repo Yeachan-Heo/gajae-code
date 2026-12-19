@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel, z } from "@gajae-code/ai";
-import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { createMockModel, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -13,8 +13,11 @@ import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { MemorySessionStorage } from "../../src/session/session-storage";
 
-/** A real tool, manager and agent loop; gates replace subprocess timing and provider latency. */
-export async function awaitedJobSession() {
+/**
+ * A real tool, manager and agent loop; gates replace subprocess timing and provider latency.
+ * `before` are provider answers given ahead of the one that launches the awaited job.
+ */
+export async function awaitedJobSession(before: MockResponse[] = []) {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "awaited-host-"));
 	const auth = await AuthStorage.create(path.join(cwd, "auth.db"));
 	auth.setRuntimeApiKey("anthropic", "test-key");
@@ -28,7 +31,7 @@ export async function awaitedJobSession() {
 	const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 	let jobId = "";
 	const mock = createMockModel({
-		responses: [{ content: [{ type: "toolCall", name: "launch", arguments: {} }] }],
+		responses: [...before, { content: [{ type: "toolCall", name: "launch", arguments: {} }] }],
 		handler: async () => {
 			continued.resolve();
 			await finish.promise;

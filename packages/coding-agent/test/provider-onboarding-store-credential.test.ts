@@ -6,7 +6,7 @@ import { getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { ConfigError } from "../src/config/config-file";
 import { ModelRegistry, ModelsConfigFile } from "../src/config/model-registry";
-import { resolveConfigValue } from "../src/config/resolve-config-value";
+import { resolveApiKeyConfigValue, resolveConfigValue } from "../src/config/resolve-config-value";
 import { resetSettingsForTest } from "../src/config/settings";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
 import {
@@ -113,6 +113,12 @@ describe("custom provider store-backed credentials", () => {
 		expect(model).toBeDefined();
 		expect(registry.hasUsableAuthForProvider("store-provider")).toBe(true);
 		expect(await registry.getApiKeyForProvider("store-provider")).toBe("sk-store-literal");
+		expect((await registry.getApiKeyForProviderWithCredentialRowId("store-provider")).apiKey).toBe(
+			"sk-store-literal",
+		);
+		expect(
+			await registry.getApiKeyForProvider("store-provider", undefined, "https://other.example.com"),
+		).toBeUndefined();
 		expect(await registry.getApiKey(model!)).toBe("sk-store-literal");
 	});
 
@@ -491,7 +497,11 @@ describe("custom provider store-backed credentials", () => {
 		const previousEnv = Bun.env[envName];
 		Bun.env[envName] = "sk-new-env-value";
 		try {
-			await authStorage!.set("shadow-new", { type: "api_key", key: "sk-stale-login-key" });
+			await authStorage!.set("shadow-new", {
+				type: "api_key",
+				key: "sk-stale-login-key",
+				origin: "https://api.example.com",
+			});
 
 			const result = await addApiCompatibleProvider({
 				compatibility: "openai",
@@ -511,7 +521,9 @@ describe("custom provider store-backed credentials", () => {
 			// A broker configuration refuses the local command, so name the form that works there.
 			expect(banner).toContain(`with a broker configuration run gjc auth-broker logout shadow-new`);
 			// Disclosure only: the unrelated stored key is not deleted.
-			expect(await authStorage!.peekApiKey("shadow-new")).toBe("sk-stale-login-key");
+			expect(await authStorage!.peekApiKey("shadow-new", { baseUrl: "https://api.example.com/v1" })).toBe(
+				"sk-stale-login-key",
+			);
 		} finally {
 			if (previousEnv === undefined) delete Bun.env[envName];
 			else Bun.env[envName] = previousEnv;
@@ -554,8 +566,72 @@ describe("custom provider store-backed credentials", () => {
 			expect(result.credentialCleanup).toBeUndefined();
 			expect(result.storedCredentialShadow).toEqual({ storedApiKeys: 1, envName });
 			expect(formatProviderSetupResult(result)).toContain("gjc accounts logout interrupted-provider --all");
-			expect(await authStorage!.peekApiKey("interrupted-provider")).toBe("sk-survived-key");
+			expect(await authStorage!.peekApiKey("interrupted-provider", { baseUrl: "https://api.example.com/v1" })).toBe(
+				"sk-survived-key",
+			);
 		} finally {
+			if (previousEnv === undefined) delete Bun.env[envName];
+			else Bun.env[envName] = previousEnv;
+		}
+	});
+
+	it("rejects a structured-token wrapper stored for a generic provider before probing and falls back to env", async () => {
+		const envName = "GJC_CUSTOM_JSON_SHADOW_KEY";
+		const previousEnv = Bun.env[envName];
+		Bun.env[envName] = "sk-env-good";
+		const wrapper = JSON.stringify({ token: "safe", tenant: "한글" });
+		const resolvingAuth = new AuthStorage(store!, { configValueResolver: resolveApiKeyConfigValue });
+		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+			(async (_input: Parameters<typeof fetch>[0]) =>
+				new Response(JSON.stringify({ data: [{ id: "json-shadow-model" }] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				})) as typeof fetch,
+		);
+		try {
+			await Bun.write(
+				modelsPath,
+				[
+					"providers:",
+					"  custom-json-shadow:",
+					"    baseUrl: https://api.example.com/v1",
+					"    api: openai-completions",
+					"    apiKeyEnv: GJC_CUSTOM_JSON_SHADOW_OLD_KEY",
+					"    models:",
+					"      - id: old-model",
+					"",
+				].join("\n"),
+			);
+			await resolvingAuth.reload();
+			await resolvingAuth.set("custom-json-shadow", {
+				type: "api_key",
+				key: wrapper,
+				origin: "https://api.example.com",
+			});
+
+			const result = await addApiCompatibleProvider({
+				compatibility: "openai",
+				providerId: "custom-json-shadow",
+				baseUrl: "https://api.example.com/v1",
+				apiKeyEnv: envName,
+				discover: true,
+				modelsPath,
+				force: true,
+				authStorage: resolvingAuth,
+			});
+
+			expect(result.discoveryEnabled).toBe(true);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			const requestInit = fetchSpy.mock.calls[0]?.[1] as RequestInit | undefined;
+			const headers = requestInit?.headers as Record<string, string>;
+			expect(headers.Authorization).toBe("Bearer sk-env-good");
+			expect(headers.Authorization).not.toContain(wrapper);
+
+			const registry = new ModelRegistry(resolvingAuth, modelsPath);
+			await registry.refresh("offline");
+			expect(await registry.getApiKeyForProvider("custom-json-shadow")).toBe("sk-env-good");
+		} finally {
+			fetchSpy.mockRestore();
 			if (previousEnv === undefined) delete Bun.env[envName];
 			else Bun.env[envName] = previousEnv;
 		}
@@ -575,7 +651,11 @@ describe("custom provider store-backed credentials", () => {
 				})) as typeof fetch,
 		);
 		try {
-			await resolvingAuth.set("cmd-probe", { type: "api_key", key: "!printf sk-cmd-key" });
+			await resolvingAuth.set("cmd-probe", {
+				type: "api_key",
+				key: "!printf sk-cmd-key",
+				origin: "https://api.example.com",
+			});
 
 			const result = await addApiCompatibleProvider({
 				compatibility: "openai",
@@ -626,7 +706,11 @@ describe("custom provider store-backed credentials", () => {
 				})) as typeof fetch,
 		);
 		try {
-			await resolvingAuth.set("cmd-probe-raw", { type: "api_key", key: "!printf sk-cmd-key" });
+			await resolvingAuth.set("cmd-probe-raw", {
+				type: "api_key",
+				key: "!printf sk-cmd-key",
+				origin: "https://api.example.com",
+			});
 
 			await addApiCompatibleProvider({
 				compatibility: "openai",
@@ -664,7 +748,11 @@ describe("custom provider store-backed credentials", () => {
 		);
 		try {
 			// Same agent DB the owned store opens; the value must not be sent raw.
-			await authStorage!.set("owned-probe", { type: "api_key", key: "!printf sk-owned-cmd-key" });
+			await authStorage!.set("owned-probe", {
+				type: "api_key",
+				key: "!printf sk-owned-cmd-key",
+				origin: "https://api.example.com",
+			});
 
 			await addApiCompatibleProvider({
 				compatibility: "openai",
@@ -722,7 +810,10 @@ describe("custom provider store-backed credentials", () => {
 			expect((await readWrittenProvider("literal-cmd-probe")).credential).toBe("store");
 			const resolvingAuth = new AuthStorage(store!, { configValueResolver: resolveConfigValue });
 			await resolvingAuth.reload();
-			expect(await resolvingAuth.peekApiKey("literal-cmd-probe")).toBe("sk-literal-cmd-key");
+			expect(await resolvingAuth.peekApiKey("literal-cmd-probe")).toBeUndefined();
+			expect(await resolvingAuth.peekApiKey("literal-cmd-probe", { baseUrl: "https://api.example.com/v1" })).toBe(
+				"sk-literal-cmd-key",
+			);
 		} finally {
 			fetchSpy.mockRestore();
 		}
@@ -778,7 +869,11 @@ describe("custom provider store-backed credentials", () => {
 				})) as typeof fetch,
 		);
 		try {
-			await authStorage!.set("rejecting-probe", { type: "api_key", key: "!printf sk-cmd-key" });
+			await authStorage!.set("rejecting-probe", {
+				type: "api_key",
+				key: "!printf sk-cmd-key",
+				origin: "https://api.example.com",
+			});
 
 			await addApiCompatibleProvider({
 				compatibility: "openai",
@@ -823,7 +918,11 @@ describe("custom provider store-backed credentials", () => {
 				})) as typeof fetch,
 		);
 		try {
-			await authStorage!.set("passthrough-probe", { type: "api_key", key: "!printf sk-cmd-key" });
+			await authStorage!.set("passthrough-probe", {
+				type: "api_key",
+				key: "!printf sk-cmd-key",
+				origin: "https://api.example.com",
+			});
 
 			await addApiCompatibleProvider({
 				compatibility: "openai",
@@ -869,7 +968,11 @@ describe("custom provider store-backed credentials", () => {
 				})) as typeof fetch,
 		);
 		try {
-			await authStorage!.set("envname-probe", { type: "api_key", key: storedEnvName });
+			await authStorage!.set("envname-probe", {
+				type: "api_key",
+				key: storedEnvName,
+				origin: "https://api.example.com",
+			});
 
 			await addApiCompatibleProvider({
 				compatibility: "openai",
@@ -903,9 +1006,7 @@ describe("custom provider store-backed credentials", () => {
 		try {
 			// The add itself succeeds; only the post-add inspection is unavailable.
 			const unreadableStore = {
-				exportSnapshot: () => {
-					throw new Error("snapshot unavailable");
-				},
+				exportSnapshot: () => authStorage!.exportSnapshot(),
 				set: async () => undefined,
 				remove: async () => undefined,
 				disableCredentialById: () => true,

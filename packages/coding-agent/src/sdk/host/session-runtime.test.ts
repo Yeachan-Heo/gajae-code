@@ -39,6 +39,7 @@ import type {
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "../../session/client-bridge";
+import { ContextClearDeliveryError } from "../../session/context-clear";
 import { SessionManager } from "../../session/session-manager";
 import { SessionHeldError } from "../../session/session-owner-holder";
 import {
@@ -10983,6 +10984,26 @@ describe("post-acceptance invocation terminalization", () => {
 			await harness.stop();
 		} finally {
 			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("context.clear reports a committed clear without exposing IRC append errors", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-clear-delivery-"));
+		const harness = await invocationHarness("clear-delivery", cwd, {
+			clearContext: async () => {
+				throw new ContextClearDeliveryError([new Error("private path"), new Error("busy")], "private path");
+			},
+		});
+		try {
+			const response = await harness.control("context.clear", {}, true);
+			expect(response).toMatchObject({
+				ok: true,
+				result: { cleared: true, warning: "Could not save 2 IRC exchanges." },
+			});
+			expect(JSON.stringify(response)).not.toContain("private path");
+		} finally {
+			await harness.stop();
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});

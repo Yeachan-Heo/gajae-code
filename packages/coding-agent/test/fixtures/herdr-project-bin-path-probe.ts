@@ -72,6 +72,7 @@ try {
 					},
 					setUnavailableModelProfile: () => {},
 					getUnavailableModelProfile: () => undefined,
+					getBackgroundActivity: () => undefined,
 					subscribe: () => () => {},
 					dispose: async () => {},
 				},

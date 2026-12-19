@@ -59,7 +59,7 @@ export async function findApiKey(
 	sessionId?: string,
 	signal?: AbortSignal,
 ): Promise<string | null> {
-	return (await authStorage.getApiKey("zai", sessionId, { signal })) ?? null;
+	return (await authStorage.getApiKey("zai", sessionId, { signal, baseUrl: ZAI_MCP_URL })) ?? null;
 }
 
 async function callZaiTool(apiKey: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {

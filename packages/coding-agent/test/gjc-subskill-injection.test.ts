@@ -11,6 +11,7 @@ import {
 	wrapSubskillBlock,
 } from "../src/extensibility/gjc-plugins";
 import { buildSkillPromptMessage } from "../src/extensibility/skills";
+import { ensureWorkflowSkillActivationSeed } from "../src/hooks/skill-state";
 import { syncSkillActiveState } from "../src/skill-state/active-state";
 
 const fixturesRoot = path.join(import.meta.dir, "fixtures", "gjc-plugins");
@@ -96,6 +97,7 @@ describe("GJC sub-skill prompt injection", () => {
 		const cwd = await tempProject("combined-pack");
 		const result = await resolveSubskillActivationForSkillInvocation({ cwd, skillName: "ralplan", args: "--design" });
 		expect(result.activation).toBeDefined();
+		await ensureWorkflowSkillActivationSeed({ cwd, sessionId: "agent-injection-race", skill: "ralplan" });
 		await syncSkillActiveState({
 			cwd,
 			sessionId: "agent-injection-race",
