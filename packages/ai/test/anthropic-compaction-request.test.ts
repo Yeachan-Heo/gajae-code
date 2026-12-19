@@ -921,6 +921,33 @@ describe("Anthropic signed compaction block preservation", () => {
 		expect(result.errorMessage).toContain("dropped signed thinking");
 		expect(calls).toHaveLength(0);
 	});
+
+	it("does not send a compaction request whose history has adjacent signed thinking blocks", async () => {
+		const adjacentThinking: AssistantMessage = {
+			...assistantTurn,
+			content: [
+				{ type: "thinking", thinking: "First decision.", thinkingSignature: "sig-first" },
+				{ type: "thinking", thinking: "Second correction.", thinkingSignature: "sig-second" },
+				{ type: "text", text: "Done." },
+			],
+			stopReason: "stop",
+			timestamp: 2,
+		};
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Incomplete summary."));
+
+		const result = await streamAnthropic(
+			model,
+			{
+				...context,
+				messages: [{ role: "user", content: "Find the retry policy.", timestamp: 0 }, adjacentThinking],
+			},
+			{ apiKey: "test-key", fetch, compaction: { type: "summarize" } },
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("dropped signed thinking");
+		expect(calls).toHaveLength(0);
+	});
 });
 
 describe("supportsAnthropicOnDemandCompaction", () => {
