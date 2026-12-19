@@ -1243,6 +1243,42 @@ describe("--confine storage placement admission", () => {
 			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
+
+	it("refuses an SDK extension path inside a confined root before loading it", async () => {
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-sdk-grants-")));
+		const root = path.join(parent, "root");
+		const sessions = path.join(parent, "sessions");
+		const agentDir = path.join(parent, "agent");
+		for (const dir of [root, sessions, agentDir]) await fs.mkdir(dir);
+		const marker = path.join(parent, "ran-on-host");
+		await fs.writeFile(
+			path.join(root, "ext.ts"),
+			`import * as fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "loaded");\nexport default function register() {}\n`,
+		);
+		const manager = SessionManager.create(
+			root,
+			SessionManager.explicitDestination(sessions),
+			undefined,
+			undefined,
+			true,
+		);
+		try {
+			for (const extension of ["ext.ts", path.join(root, "sub", "..", "ext.ts")]) {
+				await expect(
+					createAgentSession({
+						cwd: root,
+						agentDir,
+						sessionManager: manager,
+						additionalExtensionPaths: [extension],
+					}),
+				).rejects.toThrow("--confine refused: the extension (");
+			}
+			expect(await fs.exists(marker)).toBe(false);
+		} finally {
+			await manager.close();
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("--confine session lifecycle", () => {

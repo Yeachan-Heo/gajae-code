@@ -400,9 +400,10 @@ export function confinedStorageRefusal(
  * Shared storage-placement admission for confined managers and SDK sessions: the
  * transcript directory and the transcript file's directory must stay outside the
  * model-writable root (or beneath its top-level `.gjc`), and the agent directory, which
- * holds credentials, outside the root altogether. An explicit MCP config file runs on
- * the unsandboxed host, so the model must not be able to rewrite the file a session
- * loads from: it follows the CLI's placement rule.
+ * holds credentials, outside the root altogether. An explicit MCP config file and
+ * explicit extension modules run on the unsandboxed host, so the model must not be able
+ * to rewrite the files a session loads them from: they follow the CLI's placement rule
+ * for `--mcp-config`. (A confined session loads no hook module at all.)
  */
 export function confinedStoragePlacementRefusal(
 	root: string,
@@ -411,6 +412,8 @@ export function confinedStoragePlacementRefusal(
 		readonly sessionFile?: string | undefined;
 		readonly agentDir?: string | undefined;
 		readonly mcpConfigPath?: string | undefined;
+		/** Resolved paths of extension modules the session will load. */
+		readonly extensionPaths?: readonly string[];
 	},
 ): string | undefined {
 	return (
@@ -421,7 +424,12 @@ export function confinedStoragePlacementRefusal(
 		(placement.agentDir
 			? confinedStorageRefusal(root, placement.agentDir, "agent directory", { allowControlDirectory: false })
 			: undefined) ??
-		(placement.mcpConfigPath ? confinedStorageRefusal(root, placement.mcpConfigPath, "MCP config file") : undefined)
+		(placement.mcpConfigPath
+			? confinedStorageRefusal(root, placement.mcpConfigPath, "MCP config file")
+			: undefined) ??
+		placement.extensionPaths
+			?.map(extension => confinedStorageRefusal(root, extension, "extension"))
+			.find(refusal => refusal !== undefined)
 	);
 }
 

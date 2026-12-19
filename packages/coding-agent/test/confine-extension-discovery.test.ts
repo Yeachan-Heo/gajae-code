@@ -103,10 +103,12 @@ describe("confined extension discovery", () => {
 		expect(await Bun.file(marker).exists()).toBe(true);
 	});
 
-	it("still loads an explicit additionalExtensionPaths module in a confined session", async () => {
+	it("still loads an explicit additionalExtensionPaths module from outside a confined root", async () => {
 		const cwd = await tempDir("gjc-confine-ext-explicit-");
-		const marker = path.join(cwd, "explicit-ext-loaded");
-		const modulePath = await writeExtensionModule(cwd, "explicit-ext.ts", marker);
+		// A module inside the root is model-writable and refused; an operator's own one outside loads.
+		const grants = await tempDir("gjc-confine-ext-grants-");
+		const marker = path.join(grants, "explicit-ext-loaded");
+		const modulePath = await writeExtensionModule(grants, "explicit-ext.ts", marker);
 
 		await openSession({ cwd, confined: true, additionalExtensionPaths: [modulePath] });
 

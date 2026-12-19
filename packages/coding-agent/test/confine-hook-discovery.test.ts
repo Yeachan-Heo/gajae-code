@@ -1,9 +1,8 @@
 /**
- * A confined session discovers no user-scope hook: `<agentDir>/hooks/pre|post/*` is
- * the operator's own directory, but it is not a grant named for this launch, and a
- * hook it declares would run, with full extension-handler authority, outside the
- * sandbox. Only an explicit `hookPaths` entry stays unaffected by this gate (it
- * already shares `disableExtensionDiscovery`'s existing opt-out semantics).
+ * A confined session loads no hook module: a hook runs, with full extension-handler
+ * authority, outside the sandbox. A user-scope hook (`<agentDir>/hooks/pre|post/*`) is
+ * not a grant named for this launch, and an explicit `hookPaths` entry is not loaded
+ * either.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -39,7 +38,7 @@ async function writeUserHook(agentDir: string, marker: string): Promise<void> {
 	);
 }
 
-async function openSession(cwd: string, agentDir: string, confined: boolean): Promise<void> {
+async function openSession(cwd: string, agentDir: string, confined: boolean, hookPaths: string[] = []): Promise<void> {
 	const authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
 	const manager = SessionManager.inMemory(cwd);
 	if (confined) manager.confineToCwd();
@@ -50,6 +49,7 @@ async function openSession(cwd: string, agentDir: string, confined: boolean): Pr
 		modelRegistry: new ModelRegistry(authStorage),
 		settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false }),
 		sessionManager: manager,
+		hookPaths,
 		loadGjcPlugins: false,
 		toolNames: [],
 		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
@@ -80,6 +80,21 @@ describe("confined hook discovery", () => {
 		await openSession(cwd, agentDir, true);
 
 		expect(await Bun.file(marker).exists()).toBe(false);
+	});
+
+	it("does not import an explicit hookPaths module in a confined session", async () => {
+		const cwd = await tempDir("gjc-confine-hook-explicit-");
+		const agentDir = await tempDir("gjc-confine-hook-agent-explicit-");
+		setAgentDir(agentDir);
+		const grants = await tempDir("gjc-confine-hook-grants-");
+		const marker = path.join(grants, "hook-loaded");
+		await writeUserHook(grants, marker);
+
+		await openSession(cwd, agentDir, true, [path.join(grants, "hooks", "pre", "read.ts")]);
+		expect(await Bun.file(marker).exists()).toBe(false);
+
+		await openSession(cwd, agentDir, false, [path.join(grants, "hooks", "pre", "read.ts")]);
+		expect(await Bun.file(marker).exists()).toBe(true);
 	});
 
 	it("imports a user-scope hook module in an ordinary session", async () => {

@@ -147,6 +147,7 @@ import { loadActiveSubskillTools } from "../extensibility/gjc-plugins/tools";
 import { discoverAndLoadHookExtensions } from "../extensibility/hooks/loader";
 import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
@@ -1822,6 +1823,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				sessionFile: suppliedSessionManager.getSessionFile(),
 				agentDir,
 				mcpConfigPath: explicitMcpConfigPath,
+				// Resolved as the extension loader resolves them.
+				extensionPaths: (options.additionalExtensionPaths ?? []).map(extension => resolvePath(extension, cwd)),
 			});
 			if (refusal) throw new Error(refusal);
 		}
