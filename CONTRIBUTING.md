@@ -112,7 +112,9 @@ The `CI` workflow publishes a scheduled nightly prerelease from `main` at 04:23 
 
 ## Approval requirement
 
-Merges to `dev` require one approving GitHub review from a write-access maintainer on the exact current head. This is enforced by the repository's native GitHub ruleset.
+Merges to `dev` require one approving GitHub review from a write-access maintainer on the exact current head, and a passing `Dev integration gate` check on a head that is up to date with `dev`. Both are enforced by the repository's native GitHub ruleset. Stacked PRs receive the `Dev integration gate` once their layer is retargeted to `dev`; before that, their `Advisory stack snapshot` is evidence only.
+
+**Ruleset bypass.** People whose role carries ruleset bypass permission, such as the repository owner and maintainers, may bypass these requirements when they explicitly choose to, for example to land an urgent fix or a release backmerge. Bypass is an explicit, per-merge decision by that person, never the default path. Automation and agents acting on a maintainer's account must not bypass unless that maintainer explicitly asks for it on the PR in question.
 
 **Release backmerge note.** `bun run release` automates the propagation of the just-published release commit from `main` into `dev` to keep them in sync. The backmerge runs after the release is tagged and published to main, and creates a pull request to bring the new release commit into dev. This PR must be reviewed and approved by a maintainer before it can be merged, following the same exact-head approval requirement as all other dev merges. The release publication is not blocked by the backmerge PR — if the PR encounters issues during creation, the release is already published and the step reports it, leaving manual synchronization for later correction.
 

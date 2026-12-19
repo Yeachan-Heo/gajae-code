@@ -69,7 +69,7 @@ export class StablePrefix {
 		return this.#snapshot ? cloneJson(this.#snapshot) : null;
 	}
 
-	importSnapshot(snapshot: StablePrefixSnapshot, options: BuildOptions): void {
+	importSnapshot(snapshot: StablePrefixSnapshot, _options: BuildOptions): void {
 		// The snapshot tools were already normalized by `takeSnapshot()` at export
 		// time. Re-normalizing the cloned JSON would apply `normalizeTools` a
 		// second time, which is not idempotent: a tool whose `intent` policy is a
