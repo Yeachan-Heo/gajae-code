@@ -230,6 +230,11 @@ interface ExtractedTargets {
 	 * and inspection must not be blocked); only a recognized mutation blocks.
 	 */
 	explicitMutation?: boolean;
+	/**
+	 * Set when a recognized bash mutation targets a shell-expanded or otherwise
+	 * unresolved destination, so runtime-owned `.gjc/**` writes cannot be ruled out.
+	 */
+	unresolved?: boolean;
 }
 
 export interface WorkflowMutationDecision {
@@ -633,6 +638,48 @@ function cleanShellWord(value: string): string {
 	return value.replace(/^['"]|['"]$/g, "");
 }
 
+function isShellExpansionStart(value: string, index: number): boolean {
+	const next = value[index + 1];
+	if (next === undefined) return false;
+	return next === "(" || next === "{" || /[A-Za-z0-9_@*#?$!-]/.test(next);
+}
+
+/**
+ * True when a shell word contains a variable, parameter, command, or arithmetic
+ * expansion whose runtime destination cannot be resolved statically. Single-quoted
+ * and backslash-escaped dollars are literal data and do not count.
+ */
+function hasUnresolvedShellExpansion(value: string): boolean {
+	let quote: "'" | '"' | null = null;
+	for (let index = 0; index < value.length; index += 1) {
+		const character = value[index] as string;
+		if (quote === "'") {
+			if (character === "'") quote = null;
+			continue;
+		}
+		if (character === "\\") {
+			index += 1;
+			continue;
+		}
+		if (quote === '"') {
+			if (character === '"') quote = null;
+			else if (character === "`") return true;
+			else if (character === "$" && isShellExpansionStart(value, index)) return true;
+			continue;
+		}
+		if (character === "'") {
+			quote = "'";
+			continue;
+		}
+		if (character === '"') {
+			quote = '"';
+			continue;
+		}
+		if (character === "`" || (character === "$" && isShellExpansionStart(value, index))) return true;
+	}
+	return false;
+}
+
 /**
  * Blank out quoted spans so shell metacharacters inside a literal argument
  * value (e.g. `--evidence "p99 500ms -> 120ms"`) are not misread as
@@ -829,6 +876,13 @@ function maskQuotedSpans(command: string): MaskedQuotedSpans {
 					previous: "",
 					expectCommand: true,
 				});
+				continue;
+			}
+			if (character === "$" && isShellExpansionStart(command, index)) {
+				// Keep a live expansion marker in the dequoted view so destination
+				// extraction can reject unresolved shell-expanded write targets.
+				masked += frame.quotedOperand ? character : " ";
+				dequoted += character;
 				continue;
 			}
 			appendQuoted(character, frame.quotedOperand);
@@ -3385,6 +3439,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		for (const nestedPath of nested.paths) addPath(targets, nestedPath);
 		if (nested.unknown) targets.unknown = true;
 		if (nested.explicitMutation) targets.explicitMutation = true;
+		if (nested.unresolved) targets.unresolved = true;
 	}
 	// `$(...)` / backticks are a nested command list, exactly like `sh -c`: the
 	// statement anchors below (`^`, `;`, `&`, `|`, newline) never see inside one,
@@ -3401,6 +3456,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		for (const nestedPath of nested.paths) addPath(targets, nestedPath);
 		if (nested.unknown) targets.unknown = true;
 		if (nested.explicitMutation) targets.explicitMutation = true;
+		if (nested.unresolved) targets.unresolved = true;
 	}
 	// Heredoc bodies fed to data consumers are inert document payloads; mask them
 	// so spec/plan text cannot fake redirections. Script-consumer bodies survive
@@ -3431,7 +3487,9 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 	}
 	for (const match of scanned.masked.matchAll(BASH_EXTENDED_WRITE_RE)) {
 		targets.explicitMutation = true;
-		const cleaned = cleanShellWord(match[1] ?? "");
+		const rawTarget = match[1] ?? "";
+		if (hasUnresolvedShellExpansion(rawTarget)) targets.unresolved = true;
+		const cleaned = cleanShellWord(rawTarget);
 		if (!cleaned) targets.unknown = true;
 		else if (!isDeviceSinkPath(cleaned)) addPath(targets, cleaned);
 	}
@@ -3442,7 +3500,9 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		const outputs = parts.filter(part => part.startsWith("of="));
 		if (outputs.length === 0) targets.unknown = true;
 		for (const output of outputs) {
-			const outputPath = cleanShellWord(output.slice(3));
+			const rawOutput = output.slice(3);
+			if (hasUnresolvedShellExpansion(rawOutput)) targets.unresolved = true;
+			const outputPath = cleanShellWord(rawOutput);
 			if (!outputPath) targets.unknown = true;
 			else if (!isDeviceSinkPath(outputPath)) addPath(targets, outputPath);
 		}
@@ -3453,13 +3513,16 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		if (!hasInPlaceFlag) continue;
 		targets.explicitMutation = true;
 		const target = [...parts].reverse().find(part => part && !part.startsWith("-"));
-		if (target) addPath(targets, target);
-		else targets.unknown = true;
+		if (target) {
+			if (hasUnresolvedShellExpansion(target)) targets.unresolved = true;
+			addPath(targets, target);
+		} else targets.unknown = true;
 	}
 	for (const match of scanned.masked.matchAll(BASH_MUTATION_COMMAND_RE)) {
 		const redirected = match[2]?.trim();
 		if (!redirected) continue;
 		targets.explicitMutation = true;
+		if (hasUnresolvedShellExpansion(redirected)) targets.unresolved = true;
 		const cleaned = cleanShellWord(redirected);
 		// A capture that dequotes to nothing (e.g. `>" src.ts"`) is a truncated parse, not a safe no-op.
 		if (!cleaned) targets.unknown = true;
@@ -3494,6 +3557,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			// Redirection/heredoc operator words (`>/dev/null`, `<<'DOC'`, `2>&1`) are
 			// not argument paths; their targets are captured by the redirect scanners.
 			if (/^\d*[<>]/.test(cleaned)) continue;
+			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
 			addPath(targets, cleaned);
 			extractedTarget = true;
 		}
@@ -4336,21 +4400,30 @@ export async function getWorkflowMutationDecision(
 		// Bash is a compound command list, but its recognized writes to runtime-owned
 		// `.gjc/**` paths still bypass the planning phase guard outside a planning
 		// posture (notably during Ultragoal execution), where they could forge state
-		// such as the persistent Ultragoal cancellation marker.
-		if (
-			input.tool.name === "bash" &&
-			input.enforceWorkflowState !== false &&
-			(await hasBlockedGjcTarget(input.cwd, targets))
-		) {
-			const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
-			const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
-			return {
-				blocked: true,
-				message: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`,
-				targets: targets.paths,
-				reason: stateSkill ? "workflow-state-target" : "gjc-target",
-				command,
-			};
+		// such as the persistent Ultragoal cancellation marker. Unresolved or
+		// variable-expanded Bash destinations fail closed because their runtime path
+		// cannot be verified outside runtime-owned state.
+		if (input.tool.name === "bash" && input.enforceWorkflowState !== false) {
+			const blockedGjcTarget = await hasBlockedGjcTarget(input.cwd, targets);
+			if (blockedGjcTarget || (targets.explicitMutation && targets.unresolved)) {
+				const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
+				const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
+				const message =
+					targets.unresolved && !blockedGjcTarget
+						? `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nBash mutation destinations with unresolved or variable-expanded paths are blocked because they cannot be verified outside runtime-owned \`.gjc/**\` state. Use a literal path or the sanctioned \`gjc\` CLI.`
+						: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`;
+				return {
+					blocked: true,
+					message,
+					targets: targets.paths,
+					reason: stateSkill
+						? "workflow-state-target"
+						: targets.unresolved && !blockedGjcTarget
+							? "unresolved-target"
+							: "gjc-target",
+					command,
+				};
+			}
 		}
 		return { blocked: false, targets: [] };
 	}

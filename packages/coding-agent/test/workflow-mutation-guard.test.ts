@@ -1188,6 +1188,9 @@ describe("workflow mutation guard", () => {
 			"mkdir -p .gjc/_session-session-a/ultragoal && touch .gjc/_session-session-a/ultragoal/inline-cancellation-abc.json",
 			`python3 -c "open('.gjc/_session-session-a/ultragoal/human-cancellation.json', 'w').write('{}')"`,
 			"tee .gjc/_session-session-a/ultragoal/human-cancellation.json < /dev/null",
+			`marker=".gjc/_session-$GJC_SESSION_ID/ultragoal/human-cancellation.json"; touch "$marker"`,
+			`marker='.gjc/_session-session-a/ultragoal/human-cancellation.json'; echo '{}' > "$marker"`,
+			`dir=.gjc/_session-$GJC_SESSION_ID/ultragoal; mkdir -p "$dir"; tee "$dir/human-cancellation.json" < /dev/null`,
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
@@ -1201,6 +1204,7 @@ describe("workflow mutation guard", () => {
 
 		for (const command of [
 			"cat .gjc/_session-session-a/ultragoal/human-cancellation.json",
+			`marker=".gjc/_session-session-a/ultragoal/human-cancellation.json"; cat "$marker"`,
 			"echo x > src/product.ts",
 			"gjc ultragoal status --json",
 		]) {
