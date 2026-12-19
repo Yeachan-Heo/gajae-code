@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -151,6 +151,71 @@ describe("project skill trust stays on the user config", () => {
 			expect(names).toContain(SKILL_NAME);
 		} finally {
 			await settings.close();
+		}
+	});
+
+	it("keeps legacy user skills out of project scope when HOME is a symlink alias", async () => {
+		if (process.platform === "win32") return;
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-home-alias-"));
+		roots.push(root);
+		const physicalHome = path.join(root, "home-real");
+		const homeAlias = path.join(root, "home-link");
+		const workspace = path.join(physicalHome, ".gjc", "workspace");
+		const skillDir = path.join(physicalHome, ".gjc", "skills", "legacy-user-skill");
+		await fs.mkdir(workspace, { recursive: true });
+		await fs.mkdir(skillDir, { recursive: true });
+		await Bun.write(
+			path.join(skillDir, "SKILL.md"),
+			["---", "name: legacy-user-skill", "description: user skill", "---", "", "# body"].join("\n"),
+		);
+		await fs.symlink(physicalHome, homeAlias, "dir");
+		const agentDir = path.join(homeAlias, ".gjc", "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		const settings = await Settings.loadReadonly({ cwd: workspace, agentDir });
+		try {
+			const baseOptions = {
+				...settings.getGroup("skills"),
+				enabled: true,
+				cwd: workspace,
+				home: homeAlias,
+				agentDir,
+				disabledExtensions: settings.get("disabledExtensions"),
+			};
+			const projectOnly = await loadSkills({
+				...baseOptions,
+				trustProjectSkills: true,
+				trustUserSkills: false,
+			});
+			expect(projectOnly.skills.map(skill => skill.name)).not.toContain("legacy-user-skill");
+			const userOnly = await loadSkills({
+				...baseOptions,
+				trustProjectSkills: false,
+				trustUserSkills: true,
+			});
+			expect(userOnly.skills.map(skill => skill.name)).toContain("legacy-user-skill");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("does not load project skills from a foreign-owned project .gjc", async () => {
+		if (process.platform === "win32") return;
+		const uid = process.getuid?.();
+		if (uid === undefined) return;
+		const getuid = vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+		try {
+			const { settings, names } = await loadProjectSkill({
+				globalSkills: { enabled: true, trustProjectSkills: true },
+				surface: "gjc-settings",
+				projectSkills: { trustProjectSkills: true },
+			});
+			try {
+				expect(names).not.toContain(SKILL_NAME);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			getuid.mockRestore();
 		}
 	});
 });

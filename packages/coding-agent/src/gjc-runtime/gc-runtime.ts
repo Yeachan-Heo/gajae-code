@@ -1151,7 +1151,18 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
 	// retire an unopened session before that migration has a chance to run.
 	const legacyLocalRoots = path.join(resolveTempRoot(env), "gjc-local");
 	try {
-		for (const name of await fsp.readdir(legacyLocalRoots)) ids.add(name);
+		const legacyParentStat = await fsp.lstat(legacyLocalRoots);
+		const uid = process.getuid?.();
+		const ownedLegacyParent =
+			process.platform === "win32" ||
+			(legacyParentStat.isDirectory() &&
+				!legacyParentStat.isSymbolicLink() &&
+				uid !== undefined &&
+				legacyParentStat.uid === uid &&
+				(legacyParentStat.mode & 0o022) === 0);
+		if (ownedLegacyParent) {
+			for (const name of await fsp.readdir(legacyLocalRoots)) ids.add(name);
+		}
 	} catch (error) {
 		if (!isEnoent(error)) incomplete("legacy_local_root_parent_unreadable");
 	}
