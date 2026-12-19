@@ -8,6 +8,8 @@ import {
 import type { AssistantMessage, Model } from "@gajae-code/ai/types";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import type { ResponseStreamEvent } from "openai/resources/responses/responses";
+import { withProviderSafetyStopAdapterInvocation } from "../src/adapter-internals/provider-safety-stop";
+import { isProviderSafetyStopAuthenticated } from "../src/utils/provider-safety-stop";
 import { createResponsesOutput } from "./helpers";
 
 // A generic Responses failure arrives inside an HTTP 200 stream — as a
@@ -233,6 +235,67 @@ describe("Responses provider: generic terminal error codes", () => {
 		]);
 		expect((incomplete as Error).message).toBe("incomplete: max_output_tokens");
 		expect(transportFailureFacts(incomplete)).toBeUndefined();
+	});
+});
+
+describe("Responses provider: structured refusal parts", () => {
+	test("classifies a completed refusal part as a provider safety stop instead of summary text", async () => {
+		const refusalText = "I cannot help with that.";
+		const messageItem = {
+			type: "message",
+			id: "msg_refusal",
+			role: "assistant",
+			status: "completed",
+			content: [{ type: "refusal", refusal: refusalText }],
+		};
+		const events = [
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { ...messageItem, status: "in_progress", content: [] },
+			},
+			{
+				type: "response.content_part.added",
+				output_index: 0,
+				item_id: "msg_refusal",
+				content_index: 0,
+				part: { type: "refusal", refusal: "" },
+			},
+			{
+				type: "response.refusal.delta",
+				output_index: 0,
+				item_id: "msg_refusal",
+				content_index: 0,
+				delta: refusalText,
+			},
+			{ type: "response.output_item.done", output_index: 0, item: messageItem },
+			{
+				type: "response.completed",
+				response: {
+					id: "resp_refusal",
+					status: "completed",
+					output: [messageItem],
+					usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+				},
+			},
+		];
+		const previousFetch = globalThis.fetch;
+		globalThis.fetch = sseFetch(events);
+		try {
+			const result = await streamOpenAIResponses(
+				makeModel(),
+				{ messages: [{ role: "user", content: "Summarize", timestamp: Date.now() }] },
+				withProviderSafetyStopAdapterInvocation({ apiKey: "test-key" }),
+			).result();
+
+			expect(result.stopReason).toBe("error");
+			expect(result.errorKind).toBe("provider_safety_stop");
+			expect(result.errorMessage).toBe(`Refusal: ${refusalText}`);
+			expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: refusalText }));
+			expect(isProviderSafetyStopAuthenticated(result)).toBe(true);
+		} finally {
+			globalThis.fetch = previousFetch;
+		}
 	});
 });
 

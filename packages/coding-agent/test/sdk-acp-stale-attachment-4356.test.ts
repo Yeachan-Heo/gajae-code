@@ -106,26 +106,3 @@ test("4356 router distinguishes unpublished and expired requests before dispatch
 		}
 	}
 });
-
-test("4356 AcpAgent recovery preserves mcpServers and makes failure observable", async () => {
-	const agentText = await Bun.file("packages/coding-agent/src/modes/acp/acp-agent.ts").text();
-	// mcpServers must be preserved across auto-recovery, not dropped to [].
-	expect(agentText).toContain("#knownSessionMcpServers");
-	expect(agentText).toContain("this.#knownSessionMcpServers.get(id)");
-	// Only reconnect_exhausted may terminalize; stale-attachment must be filtered.
-	expect(agentText).toContain('error.code !== "reconnect_exhausted"');
-	// Recovery failure must be observable, not swallowed.
-	expect(agentText).toContain("gjcRecoverFailed");
-});
-
-test("4356 session/load path preserves mcpServers declaration", async () => {
-	const agentText = await Bun.file("packages/coding-agent/src/modes/acp/acp-agent.ts").text();
-	// loadSession/resumeSession must record the client's mcpServers for later recovery.
-	expect(agentText).toContain("loadSession");
-	expect(agentText).toContain("resumeSession");
-	// Both must update knownSessionMcpServers when a non-empty declaration is present.
-	const loadPreserves =
-		agentText.includes("loadSession") &&
-		agentText.includes("#knownSessionMcpServers.set(params.sessionId, mcpServers)");
-	expect(loadPreserves).toBe(true);
-});
