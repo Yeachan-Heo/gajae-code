@@ -5243,7 +5243,7 @@ export function createNotificationsExtension(
 		// adapter connections (explicit router role or the narrow legacy
 		// observer+turn-stream signature) must be blocked from replay and live
 		// delivery while this host is opted out.
-		const notificationsOptOut = hardOptOut || !notificationsEnabledForSession;
+		const notificationsOptOut = hardOptOut || (needsConsent && !notificationsEnabledForSession);
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
 		const lifecycleRequired = lifecycleStartupCapability !== undefined;
