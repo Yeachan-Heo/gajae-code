@@ -13,6 +13,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Model, Usage } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
+import { getBundledModel } from "@gajae-code/ai/models";
 import { generateBranchSummary } from "../src/compaction/branch-summarization";
 import { compact, DEFAULT_COMPACTION_SETTINGS, generateHandoff, generateSummary } from "../src/compaction/compaction";
 import { createFileOps } from "../src/compaction/utils";
@@ -195,6 +196,68 @@ describe("turn-prefix summarization classifies provider refusals (#8204)", () =>
 		expect(error.name).toBe("SummarizationRefusedError");
 		expect(error.message).toContain("Turn prefix summarization failed");
 		expect(error.message).toContain("Refusal (reasoning_extraction)");
+	});
+});
+
+describe("generateSummary classifies completed Responses API refusals (#8204)", () => {
+	it("raises the typed refusal error for a completed Responses refusal part", async () => {
+		const model = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses"> | undefined;
+		if (!model) throw new Error("Expected bundled OpenAI Responses model");
+		const refusalText = "I cannot help with that.";
+		const messageItem = {
+			type: "message",
+			id: "msg_refusal",
+			role: "assistant",
+			status: "completed",
+			content: [{ type: "refusal", refusal: refusalText }],
+		};
+		const sse = `${[
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { ...messageItem, status: "in_progress", content: [] },
+			},
+			{
+				type: "response.content_part.added",
+				output_index: 0,
+				item_id: "msg_refusal",
+				content_index: 0,
+				part: { type: "refusal", refusal: "" },
+			},
+			{
+				type: "response.refusal.delta",
+				output_index: 0,
+				item_id: "msg_refusal",
+				content_index: 0,
+				delta: refusalText,
+			},
+			{ type: "response.output_item.done", output_index: 0, item: messageItem },
+			{
+				type: "response.completed",
+				response: {
+					id: "resp_refusal",
+					status: "completed",
+					output: [messageItem],
+					usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+				},
+			},
+		]
+			.map(event => `data: ${JSON.stringify(event)}`)
+			.join("\n\n")}\n\n`;
+		const previousFetch = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response(sse, {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			})) as unknown as typeof fetch;
+		try {
+			const error = await caught(generateSummary([userMessage("hello")], model, 4096, "k"));
+
+			expect(error.name).toBe("SummarizationRefusedError");
+			expect(error.message).toContain(`Summarization failed: Refusal: ${refusalText}`);
+		} finally {
+			globalThis.fetch = previousFetch;
+		}
 	});
 });
 

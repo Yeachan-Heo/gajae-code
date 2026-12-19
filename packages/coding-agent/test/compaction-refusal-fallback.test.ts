@@ -43,16 +43,21 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 	});
 
 	async function createSession(
-		order: "codex-first" | "anthropic-first" = "codex-first",
+		order: "codex-first" | "anthropic-first" | "openai-responses-first" = "codex-first",
 		configureModels?: (modelsPath: string) => Promise<void>,
 	) {
 		const codexModel = getBundledModel("openai-codex", "gpt-5.4-mini");
 		const anthropicModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!codexModel || !anthropicModel) {
+		const openAIResponsesModel = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses"> | undefined;
+		if (!codexModel || !anthropicModel || !openAIResponsesModel) {
 			throw new Error("Expected bundled test models to exist");
 		}
 		const [currentModel, fallbackModel] =
-			order === "codex-first" ? [codexModel, anthropicModel] : [anthropicModel, codexModel];
+			order === "codex-first"
+				? [codexModel, anthropicModel]
+				: order === "openai-responses-first"
+					? [openAIResponsesModel, anthropicModel]
+					: [anthropicModel, codexModel];
 
 		// Remote compaction stays off so an OpenAI candidate runs the same local
 		// summary calls as every other candidate instead of a network request.
@@ -71,6 +76,7 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.setRuntimeApiKey(codexModel.provider, "codex-token");
 		authStorage.setRuntimeApiKey(anthropicModel.provider, "anthropic-token");
+		authStorage.setRuntimeApiKey(openAIResponsesModel.provider, "openai-token");
 		const modelsPath = path.join(tempDir.path(), "models.yml");
 		await configureModels?.(modelsPath);
 		modelRegistry = new ModelRegistry(authStorage, modelsPath);
@@ -165,6 +171,80 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 			`Compaction recovery switched model from ${currentModel.provider}/${currentModel.id} to ${fallbackModel.provider}/${fallbackModel.id}`,
 		);
 		expect(substitution?.message).toContain("Refusal (reasoning_extraction)");
+	});
+
+	it("treats a completed Responses refusal part as a refusal and compacts with the next candidate", async () => {
+		const { currentModel, fallbackModel } = await createSession("openai-responses-first");
+		const refusalText = "I cannot help with that.";
+		const messageItem = {
+			type: "message",
+			id: "msg_refusal",
+			role: "assistant",
+			status: "completed",
+			content: [{ type: "refusal", refusal: refusalText }],
+		};
+		const sse = `${[
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { ...messageItem, status: "in_progress", content: [] },
+			},
+			{
+				type: "response.content_part.added",
+				output_index: 0,
+				item_id: "msg_refusal",
+				content_index: 0,
+				part: { type: "refusal", refusal: "" },
+			},
+			{
+				type: "response.refusal.delta",
+				output_index: 0,
+				item_id: "msg_refusal",
+				content_index: 0,
+				delta: refusalText,
+			},
+			{ type: "response.output_item.done", output_index: 0, item: messageItem },
+			{
+				type: "response.completed",
+				response: {
+					id: "resp_refusal",
+					status: "completed",
+					output: [messageItem],
+					usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+				},
+			},
+		]
+			.map(event => `data: ${JSON.stringify(event)}`)
+			.join("\n\n")}\n\n`;
+		const previousFetch = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response(sse, {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			})) as unknown as typeof fetch;
+		const originalCompleteSimple = ai.completeSimple;
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async (...args) => {
+			const [model] = args;
+			if (model.provider === currentModel.provider) return originalCompleteSimple(...args);
+			return summaryResponse(model, "fallback summary") as never;
+		});
+		try {
+			const result = await session.compact();
+
+			expect(result.summary).toContain("fallback summary");
+			expect(result.summary).not.toContain(refusalText);
+			const compactionEntry = session.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+			expect(compactionEntry?.type).toBe("compaction");
+			if (compactionEntry?.type === "compaction") {
+				expect(compactionEntry.summary).toContain("fallback summary");
+				expect(compactionEntry.summary).not.toContain(refusalText);
+			}
+			const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
+			expect(providers).toContain(currentModel.provider);
+			expect(providers).toContain(fallbackModel.provider);
+		} finally {
+			globalThis.fetch = previousFetch;
+		}
 	});
 
 	it("falls back through the ordered default-role chain when the active model refuses", async () => {

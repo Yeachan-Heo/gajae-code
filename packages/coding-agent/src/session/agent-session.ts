@@ -32129,7 +32129,14 @@ export class AgentSession {
 	): Promise<CompactionResult> {
 		// Agent-level providers refuse maintenance calls by contract; skip them in
 		// the manual chain instead of stopping on a guaranteed non-refusal failure.
-		const candidates = this.#getCompactionModelCandidates().filter(modelSupportsMaintenanceCalls);
+		const allCandidates = this.#getCompactionModelCandidates();
+		const candidates = allCandidates.filter(modelSupportsMaintenanceCalls);
+		if (candidates.length === 0 && allCandidates.length > 0) {
+			const ineligible = allCandidates.map(model => `${model.provider}/${model.id}`).join(", ");
+			throw new Error(
+				`Compaction requires a model that can serve maintenance calls, but ${ineligible} cannot. Select a text model or assign an eligible fallback via modelRoles.default.`,
+			);
+		}
 		const telemetry = resolveTelemetry(this.agent.telemetry, this.sessionId);
 		let previousCandidate: Model | undefined;
 		let previousFailure: unknown;
