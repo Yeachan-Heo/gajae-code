@@ -4,6 +4,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	AUTH_BROKER_EPOCH_HEADER,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
 	AuthBrokerClient,
 	AuthBrokerError,
 	AuthBrokerReceiptAuthorityError,
@@ -1009,6 +1012,23 @@ describe("PR 7930 public routing regressions", () => {
 			sharedLocal.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
 			await sharedBrokerStorage.reload();
 			expect(sharedBrokerStorage.listCredentialInventory()).toEqual([]);
+			// A base-version broker exports auth_credentials directly without marker filtering.
+			expect(sharedBrokerStorage.exportSnapshot().credentials).toEqual([]);
+			const raw = new Database(sharedPath, { readonly: true });
+			try {
+				const authRows = raw
+					.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM auth_credentials WHERE provider = ?")
+					.get(`${AUTHORITY}:${PROVIDER}`);
+				expect(authRows?.count).toBe(0);
+				const localRows = raw
+					.query<{ count: number }, [string]>(
+						"SELECT COUNT(*) AS count FROM auth_broker_local_credentials WHERE provider = ?",
+					)
+					.get(`${AUTHORITY}:${PROVIDER}`);
+				expect(localRows?.count).toBe(1);
+			} finally {
+				raw.close();
+			}
 			const pulled = await client.fetchSnapshot();
 			if (pulled.status !== 200) throw new Error("Missing refreshed snapshot");
 			expect(pulled.snapshot.credentials).toEqual([]);
@@ -1108,5 +1128,127 @@ describe("PR 7930 public routing regressions", () => {
 		expect(
 			local.resolveFallbackPinReconciliation(AUTHORITY, PROVIDER, 42, "replacement-incarnation"),
 		).toBeUndefined();
+	});
+
+	test("R20 snapshot incarnation is version-negotiated independently of the epoch header", async () => {
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const legacy = await fetch(`${server.url}/v1/snapshot`, {
+			headers: { authorization: "Bearer token", [AUTH_BROKER_EPOCH_HEADER]: "1" },
+		});
+		expect(legacy.status).toBe(200);
+		const legacyBody = (await legacy.json()) as Record<string, unknown>;
+		expect(typeof legacyBody.epoch).toBe("string");
+		expect("incarnation" in legacyBody).toBe(false);
+
+		const negotiated = await fetch(`${server.url}/v1/snapshot`, {
+			headers: {
+				authorization: "Bearer token",
+				[AUTH_BROKER_EPOCH_HEADER]: "1",
+				[AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER]: AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
+			},
+		});
+		expect(negotiated.status).toBe(200);
+		const negotiatedBody = (await negotiated.json()) as Record<string, unknown>;
+		expect(negotiatedBody.incarnation).toBe(incarnation);
+	});
+
+	test("R20 stream snapshots keep the legacy shape for base clients without the incarnation header", async () => {
+		const controller = new AbortController();
+		try {
+			const response = await fetch(`${server.url}/v1/snapshot/stream`, {
+				headers: { authorization: "Bearer token", [AUTH_BROKER_EPOCH_HEADER]: "1" },
+				signal: controller.signal,
+			});
+			expect(response.status).toBe(200);
+			const reader = response.body?.getReader();
+			if (!reader) throw new Error("missing stream body");
+			const { value } = await reader.read();
+			controller.abort();
+			const text = new TextDecoder().decode(value);
+			const dataLine = text.split("\n").find(line => line.startsWith("data: "));
+			if (!dataLine) throw new Error("missing snapshot event");
+			const event = JSON.parse(dataLine.slice(6)) as Record<string, unknown>;
+			expect(typeof event.epoch).toBe("string");
+			expect("incarnation" in event).toBe(false);
+		} finally {
+			controller.abort();
+		}
+	});
+
+	test("R20 delayed snapshot cannot reconcile a legacy pin through an unbound incarnation", async () => {
+		const client = new AuthBrokerClient({ url: server.url, token: "token" });
+		const offlineRemote = new RemoteAuthCredentialStore({ client, streamSnapshots: false });
+		const offlineStore = new HybridAuthCredentialStore({
+			broker: offlineRemote,
+			local,
+			brokerAuthority: AUTHORITY,
+		});
+		try {
+			local.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+			local.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, {
+				type: "oauth",
+				access: "fallback-access",
+				refresh: "fallback-refresh",
+				expires: Date.now() + 3_600_000,
+				email: "fallback@example.com",
+			});
+			const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+			await offlineRemote.refreshSnapshot();
+			expect(offlineRemote.brokerIncarnation).toBe(incarnation);
+			local.writeFallbackPinReconciliation(
+				AUTHORITY,
+				PROVIDER,
+				42,
+				{ kind: "email", value: "fallback@example.com" },
+				incarnation,
+			);
+			expect(offlineStore.resolveFallbackCredentialPin(PROVIDER, 42)).toBeUndefined();
+		} finally {
+			offlineRemote.close();
+		}
+	});
+
+	test("R20 schema v10 migration moves pre-existing fallback rows out of auth_credentials", async () => {
+		const migrationDir = await fs.mkdtemp(path.join(os.tmpdir(), "pr7930-migration-"));
+		const dbPath = path.join(migrationDir, "agent.db");
+		try {
+			const opened = await SqliteAuthCredentialStore.open(dbPath);
+			opened.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+			opened.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
+			opened.close();
+			const raw = new Database(dbPath);
+			try {
+				raw.run("UPDATE auth_schema_version SET version = 9");
+				raw.run(
+					"INSERT INTO auth_credentials (id, provider, credential_type, data, identity_key, revision, created_at, updated_at) SELECT id, provider, credential_type, data, identity_key, revision, created_at, updated_at FROM auth_broker_local_credentials",
+				);
+				raw.run("DELETE FROM auth_broker_local_credentials");
+			} finally {
+				raw.close();
+			}
+			const migrated = await SqliteAuthCredentialStore.open(dbPath);
+			try {
+				expect(migrated.listAuthCredentials(`${AUTHORITY}:${PROVIDER}`)).toHaveLength(1);
+			} finally {
+				migrated.close();
+			}
+			const verify = new Database(dbPath, { readonly: true });
+			try {
+				const authRows = verify
+					.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM auth_credentials WHERE provider = ?")
+					.get(`${AUTHORITY}:${PROVIDER}`);
+				expect(authRows?.count).toBe(0);
+				const localRows = verify
+					.query<{ count: number }, [string]>(
+						"SELECT COUNT(*) AS count FROM auth_broker_local_credentials WHERE provider = ?",
+					)
+					.get(`${AUTHORITY}:${PROVIDER}`);
+				expect(localRows?.count).toBe(1);
+			} finally {
+				verify.close();
+			}
+		} finally {
+			await fs.rm(migrationDir, { recursive: true, force: true });
+		}
 	});
 });

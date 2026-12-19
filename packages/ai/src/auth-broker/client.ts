@@ -34,6 +34,8 @@ import {
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
 	AUTH_BROKER_REPLACE_RECEIPT_HEADER,
 	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
 } from "./types";
 import {
 	credentialDisableResponseSchema,
@@ -188,6 +190,7 @@ export class AuthBrokerClient {
 		const path = `/v1/snapshot${query.size > 0 ? `?${query.toString()}` : ""}`;
 		const headers: Record<string, string> = {};
 		headers[AUTH_BROKER_EPOCH_HEADER] = "1";
+		headers[AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER] = AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION;
 		if (opts.ifGenerationGt !== undefined) {
 			const validator = opts.ifEpoch ? `${opts.ifEpoch}:${opts.ifGenerationGt}` : String(opts.ifGenerationGt);
 			headers["If-None-Match"] = `"${validator}"`;
@@ -247,6 +250,7 @@ export class AuthBrokerClient {
 			Accept: "text/event-stream",
 			Authorization: `Bearer ${this.#token}`,
 			[AUTH_BROKER_EPOCH_HEADER]: "1",
+			[AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER]: AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
 		};
 		if (opts.signal?.aborted) {
 			throw new AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });

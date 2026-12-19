@@ -2279,7 +2279,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		credentialScopeLeased = true;
 		const activeCredentialStoreIdentity =
 			authStorage.credentialStoreIdentity ?? startupAuthConfig?.credentialStoreIdentity;
-		const persistedPinStoreMatches = startupAuthConfig?.credentialPinStoreIdentity === activeCredentialStoreIdentity;
+		const persistedPinStoreIdentity = startupAuthConfig?.credentialPinStoreIdentity;
+		const persistedPinStoreMatches = persistedPinStoreIdentity === activeCredentialStoreIdentity;
+		const legacyBrokerPinSameAuthority =
+			persistedPinStoreIdentity?.startsWith("broker:") === true &&
+			!persistedPinStoreIdentity.includes("#") &&
+			activeCredentialStoreIdentity !== undefined &&
+			(activeCredentialStoreIdentity === persistedPinStoreIdentity ||
+				activeCredentialStoreIdentity.startsWith(`${persistedPinStoreIdentity}#`));
 		let configuredPins = startupAuthConfig?.credentialPins ?? {};
 		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
 			try {
@@ -2428,10 +2435,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						pin.kind === "org") &&
 					typeof pin.value === "string"
 				) {
+					const recordStoreIdentity = parseCredentialStoreIdentity(record.credentialStoreIdentity);
 					if (
 						pin.kind === "id" &&
 						(!activeCredentialStoreIdentity ||
-							parseCredentialStoreIdentity(record.credentialStoreIdentity) !== activeCredentialStoreIdentity)
+							recordStoreIdentity !== activeCredentialStoreIdentity ||
+							(recordStoreIdentity?.startsWith("broker:") && !recordStoreIdentity.includes("#")))
 					) {
 						throw new Error("Durable numeric credential pin authority changed");
 					}
@@ -2483,11 +2492,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					continue;
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
-				if (selector.kind === "id" && !persistedPinStoreMatches) {
-					logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
-						provider: sanitizeProviderForLog(provider),
-					});
-					continue;
+				if (selector.kind === "id") {
+					if (legacyBrokerPinSameAuthority) {
+						authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+						authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+						logger.warn(
+							"Legacy numeric broker credential pin is unavailable; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+							{ provider: sanitizeProviderForLog(provider) },
+						);
+						continue;
+					}
+					if (!persistedPinStoreMatches) {
+						logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
+							provider: sanitizeProviderForLog(provider),
+						});
+						continue;
+					}
 				}
 				// A configured pin outlives the account it names: the row may since have
 				// been removed or disabled (for example after a failed OAuth refresh).

@@ -8915,7 +8915,7 @@ type SerializedCredentialRecord = {
 	identityKey: string | null;
 };
 
-const AUTH_SCHEMA_VERSION = 9;
+const AUTH_SCHEMA_VERSION = 10;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 function normalizeStoredAccountId(accountId: string | null | undefined): string | null {
@@ -9212,21 +9212,30 @@ export async function inspectBrokerLocalRecoveryState(dbPath: string): Promise<B
 	}
 }
 
+interface CredentialTableStatements {
+	tableName: "auth_credentials" | "auth_broker_local_credentials";
+	listActive: Statement;
+	listActiveByProvider: Statement;
+	listAll: Statement;
+	listAllByProvider: Statement;
+	listDisabledByProvider: Statement;
+	update: Statement;
+	delete: Statement;
+	deleteIfMatches: Statement;
+	deleteIfRevision: Statement;
+	deleteByProvider: Statement;
+	hardDelete: Statement;
+}
+
 export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#db: Database;
 	#ownedStatements: Statement[] = [];
-	#listActiveStmt: Statement;
-	#listActiveByProviderStmt: Statement;
-	#listAllStmt: Statement;
-	#listAllByProviderStmt: Statement;
-	#listDisabledByProviderStmt: Statement;
-	#insertStmt: Statement;
-	#updateStmt: Statement;
-	#deleteStmt: Statement;
-	#deleteIfMatchesStmt: Statement;
-	#deleteIfRevisionStmt: Statement;
-	#deleteByProviderStmt: Statement;
-	#hardDeleteStmt: Statement;
+	#authCredentialStatements: CredentialTableStatements;
+	#localCredentialStatements: CredentialTableStatements;
+	#insertAuthCredentialStmt: Statement;
+	#insertLocalCredentialStmt: Statement;
+	#isLocalProviderStmt: Statement;
+	#isLocalCredentialIdStmt: Statement;
 	#getCacheStmt: Statement;
 	#getCacheIncludingExpiredStmt: Statement;
 	#upsertCacheStmt: Statement;
@@ -9240,40 +9249,20 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#db = db;
 		this.#initializeSchema();
 
-		this.#listActiveStmt = this.#prepareOwnedStatement(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE disabled_cause IS NULL ORDER BY id ASC",
-		);
-		this.#listActiveByProviderStmt = this.#prepareOwnedStatement(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL ORDER BY id ASC",
-		);
-		this.#listAllStmt = this.#prepareOwnedStatement(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials ORDER BY id ASC",
-		);
-		this.#listAllByProviderStmt = this.#prepareOwnedStatement(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE provider = ? ORDER BY id ASC",
-		);
-		this.#listDisabledByProviderStmt = this.#prepareOwnedStatement(
-			"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE provider = ? AND disabled_cause IS NOT NULL ORDER BY id ASC",
-		);
-		this.#insertStmt = this.#prepareOwnedStatement(
+		this.#authCredentialStatements = this.#prepareCredentialStatements("auth_credentials");
+		this.#localCredentialStatements = this.#prepareCredentialStatements("auth_broker_local_credentials");
+		this.#insertAuthCredentialStmt = this.#prepareOwnedStatement(
 			`INSERT INTO auth_credentials (provider, credential_type, data, identity_key, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ${SQLITE_NOW_EPOCH}, ${SQLITE_NOW_EPOCH}) RETURNING id`,
 		);
-		this.#updateStmt = this.#prepareOwnedStatement(
-			`UPDATE auth_credentials SET credential_type = ?, data = ?, identity_key = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ?`,
+		this.#insertLocalCredentialStmt = this.#prepareOwnedStatement(
+			`INSERT INTO auth_broker_local_credentials (id, provider, credential_type, data, identity_key, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ${SQLITE_NOW_EPOCH}, ${SQLITE_NOW_EPOCH}) RETURNING id`,
 		);
-		this.#deleteStmt = this.#prepareOwnedStatement(
-			`UPDATE auth_credentials SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NULL`,
+		this.#isLocalProviderStmt = this.#prepareOwnedStatement(
+			"SELECT 1 AS present FROM auth_broker_local_provider_scopes WHERE broker_authority || ':' || provider = ? UNION ALL SELECT 1 AS present FROM auth_broker_local_providers WHERE broker_authority || ':' || provider = ? LIMIT 1",
 		);
-		this.#deleteIfMatchesStmt = this.#prepareOwnedStatement(
-			`UPDATE auth_credentials SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND data = ? AND disabled_cause IS NULL`,
+		this.#isLocalCredentialIdStmt = this.#prepareOwnedStatement(
+			"SELECT 1 AS present FROM auth_broker_local_credentials WHERE id = ? LIMIT 1",
 		);
-		this.#deleteIfRevisionStmt = this.#prepareOwnedStatement(
-			`UPDATE auth_credentials SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND revision = ? AND disabled_cause IS NULL`,
-		);
-		this.#deleteByProviderStmt = this.#prepareOwnedStatement(
-			`UPDATE auth_credentials SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
-		);
-		this.#hardDeleteStmt = this.#prepareOwnedStatement("DELETE FROM auth_credentials WHERE id = ?");
 		this.#getCacheStmt = this.#prepareOwnedStatement(
 			`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`,
 		);
@@ -9295,6 +9284,119 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const statement = this.#db.prepare(sql);
 		this.#ownedStatements.push(statement);
 		return statement;
+	}
+
+	#prepareCredentialStatements(
+		tableName: "auth_credentials" | "auth_broker_local_credentials",
+	): CredentialTableStatements {
+		const columns = "id, provider, credential_type, data, disabled_cause, identity_key, revision";
+		return {
+			tableName,
+			listActive: this.#prepareOwnedStatement(
+				`SELECT ${columns} FROM ${tableName} WHERE disabled_cause IS NULL ORDER BY id ASC`,
+			),
+			listActiveByProvider: this.#prepareOwnedStatement(
+				`SELECT ${columns} FROM ${tableName} WHERE provider = ? AND disabled_cause IS NULL ORDER BY id ASC`,
+			),
+			listAll: this.#prepareOwnedStatement(`SELECT ${columns} FROM ${tableName} ORDER BY id ASC`),
+			listAllByProvider: this.#prepareOwnedStatement(
+				`SELECT ${columns} FROM ${tableName} WHERE provider = ? ORDER BY id ASC`,
+			),
+			listDisabledByProvider: this.#prepareOwnedStatement(
+				`SELECT ${columns} FROM ${tableName} WHERE provider = ? AND disabled_cause IS NOT NULL ORDER BY id ASC`,
+			),
+			update: this.#prepareOwnedStatement(
+				`UPDATE ${tableName} SET credential_type = ?, data = ?, identity_key = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ?`,
+			),
+			delete: this.#prepareOwnedStatement(
+				`UPDATE ${tableName} SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NULL`,
+			),
+			deleteIfMatches: this.#prepareOwnedStatement(
+				`UPDATE ${tableName} SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND data = ? AND disabled_cause IS NULL`,
+			),
+			deleteIfRevision: this.#prepareOwnedStatement(
+				`UPDATE ${tableName} SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND revision = ? AND disabled_cause IS NULL`,
+			),
+			deleteByProvider: this.#prepareOwnedStatement(
+				`UPDATE ${tableName} SET disabled_cause = ?, revision = revision + 1, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
+			),
+			hardDelete: this.#prepareOwnedStatement(`DELETE FROM ${tableName} WHERE id = ?`),
+		};
+	}
+
+	/** Broker-local fallback rows live outside `auth_credentials` so base brokers cannot export them. */
+	#isLocalCredentialProvider(provider: string): boolean {
+		return this.#isLocalProviderStmt.get(provider, provider) !== null;
+	}
+
+	#statementsForProvider(provider: string): CredentialTableStatements {
+		return this.#isLocalCredentialProvider(provider)
+			? this.#localCredentialStatements
+			: this.#authCredentialStatements;
+	}
+
+	#statementsForId(id: number): CredentialTableStatements {
+		return this.#isLocalCredentialIdStmt.get(id) !== null
+			? this.#localCredentialStatements
+			: this.#authCredentialStatements;
+	}
+
+	#allocateLocalCredentialId(): number {
+		const row = this.#db
+			.query<{ nextId: number }, []>(
+				"SELECT MAX(COALESCE((SELECT MAX(id) FROM auth_credentials), 0), COALESCE((SELECT MAX(id) FROM auth_broker_local_credentials), 0), COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'auth_credentials'), 0)) + 1 AS nextId",
+			)
+			.get();
+		const id = row?.nextId ?? 1;
+		const updated = this.#db
+			.query("UPDATE sqlite_sequence SET seq = ? WHERE name = 'auth_credentials' AND seq < ?")
+			.run(id, id);
+		if (updated.changes === 0) {
+			const exists = this.#db
+				.query("SELECT 1 AS present FROM sqlite_sequence WHERE name = 'auth_credentials'")
+				.get();
+			if (!exists) {
+				this.#db.query("INSERT INTO sqlite_sequence (name, seq) VALUES ('auth_credentials', ?)").run(id);
+			}
+		}
+		return id;
+	}
+
+	#insertCredentialRow(providerName: string, serialized: SerializedCredentialRecord): number | undefined {
+		if (this.#isLocalCredentialProvider(providerName)) {
+			const id = this.#allocateLocalCredentialId();
+			const row = this.#insertLocalCredentialStmt.get(
+				id,
+				providerName,
+				serialized.credentialType,
+				serialized.data,
+				serialized.identityKey,
+			) as { id?: number } | undefined;
+			return row?.id;
+		}
+		const row = this.#insertAuthCredentialStmt.get(
+			providerName,
+			serialized.credentialType,
+			serialized.data,
+			serialized.identityKey,
+		) as { id?: number } | undefined;
+		return row?.id;
+	}
+
+	#credentialRowById(id: number): AuthRow | undefined {
+		const tableName = this.#statementsForId(id).tableName;
+		return this.#withStatement(
+			`SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM ${tableName} WHERE id = ?`,
+			statement => statement.get(id) as AuthRow | undefined,
+		);
+	}
+
+	#activeCredentialRowById(id: number): AuthRow | undefined {
+		const tableName = this.#statementsForId(id).tableName;
+		return this.#withStatement(
+			`SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM ${tableName} WHERE id = ? AND disabled_cause IS NULL`,
+			statement => statement.get(id) as AuthRow | undefined,
+		);
 	}
 
 	#withStatement<T>(sql: string, use: (statement: Statement) => T): T {
@@ -9389,6 +9491,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				provider TEXT NOT NULL,
 				created_at INTEGER NOT NULL,
 				PRIMARY KEY (broker_authority, provider)
+			);
+			CREATE TABLE IF NOT EXISTS auth_broker_local_credentials (
+				id INTEGER PRIMARY KEY,
+				provider TEXT NOT NULL,
+				credential_type TEXT NOT NULL,
+				data TEXT NOT NULL,
+				disabled_cause TEXT DEFAULT NULL,
+				identity_key TEXT DEFAULT NULL,
+				revision INTEGER NOT NULL DEFAULT 1,
+				created_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH}),
+				updated_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH})
 			);
 			CREATE TABLE IF NOT EXISTS auth_broker_incarnation (
 				id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -9533,39 +9646,46 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// deleting their lease in one transaction. That update is a known success,
 		// so retire the matching marker even when the refresh token is unchanged.
 		// Uncertain releases only delete the lease and keep the marker for the fence.
-		this.#db.run(`
-			CREATE TRIGGER IF NOT EXISTS retire_oauth_rejected_refresh_attempt_on_complete
-			AFTER UPDATE OF data ON auth_credentials
-			WHEN NEW.credential_type = 'oauth'
-				AND EXISTS (
-					SELECT 1 FROM oauth_refresh_leases l
-					JOIN oauth_rejected_refresh_attempts m
-						ON m.credential_id = l.credential_id
-						AND m.token_fingerprint = l.token_fingerprint
-					WHERE l.credential_id = NEW.id
-				)
-				AND CASE
-					WHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (
-						json_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')
-						OR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')
-						OR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')
+		for (const [tableName, triggerSuffix] of [
+			["auth_credentials", ""],
+			["auth_broker_local_credentials", "_local"],
+		] as const) {
+			this.#db.run(`
+				CREATE TRIGGER IF NOT EXISTS retire_oauth_rejected_refresh_attempt_on_complete${triggerSuffix}
+				AFTER UPDATE OF data ON ${tableName}
+				WHEN NEW.credential_type = 'oauth'
+					AND EXISTS (
+						SELECT 1 FROM oauth_refresh_leases l
+						JOIN oauth_rejected_refresh_attempts m
+							ON m.credential_id = l.credential_id
+							AND m.token_fingerprint = l.token_fingerprint
+						WHERE l.credential_id = NEW.id
 					)
-					ELSE 0
-				END
-			BEGIN
-				DELETE FROM oauth_rejected_refresh_attempts
-				WHERE credential_id = NEW.id
-					AND token_fingerprint = (
-						SELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id
-					);
-			END;
-		`);
+					AND CASE
+						WHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (
+							json_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')
+							OR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')
+							OR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')
+						)
+						ELSE 0
+					END
+				BEGIN
+					DELETE FROM oauth_rejected_refresh_attempts
+					WHERE credential_id = NEW.id
+						AND token_fingerprint = (
+							SELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id
+						);
+				END;
+			`);
+		}
 	}
 
 	#createAuthCredentialIndexes(): void {
 		this.#db.run(`
 			CREATE INDEX IF NOT EXISTS idx_auth_provider ON auth_credentials(provider);
 			CREATE INDEX IF NOT EXISTS idx_auth_provider_identity ON auth_credentials(provider, identity_key) WHERE identity_key IS NOT NULL;
+			CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_provider ON auth_broker_local_credentials(provider);
+			CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_provider_identity ON auth_broker_local_credentials(provider, identity_key) WHERE identity_key IS NOT NULL;
 		`);
 	}
 
@@ -9600,6 +9720,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		if (fromVersion < 9) {
 			this.#migrateAuthSchemaV8ToV9();
+		}
+		if (fromVersion < 10) {
+			this.#migrateAuthSchemaV9ToV10();
 		}
 	}
 
@@ -9636,6 +9759,45 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				this.#db.run(
 					"CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_pin_reconciliations_authority ON auth_broker_fallback_pin_reconciliations(broker_authority)",
 				);
+			})
+			.immediate();
+	}
+
+	#migrateAuthSchemaV9ToV10(): void {
+		this.#db
+			.transaction(() => {
+				this.#backfillBrokerLocalProviderScopes();
+				const rows = this.#db
+					.query<AuthRow & { created_at: number; updated_at: number }, []>(
+						`SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision, created_at, updated_at
+						 FROM auth_credentials c
+						 WHERE EXISTS (
+							SELECT 1 FROM auth_broker_local_provider_scopes s
+							WHERE s.broker_authority || ':' || s.provider = c.provider
+						 ) OR EXISTS (
+							SELECT 1 FROM auth_broker_local_providers p
+							WHERE p.broker_authority || ':' || p.provider = c.provider
+						 )`,
+					)
+					.all();
+				for (const row of rows) {
+					this.#db
+						.query(
+							"INSERT OR IGNORE INTO auth_broker_local_credentials (id, provider, credential_type, data, disabled_cause, identity_key, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+						)
+						.run(
+							row.id,
+							row.provider,
+							row.credential_type,
+							row.data,
+							row.disabled_cause,
+							row.identity_key,
+							row.revision,
+							row.created_at,
+							row.updated_at,
+						);
+					this.#db.query("DELETE FROM auth_credentials WHERE id = ?").run(row.id);
+				}
 			})
 			.immediate();
 	}
@@ -9868,8 +10030,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		const rows =
 			(provider
-				? (this.#listActiveByProviderStmt.all(provider) as AuthRow[])
-				: (this.#listActiveStmt.all() as AuthRow[])) ?? [];
+				? (this.#statementsForProvider(provider).listActiveByProvider.all(provider) as AuthRow[])
+				: (this.#authCredentialStatements.listActive.all() as AuthRow[])) ?? [];
 
 		const results: StoredAuthCredential[] = [];
 		for (const row of rows) {
@@ -9883,8 +10045,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	listCredentialInventory(provider?: string): CredentialInventoryRecord[] {
 		const rows =
 			provider === undefined
-				? (this.#listAllStmt.all() as AuthRow[])
-				: (this.#listAllByProviderStmt.all(provider) as AuthRow[]);
+				? (this.#authCredentialStatements.listAll.all() as AuthRow[])
+				: (this.#statementsForProvider(provider).listAllByProvider.all(provider) as AuthRow[]);
 		const results: CredentialInventoryRecord[] = [];
 		for (const row of rows) {
 			const credential = deserializeCredential(row);
@@ -9914,8 +10076,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	listCredentialRemovalTargets(provider?: string): CredentialRemovalTarget[] {
 		const rows =
 			provider === undefined
-				? (this.#listAllStmt.all() as AuthRow[])
-				: (this.#listAllByProviderStmt.all(provider) as AuthRow[]);
+				? (this.#authCredentialStatements.listAll.all() as AuthRow[])
+				: (this.#statementsForProvider(provider).listAllByProvider.all(provider) as AuthRow[]);
 		return rows.map(row => ({ id: row.id, provider: row.provider, expectedRevision: row.revision }));
 	}
 	removeAuthCredentialsHard(
@@ -9924,10 +10086,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	): AuthCredentialHardRemovalResult {
 		const unique = [...new Map(targets.map(target => [target.id, target])).values()];
 		const remove = this.#db.transaction((): AuthCredentialHardRemovalResult => {
+			const statements = this.#statementsForProvider(provider);
 			const currentIds: number[] = [];
 			for (const target of unique) {
 				const row = this.#withStatement(
-					"SELECT id, provider, credential_type, revision FROM auth_credentials WHERE id = ?",
+					`SELECT id, provider, credential_type, revision FROM ${statements.tableName} WHERE id = ?`,
 					statement =>
 						statement.get(target.id) as
 							| { id?: number; provider?: string; credential_type?: string; revision?: number }
@@ -9939,7 +10102,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			}
 			if (currentIds.length > 0) return { kind: "conflict", currentIds };
 			for (const target of unique) {
-				this.#hardDeleteStmt.run(target.id);
+				statements.hardDelete.run(target.id);
 				this.#withStatement("DELETE FROM oauth_refresh_leases WHERE credential_id = ?", statement => {
 					statement.run(target.id);
 				});
@@ -9970,10 +10133,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const enteredAtMs = Date.now();
 		const claim = this.#db.transaction((): OAuthRefreshLeaseClaim | null => {
 			const effectiveNowMs = nowMs + Math.max(0, Date.now() - enteredAtMs);
-			const row = this.#withStatement(
-				"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
-				statement => statement.get(credentialId) as AuthRow | undefined,
-			);
+			const row = this.#activeCredentialRowById(credentialId);
 			const credential = row ? deserializeCredential(row) : null;
 			if (credential?.type !== "oauth") return { kind: "missing" };
 			const tokenFingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
@@ -10111,10 +10271,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					statement.get(lease.credentialId) as { owner?: string; token_fingerprint?: string } | undefined,
 			);
 			if (leaseRow?.owner !== lease.owner || leaseRow.token_fingerprint !== lease.tokenFingerprint) return false;
-			const row = this.#withStatement(
-				"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
-				statement => statement.get(lease.credentialId) as AuthRow | undefined,
-			);
+			const row = this.#activeCredentialRowById(lease.credentialId);
 			if (!row) return false;
 			// Re-signing in can change the approved destination without rotating the refresh token.
 			const current = deserializeCredential(row);
@@ -10123,7 +10280,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (crypto.createHash("sha256").update(current.refresh).digest("hex") !== lease.tokenFingerprint) return false;
 			const serialized = this.#serializeCredential(row.provider, credential);
 			if (!serialized) return false;
-			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, lease.credentialId);
+			this.#statementsForId(lease.credentialId).update.run(
+				serialized.credentialType,
+				serialized.data,
+				serialized.identityKey,
+				lease.credentialId,
+			);
 			this.#withStatement("DELETE FROM oauth_rejected_refresh_attempts WHERE credential_id = ?", statement => {
 				statement.run(lease.credentialId);
 			});
@@ -10161,7 +10323,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	replaceApiKeysIfNoSignIn(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult {
 		const replace = this.#db.transaction((providerName: string, item: ApiKeyCredential) => {
-			const active = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+			const active = this.#statementsForProvider(providerName).listActiveByProvider.all(providerName) as AuthRow[];
 			if (active.some(row => row.credential_type !== "api_key")) return undefined;
 			return this.#replaceRows(providerName, [item]);
 		});
@@ -10173,7 +10335,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	/** Replace-all body shared by the immediate transactions above; must run inside one. */
 	#replaceRows(providerName: string, items: AuthCredential[]): StoredAuthCredential[] {
-		const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+		const statements = this.#statementsForProvider(providerName);
+		const existingRows = statements.listActiveByProvider.all(providerName) as AuthRow[];
 		const existing = existingRows.map(row => ({
 			id: row.id,
 			credential: deserializeCredential(row),
@@ -10202,7 +10365,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					throw new Error("Replacing a bound credential requires an approved API base URL");
 				}
 				matchedExistingIds.add(match.id);
-				this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
+				statements.update.run(serialized.credentialType, serialized.data, serialized.identityKey, match.id);
 				result.push({
 					id: match.id,
 					provider: providerName,
@@ -10211,21 +10374,16 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					revision: match.revision + 1,
 				});
 			} else {
-				const row = this.#insertStmt.get(
-					providerName,
-					serialized.credentialType,
-					serialized.data,
-					serialized.identityKey,
-				) as { id?: number } | undefined;
-				if (row?.id) {
-					result.push({ id: row.id, provider: providerName, credential, disabledCause: null, revision: 1 });
+				const id = this.#insertCredentialRow(providerName, serialized);
+				if (id) {
+					result.push({ id, provider: providerName, credential, disabledCause: null, revision: 1 });
 				}
 			}
 		}
 
 		for (const row of existing) {
 			if (!matchedExistingIds.has(row.id)) {
-				this.#deleteStmt.run("replaced by newer credential", row.id);
+				statements.delete.run("replaced by newer credential", row.id);
 			}
 		}
 
@@ -10236,7 +10394,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const upsert = this.#db.transaction((providerName: string, item: AuthCredential) => {
 			const serialized = this.#serializeCredential(providerName, item);
 			if (!serialized) return this.listAuthCredentials(providerName);
-			const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+			const statements = this.#statementsForProvider(providerName);
+			const existingRows = statements.listActiveByProvider.all(providerName) as AuthRow[];
 			const existing = existingRows.map(row => ({
 				id: row.id,
 				credential: deserializeCredential(row),
@@ -10259,23 +10418,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				}
 				if (targetId === null) {
 					targetId = row.id;
-					this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
+					statements.update.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
 					continue;
 				}
-				this.#deleteStmt.run("replaced by newer credential", row.id);
+				statements.delete.run("replaced by newer credential", row.id);
 			}
 
 			if (targetId === null) {
-				const row = this.#insertStmt.get(
-					providerName,
-					serialized.credentialType,
-					serialized.data,
-					serialized.identityKey,
-				) as { id?: number } | undefined;
-				targetId = row?.id ?? null;
+				targetId = this.#insertCredentialRow(providerName, serialized) ?? null;
 			}
 
-			const activeRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+			const activeRows = statements.listActiveByProvider.all(providerName) as AuthRow[];
 			const result: StoredAuthCredential[] = [];
 			for (const row of activeRows) {
 				const activeCredential = deserializeCredential(row);
@@ -10312,7 +10465,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				item: AuthCredential,
 				record: SerializedCredentialRecord,
 			): AuthCredentialIfAbsentResult => {
-				const existingRows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+				const statements = this.#statementsForProvider(providerName);
+				const existingRows = statements.listActiveByProvider.all(providerName) as AuthRow[];
 				const existing: Array<{
 					id: number;
 					credential: AuthCredential;
@@ -10345,9 +10499,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 						if (row.credential.origin !== undefined && row.credential.origin !== item.origin) continue;
 						if (targetId === null) {
 							targetId = row.id;
-							this.#updateStmt.run(record.credentialType, record.data, record.identityKey, row.id);
+							statements.update.run(record.credentialType, record.data, record.identityKey, row.id);
 						} else {
-							this.#deleteStmt.run("replaced by newer credential", row.id);
+							statements.delete.run("replaced by newer credential", row.id);
 						}
 					}
 
@@ -10374,7 +10528,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					};
 				}
 
-				this.#insertStmt.get(providerName, record.credentialType, record.data, record.identityKey);
+				this.#insertCredentialRow(providerName, record);
 				return {
 					inserted: true,
 					reason: "inserted",
@@ -10406,7 +10560,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const insertIfEmpty = this.#db.transaction(
 			(providerName: string, record: SerializedCredentialRecord): AuthCredentialIfAbsentResult => {
-				if ((this.#listAllByProviderStmt.all(providerName) as AuthRow[]).length > 0) {
+				if (
+					(this.#statementsForProvider(providerName).listAllByProvider.all(providerName) as AuthRow[]).length > 0
+				) {
 					return {
 						inserted: false,
 						reason: "skipped-existing",
@@ -10414,7 +10570,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 						entries: this.listAuthCredentials(providerName),
 					};
 				}
-				this.#insertStmt.get(providerName, record.credentialType, record.data, record.identityKey);
+				this.#insertCredentialRow(providerName, record);
 				return {
 					inserted: true,
 					reason: "inserted",
@@ -10440,11 +10596,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			}
 			if (activeIdentityKeys.size === 0) return;
 
-			const disabledRows = this.#listDisabledByProviderStmt.all(provider) as AuthRow[];
+			const statements = this.#statementsForProvider(provider);
+			const disabledRows = statements.listDisabledByProvider.all(provider) as AuthRow[];
 			for (const row of disabledRows) {
 				const identityKey = this.#rowIdentityKey(provider, row);
 				if (identityKey && activeIdentityKeys.has(identityKey)) {
-					this.#hardDeleteStmt.run(row.id);
+					statements.hardDelete.run(row.id);
 				}
 			}
 		} catch {
@@ -10453,14 +10610,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	updateAuthCredential(id: number, credential: AuthCredential): void {
-		const providerRow = this.#withStatement(
-			"SELECT provider FROM auth_credentials WHERE id = ?",
-			statement => statement.get(id) as { provider?: string } | undefined,
-		);
-		const provider = providerRow?.provider ?? "";
+		const provider = this.#credentialRowById(id)?.provider ?? "";
 		const serialized = this.#serializeCredential(provider, credential);
 		if (!serialized) return;
-		this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
+		this.#statementsForId(id).update.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
 		if (provider) {
 			this.#purgeSupersededDisabledRows(provider, this.listAuthCredentials(provider));
 		}
@@ -10472,10 +10625,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		organizationName: string,
 	): AuthCredential | undefined {
 		const update = this.#db.transaction(() => {
-			const row = this.#withStatement(
-				"SELECT id, provider, credential_type, data, disabled_cause, identity_key, revision FROM auth_credentials WHERE id = ? AND disabled_cause IS NULL",
-				statement => statement.get(id) as AuthRow | undefined,
-			);
+			const row = this.#activeCredentialRowById(id);
 			if (!row) return undefined;
 			const credential = deserializeCredential(row);
 			if (
@@ -10488,7 +10638,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			const named: AuthCredential = { ...credential, organizationName };
 			const serialized = this.#serializeCredential(row.provider, named);
 			if (!serialized) return undefined;
-			this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
+			this.#statementsForId(id).update.run(serialized.credentialType, serialized.data, serialized.identityKey, id);
 			return named;
 		});
 		return update.immediate();
@@ -10501,7 +10651,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * call still succeeds because the row is not active.
 	 */
 	deleteAuthCredential(id: number, disabledCause: string): void {
-		this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id);
+		this.#statementsForId(id).delete.run(normalizeDisabledCause(disabledCause), id);
 	}
 
 	/**
@@ -10512,7 +10662,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * matched the predicate; a failed write throws.
 	 */
 	tryDisableAuthCredentialIfMatches(id: number, expectedData: string, disabledCause: string): boolean {
-		const result = this.#deleteIfMatchesStmt.run(normalizeDisabledCause(disabledCause), id, expectedData) as {
+		const result = this.#statementsForId(id).deleteIfMatches.run(
+			normalizeDisabledCause(disabledCause),
+			id,
+			expectedData,
+		) as {
 			changes: number;
 		};
 		return result.changes === 1;
@@ -10520,7 +10674,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	/** Revision-checked disable. Returns `false` only when no row matched; a failed write throws. */
 	tryDisableAuthCredentialIfRevision(id: number, expectedRevision: number, disabledCause: string): boolean {
-		const result = this.#deleteIfRevisionStmt.run(normalizeDisabledCause(disabledCause), id, expectedRevision) as {
+		const result = this.#statementsForId(id).deleteIfRevision.run(
+			normalizeDisabledCause(disabledCause),
+			id,
+			expectedRevision,
+		) as {
 			changes: number;
 		};
 		return result.changes === 1;
@@ -10528,7 +10686,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	/** Soft-deletes every active row of a provider. Throws when the write fails. */
 	deleteAuthCredentialsForProvider(provider: string, disabledCause: string): void {
-		this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
+		this.#statementsForProvider(provider).deleteByProvider.run(normalizeDisabledCause(disabledCause), provider);
 	}
 
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null {
@@ -10674,10 +10832,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// a concurrent upsert could commit after the check but before the delete, leaving
 		// an orphaned marker without any credentials.
 		const performDelete = this.#db.transaction(() => {
+			const credentialTable = this.#statementsForProvider(credentialProvider).tableName;
 			const stillHasRows =
 				this.#db
 					.query<{ count: number }, [string]>(
-						"SELECT COUNT(*) as count FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL",
+						`SELECT COUNT(*) as count FROM ${credentialTable} WHERE provider = ? AND disabled_cause IS NULL`,
 					)
 					.get(credentialProvider)?.count ?? 0;
 			if (stillHasRows > 0) return false;
@@ -10870,7 +11029,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Get OAuth credentials for a provider.
 	 */
 	getOAuth(provider: string, baseUrl?: string): OAuthCredentials | null {
-		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
+		const rows = this.#statementsForProvider(provider).listActiveByProvider.all(provider) as AuthRow[];
 		for (const row of rows) {
 			const credential = deserializeCredential(row);
 			if (credential?.type === "oauth" && credentialMatchesOrigin(credential, baseUrl)) {
@@ -10893,7 +11052,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * Get API key for a provider.
 	 */
 	getApiKey(provider: string, baseUrl?: string): string | null {
-		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
+		const rows = this.#statementsForProvider(provider).listActiveByProvider.all(provider) as AuthRow[];
 		for (const row of rows) {
 			const credential = deserializeCredential(row);
 			if (credential?.type === "api_key" && credentialMatchesOrigin(credential, baseUrl)) {
@@ -10907,7 +11066,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * List all providers with credentials.
 	 */
 	listProviders(): string[] {
-		const rows = this.#listActiveStmt.all() as AuthRow[];
+		const rows = this.#authCredentialStatements.listActive.all() as AuthRow[];
 		const providers = new Set<string>();
 		for (const row of rows) {
 			providers.add(row.provider);

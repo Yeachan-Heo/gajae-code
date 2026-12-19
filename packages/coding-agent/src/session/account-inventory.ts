@@ -676,19 +676,21 @@ function selectorMatchesRemovedRow(
 	removedIds: ReadonlySet<number>,
 ): boolean {
 	if (parsed.kind === "id") return removedIds.has(Number(parsed.value));
-	return inventory.some(
-		row =>
-			row.provider === provider &&
-			removedIds.has(row.id) &&
-			(parsed.kind === "email"
-				? row.email?.trim().toLowerCase() === parsed.value.trim().toLowerCase()
-				: parsed.kind === "account"
-					? row.accountId === parsed.value
-					: parsed.kind === "org"
-						? row.organizationId?.trim().toLowerCase() === parsed.value.trim().toLowerCase() ||
-							row.organizationName?.trim().toLowerCase() === parsed.value.trim().toLowerCase()
-						: row.projectId === parsed.value),
-	);
+	const removedRows = inventory.filter(row => row.provider === provider && removedIds.has(row.id));
+	if (removedRows.length === 0) return false;
+	if (parsed.kind === "email") {
+		return removedRows.some(row => row.email?.trim().toLowerCase() === parsed.value.trim().toLowerCase());
+	}
+	if (parsed.kind === "account") return removedRows.some(row => row.accountId === parsed.value);
+	if (parsed.kind === "org") {
+		const wanted = parsed.value.trim().toLowerCase();
+		const exactRows = inventory.filter(
+			row => row.provider === provider && row.organizationId?.trim().toLowerCase() === wanted,
+		);
+		if (exactRows.length > 0) return exactRows.some(row => removedIds.has(row.id));
+		return removedRows.some(row => row.organizationName?.trim().toLowerCase() === wanted);
+	}
+	return removedRows.some(row => row.projectId === parsed.value);
 }
 
 /**

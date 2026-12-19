@@ -314,6 +314,11 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 				const reconciled = await resolveStartupAuthConfig(dir);
 				expect(reconciled.credentialPins).toEqual({ anthropic: "id:42" });
 				expect(reconciled.credentialPinStoreIdentity).toBe(legacyIdentity);
+				const sessionStorage = session.modelRegistry.authStorage;
+				expect(sessionStorage.hasSessionCredentialUnavailable("anthropic", session.credentialSessionId)).toBe(true);
+				await expect(sessionStorage.getApiKey("anthropic", session.credentialSessionId)).rejects.toThrow(
+					/unavailable/,
+				);
 			} finally {
 				await session.dispose();
 			}

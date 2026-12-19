@@ -27,6 +27,10 @@ export const AUTH_BROKER_REPLACE_RECEIPT_VERSION = "1";
 export const AUTH_BROKER_MUTATION_EPOCH_HEADER = "X-GJC-Auth-Broker-Mutation-Epoch";
 export const AUTH_BROKER_MUTATION_EPOCH_VERSION = "1";
 
+/** Requests the durable broker-database incarnation in snapshots; legacy clients keep the old shape. */
+export const AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER = "X-GJC-Auth-Broker-Snapshot-Incarnation";
+export const AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION = "1";
+
 /**
  * Local-inference credential isolation capability advertised on `/v1/healthz` and
  * snapshot/stream responses. A broker without this capability may still export

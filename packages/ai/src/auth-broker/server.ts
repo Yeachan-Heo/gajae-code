@@ -44,6 +44,8 @@ import {
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
 	AUTH_BROKER_REPLACE_RECEIPT_HEADER,
 	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
 	DEFAULT_AUTH_BROKER_BIND,
 	DEFAULT_REFRESH_INTERVAL_MS,
 	DEFAULT_REFRESH_SKEW_MS,
@@ -327,6 +329,7 @@ function buildSnapshot(
 	epoch: string,
 	incarnation: string,
 	includeEpoch: boolean,
+	includeIncarnation: boolean,
 ): SnapshotResponse {
 	const serverNowMs = Date.now();
 	const base = storage.exportSnapshot();
@@ -338,7 +341,8 @@ function buildSnapshot(
 		rotatesInMs: computeRotatesInMs(entry, wire, nextSweepAt, serverNowMs),
 	}));
 	return {
-		...(includeEpoch ? { epoch, incarnation } : {}),
+		...(includeEpoch ? { epoch } : {}),
+		...(includeIncarnation ? { incarnation } : {}),
 		generation: base.generation,
 		generatedAt: base.generatedAt,
 		serverNowMs,
@@ -402,6 +406,8 @@ async function serveSnapshot(
 	let currentGeneration = storage.getGeneration();
 	const clientTag = parseSnapshotTag(req.headers.get("if-none-match"));
 	const includeEpoch = req.headers.get(AUTH_BROKER_EPOCH_HEADER) === "1";
+	const includeIncarnation =
+		req.headers.get(AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER) === AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION;
 	const clientGeneration = clientTag?.generation;
 	const waitMs = parseWaitMs(url);
 	const legacyConditional = clientTag !== undefined && !includeEpoch;
@@ -413,7 +419,7 @@ async function serveSnapshot(
 		currentGeneration !== clientGeneration ||
 		waitMs <= 0
 	) {
-		const body = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
+		const body = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch, includeIncarnation);
 		logger.info("auth-broker snapshot served", {
 			peer,
 			credentials: body.credentials.length,
@@ -434,7 +440,7 @@ async function serveSnapshot(
 	await storage.reload();
 	currentGeneration = storage.getGeneration();
 	if (currentGeneration !== clientGeneration || (includeEpoch && clientTag?.epoch !== epoch)) {
-		const body = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
+		const body = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch, includeIncarnation);
 		logger.info("auth-broker snapshot long-poll changed", {
 			peer,
 			credentials: body.credentials.length,
@@ -462,6 +468,8 @@ function serveSnapshotStream(
 ): Response {
 	const encoder = new TextEncoder();
 	const includeEpoch = req.headers.get(AUTH_BROKER_EPOCH_HEADER) === "1";
+	const includeIncarnation =
+		req.headers.get(AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER) === AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION;
 	const openedAt = Date.now();
 	let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
 	let unsubscribe: (() => void) | null = null;
@@ -529,7 +537,7 @@ function serveSnapshotStream(
 					return;
 				}
 				if (closed) return;
-				const snapshot = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
+				const snapshot = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch, includeIncarnation);
 				// Generation must move forward; a duplicate listener firing without a
 				// real bump is a no-op below (fingerprints unchanged).
 				if (snapshot.generation < lastGeneration) {
@@ -571,7 +579,7 @@ function serveSnapshotStream(
 					cleanup();
 					return;
 				}
-				const initial = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch);
+				const initial = buildSnapshot(storage, refresher, epoch, incarnation, includeEpoch, includeIncarnation);
 				lastGeneration = initial.generation;
 				const initialEvent: SnapshotStreamSnapshotEvent = { kind: "snapshot", ...initial };
 				if (!write(sseEvent("snapshot", initialEvent))) return;

@@ -96,6 +96,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	static readonly #imports = new WeakMap<SqliteAuthCredentialStore, Promise<void>>();
 	static readonly #uploads = new WeakMap<SqliteAuthCredentialStore, Set<string>>();
 	readonly #broker: RemoteAuthCredentialStore;
+	/** Incarnation bound when this store was constructed; later replacement snapshots must not retarget pins. */
+	readonly #resolutionBrokerIncarnation: string | undefined;
 	#local: SqliteAuthCredentialStore | undefined;
 	readonly #localPath: string | undefined;
 	#localOpen: Promise<SqliteAuthCredentialStore> | undefined;
@@ -107,6 +109,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	constructor(opts: HybridAuthCredentialStoreOptions) {
 		this.#broker = opts.broker;
+		this.#resolutionBrokerIncarnation = opts.broker.brokerIncarnation;
 		this.#local = opts.local;
 		this.#localPath = opts.localPath;
 		if (!opts.local && !opts.localPath) {
@@ -1017,7 +1020,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 	/** Resolve a proved broker-id translation whose portable selector still selects one active local row. */
 	resolveFallbackCredentialPin(provider: string, brokerCredentialId: number): AuthCredentialSelector | undefined {
 		if (!this.#brokerAuthority) return undefined;
-		const incarnation = this.#broker.brokerIncarnation;
+		const incarnation = this.#resolutionBrokerIncarnation;
 		if (!incarnation) return undefined;
 		this.#refreshLocalProviders();
 		if (!this.#localProviders.has(provider)) return undefined;
