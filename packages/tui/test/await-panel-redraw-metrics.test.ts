@@ -55,10 +55,33 @@ const HOST_ENV_KEYS = [
 	"ZELLIJ",
 	"GJC_TMUX_LAUNCHED",
 	"PI_TUI_LEGACY_MULTIPLEXER_FULL_RENDER",
+	"TERM",
 	"TERM_PROGRAM",
 	"WT_SESSION",
 	"PI_TUI_VIRTUAL_VIEWPORT",
 ] as const;
+
+// TERM itself is a multiplexer signal (`tmux*`/`screen*`), so isolate it too and
+// pin a plain terminal value for the cost model.
+const ISOLATED_TERM = "xterm-256color";
+
+function clearHostEnv(): Map<string, string | undefined> {
+	const previous = new Map<string, string | undefined>();
+	for (const key of HOST_ENV_KEYS) {
+		previous.set(key, Bun.env[key]);
+		delete Bun.env[key];
+	}
+	Bun.env.TERM = ISOLATED_TERM;
+	return previous;
+}
+
+function restoreHostEnv(previous: Map<string, string | undefined>): void {
+	for (const [key, value] of previous) {
+		if (value === undefined) delete Bun.env[key];
+		else Bun.env[key] = value;
+	}
+	previous.clear();
+}
 
 function setup(): { term: VirtualTerminal; tui: TUI; component: MutableLines } {
 	const term = new VirtualTerminal(40, VIEWPORT_ROWS);
@@ -69,7 +92,7 @@ function setup(): { term: VirtualTerminal; tui: TUI; component: MutableLines } {
 }
 
 describe("subagent await panel above-viewport redraw cost (PI_TUI_METRICS)", () => {
-	const previousEnv = new Map<string, string | undefined>();
+	let previousEnv = new Map<string, string | undefined>();
 	let monotonicNow = 0;
 
 	beforeEach(() => {
@@ -81,10 +104,7 @@ describe("subagent await panel above-viewport redraw cost (PI_TUI_METRICS)", () 
 			monotonicNow += 20;
 			return monotonicNow;
 		});
-		for (const key of HOST_ENV_KEYS) {
-			previousEnv.set(key, Bun.env[key]);
-			delete Bun.env[key];
-		}
+		previousEnv = clearHostEnv();
 		renderMetrics.enable();
 		renderMetrics.reset();
 	});
@@ -93,11 +113,37 @@ describe("subagent await panel above-viewport redraw cost (PI_TUI_METRICS)", () 
 		vi.restoreAllMocks();
 		renderMetrics.disable();
 		renderMetrics.reset();
-		for (const [key, value] of previousEnv) {
-			if (value === undefined) delete Bun.env[key];
-			else Bun.env[key] = value;
+		restoreHostEnv(previousEnv);
+	});
+
+	it.each([
+		"tmux-256color",
+		"screen-256color",
+	])("isolates the redraw cost model from a %s host TERM", async hostTerm => {
+		Bun.env.TERM = hostTerm;
+		const isolatedEnv = clearHostEnv();
+		try {
+			expect(Bun.env.TERM).toBe(ISOLATED_TERM);
+			const { term, tui, component } = setup();
+			try {
+				tui.start();
+				await settle(term);
+				renderMetrics.reset();
+				const baseFullRedraws = tui.fullRedraws;
+
+				component.set(ABOVE_VIEWPORT_LINE, "await-panel tick");
+				tui.requestRender();
+				await settle(term);
+
+				expect(tui.fullRedraws - baseFullRedraws).toBe(1);
+				const snapshot = renderMetrics.snapshot();
+				expect(snapshot.fullRedrawCauses["firstChanged < viewportTop"]).toBe(1);
+			} finally {
+				tui.stop();
+			}
+		} finally {
+			restoreHostEnv(isolatedEnv);
 		}
-		previousEnv.clear();
 	});
 
 	it("an above-viewport await-panel line change forces a full redraw on every tick (the cost the fix removes)", async () => {
