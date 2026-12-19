@@ -123,6 +123,7 @@ export class SubsessionError extends Error {
 			| "closed"
 			| "unavailable"
 			| "aborted"
+			| "prompt_rejected"
 			| "uncertain",
 		message: string,
 	) {
