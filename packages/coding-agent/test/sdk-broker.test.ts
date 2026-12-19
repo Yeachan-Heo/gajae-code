@@ -2384,7 +2384,7 @@ describe("SDK broker identity and discovery", () => {
 			}),
 		);
 		try {
-			const discovery = await waitForDiscovery(dir, children);
+			let discovery = await waitForDiscovery(dir, children);
 			// The losing broker exits once it observes the winner's discovery record.
 			// Poll instead of a fixed delay so the assertion is robust to CI scheduling
 			// (the loser's exit can lag the discovery write under load).
@@ -2394,6 +2394,16 @@ describe("SDK broker identity and discovery", () => {
 			expect(exited).toHaveLength(1);
 			const owner = children.find(child => child.exitCode === null);
 			expect(owner).toBeDefined();
+			// Discovery may briefly publish the contender that is about to exit; wait for
+			// the surviving broker's record before comparing PIDs.
+			for (let attempt = 0; attempt < 200; attempt++) {
+				const current = await readBrokerDiscovery(dir);
+				if (current?.pid === owner!.pid) {
+					discovery = current;
+					break;
+				}
+				await sleep(25);
+			}
 			expect(discovery.pid).toBe(owner!.pid!);
 			owner!.kill("SIGTERM");
 			await Promise.all(children.map(child => child.exited));
