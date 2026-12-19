@@ -1314,6 +1314,61 @@ describe("agentLoop with AgentMessage", () => {
 		expect(executed).toEqual([{ action: "screenshot", intent: "User asked for a screenshot" }]);
 	});
 
+	it("preserves an intent argument declared in a referenced union branch through validation and execution", async () => {
+		const executed: Record<string, unknown>[] = [];
+		const parameters = {
+			$defs: {
+				Screenshot: {
+					type: "object",
+					properties: { action: { type: "string", const: "screenshot" }, intent: { type: "string" } },
+					required: ["action", "intent"],
+					additionalProperties: false,
+				},
+				Click: {
+					type: "object",
+					properties: { action: { type: "string", const: "click" } },
+					required: ["action"],
+					additionalProperties: false,
+				},
+			},
+			anyOf: [{ $ref: "#/$defs/Screenshot" }, { $ref: "#/$defs/Click" }],
+		};
+		const tool: AgentTool = {
+			name: "referenced-union-owned",
+			label: "Referenced union-owned intent",
+			description: "Union tool whose referenced branch owns intent",
+			parameters,
+			execute: async (_toolCallId, params) => {
+				executed.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		const normalized = normalizeTools([tool], true)?.[0];
+		expect(normalized?.parameters).toEqual(parameters);
+
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-referenced-union-own",
+							name: "referenced-union-owned",
+							arguments: { action: "screenshot", intent: "User asked for a screenshot" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		expect(executed).toEqual([{ action: "screenshot", intent: "User asked for a screenshot" }]);
+	});
+
 	it("uses the shared PI_NO_INTENT predicate for schema injection and dispatch extraction", async () => {
 		const previousNoIntent = Bun.env.PI_NO_INTENT;
 		try {

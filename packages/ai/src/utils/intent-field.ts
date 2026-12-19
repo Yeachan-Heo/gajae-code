@@ -6,6 +6,7 @@
  * exact field name instead of keeping separate literals in sync.
  */
 import { $flag } from "@gajae-code/utils";
+import { resolveLocalRef } from "./schema/json-schema-validator";
 import { isZodSchema, zodToWireSchema } from "./schema/wire";
 
 export const INTENT_FIELD = "intent";
@@ -17,8 +18,10 @@ export function isIntentFieldDisabled(): boolean {
 	return $flag("PI_NO_INTENT");
 }
 
-/** Whether a JSON Schema node or one of its supported union branches declares `field`. */
+/** Whether a JSON Schema node, its local $ref, or one of its supported union branches declares `field`. */
 export function schemaDeclaresIntentField(schema: unknown, field: string = INTENT_FIELD): boolean {
+	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return false;
+	const root = schema;
 	const seen = new Set<object>();
 	const visit = (node: unknown, depth: number): boolean => {
 		if (!node || typeof node !== "object" || Array.isArray(node) || depth > 64) return false;
@@ -33,6 +36,11 @@ export function schemaDeclaresIntentField(schema: unknown, field: string = INTEN
 			Object.hasOwn(properties, field)
 		) {
 			return true;
+		}
+		const ref = record.$ref;
+		if (typeof ref === "string") {
+			const resolved = resolveLocalRef(root, ref);
+			if (resolved !== undefined && visit(resolved, depth + 1)) return true;
 		}
 		for (const key of ["anyOf", "oneOf", "allOf"] as const) {
 			const branches = record[key];

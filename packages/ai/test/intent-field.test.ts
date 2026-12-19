@@ -36,4 +36,31 @@ describe("intent field policy", () => {
 		expect(toolParametersOwnIntentField(schema)).toBe(true);
 		expect(toolParametersOwnIntentField(schema, LEGACY_INTENT_FIELD)).toBe(false);
 	});
+
+	it("resolves local $ref definitions in supported union branches", () => {
+		const schema = {
+			$defs: {
+				Screenshot: {
+					type: "object",
+					properties: { action: { const: "screenshot" }, intent: { type: "string" } },
+					required: ["action", "intent"],
+				},
+				Click: {
+					type: "object",
+					properties: { action: { const: "click" } },
+					required: ["action"],
+				},
+			},
+			anyOf: [{ $ref: "#/$defs/Screenshot" }, { $ref: "#/$defs/Click" }],
+		};
+		expect(schemaDeclaresIntentField(schema)).toBe(true);
+		expect(toolParametersOwnIntentField(schema)).toBe(true);
+		expect(toolParametersOwnIntentField(schema, LEGACY_INTENT_FIELD)).toBe(false);
+		expect(
+			schemaDeclaresIntentField({
+				definitions: { Plain: { type: "object", properties: { path: { type: "string" } } } },
+				anyOf: [{ $ref: "#/definitions/Plain" }],
+			}),
+		).toBe(false);
+	});
 });

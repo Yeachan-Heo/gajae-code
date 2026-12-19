@@ -1,7 +1,14 @@
 import { beforeAll, describe, expect, it } from "bun:test";
+import type { AgentTool } from "@gajae-code/agent-core";
+import type { TUI } from "@gajae-code/tui";
+import { ToolExecutionComponent } from "../../src/modes/components/tool-execution";
 import { initTheme, theme as liveTheme } from "../../src/modes/theme/theme";
 import { renderMCPCall, renderMCPResult } from "../../src/runtime-mcp/render";
-import { formatArgsInline, renderJsonTreeLines } from "../../src/tools/json-tree";
+import {
+	formatArgsInline,
+	intentArgumentVisibilityForParameters,
+	renderJsonTreeLines,
+} from "../../src/tools/json-tree";
 
 beforeAll(async () => {
 	await initTheme(false, "unicode");
@@ -37,6 +44,79 @@ describe("own JSON argument keys", () => {
 		const args = JSON.parse('{"nested":{"constructor":1,"toString":2,"__proto__":3}}');
 		const out = renderRootTree(args);
 		for (const key of ["constructor", "toString", "__proto__"]) expect(out).toContain(`${key}:`);
+	});
+});
+
+describe("schema-owned intent arguments", () => {
+	const uiStub = { requestRender() {} } as unknown as TUI;
+
+	function renderGenericTool(tool: AgentTool, args: Record<string, unknown>, expanded: boolean): string {
+		const component = new ToolExecutionComponent(tool.name, args, {}, tool, uiStub, process.cwd());
+		component.setExpanded(expanded);
+		component.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
+		return component
+			.render(120)
+			.map(line => Bun.stripANSI(line))
+			.join("\n");
+	}
+
+	it("keeps domain intent visible in generic collapsed and expanded rendering", () => {
+		const tool = {
+			name: "domain-intent",
+			label: "Domain intent",
+			description: "Tool with a domain intent argument",
+			parameters: {
+				type: "object",
+				properties: { intent: { type: "string" }, path: { type: "string" } },
+				required: ["intent"],
+				additionalProperties: false,
+			},
+			execute: async () => ({ content: [], details: {} }),
+		} as unknown as AgentTool;
+		const args = { intent: "inspect", path: "a.ts" };
+		expect(renderGenericTool(tool, args, false)).toContain('intent="inspect"');
+		expect(renderGenericTool(tool, args, true)).toContain('intent: "inspect"');
+	});
+
+	it("keeps hiding tracing intent for a generic tool whose schema does not own it", () => {
+		const tool = {
+			name: "plain-intentless",
+			label: "Plain",
+			description: "Tool without a domain intent argument",
+			parameters: {
+				type: "object",
+				properties: { path: { type: "string" } },
+				additionalProperties: false,
+			},
+			execute: async () => ({ content: [], details: {} }),
+		} as unknown as AgentTool;
+		const args = { intent: "Tracing intent", path: "a.ts" };
+		expect(renderGenericTool(tool, args, false)).not.toContain("intent=");
+		expect(renderGenericTool(tool, args, true)).not.toContain("intent:");
+	});
+
+	it("honors schema-owned intent in MCP argument rendering", () => {
+		const args = { intent: "domain", normal: 2 };
+		const visibility = intentArgumentVisibilityForParameters({
+			type: "object",
+			properties: { intent: { type: "string" }, normal: { type: "number" } },
+		});
+		const preview = renderMCPCall(args, liveTheme, "MCP domain", visibility)
+			.render(100)
+			.map(line => Bun.stripANSI(line))
+			.join("\n");
+		expect(preview).toContain('intent="domain"');
+		const expanded = renderMCPResult(
+			{ content: [{ type: "text", text: "complete" }] },
+			{ expanded: true, isPartial: false },
+			liveTheme,
+			args,
+			visibility,
+		)
+			.render(100)
+			.map(line => Bun.stripANSI(line))
+			.join("\n");
+		expect(expanded).toContain('intent: "domain"');
 	});
 });
 
