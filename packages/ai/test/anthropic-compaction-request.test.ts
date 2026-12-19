@@ -1022,7 +1022,9 @@ describe("Anthropic signed compaction block preservation", () => {
 				fetch,
 				compaction: { type: "summarize" },
 			}).result();
-			expect(compaction.providerPayload).toEqual({
+			const compactionPayload =
+				compaction.providerPayload?.type === "anthropicCompaction" ? compaction.providerPayload : undefined;
+			expect(compactionPayload).toEqual({
 				type: "anthropicCompaction",
 				provider: "anthropic",
 				endpoint: "https://foundry.example.com/anthropic",
@@ -1041,7 +1043,7 @@ describe("Anthropic signed compaction block preservation", () => {
 				{ apiKey: "test-key", fetch },
 			).result();
 			let messages = calls[1].body.messages as Array<{ role?: string; content?: unknown }>;
-			expect(messages[0]).toEqual({ role: "assistant", content: [compaction.providerPayload?.block] });
+			expect(messages[0]).toEqual({ role: "assistant", content: [compactionPayload?.block] });
 			expect(calls[1].beta.split(",")).toContain(ANTHROPIC_COMPACTION_BETA);
 
 			Bun.env.FOUNDRY_BASE_URL = "https://other-foundry.example.com/anthropic/";
@@ -1158,7 +1160,9 @@ describe("Anthropic signed compaction block preservation", () => {
 			context,
 			{ apiKey: "test-key", fetch, compaction: { type: "summarize" } },
 		).result();
-		expect(compacted.providerPayload?.endpoint).toBe("https://api.anthropic.com");
+		const compactedPayload =
+			compacted.providerPayload?.type === "anthropicCompaction" ? compacted.providerPayload : undefined;
+		expect(compactedPayload?.endpoint).toBe("https://api.anthropic.com");
 		expect(JSON.stringify(compacted.providerPayload)).not.toContain("supersecret-token");
 
 		const { fetch: replayFetch, calls } = capturingFetch(() => textResponse("Next answer."));
