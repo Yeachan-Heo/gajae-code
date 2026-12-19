@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { acquireFileLock, FileLockTestHooks } from "@gajae-code/coding-agent/config/file-lock";
-import type { NativeNoReplaceResult } from "@gajae-code/natives";
+import { linkNoReplacePathAsync, type NativeNoReplaceResult } from "@gajae-code/natives";
 import { registerOwnedDeletionRoot } from "../../../scripts/safe-cleanup";
 
 const tempDirs: { path: string; forget: () => void }[] = [];
@@ -297,6 +297,9 @@ test("uses the regular-file link fallback when fenced owner rename is unsupporte
 		},
 		linkNoReplacePathAsync: async (source, destination) => {
 			linkCalls += 1;
+			if (process.platform !== "win32") {
+				return await linkNoReplacePathAsync(source, destination);
+			}
 			await fs.link(source, destination);
 			return linkSuccess;
 		},

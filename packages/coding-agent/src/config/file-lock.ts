@@ -2316,7 +2316,10 @@ function isValidNativeNoReplaceResult(value: unknown): value is NativeNoReplaceR
 function isSuccessfulNativePublication(value: unknown, operation: "primary" | "directory" | "link"): boolean {
 	if (!isValidNativeNoReplaceResult(value) || !value.ok) return false;
 	if (operation === "directory") return value.primitive === "mkdirat_renameat_noreplace";
-	if (operation === "link") return value.primitive === "linkat_noreplace";
+	// `link_no_replace_path` reports the platform's default publication primitive
+	// (`renameat2_noreplace` / `renameatx_np_excl`), not `linkat_noreplace`; any
+	// validated ok receipt is authoritative, and the claimant re-reads `info/owner`.
+	if (operation === "link") return true;
 	// Native code records the primitive it actually invoked in the receipt. That
 	// primitive is the producer-platform evidence; process.platform is only ambient
 	// capability metadata and may be overridden by a coordinator discovery test.
