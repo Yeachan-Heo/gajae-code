@@ -238,6 +238,9 @@ function toBot(value: unknown): TelegramBot | undefined {
 	};
 }
 
+/** Shared lease directory name used by releases before the per-uid directory. */
+const LEGACY_TELEGRAM_SETUP_LEASE_DIR = "gjc-telegram-setup";
+
 /**
  * Resolve the setup-lease directory under the shared temp root. POSIX hosts
  * share `/tmp` across users, so the name carries the uid and the directory must
@@ -247,11 +250,15 @@ function toBot(value: unknown): TelegramBot | undefined {
 async function ensureTelegramSetupLeaseDir(): Promise<string> {
 	const uid = process.getuid?.();
 	if (uid === undefined) {
-		const dir = path.join(os.tmpdir(), "gjc-telegram-setup");
+		const dir = path.join(os.tmpdir(), LEGACY_TELEGRAM_SETUP_LEASE_DIR);
 		await fs.mkdir(dir, { recursive: true });
 		return dir;
 	}
-	const dir = path.join(os.tmpdir(), `gjc-telegram-setup-${uid}`);
+	const dir = path.join(os.tmpdir(), `${LEGACY_TELEGRAM_SETUP_LEASE_DIR}-${uid}`);
+	return await ensurePrivateLeaseDir(dir, uid);
+}
+
+async function ensurePrivateLeaseDir(dir: string, uid: number): Promise<string> {
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 	const stat = await fs.lstat(dir);
 	if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== uid) {
@@ -267,9 +274,32 @@ async function ensureTelegramSetupLeaseDir(): Promise<string> {
 	return dir;
 }
 
+/**
+ * Releases before the per-uid directory lock only `$TMPDIR/gjc-telegram-setup`.
+ * During an upgrade an old and a new client for the same bot must still exclude
+ * each other, so the new client also takes the legacy lock, but only when that
+ * directory is (or can be made) a private directory owned by this uid. A
+ * foreign or symlinked legacy path is never written through; without it, old
+ * clients of this user could not lock there either.
+ */
+async function resolveLegacyTelegramSetupLeaseDir(): Promise<string | undefined> {
+	const uid = process.getuid?.();
+	if (uid === undefined) return undefined;
+	try {
+		return await ensurePrivateLeaseDir(path.join(os.tmpdir(), LEGACY_TELEGRAM_SETUP_LEASE_DIR), uid);
+	} catch {
+		return undefined;
+	}
+}
+
 export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
+	const lockName = tokenFingerprint(token.trim());
 	const dir = await ensureTelegramSetupLeaseDir();
-	return await withFileLock(path.join(dir, tokenFingerprint(token.trim())), operation);
+	return await withFileLock(path.join(dir, lockName), async () => {
+		const legacyDir = await resolveLegacyTelegramSetupLeaseDir();
+		if (!legacyDir) return await operation();
+		return await withFileLock(path.join(legacyDir, lockName), operation);
+	});
 }
 
 function threadedMode(bot: TelegramBot): TelegramThreadedModeState {

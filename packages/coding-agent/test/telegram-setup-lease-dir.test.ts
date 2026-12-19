@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { withFileLock } from "../src/config/file-lock";
+import { tokenFingerprint } from "../src/sdk/bus/config";
 import { withTelegramSetupLease } from "../src/sdk/bus/telegram-setup";
 
 const posix = process.platform !== "win32";
@@ -53,5 +55,45 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 
 		expect(result).toBe("done");
 		expect((await fs.lstat(dir)).mode & 0o777).toBe(0o700);
+	});
+	it("excludes a pre-upgrade client that locks only the shared legacy directory", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+		const events: string[] = [];
+		let releaseOld!: () => void;
+		const oldHeld = new Promise<void>(resolve => {
+			releaseOld = resolve;
+		});
+		let oldAcquired!: () => void;
+		const oldReady = new Promise<void>(resolve => {
+			oldAcquired = resolve;
+		});
+		// A pre-upgrade release locked exactly this path and nothing else.
+		const oldClient = withFileLock(path.join(legacyDir, tokenFingerprint(token)), async () => {
+			events.push("old-start");
+			oldAcquired();
+			await oldHeld;
+			events.push("old-end");
+		});
+		await oldReady;
+
+		const newClient = withTelegramSetupLease(token, async () => {
+			events.push("new-start");
+		});
+		await Bun.sleep(50);
+		releaseOld();
+		await Promise.all([oldClient, newClient]);
+
+		expect(events).toEqual(["old-start", "old-end", "new-start"]);
+	});
+
+	it("skips a symlinked legacy directory without writing through it", async () => {
+		await fs.symlink(victimTarget, path.join(sharedTemp, "gjc-telegram-setup"));
+
+		const result = await withTelegramSetupLease("123:token", async () => "done");
+
+		expect(result).toBe("done");
+		expect(await fs.readdir(victimTarget)).toEqual([]);
 	});
 });
