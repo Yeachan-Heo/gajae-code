@@ -136,9 +136,9 @@ Broker and Router validate process identity, endpoint generation, incarnation, a
 
 ### Internal broker launch isolation
 
-When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS` or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.
+When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`, or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.
 
-This boundary prevents a child from newly loading caller-cwd or user-global Bun preload/dotenv policy. It cannot determine how a value already present in the parent environment was originally loaded, so ordinary provider/GJC environment values remain inherited. Default internal children, including compiled self-spawns, remove inherited `BUN_OPTIONS` so that parent eval/test/inspect/debug/runtime options cannot be replayed into a detached child. Compiled binaries otherwise keep their self-spawn command contract, corroborated by a dedicated embedded marker and exact anchored Bun virtual-filesystem identity.
+This boundary prevents a child from newly loading caller-cwd or user-global Bun preload/dotenv policy. It cannot determine how a value already present in the parent environment was originally loaded, so ordinary provider/GJC environment values remain inherited. Default internal children, including compiled self-spawns, remove inherited `BUN_OPTIONS` and `BUN_INSPECT_PRELOAD` so that parent eval/test/inspect/debug/runtime options cannot be replayed into a detached child. Compiled binaries otherwise keep their self-spawn command contract, corroborated by a dedicated embedded marker and exact anchored Bun virtual-filesystem identity.
 
 The explicit `GJC_SDK_SESSION_COMMAND` session-host override is a trusted legacy operator boundary and is not parsed as a shell-safe general command API. There is no broker-command override.
 
@@ -302,7 +302,7 @@ such as the daemon CLI raw control/query hatch, and the rest are prohibited.
 | Every operation not listed below: ordinary turn, ask, gate, skill, model, queue, compaction and `config.patch` controls, Q01–Q22 (including the legacy Q06–Q08 diff queries), Q34, `model.roles.get` (Q35), `composer.catalog` (Q43), `btw.read` (Q46), `btw.ask`, and `session.list` | `generic_safe` | `generic_safe` | `generic_safe` |
 | Saved-session lifecycle (`session.create`, `fork`, `resume`, `close`, `delete`, `reconcile_uncertain`), `bash.background`, Q23–Q27, Q29–Q32 | prohibited | `generic_safe` | `generic_safe` |
 | `session.lookup` | prohibited | prohibited | `generic_safe` |
-| `turn.image.*`, `permission.*`, `operator.*`, `activity.*`, `mcp.*`, `diff.scopes`/`diff.summary`/`diff.file`, `composer.complete`, `session.info`, `btw.open`/`submit`/`cancel`/`close`, `model.role.set`, `model.select`, `model.profile.select`, `config.write`, broker `session.revise` | prohibited | prohibited | `machine_only` |
+| `turn.image.*`, `permission.*`, `operator.*`, `activity.*`, `mcp.*`, `diff.scopes`/`diff.summary`/`diff.file`, `composer.complete`, `session.info`, `btw.open`/`submit`/`cancel`/`close`, `model.role.set`, `model.defaults.write`, `model.select`, `model.profile.select`, `config.write`, broker `session.revise` | prohibited | prohibited | `machine_only` |
 | `auth.*` and `provider.*` secure-local operations, `session.spawn`, and per-session controls equivalent to lifecycle or raw bash execution | prohibited | prohibited | prohibited |
 
 Three groups belong to the attaching host rather than to an adapter user:
@@ -336,7 +336,10 @@ from history to live events:
 A `gap` in the response (`sequence_gap` or `generation_reset`) means the replay is
 incomplete. Repeat from step 2 and re-run the queries listed in `gap.resyncQueries`.
 
-A token is single-use, bound to its connection, and valid until `expiresAt`.
+A token is single-use and valid until `expiresAt`. Q01 accepts it only on the connection
+that received it, and sending it on another connection uses it up; Q30 can exchange an
+unused one on another connection. A `page.continuationCursor` always stays with its
+connection.
 
 To reconnect, attach with the same capabilities and buffer live events as in step 1. Then
 replay from a position you saved:
@@ -344,12 +347,18 @@ replay from a position you saved:
 - **The last event you handled:** send `event_replay` with its `generation` and `seq` as
   `sinceGeneration` and `sinceSeq`. This needs no token.
 - **An unused token:** send Q30 on the new connection with the token as
-  `input.checkpointToken`. It returns a new token and the original `checkpoint`; replay
+  `input.checkpointToken`. It returns a new token and the original `checkpoint`. If you
+  have not read the transcript yet, read it with the new token as in step 2. Then replay
   from that position.
 
 Merge as in step 4, dropping an event only when you have already handled the same
 `generation` and `seq`. A `gap` means the same as above. Live-only events sent while you
 were disconnected cannot be replayed.
+
+If the connection closed while you were paging the transcript, request a checkpoint without
+input and read the transcript again from its first page. Replay from your earlier position,
+not the new checkpoint: the last event you handled, or the first `checkpoint` if you had
+handled none. Replayed events can repeat rows that the new transcript already contains.
 
 If you have neither, or the host rejects the token, start again from step 1. Q30 without
 input marks the current position, so replaying from it skips the events you missed: read
@@ -1148,7 +1157,8 @@ cross-query or selector mismatches return `invalid_input`.
 
 Through the session Router:
 
-- `model.roles.get` observes configured/effective task roles, and `model.role.set` sets or clears a session-owned role.
+- `model.roles.get` observes configured/effective task roles, and `model.role.set` sets or clears a session-owned role. Its `defaults` field exposes the global `/model` role-editor draft: role/retry selectors for `modelRoles` and `task.agentModelOverrides`, `cycleOrder`, and `compactionThreshold` (the `compaction.thresholdTokens` value).
+- `model.defaults.write` atomically updates those global defaults. Role writes take `{ target, role, chain }`, where `chain` is an ordered `provider/modelId[:thinking]` array or `null` to clear. `cycleOrder` and `compactionThreshold` are optional; the threshold is in tokens, with `-1` restoring the percentage default and `0` meaning unlimited. It is durable-global only and never overwrites session, profile, or project overrides.
 - `model.select` and `model.profile.select` select native session or global defaults.
 - `config.write` supports session, global and project scopes. Project writes report `applied:false, application:"next-session"`; publication is not an engine reload.
 
@@ -1494,6 +1504,54 @@ retirement paths retain their own requirements.
 The session CLI reports `busy` and an unindexed target's `not_found` as these definite
 public codes, not as `operation_failed`.
 
+### Graceful idle host release (SDK)
+
+Use `SdkClient.releaseIdleHost` (broker operation `session.release_idle`) to
+stop a live durable host without deleting its session. Unlike `session.close`
+(even with `ifIdle`),
+release only observes teardown after acceptance. It never escalates to SIGTERM
+or SIGKILL. Do not substitute administrative close if release is unavailable.
+
+First fence incoming work in your controller, including across restarts. Hold
+new events durably and reconcile unconfirmed deliveries and authoring pointers.
+The SDK cannot see those obligations. If a wake wins before dispatch, cancel
+the release. Persist the exact bound target and a unique key before sending:
+
+```ts
+const target = { sessionId, endpointGeneration, endpointIncarnation };
+const result = await client.releaseIdleHost(target, { idempotencyKey });
+```
+
+Use the captured `bindingAuthority()` fields, not a fresh lookup for a retry.
+The broker rechecks live process and endpoint identity and requires the host
+socket to advertise `session.release_idle.v1`. `supportsIdleRelease` describes
+only the current socket, not every host behind a broker. An idle report alone
+is insufficient: the runtime checks outstanding work and unresolved receipts,
+drains receipt writes and fences prompt and job admission at checkpoint time.
+Racing work can prevent release; retry work rejected at the fence only after
+confirming non-admission and restoring a usable binding.
+
+- **`outcome: "released"`** confirms teardown, not just acceptance. Save the
+  returned target and `operationId`. The durable session checkpoint and stored
+  reconciliation receipts remain in place; release does not acknowledge pending
+  output or return a new checkpoint identifier.
+- **`busy` or `close_refused`** is final for this release key. Keep the session;
+  recheck ownership, activity and delivery obligations before a new attempt
+  with a new key. Missing authority, `not_found` and `unknown_operation` are
+  not proof of release. Leave reclamation disabled on unsupported brokers.
+- **`terminal_uncertain`, timeout or lost reply**: shutdown may still finish.
+  Keep the fence and save the target and `operationId` from error details when
+  available. Replay the same request and key, including after restart. A replay
+  can remain uncertain. Reconcile the exact generation and any successor before
+  acting; never redirect a retry or infer exit from a disconnected socket.
+
+On the next wake after confirmed release, use broker `session.resume` with the
+same durable `sessionId` and a separate persisted resume key. Verify the restored
+session and checkpoint, capture fresh endpoint authority and reconcile receipts
+before admitting held events. Do not replay completed side effects. If resume
+is refused or ambiguous, retain the saved binding and events privately;
+reconcile that resume attempt rather than creating a replacement session.
+
 ### Exact generation reconciliation
 
 Managed consumers that close or delete a session can reconcile one previously
@@ -1574,7 +1632,7 @@ deduplicate another generation's events.
 
 `SessionLifecycleService.revise` uses actor-scoped request keys and Broker lifecycle authority, never direct endpoint control authority. Sibling history and session identity remain intact. Concurrent identity/history advancement, busy work and cancellation are explicitly fenced.
 
-- **Edit.** Selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Completed edits return the accepted replacement/assistant entry IDs.
+- **Edit.** Selects a persisted user `entryId` in the active branch and submits replacement `body` and optional validated canonical `images` through the native prompt engine; image-only edits are supported. Completed edits return the accepted replacement/assistant entry IDs. An edit whose turn starts a background job with `await:true` and stops to wait for it also returns `status:"completed"`: `assistantEntryId` is then the assistant's tool-call message, the branch ends at that call's result, and the job's result later starts its own turn on the revised branch.
 - **Select.** `action:"select"` accepts only `sessionId` and an answered user `entryId`, and navigates to that retained revision's remembered continuation without provider work. It returns `selected:true, status:"selected", leafEntryId`.
 
 `session.fork` is a separate new-session operation: omitted `sourceEntryId` copies the current branch, null forks the root, and an exact string copies inclusive ancestry through that entry.
@@ -2049,7 +2107,8 @@ Configuration completeness, provider-local quarantine, durable desired intent, e
 - The global `notifications.enabled` master never erases provider credentials or desired flags.
 - `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions and commits only the selected provider in one CAS batch. An observer or activation failure after the commit is reported as such; the durable save stands.
 - Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
-- `GJC_NOTIFICATIONS=0` in the session process's environment keeps asks, turn content, and idle markers out of managed notification delivery for the life of the process, and [`/notify on`](#local-notify) cannot override it. A session created or resumed through the SDK lifecycle takes this variable from the broker's environment and still publishes its identity header (session title, repository, branch, machine name, and session id). A running Telegram daemon sends that header and, where topics are available, opens a topic for the session. Running Slack and Discord daemons open a conversation for opted-out sessions too. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
+- `GJC_NOTIFICATIONS=0` suppresses automatic managed delivery at startup. Asks, turn content, and idle markers stay out of managed delivery unless you explicitly opt in with [`/notify on`](#local-notify) in that session. `GJC_NOTIFY=off` (`0` or `false`) disables the process's notification controls entirely.
+- A session created or resumed through the SDK lifecycle inherits either setting from the broker and still publishes its identity header (session title, repository, branch, machine name, and session id). A running Telegram daemon sends that header and, where topics are available, opens a topic for the session. Running Slack and Discord daemons open a conversation for opted-out sessions too. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
 
 ### Local `/notify`
 
@@ -2059,8 +2118,9 @@ Inside a GJC session, `/notify` controls the current session only:
   and redaction state without printing secrets;
 - `/notify off` disables the current session's notification endpoint and removes
   its discovery record without mutating global Settings;
-- `/notify on` re-enables the current session when global setup is complete and the
-  process was started without `GJC_NOTIFICATIONS=0`.
+- `/notify on` overrides `GJC_NOTIFICATIONS=0` for the current session only. It
+  still requires an eligible session and an effective provider or explicit
+  environment opt-in. It cannot override `GJC_NOTIFY=off`.
 
 ### Redaction
 

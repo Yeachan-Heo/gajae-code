@@ -1,6 +1,7 @@
 // ============================================================================
 // High-level API
 // ============================================================================
+import { providerUnwrapsStructuredApiKey } from "../api-key-compat";
 import type {
 	OAuthCredentials,
 	OAuthProvider,
@@ -525,7 +526,7 @@ export async function getOAuthApiKey(
 		);
 	}
 	// For providers that need request-time credential metadata, return JSON.
-	const needsStructuredApiKey = provider === "github-copilot" || provider === "kiro";
+	const needsStructuredApiKey = providerUnwrapsStructuredApiKey(provider);
 	const apiKey = needsStructuredApiKey
 		? JSON.stringify({
 				token: creds.access,

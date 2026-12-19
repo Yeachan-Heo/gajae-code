@@ -499,6 +499,83 @@ describe("workflow permission policy", () => {
 	const requestContext = { repo: { owner: "Yeachan-Heo", repo: "gajae-code" }, issue: { number: 6599 } };
 	const requestProcess = { env: { REVIEWERS_JSON: '["previous-reviewer"]' } };
 
+	test("only re-requests dismissed approvals with matching push evidence across pages", async () => {
+		const source = await parsedWorkflow(RE_REVIEW_WORKFLOW);
+		const steps = documentRecord(documentRecord(source.jobs)["request-review-on-comment"]).steps as unknown[];
+		const selection = steps.map(documentRecord).find(step => step.id === "get-reviewers");
+		const script = documentRecord(documentRecord(selection).with).script as string;
+		expect(script).not.toContain("${{");
+		const execute = new Function("github", "context", "core", `return (async () => { ${script} })();`);
+		const review = (id: number, login: string, state = "DISMISSED") => ({
+			id,
+			user: { login, type: login === "bot" ? "Bot" : "User" },
+			state,
+			submitted_at: "2026-12-01T00:00:00Z",
+		});
+		const dismissal = (review_id: number, state = "approved", dismissal_commit_id: string | null = "a".repeat(40)) => ({
+			event: "review_dismissed",
+			dismissed_review: { review_id, state, dismissal_commit_id },
+		});
+		const feedback = [review(1, "changes", "CHANGES_REQUESTED"), review(2, "comment", "COMMENTED")];
+		const reviewPages = [
+			[...feedback, review(3, "superseded"), review(4, "author"), review(5, "bot"), review(6, "pending")],
+			[
+				review(7, "superseded", "APPROVED"),
+				review(8, "manual"),
+				review(9, "wrong-state"),
+				review(10, "unknown"),
+				review(11, "denied"),
+				review(12, "gone"),
+				review(13, "stale"),
+				review(14, "blank"),
+			],
+		];
+		const timelinePages = [
+			[
+				...[3, 4, 5, 6, 11, 12, 99].map(id => dismissal(id)),
+				dismissal(8, "approved", null),
+				dismissal(9, "changes_requested"),
+				{ ...dismissal(10), event: "reviewed" },
+				dismissal(14, "approved", " "),
+			],
+			[dismissal(13)],
+		];
+		const pulls = {
+			get: async () => ({
+				data: { number: requestContext.issue.number, user: { login: "author" }, requested_reviewers: [{ login: "pending" }] },
+			}),
+			listReviews: Symbol("reviews"),
+		};
+		const issues = { listEventsForTimeline: Symbol("timeline") };
+		const repos = {
+			getCollaboratorPermissionLevel: async ({ username }: { username: string }) => {
+				if (username === "gone") throw Object.assign(new Error("Not Found"), { status: 404 });
+				return { data: { permission: username === "denied" ? "none" : "read" } };
+			},
+		};
+		let timelineCalls = 0;
+		const warnings: string[] = [];
+		const github = {
+			rest: { pulls, issues, repos },
+			paginate: async (endpoint: symbol, params: unknown) => {
+				if (endpoint === pulls.listReviews) return reviewPages.flat();
+				expect(endpoint).toBe(issues.listEventsForTimeline);
+				expect(params).toMatchObject({ ...requestContext.repo, issue_number: requestContext.issue.number });
+				if (++timelineCalls > 1) throw new Error("Unavailable");
+				return timelinePages.flat();
+			},
+		};
+		const select = async () =>
+			JSON.parse(await execute(github, requestContext, { warning: (message: string) => warnings.push(message) }));
+		expect(await select()).toEqual(["changes", "comment", "stale"]);
+		expect(warnings).toHaveLength(0);
+		expect(await select()).toEqual(["changes", "comment"]);
+		expect(warnings).toHaveLength(1);
+		reviewPages.splice(0, reviewPages.length, [...feedback, review(6, "pending")]);
+		expect(await select()).toEqual(["changes", "comment"]);
+		expect(timelineCalls).toBe(2);
+	});
+
 	test("re-requests previous reviewers through the standard review-request endpoint", async () => {
 		const executeRequestStep = await loadRequestStep();
 		const requests: ReviewRequestParams[] = [];

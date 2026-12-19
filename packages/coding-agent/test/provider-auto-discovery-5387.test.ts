@@ -180,21 +180,27 @@ describe("issue #5387 custom provider auto-discovery", () => {
 		const store = await SqliteAuthCredentialStore.open(path.join(tempRoot!, "agent.db"));
 		try {
 			const authStorage = new AuthStorage(store);
-			await authStorage.set("force-gateway", { type: "api_key", key: "sk-old-key" });
+			await authStorage.set("force-gateway", {
+				type: "api_key",
+				key: "sk-old-key",
+				origin: "https://gateway.example.com",
+			});
 			await addApiCompatibleProvider({
 				compatibility: "openai",
 				providerId: "force-gateway",
-				baseUrl: "https://old-gateway.example.com/v1",
+				baseUrl: "https://gateway.example.com/old/v1",
 				apiKey: "sk-old-key",
 				models: ["old-model"],
 				modelsPath,
 				authStorage,
 			});
 			const events: string[] = [];
+			// Setup refuses to move a provider with credentials to another origin, so only the path changes.
+			const baseUrl = "https://gateway.example.com/v1";
 			const result = await addApiCompatibleProvider({
 				compatibility: "openai",
 				providerId: "force-gateway",
-				baseUrl: "https://gateway.example.com/v1",
+				baseUrl,
 				apiKey: "sk-new-key",
 				force: true,
 				models: ["new-model"],
@@ -206,8 +212,8 @@ describe("issue #5387 custom provider auto-discovery", () => {
 						const config = YAML.parse(await Bun.file(modelsPath).text()) as {
 							providers: Record<string, { baseUrl?: string }>;
 						};
-						expect(config.providers["force-gateway"]?.baseUrl).toBe("https://gateway.example.com/v1");
-						expect(await authStorage.peekApiKey("force-gateway")).toBe("sk-old-key");
+						expect(config.providers["force-gateway"]?.baseUrl).toBe(baseUrl);
+						expect(await authStorage.peekApiKey("force-gateway", { baseUrl })).toBe("sk-old-key");
 						const result = await authStorage.set(...args);
 						events.push("after-credential");
 						return result;
@@ -219,7 +225,7 @@ describe("issue #5387 custom provider auto-discovery", () => {
 			});
 			expect(result.providerId).toBe("force-gateway");
 			expect(events).toEqual(["before-credential", "after-credential"]);
-			expect(await authStorage.peekApiKey("force-gateway")).toBe("sk-new-key");
+			expect(await authStorage.peekApiKey("force-gateway", { baseUrl })).toBe("sk-new-key");
 		} finally {
 			controller.abort();
 			store.close();
@@ -231,11 +237,15 @@ describe("issue #5387 custom provider auto-discovery", () => {
 		const store = await SqliteAuthCredentialStore.open(path.join(tempRoot!, "agent.db"));
 		const authStorage = new AuthStorage(store);
 		try {
-			await authStorage.set("race-gateway", { type: "api_key", key: "sk-old-key" });
+			await authStorage.set("race-gateway", {
+				type: "api_key",
+				key: "sk-old-key",
+				origin: "https://gateway.example.com",
+			});
 			await addApiCompatibleProvider({
 				compatibility: "openai",
 				providerId: "race-gateway",
-				baseUrl: "https://old-gateway.example.com/v1",
+				baseUrl: "https://gateway.example.com/old/v1",
 				apiKey: "sk-old-key",
 				models: ["old-model"],
 				modelsPath,
@@ -245,7 +255,7 @@ describe("issue #5387 custom provider auto-discovery", () => {
 			const result = await addApiCompatibleProvider({
 				compatibility: "openai",
 				providerId: "race-gateway",
-				baseUrl: "https://new-gateway.example.com/v1",
+				baseUrl: "https://gateway.example.com/v1",
 				apiKey: "sk-new-key",
 				models: ["new-model"],
 				force: true,
@@ -254,7 +264,11 @@ describe("issue #5387 custom provider auto-discovery", () => {
 					exportSnapshot: () => authStorage.exportSnapshot(),
 					set: async (...args: Parameters<AuthStorage["set"]>) => {
 						await underlyingSet(...args);
-						await underlyingSet("race-gateway", { type: "api_key", key: "sk-peer-key" });
+						await underlyingSet("race-gateway", {
+							type: "api_key",
+							key: "sk-peer-key",
+							origin: "https://gateway.example.com",
+						});
 						throw new Error("credential write failed after peer update");
 					},
 					remove: (...args: Parameters<AuthStorage["remove"]>) => authStorage.remove(...args),
@@ -267,11 +281,13 @@ describe("issue #5387 custom provider auto-discovery", () => {
 		} catch (error) {
 			expect(error).toBeInstanceOf(Error);
 			expect((error as Error).message).toContain("could not publish credentials");
-			expect(await authStorage.peekApiKey("race-gateway")).toBe("sk-peer-key");
+			expect(await authStorage.peekApiKey("race-gateway", { baseUrl: "https://gateway.example.com/v1" })).toBe(
+				"sk-peer-key",
+			);
 			const config = YAML.parse(await Bun.file(modelsPath).text()) as {
 				providers: Record<string, { baseUrl?: string }>;
 			};
-			expect(config.providers["race-gateway"]?.baseUrl).toBe("https://old-gateway.example.com/v1");
+			expect(config.providers["race-gateway"]?.baseUrl).toBe("https://gateway.example.com/old/v1");
 		} finally {
 			authStorage.close();
 		}
@@ -283,7 +299,11 @@ describe("issue #5387 custom provider auto-discovery", () => {
 		const requests: string[] = [];
 		try {
 			const authStorage = new AuthStorage(store);
-			await authStorage.set("force-env-gateway", { type: "api_key", key: "sk-old-runtime-key" });
+			await authStorage.set("force-env-gateway", {
+				type: "api_key",
+				key: "sk-old-runtime-key",
+				origin: "https://gateway.example.com",
+			});
 			process.env.FORCE_ENV_GATEWAY_KEY = "sk-new-probe-key";
 			using _hook = hookFetch((_input, init) => {
 				const headers = init?.headers;
@@ -801,7 +821,8 @@ describe("issue #5387 custom provider auto-discovery", () => {
 						await addApiCompatibleProvider({
 							compatibility: "openai",
 							providerId,
-							baseUrl: "https://old.example.com/v1",
+							// Same origin as the replacement: setup refuses to move a provider with credentials.
+							baseUrl: "https://api.example.com/old/v1",
 							apiKey: "sk-old-key",
 							models: ["old-model"],
 							modelsPath,
@@ -880,7 +901,9 @@ describe("issue #5387 custom provider auto-discovery", () => {
 						if (originalConfig === undefined)
 							throw new Error("Force fixture requires an existing provider config");
 						expect(await Bun.file(modelsPath).text()).toBe(originalConfig);
-						expect(await authStorage.peekApiKey(providerId)).toBe("sk-old-key");
+						expect(await authStorage.peekApiKey(providerId, { baseUrl: "https://api.example.com/v1" })).toBe(
+							"sk-old-key",
+						);
 					} else {
 						expect(await Bun.file(modelsPath).exists()).toBe(false);
 						expect(authStorage.has(providerId)).toBe(false);

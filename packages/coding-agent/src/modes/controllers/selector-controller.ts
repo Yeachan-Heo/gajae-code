@@ -11,6 +11,7 @@ import {
 	type Model,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProvider } from "@gajae-code/ai/utils/oauth/types";
 import type { Component, OverlayHandle, SlashCommand } from "@gajae-code/tui";
@@ -110,6 +111,7 @@ import {
 	logCredentialAutoImportFailures,
 	runExternalCredentialAutoImport,
 } from "../../setup/credential-auto-import";
+import { calculateTokensPerSecond } from "../components/status-line/token-rate";
 
 function credentialStoreOperationError(action: "Login" | "Logout", error: unknown): string {
 	const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
@@ -462,6 +464,7 @@ export class SelectorController {
 					await this.ctx.session.modelRegistry.getApiKeyForProvider(
 						provider.id,
 						this.ctx.session.credentialSessionId,
+						this.ctx.session.modelRegistry.getCredentialBaseUrl(provider.id),
 					);
 				} catch (error) {
 					if (isSqliteError(error)) throw error;
@@ -2034,6 +2037,17 @@ export class SelectorController {
 					// The selector replaces the composer, outside the anchored transcript.
 					renderScope: "layout",
 					sessionId: this.ctx.session.credentialSessionId,
+					roleRate: model => {
+						const last = this.ctx.session.messages.findLast(
+							message =>
+								message.role === "assistant" &&
+								message.provider === model.provider &&
+								message.model === model.id &&
+								message.stopReason !== "error" &&
+								message.stopReason !== "aborted",
+						);
+						return last?.role === "assistant" ? calculateTokensPerSecond([last], false) : null;
+					},
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
 					activeModelProfile:
 						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
@@ -2042,6 +2056,11 @@ export class SelectorController {
 					isFastForSubagentProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForSubagentProvider(provider, supportsServiceTier),
 					isCurrentModelFastModeActive: () => this.ctx.session.isFastModeActive(),
+					isUltrafastForProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForProvider(provider, supportsUltrafastTier),
+					isUltrafastForSubagentProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForSubagentProvider(provider, supportsUltrafastTier),
+					isCurrentModelUltrafastActive: () => this.ctx.session.isUltrafastActive(),
 					smartRoutingPreview: draft => this.previewSmartRouting(draft),
 					smartRoutingDiscardPreview: preview => this.#smartRouting.discardPreview(preview),
 					smartRoutingStateUnknown: () => this.#smartRouting.stateUnknown,
@@ -2488,6 +2507,18 @@ export class SelectorController {
 			);
 			selector.setOnRequestRender(() => this.ctx.ui.requestRender());
 			if (held) selector.setHeldSessions(held);
+			const manager = this.ctx.sessionManager;
+			if (manager.isManagedDestination()) {
+				selector.setAllSessionsLoader(async () => {
+					const all = await manager.listForResumePickerReadOnly("all");
+					const markers = await probeHeldSessions(
+						resolveSessionOwnership(),
+						all.map(session => session.id),
+					);
+					if (markers) selector.setHeldSessions(markers);
+					return all;
+				});
+			}
 			return { component: selector, focus: selector };
 		});
 	}
@@ -2582,6 +2613,7 @@ export class SelectorController {
 		// guard and silently disable every later resume.
 		let progressLease: ResumeProgressLease | undefined;
 		let admission: SessionOwnerClaim | undefined;
+		let finishRestartCleanupWarning: ((rebuilt: boolean) => void) | undefined;
 		/** Only a copy the Fork branch created; deleted below unless the switch landed on it. */
 		let forkCopy: string | undefined;
 		let resumedStatus = "Resumed session";
@@ -2633,6 +2665,8 @@ export class SelectorController {
 					transition: { origin: INTERACTIVE_SELECTOR_RESUME_ORIGIN },
 					onTransitionMutationStarted: () => {
 						transitionMutationStarted = true;
+						finishRestartCleanupWarning =
+							this.ctx.eventController?.deferRestartCleanupWarningForResume(writableSessionPath);
 					},
 				});
 				if (this.ctx.isStopped?.()) return;
@@ -2691,11 +2725,13 @@ export class SelectorController {
 			this.ctx.rebuildInitialMessages(
 				switchingToDifferentSession ? "replace-identity" : "reconcile-same-transcript",
 			);
+			finishRestartCleanupWarning?.(true);
 			await this.ctx.reloadTodos();
 			if (this.ctx.isStopped?.()) return;
 			this.ctx.showStatus(resumedStatus);
 			this.#maybePromptResumeModelChoice();
 		} finally {
+			finishRestartCleanupWarning?.(false);
 			// A cancelled, busy, stopped or failed switch leaves the Fork's copy unused: delete it while
 			// its admission claim still holds, so it never becomes the newest session.
 			if (forkCopy) await this.#discardForkCopyIfUnused(forkCopy);
@@ -2953,10 +2989,19 @@ export class SelectorController {
 			? `${copyOAuthUrlKey} or command palette → Copy OAuth URL copies the URL exactly.`
 			: "Command palette → Copy OAuth URL copies the URL exactly.";
 		const oauthUrlCopyLease = createOAuthUrlCopyLease(this.ctx);
-		if (providerId === "opencodex") {
-			this.ctx.showStatus("Checking the local OpenCodex proxy…");
-		}
 		try {
+			if (providerId === "opencodex") {
+				this.ctx.showStatus("Checking the local OpenCodex proxy…");
+				await checkOpenCodexStatus(message => this.ctx.showStatus(message));
+				await this.ctx.session.modelRegistry.refreshProvider(
+					"opencodex",
+					"online",
+					this.ctx.session.credentialSessionId,
+				);
+				return;
+			}
+			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
+			if (!baseUrl) throw new Error("Login requires a single known provider origin");
 			await this.ctx.session.modelRegistry.authStorage.login(
 				providerId as OAuthProvider,
 				{
@@ -3012,7 +3057,7 @@ export class SelectorController {
 					},
 					onManualCodeInput: useManualInput ? () => manualInput.waitForInput(providerId) : undefined,
 				},
-				{ manualCode },
+				{ manualCode, baseUrl },
 			);
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 
@@ -3038,17 +3083,10 @@ export class SelectorController {
 			}
 
 			this.ctx.chatContainer.addChild(new Spacer(1));
-			const successMessage =
-				providerId === "opencodex"
-					? `${theme.status.success} OpenCodex proxy status checked`
-					: `${theme.status.success} Successfully logged in to ${providerId}`;
+			const successMessage = `${theme.status.success} Successfully logged in to ${providerId}`;
 			this.ctx.chatContainer.addChild(new Text(theme.fg("success", successMessage), 1, 0));
-			if (providerId !== "opencodex") {
-				this.ctx.chatContainer.addChild(
-					new Text(theme.fg("dim", `Credentials saved to ${getAgentDbPath()}`), 1, 0),
-				);
-				await this.#handlePostLoginModelProfileRecommendation(providerId);
-			}
+			this.ctx.chatContainer.addChild(new Text(theme.fg("dim", `Credentials saved to ${getAgentDbPath()}`), 1, 0));
+			await this.#handlePostLoginModelProfileRecommendation(providerId);
 			this.ctx.ui.requestRender();
 		} catch (error: unknown) {
 			if (isSqliteCorruptionError(error)) this.ctx.showError(CREDENTIAL_STORE_UNREADABLE_MESSAGE);
@@ -3088,7 +3126,9 @@ export class SelectorController {
 				this.ctx.showError("Logout failed: account inventory changed; no credentials were removed. Retry /logout.");
 				return;
 			}
-			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids);
+			await clearPersistentPinForRemovedRows(this.ctx.settings, providerId, inventory, result.ids, {
+				activeStoreIdentity: this.ctx.session.credentialStoreIdentity,
+			});
 			await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 			this.ctx.showStatus(
 				`Successfully removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${providerId}.`,
@@ -3369,6 +3409,7 @@ export class SelectorController {
 							const apiKey = await this.ctx.session.modelRegistry.getApiKeyForProvider(
 								selectedProviderId,
 								this.ctx.session.credentialSessionId,
+								this.ctx.session.modelRegistry.getCredentialBaseUrl(selectedProviderId),
 							);
 							return !!apiKey;
 						},

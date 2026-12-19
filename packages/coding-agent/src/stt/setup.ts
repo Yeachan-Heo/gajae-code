@@ -1,3 +1,4 @@
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { macosOptionForwardingInstruction } from "../modes/utils/macos-option-forwarding";
 import { detectRecordingTools } from "./recorder";
 import { resolvePython } from "./transcriber";
@@ -44,6 +45,7 @@ export async function checkDependencies(): Promise<STTDependencyStatus> {
 	let whisperAvailable = false;
 	if (pythonCmd) {
 		const check = Bun.spawnSync([pythonCmd, "-c", "import whisper"], {
+			env: projectSafeSpawnEnv(),
 			stdout: "pipe",
 			stderr: "pipe",
 		});

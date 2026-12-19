@@ -94,6 +94,7 @@ function routingFetch(opts: MockOpts = {}) {
 }
 
 describe("GLM ZCode OAuth login provider", () => {
+	const destination = { baseUrl: GLM_ZCODE_ANTHROPIC_BASE_URL };
 	let tempDir = "";
 	let store: SqliteAuthCredentialStore | undefined;
 	let authStorage: AuthStorage | undefined;
@@ -261,18 +262,22 @@ describe("GLM ZCode OAuth login provider", () => {
 		const fetchMock = routingFetch();
 		global.fetch = fetchMock as unknown as typeof fetch;
 		let capturedState: string | undefined;
-		await authStorage.login("glm-zcode", {
-			onAuth: info => {
-				capturedState = new URL(info.url).searchParams.get("state") ?? undefined;
+		await authStorage.login(
+			"glm-zcode",
+			{
+				onAuth: info => {
+					capturedState = new URL(info.url).searchParams.get("state") ?? undefined;
+				},
+				onPrompt: async () => "",
+				onManualCodeInput: async () => `zcode://oauth/callback?code=login-code&state=${capturedState ?? ""}`,
 			},
-			onPrompt: async () => "",
-			onManualCodeInput: async () => `zcode://oauth/callback?code=login-code&state=${capturedState ?? ""}`,
-		});
+			destination,
+		);
 		const creds = store.listAuthCredentials("glm-zcode");
 		expect(creds).toHaveLength(1);
 		expect(creds[0]?.credential).toMatchObject({ type: "oauth", access: MINTED_KEY, refresh: UPSTREAM });
 		await withEnv(SUPPRESS_ENV, async () => {
-			expect(await authStorage?.getApiKey("glm-zcode", "session-glm")).toBe(MINTED_KEY);
+			expect(await authStorage?.getApiKey("glm-zcode", "session-glm", destination)).toBe(MINTED_KEY);
 		});
 	});
 
@@ -282,15 +287,19 @@ describe("GLM ZCode OAuth login provider", () => {
 		global.fetch = fetchMock as unknown as typeof fetch;
 		let capturedState: string | undefined;
 		const prompts: string[] = [];
-		await authStorage.login("glm-zcode", {
-			onAuth: info => {
-				capturedState = new URL(info.url).searchParams.get("state") ?? undefined;
+		await authStorage.login(
+			"glm-zcode",
+			{
+				onAuth: info => {
+					capturedState = new URL(info.url).searchParams.get("state") ?? undefined;
+				},
+				onPrompt: async prompt => {
+					prompts.push(prompt.message);
+					return `zcode://oauth/callback?code=login-code&state=${capturedState ?? ""}`;
+				},
 			},
-			onPrompt: async prompt => {
-				prompts.push(prompt.message);
-				return `zcode://oauth/callback?code=login-code&state=${capturedState ?? ""}`;
-			},
-		});
+			destination,
+		);
 		// The fallback prompt must name the expected URL shape itself: the generic
 		// "authorization code (or full redirect URL)" wording sends users to the
 		// address bar, which never shows the zcode:// callback.
@@ -306,18 +315,22 @@ describe("GLM ZCode OAuth login provider", () => {
 		global.fetch = fetchMock as unknown as typeof fetch;
 		await authStorage.set("zai", { type: "api_key", key: "legacy-zai-key" });
 		let capturedState: string | undefined;
-		await authStorage.login("glm-zcode", {
-			onAuth: info => {
-				capturedState = new URL(info.url).searchParams.get("state") ?? undefined;
+		await authStorage.login(
+			"glm-zcode",
+			{
+				onAuth: info => {
+					capturedState = new URL(info.url).searchParams.get("state") ?? undefined;
+				},
+				onPrompt: async () => "",
+				onManualCodeInput: async () => `zcode://oauth/callback?code=login-code&state=${capturedState ?? ""}`,
 			},
-			onPrompt: async () => "",
-			onManualCodeInput: async () => `zcode://oauth/callback?code=login-code&state=${capturedState ?? ""}`,
-		});
+			destination,
+		);
 		expect(store.listAuthCredentials("zai")[0]?.credential).toMatchObject({ type: "api_key" });
 		expect(store.listAuthCredentials("glm-zcode")[0]?.credential).toMatchObject({ type: "oauth" });
 		await withEnv(SUPPRESS_ENV, async () => {
 			expect(await authStorage?.getApiKey("zai", "s-zai")).toBe("legacy-zai-key");
-			expect(await authStorage?.getApiKey("glm-zcode", "s-glm")).toBe(MINTED_KEY);
+			expect(await authStorage?.getApiKey("glm-zcode", "s-glm", destination)).toBe(MINTED_KEY);
 		});
 	});
 

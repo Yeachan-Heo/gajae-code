@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { userFileEnvValue } from "@gajae-code/utils/env";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { tmuxTrustedPathEnvironment, trustedExportedPath } from "./tmux-path-provenance";
 
 /**
  * Windows psmux detection and tmux-binary resolution.
@@ -46,11 +49,26 @@ export type PsmuxSpawnRunner = (
  */
 export type BinaryResolver = (candidate: string) => string | null;
 
+function isAbsoluteExecutablePath(value: string): boolean {
+	return path.isAbsolute(value) || path.win32.isAbsolute(value);
+}
+
 const DEFAULT_BINARY_RESOLVER: BinaryResolver = candidate => {
 	if (!candidate) return null;
 	const stripped = candidate.trim().replace(/^["']|["']$/g, "");
 	if (!stripped) return null;
-	return Bun.which(stripped);
+	// An absolute candidate is an explicit operator pin; it is never discovered through a
+	// search path. Bare candidate names are discovered only from the verified exported PATH.
+	if (isAbsoluteExecutablePath(stripped)) {
+		try {
+			return fs.statSync(stripped).isFile() ? stripped : null;
+		} catch {
+			return null;
+		}
+	}
+	const trustedPath = trustedExportedPath();
+	if (typeof trustedPath !== "string" || !trustedPath.trim()) return null;
+	return Bun.which(stripped, { PATH: trustedPath });
 };
 
 let activeBinaryResolver: BinaryResolver = DEFAULT_BINARY_RESOLVER;
@@ -134,7 +152,7 @@ function readSpawnRunner(): PsmuxSpawnRunner {
 				cmd: [command, ...args],
 				stdout: "pipe",
 				stderr: "pipe",
-				env: projectSafeSpawnEnv(),
+				env: tmuxTrustedPathEnvironment(projectSafeSpawnEnv()),
 			});
 			return {
 				exitCode: result.exitCode,
@@ -315,7 +333,8 @@ const startupTmuxCommandSnapshot = projectEnvSnapshot();
  * Operator override only. Bun has already copied the project dotenv into the
  * environment, so a value that matches `projectEnvSnapshot` — a static hit or
  * a dynamic declaration — must not select the binary. An operator value the
- * project does not declare is kept.
+ * project does not declare is kept, and so is one from the operator's own files,
+ * whatever the project declares.
  */
 function trustedTmuxCommand(env: NodeJS.ProcessEnv): string | undefined {
 	const raw = env[GJC_TMUX_COMMAND_ENV];
@@ -325,18 +344,28 @@ function trustedTmuxCommand(env: NodeJS.ProcessEnv): string | undefined {
 	const declared = snapshot.values[key];
 	const trimmed = raw.trim();
 	if (declared !== undefined && (snapshot.dynamic.has(key) || declared === raw || declared === trimmed)) {
-		return undefined;
+		if (trimmed !== userFileEnvValue(GJC_TMUX_COMMAND_ENV)?.trim()) return undefined;
 	}
 	return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export interface ResolvedGjcTmuxBinary {
+	binary: ResolvedTmuxBinary;
+	/** Absolute executable resolved from the verified PATH or an explicit operator pin. */
+	executablePath: string | null;
+	/** True only when the operator supplied an absolute executable path. */
+	pinned: boolean;
+}
+
 /**
- * Resolve the tmux command GJC should invoke. Honors an operator
- * GJC_TMUX_COMMAND override; a project dotenv value is ignored. On Windows
- * when no override is set, psmux (installed as psmux, pmux, or tmux) is picked
- * automatically so the default gjc --tmux flow lands on a real multiplexer.
+ * Resolve the tmux command and its trusted executable path. Honors an operator
+ * GJC_TMUX_COMMAND override; a project dotenv value is ignored. Automatic
+ * discovery searches only the verified exported PATH, while an absolute
+ * operator pin is returned directly. On Windows when no override is set,
+ * psmux (installed as psmux, pmux, or tmux) is picked automatically so the
+ * default gjc --tmux flow lands on a real multiplexer.
  */
-export function resolveGjcTmuxBinary(options: ResolveGjcTmuxBinaryOptions = {}): ResolvedTmuxBinary {
+export function resolveGjcTmuxBinaryWithPath(options: ResolveGjcTmuxBinaryOptions = {}): ResolvedGjcTmuxBinary {
 	const env = options.env ?? process.env;
 	const platform = options.platform ?? process.platform;
 	const runner = options.runner ?? readSpawnRunner();
@@ -346,7 +375,18 @@ export function resolveGjcTmuxBinary(options: ResolveGjcTmuxBinaryOptions = {}):
 			platform === "win32"
 				? classifyWindowsTmuxAlias(explicit, env, runner)
 				: detectPsmux(explicit, { env, runner });
-		return { command: explicit, isPsmux, viaExplicitOverride: true };
+		const pinned = isAbsoluteExecutablePath(explicit);
+		let executablePath: string | null;
+		try {
+			executablePath = resolveBinaryPath(explicit);
+		} catch {
+			throw new Error("gjc_tmux_provider_ambiguous: selected tmux command resolution failed");
+		}
+		return {
+			binary: { command: explicit, isPsmux, viaExplicitOverride: true },
+			executablePath,
+			pinned,
+		};
 	}
 	if (platform === "win32") {
 		for (const command of ["psmux", "pmux"] as const) {
@@ -354,23 +394,47 @@ export function resolveGjcTmuxBinary(options: ResolveGjcTmuxBinaryOptions = {}):
 			if (!executablePath) continue;
 			if (!activeExecutableIdentityResolver(executablePath))
 				throw new Error(`gjc_tmux_provider_ambiguous: Windows ${command} executable identity is unavailable`);
-			return { command, isPsmux: true, viaExplicitOverride: false };
+			return {
+				binary: { command, isPsmux: true, viaExplicitOverride: false },
+				executablePath,
+				pinned: false,
+			};
 		}
 		const tmuxPath = resolveBinaryPath("tmux");
 		if (tmuxPath) {
 			const isPsmux = outputMentionsPsmux(probeVersionOutput(tmuxPath, runner));
 			if (isPsmux && !activeExecutableIdentityResolver(tmuxPath))
 				throw new Error("gjc_tmux_provider_ambiguous: Windows tmux executable identity is unavailable");
-			return { command: "tmux", isPsmux, viaExplicitOverride: false };
+			return {
+				binary: { command: "tmux", isPsmux, viaExplicitOverride: false },
+				executablePath: tmuxPath,
+				pinned: false,
+			};
 		}
-		return { command: "tmux", isPsmux: false, viaExplicitOverride: false };
+		return {
+			binary: { command: "tmux", isPsmux: false, viaExplicitOverride: false },
+			executablePath: null,
+			pinned: false,
+		};
 	}
 	const tmuxPath = resolveBinaryPath("tmux");
 	if (tmuxPath) {
 		const isPsmux = detectPsmux("tmux", { env, runner });
-		return { command: "tmux", isPsmux, viaExplicitOverride: false };
+		return {
+			binary: { command: "tmux", isPsmux, viaExplicitOverride: false },
+			executablePath: tmuxPath,
+			pinned: false,
+		};
 	}
-	return { command: "tmux", isPsmux: false, viaExplicitOverride: false };
+	return {
+		binary: { command: "tmux", isPsmux: false, viaExplicitOverride: false },
+		executablePath: null,
+		pinned: false,
+	};
+}
+
+export function resolveGjcTmuxBinary(options: ResolveGjcTmuxBinaryOptions = {}): ResolvedTmuxBinary {
+	return resolveGjcTmuxBinaryWithPath(options).binary;
 }
 
 /** Test-only helper: drop the in-process detection cache. */

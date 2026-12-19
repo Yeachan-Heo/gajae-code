@@ -198,7 +198,7 @@ export async function createSdkWebSocketTransport(
 		isConnectionOpen(connectionId) {
 			return sockets.has(connectionId);
 		},
-		start: async () => {
+		start: async (supportsIdleRelease = false) => {
 			if (stopPromise) await stopPromise;
 			if (startPromise) return await startPromise;
 			if (started && server) return { url: endpointUrl(server) };
@@ -240,6 +240,7 @@ export async function createSdkWebSocketTransport(
 											TURN_STREAM_COMPACT_CAPABILITY,
 											SESSION_HOST_OBSERVER_CAPABILITY,
 											CLIENT_PING_PONG_CAPABILITY,
+											...(supportsIdleRelease ? ["session.release_idle.v1"] : []),
 										],
 									}),
 								);

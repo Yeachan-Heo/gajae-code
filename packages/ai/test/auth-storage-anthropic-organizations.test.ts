@@ -6,6 +6,8 @@ import * as path from "node:path";
 import { AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "../src/auth-storage";
 import { claudeUsageProvider } from "../src/usage/claude";
 
+const origin = "https://anthropic.example.test";
+const baseUrl = `${origin}/v1`;
 const EMAIL = "user@example.com";
 const ACCOUNT = "account-uuid";
 const TEAM = { uuid: "org-team", name: "Acme Team" };
@@ -72,7 +74,7 @@ describe("AuthStorage anthropic organizations", () => {
 				onPrompt: async () => "",
 				onManualCodeInput: async () => `code-${suffix}`,
 			},
-			{ manualCode: true },
+			{ manualCode: true, baseUrl },
 		);
 	}
 
@@ -87,6 +89,7 @@ describe("AuthStorage anthropic organizations", () => {
 		await login(PERSONAL, "personal");
 
 		expect(activeOrganizations()).toEqual([TEAM.uuid, PERSONAL.uuid]);
+		expect(store.listAuthCredentials("anthropic").map(row => row.credential.origin)).toEqual([origin, origin]);
 		expect(readRows(dbPath).map(row => row.identity_key)).toEqual([
 			`email:${EMAIL}|org:${TEAM.uuid}`,
 			`email:${EMAIL}|org:${PERSONAL.uuid}`,
@@ -212,7 +215,7 @@ describe("AuthStorage anthropic organizations", () => {
 			const [team, personal] = store.listAuthCredentials("anthropic");
 			authStorage.setSessionCredentialSelector("session-1", "anthropic", emailSelector);
 			// An email selector resolves to the first matching row, here the Team organization.
-			expect(authStorage.getOAuthCredential("anthropic", "session-1")?.organizationId).toBe(TEAM.uuid);
+			expect(authStorage.getOAuthCredential("anthropic", "session-1", { baseUrl })?.organizationId).toBe(TEAM.uuid);
 			return { teamId: team!.id, personalId: personal!.id };
 		}
 
@@ -227,7 +230,7 @@ describe("AuthStorage anthropic organizations", () => {
 			authStorage.disableCredentialById(personalId, "disabled in test");
 
 			expect(authStorage.hasSessionCredentialUnavailable("anthropic", "session-1")).toBe(false);
-			expect(authStorage.getOAuthCredential("anthropic", "session-1")?.organizationId).toBe(TEAM.uuid);
+			expect(authStorage.getOAuthCredential("anthropic", "session-1", { baseUrl })?.organizationId).toBe(TEAM.uuid);
 		});
 
 		it("marks the pin unavailable when the disabled row is the one it selects", async () => {
@@ -244,7 +247,7 @@ describe("AuthStorage anthropic organizations", () => {
 			removeHard(personalId);
 
 			expect(authStorage.hasSessionCredentialSelector("anthropic", "session-1")).toBe(true);
-			expect(authStorage.getOAuthCredential("anthropic", "session-1")?.organizationId).toBe(TEAM.uuid);
+			expect(authStorage.getOAuthCredential("anthropic", "session-1", { baseUrl })?.organizationId).toBe(TEAM.uuid);
 		});
 
 		it("clears the pin when the hard-removed row is the one it selects", async () => {
@@ -291,10 +294,10 @@ describe("AuthStorage anthropic organizations", () => {
 		it("fails a pinned selector at request time once a later login makes it ambiguous", async () => {
 			await login(FIRST, "first");
 			authStorage.setRuntimeCredentialSelector("anthropic", { kind: "org", value: SHARED_NAME });
-			expect(authStorage.getOAuthCredential("anthropic", "session-1")?.access).toBe("access-first");
+			expect(authStorage.getOAuthCredential("anthropic", "session-1", { baseUrl })?.access).toBe("access-first");
 
 			await login(SECOND, "second");
-			await expect(authStorage.getApiKey("anthropic", "session-1")).rejects.toThrow(/matches multiple/);
+			await expect(authStorage.getApiKey("anthropic", "session-1", { baseUrl })).rejects.toThrow(/matches multiple/);
 		});
 	});
 
@@ -325,7 +328,8 @@ describe("AuthStorage anthropic organizations", () => {
 			);
 		}) as unknown as typeof fetch;
 
-		const reports = (await authStorage.fetchUsageReports())?.filter(report => report.provider === "anthropic") ?? [];
+		const usage = await authStorage.fetchUsageReports({ baseUrlResolver: () => baseUrl });
+		const reports = usage?.filter(report => report.provider === "anthropic") ?? [];
 		const byOrganization = Object.fromEntries(
 			reports.map(report => [
 				report.metadata?.orgId,

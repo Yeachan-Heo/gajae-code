@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { exactReplacePath, type NativeExactFileIdentity, type NativeExactUnlinkResult } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import { withFileLock } from "../../config/file-lock";
 import type { Settings } from "../../config/settings";
 import type { DaemonRuntimeInfo } from "../../daemon/control-types";
@@ -151,6 +152,7 @@ import { renderThreadedFrame, supportsTelegramPhotoUpload, type ThreadedSend } f
 import {
 	parseTopicRegistryState,
 	type TopicEndpointBinding,
+	type TopicRecord,
 	TopicRegistry,
 	type TopicRegistryCasAuthority,
 	type TopicRegistryState,
@@ -408,6 +410,12 @@ const TYPING_REFRESH_INTERVAL_MS = 4_000;
 const QUEUED_REACTION = "👀";
 const SEEN_UPDATE_ID_LIMIT = 1_000;
 const ORPHAN_TOPIC_GRACE_MS = 60_000;
+
+/** Topic record fields a lease renewal may change, captured for rollback. */
+type TopicLeaseFields = Pick<
+	TopicRecord,
+	"leaseOwner" | "leaseHeartbeatAt" | "leaseExpiresAt" | "authorityState" | "orphanedAt" | "disconnectGraceExpiresAt"
+>;
 const CONSUMED_REACTION = "✅";
 const MODEL_CALLBACK_PREFIX = "m:";
 const MODEL_CHOICE_TTL_MS = 10 * 60 * 1_000;
@@ -3115,7 +3123,13 @@ function defaultDaemonSpawn(
 			// Fall back to ignoring output if the log file cannot be opened.
 		}
 	}
-	const child = childProcessSpawn(command, args, { detached: opts.detached, stdio });
+	const child = childProcessSpawn(command, args, {
+		detached: opts.detached,
+		stdio,
+		// Every repository shares the daemon. In the starting project's directory it would load that `.env` itself.
+		...(opts.logPath ? { cwd: path.dirname(opts.logPath) } : {}),
+		env: gjcChildInheritedEnv(),
+	});
 	// Best-effort autostart: a spawn failure must never crash the host session.
 	child.on("error", () => undefined);
 	return { pid: child.pid, unref: () => child.unref() };
@@ -3240,7 +3254,7 @@ export async function spawnTelegramDaemonOwner(
 	const { command, args, runtime } = buildTelegramDaemonSpawnArgs({
 		execPath,
 		ownerId: provisionalAcquisition.ownerId,
-		agentDir,
+		agentDir: path.resolve(agentDir),
 		validationTestSupergroupChatId: input.validationTestSupergroupChatId,
 	});
 	const spawnImpl = deps.spawn ?? defaultDaemonSpawn;
@@ -3469,6 +3483,10 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 			daemonPaths(input.settings.getAgentDir()).dir,
 			"telegram-daemon.reload-attempt.json",
 		);
+		const reloadCompletionPath = path.join(
+			daemonPaths(input.settings.getAgentDir()).dir,
+			"telegram-daemon.reload-attempt.completed.json",
+		);
 		await ensureDir(fsImpl, daemonPaths(input.settings.getAgentDir()).dir);
 		const reloadWaitStepMs = Math.max(deps.waitStepMs ?? 100, 1);
 		const reloadFreshnessWaitMs = Math.max(deps.readinessTimeoutMs ?? RELOAD_FRESHNESS_WAIT_MS, reloadWaitStepMs);
@@ -3476,14 +3494,77 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 		const reloadResult = await withFileLock(
 			reloadAttemptPath,
 			async () => {
-				const currentState = await readDaemonState(input.settings, fsImpl);
+				const currentSnapshot = await readOwnerFreshnessSnapshot({ settings: input.settings, fs: fsImpl });
+				const currentState = currentSnapshot.state;
+				const reloadNow = now();
+				// A manual restart can publish a compatible replacement after acquisition
+				// requested reload but before this lock capture. Recheck under the lock so
+				// the fresh owner is attached to instead of bound as a predecessor.
+				if (
+					isCurrentCompatibleOwner({
+						state: currentState,
+						now: reloadNow,
+						tokenFingerprint: fp,
+						chatId: cfg.chatId,
+						pidAlive,
+						pidIncarnation,
+						effectiveHeartbeatAt: currentSnapshot.effectiveHeartbeatAt,
+					})
+				)
+					return "attached" as const;
 				const previousAttempt = await readJson<{
+					attemptId?: string;
 					lastReloadAt?: number;
 					ownerId?: string;
 					targetGeneration?: number;
+					requesterPid?: number;
+					requesterIncarnation?: string;
 				}>(fsImpl, reloadAttemptPath).catch(() => undefined);
-				const reloadNow = now();
+				const previousCompletion = await readJson<{ attemptId?: string }>(fsImpl, reloadCompletionPath).catch(
+					() => undefined,
+				);
+				const completionRecorded =
+					typeof previousAttempt?.attemptId === "string" &&
+					previousAttempt.attemptId.length > 0 &&
+					previousCompletion?.attemptId === previousAttempt.attemptId;
+				const previousRequesterPid = previousAttempt?.requesterPid;
+				let requesterAbandoned = false;
+				if (
+					!completionRecorded &&
+					typeof previousRequesterPid === "number" &&
+					Number.isSafeInteger(previousRequesterPid) &&
+					previousRequesterPid > 0
+				) {
+					if (!pidAlive(previousRequesterPid)) {
+						requesterAbandoned = true;
+					} else {
+						const storedIncarnation = previousAttempt?.requesterIncarnation;
+						const currentIncarnation = pidIncarnation(previousRequesterPid);
+						if (
+							isProcessIncarnation(storedIncarnation) &&
+							isProcessIncarnation(currentIncarnation) &&
+							currentIncarnation !== storedIncarnation
+						)
+							requesterAbandoned = true;
+					}
+				}
+				const predecessorUnchanged =
+					currentState !== undefined &&
+					currentState.ownerId === previousAttempt?.ownerId &&
+					pidAlive(currentState.pid) &&
+					(currentState.ownershipPhase === "ready" ||
+						(spawned.legacyReloadRequired === true && isGeneration3ReleaseDaemonState(currentState)));
+				const abandoned = requesterAbandoned && predecessorUnchanged;
+				const predecessor =
+					currentState &&
+					Number.isSafeInteger(currentState.pid) &&
+					currentState.pid > 0 &&
+					typeof currentState.ownerId === "string" &&
+					currentState.ownerId.length > 0
+						? { ownerId: currentState.ownerId, pid: currentState.pid }
+						: undefined;
 				const cooldownApplies =
+					!abandoned &&
 					previousAttempt?.targetGeneration === DAEMON_GENERATION &&
 					typeof previousAttempt.lastReloadAt === "number" &&
 					Number.isFinite(previousAttempt.lastReloadAt) &&
@@ -3522,14 +3603,47 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 					// convergence; the next ensure after cooldown expiry retries the reload.
 					return "blocked_identity" as const;
 				}
-				await writeJsonAtomic(fsImpl, reloadAttemptPath, {
+				const attempt = {
+					attemptId: crypto.randomUUID(),
 					lastReloadAt: reloadNow,
 					ownerId: currentState?.ownerId ?? "",
 					targetGeneration: DAEMON_GENERATION,
+				};
+				// Only an interrupted controller leaves a requester PID/incarnation. A
+				// completed failure must still throttle retries after the requesting
+				// session exits. The incarnation prevents a reused PID from looking live.
+				const requesterPid = deps.pid ?? process.pid;
+				const requesterIncarnation = pidIncarnation(requesterPid);
+				await writeJsonAtomic(fsImpl, reloadAttemptPath, {
+					...attempt,
+					requesterPid,
+					...(isProcessIncarnation(requesterIncarnation) ? { requesterIncarnation } : {}),
 				});
 				const controller = new TelegramDaemonController(input.settings, telegramControllerDeps(deps));
-				const upgrade = await controller.reloadForGenerationUpgrade({}, spawned.legacyReloadRequired === true);
-				return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
+				try {
+					const upgrade = await controller.reloadForGenerationUpgrade(
+						{},
+						spawned.legacyReloadRequired === true,
+						predecessor,
+					);
+					if (upgrade.outcome === "attached") return "attached" as const;
+					return upgrade.outcome === "ready" ? ("reloaded" as const) : upgrade;
+				} finally {
+					try {
+						await writeJsonAtomic(fsImpl, reloadAttemptPath, attempt);
+					} catch (error) {
+						logger.warn(`notifications: reload completion write failed: ${sanitizeDiagnostic(String(error))}`);
+						// Leave the in-flight reservation intact: overwriting it directly can
+						// truncate away the attempt ID, which would make a valid completion
+						// marker unrecognizable and bypass the failed-reload cooldown. Record
+						// completion separately with the same attempt ID instead.
+						await writeJsonAtomic(fsImpl, reloadCompletionPath, attempt).catch(markerError => {
+							logger.warn(
+								`notifications: reload completion marker write failed: ${sanitizeDiagnostic(String(markerError))}`,
+							);
+						});
+					}
+				}
 			},
 			reloadReservationLockOptions({
 				freshnessWaitMs: reloadFreshnessWaitMs,
@@ -7167,35 +7281,64 @@ export class TelegramNotificationDaemon {
 		admits: () => boolean = () => true,
 	): Promise<boolean> {
 		if (!this.#topicRegistryMutationAllowed() || !this.#topicAdmissionAllows(session)) return false;
-		const record = this.topics.get(sessionId);
-		if (!record) return true;
-		const previous = {
-			leaseOwner: record.leaseOwner,
-			leaseHeartbeatAt: record.leaseHeartbeatAt,
-			leaseExpiresAt: record.leaseExpiresAt,
-			authorityState: record.authorityState,
-			orphanedAt: record.orphanedAt,
-			disconnectGraceExpiresAt: record.disconnectGraceExpiresAt,
-		};
+		return (await this.#renewTopicLeases([sessionId], admits)).length === 0;
+	}
+	/**
+	 * Renew host leases for several topics in one registry publication. Each
+	 * publication rewrites the whole registry, so renewing per session multiplied
+	 * that write by the number of attachments on every heartbeat. Callers check
+	 * admission per session; resolves to the sessions whose lease was refused.
+	 * A failed publication rolls back only the leases this mutation renewed, to
+	 * the values they held just before, so a refused record that another queued
+	 * mutation changed meanwhile is left alone.
+	 */
+	async #renewTopicLeases(sessionIds: readonly string[], admits: () => boolean = () => true): Promise<string[]> {
+		const present = sessionIds.filter(sessionId => this.topics.get(sessionId) !== undefined);
+		if (present.length === 0) return [];
+		let renewed: Array<{ sessionId: string; previous: TopicLeaseFields }> = [];
 		return this.#persistTopicMutation(
-			() =>
-				admits() &&
-				this.topics.acquireLease(
-					sessionId,
-					this.installationHostId,
-					this.runtime.now(),
-					HEARTBEAT_TTL_MS,
-					ORPHAN_TOPIC_GRACE_MS,
-				),
 			() => {
-				const current = this.topics.get(sessionId);
-				if (!current) return;
-				Object.assign(current, previous);
-				if (previous.leaseOwner === undefined) delete current.leaseOwner;
-				if (previous.leaseHeartbeatAt === undefined) delete current.leaseHeartbeatAt;
-				if (previous.leaseExpiresAt === undefined) delete current.leaseExpiresAt;
-				if (previous.orphanedAt === undefined) delete current.orphanedAt;
-				if (previous.disconnectGraceExpiresAt === undefined) delete current.disconnectGraceExpiresAt;
+				// A CAS conflict reruns this against the winning registry.
+				renewed = [];
+				if (!admits()) return [...present];
+				const now = this.runtime.now();
+				const refused: string[] = [];
+				for (const sessionId of present) {
+					const record = this.topics.get(sessionId);
+					const previous: TopicLeaseFields | undefined = record && {
+						leaseOwner: record.leaseOwner,
+						leaseHeartbeatAt: record.leaseHeartbeatAt,
+						leaseExpiresAt: record.leaseExpiresAt,
+						authorityState: record.authorityState,
+						orphanedAt: record.orphanedAt,
+						disconnectGraceExpiresAt: record.disconnectGraceExpiresAt,
+					};
+					if (
+						previous &&
+						this.topics.acquireLease(
+							sessionId,
+							this.installationHostId,
+							now,
+							HEARTBEAT_TTL_MS,
+							ORPHAN_TOPIC_GRACE_MS,
+						)
+					)
+						renewed.push({ sessionId, previous });
+					else refused.push(sessionId);
+				}
+				return refused;
+			},
+			() => {
+				for (const { sessionId, previous } of renewed) {
+					const current = this.topics.get(sessionId);
+					if (!current) continue;
+					Object.assign(current, previous);
+					if (previous.leaseOwner === undefined) delete current.leaseOwner;
+					if (previous.leaseHeartbeatAt === undefined) delete current.leaseHeartbeatAt;
+					if (previous.leaseExpiresAt === undefined) delete current.leaseExpiresAt;
+					if (previous.orphanedAt === undefined) delete current.orphanedAt;
+					if (previous.disconnectGraceExpiresAt === undefined) delete current.disconnectGraceExpiresAt;
+				}
 			},
 		);
 	}
@@ -10079,6 +10222,7 @@ export class TelegramNotificationDaemon {
 	private async renewActiveTopicLeases(): Promise<void> {
 		if (!this.#topicRegistryMutationAllowed()) return;
 		const renewed = new Set<string>();
+		const sessionIds: string[] = [];
 		for (const session of this.sessions.values()) {
 			if (
 				!this.#topicAdmissionAllows(session) ||
@@ -10092,9 +10236,10 @@ export class TelegramNotificationDaemon {
 			// gating renewal on an unexpired lease made expiry permanent (#4647).
 			if (renewed.has(sessionId) || !this.#leaseAllows(session, sessionId, { allowLeaseRearm: true })) continue;
 			renewed.add(sessionId);
-			if (!(await this.#renewTopicLease(sessionId, session)))
-				logger.warn(`notifications: Telegram topic lease renewal was not admitted for session ${sessionId}`);
+			sessionIds.push(sessionId);
 		}
+		for (const sessionId of await this.#renewTopicLeases(sessionIds))
+			logger.warn(`notifications: Telegram topic lease renewal was not admitted for session ${sessionId}`);
 	}
 
 	/**

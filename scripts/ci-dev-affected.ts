@@ -204,6 +204,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"packages/ai/src/providers/anthropic.ts": [
 		"packages/ai/test/anthropic-truncated-toolcall.test.ts",
 		"packages/ai/test/anthropic-stream-envelope.test.ts",
+		// The cache-eval artifact pins this file's blob OID and SHA-256; any edit must refresh it.
+		"packages/ai/test/anthropic-cache-eval.integration.test.ts",
 	],
 	"packages/ai/test/fixtures/issue-3670-anthropic-cache-eval.json": ["packages/ai/test/anthropic-cache-eval.integration.test.ts"],
 	"crates/pi-natives/src/fd.rs": ["packages/natives/test/fd-workspace-golden.test.ts"],

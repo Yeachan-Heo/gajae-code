@@ -115,6 +115,16 @@ describe("runChangelogFlow changelog persistence", () => {
 		expect(changelog).toContain("- existing safe entry");
 	});
 
+	it("redacts echoed SpecStream assignments before writing and staging CHANGELOG.md", async () => {
+		const key = "opaque-specstream-value-12345";
+		scriptCompleteSimple({ Added: [`document SPECSTREAM_API_KEY=${key}`] });
+		const cwd = await initRepo();
+		for (const entry of [await runFlow(cwd), await stagedChangelog(cwd)]) {
+			expect(entry).not.toContain(key);
+			expect(entry).toContain("- document SPECSTREAM_API_KEY=[REDACTED_SECRET]");
+		}
+	});
+
 	it("does not persist a bare Google API key into CHANGELOG.md", async () => {
 		scriptCompleteSimple({ Added: [`document loader ${GOOGLE_KEY}`] });
 		const cwd = await initRepo();

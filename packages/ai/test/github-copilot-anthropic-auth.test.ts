@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { buildAnthropicClientOptions, streamAnthropic } from "../src/providers/anthropic";
+import { streamSimple as dispatchStreamSimple } from "../src/stream";
 import type { Context, Model } from "../src/types";
 import { buildAnthropicUrl } from "../src/utils/anthropic-auth";
+import { isRejectedAccessTokenFailure, transportFailureFacts } from "../src/utils/fallback-transport";
 import { OPENCODE_HEADERS } from "../src/utils/oauth/github-copilot";
 
 const originalFetch = global.fetch;
@@ -38,6 +40,68 @@ function getRequestHeaders(input: string | URL | Request, init: RequestInit | un
 	});
 	return headers;
 }
+
+describe("Authorization provenance", () => {
+	it.each([
+		"model",
+		"request",
+		"restored",
+	])("attributes auth rejection to the effective Authorization (%s)", async override => {
+		const sent: string[] = [];
+		let authRetries = 0;
+		const message = await dispatchStreamSimple(
+			{
+				...makeCopilotClaudeModel(),
+				headers: {
+					...OPENCODE_HEADERS,
+					aUtHoRiZaTiOn: override === "request" ? "Bearer resolved" : "Bearer caller",
+				},
+			},
+			testContext,
+			{
+				apiKey: "resolved",
+				headers:
+					override === "model"
+						? undefined
+						: { AUTHORIZATION: override === "restored" ? "Bearer resolved" : "Bearer caller" },
+				fetch: async (_url, init) => {
+					sent.push(new Headers(init?.headers).get("authorization") ?? "");
+					return new Response(
+						JSON.stringify({ error: { type: "authentication_error", message: "Unauthorized" } }),
+						{ status: 401, headers: { "Content-Type": "application/json" } },
+					);
+				},
+				onAuthError: async () => {
+					authRetries++;
+					return undefined;
+				},
+			},
+		).result();
+		expect(sent).toEqual([override === "restored" ? "Bearer resolved" : "Bearer caller"]);
+		expect(authRetries).toBe(override === "restored" ? 1 : 0);
+		expect(message.errorStatus).toBe(401);
+		const persisted = transportFailureFacts(JSON.parse(JSON.stringify(message.transportFailure)));
+		expect(isRejectedAccessTokenFailure(persisted)).toBe(override === "restored");
+	});
+
+	it("does not mark an undisplaced structured Copilot credential", async () => {
+		const sent: string[] = [];
+		const message = await streamAnthropic(makeCopilotClaudeModel(), testContext, {
+			apiKey: JSON.stringify({ token: "ghu_token" }),
+			fetch: async (_url, init) => {
+				sent.push(new Headers(init?.headers).get("authorization") ?? "");
+				return new Response(JSON.stringify({ error: { type: "authentication_error", message: "Unauthorized" } }), {
+					status: 401,
+					headers: { "Content-Type": "application/json" },
+				});
+			},
+		}).result();
+		expect(sent).toEqual(["Bearer ghu_token"]);
+		expect(message.transportFailure?.authCredentialDisplaced).toBeUndefined();
+		const persisted = transportFailureFacts(JSON.parse(JSON.stringify(message.transportFailure)));
+		expect(isRejectedAccessTokenFailure(persisted)).toBe(true);
+	});
+});
 
 describe("Anthropic Copilot auth config", () => {
 	it("uses apiKey: null and Authorization Bearer for Copilot models", () => {

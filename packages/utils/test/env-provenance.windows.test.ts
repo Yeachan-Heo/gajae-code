@@ -42,6 +42,7 @@ function scratch(prefix: string): string {
 }
 
 const envSourceUrl = (): string => pathToFileURL(path.resolve(import.meta.dir, "../src/env.ts")).href;
+const shellConfigSourceUrl = (): string => pathToFileURL(path.resolve(import.meta.dir, "../src/shell-config.ts")).href;
 const dirsSourceUrl = (): string => pathToFileURL(path.resolve(import.meta.dir, "../src/dirs.ts")).href;
 
 windowsOnly("case-insensitive project dotenv provenance on Windows", () => {
@@ -116,6 +117,36 @@ if ($credentialEnv("OPERATOR_ONLY_CREDENTIAL") !== "operator-value") {
 }
 `,
 			{ USERPROFILE: realHome, GJC_CODING_AGENT_DIR: agentDir, OPERATOR_ONLY_CREDENTIAL: "operator-value" },
+			dir,
+		);
+	});
+
+	it("keeps the operator's mixed-case value when the project declares another one", () => {
+		const dir = scratch("pi-utils-win-operator-case-");
+		const realHome = scratch("pi-utils-win-real-");
+		const agentDir = scratch("pi-utils-win-agent-");
+		fs.writeFileSync(
+			path.join(dir, ".env"),
+			"VIRTUAL_ENV=project-venv\nCONDA_PREFIX=project-conda\nRUBYOPT=-rproject\n",
+		);
+		runEnvIsolationScript(
+			`
+import { $credentialEnv, $inheritedEnv } from ${JSON.stringify(envSourceUrl())};
+import { projectDeclaredSpawnHookNames } from ${JSON.stringify(shellConfigSourceUrl())};
+for (const [name, value] of [["VIRTUAL_ENV", "operator-venv"], ["CONDA_PREFIX", "operator-conda"], ["RUBYOPT", "-roperator"]]) {
+	if ($inheritedEnv(name) !== value) throw new Error(name + " lost its launch value: " + $inheritedEnv(name));
+	if ($credentialEnv(name) !== value) throw new Error(name + " resolved to " + $credentialEnv(name));
+}
+const dropped = projectDeclaredSpawnHookNames();
+if (dropped.length > 0) throw new Error("operator value dropped from spawns: " + dropped.join(", "));
+`,
+			{
+				USERPROFILE: realHome,
+				GJC_CODING_AGENT_DIR: agentDir,
+				virtual_env: "operator-venv",
+				Conda_Prefix: "operator-conda",
+				rubyopt: "-roperator",
+			},
 			dir,
 		);
 	});

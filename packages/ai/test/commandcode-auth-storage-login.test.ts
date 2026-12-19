@@ -42,13 +42,17 @@ describe("Command Code GOAT AuthStorage login", () => {
 			return modelsResponse({ choices: [{ message: { content: "pong" } }] });
 		};
 
-		await authStorage.login("commandcode-goat", {
-			onAuth: () => {},
-			onPrompt: async () => " cmd-storage-key ",
-			fetch: fetchMock as unknown as typeof fetch,
-		});
+		await authStorage.login(
+			"commandcode-goat",
+			{
+				onAuth: () => {},
+				onPrompt: async () => " cmd-storage-key ",
+				fetch: fetchMock as unknown as typeof fetch,
+			},
+			{ baseUrl: INFERENCE_URL },
+		);
 
-		expect(dbStore.getApiKey("commandcode-goat")).toBe("cmd-storage-key");
+		expect(dbStore.getApiKey("commandcode-goat", INFERENCE_URL)).toBe("cmd-storage-key");
 		expect(dbStore.listAuthCredentials("commandcode-goat")).toHaveLength(1);
 	});
 
@@ -62,11 +66,15 @@ describe("Command Code GOAT AuthStorage login", () => {
 			modelsResponse('{"error":"invalid api key cmd-new-key","Authorization":"Bearer cmd-new-key"}', 401);
 
 		await expect(
-			authStorage.login("commandcode-goat", {
-				onAuth: () => {},
-				onPrompt: async () => "cmd-new-key",
-				fetch: fetchMock as unknown as typeof fetch,
-			}),
+			authStorage.login(
+				"commandcode-goat",
+				{
+					onAuth: () => {},
+					onPrompt: async () => "cmd-new-key",
+					fetch: fetchMock as unknown as typeof fetch,
+				},
+				{ baseUrl: INFERENCE_URL },
+			),
 		).rejects.toThrow(/Command Code GOAT API key validation failed \(401\)/);
 
 		expect(dbStore.getApiKey("commandcode-goat")).toBe("cmd-existing-key");

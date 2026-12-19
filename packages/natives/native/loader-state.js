@@ -848,6 +848,11 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	if (typeof bindings.readOwnerOnlyFile !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required owner-only reader capability \`readOwnerOnlyFile\`.`);
 	}
+	// The one-pass function accepts the same arguments. Require the binary's
+	// contract sentinel, independent of the wrapper's generated status enum.
+	if (typeof bindings.pruneFileLock !== "function" || typeof bindings.__piNativesTwoPassPruneV1 !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required two-pass sidecar pruning capability.`);
+	}
 }
 
 function buildHelpMessage(ctx) {

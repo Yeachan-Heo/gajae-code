@@ -26,12 +26,8 @@
 
 import {
 	type ToolCall as AcpToolCall,
-	type Agent,
-	type Client,
-	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
-	ndJsonStream,
 	type PermissionOption,
 	type PromptCapabilities,
 	RequestError,
@@ -41,7 +37,7 @@ import {
 	type SessionNotification,
 	type StopReason,
 	type ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { $inheritedEnv, canonicalEnvKey, startupProjectEnvSnapshot, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type {
@@ -57,7 +53,13 @@ import type {
 import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
-import { UNSUPPORTED_ACP_CLIENT_METHODS } from "./acp-unsupported-client";
+import {
+	type AcpAgentPeer,
+	type AcpClientHandlers,
+	acpChildExited,
+	acpChildStream,
+	connectAcpChild,
+} from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -546,7 +548,7 @@ function spawnFailureMessage(error: unknown): string {
 
 class DevinAcpBridge implements ProviderSessionState {
 	readonly #proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
-	readonly #connection: ClientSideConnection;
+	readonly #connection: AcpAgentPeer;
 	readonly #cwd: string;
 	/** Re-applied per turn: the bridge is cached, the policy is not. */
 	#permissionMode: DevinAcpPermissionMode;
@@ -592,10 +594,7 @@ class DevinAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		this.#connection = new ClientSideConnection(
-			(_agent: Agent) => this.#client(),
-			ndJsonStream(output, this.#proc.stdout),
-		);
+		this.#connection = connectAcpChild(acpChildStream(output, this.#proc.stdout), this.#client());
 		void this.#drainStderr();
 		void this.#watchExit();
 	}
@@ -612,7 +611,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	 */
 	#exitFailure(): Error | null {
 		if (this.#exitError) return this.#exitError;
-		const code = this.#proc.exitCode;
+		const code = this.#proc.exitCode ?? this.#proc.signalCode;
 		if (code === null) return null;
 		const tail = this.#stderrTail.trim();
 		return new Error(`Devin ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);
@@ -622,9 +621,8 @@ class DevinAcpBridge implements ProviderSessionState {
 		return this.#promptCapabilities?.image === true;
 	}
 
-	#client(): Client {
+	#client(): AcpClientHandlers {
 		return {
-			...UNSUPPORTED_ACP_CLIENT_METHODS,
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
 				const turn = this.#turn;
@@ -651,7 +649,7 @@ class DevinAcpBridge implements ProviderSessionState {
 	}
 
 	async #watchExit(): Promise<void> {
-		await this.#proc.exited;
+		await acpChildExited(this.#proc, this.#connection);
 		if (this.#disposed) return;
 		this.#disposed = true;
 		this.#exitError = this.#exitFailure();
@@ -862,8 +860,8 @@ class DevinAcpBridge implements ProviderSessionState {
 			// A child that never answers `session/prompt` must not park `#runTurn` forever,
 			// or a disposable bridge could never be reaped.
 			void promptCall.catch(() => undefined);
-			const response = await Promise.race([
-				promptCall,
+			const outcome = await Promise.race([
+				promptCall.then(response => ({ response })),
 				turn.cancellation.then(async () => {
 					// Grace for the cancelled agent to answer `session/cancel` before a
 					// disposable child is reaped; a hung agent still unwinds after this bound.
@@ -873,7 +871,7 @@ class DevinAcpBridge implements ProviderSessionState {
 			]);
 			// A cancel that raced the prompt settles the stream first; never rewrite the
 			// terminal state of a turn that has already been published.
-			if (response === null || turn.settled) return;
+			if (outcome === null || turn.settled) return;
 			closeTextBlock(turn);
 			closeThinkingBlock(turn);
 			if (options?.signal?.aborted) {
@@ -881,7 +879,10 @@ class DevinAcpBridge implements ProviderSessionState {
 				settleTurn(turn, "aborted");
 				return;
 			}
-			output.stopReason = devinAcpStopReason(response.stopReason);
+			if (outcome.response === null) {
+				throw new Error("Devin ACP returned an invalid session/prompt response: expected an object, got null.");
+			}
+			output.stopReason = devinAcpStopReason(outcome.response.stopReason);
 			if (output.stopReason === "length") {
 				output.errorMessage = "Devin ended the turn at its own turn or token limit.";
 			}

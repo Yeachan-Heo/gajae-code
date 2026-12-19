@@ -158,6 +158,11 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 	rewriteEntries: m => m.rewriteEntries(),
 	_persist: { setup: (m, { first }) => m.getEntry(first), run: (m, _context, entry) => m._persist(entry as never) },
 	appendCustomMessageEntry: m => m.appendCustomMessageEntry("inventory", "content", true),
+	appendIrcObservationDurably: m =>
+		m.appendIrcObservationDurably(
+			{ role: "custom", customType: "irc:incoming", content: "observed", display: true, timestamp: Date.now() },
+			"inventory-observation",
+		),
 	appendMCPToolSelection: m => m.appendMCPToolSelection([]),
 	appendDiscoveredBuiltinToolSelection: m => m.appendDiscoveredBuiltinToolSelection([]),
 	appendTtsrInjection: m => m.appendTtsrInjection(["rule"]),
@@ -293,6 +298,8 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Writer> = {
 			await m.stageDefaultModelSelection("anthropic/claude-sonnet-4-5", "high", { appendThinkingLevel: true }),
 		),
 	setSessionMemoryMode: m => m.setSessionMemoryMode("shadow"),
+	// Swaps the in-memory restart-seed receipts root and mask; the transcript is only re-projected.
+	setRestartSeedProjectionPolicy: (m, { file }) => m.setRestartSeedProjectionPolicy(path.dirname(file)),
 	stageAdoptedArtifactManagerForTransition: m => m.stageAdoptedArtifactManagerForTransition(),
 	ensureArtifactManager: m => m.ensureArtifactManager(),
 	sanitizeLoadedOpenAIResponsesReplayMetadata: m => m.sanitizeLoadedOpenAIResponsesReplayMetadata(),

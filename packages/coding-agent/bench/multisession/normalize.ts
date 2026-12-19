@@ -60,7 +60,15 @@ function durationField(key: string): boolean {
 }
 
 function normalizeTaskCompletionNotice(value: string): string {
-	if (!value.includes("<system-notice>") || !value.includes("<task-summary>")) return value;
+	if (!value.includes("<system-notice>")) return value;
+	// Async results escape task markup inside untrusted-content. Keep the payload encoded.
+	if (value.includes("<untrusted-content>") && value.includes("&lt;task-summary&gt;")) {
+		return value.replace(
+			/(&lt;task-summary&gt;\s*&lt;header&gt;[^&\n]*\[)[0-9]+(?:\.[0-9]+)?(?:ms|s)(\]&lt;\/header&gt;)/gu,
+			"$1<duration>$2",
+		);
+	}
+	if (!value.includes("<task-summary>")) return value;
 	return value
 		.replace(/(Background job )[^ ]+( has completed)/gu, "$1<job-id>$2")
 		.replace(/(<agent id=")[^"]+(" agent=)/gu, "$1<job-id>$2")

@@ -650,7 +650,7 @@ export class MCPCommandController {
 				? this.ctx.ui.addInputListener(data => {
 						const isClearKey = data === "\x03" || matchesAppClear(data);
 						if (!isClearKey && !matchesAppInterrupt(data)) return;
-						if (!isClearKey && focusedUiOwnsInterrupt(this.ctx)) return;
+						if (!isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) return;
 						userController.abort(new Error("OAuth flow cancelled"));
 						return { consume: true };
 					})
@@ -1860,7 +1860,7 @@ export class MCPCommandController {
 		const interruptUnsubscribe = this.ctx.ui.addInputListener?.(data => {
 			const isClearKey = data === "\x03" || matchesAppClear(data);
 			if (!isClearKey && !matchesAppInterrupt(data)) return;
-			if (!isClearKey && focusedUiOwnsInterrupt(this.ctx)) return;
+			if (!isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) return;
 			abortController.abort(new Error("Smithery authorization cancelled."));
 			return { consume: true };
 		});

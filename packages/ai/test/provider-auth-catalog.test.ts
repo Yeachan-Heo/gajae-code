@@ -38,7 +38,15 @@ describe("provider auth catalog", () => {
 			expect(getProviderAuthDescriptor(id).methods.apiKey).toBeUndefined();
 		}
 		expect(getProviderAuthDescriptor("amazon-bedrock").methods.external?.hint).toContain("AWS_REGION");
+		expect(getProviderAuthDescriptor("agy").methods.external?.hint).toContain("agy login");
+		expect(getProviderAuthDescriptor("agy").methods.external?.hint).toContain("agy login --no-browser");
 		expect(getProviderAuthDescriptor("openai-codex-device").desktopHidden).toBe(true);
+	});
+
+	it("keeps the Google AI Ultra sign-in out of the desktop app, which has no approved client for it", () => {
+		const ultra = getProviderAuthDescriptor("google-ai-ultra");
+		expect(ultra.methods.signIn?.kind).toBe("browser");
+		expect(ultra.desktopHidden).toBe(true);
 	});
 
 	it("marks a stored key as replacing sign-ins only where sign-in stores OAuth accounts", () => {

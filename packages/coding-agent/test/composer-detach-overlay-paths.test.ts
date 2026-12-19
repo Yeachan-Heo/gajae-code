@@ -647,6 +647,7 @@ describe("reusable composer lifecycle across remaining overlay open paths (#4657
 			session: {
 				modelRegistry: {
 					refresh: async () => {},
+					getCredentialBaseUrl: () => "http://127.0.0.1:8000/v1",
 					getModelProfiles: () => new Map(),
 					authStorage: {
 						login: async (

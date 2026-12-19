@@ -3,6 +3,8 @@ import { hookFetch } from "@gajae-code/utils";
 import type { AuthStorage } from "../../../src/session/auth-storage";
 import { AnthropicProvider } from "../../../src/web/search/providers/anthropic";
 import { GeminiProvider } from "../../../src/web/search/providers/gemini";
+import { findApiKey as findSyntheticKey } from "../../../src/web/search/providers/synthetic";
+import { findApiKey as findZaiKey } from "../../../src/web/search/providers/zai";
 import type { ActiveSearchModelContext } from "../../../src/web/search/types";
 
 /** Auth storage where only `keys[provider]` resolves an API key (no OAuth). */
@@ -29,7 +31,25 @@ afterEach(() => {
 	for (const [key, value] of Object.entries(savedEnv)) {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
+		delete savedEnv[key];
 	}
+});
+
+it("selects Synthetic and Z.AI keys for their fixed search destinations", async () => {
+	const { signal } = new AbortController();
+	const authStorage = {
+		getApiKey: async (provider: string, sessionId: string, options: { baseUrl?: string; signal?: AbortSignal }) => {
+			expect(sessionId).toBe("search-session");
+			expect(options.signal).toBe(signal);
+			return `${provider}:${options.baseUrl}`;
+		},
+	} as unknown as AuthStorage;
+	expect(await findSyntheticKey(authStorage, "search-session", signal)).toBe(
+		"synthetic:https://api.synthetic.new/v2/search",
+	);
+	expect(await findZaiKey(authStorage, "search-session", signal)).toBe(
+		"zai:https://api.z.ai/api/mcp/web_search_prime/mcp",
+	);
 });
 
 describe("Anthropic native search over a proxy", () => {
@@ -41,6 +61,34 @@ describe("Anthropic native search over a proxy", () => {
 		baseUrl: "https://proxy.example",
 		headers: { "X-Tenant": "acme" },
 	};
+
+	it("uses the same canonical endpoint for key selection and dispatch across an environment change", async () => {
+		const endpoint = "https://canonical.example/tenant";
+		savedEnv.CLAUDE_CODE_USE_FOUNDRY = process.env.CLAUDE_CODE_USE_FOUNDRY;
+		process.env.CLAUDE_CODE_USE_FOUNDRY = "0";
+		process.env.ANTHROPIC_BASE_URL = `${endpoint}/`;
+		let selected: string | undefined;
+		const authStorage = {
+			getApiKey: async (_provider: string, _session: unknown, options: { baseUrl?: string }) => {
+				selected = options.baseUrl;
+				process.env.ANTHROPIC_BASE_URL = "https://changed.example";
+				return "sk-synthetic";
+			},
+		} as unknown as AuthStorage;
+		let url = "";
+		using _hook = hookFetch(async input => {
+			url = String(input);
+			return Response.json({
+				id: "msg-test",
+				model: "synthetic",
+				usage: { input_tokens: 1, output_tokens: 1, server_tool_use: { web_search_requests: 1 } },
+				content: [{ type: "text", text: "Answer." }],
+			});
+		});
+		await new AnthropicProvider().search({ query: "hello", systemPrompt: "Search.", authStorage });
+		expect(selected).toBe(endpoint);
+		expect(url).toBe(`${endpoint}/v1/messages?beta=true`);
+	});
 
 	it("reuses the active model's own key + baseUrl when canonical creds are absent", async () => {
 		let capturedUrl = "";

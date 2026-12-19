@@ -5,9 +5,10 @@ import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
-import { AgentSession } from "../src/session/agent-session";
+import { AgentSession, SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import { SessionManager, SessionNearLimitRewriteError } from "../src/session/session-manager";
 import * as titleGenerator from "../src/utils/title-generator";
 
 const roots: string[] = [];
@@ -82,6 +83,210 @@ async function fixture() {
 	sessions.push(session);
 	return { session, manager, file: manager.getSessionFile()!, destination };
 }
+
+/** The session's dispose owner already rejected terminally; afterEach must not re-dispose it. */
+function forgetDisposedSession(session: AgentSession): void {
+	const index = sessions.indexOf(session);
+	if (index >= 0) sessions.splice(index, 1);
+}
+
+async function captureRejection(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (error) {
+		return error;
+	}
+	throw new Error("Expected rejection");
+}
+
+/** Leave resident-only content whose first managed publication the store refuses as too large. */
+async function refuseFirstPublication({ manager }: { manager: SessionManager }) {
+	manager.appendMessage({ role: "user", content: "resident only", timestamp: 1 });
+	const replace = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceSync").mockImplementation(() => {
+		throw new Error("content_too_large");
+	});
+	try {
+		await expect(manager.ensureOnDisk()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+		return replace;
+	} catch (error) {
+		replace.mockRestore();
+		throw error;
+	}
+}
+
+describe("AgentSession dispose after a refused first publication", () => {
+	it("rejects dispose but authorizes dependency release only for its own terminal aggregate", async () => {
+		const f = await fixture();
+		const replace = await refuseFirstPublication(f);
+		try {
+			const failure = await captureRejection(f.session.dispose());
+			forgetDisposedSession(f.session);
+			expect(failure).toBeInstanceOf(AggregateError);
+			if (!(failure instanceof AggregateError)) throw new Error("Expected aggregate disposal failure");
+			expect(failure.message).toBe("Session closed without saving pending changes");
+			expect(failure.errors).toHaveLength(1);
+			const closeError = failure.errors[0];
+			expect(closeError).toBeInstanceOf(Error);
+			expect((closeError as Error).cause).toBeInstanceOf(SessionNearLimitRewriteError);
+			expect((closeError as Error).message).toContain("closed without saving pending changes");
+
+			// Both the retained owner and repeated callers reject with the same terminal aggregate.
+			expect(await captureRejection(f.session.awaitDisposeCompletion())).toBe(failure);
+			expect(await captureRejection(f.session.dispose())).toBe(failure);
+
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(true);
+			// Only the exact aggregate authorizes release: not its inner close error, a
+			// look-alike aggregate, an unrelated error, or no error.
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(closeError)).toBe(false);
+			expect(
+				f.session.canReleaseDependenciesAfterDisposeFailure(new AggregateError(failure.errors, failure.message)),
+			).toBe(false);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(new Error("unrelated"))).toBe(false);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(undefined)).toBe(false);
+
+			// The refused publication never reached disk and is not retried after release.
+			const attempts = replace.mock.calls.length;
+			expect(await Bun.file(f.file).exists()).toBe(false);
+			expect((await f.manager.closeStrict()).kind).toBe("close_unknown");
+			expect(replace.mock.calls).toHaveLength(attempts);
+		} finally {
+			replace.mockRestore();
+		}
+	});
+
+	it("withholds release when a provider fails to close alongside a sealed refusal", async () => {
+		const f = await fixture();
+		const providers = f.session.agent.providerSessionState;
+		if (!providers) throw new Error("Expected session-owned provider state");
+		const broken = vi.fn(() => {
+			throw new Error("provider cleanup failed");
+		});
+		const other = vi.fn(() => {});
+		providers.set("broken", { close: broken });
+		providers.set("other", { close: other });
+		const replace = await refuseFirstPublication(f);
+		try {
+			const failure = await captureRejection(f.session.awaitDisposeCompletion());
+			forgetDisposedSession(f.session);
+			expect(broken).toHaveBeenCalledTimes(1);
+			expect(other).toHaveBeenCalledTimes(1);
+			if (!(failure instanceof AggregateError)) throw new Error("Expected aggregate disposal failure");
+			expect(failure.errors).toHaveLength(2);
+			expect(failure.errors[1].message).toContain("Provider session cleanup did not complete");
+			const outcome = await f.manager.closeStrict();
+			if (outcome.kind !== "close_unknown") throw new Error("Expected a refused publication");
+			expect(f.manager.isReleasedRewriteFailure(outcome.error)).toBe(true);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+		} finally {
+			replace.mockRestore();
+		}
+	});
+
+	it("remembers a failed provider close even after model switching removes its state", async () => {
+		const f = await fixture();
+		const { agent, model } = f.session;
+		if (!model || !agent.providerSessionState) throw new Error("Expected a model and provider state");
+		agent.setModel({ ...model, api: "openai-responses" });
+		const key = `openai-responses:${model.provider}`;
+		const close = vi.fn(() => {
+			throw new Error("switch cleanup failed");
+		});
+		agent.providerSessionState.set(key, { close });
+		await f.session.setModel(model);
+		expect(close).toHaveBeenCalledTimes(1);
+		expect(agent.providerSessionState.has(key)).toBe(false);
+		const replace = await refuseFirstPublication(f);
+		try {
+			const failure = await captureRejection(f.session.awaitDisposeCompletion());
+			forgetDisposedSession(f.session);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+			expect(close).toHaveBeenCalledTimes(1);
+		} finally {
+			replace.mockRestore();
+		}
+	});
+
+	it("does not accept another session's released aggregate", async () => {
+		const released = await fixture();
+		const replace = await refuseFirstPublication(released);
+		let failure: unknown;
+		try {
+			failure = await captureRejection(released.session.dispose());
+			forgetDisposedSession(released.session);
+		} finally {
+			replace.mockRestore();
+		}
+		expect(released.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(true);
+		const other = await fixture();
+		expect(other.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+	});
+
+	it("refuses release for the caller deadline error while accepting the retained terminal aggregate", async () => {
+		const f = await fixture();
+		const replace = await refuseFirstPublication(f);
+		try {
+			f.session.setDisposeTimeoutForTests(0);
+			const deadline = await captureRejection(f.session.dispose());
+			forgetDisposedSession(f.session);
+			expect(deadline).toBeInstanceOf(SessionDisposalIncompleteError);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(deadline)).toBe(false);
+
+			const failure = await captureRejection(f.session.awaitDisposeCompletion());
+			expect(failure).toBeInstanceOf(AggregateError);
+			expect(failure).not.toBe(deadline);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(true);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(deadline)).toBe(false);
+		} finally {
+			replace.mockRestore();
+		}
+	});
+
+	it("withholds release if the agent never acknowledged idle before forced recovery", async () => {
+		const f = await fixture();
+		const replace = await refuseFirstPublication(f);
+		const idle = Promise.withResolvers<void>();
+		const wait = vi.spyOn(f.session.agent, "waitForIdle").mockReturnValue(idle.promise);
+		try {
+			f.session.setDisposeTimeoutForTests(0);
+			const failure = await captureRejection(f.session.awaitDisposeCompletion());
+			forgetDisposedSession(f.session);
+			expect(wait).toHaveBeenCalled();
+			const outcome = await f.manager.closeStrict();
+			if (outcome.kind !== "close_unknown") throw new Error("Expected a refused publication");
+			expect(f.manager.isReleasedRewriteFailure(outcome.error)).toBe(true);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+		} finally {
+			idle.resolve();
+			wait.mockRestore();
+			replace.mockRestore();
+		}
+	});
+
+	it("refuses release for an ordinary close_unknown disposal failure", async () => {
+		const f = await fixture();
+		f.manager.appendMessage({ role: "user", content: "ordinary", timestamp: 1 });
+		const closeError = new Error("writer close outcome unknown");
+		const closeStrict = vi
+			.spyOn(f.manager, "closeStrict")
+			.mockResolvedValue({ kind: "close_unknown", error: closeError });
+		try {
+			const failure = await captureRejection(f.session.dispose());
+			forgetDisposedSession(f.session);
+			expect(failure).toBeInstanceOf(AggregateError);
+			if (!(failure instanceof AggregateError)) throw new Error("Expected aggregate disposal failure");
+			expect(failure.errors).toEqual([closeError]);
+			expect(failure.message).toContain("did not reach a terminal state: session manager close");
+			expect(f.manager.isReleasedRewriteFailure(closeError)).toBe(false);
+			expect(await captureRejection(f.session.awaitDisposeCompletion())).toBe(failure);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(failure)).toBe(false);
+			expect(f.session.canReleaseDependenciesAfterDisposeFailure(closeError)).toBe(false);
+		} finally {
+			closeStrict.mockRestore();
+		}
+		// Cleanup: the mocked outcome left the real writer open; the real strict close still owns it.
+		expect((await f.manager.closeStrict()).kind).toBe("closed");
+	});
+});
 
 describe("AgentSession entry persistence", () => {
 	it("keeps ordinary appends and message_end persistence available after an automatic title", async () => {

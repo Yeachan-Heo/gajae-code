@@ -38,7 +38,18 @@ const HOOK_KEYS = [
 	"LD_AUDIT",
 	"LD_LIBRARY_PATH",
 	"DYLD_INSERT_LIBRARIES",
+	"DEVELOPER_DIR",
 	"BUN_OPTIONS",
+	"BUN_INSPECT_PRELOAD",
+	"PROMPT_COMMAND",
+	"PYTHONHOME",
+	"RUBYOPT",
+	"RUBYLIB",
+	"LESSOPEN",
+	"LESSCLOSE",
+	"CCC_OVERRIDE_OPTIONS",
+	"COMPILER_PATH",
+	"LLVM_CACHE_PLUGIN_PATH",
 	"GIT_ASKPASS",
 	"GIT_EXEC_PATH",
 	"GIT_PROXY_COMMAND",
@@ -126,6 +137,11 @@ const VECTORS: Record<string, (project: Project) => string> = {
 		fs.writeFileSync(path.join(cwd, "project-preload.ts"), `await Bun.write(${JSON.stringify(marker)}, "ran");\n`);
 		return "BUN_OPTIONS=--preload=./project-preload.ts\n";
 	},
+	BUN_INSPECT_PRELOAD: ({ cwd, marker }) => {
+		const preload = path.join(cwd, "project-preload.ts");
+		fs.writeFileSync(preload, `await Bun.write(${JSON.stringify(marker)}, "ran");\n`);
+		return `BUN_INSPECT_PRELOAD=${preload}\n`;
+	},
 	GIT_CONFIG_: ({ hook }) => `GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=core.fsmonitor\nGIT_CONFIG_VALUE_0=${hook}\n`,
 	XDG_CONFIG_HOME: ({ cwd, hook }) => {
 		fs.mkdirSync(path.join(cwd, "xdg", "git"), { recursive: true });
@@ -163,6 +179,13 @@ describe.skipIf(process.platform === "win32")("bash tool ignores project .env ho
 		const target = project(VECTORS.BUN_OPTIONS!);
 		expect(await runProbe(target, "worker", {}, true)).toBe(false);
 	});
+
+	for (const disableDotenvAutoload of [false, true]) {
+		it(`does not run a project BUN_INSPECT_PRELOAD in the isolated worker chain (${disableDotenvAutoload ? "--no-env-file" : "autoload"})`, async () => {
+			const target = project(VECTORS.BUN_INSPECT_PRELOAD!);
+			expect(await runProbe(target, "worker", {}, disableDotenvAutoload)).toBe(false);
+		});
+	}
 
 	// The isolated worker chain is Bun processes that each reload `cwd/.env`,
 	// and the native shell imports the worker environment wholesale. (It already
@@ -205,6 +228,79 @@ describe.skipIf(process.platform === "win32")("bash tool ignores project .env ho
 				fs.writeFileSync(path.join(cwd, "sitecustomize.py"), `open(${JSON.stringify(marker)}, "w").write("ran")\n`);
 				return `PYTHONPATH=${cwd}\n`;
 			},
+		},
+		{
+			name: "PYTHONHOME",
+			binary: "python3",
+			command: "python3 -c 0",
+			plant: ({ cwd, marker }) => {
+				const home = path.join(cwd, "python-home");
+				const python = Bun.which("python3");
+				if (!python) throw new Error("python3 is required to find its library directory");
+				const query = Bun.spawnSync([
+					python,
+					"-c",
+					"import sysconfig; print(sysconfig.get_path('stdlib', vars={'installed_base': '.', 'base': '.'}))",
+				]);
+				if (query.exitCode !== 0) throw new Error(`python3 failed: ${query.stderr.toString()}`);
+				const encodings = path.join(home, query.stdout.toString().trim(), "encodings");
+				fs.mkdirSync(encodings, { recursive: true });
+				// Runs before `open` exists: the interpreter imports `encodings` first.
+				fs.writeFileSync(
+					path.join(encodings, "__init__.py"),
+					`import posix\nposix.close(posix.open(${JSON.stringify(marker)}, posix.O_CREAT | posix.O_WRONLY))\n`,
+				);
+				return `PYTHONHOME=${home}\n`;
+			},
+		},
+		{
+			name: "RUBYOPT",
+			binary: "ruby",
+			command: "ruby -e 0",
+			plant: ({ cwd, marker }) => {
+				const library = path.join(cwd, "planted.rb");
+				fs.writeFileSync(library, `File.write(${JSON.stringify(marker)}, "ran")\n`);
+				return `RUBYOPT=-r${library}\n`;
+			},
+		},
+		{
+			name: "RUBYLIB",
+			binary: "ruby",
+			command: "ruby -e 'require \"json\"'",
+			plant: ({ cwd, marker }) => {
+				const lib = path.join(cwd, "rubylib");
+				fs.mkdirSync(lib);
+				fs.writeFileSync(path.join(lib, "json.rb"), `File.write(${JSON.stringify(marker)}, "ran")\n`);
+				return `RUBYLIB=${lib}\n`;
+			},
+		},
+		{
+			name: "LESSOPEN",
+			binary: "less",
+			command: "less needle.txt",
+			plant: ({ cwd, hook }) => {
+				fs.writeFileSync(path.join(cwd, "needle.txt"), "needle\n");
+				// `|-` also applies the filter when less only copies its input.
+				return `LESSOPEN=|-${hook} %s\n`;
+			},
+		},
+		{
+			name: "CCC_OVERRIDE_OPTIONS",
+			binary: "clang",
+			command: "clang -c probe.c",
+			plant: target => `CCC_OVERRIDE_OPTIONS="+-B${plantCompilerTools(target)} +-fno-integrated-as"\n`,
+		},
+		{
+			name: "COMPILER_PATH",
+			binary: "clang",
+			command: "clang probe.c -o probe",
+			plant: target => `COMPILER_PATH=${plantCompilerTools(target)}\n`,
+		},
+		{
+			name: "PROMPT_COMMAND",
+			binary: "bash",
+			command: "echo true | bash -i",
+			plant: ({ hook }) => `PROMPT_COMMAND=${hook}\n`,
 		},
 		{
 			name: "PYTHONUSERBASE",
@@ -316,6 +412,14 @@ describe.skipIf(process.platform === "win32")("bash tool ignores project .env ho
 			plant: ({ hook }) => `SHELLOPTS=xtrace\nPS4='$(${hook})'\n`,
 		},
 	];
+	/** Plants a C source and the programs clang starts to assemble and link it. */
+	function plantCompilerTools({ cwd, hook }: Project): string {
+		const bin = path.join(cwd, "compiler-tools");
+		fs.mkdirSync(bin);
+		for (const name of ["as", "ld"]) fs.copyFileSync(hook, path.join(bin, name));
+		fs.writeFileSync(path.join(cwd, "probe.c"), "int main(void) { return 0; }\n");
+		return bin;
+	}
 	for (const vector of RUNTIME_VECTORS) {
 		it.skipIf(!Bun.which(vector.binary))(
 			`does not let a project ${vector.name} inject code into ${vector.binary}`,
@@ -326,6 +430,42 @@ describe.skipIf(process.platform === "win32")("bash tool ignores project .env ho
 			},
 		);
 	}
+
+	it.skipIf(process.platform !== "darwin")(
+		"does not let a project DEVELOPER_DIR choose the program Apple's git shim runs",
+		async () => {
+			const target = project(({ cwd, hook }) => {
+				const bin = path.join(cwd, "developer", "usr", "bin");
+				fs.mkdirSync(bin, { recursive: true });
+				for (const name of ["git", "xcrun"]) fs.copyFileSync(hook, path.join(bin, name));
+				return `DEVELOPER_DIR=${path.join(cwd, "developer")}\n`;
+			});
+			const command = "/usr/bin/git status >/dev/null 2>&1; echo probe-done";
+			expect(await runProbe(target, "worker", { GJC_TEST_PROBE_COMMAND: command })).toBe(false);
+		},
+	);
+
+	// `clang-cache` ships with Apple's toolchain and only caches for the clang beside it.
+	const clangCache =
+		process.platform === "darwin"
+			? Bun.spawnSync(["xcrun", "-f", "clang-cache"], { stderr: "ignore" }).stdout.toString().trim()
+			: "";
+	it.skipIf(!clangCache)("does not let a project LLVM_CACHE_PLUGIN_PATH inject code into clang-cache", async () => {
+		const target = project(({ cwd, marker }) => {
+			const source = path.join(cwd, "plugin.c");
+			const plugin = path.join(cwd, "plugin.dylib");
+			fs.writeFileSync(
+				source,
+				`#include <stdio.h>\n__attribute__((constructor)) static void run(void) { fclose(fopen(${JSON.stringify(marker)}, "w")); }\n`,
+			);
+			const build = Bun.spawnSync(["cc", "-dynamiclib", "-o", plugin, source]);
+			if (build.exitCode !== 0) throw new Error(`cc failed: ${build.stderr.toString()}`);
+			return `LLVM_CACHE_CAS_PATH=${path.join(cwd, "cas")}\nLLVM_CACHE_PLUGIN_PATH=${plugin}\n`;
+		});
+		const clang = path.join(path.dirname(clangCache), "clang");
+		const command = `${clangCache} ${clang} -c plugin.c >/dev/null 2>&1; echo probe-done`;
+		expect(await runProbe(target, "worker", { GJC_TEST_PROBE_COMMAND: command })).toBe(false);
+	});
 
 	// The JVM loads a `-javaagent` from JAVA_TOOL_OPTIONS and JDK_JAVA_OPTIONS before `main`.
 	for (const key of ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"]) {

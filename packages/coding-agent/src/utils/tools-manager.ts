@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $which, APP_NAME, getToolsDir, logger, ptree, TempDir } from "@gajae-code/utils";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { assertFileMatchesSha256, requireAssetSha256 } from "./tools-checksum";
 
 const TOOLS_DIR = getToolsDir();
@@ -271,6 +272,7 @@ async function installPythonPackage(pkg: string, signal?: AbortSignal): Promise<
 		const uv = $which("uv");
 		if (uv) {
 			const result = await ptree.exec([uv, "tool", "install", pkg], {
+				env: projectSafeSpawnEnv(),
 				signal,
 				allowNonZero: true,
 				allowAbort: true,
@@ -283,6 +285,7 @@ async function installPythonPackage(pkg: string, signal?: AbortSignal): Promise<
 		const pip = $which("pip3") || $which("pip");
 		if (pip) {
 			const result = await ptree.exec([pip, "install", "--user", pkg], {
+				env: projectSafeSpawnEnv(),
 				signal,
 				allowNonZero: true,
 				allowAbort: true,

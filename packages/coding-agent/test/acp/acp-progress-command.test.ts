@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent } from "../../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, AcpSdkAdapterError } from "../../src/sdk/acp/adapter";
 import { brokerOwnerForTest } from "../../src/sdk/broker/ensure";
 
@@ -57,7 +58,7 @@ describe("ACP /progress builtin", () => {
 				},
 				signal: abort.signal,
 				closed: Promise.withResolvers<void>().promise,
-			} as unknown as AgentSideConnection,
+			} as unknown as AcpClientPeer,
 			{ agentDir },
 		);
 		try {
@@ -138,7 +139,7 @@ describe("ACP /progress builtin", () => {
 				},
 				signal: abort.signal,
 				closed: Promise.withResolvers<void>().promise,
-			} as unknown as AgentSideConnection,
+			} as unknown as AcpClientPeer,
 			{ agentDir },
 		);
 		try {

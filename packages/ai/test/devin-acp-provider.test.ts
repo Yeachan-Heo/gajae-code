@@ -169,6 +169,13 @@ describe("devin turn mapping", () => {
 		expect(events.filter(event => event.type === "done")).toHaveLength(1);
 	});
 
+	test("keeps the turn alive when the agent sends an update larger than 32 MiB", async () => {
+		const { message } = await drain(streamDevinAcp(devinModel(), userContext("hi"), fixtureTurn("oversized-update")));
+		expect(message.errorMessage).toBeUndefined();
+		expect(message.stopReason).toBe("stop");
+		expect(assistantText(message)).toContain("still connected");
+	});
+
 	test("opens the turn with a start event carrying the partial message", async () => {
 		const { events, message } = await drain(streamDevinAcp(devinModel(), userContext("hi"), fixtureTurn("chat")));
 		expect(events[0]?.type).toBe("start");
@@ -455,6 +462,21 @@ describe("devin session lifecycle", () => {
 		} finally {
 			closeAll(stateA);
 			closeAll(stateB);
+		}
+	});
+
+	test("ends a null ACP prompt result as an error", async () => {
+		const state = new Map<string, ProviderSessionState>();
+		try {
+			const stream = streamDevinAcp(devinModel(), userContext("hello"), {
+				...fixtureTurn("null-prompt-result"),
+				providerSessionState: state,
+			});
+			const result = await Promise.race([stream.result(), Bun.sleep(2000).then(() => null)]);
+			expect(result?.stopReason).toBe("error");
+			expect(result?.errorMessage).toContain("invalid session/prompt response");
+		} finally {
+			closeAll(state);
 		}
 	});
 

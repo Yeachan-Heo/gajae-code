@@ -9,6 +9,7 @@ import {
 	assertDeepInterviewIntentManifest,
 	assertDeepInterviewStructuredResponseWithinLimit,
 	ENVELOPE_RESERVED_STATE_KEYS,
+	matchesDeepInterviewIdentity,
 	mergeDeepInterviewEnvelope,
 	normalizeDeepInterviewEnvelope,
 } from "./deep-interview-state";
@@ -176,6 +177,7 @@ const RUNTIME_OWNED_ENVELOPE_KEYS = [
 	"receipt",
 	"updated_at",
 	"last_applied_draft_id",
+	"interview_generation",
 ] as const;
 
 /**
@@ -331,7 +333,7 @@ async function readDraft(cwd: string, sessionId: string): Promise<DraftReadResul
 		!isPlainObject(parsed) ||
 		parsed.version !== DRAFT_VERSION ||
 		typeof parsed.draft_id !== "string" ||
-		typeof parsed.session_id !== "string" ||
+		parsed.session_id !== sessionId ||
 		typeof parsed.transition !== "string" ||
 		!(DEEP_INTERVIEW_STAGE_TRANSITIONS as readonly string[]).includes(parsed.transition) ||
 		typeof parsed.staged_against_revision !== "number" ||
@@ -380,11 +382,17 @@ async function readCurrentState(cwd: string, sessionId: string): Promise<Current
 		throw new DeepInterviewStageError(
 			"DI_STAGE_STATE_CORRUPT",
 			`deep-interview state is corrupt or tampered: ${read.error}`,
-			'repair or clear it with `gjc state clear --force --mode deep-interview`, then re-seed with `gjc deep-interview "<idea>"`',
+			"repair the current state or start a new interview in a fresh session; clearing does not permit same-session reseeding",
 		);
 	}
 	if (read.kind === "absent")
 		return { value: {}, revision: 0, sha256: workflowEnvelopeContentSha256({}), exists: false };
+	if (!matchesDeepInterviewIdentity(read.value, sessionId))
+		throw new DeepInterviewStageError(
+			"DI_STAGE_STATE_CORRUPT",
+			"deep-interview state identity mismatch",
+			"restore the state for the current session",
+		);
 	return {
 		value: migrateWorkflowState(read.value, "deep-interview").state,
 		revision: persistedStateRevision(read.value),
@@ -931,6 +939,12 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<Record
 				);
 			}
 			const nowIso = new Date().toISOString();
+			const previousInterviewGeneration =
+				typeof current.value.interview_generation === "number" &&
+				Number.isSafeInteger(current.value.interview_generation) &&
+				current.value.interview_generation >= 0
+					? current.value.interview_generation
+					: 0;
 			const syntheticDraft: DeepInterviewStageDraft = {
 				version: DRAFT_VERSION,
 				draft_id: randomUUID(),
@@ -952,6 +966,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<Record
 					}
 				: current.value;
 			const merged = computeMergedEnvelope(base as Record<string, unknown>, syntheticDraft, nowIso);
+			if (reset) merged.interview_generation = previousInterviewGeneration + 1;
 			merged.last_applied_draft_id = syntheticDraft.draft_id;
 			const written = await writeGuardedWorkflowEnvelopeAtomic(statePath, merged, {
 				cwd,

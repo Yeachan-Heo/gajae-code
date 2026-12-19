@@ -1,6 +1,5 @@
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Component } from "@gajae-code/tui";
-import { Text } from "@gajae-code/tui";
 import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { SSHHost } from "../capability/ssh";
@@ -499,8 +498,27 @@ export const sshToolRenderer = {
 	renderCall(args: SshRenderArgs, _options: RenderResultOptions, uiTheme: Theme): Component {
 		const host = args.host || "…";
 		const command = args.command || "…";
-		const text = renderStatusLine({ icon: "pending", title: "SSH", description: `[${host}] $ ${command}` }, uiTheme);
-		return new Text(text, 0, 0);
+		const outputBlock = new CachedOutputBlock();
+		return {
+			render: (width: number): string[] => {
+				const header = renderStatusLine(
+					{ icon: "pending", title: "SSH", description: `[${host}] $ ${command}` },
+					uiTheme,
+				);
+				return outputBlock.render(
+					{
+						header,
+						state: "running",
+						sections: [{ label: uiTheme.fg("toolTitle", "Output"), lines: [] }],
+						width,
+					},
+					uiTheme,
+				);
+			},
+			invalidate: () => {
+				outputBlock.invalidate();
+			},
+		};
 	},
 
 	renderResult(
@@ -515,10 +533,6 @@ export const sshToolRenderer = {
 		const details = result.details;
 		const host = args?.host || "…";
 		const command = args?.command || "…";
-		const header = renderStatusLine(
-			{ icon: "success", title: "SSH", description: `[${host}] $ ${command}` },
-			uiTheme,
-		);
 		const textContent = result.content?.find(c => c.type === "text")?.text ?? "";
 		const outputBlock = new CachedOutputBlock();
 
@@ -526,6 +540,8 @@ export const sshToolRenderer = {
 			render: (width: number): string[] => {
 				// REACTIVE: read mutable options at render time
 				const { expanded, renderContext } = options;
+				const icon = options.isPartial ? "pending" : "success";
+				const header = renderStatusLine({ icon, title: "SSH", description: `[${host}] $ ${command}` }, uiTheme);
 				// Strip LLM-facing notice so we don't echo it next to the styled warning.
 				const output = stripOutputNotice(textContent, details?.meta).trimEnd();
 				const outputLines: string[] = [];
@@ -567,7 +583,7 @@ export const sshToolRenderer = {
 				return outputBlock.render(
 					{
 						header,
-						state: "success",
+						state: options.isPartial ? "running" : "success",
 						sections: [{ label: uiTheme.fg("toolTitle", "Output"), lines: outputLines }],
 						width,
 					},

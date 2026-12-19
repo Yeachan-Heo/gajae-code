@@ -7,8 +7,15 @@ import { getProjectDir, sanitizeDisplayLine } from "@gajae-code/utils";
 type NativeFuzzyFind = typeof fuzzyFindFn;
 let nativeFuzzyFind: NativeFuzzyFind | undefined;
 let nativeFuzzyFindLoad: Promise<NativeFuzzyFind> | undefined;
+let nativeFuzzyFindOverride: NativeFuzzyFind | undefined;
+
+/** @internal Exported for tests. */
+export function setAutocompleteFuzzyFindForTests(finder: NativeFuzzyFind | undefined): void {
+	nativeFuzzyFindOverride = finder;
+}
 
 async function fuzzyFindNative(): Promise<NativeFuzzyFind> {
+	if (nativeFuzzyFindOverride) return nativeFuzzyFindOverride;
 	if (nativeFuzzyFind) return nativeFuzzyFind;
 	nativeFuzzyFindLoad ??= Promise.resolve(
 		(require("@gajae-code/natives") as { fuzzyFind: NativeFuzzyFind }).fuzzyFind,
@@ -19,11 +26,29 @@ async function fuzzyFindNative(): Promise<NativeFuzzyFind> {
 const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
 const MAX_AUTOCOMPLETE_SUGGESTIONS = 100;
 
+/**
+ * Without a deadline the native walk follows symlinks at unbounded depth and never returns.
+ */
+const AT_FUZZY_TIMEOUT_MS = 1_500;
+
+/**
+ * Settle `work` by an absolute deadline even if a native walker is stuck in a
+ * syscall or sorting and cannot observe its own cancellation heartbeat.
+ */
+function settleByDeadline<T>(work: Promise<T>, deadlineAt: number, fallback: () => T): Promise<T> {
+	const remainingMs = deadlineAt - Date.now();
+	if (remainingMs <= 0) return Promise.resolve(fallback());
+	const { promise: timeout, resolve } = Promise.withResolvers<T>();
+	const timer = setTimeout(() => resolve(fallback()), remainingMs);
+	return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
 function isAbsolutePathLike(value: string): boolean {
 	return path.isAbsolute(value) || path.win32.isAbsolute(value);
 }
 
-function buildAutocompleteFuzzyDiscoveryProfile(
+/** @internal Exported for tests. */
+export function buildAutocompleteFuzzyDiscoveryProfile(
 	query: string,
 	basePath: string,
 ): {
@@ -33,6 +58,7 @@ function buildAutocompleteFuzzyDiscoveryProfile(
 	hidden: boolean;
 	gitignore: boolean;
 	cache: boolean;
+	timeoutMs: number;
 } {
 	return {
 		query,
@@ -41,6 +67,7 @@ function buildAutocompleteFuzzyDiscoveryProfile(
 		hidden: true,
 		gitignore: true,
 		cache: true,
+		timeoutMs: AT_FUZZY_TIMEOUT_MS,
 	};
 }
 
@@ -1058,56 +1085,73 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		}
 	}
 
-	async #getFuzzyFileSuggestions(query: string, options: { isQuotedPrefix: boolean }): Promise<AutocompleteItem[]> {
-		try {
-			const scopedQuery = await this.#resolveScopedFuzzyQuery(query);
-			if (query.includes("/") && !scopedQuery) {
+	async #getFuzzyFileSuggestions(
+		query: string,
+		options: { isQuotedPrefix: boolean },
+		deadlineAt: number = Date.now() + AT_FUZZY_TIMEOUT_MS,
+	): Promise<AutocompleteItem[]> {
+		const collect = async (): Promise<AutocompleteItem[]> => {
+			try {
+				const scopedQuery = await this.#resolveScopedFuzzyQuery(query);
+				if (query.includes("/") && !scopedQuery) {
+					return [];
+				}
+				if (deadlineAt <= Date.now()) return [];
+				const searchPath = scopedQuery?.baseDir ?? this.#basePath;
+				const fuzzyQuery = scopedQuery?.query ?? query;
+				const profile = buildAutocompleteFuzzyDiscoveryProfile(fuzzyQuery, searchPath);
+				const finder = await fuzzyFindNative();
+				const result = await finder({
+					...profile,
+					timeoutMs: Math.max(1, Math.min(profile.timeoutMs, deadlineAt - Date.now())),
+				});
+				const normalizedQuery = normalizeFuzzyText(fuzzyQuery);
+				const filteredMatches = result.matches.filter(entry => {
+					const p = entry.path.endsWith("/") ? entry.path.slice(0, -1) : entry.path;
+					const normalized = p.replaceAll("\\", "/");
+					if (/(^|\/)\.git(\/|$)/.test(normalized)) {
+						return false;
+					}
+					return normalizedQuery.length === 0 || fuzzyMatch(normalizedQuery, normalizeFuzzyText(normalized));
+				});
+				const topEntries = filteredMatches.slice(0, 20);
+				const suggestions: AutocompleteItem[] = [];
+				for (const { path: entryPath, isDirectory } of topEntries) {
+					const pathWithoutSlash = isDirectory ? entryPath.slice(0, -1) : entryPath;
+					const displayPath = scopedQuery
+						? this.#scopedPathForDisplay(scopedQuery.displayBase, pathWithoutSlash)
+						: pathWithoutSlash;
+					const entryName = path.basename(pathWithoutSlash);
+					const completionPath = isDirectory ? `${displayPath}/` : displayPath;
+					const value = buildCompletionValue(completionPath, {
+						isDirectory,
+						isAtPrefix: true,
+						isQuotedPrefix: options.isQuotedPrefix,
+					});
+					suggestions.push({
+						value,
+						label: `${fileAutocompleteDisplay(entryName)}${isDirectory ? "/" : ""}`,
+						description: fileAutocompleteDisplay(displayPath),
+					});
+				}
+				return suggestions;
+			} catch {
 				return [];
 			}
-			const searchPath = scopedQuery?.baseDir ?? this.#basePath;
-			const fuzzyQuery = scopedQuery?.query ?? query;
-			const result = await (await fuzzyFindNative())(buildAutocompleteFuzzyDiscoveryProfile(fuzzyQuery, searchPath));
-			const normalizedQuery = normalizeFuzzyText(fuzzyQuery);
-			const filteredMatches = result.matches.filter(entry => {
-				const p = entry.path.endsWith("/") ? entry.path.slice(0, -1) : entry.path;
-				const normalized = p.replaceAll("\\", "/");
-				if (/(^|\/)\.git(\/|$)/.test(normalized)) {
-					return false;
-				}
-				return normalizedQuery.length === 0 || fuzzyMatch(normalizedQuery, normalizeFuzzyText(normalized));
-			});
-			const topEntries = filteredMatches.slice(0, 20);
-			const suggestions: AutocompleteItem[] = [];
-			for (const { path: entryPath, isDirectory } of topEntries) {
-				const pathWithoutSlash = isDirectory ? entryPath.slice(0, -1) : entryPath;
-				const displayPath = scopedQuery
-					? this.#scopedPathForDisplay(scopedQuery.displayBase, pathWithoutSlash)
-					: pathWithoutSlash;
-				const entryName = path.basename(pathWithoutSlash);
-				const completionPath = isDirectory ? `${displayPath}/` : displayPath;
-				const value = buildCompletionValue(completionPath, {
-					isDirectory,
-					isAtPrefix: true,
-					isQuotedPrefix: options.isQuotedPrefix,
-				});
-				suggestions.push({
-					value,
-					label: `${fileAutocompleteDisplay(entryName)}${isDirectory ? "/" : ""}`,
-					description: fileAutocompleteDisplay(displayPath),
-				});
-			}
-			return suggestions;
-		} catch {
-			return [];
-		}
+		};
+		return await settleByDeadline(collect(), deadlineAt, () => []);
 	}
 
 	async #getAtFileSuggestions(atPrefix: string): Promise<AutocompleteItem[]> {
-		const prefixSuggestions = await this.#getFileSuggestions(atPrefix);
+		const deadlineAt = Date.now() + AT_FUZZY_TIMEOUT_MS;
 		const { rawPrefix, isQuotedPrefix } = parsePathPrefix(atPrefix);
-		if (rawPrefix.length === 0) return prefixSuggestions.slice(0, MAX_AUTOCOMPLETE_SUGGESTIONS);
+		const prefixPromise = this.#getFileSuggestions(atPrefix);
+		if (rawPrefix.length === 0) return (await prefixPromise).slice(0, MAX_AUTOCOMPLETE_SUGGESTIONS);
 
-		const fuzzySuggestions = await this.#getFuzzyFileSuggestions(rawPrefix, { isQuotedPrefix });
+		const [prefixSuggestions, fuzzySuggestions] = await Promise.all([
+			prefixPromise,
+			this.#getFuzzyFileSuggestions(rawPrefix, { isQuotedPrefix }, deadlineAt),
+		]);
 		const seen = new Set(fuzzySuggestions.map(item => item.value));
 		return [
 			...fuzzySuggestions,

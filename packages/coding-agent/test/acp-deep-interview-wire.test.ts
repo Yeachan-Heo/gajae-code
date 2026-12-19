@@ -3,21 +3,20 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	type Client,
-	ClientSideConnection,
 	type CreateElicitationRequest,
 	type CreateElicitationResponse,
 	ndJsonStream,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import { resolveSessionLocator, type SessionLocatorV2 } from "../src/sdk/broker/session-index";
 import { lifecycleRequestTimeoutMs } from "../src/sdk/broker/startup-budget";
 import { SdkClient, SdkClientError } from "../src/sdk/client";
 import { sessionListPageFromResponse, traverseSessionList } from "../src/sdk/session-list";
+import { type AcpTestClient, type AcpTestConnection, connectAcpClient } from "./helpers/acp-client";
 import {
 	cleanupFixtureRoot,
 	cleanupFixtureRoots,
@@ -336,7 +335,7 @@ async function retireFixtureSessions(
 	}
 }
 
-class InterviewClient implements Client {
+class InterviewClient implements AcpTestClient {
 	readonly elicitations: CreateElicitationRequest[] = [];
 
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
@@ -345,7 +344,7 @@ class InterviewClient implements Client {
 
 	async sessionUpdate(_params: SessionNotification): Promise<void> {}
 
-	async unstable_createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
+	async createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
 		this.elicitations.push(params);
 		return { action: "accept", content: { value: "option:0" } };
 	}
@@ -1219,7 +1218,7 @@ describe("ACP deep-interview wire path", () => {
 			env,
 		});
 		let stderrDrain = Promise.resolve();
-		let connection: ClientSideConnection | undefined;
+		let connection: AcpTestConnection | undefined;
 		registerFixtureRuntime(cleanup, {
 			key: "acp-deep-interview-subprocess",
 			requiredOwner: "runtime-and-broker",
@@ -1283,7 +1282,7 @@ describe("ACP deep-interview wire path", () => {
 		})();
 
 		const client = new InterviewClient();
-		const activeConnection = new ClientSideConnection(() => client, ndJsonStream(input(proc), proc.stdout));
+		const activeConnection = connectAcpClient(client, ndJsonStream(input(proc), proc.stdout));
 		connection = activeConnection;
 		const newFixtureSession = (): Promise<{ sessionId: string }> =>
 			trackFixtureSessionCreate(sessionCreateState, () =>

@@ -457,6 +457,7 @@ interface HandoffCall {
 
 interface HandoffHarnessOptions {
 	streaming?: boolean;
+	hasPromptAdmission?: boolean;
 	compacting?: boolean;
 	/** Reject before the main session accepts the message. */
 	rejectBeforeAccept?: Error;
@@ -473,12 +474,13 @@ function makeHandoffHarness(
 	const handoffCalls: HandoffCall[] = [];
 	const session = makeFakeSession(runEphemeralTurn) as unknown as Record<string, unknown>;
 	session.isStreaming = options.streaming ?? false;
+	session.hasPromptAdmission = options.hasPromptAdmission ?? false;
 	session.isCompacting = options.compacting ?? false;
 	session.enqueueCustomMessageDisplay = vi.fn(() => "display-tag");
 	session.promptCustomMessage = vi.fn(async (message: HandoffCall["message"], callOptions: HandoffCall["options"]) => {
 		handoffCalls.push({ message, options: callOptions });
 		if (options.rejectBeforeAccept) throw options.rejectBeforeAccept;
-		if (session.isStreaming) {
+		if (session.isStreaming || session.hasPromptAdmission) {
 			if (options.acceptOnEnqueue) callOptions.onPreflightAccepted?.();
 			return;
 		}
@@ -586,12 +588,13 @@ describe("BtwController handoff", () => {
 		]);
 	});
 
-	it("sends a returned handoff again with /btw-handoff when no panel is open", async () => {
-		const harness = makeHandoffHarness(answering("Answer"), { streaming: true });
+	it("can resend an admission-queued handoff after removal before streaming", async () => {
+		const harness = makeHandoffHarness(answering("Answer"), { hasPromptAdmission: true, acceptOnEnqueue: true });
 
 		await harness.controller.start("Question?");
 		await settle();
 		await harness.controller.handoff();
+		expect(harness.handoffCalls[0]!.message.details.__pendingDisplayTag).toBe("display-tag");
 		harness.handoffCalls[0]!.options.onQueuedPromoted?.({ removed: true });
 		await harness.controller.handoff();
 

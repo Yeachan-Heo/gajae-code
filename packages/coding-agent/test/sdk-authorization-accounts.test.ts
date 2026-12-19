@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import { CredentialImportUnsupportedError } from "@gajae-code/ai/core";
+import { CredentialImportUnsupportedError, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -12,6 +12,7 @@ import {
 	AuthorizationControls,
 	type AuthorizationImportCandidate,
 } from "@gajae-code/coding-agent/sdk/authorization-controls";
+import { clearPersistentPinForRemovedRows } from "@gajae-code/coding-agent/session/account-inventory";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -19,6 +20,7 @@ import {
 	type CredentialDiscoveryResult,
 	discoverExternalCredentials,
 } from "@gajae-code/coding-agent/setup/credential-import";
+import { logger } from "@gajae-code/utils";
 import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
 import { SECURE_LOCAL_OPERATIONS } from "../src/sdk/protocol/client-control-contracts";
 import { findOperation } from "../src/sdk/protocol/operation-registry";
@@ -136,6 +138,22 @@ describe("SDK secure-local account and import controls", () => {
 		expect(auth.get("anthropic")).toMatchObject({ access: "secret-remote-access" });
 	});
 
+	it("reports whether logout cleared a pin for the supplied store", async () => {
+		await auth.set("anthropic", oauth("pinned@example.com", "test-access"));
+		const inventory = auth.listCredentialInventory("anthropic");
+		const ids = inventory.map(row => row.id);
+		const pins = { anthropic: `id:${ids[0]}` };
+		await setPins(session.settings, pins, "local:active");
+		expect(await clearPersistentPinForRemovedRows(session.settings, "anthropic", inventory, ids)).toBe(false);
+		expect(session.settings.get("auth.credentialPins")).toEqual(pins);
+		expect(
+			await clearPersistentPinForRemovedRows(session.settings, "anthropic", inventory, ids, {
+				activeStoreIdentity: "local:active",
+			}),
+		).toBe(true);
+		expect(session.settings.get("auth.credentialPins")).toEqual({});
+	});
+
 	it("clears a numeric pin only when it was persisted for the active credential store", async () => {
 		const settings = Settings.isolated();
 		const pinned = new AgentSession({
@@ -196,6 +214,55 @@ describe("SDK secure-local account and import controls", () => {
 			await controls.execute("auth.accounts.remove", { provider: "anthropic", accountId: account.id }),
 		).toMatchObject({ removed: true });
 		expect(auth.get("anthropic")).toBeUndefined();
+	});
+
+	it("reports a committed removal and warns if settings cleanup then fails", async () => {
+		await auth.set("anthropic", oauth("removed@example.com", "test-access"));
+		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		const commit = session.settings.commitAtomicBatchWithCurrent.bind(session.settings);
+		using _release = spyOn(session.settings, "commitAtomicBatchWithCurrent").mockImplementationOnce(async build => {
+			await commit(build);
+			throw new Error("Failed to release file lock: missing.");
+		});
+		using warning = spyOn(logger, "warn").mockImplementation(() => {});
+
+		expect(
+			await controls.execute("auth.accounts.remove", { provider: "anthropic", accountId: account.id }),
+		).toMatchObject({
+			removed: true,
+			catalogRefreshed: true,
+		});
+		expect(auth.listCredentialInventory("anthropic")).toEqual([]);
+		expect(warning).toHaveBeenCalledWith("SDK account removed but settings cleanup failed");
+	});
+
+	it("reports a deletion conflict after clearing the pin and allows a fresh attempt", async () => {
+		const email = "concurrent@example.com";
+		await auth.set("anthropic", oauth(email, "initial-access"));
+		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
+		const input = { provider: "anthropic", accountId: account.id };
+		await setPins(session.settings, { anthropic: `email:${email}` });
+
+		const other = await SqliteAuthCredentialStore.open(path.join(dir, "auth.db"));
+		try {
+			const remove = auth.removeAuthCredentialsHard.bind(auth);
+			using _change = spyOn(auth, "removeAuthCredentialsHard").mockImplementationOnce((provider, targets) => {
+				other.upsertAuthCredentialForProvider(provider, oauth(email, "updated-access"));
+				return remove(provider, targets);
+			});
+			await expect(controls.execute("auth.accounts.remove", input)).rejects.toThrow(
+				"Authorization operation failed",
+			);
+			expect(session.settings.get("auth.credentialPins")).toEqual({});
+			expect(other.listAuthCredentials("anthropic")).toMatchObject([
+				{ id: Number(account.id), credential: { access: "updated-access" } },
+			]);
+
+			expect(await controls.execute("auth.accounts.remove", input)).toMatchObject({ removed: true });
+			expect(other.listCredentialInventory("anthropic")).toEqual([]);
+		} finally {
+			other.close();
+		}
 	});
 
 	it("reports import as unsupported where the store cannot refuse an update atomically", async () => {
