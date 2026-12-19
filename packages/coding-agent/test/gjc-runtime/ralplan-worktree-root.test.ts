@@ -844,6 +844,90 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 		expect(await pathExists(path.join(runDir(target, session, session), "stage-01-planner.md"))).toBe(false);
 	});
 
+	it("replays an explicit-target artifact on Windows while preserving path confinement", async () => {
+		const session = "wt-artifact-windows";
+		const target = await initRepo("gjc-ralplan-target-");
+		const dispatcher = await initRepo("gjc-ralplan-dispatcher-");
+		const outside = await tempDir("gjc-ralplan-outside-windows-");
+		await fs.writeFile(path.join(outside, "secret.md"), "external bytes\n");
+		expect(
+			(
+				await runNativeRalplanCommand(
+					["--worktree-root", target, "--session-id", session, "windows replay task"],
+					dispatcher,
+				)
+			).status,
+		).toBe(0);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const planner = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "planner",
+					stageN: 1,
+					session,
+					artifact: "# Plan",
+					extra: ["--json"],
+				}),
+				dispatcher,
+			);
+			expect(planner.status, planner.stderr).toBe(0);
+
+			const escapeResult = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "critic",
+					stageN: 2,
+					session,
+					artifact: path.join(outside, "secret.md"),
+				}),
+				dispatcher,
+			);
+			expect(escapeResult.status).toBe(2);
+			expect(escapeResult.stderr ?? "").toMatch(/escapes the invoking cwd/);
+
+			await fs.symlink(path.join(outside, "secret.md"), path.join(dispatcher, "linked.md"));
+			const symlink = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "critic",
+					stageN: 2,
+					session,
+					artifact: "linked.md",
+				}),
+				dispatcher,
+			);
+			expect(symlink.status).toBe(2);
+			expect(symlink.stderr ?? "").toMatch(/symbolic links are not allowed|failed to read --artifact/);
+
+			const reviewPath = path.join(dispatcher, "review.md");
+			const review = "# Verdict\nOKAY\n# Analysis\nWindows-safe replay\n";
+			await fs.writeFile(reviewPath, review);
+			const replay = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "critic",
+					stageN: 2,
+					session,
+					artifact: "review.md",
+					extra: ["--json"],
+				}),
+				dispatcher,
+			);
+			expect(replay.status, replay.stderr).toBe(0);
+			const receipt = JSON.parse(replay.stdout ?? "{}");
+			expect(receipt).toMatchObject({
+				stage: "critic",
+				stage_n: 2,
+				path: path.join(runDir(target, session, session), "stage-02-critic.md"),
+			});
+			expect(await Bun.file(receipt.path).text()).toContain("Windows-safe replay");
+		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
 	it("renders --worktree-root on the bundled role persistence command", () => {
 		expect(ralplanPersistenceTemplate).toMatch(
 			/gjc ralplan --write --worktree-root <repository_binding\.worktreeRoot>/,
