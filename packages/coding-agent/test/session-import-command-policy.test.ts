@@ -11,6 +11,7 @@ import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../src/slash-commands/acp-builtins";
 import {
 	BUILTIN_SLASH_COMMAND_DEFS,
@@ -204,6 +205,7 @@ async function createAcpPromptFixture(): Promise<AcpPromptFixture> {
 		packageGeneration: packageJson.version,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
