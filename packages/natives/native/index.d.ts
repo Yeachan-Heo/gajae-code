@@ -3318,7 +3318,8 @@ export declare function snapshotEmptyDirectory(path: string): NativeDirectoryTre
  * `env`, when present, replaces the inherited environment. Standard input,
  * output and error are connected to the null device. The returned pid is the
  * spawned process itself; `on_exit` receives its exit status once it
- * terminates.
+ * terminates. The console is a real hidden console inherited by console
+ * descendants, not a windowless `CREATE_NO_WINDOW` console.
  */
 export declare function spawnHiddenProcess(exe: string, args: Array<string>, cwd: string | undefined | null, env: Array<HiddenProcessEnvEntry> | undefined | null, onExit: ((error: Error | null, exit: HiddenProcessExit) => void)): number
 

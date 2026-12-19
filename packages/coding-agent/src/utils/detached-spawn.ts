@@ -23,11 +23,13 @@ export interface DetachedSpawnOptions {
 	 * `@gajae-code/natives`, which is compiled and cannot pass its own flags.
 	 *
 	 * On Windows this route spawns through the native helper with
-	 * `CREATE_NO_WINDOW` and outside Bun's kill-on-close job. The child gets a
-	 * hidden console that its own console children inherit, nothing is ever
-	 * displayed, and a broker crash cannot take the host down with it. Standard
-	 * input/output/error must all be `"ignore"` (the Windows lifecycle host has
-	 * no stderr drainer).
+	 * `CREATE_NEW_CONSOLE` and `STARTF_USESHOWWINDOW`/`SW_HIDE`, outside Bun's
+	 * kill-on-close job. Unlike `CREATE_NO_WINDOW` (whose console handle is
+	 * documented as unset, letting a default-flags console grandchild allocate a
+	 * visible window), this gives the child a real hidden console that every
+	 * console descendant inherits, nothing is ever displayed, and a broker crash
+	 * cannot take the host down with it. Standard input/output/error must all be
+	 * `"ignore"` (the Windows lifecycle host has no stderr drainer).
 	 *
 	 * Only for children whose parent outlives them (the broker's session hosts).
 	 * Do NOT set it for the broker itself, which must survive the CLI/Electron
@@ -222,10 +224,10 @@ function createNativeHiddenChild(file: string, args: string[], options: Detached
  * On Windows, `hiddenConsole` routes through the native helper behind a
  * minimal ChildProcess-shaped facade exposing exactly the surface the callers
  * use: `pid`, `exitCode`, `signalCode`, `kill`, `unref`, and the
- * `spawn`/`error`/`exit`/`close` events. The helper passes `CREATE_NO_WINDOW`
- * without `DETACHED_PROCESS` and creates the child outside Bun's kill-on-close
- * job, so the child both owns an inheritable hidden console and survives a
- * parent crash. See {@link DetachedSpawnOptions.hiddenConsole}.
+ * `spawn`/`error`/`exit`/`close` events. The helper passes `CREATE_NEW_CONSOLE`
+ * with `STARTF_USESHOWWINDOW`/`SW_HIDE` and creates the child outside Bun's
+ * kill-on-close job, so the child both owns an inheritable hidden console and
+ * survives a parent crash. See {@link DetachedSpawnOptions.hiddenConsole}.
  *
  * Other Windows spawns stay on `Bun.spawn` with `detached: true` and
  * `windowsHide: true`; they cannot inherit a hidden console because

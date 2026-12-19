@@ -7845,10 +7845,11 @@ async function executeLifecycleResponse(
 				const cmd = command(broker, launch.ephemeral === true);
 				validateLifecycleExecutable(cmd.file);
 				// hiddenConsole suppresses the console windows on Windows: the host owns
-				// a hidden console its shell children inherit, whereas a detached host has
-				// none and each child allocates a visible one. The native Windows spawn
-				// uses CREATE_NO_WINDOW outside Bun's kill-on-close job, so the host still
-				// survives a broker crash or restart.
+				// a real hidden console (CREATE_NEW_CONSOLE + SW_HIDE) that its shell
+				// children and their console descendants inherit, whereas a detached host
+				// has none and allocates a visible one. The native Windows spawn runs
+				// outside Bun's kill-on-close job, so the host still survives a broker
+				// crash or restart.
 				return spawnDetachedChild(cmd.file, cmd.args, {
 					cwd: launch.cwd,
 					hiddenConsole: true,
