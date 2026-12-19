@@ -64,36 +64,84 @@ fn resolve_strictness(value: Option<AstMatchStrictness>) -> MatchStrictness {
 	value.map_or(MatchStrictness::Smart, Into::into)
 }
 
+fn is_multiply_linked(metadata: &std::fs::Metadata) -> bool {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+		metadata.nlink() > 1
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = metadata;
+		false
+	}
+}
+
+fn multiply_linked_error() -> std::io::Error {
+	std::io::Error::new(
+		std::io::ErrorKind::PermissionDenied,
+		"multiply-linked file is outside the confined scope",
+	)
+}
+
+fn read_source_file(path: &Path, reject_hard_links: bool) -> std::io::Result<String> {
+	let mut file = std::fs::File::open(path)?;
+	if reject_hard_links && is_multiply_linked(&file.metadata()?) {
+		return Err(multiply_linked_error());
+	}
+	let mut source = String::new();
+	std::io::Read::read_to_string(&mut file, &mut source)?;
+	Ok(source)
+}
+
+fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std::io::Result<()> {
+	if !reject_hard_links {
+		return std::fs::write(path, content);
+	}
+	let mut file = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(path)?;
+	if is_multiply_linked(&file.metadata()?) {
+		return Err(multiply_linked_error());
+	}
+	file.set_len(0)?;
+	std::io::Write::write_all(&mut file, content.as_bytes())
+}
+
 /// Options for `astGrep`: patterns, scan scope, and match limits.
 #[napi(object)]
 pub struct AstFindOptions<'env> {
 	/// ast-grep patterns to search for (OR across patterns).
-	pub patterns:     Option<Vec<String>>,
+	pub patterns:          Option<Vec<String>>,
 	/// Language override; otherwise inferred from file extension per candidate.
-	pub lang:         Option<String>,
+	pub lang:              Option<String>,
 	/// Single file or directory to scan (combined with `glob` when set).
-	pub path:         Option<String>,
+	pub path:              Option<String>,
 	/// Optional glob filter relative to the search root.
-	pub glob:         Option<String>,
+	pub glob:              Option<String>,
 	/// Rule selector for multi-rule ast-grep configurations.
-	pub selector:     Option<String>,
+	pub selector:          Option<String>,
 	/// Pattern strictness; defaults to smart matching when omitted.
-	pub strictness:   Option<AstMatchStrictness>,
+	pub strictness:        Option<AstMatchStrictness>,
 	/// Maximum matches to return after `offset` (default applies when omitted).
-	pub limit:        Option<u32>,
+	pub limit:             Option<u32>,
 	/// Number of leading matches to skip before applying `limit`.
-	pub offset:       Option<u32>,
+	pub offset:            Option<u32>,
 	/// When true, include meta-variable bindings per match.
-	pub include_meta: Option<bool>,
+	pub include_meta:      Option<bool>,
 	/// Reserved for contextual snippets; not used by the current native find
 	/// path.
-	pub context:      Option<u32>,
+	pub context:           Option<u32>,
 	/// Optional cancellation handle (library-specific).
-	pub signal:       Option<Unknown<'env>>,
+	pub signal:            Option<Unknown<'env>>,
 	/// Wall-clock timeout for the worker task in milliseconds.
-	pub timeout_ms:   Option<u32>,
+	pub timeout_ms:        Option<u32>,
 	/// When true, `path` was already checked and is not trimmed.
-	pub literal_path: Option<bool>,
+	pub literal_path:      Option<bool>,
+	/// Skip files whose opened inode has more than one hard link.
+	pub reject_hard_links: Option<bool>,
 }
 
 /// One ast-grep match with source range and optional meta-variables.
@@ -324,6 +372,8 @@ pub struct AstReplaceOptions<'env> {
 	pub timeout_ms:          Option<u32>,
 	/// When true, `path` was already checked and is not trimmed.
 	pub literal_path:        Option<bool>,
+	/// Skip files whose opened inode has more than one hard link.
+	pub reject_hard_links:   Option<bool>,
 }
 
 /// One textual replacement applied to a file (before/after slice and
@@ -778,7 +828,9 @@ pub fn ast_grep(options: AstFindOptions<'_>) -> task::Promise<AstFindResult> {
 		signal,
 		timeout_ms,
 		literal_path,
+		reject_hard_links,
 	} = options;
+	let reject_hard_links = reject_hard_links.unwrap_or(false);
 	let path = export_search_path(path, literal_path);
 
 	let ct = task::CancelToken::new(timeout_ms, signal);
@@ -824,7 +876,7 @@ pub fn ast_grep(options: AstFindOptions<'_>) -> task::Promise<AstFindResult> {
 				continue;
 			};
 			let lang_key = language.canonical_name();
-			let source = match std::fs::read_to_string(&candidate.absolute_path) {
+			let source = match read_source_file(&candidate.absolute_path, reject_hard_links) {
 				Ok(source) => source,
 				Err(err) => {
 					for compiled in &compiled_patterns {
@@ -1052,7 +1104,9 @@ pub fn ast_edit(options: AstReplaceOptions<'_>) -> task::Promise<AstReplaceResul
 		signal,
 		timeout_ms,
 		literal_path,
+		reject_hard_links,
 	} = options;
+	let reject_hard_links = reject_hard_links.unwrap_or(false);
 	let path = export_search_path(path, literal_path);
 
 	let ct = task::CancelToken::new(timeout_ms, signal);
@@ -1113,7 +1167,7 @@ pub fn ast_edit(options: AstReplaceOptions<'_>) -> task::Promise<AstReplaceResul
 
 		for candidate in &candidates {
 			ct.heartbeat()?;
-			let source = match std::fs::read_to_string(&candidate.absolute_path) {
+			let source = match read_source_file(&candidate.absolute_path, reject_hard_links) {
 				Ok(source) => source,
 				Err(err) => {
 					if fail_on_parse_error {
@@ -1199,9 +1253,14 @@ pub fn ast_edit(options: AstReplaceOptions<'_>) -> task::Promise<AstReplaceResul
 					.collect();
 				let output = apply_edits(&source, &edits)?;
 				if output != source {
-					std::fs::write(&candidate.absolute_path, output).map_err(|err| {
-						Error::from_reason(format!("Failed to write {}: {err}", candidate.display_path))
-					})?;
+					write_source_file(&candidate.absolute_path, &output, reject_hard_links).map_err(
+						|err| {
+							Error::from_reason(format!(
+								"Failed to write {}: {err}",
+								candidate.display_path
+							))
+						},
+					)?;
 				}
 			}
 
@@ -1234,6 +1293,7 @@ mod tests {
 	use std::{
 		fs,
 		path::PathBuf,
+		sync::atomic::{AtomicU64, Ordering},
 		time::{SystemTime, UNIX_EPOCH},
 	};
 
@@ -1249,17 +1309,53 @@ mod tests {
 		}
 	}
 
+	/// Parallel tests may read the same clock value, so the name also carries
+	/// the process id and a per-process sequence number.
+	fn temp_tree_root(nanos: u128) -> PathBuf {
+		static COUNTER: AtomicU64 = AtomicU64::new(0);
+		let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+		let pid = std::process::id();
+		std::env::temp_dir().join(format!("pi-ast-glob-test-{pid}-{nanos}-{seq}"))
+	}
+
 	fn make_temp_tree() -> TempTree {
-		let unique = SystemTime::now()
+		let nanos = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.expect("system time should be after UNIX_EPOCH")
 			.as_nanos();
-		let root = std::env::temp_dir().join(format!("pi-ast-glob-test-{unique}"));
+		let root = temp_tree_root(nanos);
 		fs::create_dir_all(root.join("nested")).expect("temp nested dir should be created");
 		fs::write(root.join("a.ts"), "const a = 1;\n").expect("temp file a.ts should be written");
 		fs::write(root.join("nested").join("b.ts"), "const b = 2;\n")
 			.expect("temp file nested/b.ts should be written");
 		TempTree { root }
+	}
+
+	#[test]
+	fn temp_tree_roots_differ_for_one_clock_value() {
+		assert_ne!(temp_tree_root(7), temp_tree_root(7));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn rejects_hard_linked_sources_when_confined() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		let alias = tree.root.join("alias.ts");
+		fs::hard_link(&source, &alias).expect("hard link should be created");
+
+		assert!(read_source_file(&source, true).is_err(), "confined read must reject hard links");
+		assert_eq!(read_source_file(&source, false).unwrap(), "const a = 1;\n");
+		assert!(
+			write_source_file(&source, "const c = 3;\n", true).is_err(),
+			"confined write must reject hard links"
+		);
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const a = 1;\n");
+
+		fs::remove_file(&alias).expect("hard link should be removed");
+		assert_eq!(read_source_file(&source, true).unwrap(), "const a = 1;\n");
+		write_source_file(&source, "const d = 4;\n", true).expect("single-link write should succeed");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const d = 4;\n");
 	}
 
 	#[test]
