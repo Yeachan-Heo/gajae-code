@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -413,6 +414,115 @@ describe("SDK secure-local authorization controls", () => {
 			await settings.close();
 		}
 	});
+
+	for (const scenario of [
+		{
+			name: "stores API keys against the latest models.yml origin and updates the loaded registry",
+			port: 9000,
+			atLock: false,
+			busy: false,
+		},
+		{
+			name: "refuses API key storage as busy when models.yml changes at credential write lock entry",
+			port: 9000,
+			atLock: true,
+			busy: true,
+		},
+		{
+			name: "retries API key storage once when unrelated models.yml configuration changes at credential write lock entry",
+			port: 8000,
+			atLock: true,
+			busy: false,
+		},
+	]) {
+		it(scenario.name, async () => {
+			const key = "sdk-vllm-fake-replacement-key";
+			const previous = {
+				type: "api_key" as const,
+				key: "sdk-vllm-fake-previous-key",
+				origin: "http://127.0.0.1:8000",
+			};
+			const modelsPath = path.join(dir, "models.yml");
+			const replacementPath = path.join(dir, "replacement-models.yml");
+			const models = (port: number, unrelated = false) => `providers:
+  vllm:
+    api: openai-completions
+    baseUrl: http://127.0.0.1:${port}/v1
+    credential: store
+    models:
+      - id: sdk-vllm-model
+${unrelated ? "  sdk-unrelated:\n    api: openai-completions\n    baseUrl: https://unrelated.example/v1\n    models: []\n" : ""}`;
+			const fetched: string[] = [];
+			using _fetch = hookFetch(input => {
+				fetched.push(String(input));
+				throw new Error("network is disabled in this test");
+			});
+			await auth.set("vllm", previous);
+			await Bun.write(modelsPath, models(8000));
+			await Bun.write(replacementPath, models(scenario.port, scenario.port === 8000));
+			const settings = Settings.isolated();
+			const registry = new ModelRegistry(auth, modelsPath, settings, {
+				agentDir: dir,
+				automaticRefresh: false,
+			});
+			const customSession = new AgentSession({
+				agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: SessionManager.inMemory(dir),
+				settings,
+				modelRegistry: registry,
+			});
+			const customControls = new AuthorizationControls(customSession);
+			const refresh = spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
+			const lock = auth.underCredentialWriteLock.bind(auth);
+			let lockEntries = 0;
+			const locked = spyOn(auth, "underCredentialWriteLock").mockImplementation(<T>(run: () => T): T => {
+				lockEntries += 1;
+				if (scenario.atLock && lockEntries === 1) syncFs.renameSync(replacementPath, modelsPath);
+				return lock(run);
+			});
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(registry.getCredentialBaseUrl("vllm")).toBe("http://127.0.0.1:8000/v1");
+				expect(registry.find("vllm", "sdk-vllm-model")?.baseUrl).toBe("http://127.0.0.1:8000/v1");
+				if (!scenario.atLock) await fs.rename(replacementPath, modelsPath);
+				registry.openSelectorCircuit("sdk-other/model", 1000, 1000, Date.now() + 60_000);
+				const store = customControls.execute("auth.apiKey.store", { provider: "vllm", key });
+				if (scenario.busy) {
+					await expect(store).rejects.toMatchObject({ code: "busy" });
+					expect(auth.get("vllm")).toEqual(previous);
+					expect(lockEntries).toBe(1);
+					expect(refresh).not.toHaveBeenCalled();
+				} else {
+					expect(await store).toEqual({ provider: "vllm", saved: true, catalogRefreshed: true });
+					expect(auth.get("vllm")).toEqual({
+						type: "api_key",
+						key,
+						origin: `http://127.0.0.1:${scenario.port}`,
+					});
+					expect(registry.getCredentialBaseUrl("vllm")).toBe(`http://127.0.0.1:${scenario.port}/v1`);
+					expect(registry.find("vllm", "sdk-vllm-model")?.baseUrl).toBe(`http://127.0.0.1:${scenario.port}/v1`);
+					expect(lockEntries).toBe(scenario.atLock ? 2 : 1);
+				}
+				expect(registry.isSelectorCircuitOpen("sdk-other/model")).toBe(true);
+				const persisted = await AuthStorage.create(path.join(dir, "auth.db"));
+				try {
+					expect(persisted.get("vllm")).toEqual(
+						scenario.busy ? previous : { type: "api_key", key, origin: `http://127.0.0.1:${scenario.port}` },
+					);
+				} finally {
+					persisted.close();
+				}
+				expect(fetched).toEqual([]);
+			} finally {
+				await customControls.close();
+				await customSession.dispose();
+				locked.mockRestore();
+				refresh.mockRestore();
+				await registry.dispose();
+				await settings.close();
+			}
+		});
+	}
 
 	it("does not claim saved credentials when storage rejects, but preserves a saved key when refresh fails", async () => {
 		const set = spyOn(auth, "set").mockRejectedValue(new Error("credential-bearing storage exception"));
@@ -1251,6 +1361,7 @@ describe("SDK secure-local authorization controls", () => {
 		const row = findOperation("control", "auth.apiKey.store");
 		{
 			using _fetch = hookFetch(() => new Response("unauthorized sk-deepseek-rejected", { status: 401 }));
+			session.modelRegistry.openSelectorCircuit("sdk-other/model", 1000, 1000, Date.now() + 60_000);
 			const response = await dispatchControl(surface, row, {
 				id: "rejected-key",
 				operation: "auth.apiKey.store",
@@ -1261,6 +1372,7 @@ describe("SDK secure-local authorization controls", () => {
 				ok: false,
 				error: { code: "invalid_key", message: "The provider rejected the API key" },
 			});
+			expect(session.modelRegistry.isSelectorCircuitOpen("sdk-other/model")).toBe(true);
 		}
 		{
 			using _fetch = hookFetch(() => {

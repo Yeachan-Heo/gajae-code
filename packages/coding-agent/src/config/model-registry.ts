@@ -3577,7 +3577,7 @@ export class ModelRegistry {
 	/**
 	 * Reload models from disk (embedded + accepted registry + custom from models.yml).
 	 */
-	async refreshStatic(): Promise<void> {
+	async refreshStatic(options?: { force?: boolean; preserveSelectorState?: boolean }): Promise<void> {
 		for (
 			let wait = this.#foreignSavedModelRestore(undefined);
 			wait;
@@ -3591,9 +3591,12 @@ export class ModelRegistry {
 			this.#catalogRefreshGeneration++;
 			this.#suspendRebuild();
 			try {
+				if (options?.force) this.#staticModelsLoaded = false;
 				this.#reloadStaticModels();
-				this.#suppressedSelectors.clear();
-				this.#selectorCircuits.clear();
+				if (!options?.preserveSelectorState) {
+					this.#suppressedSelectors.clear();
+					this.#selectorCircuits.clear();
+				}
 				this.#modelBindingsApplier.apply();
 			} finally {
 				this.#resumeRebuild();

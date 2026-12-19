@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import {
 	bindCredentialToOrigin,
 	getOAuthProvider,
@@ -882,6 +883,13 @@ export class AuthorizationControls {
 		}
 	}
 
+	#modelsRevision(): string | undefined {
+		const path = this.#session.modelRegistry.getModelsConfigPath();
+		if (!path) return undefined;
+		const stat = fs.statSync(path, { bigint: true, throwIfNoEntry: false });
+		return stat && `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.mtimeNs}`;
+	}
+
 	async #storeKey(provider: string, key: string): Promise<AuthorizationKeyStored> {
 		if (
 			this.#active ||
@@ -892,7 +900,14 @@ export class AuthorizationControls {
 		)
 			throw new Error("API key storage is unavailable");
 		return this.#exclusive(async (): Promise<AuthorizationKeyStored> => {
-			const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
+			const registry = this.#session.modelRegistry;
+			// Origin checks must not reset routing backoff. Only refresh the saved provider after commit.
+			const reloadOrigins = () => registry.refreshStatic({ force: true, preserveSelectorState: true });
+			let revision = this.#modelsRevision();
+			await reloadOrigins();
+			this.#assertCurrent();
+			const baseUrl = registry.getCredentialBaseUrl(provider);
+			if (registry.getError()) throw new Error("Invalid models configuration");
 			if (!baseUrl) throw new CredentialOriginRequiredError();
 			const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
 			if (getProviderAuthDescriptor(provider).methods.apiKey?.validates) {
@@ -910,7 +925,21 @@ export class AuthorizationControls {
 			}
 			// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
 			// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
-			await this.#session.modelRegistry.authStorage.set(provider, credential);
+			for (let attempt = 0; ; attempt++) {
+				try {
+					// Endpoint renames hold this same write lock. Never take the models.yml lock here.
+					await registry.authStorage.set(provider, credential, () => {
+						if (revision !== this.#modelsRevision()) throw new AuthorizationBusyError();
+					});
+					break;
+				} catch (error) {
+					if (!(error instanceof AuthorizationBusyError) || attempt !== 0) throw error;
+					revision = this.#modelsRevision();
+					await reloadOrigins();
+					this.#assertCurrent();
+					if (registry.getError() || registry.getCredentialBaseUrl(provider) !== baseUrl) throw error;
+				}
+			}
 			this.#assertCurrent();
 			const stored = this.#session.modelRegistry.authStorage.get(resolveOAuthStorageProvider(provider));
 			if (stored?.type !== "api_key" || stored.key !== key || stored.origin !== credential.origin)

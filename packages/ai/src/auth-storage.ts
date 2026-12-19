@@ -4305,13 +4305,18 @@ export class AuthStorage {
 	/**
 	 * Set credential for a provider.
 	 */
-	async set(provider: string, credential: AuthCredentialEntry): Promise<void> {
+	async set(provider: string, credential: AuthCredentialEntry, beforeLocalWrite?: () => undefined): Promise<void> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const normalized = Array.isArray(credential) ? credential : [credential];
 		const deduped = this.#dedupeOAuthCredentials(storageProvider, normalized);
 		const stored = this.#store.replaceAuthCredentialsRemote
 			? await this.#store.replaceAuthCredentialsRemote(storageProvider, deduped)
-			: this.#store.replaceAuthCredentialsForProvider(storageProvider, deduped);
+			: beforeLocalWrite
+				? this.underCredentialWriteLock(() => {
+						beforeLocalWrite();
+						return this.#store.replaceAuthCredentialsForProvider(storageProvider, deduped);
+					})
+				: this.#store.replaceAuthCredentialsForProvider(storageProvider, deduped);
 		this.#setStoredCredentials(
 			storageProvider,
 			stored.map(record => ({ id: record.id, credential: record.credential, revision: record.revision })),
