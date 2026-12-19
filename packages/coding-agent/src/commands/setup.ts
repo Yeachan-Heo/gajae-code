@@ -4,6 +4,7 @@
 import { Args, Command, Flags } from "@gajae-code/utils/cli";
 import { runSetupCommand, type SetupCommandArgs, type SetupComponent } from "../cli/setup-cli";
 import { initTheme } from "../modes/theme/theme";
+import { PROVIDER_PRESETS } from "../setup/provider-onboarding";
 
 const COMPONENTS: SetupComponent[] = [
 	"claude",
@@ -68,7 +69,11 @@ export default class Setup extends Command {
 			description:
 				"Hermes MCP connect timeout in whole seconds 1-3600 (default 60); host client budget, not a GJC turn deadline",
 		}),
-		preset: Flags.string({ description: "Provider preset id (run setup provider --help to list available presets)" }),
+		preset: Flags.string({
+			description: `Provider preset id: ${PROVIDER_PRESETS.map(preset => preset.id)
+				.sort()
+				.join(", ")}`,
+		}),
 		compat: Flags.string({ description: "Provider compatibility: openai or anthropic" }),
 		provider: Flags.string({ description: "Provider id to add to models.yml" }),
 		"base-url": Flags.string({
