@@ -132,6 +132,7 @@ describe("checkRecursiveDeletion", () => {
 		["eval of generated setup", 'eval "$(ssh-agent -s)"'],
 		["a here-document that only mentions rm", "cat <<'EOF'\nrm -rf ~\nEOF"],
 		["a HOME the command sets for itself first", 'export HOME=/tmp/scratch; rm -rf "$HOME"'],
+		["a shell test builtin with an unclosed bracket", "while [ ! -f /tmp/gate ]; do sleep 0.05; done; echo ready"],
 	])("allows %s", (_label, command) => {
 		expect(checkRecursiveDeletion(command, options).block).toBe(false);
 	});

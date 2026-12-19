@@ -228,8 +228,8 @@ function displayUrl(raw: string | undefined): string | undefined {
 const TOKEN = /^[A-Za-z0-9_-]{1,128}$/;
 const AZURE_RESOURCE = /^[a-z0-9][a-z0-9-]{0,62}$/i;
 const AZURE_URL = /^https:\/\/([a-z0-9][a-z0-9-]{0,62})\.openai\.azure\.com\/openai\/v1\/?$/i;
-const CLOUDFLARE_URL =
-	/^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})\/anthropic\/?$/;
+const CLOUDFLARE_HOST = "gateway.ai.cloudflare.com";
+const CLOUDFLARE_PATH = /^\/v1\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})\/anthropic\/?$/;
 
 function azureUrl(resource: string | undefined): string | undefined {
 	return resource && AZURE_RESOURCE.test(resource) ? `https://${resource}.openai.azure.com/openai/v1` : undefined;
@@ -311,7 +311,13 @@ const ENDPOINTS: Readonly<Record<string, EndpointSpec>> = {
 			return `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/anthropic`;
 		},
 		decompose: baseUrl => {
-			const match = CLOUDFLARE_URL.exec(baseUrl);
+			// Match the original path text: URL parsing removes dot segments, which would turn
+			// an unaccepted gateway URL into field values. Fold case only in the hostname.
+			const raw = /^https:\/\/([^/?#]+)(\/[^?#]*)$/i.exec(baseUrl);
+			if (!raw) return undefined;
+			const authority = /^([A-Za-z0-9.-]+)(?::443)?$/i.exec(raw[1]!);
+			if (!authority || authority[1]!.toLowerCase() !== CLOUDFLARE_HOST) return undefined;
+			const match = CLOUDFLARE_PATH.exec(raw[2]!);
 			return match ? { accountId: match[1]!, gatewayId: match[2]! } : undefined;
 		},
 	},
