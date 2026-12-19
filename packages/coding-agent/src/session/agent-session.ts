@@ -32217,17 +32217,25 @@ export class AgentSession {
 		candidate: Model,
 	): Pick<
 		SummaryOptions,
-		"systemPrompt" | "tools" | "intentTracing" | "requestConvertToLlm" | "turnReasoning" | "onPayload"
+		| "systemPrompt"
+		| "tools"
+		| "intentTracing"
+		| "requestConvertToLlm"
+		| "turnReasoning"
+		| "onPayload"
+		| "anthropicNativeCompactionPrefixComplete"
 	> {
 		const live = this.agent.state.model;
 		// Credential fallbacks may receive the summary transcript, not private reasoning or live turn context.
 		if (!live || !modelsAreEqual(candidate, live)) return {};
+		let nativePrefixComplete = false;
 		return {
 			turnReasoning: { level: this.agent.state.thinkingLevel },
 			systemPrompt: this.agent.state.systemPrompt,
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
 			onPayload: this.#onPayload,
+			anthropicNativeCompactionPrefixComplete: () => nativePrefixComplete,
 			requestConvertToLlm: async (messages, signal) => {
 				// Ordinary turns hand the transform the complete live conversation, including the
 				// retained suffix. Run it on that full view (never on persisted scoped input), then
@@ -32236,6 +32244,7 @@ export class AgentSession {
 				const liveSnapshot = structuredClone(this.agent.state.messages);
 				const { history, turnHistory, scopedTypes } = this.#nativeCompactionHistory(messages);
 				const summarizedPrefixLength = turnHistory.length;
+				nativePrefixComplete = !liveSnapshot.some(message => this.#requestScopedType(message) !== undefined);
 				const transformed = await this.#transformContext(structuredClone(liveSnapshot), signal);
 				if (
 					transformed.length !== liveSnapshot.length ||

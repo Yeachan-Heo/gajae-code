@@ -543,12 +543,31 @@ export function isAnthropicCompactionBlock(value: unknown): value is AnthropicCo
 	);
 }
 
+/**
+ * Non-secret endpoint identity for replay binding: scheme, host and normalized
+ * path only, with userinfo, query and fragment discarded. Returns undefined for
+ * an unparseable URL so a signed block is never bound to a secret or invalid locator.
+ */
+export function getAnthropicEndpointIdentity(endpoint: string | undefined): string | undefined {
+	const trimmed = endpoint?.trim();
+	if (!trimmed) return undefined;
+	try {
+		const url = new URL(trimmed);
+		let pathname = url.pathname.replace(/\/+$/, "");
+		if (pathname.endsWith("/v1")) pathname = pathname.slice(0, -3);
+		return `${url.origin}${pathname}`;
+	} catch {
+		return undefined;
+	}
+}
+
 export function createAnthropicCompactionPayload(
 	provider: string,
 	block: AnthropicCompactionBlock,
 	endpoint?: string,
 ): AnthropicCompactionPayload {
-	return { type: "anthropicCompaction", provider, ...(endpoint ? { endpoint } : {}), block };
+	const identity = endpoint === undefined ? undefined : getAnthropicEndpointIdentity(endpoint);
+	return { type: "anthropicCompaction", provider, ...(identity ? { endpoint: identity } : {}), block };
 }
 
 export function getAnthropicCompactionPayload(

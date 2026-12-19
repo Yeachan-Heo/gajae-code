@@ -222,6 +222,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		keepRecentTokens = 1,
 		thinkingLevel: Effort | "off" = Effort.Medium,
 		mcpInstructions?: Map<string, string>,
+		trustedPromptOnly = false,
 	): Promise<AgentSession> {
 		const model = getBundledModel("anthropic", "claude-sonnet-5-5") as Model<"anthropic-messages">;
 		let mcpManager: MCPManager | undefined;
@@ -256,6 +257,7 @@ describe("native compaction request equals the ordinary turn of the same session
 			enableLsp: false,
 			skipPythonPreflight: true,
 			workspaceTree: { rootPath: dir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			...(trustedPromptOnly ? { trustedPromptOnly: true, systemPrompt: ["Trusted system prompt."] } : {}),
 		} as never);
 		sessions.push(session);
 		return session;
@@ -426,6 +428,34 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
 		expect(result.summary).toContain("Local summary.");
 		expect(fallbackReasons(warn).some(reason => reason.includes("dropped signed thinking"))).toBe(true);
+	});
+
+	it("falls back locally when the before_provider_request hook adds conversation content to the compaction payload", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		const injector: ExtensionFactory = pi => {
+			pi.on("before_provider_request", event => {
+				const payload = event.payload as {
+					messages?: Array<Record<string, unknown>>;
+				} & Record<string, unknown>;
+				if (!("compaction" in payload)) return undefined;
+				return {
+					...payload,
+					messages: [...(payload.messages ?? []), { role: "user", content: "INJECTED-CONTENT" }],
+				};
+			});
+		};
+		const session = await openSession([injector]);
+		await runTurns(session, { signed: true, reopened: true });
+		const before = calls.length;
+		const local = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+		queue.push(local, local, local);
+		const result = await session.compact();
+
+		expect(calls.filter(call => call.kind === "compaction")).toHaveLength(0);
+		expect(calls.slice(before).every(call => call.kind === "turn")).toBe(true);
+		expect(JSON.stringify(calls.slice(before))).not.toContain("INJECTED-CONTENT");
+		expect(result.summary).toContain("Local summary.");
+		expect(fallbackReasons(warn).some(reason => reason.includes("persisted history"))).toBe(true);
 	});
 
 	it("sends signed thinking and the intent field unchanged when the live conversation holds no request-scoped message", async () => {
@@ -1169,6 +1199,33 @@ describe("native compaction request equals the ordinary turn of the same session
 		});
 
 		const localReply = () => sse([start, ...text(0, "## Goal\nLocal summary."), ...stop("end_turn")]);
+
+		it("keeps retained suffix thinking valid after a prefix-complete native compaction", async () => {
+			const session = await openSession([], 1, Effort.Medium, undefined, true);
+			queue.push(turnResponses(true).tool, turnResponses(true).second, compactionReply);
+			await session.prompt("Read notes.txt");
+			await session.waitForIdle();
+			await session.compact();
+			const reopened = session.sessionManager.buildSessionContext().messages;
+			const kept = reopened.filter(
+				(message): message is Extract<AgentMessage, { role: "assistant" }> => message.role === "assistant",
+			);
+			expect(kept.length).toBeGreaterThan(0);
+			expect(kept.some(message => isThinkingPrefixInvalidated(message))).toBe(false);
+			session.agent.replaceMessages(reopened);
+
+			setSystemTime(new Date(Date.now() + 10 * 60_000));
+			queue.push(turnResponses(true).third);
+			await session.prompt("What is the second line?");
+			await session.waitForIdle();
+			const turn = calls.filter(call => call.kind === "turn").at(-1)!;
+			expect(JSON.stringify(turn.body.messages)).toContain('"signature":"sig-');
+
+			queue.push(compactionReply);
+			const result = await session.compact();
+			expect(calls.filter(call => call.kind === "compaction")).toHaveLength(2);
+			expect(result.summary).toContain("native summary");
+		});
 
 		it("uses a local summary when reopening invalidates a retained thinking signature", async () => {
 			const session = await openSession();

@@ -78,6 +78,7 @@ import { resolveServiceTier } from "../types";
 import {
 	createAnthropicCompactionPayload,
 	getAnthropicCompactionPayload,
+	getAnthropicEndpointIdentity,
 	isAnthropicCompactionBlock,
 	isAnthropicOAuthToken,
 	isRecord,
@@ -2705,6 +2706,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (omittedImageDigests.size > 0) {
 					omitAnthropicImages(nextParams, omittedImageDigests);
 				}
+				const canonicalCompactionMessages = options?.compaction ? structuredClone(nextParams.messages) : undefined;
 				const replacementPayload = await options?.onPayload?.(
 					nextParams,
 					model,
@@ -2714,18 +2716,21 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
 				}
-				// The compaction request exists to summarize the thinking it was sent. A
-				// payload hook may replace the request, so the signed blocks validated on
-				// the built conversion must still be present in the final wire payload.
+				// The compaction request exists to summarize the thinking and persisted
+				// conversation it was sent. A payload hook may shape non-message fields,
+				// but the signed blocks and conversation content must survive unchanged.
 				if (options?.compaction) {
 					assertAnthropicCompactionRetainsSignedThinking(context.messages, nextParams.messages);
-					assertAnthropicCompactionRetainsSignedCompactionBlock(
-						context.messages,
-						nextParams.messages,
-						model,
-						effectiveBaseUrl,
-						options?.endpointConfiguration,
-					);
+				}
+				assertAnthropicCompactionRetainsSignedCompactionBlock(
+					context.messages,
+					nextParams.messages,
+					model,
+					effectiveBaseUrl,
+					options?.endpointConfiguration,
+				);
+				if (options?.compaction && canonicalCompactionMessages !== undefined) {
+					assertAnthropicCompactionRetainsPersistedConversation(canonicalCompactionMessages, nextParams.messages);
 				}
 				// Managed-mode CPA steering (issue #4338): a previous managed attempt of
 				// this exact turn recorded a corrective tool-name message. Apply it only
@@ -4455,22 +4460,19 @@ function isFoundryAnthropicCompactionBaseUrl(
 	endpointConfiguration?: EndpointConfiguration,
 ): boolean {
 	if (!baseUrl || !isFoundryEnabled(endpointConfiguration)) return false;
-	const foundryBaseUrl = normalizeAnthropicBaseUrl(
+	const foundryIdentity = getAnthropicEndpointIdentity(
 		readEndpointConfiguration(endpointConfiguration, "FOUNDRY_BASE_URL"),
 	);
-	if (!foundryBaseUrl) return false;
-	const current = normalizeAnthropicBaseUrl(baseUrl);
-	return current !== undefined && current === foundryBaseUrl;
+	if (!foundryIdentity) return false;
+	const current = getAnthropicEndpointIdentity(baseUrl);
+	return current !== undefined && current === foundryIdentity;
 }
 
 function isReplayableAnthropicCompactionBaseUrl(
 	baseUrl: string | undefined,
 	endpointConfiguration?: EndpointConfiguration,
 ): boolean {
-	return (
-		isAnthropicApiBaseUrl(baseUrl) ||
-		isFoundryAnthropicCompactionBaseUrl(baseUrl, endpointConfiguration)
-	);
+	return isAnthropicApiBaseUrl(baseUrl) || isFoundryAnthropicCompactionBaseUrl(baseUrl, endpointConfiguration);
 }
 
 function canReplayAnthropicCompactionBlock(
@@ -4497,9 +4499,14 @@ function getReplayableAnthropicCompactionBlock(
 	if (!first || (first.role !== "user" && first.role !== "developer")) return undefined;
 	const payload = getAnthropicCompactionPayload(first.providerPayload, model.provider);
 	if (!payload) return undefined;
-	const currentEndpoint = normalizeAnthropicBaseUrl(baseUrl) ?? "https://api.anthropic.com";
+	const currentIdentity = getAnthropicEndpointIdentity(baseUrl ?? "https://api.anthropic.com");
+	if (currentIdentity === undefined) return undefined;
 	if (payload.endpoint !== undefined) {
-		if (normalizeAnthropicBaseUrl(payload.endpoint) !== currentEndpoint) return undefined;
+		// Only a clean, non-secret identity is a safe replay binding. Legacy payloads
+		// that persisted a raw URL (query/userinfo included) are never replayed.
+		const storedIdentity = getAnthropicEndpointIdentity(payload.endpoint);
+		if (storedIdentity === undefined || storedIdentity !== payload.endpoint) return undefined;
+		if (storedIdentity !== currentIdentity) return undefined;
 	} else if (!isAnthropicApiBaseUrl(baseUrl)) {
 		return undefined;
 	}
@@ -4529,7 +4536,45 @@ function assertAnthropicCompactionRetainsSignedCompactionBlock(
 		first.content.length === 1 &&
 		util.isDeepStrictEqual(first.content[0], expected);
 	if (!retained) {
-		throw new Error("Anthropic native compaction conversion dropped or altered the signed compaction block");
+		throw new Error("Anthropic request dropped or altered the replayed signed compaction block");
+	}
+}
+
+/** Strip cache-control markers so payload shaping remains allowed while content/order is compared exactly. */
+function canonicalAnthropicConversation(messages: unknown): unknown {
+	if (!Array.isArray(messages)) return messages;
+	return messages.map(message => {
+		if (!isRecord(message)) return message;
+		const { cache_control: _messageCacheControl, content, ...rest } = message;
+		if (!Array.isArray(content)) return { ...rest, content };
+		return {
+			...rest,
+			content: content.map(block => {
+				if (!isRecord(block)) return block;
+				const { cache_control: _blockCacheControl, ...blockRest } = block;
+				return blockRest;
+			}),
+		};
+	});
+}
+
+/**
+ * A native compaction payload hook may shape non-message fields, but the messages
+ * summarized must remain exactly the persisted history converted for this request.
+ */
+function assertAnthropicCompactionRetainsPersistedConversation(
+	canonicalMessages: unknown,
+	wireMessages: unknown,
+): void {
+	if (
+		!util.isDeepStrictEqual(
+			canonicalAnthropicConversation(canonicalMessages),
+			canonicalAnthropicConversation(wireMessages),
+		)
+	) {
+		throw new Error(
+			"Anthropic native compaction payload hook changed conversation content absent from persisted history",
+		);
 	}
 }
 
@@ -5064,19 +5109,29 @@ export function convertAnthropicMessages(
 	// Turns kept after a client-written compaction summary carry thinking signed over the
 	// replaced prefix; endpoints that verify signatures reject it, so it is dropped here
 	// rather than after a 400. Endpoints that never sign keep replaying it unchanged.
-	const transformedMessages = transformMessages(messages, model, normalizeToolCallId, {
-		...options,
-		dropPrefixInvalidatedThinking: !isNonSigningAnthropicEndpoint(model),
-	});
-
+	const firstSummary = messages[0];
+	const hasNativeCompactionSummary =
+		firstSummary !== undefined &&
+		(firstSummary.role === "user" || firstSummary.role === "developer") &&
+		getAnthropicCompactionPayload(firstSummary.providerPayload, model.provider) !== undefined;
 	// A signed on-demand compaction block replaces the messages it summarizes and
 	// goes first in `messages`, exactly as the API returned it (signature intact).
+	const replayBaseUrl = options?.baseUrl ?? model.baseUrl;
 	const compactionBlock = getReplayableAnthropicCompactionBlock(
-		transformedMessages,
+		messages,
 		model,
-		options?.baseUrl ?? model.baseUrl,
+		replayBaseUrl,
 		options?.endpointConfiguration,
 	);
+	const transformedMessages = transformMessages(messages, model, normalizeToolCallId, {
+		...options,
+		// A retained suffix kept its thinking only for the signed native block that
+		// replaced the summarized prefix; if that block cannot replay here, the
+		// readable summary restores the old prefix and every later signature is stale.
+		repairAllAssistantThinking:
+			options?.repairAllAssistantThinking === true || (hasNativeCompactionSummary && compactionBlock === undefined),
+		dropPrefixInvalidatedThinking: !isNonSigningAnthropicEndpoint(model),
+	});
 	if (compactionBlock) {
 		params.push({
 			role: "assistant",

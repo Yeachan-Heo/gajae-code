@@ -8,6 +8,7 @@ import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
 import {
 	getAnthropicNativeCompactionProviderPayload,
+	getPreservedAnthropicNativeCompactionData,
 	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
 } from "@gajae-code/agent-core/compaction";
 import type {
@@ -3761,10 +3762,11 @@ function projectSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
-	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
+	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false, preserveKeptThinking = false) => {
 		if (isUnprojectableRestartSeed(entry, resolveProjectableSeeds)) return;
 		if (entry.type === "message") {
-			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
+			const message =
+				keptAfterCompaction && !preserveKeptThinking ? markKeptTurnThinking(entry.message) : entry.message;
 			associateSessionMessageEntryId(message, entry.id);
 			messages.push(message);
 		} else if (entry.type === "custom_message") {
@@ -3830,6 +3832,12 @@ function projectSessionContext(
 			),
 		);
 
+		// A prefix-complete signed native block replaces the summarized prefix exactly,
+		// so the unchanged retained suffix keeps valid thinking; other summaries keep the mark.
+		const preserveKeptThinking =
+			providerPayload?.type === "anthropicCompaction" &&
+			getPreservedAnthropicNativeCompactionData(compaction.preserveData)?.prefixComplete === true;
+
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 		const audit = compactedAudit(path, compactionIdx);
@@ -3845,7 +3853,7 @@ function projectSessionContext(
 				}
 				if (foundFirstKept) {
 					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
-					appendMessage(entry, true);
+					appendMessage(entry, true, preserveKeptThinking);
 				}
 			}
 		}

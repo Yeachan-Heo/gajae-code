@@ -31,6 +31,8 @@ export interface AnthropicNativeCompactionPreserveData {
 	provider: string;
 	endpoint?: string;
 	block: AnthropicCompactionBlock;
+	/** True when no request-scoped prefix context was omitted, so retained suffix thinking stays valid. */
+	prefixComplete?: boolean;
 }
 
 /** Read the signed compaction block persisted on a compaction entry, if any. */
@@ -40,14 +42,19 @@ export function getPreservedAnthropicNativeCompactionData(
 	const candidate = preserveData?.[ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY];
 	if (!isRecord(candidate)) return undefined;
 	if (typeof candidate.provider !== "string" || candidate.provider.length === 0) return undefined;
-	if (candidate.endpoint !== undefined && (typeof candidate.endpoint !== "string" || candidate.endpoint.length === 0)) {
+	if (
+		candidate.endpoint !== undefined &&
+		(typeof candidate.endpoint !== "string" || candidate.endpoint.length === 0)
+	) {
 		return undefined;
 	}
+	if (candidate.prefixComplete !== undefined && typeof candidate.prefixComplete !== "boolean") return undefined;
 	if (!isAnthropicCompactionBlock(candidate.block)) return undefined;
 	return {
 		provider: candidate.provider,
 		...(candidate.endpoint !== undefined ? { endpoint: candidate.endpoint } : {}),
 		block: candidate.block,
+		...(candidate.prefixComplete === true ? { prefixComplete: true } : {}),
 	};
 }
 

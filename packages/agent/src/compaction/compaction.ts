@@ -1004,6 +1004,8 @@ export interface SummaryOptions {
 	 * ordinary turn's before dispatch.
 	 */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Reports whether the native compaction history omitted request-scoped prefix context. */
+	anthropicNativeCompactionPrefixComplete?: () => boolean;
 }
 
 /**
@@ -2159,6 +2161,7 @@ export async function compact(
 		requestConvertToLlm: options?.requestConvertToLlm,
 		turnReasoning: options?.turnReasoning,
 		onPayload: options?.onPayload,
+		anthropicNativeCompactionPrefixComplete: options?.anthropicNativeCompactionPrefixComplete,
 	};
 
 	let preserveData = withAnthropicNativeCompactionPreserveData(
@@ -2248,6 +2251,7 @@ export async function compact(
 					? { endpoint: nativeSummary.providerPayload.endpoint }
 					: {}),
 				block: nativeSummary.providerPayload.block,
+				...(nativeSummary.prefixComplete === true ? { prefixComplete: true } : {}),
 			});
 		}
 	} else if (isSplitTurn && turnPrefixMessages.length > 0 && messagesToSummarize.length === 0 && previousSummary) {
@@ -2356,7 +2360,7 @@ async function tryAnthropicNativeSummary(
 	customInstructions: string | undefined,
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
-): Promise<{ summary: string; providerPayload?: AnthropicCompactionPayload } | undefined> {
+): Promise<{ summary: string; providerPayload?: AnthropicCompactionPayload; prefixComplete?: boolean } | undefined> {
 	const {
 		messagesToSummarize,
 		turnPrefixMessages,
@@ -2457,7 +2461,11 @@ async function tryAnthropicNativeSummary(
 			provider: model.provider,
 		});
 		return native.providerPayload
-			? { summary: boundedSummary, providerPayload: native.providerPayload }
+			? {
+					summary: boundedSummary,
+					providerPayload: native.providerPayload,
+					...(options.anthropicNativeCompactionPrefixComplete?.() === true ? { prefixComplete: true } : {}),
+				}
 			: { summary: boundedSummary };
 	} catch (err) {
 		if (signal?.aborted || isAbortError(err)) throw err;

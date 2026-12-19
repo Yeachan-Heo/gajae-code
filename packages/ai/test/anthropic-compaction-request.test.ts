@@ -1151,6 +1151,101 @@ describe("Anthropic signed compaction block preservation", () => {
 		expect(calls).toHaveLength(0);
 	});
 
+	it("persists a non-secret endpoint identity and rejects replay of a raw credential-bearing endpoint", async () => {
+		const { fetch } = capturingFetch(() => compactionResponse("Fallback summary."));
+		const compacted = await streamAnthropic(
+			{ ...firstPartyModel, baseUrl: "https://api.anthropic.com/v1/?api_key=supersecret-token" },
+			context,
+			{ apiKey: "test-key", fetch, compaction: { type: "summarize" } },
+		).result();
+		expect(compacted.providerPayload?.endpoint).toBe("https://api.anthropic.com");
+		expect(JSON.stringify(compacted.providerPayload)).not.toContain("supersecret-token");
+
+		const { fetch: replayFetch, calls } = capturingFetch(() => textResponse("Next answer."));
+		await streamAnthropic(
+			firstPartyModel,
+			{
+				...context,
+				messages: [
+					{
+						role: "user",
+						content: [{ type: "text", text: "<summary>Signed summary.</summary>" }],
+						providerPayload: {
+							type: "anthropicCompaction",
+							provider: "anthropic",
+							endpoint: "https://api.anthropic.com/?api_key=legacy-secret",
+							block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+						},
+						timestamp: 3,
+					},
+					{ role: "user", content: "Next turn.", timestamp: 4 },
+				],
+			},
+			{ apiKey: "test-key", fetch: replayFetch },
+		).result();
+		expect((calls[0].body.messages as Array<{ role?: string }>)[0]?.role).toBe("user");
+		expect(calls[0].beta.split(",")).not.toContain(ANTHROPIC_COMPACTION_BETA);
+	});
+
+	it("rejects a compaction payload hook that adds conversation content", async () => {
+		const { fetch, calls } = capturingFetch(() => compactionResponse("Incorrect summary."));
+		const result = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+			onPayload: async payload => {
+				const request = payload as { messages: Array<Record<string, unknown>> } & Record<string, unknown>;
+				return {
+					...request,
+					messages: [...request.messages, { role: "user", content: "INJECTED-CONTENT" }],
+				};
+			},
+		}).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("persisted history");
+		expect(calls).toHaveLength(0);
+	});
+
+	for (const [label, reorder] of [
+		["drops", (messages: Array<Record<string, unknown>>) => messages.slice(1)],
+		[
+			"moves",
+			(messages: Array<Record<string, unknown>>) =>
+				messages.length > 1 ? [messages[1], messages[0], ...messages.slice(2)] : messages,
+		],
+	] as const) {
+		it(`rejects an ordinary request whose payload hook ${label} the replayed compaction block`, async () => {
+			const { fetch, calls } = capturingFetch(() => textResponse("Next answer."));
+			const summaryMessage: Message = {
+				role: "user",
+				content: [{ type: "text", text: "<summary>Signed summary.</summary>" }],
+				providerPayload: {
+					type: "anthropicCompaction",
+					provider: "anthropic",
+					block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+				},
+				timestamp: 3,
+			};
+			const result = await streamAnthropic(
+				firstPartyModel,
+				{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+				{
+					apiKey: "test-key",
+					fetch,
+					onPayload: async payload => {
+						const request = payload as { messages: Array<Record<string, unknown>> } & Record<string, unknown>;
+						return { ...request, messages: reorder(request.messages) };
+					},
+				},
+			).result();
+
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("signed compaction block");
+			expect(calls).toHaveLength(0);
+		});
+	}
+
 	it("does not send a compaction request whose history has adjacent signed thinking blocks", async () => {
 		const adjacentThinking: AssistantMessage = {
 			...assistantTurn,
