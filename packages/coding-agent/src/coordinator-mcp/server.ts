@@ -1286,6 +1286,7 @@ const PUBLIC_ERROR_MESSAGES: Record<string, string> = {
 	endpoint_stale: "Coordinator session endpoint is stale.",
 	retirement_proof_stale: "Coordinator retirement proof is stale before effect start.",
 	ambiguous: "Coordinator request outcome is ambiguous.",
+	delivery_uncertain: "Queued delivery outcome is uncertain.",
 	terminal_uncertain: "Coordinator state is uncertain.",
 	retired: "The coordinator intent was retired after exact identity proof.",
 	retire_not_allowed: "The coordinator intent is not eligible for retirement.",
@@ -10698,9 +10699,13 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 							const result = asRecord(response.result);
 							const resultError = asRecord(result?.error);
 							return (
-								["ambiguous", "uncertain_after_send", "connection_closed", "timeout"].includes(
-									String(asRecord(response.error)?.code),
-								) ||
+								[
+									"ambiguous",
+									"uncertain_after_send",
+									"connection_closed",
+									"timeout",
+									"delivery_uncertain",
+								].includes(String(asRecord(response.error)?.code)) ||
 								result?.status === "uncertain" ||
 								resultError?.code === "delivery_uncertain"
 							);

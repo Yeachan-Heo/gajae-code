@@ -1002,7 +1002,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			result: {
 				accepted: false,
 				status: "uncertain",
-				error: { code: "unavailable", message: "Coordinator service is unavailable." },
+				error: { code: "delivery_uncertain", message: "Queued delivery outcome is uncertain." },
 			},
 		});
 		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toMatchObject({
@@ -1026,6 +1026,58 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			},
 		]);
 		expect(steers.map(control => control.idempotencyKey)).toEqual([input.idempotency_key, input.idempotency_key]);
+	});
+
+	it("keeps a host delivery_uncertain steer outcome nonterminal for an exact same-key retry", async () => {
+		const root = await tempRoot();
+		const controls: SdkControl[] = [];
+		let attempts = 0;
+		const server = await createSdkControlServer(root, controls, [], undefined, undefined, undefined, undefined, {
+			controlResult: control => {
+				if (control.operation !== "turn.steer") return undefined;
+				attempts += 1;
+				return attempts === 1
+					? {
+							ok: false,
+							error: {
+								code: "delivery_uncertain",
+								message: "The session changed after this message was queued.",
+							},
+						}
+					: {
+							ok: true,
+							result: { accepted: true, status: "accepted", clientRef: control.input.clientRef },
+						};
+			},
+		});
+		await registerSdkSession(server, root);
+		const turn = await server.callTool("gjc_coordinator_send_prompt", {
+			session_id: "visible-session",
+			prompt: "work",
+			idempotency_key: "delivery-uncertain-steer-work",
+			allow_mutation: true,
+		});
+		const input = {
+			session_id: "visible-session",
+			turn_id: turn.turn_id,
+			prompt: "evidence",
+			steer: true,
+			idempotency_key: "delivery-uncertain-steer-evidence",
+			allow_mutation: true,
+		};
+		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toMatchObject({
+			ok: false,
+			error: { code: "delivery_uncertain", message: "Queued delivery outcome is uncertain." },
+		});
+		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toMatchObject({
+			ok: true,
+			delivery: "steer",
+			consumption_verified: false,
+			result: { accepted: true, status: "accepted" },
+		});
+		const steers = controls.filter(control => control.operation === "turn.steer");
+		expect(steers).toHaveLength(2);
+		expect(steers[0]).toEqual(steers[1]);
 	});
 
 	it.each([

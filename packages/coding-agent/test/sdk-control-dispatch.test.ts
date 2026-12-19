@@ -14,6 +14,7 @@ import {
 	MAX_RETAINED_TERMINAL_KEY_TOMBSTONES,
 } from "../src/sdk/protocol/terminal-abort-contract";
 import { SdkSideConversationError } from "../src/sdk/side-conversation";
+import { QueuedSubmissionUncertainError } from "../src/session/internal/prompt-ingress-refusal";
 
 const methodByOperation: Record<string, string> = {
 	"turn.prompt": "prompt",
@@ -896,6 +897,26 @@ test("preserves typed registry errors and maps unknown failures to internal", as
 	expect(conflict.error).toEqual({
 		code: "client_ref_conflict",
 		message: "clientRef is already bound to different steer text.",
+	});
+});
+
+test("preserves an uncertain queued steer refusal through the host control protocol", async () => {
+	const steer = OPERATIONS.find(row => row.sdkId === "turn.steer")!;
+	const response = await dispatchControl(
+		{
+			steer: () => {
+				throw new QueuedSubmissionUncertainError(new Error("post-enqueue refusal"));
+			},
+		} as unknown as ControlSurface,
+		steer,
+		request(steer),
+	);
+	expect(response).toMatchObject({
+		ok: false,
+		error: {
+			code: "delivery_uncertain",
+			message: "The session changed after this message was queued. Check the conversation before sending it again.",
+		},
 	});
 });
 
