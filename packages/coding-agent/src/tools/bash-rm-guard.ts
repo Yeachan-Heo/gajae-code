@@ -847,6 +847,38 @@ function readAnsiC(src: string, start: number): [string, number] {
 
 const GLOB_CHARS = /[*?[\]\\]/gu;
 
+/**
+ * True when `text` contains shell pathname-expansion syntax: `*`, `?`, or a
+ * bracket expression that has a closing `]`. A lone `[` is literal in Bash, so
+ * the `[` test builtin and unmatched bracket characters do not count as globs.
+ */
+function hasGlobPattern(text: string, escapeBackslash = false): boolean {
+	let lastClose = -1;
+	for (let index = 0; index < text.length; index += 1) {
+		const char = text[index]!;
+		if (escapeBackslash && char === "\\") {
+			index += 1;
+			continue;
+		}
+		if (char === "]") lastClose = index;
+	}
+	for (let index = 0; index < text.length; index += 1) {
+		const char = text[index]!;
+		if (escapeBackslash && char === "\\") {
+			index += 1;
+			continue;
+		}
+		if (char === "*" || char === "?") return true;
+		if (char !== "[") continue;
+		let scan = index + 1;
+		if (text[scan] === "!" || text[scan] === "^") scan += 1;
+		// A `]` immediately after the opening bracket is a literal member.
+		if (text[scan] === "]") scan += 1;
+		if (scan <= lastClose) return true;
+	}
+	return false;
+}
+
 function literal(text: string): Expansion {
 	return { text, glob: text.replace(GLOB_CHARS, "\\$&"), globbed: false, script: text };
 }
@@ -924,7 +956,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			if (part.text.includes("^")) return [unknown()];
 			const variants = expandBraces(part.text);
 			if (variants === undefined) return [unknown()];
-			return variants.map(text => ({ text, glob: text, globbed: /[*?[]/u.test(text), script: text }));
+			return variants.map(text => ({ text, glob: text, globbed: hasGlobPattern(text), script: text }));
 		}
 		case "tilde":
 			if (state.vars.get("HOME")) return lookupVariable("HOME", state);
@@ -940,7 +972,10 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			return options.map(option => {
 				if (!whole && option.globbed) return unknown();
 				const { text } = option;
-				if (part.quoted || text === undefined) return option;
+				if (text === undefined) return option;
+				// A quoted expansion does not glob, but a value already expanded by a
+				// for/select list may be a pathname-expansion result; keep its glob provenance.
+				if (part.quoted) return option.globbed ? option : literal(text);
 				// Field splitting precedes pathname expansion. Do not guess word boundaries.
 				const separators = lookupVariable("IFS", state);
 				if (
@@ -949,7 +984,10 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 						separators.some(({ text: ifs }) => ifs === undefined || [...ifs].some(char => text.includes(char))))
 				)
 					return unknown();
-				return /[*?[]/u.test(text) ? { ...option, glob: text, globbed: true } : option;
+				// An unquoted parameter expansion is active pattern text. A backslash in the
+				// value does not keep its literal-vs-pattern meaning in this model.
+				if (text.includes("\\")) return unknown();
+				return { ...option, glob: text, globbed: hasGlobPattern(text) };
 			});
 		}
 		default:
@@ -966,10 +1004,11 @@ function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
 		const combined: Expansion[] = [];
 		for (const base of results) {
 			for (const option of options) {
+				const glob = base.glob + option.glob;
 				combined.push({
 					text: base.text === undefined || option.text === undefined ? undefined : base.text + option.text,
-					glob: base.glob + option.glob,
-					globbed: base.globbed || option.globbed,
+					glob,
+					globbed: base.globbed || option.globbed || hasGlobPattern(glob, true),
 					script: base.script + option.script,
 				});
 			}
@@ -1567,7 +1606,7 @@ function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | {
 		return { problem: POSIX_MAPPING_PROBLEM };
 	}
 	const mappingRoot = ctx.posixMounts?.root ?? posixRoot;
-	const hasGlob = /[?[*]/u.test(target);
+	const hasGlob = hasGlobPattern(target);
 	const parts = target
 		.slice(1)
 		.split("/")
@@ -1614,7 +1653,7 @@ function mapWindowsPosixPath(target: string, ctx: Context): { host: string } | {
 		if (posixParts.length === 0 && !STANDARD_WINDOWS_POSIX_ROOT_DIRS.has(part.toLowerCase())) {
 			return { problem: POSIX_MAPPING_PROBLEM };
 		}
-		if (hasGlob && /[?[*]/u.test(part)) {
+		if (hasGlob && hasGlobPattern(part)) {
 			// Keep the remainder verbatim so checkGlob still rejects wildcards or
 			// `..` in a directory before any normalization can hide them.
 			const base = current.replace(/\\/gu, "/").replace(/\/+$/u, "");
@@ -2057,7 +2096,7 @@ function checkGlob(operand: Expansion, cwd: string, state: State, ctx: Context):
 	// A wildcard in a parent can traverse an arbitrary symlink. Do not
 	// enumerate potentially unbounded matches or normalize away such a segment.
 	const directory = path.posix.dirname(raw);
-	if (/(^|[^\\])[*?[]/u.test(directory) || directory.split("/").includes("..")) {
+	if (hasGlobPattern(directory, true) || directory.split("/").includes("..")) {
 		return "its glob traverses a directory that cannot be checked safely";
 	}
 	let pattern = path.posix.normalize(raw);
@@ -2110,7 +2149,7 @@ function activeCygdrivePrefixProblem(target: string, ctx: Context): string | und
 		const consumed = prefixLength + 1;
 		if (directMountOverridesCygdrivePrefix(parts, ctx, consumed)) continue;
 		const rest = parts.slice(prefixLength + 1);
-		const globIndex = rest.findIndex(part => /[*?[]/u.test(part));
+		const globIndex = rest.findIndex(part => hasGlobPattern(part));
 		if (globIndex !== -1) {
 			const baseParts = rest.slice(0, globIndex);
 			const base = ctx.pathApi.resolve(`${drive.toUpperCase()}:\\${baseParts.join("\\")}`);
@@ -2790,7 +2829,7 @@ function checkLinuxRmMountTraversal(operands: Expansion[], state: State, ctx: Co
 		let targetText = text;
 		if (operand.globbed) {
 			const parent = ctx.pathApi.dirname(targetText);
-			if (/(^|[^\\])[*?[]/u.test(parent)) return "the recursive deletion's mount topology cannot be checked";
+			if (hasGlobPattern(parent, true)) return "the recursive deletion's mount topology cannot be checked";
 			targetText = parent;
 		}
 		const absolute = ctx.pathApi.isAbsolute(targetText);
@@ -4127,7 +4166,7 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 	if (unwrapped.chdirs.length) {
 		state = cloneState(state);
 		for (const dir of unwrapped.chdirs) {
-			if (!dir || /[*?[]/u.test(dir)) {
+			if (!dir || hasGlobPattern(dir)) {
 				state.cwdUnknown = true;
 				continue;
 			}

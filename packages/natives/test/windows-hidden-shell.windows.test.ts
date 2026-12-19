@@ -38,7 +38,7 @@ const isWindows = process.platform === "win32";
 const LIVE_TEST_TIMEOUT_MS = 60_000;
 setDefaultTimeout(LIVE_TEST_TIMEOUT_MS);
 
-const NATIVES_ENTRY_URL = url.pathToFileURL(path.resolve("packages/natives/native/index.js")).href;
+const NATIVES_ENTRY_URL = url.pathToFileURL(path.join(import.meta.dir, "../native/index.js")).href;
 
 // Three-way console-state probe, one P/Invoke per kernel call:
 //   - handle:      GetConsoleWindow() — non-null ⇒ a console WINDOW exists

@@ -22,6 +22,11 @@ import type {
 	ResponseReasoningItem,
 } from "openai/resources/responses/responses";
 import packageJson from "../../package.json" with { type: "json" };
+import {
+	isProviderSafetyStopAdapterInvocation,
+	mintProviderSafetyStop,
+	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+} from "../adapter-internals/provider-safety-stop";
 import { codexToolCanonicalName, codexToolWireName } from "../codex-tools";
 import { calculateCost, IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
@@ -105,7 +110,9 @@ import {
 	convertResponsesInputContent,
 	encodeResponsesToolCallId,
 	encodeTextSignatureV1,
+	findResponsesRefusalText,
 	flagTruncatedToolCalls,
+	formatResponsesRefusalMessage,
 	mapOpenAIResponsesStopReason,
 	populateResponsesUsageFromResponse,
 	repairOrphanResponsesToolOutputs,
@@ -1903,8 +1910,9 @@ function handleCodexStreamEvent(args: {
 	runtime: CodexStreamRuntime;
 	rawEvent: Record<string, unknown>;
 	firstTokenTime?: number;
+	options?: OpenAICodexResponsesOptions;
 }): number | undefined {
-	const { model, output, stream, runtime, rawEvent } = args;
+	const { model, output, stream, runtime, rawEvent, options } = args;
 	recordCodexRecentEvent(runtime, rawEvent);
 	const eventType = typeof rawEvent.type === "string" ? rawEvent.type : "";
 	if (!eventType) return args.firstTokenTime;
@@ -2046,7 +2054,7 @@ function handleCodexStreamEvent(args: {
 	}
 
 	if (eventType === "response.completed" || eventType === "response.done" || eventType === "response.incomplete") {
-		handleResponseCompleted(model, output, runtime, rawEvent);
+		handleResponseCompleted(model, output, runtime, rawEvent, options);
 		return firstTokenTime;
 	}
 
@@ -2590,6 +2598,7 @@ function handleResponseCompleted(
 	output: AssistantMessage,
 	runtime: CodexStreamRuntime,
 	rawEvent: Record<string, unknown>,
+	options?: OpenAICodexResponsesOptions,
 ): void {
 	runtime.sawTerminalEvent = true;
 	const response = (
@@ -2629,7 +2638,30 @@ function handleResponseCompleted(
 		parseResolvedServiceTier(response?.service_tier) ??
 		parseResolvedServiceTier(runtime.requestBodyForState.service_tier);
 	applyCodexServiceTierPricing(output.usage, response?.service_tier, runtime.requestBodyForState.service_tier);
+	let refusalText: string | undefined;
+	for (const source of [
+		(rawEvent as { response?: { output?: unknown } }).response?.output,
+		runtime.nativeOutputItems,
+		runtime.currentItem,
+	]) {
+		const found = findResponsesRefusalText(source);
+		if (found === undefined) continue;
+		refusalText = found;
+		if (found.length > 0) break;
+	}
 	output.stopReason = mapOpenAIResponsesStopReason(response?.status as OpenAI.Responses.ResponseStatus | undefined);
+	if (refusalText !== undefined) {
+		output.stopReason = "error";
+		output.errorMessage = formatResponsesRefusalMessage(refusalText);
+		mintProviderSafetyStop(
+			output,
+			"refusal",
+			PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+			options?.fetch,
+			isProviderSafetyStopAdapterInvocation(options),
+		);
+		return;
+	}
 	// A response cut short for length may have stopped mid-tool-call. Flag any
 	// call that never received its `output_item.done` so the agent loop rejects
 	// the truncated arguments instead of executing a best-effort partial parse.
@@ -3089,7 +3121,7 @@ function finalizeCodexResponse(
 		throw new Error("Codex stream ended before terminal completion event");
 	}
 	if (output.stopReason === "aborted" || output.stopReason === "error") {
-		throw new Error("Codex response failed");
+		throw new Error(output.errorMessage ?? "Codex response failed");
 	}
 
 	removeTransientBlockIndices(output);
@@ -3138,7 +3170,9 @@ async function handleCodexStreamFailure(
 		: explicitTerminalVeto
 			? undefined
 			: transportFailure;
-	output.errorMessage = await finalizeErrorMessage(error, context.requestContext.rawRequestDump);
+	if (output.errorKind !== "provider_safety_stop" || !output.errorMessage) {
+		output.errorMessage = await finalizeErrorMessage(error, context.requestContext.rawRequestDump);
+	}
 	output.duration = Date.now() - context.startTime;
 	if (context.firstTokenTime) {
 		output.ttft = context.firstTokenTime - context.startTime;
