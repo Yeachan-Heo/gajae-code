@@ -8,6 +8,7 @@ import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
 } from "../../src/session/internal/managed-session-storage";
+import { SessionManager } from "../../src/session/session-manager";
 
 type ReceiptWorker = Subprocess<"ignore", "ignore", "pipe">;
 let root: string;
@@ -55,13 +56,13 @@ function peerMutation(name: string): void {
 	}
 }
 
-function renameWithRenumberedReceiptDevice(pending: string) {
+function renameWithRenumberedReceiptDevice(pending: string, phase: string) {
 	const record = JSON.parse(fs.readFileSync(pending, "utf8"));
 	const identity = fs.lstatSync(pending, { bigint: true });
 	const encodedDev = identity.dev + 2n;
 	const receipt = path.join(
 		root,
-		`.gjc-replace-cleanup-${BigInt(record.predecessor.dev).toString(16)}-${BigInt(record.predecessor.ino).toString(16)}-receipt-${encodedDev.toString(16)}-${identity.ino.toString(16)}.json`,
+		`.gjc-replace-${phase}-${BigInt(record.predecessor.dev).toString(16)}-${BigInt(record.predecessor.ino).toString(16)}-receipt-${encodedDev.toString(16)}-${identity.ino.toString(16)}.json`,
 	);
 	const bytes = fs.readFileSync(pending);
 	fs.renameSync(pending, receipt);
@@ -74,16 +75,55 @@ describe("receipt publisher process ownership", () => {
 		const second = spawnWorker("1", "concurrent");
 		await Promise.all([ready("0", first), ready("1", second)]);
 		fs.writeFileSync(path.join(root, "start"), "start\n");
-		for (const child of [first, second]) {
-			const exit = await child.exited;
-			const diagnostic = await new Response(child.stderr).text();
-			expect({ exit, diagnostic }).toEqual({ exit: 0, diagnostic: "" });
-		}
-		for (const lane of ["0", "1"]) {
-			const result = JSON.parse(fs.readFileSync(path.join(root, `result-${lane}.json`), "utf8"));
-			expect(result.failure).toBeNull();
-			expect(result.completedAppends).toBe(40);
+		const exitOrder: number[] = [];
+		const results = await Promise.all(
+			[first, second].map(async (child, lane) => {
+				const diagnostic = new Response(child.stderr).text();
+				const exit = await child.exited;
+				exitOrder.push(lane);
+				const file = Bun.file(path.join(root, `result-${lane}.json`));
+				const result = await file.json().catch(error => ({ failure: String(error) }));
+				return { lane, exit, diagnostic: await diagnostic, result };
+			}),
+		);
+		const summaries = results.map(({ lane, exit, diagnostic, result }) => ({
+			lane,
+			exit,
+			diagnostic,
+			completed: result.completedAppends,
+			failure: result.failure,
+			close: result.close,
+		}));
+		expect(summaries, `Writer exit order: ${exitOrder.join(", ")}`).toEqual(
+			[0, 1].map(lane => ({ lane, exit: 0, diagnostic: "", completed: 40, failure: null, close: "closed" })),
+		);
+		const destination = SessionManager.managedDestination(path.join(root, "work"), path.join(root, "agent"));
+		for (const { lane, result } of results) {
 			expect(result.actualInode).toBe(result.expectedInode);
+			const reopened = await SessionManager.open(result.file, destination);
+			try {
+				const entries = reopened.getEntries();
+				expect(entries).toHaveLength(42);
+				expect(entries[0]).toMatchObject({
+					type: "message",
+					message: { role: "user", content: "x".repeat(430_000) },
+				});
+				expect(entries[1]).toMatchObject({ type: "message", message: { role: "assistant" } });
+				expect(entries.slice(2).map(entry => entry.id)).toEqual(result.appendedIds);
+				for (let i = 0; i < 20; i++) {
+					expect(entries[2 + 2 * i]).toMatchObject({
+						type: "mode_change",
+						mode: "goal",
+						data: { goal: { id: `goal-${lane}`, tokensUsed: i } },
+					});
+					expect(entries[3 + 2 * i]).toMatchObject({
+						type: "message",
+						message: { role: "assistant", content: [{ type: "text", text: `reply-${lane}-${i}` }] },
+					});
+				}
+			} finally {
+				expect(await reopened.closeStrict()).toEqual({ kind: "closed" });
+			}
 		}
 	}, 30000);
 
@@ -129,13 +169,16 @@ describe("receipt publisher process ownership", () => {
 		reuse.mockRestore();
 	}, 30000);
 
-	it("quarantines a dead v3 receipt whose encoded device was renumbered", async () => {
+	it.each([
+		"cleanup",
+		"receipt-pending",
+	])("quarantines a dead v3 %s receipt whose encoded device was renumbered", async phase => {
 		const child = spawnWorker("orphan", "orphan");
 		const { pending } = JSON.parse(await ready("orphan", child));
 		fs.writeFileSync(path.join(root, "exit"), "exit\n");
 		expect(await child.exited).toBe(0);
 
-		const { receipt, identity, bytes } = renameWithRenumberedReceiptDevice(pending);
+		const { receipt, identity, bytes } = renameWithRenumberedReceiptDevice(pending, phase);
 
 		peerMutation("after-device-renumbering");
 
@@ -153,10 +196,13 @@ describe("receipt publisher process ownership", () => {
 		expect(quarantined.size).toBe(identity.size);
 	}, 30000);
 
-	it("keeps live and unknown owners blocking despite a renumbered receipt device", async () => {
+	it.each([
+		"cleanup",
+		"receipt-pending",
+	])("keeps live and unknown %s owners blocking despite a renumbered receipt device", async phase => {
 		const child = spawnWorker("orphan", "orphan");
 		const { pending, pid } = JSON.parse(await ready("orphan", child));
-		const { receipt, identity, bytes } = renameWithRenumberedReceiptDevice(pending);
+		const { receipt, identity, bytes } = renameWithRenumberedReceiptDevice(pending, phase);
 
 		expect(() => peerMutation("renumbered-live-owner")).toThrow("managed_replace_cleanup_receipt_invalid");
 		expect(fs.readFileSync(receipt)).toEqual(bytes);
