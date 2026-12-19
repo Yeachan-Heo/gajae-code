@@ -6,6 +6,7 @@
  * Project-level discovery walks up from cwd to repoRoot.
  */
 import * as path from "node:path";
+import { normalizePathForComparison } from "@gajae-code/utils";
 import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
 import { readFile } from "../capability/fs";
@@ -48,24 +49,29 @@ function getUserPathCandidates(ctx: LoadContext, ...segments: string[]): string[
 export function getProjectPathCandidates(ctx: LoadContext, ...segments: string[]): string[] {
 	const paths: string[] = [];
 	let current = ctx.cwd;
-	const homeRelative = path.relative(ctx.home, ctx.cwd);
+	const normalizedHome = normalizePathForComparison(ctx.home);
+	const normalizedCwd = normalizePathForComparison(ctx.cwd);
+	const homeRelative = path.relative(normalizedHome, normalizedCwd);
 	const cwdIsWithinHome =
 		homeRelative === "" ||
 		(homeRelative !== ".." && !homeRelative.startsWith(`..${path.sep}`) && !path.isAbsolute(homeRelative));
-	const stopDirectory = ctx.repoRoot ?? (ctx.isolatedHome || cwdIsWithinHome ? ctx.home : path.parse(ctx.cwd).root);
-	const relativeStop = path.relative(stopDirectory, ctx.cwd);
+	const stopDirectory =
+		ctx.repoRoot ?? (ctx.isolatedHome || cwdIsWithinHome ? normalizedHome : path.parse(ctx.cwd).root);
+	const normalizedStopDirectory = normalizePathForComparison(stopDirectory);
+	const relativeStop = path.relative(normalizedStopDirectory, normalizedCwd);
 	const effectiveStopDirectory =
 		relativeStop === "" ||
 		(relativeStop !== ".." && !relativeStop.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeStop))
-			? stopDirectory
-			: ctx.cwd;
+			? normalizedStopDirectory
+			: normalizedCwd;
 	while (true) {
-		if (current !== ctx.home) {
+		const normalizedCurrent = normalizePathForComparison(current);
+		if (normalizedCurrent !== normalizedHome) {
 			for (const baseDir of AGENT_DIR_CANDIDATES) {
 				paths.push(path.join(current, baseDir, ...segments));
 			}
 		}
-		if (current === effectiveStopDirectory) break;
+		if (normalizedCurrent === effectiveStopDirectory) break;
 		const parent = path.dirname(current);
 		if (parent === current) break;
 		current = parent;
