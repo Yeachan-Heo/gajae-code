@@ -6,7 +6,7 @@ import { YAML } from "bun";
 import { parseSetupArgs, printSetupHelp, runSetupCommand } from "../src/cli/setup-cli";
 import Setup from "../src/commands/setup";
 import { buildHermesSetupSpec, runHermesSetup } from "../src/setup/hermes-setup";
-import { addApiCompatibleProvider } from "../src/setup/provider-onboarding";
+import { addApiCompatibleProvider, PROVIDER_PRESETS } from "../src/setup/provider-onboarding";
 
 let tempRoot: string | undefined;
 
@@ -357,6 +357,11 @@ describe("setup CLI parsing", () => {
 			for (const { name, flags } of cases) {
 				expect(() => buildHermesSetupSpec(flags), name).toThrow();
 			}
+		});
+
+		it("lists provider IDs in command help without sending users back to the same help", () => {
+			const description = Setup.flags.preset.description;
+			for (const preset of PROVIDER_PRESETS) expect(description).toContain(preset.id);
 		});
 
 		it("keeps the Oclif session-command help aligned with typed GJC lifecycle selectors", () => {

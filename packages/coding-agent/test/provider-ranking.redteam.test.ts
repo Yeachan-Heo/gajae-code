@@ -325,6 +325,7 @@ describe("/provider preset CLI surface", () => {
 			"hopscotch",
 			"impact-relay",
 			"ionet",
+			"kunavo",
 			"litellm",
 			"llmtr",
 			"openai-compatible-proxy",
