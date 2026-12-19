@@ -12,7 +12,25 @@ import {
 	startupProjectEnvSnapshot,
 	withoutUserFileEnv,
 } from "./env";
+import {
+	currentSkippedAutoloadMode,
+	type ProjectDotenvMode,
+	type ProjectEnvDeclarations,
+	type ProjectEnvSnapshot,
+	projectEnvDeclarationsFromSnapshot,
+	projectEnvDirs,
+	projectEnvSnapshot,
+	projectEnvSnapshotFromDeclarations,
+	savedEnvValue,
+	startupProcessEnvironmentSnapshot,
+	startupProjectEnvCapturedFiles,
+	startupProjectEnvModes,
+} from "./env-file";
+import { exportedEnvValue } from "./exported-env";
 import { $which } from "./which";
+
+export type { ProjectDotenvMode } from "./env-file";
+export type { ProjectEnvDeclarations };
 
 export interface ShellConfig {
 	shell: string;
@@ -119,15 +137,132 @@ export function projectDeclaredSpawnHookNames(env: Record<string, string | undef
 	);
 }
 
+export interface ProjectEnvFilterOptions {
+	/** Explicit project directories, lowest precedence first, when filtering a saved snapshot. */
+	dirs?: readonly string[];
+	/** Autoload substitute used when filtering a saved snapshot; `null` disables the process default. */
+	skippedAutoloadMode?: ProjectDotenvMode | null;
+	/** Declaration provenance captured with the snapshot, instead of rereading dotenv files. */
+	declarations?: ProjectEnvDeclarations;
+}
+
+/**
+ * Provenance of a project-dotenv filter: where the declarations came from and which mode
+ * selected them. `trusted` marks an explicit per-launch environment the caller supplied.
+ */
+export type ProjectEnvLaunchProvenance =
+	| {
+			kind: "filtered";
+			dirs: string[];
+			modes: { BUN_ENV?: string; NODE_ENV?: string };
+			skippedAutoloadMode?: ProjectDotenvMode;
+			/** Project dotenv declarations captured with the saved startup environment. */
+			declarations?: ProjectEnvDeclarations;
+	  }
+	| { kind: "trusted" };
+
+function savedProjectEnvModes(env: Record<string, string | undefined>): { BUN_ENV?: string; NODE_ENV?: string } {
+	const modes: { BUN_ENV?: string; NODE_ENV?: string } = {};
+	const bunEnv = savedEnvValue(env, "BUN_ENV");
+	if (bunEnv !== undefined) modes.BUN_ENV = bunEnv;
+	const nodeEnv = savedEnvValue(env, "NODE_ENV");
+	if (nodeEnv !== undefined) modes.NODE_ENV = nodeEnv;
+	return modes;
+}
+
+/**
+ * Whether every value in a saved startup snapshot is accounted for by the dotenv
+ * declarations captured at module load or by the launching shell's export. A directory
+ * changed after process start can hide a dotenv layer that was deleted before a late
+ * SDK import; its value matches no captured declaration and was never exported by the
+ * launching shell. Values assigned after this module loaded remain live in
+ * `process.env` and are not project dotenv values.
+ */
+function startupSnapshotIsAccountedFor(env: Record<string, string | undefined>, snapshot: ProjectEnvSnapshot): boolean {
+	const startupProcessEnv = startupProcessEnvironmentSnapshot();
+	for (const [name, value] of Object.entries(env)) {
+		if (value === undefined) continue;
+		const key = canonicalEnvKey(name);
+		if (key === "PATH" || snapshot.dynamic.has(key)) continue;
+		if (savedEnvValue(snapshot.values, name) === value) continue;
+		if (exportedEnvValue(name) === value) continue;
+		if (savedEnvValue(startupProcessEnv, name) === value) return false;
+		if (savedEnvValue(process.env, name) === value) continue;
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Captures the project directories and mode values that a filter of `env` uses. A saved
+ * startup snapshot keeps the mode it was captured with; a live filter uses the process's
+ * own startup mode.
+ */
+export function projectEnvLaunchProvenance(
+	env: Record<string, string | undefined>,
+	source: "live" | "startup",
+): ProjectEnvLaunchProvenance {
+	const modes = source === "startup" ? savedProjectEnvModes(env) : startupProjectEnvModes();
+	const skippedAutoloadMode = currentSkippedAutoloadMode();
+	const dirs = projectEnvDirs(process.cwd());
+	const capturedFiles = startupProjectEnvCapturedFiles();
+	const snapshot =
+		source === "startup"
+			? projectEnvSnapshot(process.cwd(), {
+					startupEnv: env,
+					dirs,
+					skippedAutoloadMode: skippedAutoloadMode ?? null,
+					capturedFiles,
+				})
+			: startupProjectEnvSnapshot();
+	const declarations = projectEnvDeclarationsFromSnapshot(snapshot);
+	if (source === "startup" && !snapshot.incomplete && !startupSnapshotIsAccountedFor(env, snapshot)) {
+		declarations.incomplete = true;
+	}
+	return {
+		kind: "filtered",
+		dirs,
+		modes,
+		...(skippedAutoloadMode === undefined ? {} : { skippedAutoloadMode }),
+		declarations,
+	};
+}
+
 /** Names `denies` accepts whose live value came from the project `.env`. */
-function projectDeclaredNames(env: Record<string, string | undefined>, denies: (key: string) => boolean): string[] {
-	const snapshot = startupProjectEnvSnapshot();
+function projectDeclaredNames(
+	env: Record<string, string | undefined>,
+	denies: (key: string) => boolean,
+	source: "live" | "startup" = "live",
+	startupEnv?: Record<string, string | undefined>,
+	options?: ProjectEnvFilterOptions,
+): string[] {
+	const snapshot =
+		options?.declarations !== undefined
+			? projectEnvSnapshotFromDeclarations(options.declarations)
+			: source === "startup" && startupEnv !== undefined
+				? projectEnvSnapshot(process.cwd(), {
+						startupEnv,
+						...(options?.dirs === undefined ? {} : { dirs: options.dirs }),
+						...(options?.skippedAutoloadMode === undefined
+							? {}
+							: { skippedAutoloadMode: options.skippedAutoloadMode }),
+						capturedFiles: startupProjectEnvCapturedFiles(),
+					})
+				: startupProjectEnvSnapshot();
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
 		const key = canonicalEnvKey(name);
+		if (!denies(key) || env[name] === undefined) continue;
+		// An unreadable or oversized project layer could declare any denied key; fail closed.
+		if (snapshot.incomplete) {
+			names.push(name);
+			continue;
+		}
 		const dynamic = snapshot.dynamic.has(key);
-		if (!denies(key) || (snapshot.values[key] === undefined && !dynamic)) continue;
-		if (env[name] === undefined || (!dynamic && $inheritedEnv(name) !== undefined)) continue;
+		if (snapshot.values[key] === undefined && !dynamic) continue;
+		// A saved startup environment may predate the application's deletion of live keys.
+		if (!dynamic && (source === "startup" ? env[name] !== snapshot.values[key] : $inheritedEnv(name) !== undefined))
+			continue;
 		names.push(name);
 	}
 	return names;
@@ -200,9 +335,12 @@ export function projectSafeSpawnEnv(): Record<string, string> {
 export function withoutProjectEnv(
 	env: Record<string, string | undefined>,
 	platform: NodeJS.Platform = process.platform,
+	source: "live" | "startup" = "live",
+	startupEnv?: Record<string, string | undefined>,
+	options?: ProjectEnvFilterOptions,
 ): Record<string, string | undefined> {
 	const kept = { ...env };
-	const removed = projectDeclaredNames(kept, key => key !== "PATH");
+	const removed = projectDeclaredNames(kept, key => key !== "PATH", source, startupEnv, options);
 	for (const name of removed) {
 		const key = canonicalEnvKey(name);
 		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;
@@ -216,6 +354,28 @@ export function withoutProjectEnv(
 		if (home !== undefined) kept.HOME = home;
 	}
 	return kept;
+}
+
+/**
+ * Whether `env` is already the result of filtering with the supplied launch provenance.
+ * Re-applying the same project-dotenv filter must leave every entry unchanged.
+ */
+export function projectEnvLaunchProvenanceMatches(
+	env: Record<string, string | undefined>,
+	provenance: ProjectEnvLaunchProvenance,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	if (provenance.kind === "trusted") return true;
+	if (provenance.declarations === undefined || provenance.declarations.incomplete) return false;
+	const startupEnv: Record<string, string | undefined> = { ...env, ...provenance.modes };
+	const expected = withoutProjectEnv(env, platform, "startup", startupEnv, {
+		dirs: provenance.dirs,
+		skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+		declarations: provenance.declarations,
+	});
+	const expectedNames = Object.keys(expected);
+	if (expectedNames.length !== Object.keys(env).length) return false;
+	return expectedNames.every(name => expected[name] === env[name]);
 }
 
 /**

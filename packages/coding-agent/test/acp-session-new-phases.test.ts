@@ -130,6 +130,7 @@ async function createFixture(attachFails: boolean): Promise<Fixture> {
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
 		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "new-phases-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
