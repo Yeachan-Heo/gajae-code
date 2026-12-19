@@ -9838,7 +9838,9 @@ export function createNotificationsExtension(
 					policySuspended: runtime?.policySuspended ?? false,
 					notificationOrigin: notificationOrigin ?? false,
 					controlCommand: inbound.kind === "control_command",
-					consentRevoked: initializedRuntime.notificationDeliveryRevoked,
+					consentRevoked:
+						initializedRuntime.notificationDeliveryRevoked &&
+						(notificationOrigin === true || notificationAdapterConnection(inbound.connectionId)),
 				});
 				if (admission.outcome === "drop" && admission.reason === "inbound_fenced") {
 					sendInboundAck(inbound.connectionId, inbound, "dropped", admission.reason);
