@@ -41,7 +41,10 @@ function indexPath(agentDir: string): string {
 }
 
 async function readLockInfo(lockDir: string): Promise<LockInfo> {
-	return JSON.parse(await Bun.file(path.join(lockDir, "info")).text()) as LockInfo;
+	const infoPath = path.join(lockDir, "info");
+	const infoStat = await fs.lstat(infoPath);
+	const ownerPath = infoStat.isDirectory() ? path.join(infoPath, "owner") : infoPath;
+	return JSON.parse(await Bun.file(ownerPath).text()) as LockInfo;
 }
 
 async function holdLock(agentDir: string, mode: "same-host" | "foreign"): Promise<LockInfo> {
