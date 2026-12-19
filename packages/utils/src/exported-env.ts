@@ -45,6 +45,7 @@ export function exportedEnvValue(name: string): string | undefined | null {
 				system.close();
 			}
 		}
+		if (process.platform === "win32" && startupEnv === undefined) return windowsStartupEnvValue(name);
 	} catch {
 		// As on a system without either.
 	}

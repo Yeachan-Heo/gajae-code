@@ -30,7 +30,7 @@ import {
 	withAnthropicNativeCompactionPreserveData,
 } from "./anthropic";
 import type { CompactionEntry, SessionEntry } from "./entries";
-import { SummarizationProviderError } from "./errors";
+import { isSummarizationRefusalResponse, SummarizationProviderError, SummarizationRefusedError } from "./errors";
 import {
 	type CompactionSummaryMessage,
 	type ConvertToLlm,
@@ -1624,7 +1624,8 @@ export async function generateSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new SummarizationProviderError("Summarization", response);
+		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
+		throw new Failure("Summarization", response);
 	}
 
 	const textContent = response.content
@@ -2261,30 +2262,37 @@ export async function compact(
 	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		// With no new history to summarize, the previous summary is still the history: it
 		// carries earlier goals and the recorded user language the prefix cannot see.
-		const runHistorySummary = () =>
+		const runHistorySummary = (summarySignal: AbortSignal | undefined) =>
 			messagesToSummarize.length > 0
 				? generateSummary(
 						messagesToSummarize,
 						model,
 						settings.reserveTokens,
 						apiKey,
-						signal,
+						summarySignal,
 						customInstructions,
 						previousSummary,
 						summaryOptions,
 					)
-				: Promise.resolve("No prior history.");
-		const runTurnPrefixSummary = () =>
-			generateTurnPrefixSummary(turnPrefixMessages, model, settings.reserveTokens, apiKey, signal, summaryOptions);
+				: Promise.resolve(previousSummary ?? "No prior history.");
+		const runTurnPrefixSummary = (summarySignal: AbortSignal | undefined) =>
+			generateTurnPrefixSummary(
+				turnPrefixMessages,
+				model,
+				settings.reserveTokens,
+				apiKey,
+				summarySignal,
+				summaryOptions,
+			);
 
 		let historyResult: string;
 		let turnPrefixResult: string;
 		if (summariesMayShareWebSocketSession) {
 			// Sequential: avoids concurrent requests on the same provider session.
-			historyResult = await runHistorySummary();
-			turnPrefixResult = await runTurnPrefixSummary();
+			historyResult = await runHistorySummary(signal);
+			turnPrefixResult = await runTurnPrefixSummary(signal);
 		} else {
-			[historyResult, turnPrefixResult] = await Promise.all([runHistorySummary(), runTurnPrefixSummary()]);
+			[historyResult, turnPrefixResult] = await runSiblingSummaries(signal, runHistorySummary, runTurnPrefixSummary);
 		}
 		// Merge into single summary
 		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
@@ -2461,6 +2469,38 @@ async function tryAnthropicNativeSummary(
 }
 
 /**
+ * Run the split-turn history and turn-prefix summaries concurrently without
+ * letting either outlive a failed `compact()` call.
+ *
+ * `Promise.all` rejects on the first failure but leaves the sibling request
+ * running, so a caller that reacts to the failure (the candidate chain moving
+ * to the next model after a refusal, or a retry after a transient error) would
+ * overlap a request this call no longer needs. On the first failure the
+ * sibling is aborted through a call-local signal and awaited before that
+ * failure propagates; the caller's own signal is never aborted here.
+ */
+async function runSiblingSummaries(
+	signal: AbortSignal | undefined,
+	runHistorySummary: (signal: AbortSignal) => Promise<string>,
+	runTurnPrefixSummary: (signal: AbortSignal) => Promise<string>,
+): Promise<[string, string]> {
+	const siblingAbort = new AbortController();
+	const summarySignal = signal ? AbortSignal.any([signal, siblingAbort.signal]) : siblingAbort.signal;
+	let firstFailure: { error: unknown } | undefined;
+	const abortSiblingOnFailure = (summary: Promise<string>) =>
+		summary.catch((error: unknown) => {
+			firstFailure ??= { error };
+			siblingAbort.abort();
+			throw error;
+		});
+	const history = abortSiblingOnFailure(runHistorySummary(summarySignal));
+	const turnPrefix = abortSiblingOnFailure(runTurnPrefixSummary(summarySignal));
+	await Promise.allSettled([history, turnPrefix]);
+	if (firstFailure) throw firstFailure.error;
+	return [await history, await turnPrefix];
+}
+
+/**
  * Generate a summary for a turn prefix (when splitting a turn).
  */
 async function generateTurnPrefixSummary(
@@ -2529,7 +2569,8 @@ async function generateTurnPrefixSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw new SummarizationProviderError("Turn prefix summarization", response);
+		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
+		throw new Failure("Turn prefix summarization", response);
 	}
 
 	return response.content
