@@ -453,4 +453,17 @@ describe("agents provider project-level discovery", () => {
 			expect(found[0]).toContain("Root System");
 		});
 	});
+
+	test("skips the physical home when home is a symlink alias", () => {
+		if (process.platform === "win32") return;
+		const physicalHome = path.join(tempDir, "home-real");
+		const homeAlias = path.join(tempDir, "home-link");
+		const workspace = path.join(physicalHome, ".gjc", "workspace");
+		fs.mkdirSync(workspace, { recursive: true });
+		fs.symlinkSync(physicalHome, homeAlias, "dir");
+		const aliasCtx = { cwd: workspace, home: homeAlias, repoRoot: null };
+
+		expect(getProjectPathCandidates(aliasCtx, "skills")).not.toContain(path.join(physicalHome, ".agent", "skills"));
+		expect(getProjectPathCandidates(aliasCtx, "skills")).toContain(path.join(workspace, ".agent", "skills"));
+	});
 });
