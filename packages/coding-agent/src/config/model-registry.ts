@@ -8789,6 +8789,8 @@ export class ModelRegistry {
 
 	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
 	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
+		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
+		this.#refreshRotatingConfigApiKey(provider);
 		const baseUrl = this.getCredentialBaseUrl(provider);
 		const destinations = new Set<string | undefined>();
 		if (!baseUrl) {

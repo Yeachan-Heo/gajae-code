@@ -20,7 +20,7 @@ import {
 	type CredentialDiscoveryResult,
 	discoverExternalCredentials,
 } from "@gajae-code/coding-agent/setup/credential-import";
-import { logger } from "@gajae-code/utils";
+import { logger, Snowflake } from "@gajae-code/utils";
 import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
 import { SECURE_LOCAL_OPERATIONS } from "../src/sdk/protocol/client-control-contracts";
 import { findOperation } from "../src/sdk/protocol/operation-registry";
@@ -155,6 +155,44 @@ describe("SDK secure-local account and import controls", () => {
 			{ kind: "oauth", active: false },
 			{ kind: "api_key", active: false },
 		]);
+	});
+
+	it("follows apiKeyEnv appearance and removal when marking stored accounts active", async () => {
+		const provider = "sdk-env-account-provider";
+		const keyEnv = `GJC_TEST_SDK_ACCOUNT_KEY_${Snowflake.next()}`;
+		delete process.env[keyEnv];
+		restore.push(() => {
+			delete process.env[keyEnv];
+		});
+		await fs.writeFile(
+			path.join(dir, "models.json"),
+			JSON.stringify({
+				providers: {
+					[provider]: {
+						baseUrl: "https://sdk-env-account.example/v1",
+						api: "openai-responses",
+						apiKeyEnv: keyEnv,
+						models: [{ id: "sdk-env-account-model" }],
+					},
+				},
+			}),
+		);
+		await session.modelRegistry.refresh("offline");
+		await auth.set(provider, oauth("env-person@example.com", "secret-env-access"));
+
+		const initial = accounts(await controls.execute("auth.accounts.list", { provider }));
+		expect(initial).toHaveLength(1);
+		expect(initial[0]).toMatchObject({ kind: "oauth", active: true });
+
+		process.env[keyEnv] = "env-override-key";
+		const withEnv = accounts(await controls.execute("auth.accounts.list", { provider }));
+		expect(withEnv).toHaveLength(1);
+		expect(withEnv[0]).toMatchObject({ kind: "oauth", active: false });
+
+		delete process.env[keyEnv];
+		const afterRemoval = accounts(await controls.execute("auth.accounts.list", { provider }));
+		expect(afterRemoval).toHaveLength(1);
+		expect(afterRemoval[0]).toMatchObject({ kind: "oauth", active: true });
 	});
 
 	async function setPins(settings: Settings, pins: Record<string, string>, storeIdentity?: string): Promise<void> {
