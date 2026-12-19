@@ -2912,9 +2912,12 @@ function sdkControlSurface(
 			if (!dispatched) {
 				admission.abandon();
 				const status = isQueuedSubmissionUncertainError(error) ? "uncertain" : "rejected";
+				const settled = await skillRecon
+					.settleSteer(normalizedClientRef, status, error)
+					.catch(() => skillRecon.lookupSteer?.(normalizedClientRef) ?? reservation.result);
 				return {
 					sessionId: ctx.sessionManager.getSessionId(),
-					...(await skillRecon.settleSteer(normalizedClientRef, status, error)),
+					...settled,
 				};
 			}
 			// A delivered steer must not be recorded as rejected, which would invite
