@@ -2,13 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { FileSessionReader } from "../../src/sdk/session-readonly/storage";
 import {
 	excludeMetadataOnlySessions,
 	isMetadataOnlyTranscript,
 	RESUME_PICKER_METADATA_SCAN_BYTES,
 } from "../../src/session/resume-picker-filter";
 import { resolveResumableSession, type SessionInfo, SessionManager } from "../../src/session/session-manager";
-import { FileSessionReader } from "../../src/sdk/session-readonly/storage";
 
 const TIMESTAMP = "2026-11-24T00:00:00.000Z";
 
@@ -84,9 +84,7 @@ describe("isMetadataOnlyTranscript", () => {
 	it("keeps legacy unmarked operator effort and hides explicit automatic changes (#8067 review)", () => {
 		const legacyUnmarked = { ...thinkingChange, operatorIntent: undefined };
 		const operatorChoice = { ...thinkingChange, operatorIntent: true };
-		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), modelChange("e1", null), legacyUnmarked]))).toBe(
-			false,
-		);
+		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), modelChange("e1", null), legacyUnmarked]))).toBe(false);
 		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), modelChange("e1", null), operatorChoice]))).toBe(false);
 		expect(isMetadataOnlyTranscript(jsonl([header("a", cwd), { ...thinkingChange, operatorIntent: false }]))).toBe(
 			true,
@@ -256,7 +254,12 @@ describe("excludeMetadataOnlySessions", () => {
 	});
 
 	it("keeps a session when the prefix read is incomplete (#8067 review)", async () => {
-		await writeSession("short-read", [header("short-read", cwd), modelChange("e1", null), thinkingChange, userMessage]);
+		await writeSession("short-read", [
+			header("short-read", cwd),
+			modelChange("e1", null),
+			thinkingChange,
+			userMessage,
+		]);
 		const listed = await SessionManager.listForResumePickerReadOnly(cwd, sessionDir);
 		class ShortReadReader extends FileSessionReader {
 			override async readTextPrefix(file: string, maxBytes: number): Promise<string> {
