@@ -1445,12 +1445,13 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("x='t]'; rm -rf /tmp/build-output/[$x", options).block).toBe(false);
 	});
 
-	it("keeps glob provenance when a quoted expansion comes from a globbed for-list", () => {
+	it("keeps glob provenance for quoted for-list loop values", () => {
 		for (const command of [
 			'for x in /home/*; do rm -rf "$x"; done',
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell syntax under test
 			'for x in /home/*; do rm -rf "${x}"; done',
 			'select x in /home/*; do rm -rf "$x"; done',
+			'for x in /home/*; do rm -rf "$x/sub"; done',
 		]) {
 			expect(checkRecursiveDeletion(command, options).block).toBe(true);
 		}
