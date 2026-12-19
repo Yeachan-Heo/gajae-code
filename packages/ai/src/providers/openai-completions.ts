@@ -1012,23 +1012,27 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (exact.has(stripped) || submittedToolNames.has(stripped)) return stripped;
 				return trimmed;
 			};
-			const resolveToolNameFragment = (previous: string, incoming: string): string => {
-				if (!previous) return incoming;
-				if (previous === incoming) return previous;
+			const resolveToolNameFragment = (
+				previous: string,
+				incoming: string,
+			): { name: string; conflict?: "conflicting" | "ambiguous" } => {
+				if (!previous) return { name: incoming };
+				if (previous === incoming) return { name: previous };
 				const combined = previous + incoming;
-				if (submittedToolNames.has(combined)) return combined;
+				if (submittedToolNames.has(combined)) return { name: combined };
 				if (submittedToolNames.has(incoming)) {
 					// Both the current prefix and the incoming fragment are complete
-					// offered names, but concatenating them is not offered. Fail closed
-					// rather than dispatching the old offered prefix.
-					if (submittedToolNames.has(previous)) return "";
-					return incoming;
+					// offered names, but concatenating them is not offered. Preserve an
+					// explicit conflict state instead of allowing schema inference later.
+					if (submittedToolNames.has(previous)) return { name: "", conflict: "conflicting" };
+					return { name: incoming };
 				}
 				if (isIntentPseudoToolName(incoming)) {
-					return submittedToolNames.has(previous) ? "" : previous;
+					return submittedToolNames.has(previous) ? { name: "", conflict: "ambiguous" } : { name: previous };
 				}
-				return incoming;
+				return { name: incoming };
 			};
+			const conflictingToolBlocks = new Set<ToolCall>();
 			const isPotentiallyAmbiguousToolName = (name: string): boolean => {
 				if (!name || isMissingToolName(name)) return true;
 				if (stripToolNamespace(name) !== name) return true;
@@ -1651,8 +1655,22 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 									}
 
 									const incomingName = toolCall.function?.name;
-									if (typeof incomingName === "string" && incomingName.length > 0) {
-										block.name = normalizeLiveToolName(resolveToolNameFragment(block.name, incomingName));
+									if (
+										typeof incomingName === "string" &&
+										incomingName.length > 0 &&
+										!conflictingToolBlocks.has(block)
+									) {
+										const resolvedName = resolveToolNameFragment(block.name, incomingName);
+										if (resolvedName.conflict) {
+											conflictingToolBlocks.add(block);
+											block.name = "";
+											block.incompleteArguments = true;
+											if (!block.incompleteArgumentsReason) {
+												block.incompleteArgumentsReason = resolvedName.conflict;
+											}
+										} else {
+											block.name = normalizeLiveToolName(resolvedName.name);
+										}
 									}
 									let delta = "";
 									if (toolCall.function?.arguments) {

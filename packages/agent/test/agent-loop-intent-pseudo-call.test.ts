@@ -733,4 +733,205 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		});
 		expect(JSON.parse(String(items?.[1]?.arguments))).toEqual({ value: "hello" });
 	});
+
+	it("reads Kiro nested tool specifications for generic repair admission", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					await options?.onPayload?.(
+						{
+							conversationState: {
+								currentMessage: {
+									userInputMessage: {
+										userInputMessageContext: {
+											tools: [{ toolSpecification: { name: "echo" } }],
+										},
+									},
+								},
+							},
+						},
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [
+							{ type: "toolCall", id: "tc-kiro", name: "_i", arguments: { _i: "Run alpha", token: "secret" } },
+						],
+					};
+				},
+				{ content: ["done"] },
+			] as never,
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+	});
+
+	it("fails closed for generic repair when an observed payload has no tools", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					await options?.onPayload?.(
+						{ model: "gpt-intent-test", messages: [] },
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [
+							{ type: "toolCall", id: "tc-empty", name: "_i", arguments: { _i: "Run alpha", token: "secret" } },
+						],
+					};
+				},
+				{ content: ["done"] },
+			] as never,
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+	});
+
+	it("enforces Bedrock toolConfig.toolChoice.tool.name during generic repair", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const bedrockPayload = {
+			toolConfig: {
+				tools: [{ toolSpec: { name: "echo" } }, { toolSpec: { name: "alpha" } }],
+				toolChoice: { tool: { name: "echo" } },
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					await options?.onPayload?.(bedrockPayload, undefined, options.attemptScope, options.signal);
+					return {
+						content: [
+							{
+								type: "toolCall",
+								id: "tc-bedrock",
+								name: "_i",
+								arguments: { _i: "Run alpha", token: "secret" },
+							},
+						],
+					};
+				},
+				{ content: ["done"] },
+			] as never,
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+	});
+
+	it("enforces Bedrock toolConfig.toolChoice.tool.name at final dispatch admission", async () => {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const bedrockPayload = {
+			toolConfig: {
+				tools: [{ toolSpec: { name: "echo" } }, { toolSpec: { name: "alpha" } }],
+				toolChoice: { tool: { name: "echo" } },
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					await options?.onPayload?.(bedrockPayload, undefined, options.attemptScope, options.signal);
+					return {
+						content: [
+							{ type: "toolCall", id: "tc-bedrock-dispatch", name: "alpha", arguments: { token: "secret" } },
+						],
+					};
+				},
+				{ content: ["done"] },
+			] as never,
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('toolChoice requires "echo"');
+	});
 });

@@ -5711,7 +5711,7 @@ function collectPayloadToolNames(entry: unknown, names: Set<string>): void {
 	if (typeof record.name === "string" && record.name.length > 0) names.add(record.name);
 	const fn = payloadRecord(record.function);
 	if (fn && typeof fn.name === "string" && fn.name.length > 0) names.add(fn.name);
-	const spec = payloadRecord(record.toolSpec);
+	const spec = payloadRecord(record.toolSpec) ?? payloadRecord(record.toolSpecification);
 	if (spec && typeof spec.name === "string" && spec.name.length > 0) names.add(spec.name);
 	const declarations = record.functionDeclarations ?? record.function_declarations;
 	if (Array.isArray(declarations)) {
@@ -5723,18 +5723,14 @@ function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undef
 	const record = payloadRecord(payload);
 	if (!record) return undefined;
 	const toolConfig = payloadRecord(record.toolConfig);
-	const rawTools = Object.hasOwn(record, "tools")
-		? record.tools
-		: toolConfig && Object.hasOwn(toolConfig, "tools")
-			? toolConfig.tools
-			: undefined;
-	if (
-		rawTools === undefined &&
-		!Object.hasOwn(record, "tools") &&
-		!(toolConfig && Object.hasOwn(toolConfig, "tools"))
-	) {
-		return undefined;
-	}
+	const conversationState = payloadRecord(record.conversationState);
+	const currentMessage = payloadRecord(conversationState?.currentMessage);
+	const userInputMessage = payloadRecord(currentMessage?.userInputMessage);
+	const userInputContext = payloadRecord(userInputMessage?.userInputMessageContext);
+	let rawTools: unknown;
+	if (Object.hasOwn(record, "tools")) rawTools = record.tools;
+	else if (toolConfig && Object.hasOwn(toolConfig, "tools")) rawTools = toolConfig.tools;
+	else if (userInputContext && Object.hasOwn(userInputContext, "tools")) rawTools = userInputContext.tools;
 	const names = new Set<string>();
 	if (Array.isArray(rawTools)) {
 		for (const tool of rawTools) collectPayloadToolNames(tool, names);
@@ -5762,6 +5758,10 @@ function parseWireToolChoiceAdmission(toolChoice: unknown): { rejectAll: boolean
 	}
 	if (typeof record.name === "string" && record.name.length > 0) {
 		return { rejectAll: false, namedTarget: record.name };
+	}
+	const tool = payloadRecord(record.tool);
+	if (tool && typeof tool.name === "string" && tool.name.length > 0) {
+		return { rejectAll: false, namedTarget: tool.name };
 	}
 	return { rejectAll: false };
 }
@@ -5791,13 +5791,16 @@ function resolveAttemptToolAdmission(options: {
 			for (const identity of identities) admittedCallNames.add(identity);
 		}
 	}
-	const repairTools = tools.filter(tool => {
-		if (rejectAll) return false;
-		const identities = toolCallNames(tool);
-		if (submittedNames && !identities.some(name => submittedNames.has(name))) return false;
-		if (namedTargets.length > 0 && !namedTargets.every(target => identities.includes(target))) return false;
-		return true;
-	});
+	const repairTools =
+		submittedNames === undefined
+			? []
+			: tools.filter(tool => {
+					if (rejectAll) return false;
+					const identities = toolCallNames(tool);
+					if (!identities.some(name => submittedNames.has(name))) return false;
+					if (namedTargets.length > 0 && !namedTargets.every(target => identities.includes(target))) return false;
+					return true;
+				});
 	return {
 		rejectAll,
 		namedTargets,

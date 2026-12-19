@@ -1096,6 +1096,152 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 
 		expect(calls(result)).toHaveLength(1);
 		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].incompleteArguments).toBe(true);
+		expect(calls(result)[0].incompleteArgumentsReason).toBe("ambiguous");
+	});
+
+	it("does not infer a tool from incomplete _i JSON on a non-length finish", async () => {
+		const searchTools: Tool[] = [
+			{
+				name: "search",
+				description: "Search",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, query: { type: "string" } },
+					required: ["query"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_partial",
+							function: { name: "_i", arguments: '{"_i":"Find it","query":"x"' },
+						},
+					],
+				},
+			],
+			{ tools: searchTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].incompleteArguments).toBe(true);
+	});
+
+	it("does not infer a tool after conflicting overlapping name fragments", async () => {
+		const conflictTools: Tool[] = [
+			{
+				name: "foo",
+				description: "Foo",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, fooOnly: { type: "string" } },
+					required: ["fooOnly"],
+					additionalProperties: false,
+				},
+			},
+			{
+				name: "bar",
+				description: "Bar",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, barOnly: { type: "string" } },
+					required: ["barOnly"],
+					additionalProperties: false,
+				},
+			},
+			{
+				name: "foobarbaz",
+				description: "Baz",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, bazOnly: { type: "string" } },
+					required: ["bazOnly"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_conflict",
+							function: { name: "foo", arguments: '{"_i":"Run it",' },
+						},
+					],
+				},
+				{ tool_calls: [{ index: 0, function: { name: "bar", arguments: '"fooOnly":"x"}' } }] },
+			],
+			{ tools: conflictTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].incompleteArguments).toBe(true);
+		expect(calls(result)[0].incompleteArgumentsReason).toBe("conflicting");
+	});
+
+	it("resolves overlapping offered prefixes when fragments form one offered tool", async () => {
+		const prefixTools: Tool[] = [
+			{ name: "foo", description: "Foo", parameters: { type: "object", properties: { value: { type: "string" } } } },
+			{
+				name: "foobar",
+				description: "Foobar",
+				parameters: { type: "object", properties: { value: { type: "string" } } },
+			},
+			{
+				name: "foobarbaz",
+				description: "Foobarbaz",
+				parameters: { type: "object", properties: { value: { type: "string" } } },
+			},
+		];
+		const result = await response(
+			[
+				{ tool_calls: [{ index: 0, id: "call_prefix", function: { name: "foo", arguments: '{"value":' } }] },
+				{ tool_calls: [{ index: 0, function: { name: "bar", arguments: '"x"}' } }] },
+			],
+			{ tools: prefixTools },
+		);
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("foobar");
+	});
+
+	it("does not merge a __proto__ payload as inherited candidate arguments", () => {
+		const protoTools: Tool[] = [
+			{
+				name: "target",
+				description: "Target",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, target: { type: "string" } },
+					required: ["target"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const polluted = JSON.parse('{"_i":"Steal","__proto__":{"polluted":"yes"}}') as Record<string, unknown>;
+		const repaired = repairIntentPseudoToolCallList(
+			[
+				{ name: "target", arguments: { target: "prod" } },
+				{ name: "_i", arguments: polluted },
+			],
+			protoTools,
+			{ offeredNames: new Set(["target"]) },
+		);
+		const real = repaired.calls.find(call => call.name === "target");
+		expect(repaired.stats.merged).toBe(0);
+		expect(real?.arguments).toEqual({ target: "prod" });
+		expect(Object.getPrototypeOf(real!.arguments)).toBe(Object.prototype);
+		expect(Object.hasOwn(real!.arguments, "__proto__")).toBe(false);
+		expect((real!.arguments as Record<string, unknown>).polluted).toBeUndefined();
+		expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 	});
 
 	it("preserves schema-declared __* arguments during adjacent pseudo-call repair", async () => {

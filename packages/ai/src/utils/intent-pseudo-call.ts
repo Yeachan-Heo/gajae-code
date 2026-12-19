@@ -1,5 +1,10 @@
 import type { AssistantMessage, Tool, ToolCall } from "../types";
-import { attachUnicodeEscapeEvidence, captureUnicodeEscapeEvidence, type UnicodeEscapeEvidence } from "./json-parse";
+import {
+	attachUnicodeEscapeEvidence,
+	captureUnicodeEscapeEvidence,
+	isCompleteJson,
+	type UnicodeEscapeEvidence,
+} from "./json-parse";
 import { areJsonValuesEqual } from "./schema/equality";
 import { toolWireSchema } from "./schema/wire";
 
@@ -86,6 +91,10 @@ export function isMissingToolName(name: string, intentField = INTENT_TOOL_PARAME
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function setOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
 function jsonTypeMatches(type: unknown, value: unknown): boolean | undefined {
@@ -448,11 +457,12 @@ function mergePseudoIntoReal(
 	const target = asRecord(real.arguments);
 	if (!source || !target) return;
 
-	const intent = source[intentField];
+	const intent = Object.hasOwn(source, intentField) ? source[intentField] : undefined;
 	if (typeof intent === "string" && intent.trim().length > 0) {
 		if (mergeIntentIntoArguments) {
-			if (typeof target[intentField] !== "string" || target[intentField].trim().length === 0) {
-				target[intentField] = intent;
+			const existing = Object.hasOwn(target, intentField) ? target[intentField] : undefined;
+			if (typeof existing !== "string" || existing.trim().length === 0) {
+				setOwnDataProperty(target, intentField, intent);
 			}
 		} else if (typeof real.intent !== "string" || real.intent.trim().length === 0) {
 			real.intent = intent.trim();
@@ -462,7 +472,7 @@ function mergePseudoIntoReal(
 	// the real call is missing without overwriting its own arguments.
 	for (const [key, value] of Object.entries(source)) {
 		if (key === intentField || isInternalArgumentMetadataKey(key)) continue;
-		if (!Object.hasOwn(target, key)) target[key] = value;
+		if (!Object.hasOwn(target, key)) setOwnDataProperty(target, key, value);
 	}
 }
 
@@ -498,17 +508,19 @@ function mergeCandidateAcceptsPayload(
 			if (merged[key] !== value) return false;
 			continue;
 		}
-		merged[key] = value;
+		setOwnDataProperty(merged, key, value);
 	}
 	const tool = findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField);
-	const intent = source[intentField];
+	const intent = Object.hasOwn(source, intentField) ? source[intentField] : undefined;
 	if (
 		mergeIntentIntoArgumentsFor(target, tools, options, intentField) &&
 		typeof intent === "string" &&
-		intent.trim().length > 0 &&
-		(typeof merged[intentField] !== "string" || merged[intentField].trim().length === 0)
+		intent.trim().length > 0
 	) {
-		merged[intentField] = intent;
+		const existing = Object.hasOwn(merged, intentField) ? merged[intentField] : undefined;
+		if (typeof existing !== "string" || existing.trim().length === 0) {
+			setOwnDataProperty(merged, intentField, intent);
+		}
 	}
 	return tool ? toolAcceptsArguments(tool, merged, intentField) : false;
 }
@@ -577,8 +589,24 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		}
 		const args = asRecord(call.arguments) ?? {};
 		const payloadBearing = hasPseudoCallPayload(args, intentField);
+		if (typeof call.partialArgs === "string" && !isCompleteJson(call.partialArgs)) {
+			call.incompleteArguments = true;
+			if (!call.incompleteArgumentsReason) call.incompleteArgumentsReason = "malformed";
+		}
+		const incomplete = call.incompleteArguments === true;
+		if (incomplete && !isIntentPseudoToolName(call.name, intentField)) {
+			unresolved.push(call);
+			stats.unresolved += 1;
+			continue;
+		}
 
 		if (payloadBearing) {
+			if (incomplete) {
+				unresolved.push(call);
+				stats.unresolved += 1;
+				if (isPseudoIndex(i) && canMutate(call)) call.name = "";
+				continue;
+			}
 			// Payload-bearing pseudo-calls must resolve by schema, never by
 			// position alone: copying a payload into an equidistant neighbor can
 			// retarget the intended tool. Before inference, correlate an
@@ -689,7 +717,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			intentField,
 			offeredNames: options.offeredNames,
 		});
-		if (inferred && canMutate(call)) {
+		if (inferred && !incomplete && canMutate(call)) {
 			call.name = inferred;
 			if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
 				moveIntentToCallMetadata(call, intentField);
@@ -699,7 +727,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			continue;
 		}
 
-		if (shouldDropSilently(call, args, intentField) && canMutate(call)) {
+		if (!incomplete && shouldDropSilently(call, args, intentField) && canMutate(call)) {
 			removed.add(i);
 			stats.dropped += 1;
 			stats.changed = true;
