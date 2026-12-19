@@ -321,6 +321,34 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("failed inline generation publication fences a stale first-plan writer until retry", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.manager.getCwd();
+		const sessionId = h.manager.getSessionId();
+		const input = { cwd, sessionId, brief: "Publish a plan after an interrupted inline stop" };
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (path.basename(args[0]) === "publication-generation.json") {
+				throw new Error("generation write failed");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toThrow("generation write failed");
+		} finally {
+			spy.mockRestore();
+		}
+		const marker = inlineGoalCancellationPath(cwd, sessionId, h.session.getGoalModeState()!.goal.id);
+		expect(await Bun.file(marker).json()).toMatchObject({ held: true, publicationPending: true });
+		await expect(createUltragoalPlan(input)).rejects.toThrow("held");
+		expect(await readUltragoalPlan(cwd, sessionId)).toBeNull();
+		await h.stop();
+		expect(h.errors).toEqual([]);
+		expect(await Bun.file(marker).json()).toEqual({ held: true });
+		const plan = await createUltragoalPlan(input);
+		expect(plan.goals).toHaveLength(1);
+	});
+
 	test("an inline marker alone cannot authorize model creation over an active goal", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const saved = h.session.getGoalModeState()!;

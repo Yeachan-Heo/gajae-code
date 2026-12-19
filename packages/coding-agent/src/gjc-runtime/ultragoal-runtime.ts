@@ -17,8 +17,10 @@ import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goal-mode-request";
 import {
 	cancellationEvidenceExists,
+	hasPendingInlineGoalCancellation,
 	humanCancellationPath,
 	inlineGoalCancellationEvidenceExists,
+	inlineGoalCancellationMarker,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
 } from "./ultragoal-cancellation";
@@ -793,7 +795,10 @@ export async function writePlan(
 			return writePlan(cwd, plan, resolvedSessionId, { ...options, lockHeld: true });
 		});
 	}
-	if (planHasCancellationEvidence(cwd, resolvedSessionId, plan)) {
+	if (
+		planHasCancellationEvidence(cwd, resolvedSessionId, plan) ||
+		hasPendingInlineGoalCancellation(cwd, resolvedSessionId)
+	) {
 		throw new Error("Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.");
 	}
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
@@ -1502,11 +1507,20 @@ export async function cancelUltragoalRun(
 			// A crash after either write still leaves the saved goal held; writing the
 			// generation first left a window where the persisted goal could restore and
 			// auto-continue before its cancellation marker existed.
-			if (confirmation.goalId) {
-				const file = inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId);
-				await writeJsonAtomic(file, { held: true }, { cwd });
+			const inlineMarker = confirmation.goalId
+				? inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId)
+				: undefined;
+			if (inlineMarker) {
+				await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(true), { cwd });
 			}
 			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
+			if (inlineMarker) {
+				try {
+					await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(false), { cwd });
+				} catch (error) {
+					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
+				}
+			}
 			onCommit();
 			return false;
 		}

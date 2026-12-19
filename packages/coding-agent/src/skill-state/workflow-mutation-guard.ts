@@ -3788,6 +3788,10 @@ const JS_FS_MUTATORS = new Set(
 		" ",
 	),
 );
+/** pathlib methods that mutate the receiver path or its parent entry. */
+const PYTHON_PATH_MUTATING_METHODS = new Set(
+	"unlink rmdir mkdir chmod lchmod rename symlink_to hardlink_to".split(" "),
+);
 
 function nextCallArg(code: string, end: number): { raw: string; end: number } | null {
 	let cursor = end;
@@ -3980,7 +3984,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		const unresolvedPathMethod =
 			language === "py" &&
 			code[receiverDot] === "." &&
-			(/^write_\w+$/.test(name) || name === "touch" || name === "open");
+			(/^write_\w+$/.test(name) || PYTHON_PATH_MUTATING_METHODS.has(name) || name === "touch" || name === "open");
 		if (unresolvedPathMethod && !recognizedPathMethodIndexes.has(index)) {
 			const callAt = skipCallGap(code, index + name.length);
 			if (code[callAt] === "(") {
@@ -4027,7 +4031,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				index += 1;
 				continue;
 			}
-			const method = /^\s*\.\s*(write_\w+|open|touch)\s*\(/.exec(code.slice(ctor.after));
+			const method =
+				/^\s*\.\s*(write_\w+|open|touch|unlink|rmdir|mkdir|chmod|lchmod|rename|replace|symlink_to|hardlink_to)\s*\(/.exec(
+					code.slice(ctor.after),
+				);
 			if (method) {
 				if (ctor.parts.length > 1) {
 					recognizedPathMethodIndexes.add(ctor.after + method[0].indexOf(method[1]));
@@ -4038,6 +4045,12 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 					const receiver = literalPathReceiver(ctor.parts);
 					if (writes === null || receiver === null || receiver.length === 0) targets.unknown = true;
 					else addPath(targets, receiver);
+					if (method[1] === "rename" || method[1] === "replace") {
+						const callAt = ctor.after + method[0].indexOf("(");
+						const destination = readArg(code, callAt + 1);
+						if (!destination) targets.unknown = true;
+						else literalWrite(targets, destination.raw, true);
+					}
 				}
 			}
 			// Extra segments stay in the argument walk so a nested mutator is still recorded.

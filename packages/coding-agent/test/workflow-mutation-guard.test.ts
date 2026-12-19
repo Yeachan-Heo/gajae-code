@@ -1255,6 +1255,35 @@ describe("workflow mutation guard", () => {
 					code: 'from pathlib import Path\nmarker = Path(".gjc") / "_session-session-a" / "ultragoal" / "human-cancellation.json"\nmarker.write_text("{}")\n',
 				},
 			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nmarker = Path(".gjc/_session-session-a/ultragoal/human-cancellation.json")\nmarker.unlink()\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nfor p in Path(".gjc/_session-session-a/ultragoal").glob("inline-cancellation-*.json"):\n    p.unlink()\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\n[next(Path(".gjc/_session-session-a/ultragoal").glob("inline-cancellation-*.json")).unlink()]\n',
+				},
+			],
+			[
+				"eval",
+				{
+					cells: [
+						{
+							language: "py",
+							code: 'from pathlib import Path\nPath(".gjc/_session-session-a/ultragoal").glob("inline-cancellation-*.json").__next__().unlink()\n',
+						},
+					],
+				},
+			],
 			["python", { code: "import os\nos.system(command)\n" }],
 			[
 				"eval",
@@ -1289,9 +1318,25 @@ describe("workflow mutation guard", () => {
 			expect(decision.blocked, `${name} ${JSON.stringify(args)}`).toBe(true);
 			expect(decision.reason, `${name} ${JSON.stringify(args)}`).toBe("unknown-target");
 		}
+		const direct = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: {
+				code: 'from pathlib import Path\nPath(".gjc/_session-session-a/ultragoal/human-cancellation.json").unlink()\n',
+			},
+		});
+		expect(direct.blocked).toBe(true);
+		expect(direct.reason).toBe("gjc-target");
 
 		for (const [name, args] of [
 			["python", { code: 'p = "src/product.ts"\nopen(p, "r").read()\n' }],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nfor p in Path("src").glob("*.ts"):\n    print(p.read_text())\n',
+				},
+			],
 			["eval", { cells: [{ language: "js", code: 'console.log("ok")' }] }],
 		] as const) {
 			const decision = await getWorkflowMutationDecision({
@@ -2203,6 +2248,7 @@ describe("bash scanner quoting model", () => {
 			["python", { code: 'write("src/product.ts", "x")\n' }],
 			["python", { code: 'open("src/product.ts", "w").write("x")\n' }],
 			["python", { code: 'from pathlib import Path\nPath("src/product.ts").write_text("x")\n' }],
+			["python", { code: 'from pathlib import Path\nPath("src/product.ts").unlink()\n' }],
 			["python", { code: 'os.remove("src/product.ts")\n' }],
 			["python", { code: 'shutil.copy("/tmp/ralplan-scratch.md", "src/product.ts")\n' }],
 			["python", { code: 'os.rename("/tmp/ralplan-scratch.md", "src/product.ts")\n' }],
