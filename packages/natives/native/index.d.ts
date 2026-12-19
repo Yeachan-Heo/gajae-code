@@ -1529,10 +1529,11 @@ export declare enum FileType {
 }
 
 /**
- * Take an exclusive POSIX `flock` on an already-open descriptor, waiting at
- * most `timeout_ms` for another holder. This is the inode-level fence shared
- * by plain transcript appends and [`exact_replace_path`]'s destination lock,
- * independent of any per-home lock namespace. Returns `""` on success,
+ * Take an exclusive POSIX `flock` on an already-open descriptor.
+ *
+ * Waits at most `timeout_ms` for another holder. This is the inode-level fence
+ * shared by plain transcript appends and [`exact_replace_path`]'s destination
+ * lock, independent of any per-home lock namespace. Returns `""` on success,
  * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
  * `"unsupported"` on platforms with no advisory flock.
  */
@@ -1801,6 +1802,20 @@ export interface GrepResult {
  */
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
+/** One environment entry passed to [`spawn_hidden_process`]. */
+export interface HiddenProcessEnvEntry {
+  key: string
+  value: string
+}
+
+/** Exit outcome reported when a hidden-console child ends. */
+export interface HiddenProcessExit {
+  /** Exit code, or `null` when the process ended on a POSIX signal. */
+  code?: number
+  /** POSIX signal name, if any. Always `null` on Windows. */
+  signal?: string
+}
+
 /**
  * Highlight code and return ANSI-colored lines.
  *
@@ -2063,6 +2078,9 @@ export declare enum KeyEventType {
   /** Key release event. */
   Release = 3
 }
+
+/** Terminates a process started by [`spawn_hidden_process`]. */
+export declare function killHiddenProcess(pid: number): boolean
 
 /** Observable counters for the internal known-good N-API frame lane. */
 export interface KnownGoodFrameStats {
@@ -3293,6 +3311,17 @@ export declare function snapshotDirectoryTree(path: string): NativeDirectoryTree
  * Enumeration stops at the first non-dot child; no child is opened or read.
  */
 export declare function snapshotEmptyDirectory(path: string): NativeDirectoryTreeResult
+
+/**
+ * Spawns `exe` with a hidden console (Windows) and no Bun job ownership.
+ *
+ * `env`, when present, replaces the inherited environment. Standard input,
+ * output and error are connected to the null device. The returned pid is the
+ * spawned process itself; `on_exit` receives its exit status once it
+ * terminates. The console is a real hidden console inherited by console
+ * descendants, not a windowless `CREATE_NO_WINDOW` console.
+ */
+export declare function spawnHiddenProcess(exe: string, args: Array<string>, cwd: string | undefined | null, env: Array<HiddenProcessEnvEntry> | undefined | null, onExit: ((error: Error | null, exit: HiddenProcessExit) => void)): number
 
 /**
  * Unified-diff hunks with jsdiff

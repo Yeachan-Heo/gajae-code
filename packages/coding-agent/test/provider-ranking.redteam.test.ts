@@ -328,6 +328,7 @@ describe("/provider preset CLI surface", () => {
 			"kunavo",
 			"litellm",
 			"llmtr",
+			"morse",
 			"openai-compatible-proxy",
 			"requesty",
 			"runcrate",
