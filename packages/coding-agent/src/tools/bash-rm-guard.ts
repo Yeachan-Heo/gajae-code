@@ -973,7 +973,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 				if (!whole && option.globbed) return unknown();
 				const { text } = option;
 				if (text === undefined) return option;
-				if (part.quoted) return literal(text);
+				if (part.quoted) return option.globbed ? option : literal(text);
 				// Field splitting precedes pathname expansion. Do not guess word boundaries.
 				const separators = lookupVariable("IFS", state);
 				if (

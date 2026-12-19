@@ -1445,6 +1445,19 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("x='t]'; rm -rf /tmp/build-output/[$x", options).block).toBe(false);
 	});
 
+	it("keeps glob provenance when a quoted expansion comes from a globbed for-list", () => {
+		for (const command of [
+			'for x in /home/*; do rm -rf "$x"; done',
+			'for x in /home/*; do rm -rf "${x}"; done',
+			'select x in /home/*; do rm -rf "$x"; done',
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion('for x in /tmp/build-output/*; do rm -rf "$x"; done', options).block).toBe(
+			false,
+		);
+	});
+
 	it("scans long unmatched-bracket words linearly", () => {
 		const command = `rm -rf /tmp/build-output/${"[".repeat(30000)}`;
 		const started = performance.now();
