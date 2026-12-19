@@ -55,6 +55,55 @@ export function modelProfileRoleWriteKey(settingsPath: ModelProfileRoleWriteSett
 	return `${settingsPath}:${role}`;
 }
 
+function modelProfileRoleNamesFromRecord(value: unknown): string[] {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+	return Object.keys(value as Record<string, unknown>);
+}
+
+export function modelProfileRoleWriteRolesForValue(
+	settingsPath: ModelProfileRoleWriteSettingsPath,
+	...values: readonly unknown[]
+): Array<readonly [ModelProfileRoleWriteSettingsPath, string]> {
+	const roles = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+	for (const value of values) {
+		for (const role of modelProfileRoleNamesFromRecord(value)) {
+			const key = modelProfileRoleWriteKey(settingsPath, role);
+			if (!roles.has(key)) roles.set(key, [settingsPath, role]);
+		}
+	}
+	return [...roles.values()];
+}
+
+export function modelProfileRoleWriteRolesForPatches(
+	current: Readonly<Record<string, unknown>>,
+	patches: readonly SettingsAtomicPatch[],
+): Array<readonly [ModelProfileRoleWriteSettingsPath, string]> {
+	const roles = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+	const add = (settingsPath: ModelProfileRoleWriteSettingsPath, role: string) => {
+		if (!role) return;
+		const key = modelProfileRoleWriteKey(settingsPath, role);
+		if (!roles.has(key)) roles.set(key, [settingsPath, role]);
+	};
+	const addRecord = (settingsPath: ModelProfileRoleWriteSettingsPath, value: unknown) => {
+		for (const role of modelProfileRoleNamesFromRecord(value)) add(settingsPath, role);
+	};
+	for (const patch of patches) {
+		const value = patch.op === "set" ? patch.value : undefined;
+		if (patch.path === "modelRoles") {
+			addRecord("modelRoles", rawValueAtPath(current, "modelRoles"));
+			addRecord("modelRoles", value);
+		} else if (patch.path === "task.agentModelOverrides") {
+			addRecord("task.agentModelOverrides", rawValueAtPath(current, "task.agentModelOverrides"));
+			addRecord("task.agentModelOverrides", value);
+		} else if (patch.path.startsWith("modelRoles.")) {
+			add("modelRoles", patch.path.slice("modelRoles.".length));
+		} else if (patch.path.startsWith("task.agentModelOverrides.")) {
+			add("task.agentModelOverrides", patch.path.slice("task.agentModelOverrides.".length));
+		}
+	}
+	return [...roles.values()];
+}
+
 export function validateDurableModelProfileRoleWrites(value: unknown): DurableModelProfileRoleWrites | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const record = value as Record<string, unknown>;

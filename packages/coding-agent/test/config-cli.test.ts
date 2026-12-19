@@ -142,6 +142,40 @@ describe("config CLI schema coverage", () => {
 		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual(roleWrites);
 	});
 
+	it("advances and persists role-write generations for generic role-record config writes", async () => {
+		vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await runConfigCommand({
+			action: "set",
+			key: "task.agentModelOverrides",
+			value: '{"executor":"provider/durable"}',
+			flags: { json: true },
+		});
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "task.agentModelOverrides:executor": 1 },
+		});
+
+		await runConfigCommand({
+			action: "set",
+			key: "task.agentModelOverrides",
+			value: '{"executor":"provider/durable"}',
+			flags: { json: true },
+		});
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "task.agentModelOverrides:executor": 2 },
+		});
+
+		const persisted = YAML.parse(await fs.readFile(path.join(testAgentDir, "config.yml"), "utf8")) as {
+			modelProfile?: { roleWrites?: unknown };
+		};
+		expect(persisted.modelProfile?.roleWrites).toEqual({
+			schemaVersion: 1,
+			generations: { "task.agentModelOverrides:executor": 2 },
+		});
+	});
+
 	it("sets and gets record settings as JSON objects", async () => {
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 		const recordValue = '{"default":"claude-opus-4-6"}';

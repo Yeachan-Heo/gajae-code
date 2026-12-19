@@ -4630,6 +4630,90 @@ describe("model profile activation", () => {
 		expect(session.getActiveModelProfile()).toBeUndefined();
 	});
 
+	test.each([
+		[
+			"whole-record settings.set",
+			"task.agentModelOverrides",
+			(settings: Settings) => {
+				settings.set("task.agentModelOverrides", { ...settings.getGlobal("task.agentModelOverrides") });
+			},
+		],
+		[
+			"sub-path settings.set",
+			"task.agentModelOverrides.executor",
+			(settings: Settings) => {
+				settings.set("task.agentModelOverrides.executor" as never, "provider-c/durable-executor" as never);
+			},
+		],
+	])("materialization preserves a same-value %s role write made after staging", async (_label, _path, writeSameValue) => {
+		const session = fakeSession();
+		const settings = Settings.isolated({
+			"modelProfile.default": "profile-a",
+			"task.agentModelOverrides": { executor: "provider-c/durable-executor" },
+		});
+		await activateModelProfile({ session, modelRegistry: fakeRegistry(), settings, profileName: "profile-a" });
+		expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe("provider-b/executor");
+		const originalCommit = settings.commitAtomicBatchWithCurrent.bind(settings);
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockImplementationOnce(async build => {
+			writeSameValue(settings);
+			return originalCommit(build);
+		});
+
+		const materialized = await materializeActiveModelProfileAssignment({
+			session,
+			settings,
+			role: "default",
+			selector: "provider-c/default",
+		});
+
+		expect(materialized).toBe(true);
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBe("provider-c/durable-executor");
+	});
+
+	test("generic role writes advance durable role-write generations for same-value reassertions", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "provider-a/default" },
+			"task.agentModelOverrides": { planner: "provider-b/planner" },
+		});
+
+		settings.set("modelRoles", { default: "provider-a/default" });
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "modelRoles:default": 1 },
+		});
+
+		settings.setModelRole("default", "provider-a/default");
+		settings.setGlobalModelRole("default", "provider-a/default");
+		settings.setAgentModelOverride("planner", "provider-b/planner");
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: {
+				"modelRoles:default": 3,
+				"task.agentModelOverrides:planner": 1,
+			},
+		});
+
+		await settings.commitAtomicBatchWithCurrent(() => [
+			{ path: "modelRoles", op: "set", value: { default: "provider-a/default" } },
+		]);
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: {
+				"modelRoles:default": 4,
+				"task.agentModelOverrides:planner": 1,
+			},
+		});
+
+		await settings.setGlobalModelRoleAndFlush("default", "provider-a/default");
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: {
+				"modelRoles:default": 5,
+				"task.agentModelOverrides:planner": 1,
+			},
+		});
+	});
+
 	test("materializing one profile assignment concretizes every remaining bare alias before clearing ownership", async () => {
 		const selected = model("provider-b", "shared-model");
 		const registry = {
