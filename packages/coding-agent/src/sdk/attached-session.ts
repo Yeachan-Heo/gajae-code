@@ -458,6 +458,8 @@ export class AttachedSession {
 	#transport: AttachedSessionTransport | undefined;
 	#lifecycle: SessionLifecycleService | undefined;
 	#closeAuthority: { endpointGeneration: number; endpointIncarnation: string } | undefined;
+	#closeAuthorityObservedGeneration: number | undefined;
+	#closeAuthorityStale = false;
 	#routerDeps: SessionRouterDeps | undefined;
 	#attachmentReadyTimeoutMs: number;
 	#router: SessionRouter | undefined;
@@ -507,6 +509,7 @@ export class AttachedSession {
 		this.#transport = options.transport;
 		this.#lifecycle = options.lifecycle;
 		this.#closeAuthority = options.closeAuthority;
+		this.#closeAuthorityObservedGeneration = options.closeAuthority ? 0 : undefined;
 		this.#routerDeps = options.routerDeps;
 		this.#attachmentReadyTimeoutMs = options.attachmentReadyTimeoutMs ?? DEFAULT_ATTACHMENT_READY_TIMEOUT_MS;
 		this.#label = options.sessionId;
@@ -1214,7 +1217,21 @@ export class AttachedSession {
 		}
 	}
 
+	#refreshCloseAuthorityAfterStaleRejection(): void {
+		if (
+			!this.#closeAuthorityStale ||
+			!this.#closeAuthority ||
+			this.#closeAuthorityObservedGeneration === undefined ||
+			this.#generation === this.#closeAuthorityObservedGeneration
+		)
+			return;
+		this.#closeAuthority = undefined;
+		this.#closeAuthorityObservedGeneration = undefined;
+		this.#closeAuthorityStale = false;
+	}
+
 	async #closeViaLifecycle(): Promise<Record<string, unknown>> {
+		this.#refreshCloseAuthorityAfterStaleRejection();
 		const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
 		let authority = this.#closeAuthority;
 		if (!authority) {
@@ -1243,6 +1260,8 @@ export class AttachedSession {
 				endpointIncarnation: row.endpointIncarnation,
 			};
 			this.#closeAuthority = authority;
+			this.#closeAuthorityObservedGeneration = this.#generation;
+			this.#closeAuthorityStale = false;
 		}
 		const outcome = await lifecycle.close({
 			actor: ATTACH_LIFECYCLE_ACTOR,
@@ -1254,7 +1273,13 @@ export class AttachedSession {
 				endpointIncarnation: authority.endpointIncarnation,
 			},
 		});
-		if (!outcome.ok) throw new AttachedSessionError(outcome.error.code, outcome.error.message);
+		if (!outcome.ok) {
+			if (outcome.certainty === "terminal" && outcome.error.code === "endpoint_stale") {
+				this.#closeAuthorityStale = true;
+				this.#refreshCloseAuthorityAfterStaleRejection();
+			}
+			throw new AttachedSessionError(outcome.error.code, outcome.error.message);
+		}
 		return isRecord(outcome.result) ? outcome.result : {};
 	}
 

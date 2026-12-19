@@ -1,9 +1,10 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { visibleWidth } from "@gajae-code/tui";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { formatAttachTerminalError } from "../src/commands/attach";
-import { AttachTerminalComponent } from "../src/modes/attached-session-mode";
+import { AttachTerminalComponent, runAttachedSessionTerminal } from "../src/modes/attached-session-mode";
 import { initTheme } from "../src/modes/theme/theme";
-import { AttachedSession, type AttachedSessionTransport } from "../src/sdk/attached-session";
+import { AttachedSession, AttachedSessionError, type AttachedSessionTransport } from "../src/sdk/attached-session";
 
 beforeAll(() => initTheme());
 
@@ -647,6 +648,42 @@ describe("attached session terminal mode", () => {
 		expect(cancelCtx.transport.operatorAborts).toEqual(["turn"]);
 		expect(cancelCtx.transport.closeCalls).toBe(0);
 		await cancelCtx.dispose();
+	});
+
+	test("keeps the attach terminal alive in a retrying state after a readiness timeout and recovers", async () => {
+		const terminal = new VirtualTerminal(120, 36);
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		const startSpy = spyOn(attached, "start").mockRejectedValueOnce(
+			new AttachedSessionError(
+				"timeout",
+				"Timed out waiting for SDK session child-1 to attach; background retries continue.",
+			),
+		);
+		const running = runAttachedSessionTerminal(attached, { terminal });
+		try {
+			await waitFor(() => {
+				const screen = terminal.getViewport().join("\n");
+				return screen.includes("[connecting…]") && screen.includes("retrying until it becomes available");
+			});
+			expect(attached.connectionState).toBe("connecting");
+			attached.receiveAttachment(7, false);
+			await waitFor(() => terminal.getViewport().join("\n").includes("[connected]"));
+			expect(attached.connectionState).toBe("attached");
+			terminal.sendInput("\x03");
+			await Promise.race([running.then(() => "done" as const), Bun.sleep(2_000).then(() => "timeout" as const)]);
+			expect(attached.connectionState).toBe("closed");
+		} finally {
+			startSpy.mockRestore();
+			terminal.sendInput("\x03");
+			await Promise.race([running, Bun.sleep(100)]);
+		}
 	});
 
 	test("shows reconnect and unavailable state feedback and recovers after reattachment", async () => {
