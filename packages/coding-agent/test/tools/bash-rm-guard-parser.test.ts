@@ -1449,6 +1449,52 @@ describe("recursive deletion preflight (parser only)", () => {
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", options).block).toBe(false);
 	});
 
+	it("does not treat a lone bracket as a glob", () => {
+		for (const command of [
+			'i=0; while [ "$i" -lt 2000 ]; do printf x; i=$((i + 1)); done',
+			"if [ -f /tmp/build-output ]; then rm -rf /tmp/build-output; fi",
+			"rm -rf /tmp/build-output/[",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		}
+		expect(checkRecursiveDeletion("rm -rf /home/age[n]t", options).block).toBe(true);
+		expect(checkRecursiveDeletion("x=n; rm -rf /home/age[$x]t", options).block).toBe(true);
+	});
+
+	it("treats unquoted assignment expansions as active pattern characters", () => {
+		for (const command of [
+			"x='t]'; rm -rf /home/agen[$x",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell syntax under test
+			"x='['; rm -rf /home/agen${x}t]",
+			"x=']'; rm -rf /home/agen[t$x",
+			// The assignment carries a backslash, so fail closed rather than guess its pattern provenance.
+			"x='t\\]'; rm -rf /home/agen\\[$x",
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion("x='t]'; rm -rf /tmp/build-output/[$x", options).block).toBe(false);
+	});
+
+	it("keeps glob provenance for quoted for-list loop values", () => {
+		for (const command of [
+			'for x in /home/*; do rm -rf "$x"; done',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal shell syntax under test
+			'for x in /home/*; do rm -rf "${x}"; done',
+			'select x in /home/*; do rm -rf "$x"; done',
+			'for x in /home/*; do rm -rf "$x/sub"; done',
+		]) {
+			expect(checkRecursiveDeletion(command, options).block).toBe(true);
+		}
+		expect(checkRecursiveDeletion('for x in /tmp/build-output/*; do rm -rf "$x"; done', options).block).toBe(false);
+	});
+
+	it("scans long unmatched-bracket words linearly", () => {
+		const command = `rm -rf /tmp/build-output/${"[".repeat(30000)}`;
+		const started = performance.now();
+		expect(checkRecursiveDeletion(command, options).block).toBe(false);
+		expect(performance.now() - started).toBeLessThan(1000);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"continues PATH lookup past a non-executable decoy when classifying rm",
 		async () => {

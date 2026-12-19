@@ -99,6 +99,7 @@ export class BtwPanelComponent extends Container {
 
 	#rebuild(): void {
 		this.clear();
+		this.#streamingContent = new Container();
 		this.addChild(new DynamicBorder(str => theme.fg("dim", str)));
 		this.addChild(new Spacer(1));
 		for (const turn of this.#completedTurns) {
@@ -117,8 +118,24 @@ export class BtwPanelComponent extends Container {
 	}
 
 	#updateStreamingContent(requestRender = true): void {
-		this.#streamingContent.clear();
-		this.#streamingContent.addChild(this.#contentComponent(this.#state, this.#answer, this.#errorMessage));
+		const text = replaceTabs(this.#answer).trim();
+		if (this.#state === "running" && text) {
+			const existing = this.#streamingContent.children[0];
+			if (existing instanceof Markdown) {
+				existing.setText(text, { streaming: true });
+			} else {
+				this.#streamingContent.clear();
+				const markdown = new Markdown("", 1, 0, getMarkdownTheme());
+				markdown.setOnStaleThrottle(() => {
+					if (!this.#closed) this.#tui.requestRender();
+				});
+				markdown.setText(text, { streaming: true });
+				this.#streamingContent.addChild(markdown);
+			}
+		} else {
+			this.#streamingContent.clear();
+			this.#streamingContent.addChild(this.#contentComponent(this.#state, this.#answer, this.#errorMessage));
+		}
 		if (requestRender) this.#tui.requestRender();
 	}
 
@@ -164,7 +181,6 @@ export class BtwPanelComponent extends Container {
 			const waiting = state === "running" ? `${theme.status.pending} Waiting for response…` : "No text returned.";
 			return new Text(theme.fg("dim", waiting), 1, 0);
 		}
-		if (state === "running") return new Text(text, 1, 0);
 		return new Markdown(text, 1, 0, getMarkdownTheme());
 	}
 }
