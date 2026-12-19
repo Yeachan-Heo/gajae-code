@@ -21,7 +21,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 	});
 
-	it("preserves recognized stack frames and masks later non-frame lines after unterminated quoted values", () => {
+	it("masks frame-shaped continuations and later lines after unterminated quoted values", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {
 				const input = [
@@ -31,12 +31,9 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					"after=keep",
 				].join(newline);
 				expect(redact(input)).toBe(
-					[
-						"database: postgresql+asyncpg://host/db",
-						'password="«redacted»',
-						"    at stackFrame (file.ts:1:2)",
-						"«redacted»",
-					].join(newline),
+					["database: postgresql+asyncpg://host/db", 'password="«redacted»', "«redacted»", "«redacted»"].join(
+						newline,
+					),
 				);
 			}
 			expect(redact('token: "prefix\n  continuation-secret\nend"')).toBe(
@@ -61,7 +58,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					"Error: boom",
 					'password: "«redacted»',
 					"«redacted»",
-					"    at keptFrame (app.ts:3:1)",
+					"«redacted»",
 				]);
 			}
 		}
@@ -83,7 +80,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					'password: "«redacted»',
 					"«redacted»",
 					"«redacted»",
-					"    at keptFrame (app.ts:3:1)",
+					"«redacted»",
 				]);
 			}
 			expect(redact('password: "unterminated\ndebug=opaque-secret').split("\n")).toEqual([
@@ -93,7 +90,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
-	it("requires a full-line stack frame with a source location and masks later non-frame continuations", () => {
+	it("masks frame-shaped continuations inside unterminated quoted credentials", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {
 				const input = [
@@ -131,16 +128,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					"«redacted»",
 					"«redacted»",
 					"«redacted»",
-					"    at keptFrame (app.ts:3:1)",
 					"«redacted»",
-					"    at laterFrame (app.ts:4:1)",
+					"«redacted»",
+					"«redacted»",
 					"«redacted»",
 				]);
 			}
 		}
 	});
 
-	it("recognizes genuine synthetic stack frames but not frame-shaped opening lines", () => {
+	it("masks synthetic stack-frame shapes inside unterminated quoted credentials", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {
 				const frames = [
@@ -150,9 +147,28 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					"    at fn (node:internal/process/task_queues:105:5)",
 				];
 				const redacted = redact(['password: "operating-secret', ...frames].join(newline));
-				expect(redacted.split(/\r?\n/)).toEqual(['password: "«redacted»', ...frames]);
+				expect(redacted.split(/\r?\n/)).toEqual(['password: "«redacted»', ...frames.map(() => "«redacted»")]);
 			}
 			expect(redact('password="    at frame (file.ts:1:2)\nnext-secret')).toBe('password="«redacted»\n«redacted»');
+		}
+	});
+
+	it("masks escaped interior quotes and keeps ambiguous continuations masked", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const escapedOpening = `password=\\"prefix\\"\\${newline}leak=opaque-secret`;
+				const escapedOddInterior = `password=\\"prefix\\\\\\"${newline}leak=opaque-secret`;
+				for (const input of [escapedOpening, escapedOddInterior]) {
+					for (const secret of ["prefix", "leak=opaque-secret"]) expect(redact(input)).not.toContain(secret);
+					const lines = redact(input).split(/\r?\n/);
+					expect(lines[0]).toContain("«redacted»");
+					expect(lines[1]).toBe("«redacted»");
+				}
+				const evenClosing = `password=\\"prefix\\\\"${newline}next=keep`;
+				const redacted = redact(evenClosing);
+				expect(redacted).not.toContain("prefix");
+				expect(redacted.split(/\r?\n/)[1]).toBe("next=keep");
+			}
 		}
 	});
 

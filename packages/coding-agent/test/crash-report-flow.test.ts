@@ -593,7 +593,54 @@ describe("report body message class", () => {
 		expect(rendered).not.toContain("unterminated");
 		expect(rendered).not.toContain(secret);
 		expect(rendered).toContain('password: "«redacted»');
-		expect(rendered).toContain("keptFrame");
+		expect(rendered).not.toContain("keptFrame");
+	});
+
+	it("redacts escaped-delimiter continuations in report bodies", async () => {
+		const newline = "\n";
+		const backslash = "\\";
+		const quote = '"';
+		const message = `boom${newline}password=${backslash}${quote}prefix${backslash}${quote}${backslash}${newline}leak=opaque-secret`;
+		const stack = "    at keptFrame (app.ts:3:1)";
+		const fingerprint = computeCrashFingerprint({ name: "Error", message, stack });
+		const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));
+		const paths: CrashStatePaths = {
+			index: path.join(dir, "gjc-crash-index.json"),
+			events: path.join(dir, "gjc-crash-events.jsonl"),
+			crashLog: path.join(dir, "gjc-crash.log"),
+		};
+		appendCrashEvent(
+			{
+				kind: "occurrence",
+				fingerprint: fingerprint.fingerprint,
+				fpv: fingerprint.version,
+				recordId: RECORD_ID,
+				at: NOW - 1000,
+				errorName: "Error",
+				messageClass: fingerprint.messageClass,
+			},
+			paths.events,
+		);
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: boom\n` +
+				`password=${backslash}${quote}prefix${backslash}${quote}${backslash}${newline}leak=opaque-secret\n${stack}\n` +
+				`${formatCrashRecordMarker(fingerprint.fingerprint, fingerprint.version, RECORD_ID)}\n\n`,
+		);
+		const h: Harness = { paths, snapshotDir: dir, output: [], ghCalls: [] };
+		const outcome = await runCrashReportFlow({
+			io: scriptedIo(h, { selects: [0, 0], confirms: [false], inputs: ["", "", "", "", ""] }),
+			paths,
+			snapshotDir: dir,
+			runGh: gh(h, {}),
+			interactive: true,
+			environment: ENVIRONMENT,
+			now: () => new Date(NOW),
+		});
+		expect(outcome.status).toBe("cancelled");
+		const rendered = h.output.join("");
+		for (const secret of ["prefix", "leak=opaque-secret", "keptFrame"]) expect(rendered).not.toContain(secret);
+		expect(rendered).toContain("«redacted»");
 	});
 
 	it("redacts assignment-shaped credential continuations when constructing a report body", async () => {
@@ -641,11 +688,11 @@ describe("report body message class", () => {
 			expect(rendered).not.toContain("opaque-secret");
 			expect(rendered).not.toContain("debug=");
 			expect(rendered).toContain('password: "«redacted»');
-			expect(rendered).toContain("    at keptFrame (app.ts:4:1)");
+			expect(rendered).not.toContain("keptFrame");
 		}
 	});
 
-	it("requires full-line frames and masks later non-frame continuations in report bodies", async () => {
+	it("masks frame-shaped continuations in report bodies", async () => {
 		for (const newline of ["\n", "\r\n"]) {
 			const keptFrame = "    at keptFrame (app.ts:5:1)";
 			const laterFrame = "    at laterFrame (app.ts:7:1)";
@@ -716,9 +763,9 @@ describe("report body message class", () => {
 				expect(rendered).not.toContain(secret);
 			}
 			expect(rendered).toContain('password: "«redacted»');
-			expect(rendered).toContain(keptFrame);
-			expect(rendered).toContain(laterFrame);
-			expect(rendered).toContain(stackFrame);
+			expect(rendered).not.toContain("keptFrame");
+			expect(rendered).not.toContain("laterFrame");
+			expect(rendered).not.toContain("stackFrame");
 		}
 	});
 });

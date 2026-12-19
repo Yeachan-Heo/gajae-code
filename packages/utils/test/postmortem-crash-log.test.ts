@@ -1105,7 +1105,7 @@ describe("recordFatalCrash", () => {
 		expect(contents).toContain("note=keep-this");
 	});
 
-	it("redacts unterminated quoted credentials without consuming a diagnostic stack frame", async () => {
+	it("redacts unterminated quoted credentials through ambiguous continuations", async () => {
 		for (const credential of [
 			'password="hunter2secret',
 			String.raw`password=\"hunter2secret`,
@@ -1120,7 +1120,7 @@ describe("recordFatalCrash", () => {
 				const contents = await Bun.file(target).text();
 				expect(contents).not.toContain("hunter2secret");
 				expect(contents).toContain("«redacted»");
-				expect(contents).toContain("keptFrame (app.ts:3:1)");
+				expect(contents).not.toContain("keptFrame (app.ts:3:1)");
 			}
 		}
 	});
@@ -1145,11 +1145,25 @@ describe("recordFatalCrash", () => {
 			expect(contents).toContain("«redacted»");
 			expect(contents).not.toContain("unterminated");
 			expect(contents).not.toContain(secret);
-			expect(contents).toContain("keptFrame (app.ts:3:1)");
+			expect(contents).not.toContain("keptFrame (app.ts:3:1)");
 		}
 	});
 
-	it("masks near-miss assignments and prose inside unterminated credentials without dropping stack frames", () => {
+	it("masks escaped-delimiter continuations after escaped interior quotes in persisted crash logs", async () => {
+		for (const newline of ["\n", "\r\n"]) {
+			const target = tempCrashLog();
+			const backslash = "\\";
+			const quote = '"';
+			const message = `password=${backslash}${quote}prefix${backslash}${quote}${backslash}${newline}leak=opaque-secret`;
+			recordFatalCrash("Uncaught Exception", new Error(message), { path: target });
+			const contents = await Bun.file(target).text();
+			expect(contents).not.toContain("prefix");
+			expect(contents).not.toContain("opaque-secret");
+			expect(contents).toContain("«redacted»");
+		}
+	});
+
+	it("masks near-miss assignments and prose inside unterminated credentials through EOF", () => {
 		for (const credential of [
 			'password: "unterminated',
 			"password: 'unterminated",
@@ -1190,13 +1204,13 @@ describe("recordFatalCrash", () => {
 				]) {
 					expect(contents).not.toContain(secret);
 				}
-				expect(contents).toContain(keptFrame);
-				expect(contents.split(/\r?\n/).some(line => line.endsWith("at realFrame (app.ts:4:1)"))).toBe(true);
+				expect(contents).not.toContain(keptFrame);
+				expect(contents).not.toContain("at realFrame (app.ts:4:1)");
 			}
 		}
 	});
 
-	it("masks assignment-shaped continuations after unterminated credentials without dropping stack frames", () => {
+	it("masks assignment-shaped continuations after unterminated credentials through EOF", () => {
 		for (const credential of ['password: "unterminated', "password: 'unterminated", "password: `unterminated"]) {
 			for (const newline of ["\n", "\r\n"]) {
 				const target = tempCrashLog();
@@ -1211,13 +1225,13 @@ describe("recordFatalCrash", () => {
 				expect(contents).not.toContain("unterminated");
 				expect(contents).not.toContain("opaque-secret");
 				expect(contents).not.toContain("debug=");
-				expect(contents).toContain(keptFrame);
-				expect(contents.split(/\r?\n/).some(line => line.endsWith("at realFrame (app.ts:4:1)"))).toBe(true);
+				expect(contents).not.toContain(keptFrame);
+				expect(contents).not.toContain("at realFrame (app.ts:4:1)");
 			}
 		}
 	});
 
-	it("preserves stack frames and masks later non-frame lines after unterminated quoted values", () => {
+	it("masks frame-shaped continuations and later lines after unterminated quoted values", () => {
 		const frame = "    at stackFrame (file.ts:1:2)";
 		const rawDouble = `password="secret\n${frame}\nafter=keep`;
 		const escapedDouble = String.raw`password=\"secret
@@ -1230,7 +1244,7 @@ after=keep`;
 
 		for (const input of [rawDouble, escapedDouble, rawSingle, escapedSingle, rawBacktick, escapedBacktick]) {
 			const redacted = redactCrashSecrets(input);
-			expect(redacted.split("\n")[1]).toBe(frame);
+			expect(redacted.split("\n")[1]).toBe("«redacted»");
 			expect(redacted.split("\n")[2]).toBe("«redacted»");
 			expect(redacted.split("\n")[0]).toContain("«redacted»");
 		}
