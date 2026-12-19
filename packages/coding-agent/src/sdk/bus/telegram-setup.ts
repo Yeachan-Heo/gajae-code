@@ -9,6 +9,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "../../config/file-lock";
+import { assertOwnerProtectedPosixTempParent } from "../../gjc-runtime/owned-temp-root";
 
 import { tokenFingerprint } from "./config";
 import { sanitizeDiagnostic } from "./notification-service";
@@ -245,7 +246,9 @@ const LEGACY_TELEGRAM_SETUP_LEASE_DIR = "gjc-telegram-setup";
  * Resolve the setup-lease directory under the shared temp root. POSIX hosts
  * share `/tmp` across users, so the name carries the uid and the directory must
  * be a real directory owned by this uid with no group/other access; a
- * pre-created, foreign, or symlinked path is refused rather than used.
+ * pre-created, foreign, or symlinked path is refused rather than used. The temp
+ * parent must also be owner-protected (sticky when shared), so another user
+ * cannot swap the validated directory before the lock file is created in it.
  */
 async function ensureTelegramSetupLeaseDir(): Promise<string> {
 	const uid = process.getuid?.();
@@ -254,8 +257,8 @@ async function ensureTelegramSetupLeaseDir(): Promise<string> {
 		await fs.mkdir(dir, { recursive: true });
 		return dir;
 	}
-	const dir = path.join(os.tmpdir(), `${LEGACY_TELEGRAM_SETUP_LEASE_DIR}-${uid}`);
-	return await ensurePrivateLeaseDir(dir, uid);
+	const parent = await assertOwnerProtectedPosixTempParent(os.tmpdir(), "Telegram setup lease");
+	return await ensurePrivateLeaseDir(path.join(parent, `${LEGACY_TELEGRAM_SETUP_LEASE_DIR}-${uid}`), uid);
 }
 
 async function ensurePrivateLeaseDir(dir: string, uid: number): Promise<string> {
@@ -286,7 +289,8 @@ async function resolveLegacyTelegramSetupLeaseDir(): Promise<string | undefined>
 	const uid = process.getuid?.();
 	if (uid === undefined) return undefined;
 	try {
-		return await ensurePrivateLeaseDir(path.join(os.tmpdir(), LEGACY_TELEGRAM_SETUP_LEASE_DIR), uid);
+		const parent = await assertOwnerProtectedPosixTempParent(os.tmpdir(), "Telegram setup lease");
+		return await ensurePrivateLeaseDir(path.join(parent, LEGACY_TELEGRAM_SETUP_LEASE_DIR), uid);
 	} catch {
 		return undefined;
 	}

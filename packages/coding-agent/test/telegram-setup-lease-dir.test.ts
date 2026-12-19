@@ -96,4 +96,23 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		expect(result).toBe("done");
 		expect(await fs.readdir(victimTarget)).toEqual([]);
 	});
+	it("refuses a shared non-sticky temp parent where the lease directory could be swapped", async () => {
+		await fs.chmod(sharedTemp, 0o777);
+		let ran = false;
+
+		await expect(
+			withTelegramSetupLease("123:token", async () => {
+				ran = true;
+			}),
+		).rejects.toThrow("Telegram setup lease temp parent is not owner-protected");
+
+		expect(ran).toBe(false);
+		expect(await fs.readdir(sharedTemp)).toEqual([]);
+	});
+
+	it("accepts a sticky shared temp parent like /tmp", async () => {
+		await fs.chmod(sharedTemp, 0o1777);
+
+		expect(await withTelegramSetupLease("123:token", async () => "done")).toBe("done");
+	});
 });
