@@ -43,6 +43,7 @@ const NON_WIRE_KEYS = new Set<keyof SimpleStreamOptions>([
 	"onStreamCreated",
 	"fetch",
 	"onPayload",
+	"onPayloadObserved",
 	"onResponse",
 	"onSseEvent",
 	"execHandlers",

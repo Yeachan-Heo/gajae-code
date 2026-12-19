@@ -1,0 +1,831 @@
+import type { AssistantMessage, Tool, ToolCall } from "../types";
+import {
+	attachUnicodeEscapeEvidence,
+	captureUnicodeEscapeEvidence,
+	isCompleteJson,
+	type UnicodeEscapeEvidence,
+} from "./json-parse";
+import { areJsonValuesEqual } from "./schema/equality";
+import { toolWireSchema } from "./schema/wire";
+
+/**
+ * Name of the harness intent parameter injected into most tool schemas.
+ * Kept as a literal here because `@gajae-code/ai` sits below the agent
+ * package that exports `INTENT_FIELD`.
+ */
+export const INTENT_TOOL_PARAMETER = "_i";
+
+const TOOL_NAMESPACE_PREFIX = "functions.";
+const INTERNAL_ARGUMENT_METADATA_KEYS = new Set(["__raw"]);
+
+function isInternalArgumentMetadataKey(key: string): boolean {
+	return INTERNAL_ARGUMENT_METADATA_KEYS.has(key);
+}
+
+export interface ToolCallLike {
+	id?: string;
+	name: string;
+	arguments: Record<string, unknown>;
+	intent?: string;
+	incompleteArguments?: boolean;
+	incompleteArgumentsReason?: "truncated" | "malformed" | "conflicting" | "ambiguous";
+	escapedNonAsciiArguments?: boolean;
+	escapedUnicodeArgumentEvidence?: UnicodeEscapeEvidence;
+	partialArgs?: string;
+}
+
+export interface IntentPseudoCallRepairOptions {
+	intentField?: string;
+	/** Restrict shape-based tool inference to names actually offered on this request. */
+	offeredNames?: ReadonlySet<string>;
+	/**
+	 * Whether repair may rename, merge into, or remove this call. Streaming
+	 * providers freeze calls whose events were already published so terminal
+	 * arguments cannot diverge from the emitted deltas.
+	 */
+	isCallMutable?: (call: ToolCallLike) => boolean;
+	/**
+	 * Whether offered schemas carry the injected `_i` intent parameter. When
+	 * false, a merged intent stays on call metadata (`call.intent`) instead of
+	 * becoming an undeclared executable tool argument.
+	 */
+	intentTracing?: boolean;
+	/**
+	 * Per-tool override for whether a merged intent belongs in the target
+	 * tool's executable arguments. Returning false keeps the intent on call
+	 * metadata so callback-based or omitted intent policies are not bypassed.
+	 */
+	shouldMergeIntentIntoArguments?: (tool: Tool | undefined) => boolean;
+}
+
+export interface IntentPseudoCallRepairStats {
+	changed: boolean;
+	merged: number;
+	inferred: number;
+	dropped: number;
+	unresolved: number;
+}
+
+export interface IntentPseudoCallRepairResult<T extends ToolCallLike> {
+	calls: T[];
+	unresolved: T[];
+	stats: IntentPseudoCallRepairStats;
+}
+
+/** Normalize a Harmony-style `functions.<name>` recipient to the bare tool name. */
+export function stripToolNamespace(name: string): string {
+	const trimmed = name.trim();
+	return trimmed.startsWith(TOOL_NAMESPACE_PREFIX) ? trimmed.slice(TOOL_NAMESPACE_PREFIX.length) : trimmed;
+}
+
+/** True when a call name is the intent parameter `_i` itself. */
+export function isIntentPseudoToolName(name: string, intentField = INTENT_TOOL_PARAMETER): boolean {
+	return stripToolNamespace(name) === intentField;
+}
+
+/** True when a call has no usable tool name (empty or the `_i` parameter name). */
+export function isMissingToolName(name: string, intentField = INTENT_TOOL_PARAMETER): boolean {
+	const normalized = stripToolNamespace(name);
+	return normalized.length === 0 || normalized === intentField;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function setOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+function jsonTypeMatches(type: unknown, value: unknown): boolean | undefined {
+	if (typeof type !== "string") return undefined;
+	switch (type) {
+		case "string":
+			return typeof value === "string";
+		case "number":
+			return typeof value === "number";
+		case "integer":
+			return typeof value === "number" && Number.isInteger(value);
+		case "boolean":
+			return typeof value === "boolean";
+		case "object":
+			return value !== null && typeof value === "object" && !Array.isArray(value);
+		case "array":
+			return Array.isArray(value);
+		case "null":
+			return value === null;
+		default:
+			return undefined;
+	}
+}
+
+function schemaMatchesValue(schema: unknown, value: unknown, intentField: string, ignoreIntentField: boolean): boolean {
+	if (schema === false) return false;
+	const record = asRecord(schema);
+	if (!record) return true;
+
+	if (Array.isArray(record.allOf) && record.allOf.length > 0) {
+		if (!record.allOf.every(branch => schemaMatchesValue(branch, value, intentField, ignoreIntentField))) {
+			return false;
+		}
+	}
+	if (Array.isArray(record.anyOf) && record.anyOf.length > 0) {
+		if (!record.anyOf.some(branch => schemaMatchesValue(branch, value, intentField, ignoreIntentField))) {
+			return false;
+		}
+	}
+	if (Array.isArray(record.oneOf) && record.oneOf.length > 0) {
+		let matchCount = 0;
+		for (const branch of record.oneOf) {
+			if (schemaMatchesValue(branch, value, intentField, ignoreIntentField)) {
+				matchCount += 1;
+				if (matchCount > 1) return false;
+			}
+		}
+		if (matchCount !== 1) return false;
+	}
+	if (Object.hasOwn(record, "const") && record.const !== value) return false;
+	if (Array.isArray(record.enum) && !record.enum.some(candidate => candidate === value)) return false;
+	if (record.type !== undefined) {
+		const types = Array.isArray(record.type) ? record.type : [record.type];
+		let known = false;
+		let matched = false;
+		for (const type of types) {
+			const result = jsonTypeMatches(type, value);
+			if (result === undefined) continue;
+			known = true;
+			if (result) matched = true;
+		}
+		if (known && !matched) return false;
+	}
+
+	if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+		const objectValue = value as Record<string, unknown>;
+		const properties = asRecord(record.properties);
+		const required = Array.isArray(record.required)
+			? record.required.filter(
+					(key): key is string => typeof key === "string" && !(ignoreIntentField && key === intentField),
+				)
+			: [];
+		for (const key of required) {
+			if (!Object.hasOwn(objectValue, key)) return false;
+		}
+		const additionalSchema = asRecord(record.additionalProperties);
+		for (const [key, propValue] of Object.entries(objectValue)) {
+			if (ignoreIntentField && key === intentField) continue;
+			if (properties && Object.hasOwn(properties, key)) {
+				if (!schemaMatchesValue(properties[key], propValue, intentField, false)) return false;
+			} else if (record.additionalProperties === false) {
+				return false;
+			} else if (additionalSchema && !schemaMatchesValue(additionalSchema, propValue, intentField, false)) {
+				return false;
+			}
+		}
+	}
+	if (Array.isArray(value) && record.items !== undefined && !Array.isArray(record.items)) {
+		for (const item of value) {
+			if (!schemaMatchesValue(record.items, item, intentField, false)) return false;
+		}
+	}
+	return true;
+}
+
+/** Validation keywords this conservative matcher cannot evaluate reliably. */
+const UNSUPPORTED_SCHEMA_KEYWORDS = new Set([
+	"$ref",
+	"$dynamicRef",
+	"not",
+	"if",
+	"then",
+	"else",
+	"dependentRequired",
+	"dependentSchemas",
+	"dependencies",
+	"patternProperties",
+	"propertyNames",
+	"unevaluatedProperties",
+	"unevaluatedItems",
+	"contains",
+	"minContains",
+	"maxContains",
+	"minProperties",
+	"maxProperties",
+	"minLength",
+	"maxLength",
+	"minimum",
+	"maximum",
+	"exclusiveMinimum",
+	"exclusiveMaximum",
+	"multipleOf",
+	"minItems",
+	"maxItems",
+	"uniqueItems",
+	"prefixItems",
+	"pattern",
+	"format",
+]);
+
+function schemaHasUnsupportedConstraints(schema: unknown): boolean {
+	const record = asRecord(schema);
+	if (!record) return false;
+	for (const key of Object.keys(record)) {
+		if (UNSUPPORTED_SCHEMA_KEYWORDS.has(key)) return true;
+	}
+	if (Array.isArray(record.items)) return true;
+	const properties = asRecord(record.properties);
+	if (properties && Object.values(properties).some(schemaHasUnsupportedConstraints)) return true;
+	const defs = asRecord(record.$defs) ?? asRecord(record.definitions);
+	if (defs && Object.values(defs).some(schemaHasUnsupportedConstraints)) return true;
+	for (const key of ["anyOf", "oneOf", "allOf"] as const) {
+		const branches = record[key];
+		if (Array.isArray(branches) && branches.some(schemaHasUnsupportedConstraints)) return true;
+	}
+	if (schemaHasUnsupportedConstraints(record.items)) return true;
+	if (schemaHasUnsupportedConstraints(record.additionalProperties)) return true;
+	return false;
+}
+
+function schemaMatchesArguments(
+	schema: Record<string, unknown>,
+	args: Record<string, unknown>,
+	intentField: string,
+): boolean {
+	const argumentKeys = Object.keys(args).filter(key => key !== intentField);
+	if (argumentKeys.length === 0) return false;
+
+	let unionMatched = false;
+	if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+		const matched = schema.anyOf.some(branch => {
+			const branchRecord = asRecord(branch);
+			return branchRecord ? schemaMatchesArguments(branchRecord, args, intentField) : false;
+		});
+		if (!matched) return false;
+		unionMatched = true;
+	}
+	if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+		let matchCount = 0;
+		for (const branch of schema.oneOf) {
+			const branchRecord = asRecord(branch);
+			if (branchRecord && schemaMatchesArguments(branchRecord, args, intentField)) {
+				matchCount += 1;
+				if (matchCount > 1) return false;
+			}
+		}
+		if (matchCount !== 1) return false;
+		unionMatched = true;
+	}
+	if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+		const branches = schema.allOf.map(asRecord);
+		if (!branches.every(branch => branch && schemaMatchesArguments(branch, args, intentField))) return false;
+	}
+
+	const properties = asRecord(schema.properties);
+	if (!properties) return unionMatched;
+	if (!schemaMatchesValue(schema, args, intentField, true)) return false;
+	return argumentKeys.some(key => Object.hasOwn(properties, key));
+}
+
+/**
+ * Infer a tool name from an argument object only when exactly one offered tool's
+ * input schema accepts it. Ambiguous or unknown shapes deliberately return
+ * undefined so callers can report a missing tool name instead of guessing.
+ */
+function toolIsOffered(tool: Tool, offeredNames: ReadonlySet<string> | undefined, intentField: string): boolean {
+	if (!tool?.name || isMissingToolName(tool.name, intentField)) return false;
+	if (!offeredNames) return true;
+	return offeredNames.has(tool.name) || (tool.customWireName !== undefined && offeredNames.has(tool.customWireName));
+}
+
+function toolAcceptsArguments(tool: Tool, args: Record<string, unknown>, intentField: string): boolean {
+	let schema: Record<string, unknown>;
+	try {
+		schema = toolWireSchema(tool);
+	} catch {
+		return false;
+	}
+	if (schemaHasUnsupportedConstraints(schema)) return false;
+	return schemaMatchesArguments(schema, args, intentField);
+}
+
+function findOfferedToolByCallName(
+	callName: string,
+	tools: readonly Tool[] | undefined,
+	offeredNames: ReadonlySet<string> | undefined,
+	intentField: string,
+): Tool | undefined {
+	for (const tool of tools ?? []) {
+		if (!toolIsOffered(tool, offeredNames, intentField)) continue;
+		if (tool.name === callName || tool.customWireName === callName) return tool;
+	}
+	return undefined;
+}
+
+export function inferToolNameFromArgumentShape(
+	args: Record<string, unknown>,
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions = {},
+): string | undefined {
+	if (!tools || tools.length === 0) return undefined;
+	const intentField = options.intentField ?? INTENT_TOOL_PARAMETER;
+	if (Object.keys(args).filter(key => key !== intentField).length === 0) return undefined;
+
+	const matches: string[] = [];
+	for (const tool of tools) {
+		if (!toolIsOffered(tool, options.offeredNames, intentField)) continue;
+		if (toolAcceptsArguments(tool, args, intentField)) matches.push(tool.name);
+	}
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Every identity the dispatcher accepts for a tool: canonical name and wire alias. */
+export function offeredToolIdentityNames(tools: readonly Tool[] | undefined): Set<string> {
+	const names = new Set<string>();
+	for (const tool of tools ?? []) {
+		if (tool?.name) names.add(tool.name);
+		if (tool?.customWireName) names.add(tool.customWireName);
+	}
+	return names;
+}
+
+function normalizeCallNameForRepair(
+	call: ToolCallLike,
+	offeredNames: ReadonlySet<string> | undefined,
+	exactIdentities: ReadonlySet<string>,
+	intentField: string,
+): boolean {
+	const original = call.name;
+	const stripped = stripToolNamespace(original);
+	if (stripped === original) return false;
+	if (stripped.length === 0) return false;
+	// `_i` is always the intent parameter pseudo-call, even when namespaced.
+	if (stripped === intentField) {
+		call.name = stripped;
+		return true;
+	}
+	// Never rewrite an exact configured identity. A `functions.<name>` tool name
+	// or custom wire alias is valid on its own, and dispatch resolves canonical
+	// names before aliases.
+	if (exactIdentities.has(original)) return false;
+	// Without an offered-name set there is no safe way to know whether stripping
+	// the namespace would retarget the call; leave the exact name alone.
+	if (!offeredNames?.has(stripped)) return false;
+	call.name = stripped;
+	return true;
+}
+
+function transferMergedArgumentProvenance(pseudo: ToolCallLike, real: ToolCallLike): void {
+	if (typeof pseudo.partialArgs === "string") {
+		captureUnicodeEscapeEvidence(pseudo, pseudo.partialArgs);
+	}
+	const evidence = pseudo.escapedUnicodeArgumentEvidence;
+	const guarded = pseudo.escapedNonAsciiArguments === true || evidence !== undefined;
+	if (!guarded) return;
+	const realAlreadyGuarded =
+		real.escapedNonAsciiArguments === true || real.escapedUnicodeArgumentEvidence !== undefined;
+	try {
+		if (realAlreadyGuarded) {
+			// Positional evidence from two separate raw payloads cannot describe the
+			// merged arguments; fail closed rather than guess which evidence applies.
+			real.escapedNonAsciiArguments = true;
+			real.incompleteArguments = true;
+			if (!real.incompleteArgumentsReason) real.incompleteArgumentsReason = "malformed";
+			return;
+		}
+		if (pseudo.escapedNonAsciiArguments === true) real.escapedNonAsciiArguments = true;
+		if (evidence !== undefined) attachUnicodeEscapeEvidence(real, evidence);
+	} catch {
+		// If the guard cannot be represented on the surviving call, fail closed.
+		real.incompleteArguments = true;
+		if (!real.incompleteArgumentsReason) real.incompleteArgumentsReason = "malformed";
+	}
+}
+
+function toolSchemaDeclaresIntentField(tool: Tool | undefined, intentField: string): boolean {
+	if (!tool) return false;
+	try {
+		const schema = toolWireSchema(tool);
+		const properties = asRecord(schema.properties);
+		return properties !== undefined && Object.hasOwn(properties, intentField);
+	} catch {
+		return false;
+	}
+}
+
+function mergeIntentIntoArgumentsFor(
+	target: ToolCallLike,
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions,
+	intentField: string,
+): boolean {
+	const tool = findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField);
+	if (options.shouldMergeIntentIntoArguments) return options.shouldMergeIntentIntoArguments(tool);
+	if (options.intentTracing !== undefined) return options.intentTracing;
+	return tool ? toolSchemaDeclaresIntentField(tool, intentField) : true;
+}
+
+function moveIntentToCallMetadata(call: ToolCallLike, intentField: string): void {
+	const args = asRecord(call.arguments);
+	if (!args || !Object.hasOwn(args, intentField)) return;
+	const intent = args[intentField];
+	if (
+		typeof intent === "string" &&
+		intent.trim().length > 0 &&
+		(typeof call.intent !== "string" || call.intent.trim().length === 0)
+	) {
+		call.intent = intent.trim();
+	}
+	delete args[intentField];
+}
+
+function mergePseudoIntoReal(
+	pseudo: ToolCallLike,
+	real: ToolCallLike,
+	intentField: string,
+	mergeIntentIntoArguments: boolean,
+): void {
+	// The source call's truncation and Unicode provenance must survive onto the
+	// call that inherits its parsed arguments; schema validation cannot
+	// reconstruct either.
+	if (pseudo.incompleteArguments) {
+		real.incompleteArguments = true;
+		if (!real.incompleteArgumentsReason) {
+			real.incompleteArgumentsReason = pseudo.incompleteArgumentsReason;
+		}
+	}
+	transferMergedArgumentProvenance(pseudo, real);
+	const source = asRecord(pseudo.arguments);
+	const target = asRecord(real.arguments);
+	if (!source || !target) return;
+
+	const intent = Object.hasOwn(source, intentField) ? source[intentField] : undefined;
+	if (typeof intent === "string" && intent.trim().length > 0) {
+		if (mergeIntentIntoArguments) {
+			const existing = Object.hasOwn(target, intentField) ? target[intentField] : undefined;
+			if (typeof existing !== "string" || existing.trim().length === 0) {
+				setOwnDataProperty(target, intentField, intent);
+			}
+		} else if (typeof real.intent !== "string" || real.intent.trim().length === 0) {
+			real.intent = intent.trim();
+		}
+	}
+	// A split/garbled call can leave real arguments on the `_i` block. Move keys
+	// the real call is missing without overwriting its own arguments.
+	for (const [key, value] of Object.entries(source)) {
+		if (key === intentField || isInternalArgumentMetadataKey(key)) continue;
+		if (!Object.hasOwn(target, key)) setOwnDataProperty(target, key, value);
+	}
+}
+
+function shouldDropSilently(call: ToolCallLike, args: Record<string, unknown>, intentField: string): boolean {
+	if (!isIntentPseudoToolName(call.name, intentField)) return false;
+	const extraKeys = Object.keys(args).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	if (extraKeys.length > 0) return false;
+	const intent = args[intentField];
+	// A standalone `_i` value is just the intent parameter leaking as a call.
+	// A truly empty `_i` call may be a lost real call and is left for the agent
+	// loop's explanatory missing-name error.
+	return typeof intent === "string" && intent.trim().length > 0;
+}
+
+function hasPseudoCallPayload(args: Record<string, unknown>, intentField: string): boolean {
+	return Object.keys(args).some(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+}
+
+function mergeCandidateAcceptsPayload(
+	pseudo: ToolCallLike,
+	target: ToolCallLike,
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions,
+	intentField: string,
+): boolean {
+	const source = asRecord(pseudo.arguments);
+	const targetArgs = asRecord(target.arguments);
+	if (!source || !targetArgs) return false;
+	const merged: Record<string, unknown> = { ...targetArgs };
+	for (const [key, value] of Object.entries(source)) {
+		if (key === intentField || isInternalArgumentMetadataKey(key)) continue;
+		if (Object.hasOwn(merged, key)) {
+			if (merged[key] !== value) return false;
+			continue;
+		}
+		setOwnDataProperty(merged, key, value);
+	}
+	const tool = findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField);
+	const intent = Object.hasOwn(source, intentField) ? source[intentField] : undefined;
+	if (
+		mergeIntentIntoArgumentsFor(target, tools, options, intentField) &&
+		typeof intent === "string" &&
+		intent.trim().length > 0
+	) {
+		const existing = Object.hasOwn(merged, intentField) ? merged[intentField] : undefined;
+		if (typeof existing !== "string" || existing.trim().length === 0) {
+			setOwnDataProperty(merged, intentField, intent);
+		}
+	}
+	return tool ? toolAcceptsArguments(tool, merged, intentField) : false;
+}
+
+function pseudoPayloadEqualsReal(pseudo: ToolCallLike, real: ToolCallLike, intentField: string): boolean {
+	const source = asRecord(pseudo.arguments);
+	const target = asRecord(real.arguments);
+	if (!source || !target) return false;
+	const sourceKeys = Object.keys(source).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	const targetKeys = Object.keys(target).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	if (sourceKeys.length !== targetKeys.length) return false;
+	return sourceKeys.every(key => Object.hasOwn(target, key) && areJsonValuesEqual(source[key], target[key]));
+}
+
+/**
+ * Repair `_i` pseudo-calls in a tool-call sequence from one assistant message:
+ * merge a standalone pseudo-call's intent into an adjacent real call, otherwise
+ * infer the real tool from its argument shape when unambiguous, otherwise drop
+ * an intent-only leak. Unresolved calls are left intact for the agent loop to
+ * report as a missing tool name rather than a generic unknown tool.
+ */
+export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
+	calls: readonly T[],
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions = {},
+): IntentPseudoCallRepairResult<T> {
+	const intentField = options.intentField ?? INTENT_TOOL_PARAMETER;
+	const items = [...calls];
+	const stats: IntentPseudoCallRepairStats = {
+		changed: false,
+		merged: 0,
+		inferred: 0,
+		dropped: 0,
+		unresolved: 0,
+	};
+	const unresolved: T[] = [];
+	const removed = new Set<number>();
+	const exactIdentities = new Set<string>(options.offeredNames ?? []);
+	for (const name of offeredToolIdentityNames(tools)) exactIdentities.add(name);
+
+	for (const call of items) {
+		if (options.isCallMutable && !options.isCallMutable(call)) continue;
+		if (normalizeCallNameForRepair(call, options.offeredNames, exactIdentities, intentField)) stats.changed = true;
+	}
+
+	const isPseudoIndex = (index: number): boolean => isIntentPseudoToolName(items[index].name, intentField);
+	const canMutate = (call: ToolCallLike): boolean => options.isCallMutable?.(call) ?? true;
+
+	for (let i = 0; i < items.length; i++) {
+		const call = items[i];
+		if (!isMissingToolName(call.name, intentField)) continue;
+
+		let previousReal = -1;
+		for (let j = i - 1; j >= 0; j--) {
+			if (!isMissingToolName(items[j].name, intentField)) {
+				previousReal = j;
+				break;
+			}
+		}
+		let nextReal = -1;
+		for (let j = i + 1; j < items.length; j++) {
+			if (!isMissingToolName(items[j].name, intentField)) {
+				nextReal = j;
+				break;
+			}
+		}
+		const args = asRecord(call.arguments) ?? {};
+		const payloadBearing = hasPseudoCallPayload(args, intentField);
+		if (typeof call.partialArgs === "string" && !isCompleteJson(call.partialArgs)) {
+			call.incompleteArguments = true;
+			if (!call.incompleteArgumentsReason) call.incompleteArgumentsReason = "malformed";
+		}
+		const incomplete = call.incompleteArguments === true;
+		if (incomplete && !isIntentPseudoToolName(call.name, intentField)) {
+			unresolved.push(call);
+			stats.unresolved += 1;
+			continue;
+		}
+
+		if (payloadBearing) {
+			if (incomplete) {
+				unresolved.push(call);
+				stats.unresolved += 1;
+				if (isPseudoIndex(i) && canMutate(call)) call.name = "";
+				continue;
+			}
+			// Payload-bearing pseudo-calls must resolve by schema, never by
+			// position alone: copying a payload into an equidistant neighbor can
+			// retarget the intended tool. Before inference, correlate an
+			// adjacent named call that already carries the same complete payload:
+			// both describe one operation, so merging provenance and dropping the
+			// pseudo-call prevents a duplicate execution.
+			const candidateIndices = [previousReal, nextReal].filter(
+				(index, position, all): index is number => index >= 0 && all.indexOf(index) === position,
+			);
+			const duplicateTargets = candidateIndices.filter(index =>
+				pseudoPayloadEqualsReal(call, items[index], intentField),
+			);
+			const idMatchedDuplicate = duplicateTargets.filter(
+				index => call.id !== undefined && call.id.length > 0 && items[index].id === call.id,
+			);
+			const duplicateTarget =
+				idMatchedDuplicate.length === 1
+					? idMatchedDuplicate[0]
+					: duplicateTargets.length === 1
+						? duplicateTargets[0]
+						: -1;
+			if (duplicateTarget >= 0 && canMutate(call)) {
+				const target = items[duplicateTarget];
+				// A live-emitted real call already carries the same complete payload on
+				// the wire; remove the duplicate pseudo-call without mutating the
+				// frozen target, whose emitted deltas cannot change.
+				if (canMutate(target)) {
+					mergePseudoIntoReal(
+						call,
+						target,
+						intentField,
+						mergeIntentIntoArgumentsFor(target, tools, options, intentField),
+					);
+				}
+				removed.add(i);
+				stats.merged += 1;
+				stats.changed = true;
+				continue;
+			}
+
+			// If the arguments uniquely fit an offered tool, materialize that
+			// call; otherwise only merge into a neighbor whose own schema accepts
+			// the combined arguments.
+			const inferred = inferToolNameFromArgumentShape(args, tools, {
+				intentField,
+				offeredNames: options.offeredNames,
+			});
+			if (inferred && canMutate(call)) {
+				call.name = inferred;
+				if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
+					moveIntentToCallMetadata(call, intentField);
+				}
+				stats.inferred += 1;
+				stats.changed = true;
+				continue;
+			}
+
+			const explicitCorrelated = candidateIndices.filter(index => {
+				const candidate = items[index];
+				return (
+					call.id !== undefined &&
+					call.id.length > 0 &&
+					candidate.id !== undefined &&
+					call.id === candidate.id &&
+					canMutate(candidate) &&
+					mergeCandidateAcceptsPayload(call, candidate, tools, options, intentField)
+				);
+			});
+			const schemaQualified = candidateIndices.filter(index => {
+				const candidate = items[index];
+				return canMutate(candidate) && mergeCandidateAcceptsPayload(call, candidate, tools, options, intentField);
+			});
+			const mergeTargets =
+				explicitCorrelated.length > 0 ? explicitCorrelated : schemaQualified.length === 1 ? schemaQualified : [];
+
+			if (mergeTargets.length === 1 && canMutate(call)) {
+				const target = items[mergeTargets[0]];
+				mergePseudoIntoReal(
+					call,
+					target,
+					intentField,
+					mergeIntentIntoArgumentsFor(target, tools, options, intentField),
+				);
+				removed.add(i);
+				stats.merged += 1;
+				stats.changed = true;
+				continue;
+			}
+		} else {
+			const adjacentIndex =
+				previousReal >= 0 && (nextReal < 0 || i - previousReal <= nextReal - i) ? previousReal : nextReal;
+			if (adjacentIndex >= 0 && canMutate(items[adjacentIndex]) && canMutate(call)) {
+				const target = items[adjacentIndex];
+				mergePseudoIntoReal(
+					call,
+					target,
+					intentField,
+					mergeIntentIntoArgumentsFor(target, tools, options, intentField),
+				);
+				removed.add(i);
+				stats.merged += 1;
+				stats.changed = true;
+				continue;
+			}
+		}
+
+		const inferred = inferToolNameFromArgumentShape(args, tools, {
+			intentField,
+			offeredNames: options.offeredNames,
+		});
+		if (inferred && !incomplete && canMutate(call)) {
+			call.name = inferred;
+			if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
+				moveIntentToCallMetadata(call, intentField);
+			}
+			stats.inferred += 1;
+			stats.changed = true;
+			continue;
+		}
+
+		if (!incomplete && shouldDropSilently(call, args, intentField) && canMutate(call)) {
+			removed.add(i);
+			stats.dropped += 1;
+			stats.changed = true;
+			continue;
+		}
+
+		unresolved.push(call);
+		stats.unresolved += 1;
+		// `_i` is never a usable tool name; mark the name so downstream checks see
+		// it as missing rather than a legitimate tool named after a parameter.
+		if (isPseudoIndex(i) && canMutate(call)) call.name = "";
+	}
+
+	const kept = items.filter((_, index) => !removed.has(index));
+	return { calls: kept, unresolved, stats };
+}
+
+function providerCallId(toolCallId: string | undefined): string | undefined {
+	if (!toolCallId) return undefined;
+	const separator = toolCallId.indexOf("|");
+	return separator >= 0 ? toolCallId.slice(0, separator) : toolCallId;
+}
+
+/**
+ * Keep a native Responses replay snapshot consistent with the repaired
+ * canonical tool calls. A renamed `_i` function call must replay under its
+ * inferred name, and a merged or dropped pseudo-call must not resurrect a
+ * contradictory function_call item on the next request.
+ */
+function syncOpenAIResponsesHistoryPayload(message: AssistantMessage): void {
+	const payload = message.providerPayload;
+	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return;
+	const callByWireId = new Map<string, ToolCall>();
+	if (Array.isArray(message.content)) {
+		for (const block of message.content) {
+			if (block?.type !== "toolCall") continue;
+			const wireId = providerCallId(block.id);
+			if (wireId && !callByWireId.has(wireId)) callByWireId.set(wireId, block);
+		}
+	}
+	const items: Array<Record<string, unknown>> = [];
+	for (const item of payload.items) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) {
+			items.push(item);
+			continue;
+		}
+		if (item.type !== "function_call" && item.type !== "custom_tool_call") {
+			items.push(item);
+			continue;
+		}
+		const callId = typeof item.call_id === "string" ? item.call_id : undefined;
+		const call = callId ? callByWireId.get(callId) : undefined;
+		if (!call) continue;
+		const next: Record<string, unknown> = { ...item, name: call.name };
+		if (item.type === "function_call") {
+			if (!call.incompleteArguments) next.arguments = JSON.stringify(call.arguments ?? {});
+		} else {
+			const input = asRecord(call.arguments)?.input;
+			if (!call.incompleteArguments) {
+				next.input = typeof input === "string" ? input : JSON.stringify(call.arguments ?? {});
+			}
+		}
+		items.push(next);
+	}
+	payload.items = items;
+}
+
+/**
+ * Apply intent-pseudo-call repair in place to an assistant message's content.
+ * Text and thinking blocks keep their positions; removed tool-call blocks are
+ * spliced out. Returns repair statistics.
+ */
+export function repairAssistantMessageIntentPseudoToolCalls(
+	message: AssistantMessage,
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions = {},
+): IntentPseudoCallRepairStats {
+	if (!Array.isArray(message.content)) {
+		return { changed: false, merged: 0, inferred: 0, dropped: 0, unresolved: 0 };
+	}
+	const toolCalls: ToolCall[] = [];
+	for (const block of message.content) {
+		if (block?.type === "toolCall") toolCalls.push(block);
+	}
+	if (toolCalls.length === 0) {
+		return { changed: false, merged: 0, inferred: 0, dropped: 0, unresolved: 0 };
+	}
+
+	const repaired = repairIntentPseudoToolCallList(toolCalls, tools, options);
+	if (!repaired.stats.changed) return repaired.stats;
+
+	const keptSet = new Set<ToolCall>(repaired.calls);
+	for (let i = message.content.length - 1; i >= 0; i--) {
+		const block = message.content[i];
+		if (block.type === "toolCall" && !keptSet.has(block)) {
+			message.content.splice(i, 1);
+		}
+	}
+	syncOpenAIResponsesHistoryPayload(message);
+	return repaired.stats;
+}

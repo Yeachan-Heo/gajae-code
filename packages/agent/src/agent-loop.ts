@@ -38,12 +38,19 @@ import {
 } from "@gajae-code/ai/utils";
 import { copyProviderResolvedToolCall, isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import {
+	isMissingToolName,
+	offeredToolIdentityNames,
+	repairAssistantMessageIntentPseudoToolCalls,
+	stripToolNamespace,
+} from "@gajae-code/ai/utils/intent-pseudo-call";
+import {
 	attachUnicodeEscapeEvidence,
 	type UnicodeEscapeEvidence,
 	unicodeEscapePathTag,
 	unicodeEscapeScalarTag,
 	verifyUnicodeEscapeEvidence,
 } from "@gajae-code/ai/utils/json-parse";
+import { requestedToolChoiceLevel } from "@gajae-code/ai/utils/tool-choice-capability";
 import { $credentialEnv, sanitizeText } from "@gajae-code/utils";
 import { markDesignedError } from "@gajae-code/utils/error-classification";
 import * as logger from "@gajae-code/utils/logger";
@@ -4485,6 +4492,20 @@ function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" 
 	return intent === "require" ? "require" : "optional";
 }
 
+/**
+ * Whether intent-pseudo-call repair may merge a provider-supplied `_i` value
+ * into the target tool's executable arguments. Callback-derived and omitted
+ * intent policies never declare `_i` in their schema, so keeping the value on
+ * call metadata lets dispatch honor the tool's own intent derivation.
+ */
+function shouldMergeIntentIntoArgumentsForTool(tool: unknown, intentTracing: boolean): boolean {
+	if (!intentTracing) return false;
+	if (Bun.env.PI_NO_INTENT === "1") return false;
+	if (!tool || typeof tool !== "object") return true;
+	const intent = (tool as { intent?: AgentTool["intent"] }).intent;
+	return resolveIntentMode(intent) !== "omit";
+}
+
 function extractIntent(args: Record<string, unknown>): { intent?: string; strippedArgs: Record<string, unknown> } {
 	const { [INTENT_FIELD]: intent, ...strippedArgs } = args;
 	if (typeof intent !== "string") {
@@ -4755,6 +4776,14 @@ async function runLoopBody(
 			// Stream assistant response
 			let recovered: HarmonyRecoveredToolCall | undefined;
 			let message: AssistantMessage;
+			let attemptLogicalToolChoice: ToolChoice | undefined;
+			let attemptAdmission: AttemptToolAdmission | undefined;
+			let submittedPayloadToolNames: Set<string> | undefined;
+			let submittedPayloadToolChoice: unknown;
+			const captureSubmittedPayload = (payload: unknown): void => {
+				submittedPayloadToolNames = extractSubmittedPayloadToolNames(payload);
+				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
+			};
 			const attemptTransaction = managedTransaction;
 			const recoveryAttempt = pendingRecovery;
 			const wasMalformedToolRecoveryAttempt = recoveryAttempt?.kind === "malformed-tool-call";
@@ -4775,13 +4804,44 @@ async function runLoopBody(
 					}
 					return escapedNonAsciiToolChoice;
 				};
-				const attemptConfig = attemptTransaction
+				const resolveAttemptLogicalToolChoice = (): ToolChoice | undefined => {
+					if (recoveryAttempt) {
+						if (wasMalformedToolRecoveryAttempt) return "none";
+						if (!wasEscapedNonAsciiRecoveryAttempt) return "auto";
+					}
+					return getLogicalTurnToolChoice() ?? config.toolChoice;
+				};
+				const baseAttemptConfig = attemptTransaction
 					? {
 							...config,
 							onAssistantMessageEvent: (partial: AssistantMessage, event: AssistantMessageEvent) =>
 								attemptTransaction.stageAssistantMessageEvent(partial, event),
 						}
 					: config;
+				const configuredOnPayload = config.onPayload;
+				const attemptConfig = configuredOnPayload
+					? {
+							...baseAttemptConfig,
+							onPayload: async (
+								payload: unknown,
+								model?: Parameters<NonNullable<AgentLoopConfig["onPayload"]>>[1],
+								scope?: Parameters<NonNullable<AgentLoopConfig["onPayload"]>>[2],
+								signal?: AbortSignal,
+							) => {
+								const replacement = await configuredOnPayload(payload, model, scope, signal);
+								captureSubmittedPayload(replacement ?? payload);
+								return replacement;
+							},
+						}
+					: baseAttemptConfig;
+				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
+				const resolveIntentRepairAdmission = (): AttemptToolAdmission =>
+					resolveAttemptToolAdmission({
+						tools: currentContext.tools,
+						logicalChoice: attemptLogicalToolChoice,
+						submittedToolNames: submittedPayloadToolNames,
+						submittedWireChoice: submittedPayloadToolChoice,
+					});
 				if (recoveryAttempt && !recoveryAttempt.inserted) {
 					const recoveryContent =
 						recoveryAttempt.kind === "composer-bash-policy"
@@ -4824,7 +4884,29 @@ async function runLoopBody(
 						? undefined
 						: { value: getLogicalTurnToolChoice() },
 					attemptTransaction,
+					resolveIntentRepairAdmission,
+					captureSubmittedPayload,
 				);
+				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
+				const admission = resolveAttemptToolAdmission({
+					tools: currentContext.tools,
+					logicalChoice: attemptLogicalToolChoice,
+					submittedToolNames: submittedPayloadToolNames,
+					submittedWireChoice: submittedPayloadToolChoice,
+				});
+				attemptAdmission = admission;
+				// Repair `_i` pseudo-calls from any provider before dispatch. Provider
+				// adapters repair their own streamed calls, but custom/alternate
+				// providers can still hand the loop a standalone intent call. Restrict
+				// repair to the final submitted tools and active tool-choice boundary so
+				// a pseudo-call can never be inferred into a withheld or disallowed tool.
+				repairAssistantMessageIntentPseudoToolCalls(message, admission.repairTools, {
+					offeredNames: admission.repairOfferedNames,
+					shouldMergeIntentIntoArguments: tool =>
+						shouldMergeIntentIntoArgumentsForTool(tool, !!config.intentTracing),
+				});
+				// Detect Harmony leaks after repair so content indices reflect the
+				// message that recovery and dispatch will actually use.
 				const detection = detectHarmonyLeakInAssistantMessage(message);
 				if (detection && shouldMitigateHarmonyLeak(config.model, detection)) {
 					const rec = recoverHarmonyToolCall(message, detection);
@@ -5307,43 +5389,87 @@ async function runLoopBody(
 							status: "skipped",
 						});
 					}
-				} else {
-					// The caller may have locked history during provider streaming.
-					if (stream instanceof ContinuationHistoryStream) stream.assertWritableHistory();
-					const executionResult = await executeToolCalls(
-						currentContext,
-						message,
-						toolCalls,
-						loopSignal,
-						stream,
-						config,
-						telemetry,
-						invokeAgentSpan,
-						attemptScope,
-					);
-
-					toolResults.push(...executionResult.toolResults);
-					steeringMessagesFromExecution = executionResult.steeringMessages;
-					sawComposerBashPolicyBlock = executionResult.toolResults.some(isComposerBashPolicyBlockedToolResult);
-
-					const malformedSignatures = executionResult.malformedToolCallSignatures;
-					const allToolCallsMalformed =
-						toolResults.length > 0 && malformedSignatures.length === toolResults.length;
-					if (allToolCallsMalformed) {
-						consecutiveMalformedTurns += 1;
-						const uniqueMalformedSignatures = new Set(malformedSignatures);
-						repeatedMalformedToolCall =
-							uniqueMalformedSignatures.size < malformedSignatures.length ||
-							[...uniqueMalformedSignatures].some(signature => previousMalformedToolSignatures.has(signature));
-						previousMalformedToolSignatures = uniqueMalformedSignatures;
-					} else {
-						consecutiveMalformedTurns = 0;
-						previousMalformedToolSignatures = new Set();
-					}
-
-					for (const result of toolResults) {
+				} else if (attemptAdmission?.rejectAll) {
+					// Effective or logical toolChoice `none` disables tools for the whole
+					// request. A provider can still return calls (including repaired native
+					// `_i` pseudo-calls); reject them before dispatch instead of executing.
+					for (const toolCall of toolCalls) {
+						const result = createAbortedToolResult(
+							toolCall,
+							stream,
+							"error",
+							'Tool calls are disabled because toolChoice is "none".',
+						);
 						currentContext.messages.push(result);
 						newMessages.push(result);
+						toolResults.push(result);
+						recordSkippedTool(telemetry, {
+							toolCallId: toolCall.id,
+							toolName: toolCall.name,
+							status: "skipped",
+						});
+					}
+				} else {
+					const admittedForDispatch: ToolCallContent[] = [];
+					for (const toolCall of toolCalls) {
+						const admissionError = attemptAdmission
+							? toolCallAdmissionError(toolCall.name, attemptAdmission, currentContext.tools)
+							: undefined;
+						if (!admissionError) {
+							admittedForDispatch.push(toolCall);
+							continue;
+						}
+						const result = createAbortedToolResult(toolCall, stream, "error", admissionError);
+						currentContext.messages.push(result);
+						newMessages.push(result);
+						toolResults.push(result);
+						recordSkippedTool(telemetry, {
+							toolCallId: toolCall.id,
+							toolName: toolCall.name,
+							status: "skipped",
+						});
+					}
+					if (admittedForDispatch.length > 0) {
+						// The caller may have locked history during provider streaming.
+						if (stream instanceof ContinuationHistoryStream) stream.assertWritableHistory();
+						const executionResult = await executeToolCalls(
+							currentContext,
+							message,
+							admittedForDispatch,
+							loopSignal,
+							stream,
+							config,
+							telemetry,
+							invokeAgentSpan,
+							attemptScope,
+						);
+
+						const executedToolResults = executionResult.toolResults;
+						toolResults.push(...executedToolResults);
+						steeringMessagesFromExecution = executionResult.steeringMessages;
+						sawComposerBashPolicyBlock = executedToolResults.some(isComposerBashPolicyBlockedToolResult);
+
+						const malformedSignatures = executionResult.malformedToolCallSignatures;
+						const allToolCallsMalformed =
+							executedToolResults.length > 0 && malformedSignatures.length === executedToolResults.length;
+						if (allToolCallsMalformed) {
+							consecutiveMalformedTurns += 1;
+							const uniqueMalformedSignatures = new Set(malformedSignatures);
+							repeatedMalformedToolCall =
+								uniqueMalformedSignatures.size < malformedSignatures.length ||
+								[...uniqueMalformedSignatures].some(signature =>
+									previousMalformedToolSignatures.has(signature),
+								);
+							previousMalformedToolSignatures = uniqueMalformedSignatures;
+						} else {
+							consecutiveMalformedTurns = 0;
+							previousMalformedToolSignatures = new Set();
+						}
+
+						for (const result of executedToolResults) {
+							currentContext.messages.push(result);
+							newMessages.push(result);
+						}
 					}
 				}
 			}
@@ -5567,6 +5693,145 @@ async function emitHarmonyAudit(
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
  */
+interface AttemptToolAdmission {
+	rejectAll: boolean;
+	namedTargets: string[];
+	admittedCallNames?: Set<string>;
+	repairTools: AgentContext["tools"];
+	repairOfferedNames: Set<string>;
+}
+
+function payloadRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function collectPayloadToolNames(entry: unknown, names: Set<string>): void {
+	const record = payloadRecord(entry);
+	if (!record) return;
+	if (typeof record.name === "string" && record.name.length > 0) names.add(record.name);
+	const fn = payloadRecord(record.function);
+	if (fn && typeof fn.name === "string" && fn.name.length > 0) names.add(fn.name);
+	const spec = payloadRecord(record.toolSpec) ?? payloadRecord(record.toolSpecification);
+	if (spec && typeof spec.name === "string" && spec.name.length > 0) names.add(spec.name);
+	const declarations = record.functionDeclarations ?? record.function_declarations;
+	if (Array.isArray(declarations)) {
+		for (const declaration of declarations) collectPayloadToolNames(declaration, names);
+	}
+}
+
+function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undefined {
+	const record = payloadRecord(payload);
+	if (!record) return undefined;
+	const toolConfig = payloadRecord(record.toolConfig);
+	const conversationState = payloadRecord(record.conversationState);
+	const currentMessage = payloadRecord(conversationState?.currentMessage);
+	const userInputMessage = payloadRecord(currentMessage?.userInputMessage);
+	const userInputContext = payloadRecord(userInputMessage?.userInputMessageContext);
+	let rawTools: unknown;
+	if (Object.hasOwn(record, "tools")) rawTools = record.tools;
+	else if (toolConfig && Object.hasOwn(toolConfig, "tools")) rawTools = toolConfig.tools;
+	else if (userInputContext && Object.hasOwn(userInputContext, "tools")) rawTools = userInputContext.tools;
+	const names = new Set<string>();
+	if (Array.isArray(rawTools)) {
+		for (const tool of rawTools) collectPayloadToolNames(tool, names);
+	}
+	return names;
+}
+
+function extractSubmittedPayloadToolChoice(payload: unknown): unknown {
+	const record = payloadRecord(payload);
+	if (!record) return undefined;
+	if (Object.hasOwn(record, "tool_choice")) return record.tool_choice;
+	const toolConfig = payloadRecord(record.toolConfig);
+	if (toolConfig && Object.hasOwn(toolConfig, "toolChoice")) return toolConfig.toolChoice;
+	return undefined;
+}
+
+function parseWireToolChoiceAdmission(toolChoice: unknown): { rejectAll: boolean; namedTarget?: string } {
+	if (toolChoice === "none") return { rejectAll: true };
+	const record = payloadRecord(toolChoice);
+	if (!record) return { rejectAll: false };
+	if (record.type === "none") return { rejectAll: true };
+	const fn = payloadRecord(record.function);
+	if (fn && typeof fn.name === "string" && fn.name.length > 0) {
+		return { rejectAll: false, namedTarget: fn.name };
+	}
+	if (typeof record.name === "string" && record.name.length > 0) {
+		return { rejectAll: false, namedTarget: record.name };
+	}
+	const tool = payloadRecord(record.tool);
+	if (tool && typeof tool.name === "string" && tool.name.length > 0) {
+		return { rejectAll: false, namedTarget: tool.name };
+	}
+	return { rejectAll: false };
+}
+
+function resolveAttemptToolAdmission(options: {
+	tools: AgentContext["tools"];
+	logicalChoice: ToolChoice | undefined;
+	submittedToolNames: Set<string> | undefined;
+	submittedWireChoice: unknown;
+}): AttemptToolAdmission {
+	const tools = options.tools ?? [];
+	const logicalChoice = requestedToolChoiceLevel(options.logicalChoice);
+	const wireChoice = parseWireToolChoiceAdmission(options.submittedWireChoice);
+	const rejectAll = logicalChoice.requestedLevel === "none" || wireChoice.rejectAll;
+	const namedTargets: string[] = [];
+	if (logicalChoice.targetToolName) namedTargets.push(logicalChoice.targetToolName);
+	if (wireChoice.namedTarget && !namedTargets.includes(wireChoice.namedTarget)) {
+		namedTargets.push(wireChoice.namedTarget);
+	}
+	const submittedNames = options.submittedToolNames;
+	let admittedCallNames: Set<string> | undefined;
+	if (submittedNames) {
+		admittedCallNames = new Set<string>();
+		for (const tool of tools) {
+			const identities = toolCallNames(tool);
+			if (!identities.some(name => submittedNames.has(name))) continue;
+			for (const identity of identities) admittedCallNames.add(identity);
+		}
+	}
+	const repairTools =
+		submittedNames === undefined
+			? []
+			: tools.filter(tool => {
+					if (rejectAll) return false;
+					const identities = toolCallNames(tool);
+					if (!identities.some(name => submittedNames.has(name))) return false;
+					if (namedTargets.length > 0 && !namedTargets.every(target => identities.includes(target))) return false;
+					return true;
+				});
+	return {
+		rejectAll,
+		namedTargets,
+		admittedCallNames,
+		repairTools,
+		repairOfferedNames: offeredToolIdentityNames(repairTools),
+	};
+}
+
+function toolCallAdmissionError(
+	callName: string,
+	admission: AttemptToolAdmission,
+	tools: AgentContext["tools"],
+): string | undefined {
+	if (isMissingToolName(callName)) return undefined;
+	if (admission.admittedCallNames && !admission.admittedCallNames.has(callName)) {
+		return `Tool call "${callName}" was not admitted by the submitted tool list.`;
+	}
+	if (admission.namedTargets.length > 0) {
+		const tool = findActiveTool(tools, callName);
+		const matches = admission.namedTargets.every(
+			target => callName === target || (tool !== undefined && toolCallNames(tool).includes(target)),
+		);
+		if (!matches) {
+			const targets = admission.namedTargets.map(target => `"${target}"`).join(", ");
+			return `Tool call "${callName}" is not permitted because toolChoice requires ${targets}.`;
+		}
+	}
+	return undefined;
+}
+
 async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,
@@ -5586,6 +5851,8 @@ async function streamAssistantResponse(
 	provisionalToolTransaction?: ManagedAttemptTransaction,
 	toolChoiceOverride?: { value: ToolChoice | undefined },
 	managedAttemptTransaction?: ManagedAttemptTransaction,
+	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
+	observeSubmittedPayload?: (payload: unknown) => void,
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
@@ -5793,6 +6060,7 @@ async function streamAssistantResponse(
 						temperature: effectiveTemperature,
 						signal: requestSignal,
 						onResponse: captureOnResponse,
+						onPayloadObserved: observeSubmittedPayload,
 					}),
 				);
 			} catch (error) {
@@ -5904,6 +6172,216 @@ async function streamAssistantResponse(
 				requestSignal.addEventListener("abort", onAbort, { once: true });
 				detachAbortListener = () => requestSignal.removeEventListener("abort", onAbort);
 			}
+
+			type ContentUpdateEvent = Extract<
+				AssistantMessageEvent,
+				{
+					type:
+						| "text_start"
+						| "text_delta"
+						| "text_end"
+						| "thinking_start"
+						| "thinking_delta"
+						| "thinking_end"
+						| "reasoning_summary_start"
+						| "reasoning_summary_delta"
+						| "reasoning_summary_end"
+						| "toolcall_start"
+						| "toolcall_delta"
+						| "toolcall_end";
+				}
+			>;
+			type ToolCallUpdateEvent = Extract<
+				ContentUpdateEvent,
+				{ type: "toolcall_start" | "toolcall_delta" | "toolcall_end" }
+			>;
+			let repairDeferralActive = false;
+			let deferredAssistantEvents: ContentUpdateEvent[] | undefined;
+			const publishedToolCallIndices = new Set<number>();
+			const isToolCallEvent = (event: AssistantMessageEvent): event is ToolCallUpdateEvent =>
+				event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end";
+			const toolCallEventName = (event: AssistantMessageEvent): string | undefined => {
+				if (event.type === "toolcall_end") return event.toolCall?.name;
+				if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
+					const block = event.partial?.content?.[event.contentIndex];
+					return block && block.type === "toolCall" ? block.name : undefined;
+				}
+				return undefined;
+			};
+			const toolCallEventNeedsRepair = (event: AssistantMessageEvent): boolean => {
+				const name = toolCallEventName(event);
+				if (name === undefined) return true;
+				if (isMissingToolName(name, INTENT_FIELD)) return true;
+				const trimmed = name.trim();
+				const stripped = stripToolNamespace(trimmed);
+				return stripped !== trimmed && stripped.length > 0;
+			};
+			const publishAssistantContentUpdate = (event: ContentUpdateEvent): void => {
+				if (!partialMessage) return;
+				let updateShellReusable = false;
+				if (config.fallbackManaged) {
+					partialMessage = managedAssistantShell(
+						event.partial,
+						config.model,
+						managedDegradedFieldDiagnostics,
+						false,
+						managedStagedBytesCap,
+					);
+					updateShellReusable = canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
+					if (updateShellReusable) {
+						managedDetachedShellJsonBytes.set(partialMessage, -1);
+						managedDetachedShellCloneBytes.set(partialMessage, -1);
+					}
+				} else {
+					partialMessage = event.partial;
+				}
+				// Normalize through the managed event snapshot instead of a
+				// naive `{ ...event }` spread: spreading copies only own
+				// enumerable properties, so a payload-class event carrying its
+				// fields on prototype getters would lose `type`/`delta` here and
+				// deterministically fail the whole run as `event.unknownType`
+				// downstream. The snapshot repairs benign class/prototype shapes
+				// and keeps the named fail-fast diagnostics for hostile ones.
+				let partialEvent: AssistantMessageEvent;
+				if (config.fallbackManaged) {
+					partialEvent = managedAssistantEventSnapshot(event, partialMessage, managedDegradedFieldDiagnostics);
+					if (updateShellReusable) {
+						managedDetachedPartialEvents.add(partialEvent);
+						managedDetachedPartialEventBytes.set(partialEvent, -1);
+					}
+				} else {
+					partialEvent = event;
+				}
+				context.messages[context.messages.length - 1] = config.fallbackManaged
+					? privatePartialHistory(partialMessage)
+					: partialMessage;
+				let acceptedUpdate = true;
+				if (provisionalToolTransaction) {
+					acceptedUpdate = config.onProvisionalAssistantMessageEvent?.(partialMessage, partialEvent) !== false;
+					if (!acceptedUpdate) provisionalToolTransaction.reject();
+					if (acceptedUpdate) provisionalToolTransaction.stageAssistantMessageEvent(partialMessage, partialEvent);
+				} else {
+					config.onAssistantMessageEvent?.(partialMessage, partialEvent);
+				}
+				if (!acceptedUpdate || signal?.aborted) return;
+				const updateEvent: AgentEvent = {
+					type: "message_update",
+					assistantMessageEvent: partialEvent,
+					message: updateShellReusable ? partialMessage : { ...partialMessage },
+					scope,
+				};
+				if (updateShellReusable && safeForReuseScope) {
+					managedDetachedAgentEvents.add(updateEvent);
+				}
+				stream.push(updateEvent);
+				// Publish unmanaged content as it arrives, including reasoning and
+				// tool arguments. Publication does not accept or execute tools:
+				// terminal validation and the consumer drain still precede dispatch.
+				// A published escaped call is rejected rather than silently resampled.
+				// Venice DeepSeek can reject a text-bearing attempt at EOF. Keep it
+				// staged until that decision; the transaction's size cap still applies.
+				if (!(config.model.provider === "venice" && /deepseek/i.test(config.model.id))) {
+					provisionalToolTransaction?.commitCallbacksAndUpdates();
+				}
+			};
+			const repairFinishedIntentPseudoCalls = (
+				finished: AssistantMessage,
+			): {
+				removedOriginalIndices: Set<number>;
+				finalIndexByOriginalIndex: Map<number, number>;
+			} => {
+				const originalContent = Array.isArray(finished.content) ? finished.content.slice() : [];
+				const publishedBlocks = new Set<unknown>();
+				for (const index of publishedToolCallIndices) {
+					const block = originalContent[index];
+					if (block?.type === "toolCall") publishedBlocks.add(block);
+				}
+				const admission = resolveIntentRepairAdmission?.();
+				const repairTools = admission?.repairTools ?? context.tools;
+				const repairOfferedNames = admission?.repairOfferedNames ?? offeredToolIdentityNames(repairTools);
+				repairAssistantMessageIntentPseudoToolCalls(finished, repairTools, {
+					offeredNames: repairOfferedNames,
+					shouldMergeIntentIntoArguments: tool =>
+						shouldMergeIntentIntoArgumentsForTool(tool, !!config.intentTracing),
+					isCallMutable: call => !publishedBlocks.has(call),
+				});
+				const retained = new Set(finished.content);
+				const removedOriginalIndices = new Set<number>();
+				const finalIndexByOriginalIndex = new Map<number, number>();
+				let removedBefore = 0;
+				for (let index = 0; index < originalContent.length; index += 1) {
+					const block = originalContent[index];
+					if (!retained.has(block)) {
+						removedOriginalIndices.add(index);
+						removedBefore += 1;
+						continue;
+					}
+					finalIndexByOriginalIndex.set(index, index - removedBefore);
+				}
+				return { removedOriginalIndices, finalIndexByOriginalIndex };
+			};
+			const flushDeferredAssistantEvents = (
+				finalMessage: AssistantMessage,
+				mapping: { removedOriginalIndices: Set<number>; finalIndexByOriginalIndex: Map<number, number> },
+			): void => {
+				const events = deferredAssistantEvents;
+				deferredAssistantEvents = undefined;
+				repairDeferralActive = false;
+				if (!events || events.length === 0) return;
+				const emittedToolCallIndices = new Set<number>();
+				for (const event of events) {
+					if (isToolCallEvent(event)) {
+						const originalIndex = event.contentIndex;
+						if (mapping.removedOriginalIndices.has(originalIndex)) continue;
+						const finalIndex = mapping.finalIndexByOriginalIndex.get(originalIndex);
+						if (finalIndex === undefined) continue;
+						const finalBlock = finalMessage.content[finalIndex];
+						if (publishedToolCallIndices.has(originalIndex)) {
+							if (event.type === "toolcall_end") {
+								publishAssistantContentUpdate({
+									...event,
+									contentIndex: finalIndex,
+									toolCall: finalBlock?.type === "toolCall" ? finalBlock : event.toolCall,
+									partial: finalMessage,
+								});
+							} else {
+								publishAssistantContentUpdate({ ...event, contentIndex: finalIndex, partial: finalMessage });
+							}
+							continue;
+						}
+						if (emittedToolCallIndices.has(originalIndex)) continue;
+						emittedToolCallIndices.add(originalIndex);
+						if (finalBlock?.type !== "toolCall") continue;
+						publishAssistantContentUpdate({
+							type: "toolcall_start",
+							contentIndex: finalIndex,
+							partial: finalMessage,
+						});
+						publishAssistantContentUpdate({
+							type: "toolcall_delta",
+							contentIndex: finalIndex,
+							delta: JSON.stringify(finalBlock.arguments ?? {}),
+							partial: finalMessage,
+						});
+						publishAssistantContentUpdate({
+							type: "toolcall_end",
+							contentIndex: finalIndex,
+							toolCall: finalBlock,
+							partial: finalMessage,
+						});
+						continue;
+					}
+					const originalIndex = event.contentIndex;
+					if (mapping.removedOriginalIndices.has(originalIndex)) continue;
+					const finalIndex = mapping.finalIndexByOriginalIndex.get(originalIndex);
+					if (finalIndex === undefined) continue;
+					publishAssistantContentUpdate({
+						...event,
+						contentIndex: finalIndex,
+						partial: finalMessage,
+					} as ContentUpdateEvent);
+				}
+			};
 
 			try {
 				while (true) {
@@ -6022,80 +6500,16 @@ async function streamAssistantResponse(
 						case "toolcall_start":
 						case "toolcall_delta":
 						case "toolcall_end":
-							if (partialMessage) {
-								let updateShellReusable = false;
-								if (config.fallbackManaged) {
-									partialMessage = managedAssistantShell(
-										event.partial,
-										config.model,
-										managedDegradedFieldDiagnostics,
-										false,
-										managedStagedBytesCap,
-									);
-									updateShellReusable =
-										canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
-									if (updateShellReusable) {
-										managedDetachedShellJsonBytes.set(partialMessage, -1);
-										managedDetachedShellCloneBytes.set(partialMessage, -1);
-									}
-								} else {
-									partialMessage = event.partial;
-								}
-								// Normalize through the managed event snapshot instead of a
-								// naive `{ ...event }` spread: spreading copies only own
-								// enumerable properties, so a payload-class event carrying its
-								// fields on prototype getters would lose `type`/`delta` here and
-								// deterministically fail the whole run as `event.unknownType`
-								// downstream. The snapshot repairs benign class/prototype shapes
-								// and keeps the named fail-fast diagnostics for hostile ones.
-								let partialEvent: AssistantMessageEvent;
-								if (config.fallbackManaged) {
-									partialEvent = managedAssistantEventSnapshot(
-										event,
-										partialMessage,
-										managedDegradedFieldDiagnostics,
-									);
-									if (updateShellReusable) {
-										managedDetachedPartialEvents.add(partialEvent);
-										managedDetachedPartialEventBytes.set(partialEvent, -1);
-									}
-								} else {
-									partialEvent = event;
-								}
-								context.messages[context.messages.length - 1] = config.fallbackManaged
-									? privatePartialHistory(partialMessage)
-									: partialMessage;
-								let acceptedUpdate = true;
-								if (provisionalToolTransaction) {
-									acceptedUpdate =
-										config.onProvisionalAssistantMessageEvent?.(partialMessage, partialEvent) !== false;
-									if (!acceptedUpdate) provisionalToolTransaction.reject();
-									if (acceptedUpdate)
-										provisionalToolTransaction.stageAssistantMessageEvent(partialMessage, partialEvent);
-								} else {
-									config.onAssistantMessageEvent?.(partialMessage, partialEvent);
-								}
-								if (!acceptedUpdate || signal?.aborted) continue;
-								const updateEvent: AgentEvent = {
-									type: "message_update",
-									assistantMessageEvent: partialEvent,
-									message: updateShellReusable ? partialMessage : { ...partialMessage },
-									scope,
-								};
-								if (updateShellReusable && safeForReuseScope) {
-									managedDetachedAgentEvents.add(updateEvent);
-								}
-								stream.push(updateEvent);
-								// Publish unmanaged content as it arrives, including reasoning and
-								// tool arguments. Publication does not accept or execute tools:
-								// terminal validation and the consumer drain still precede dispatch.
-								// A published escaped call is rejected rather than silently resampled.
-								// Venice DeepSeek can reject a text-bearing attempt at EOF. Keep it
-								// staged until that decision; the transaction's size cap still applies.
-								if (!(config.model.provider === "venice" && /deepseek/i.test(config.model.id))) {
-									provisionalToolTransaction?.commitCallbacksAndUpdates();
-								}
+							if (!repairDeferralActive && isToolCallEvent(event) && toolCallEventNeedsRepair(event)) {
+								repairDeferralActive = true;
 							}
+							if (repairDeferralActive) {
+								if (!deferredAssistantEvents) deferredAssistantEvents = [];
+								deferredAssistantEvents.push(event);
+								break;
+							}
+							if (isToolCallEvent(event)) publishedToolCallIndices.add(event.contentIndex);
+							publishAssistantContentUpdate(event);
 							break;
 
 						case "done":
@@ -6111,6 +6525,7 @@ async function streamAssistantResponse(
 									)
 								: finished;
 							promoteEmptyResponseStop(finalMessage, finished, managedAttemptTransaction);
+							const repairMapping = repairFinishedIntentPseudoCalls(finalMessage);
 							if (promptPrefix) finalMessage.promptPrefix = promptPrefix;
 							if (addedPartial) {
 								context.messages[context.messages.length - 1] = finalMessage;
@@ -6120,6 +6535,7 @@ async function streamAssistantResponse(
 							if (!addedPartial) {
 								stream.push({ type: "message_start", message: { ...finalMessage }, scope });
 							}
+							flushDeferredAssistantEvents(finalMessage, repairMapping);
 							stream.push({ type: "message_end", message: finalMessage, scope });
 							await finishChat(finalMessage);
 							return finalMessage;
@@ -6143,7 +6559,9 @@ async function streamAssistantResponse(
 				? managedAssistantShell(finished, config.model, managedDegradedFieldDiagnostics, true)
 				: finished;
 			promoteEmptyResponseStop(trailing, finished, managedAttemptTransaction);
+			const repairMapping = repairFinishedIntentPseudoCalls(trailing);
 			if (promptPrefix) trailing.promptPrefix = promptPrefix;
+			flushDeferredAssistantEvents(trailing, repairMapping);
 			await finishChat(trailing);
 			return trailing;
 		});
@@ -6493,17 +6911,20 @@ async function executeToolCalls(
 		if (intentTracing) {
 			const { intent, strippedArgs } = extractIntent(toolCall.arguments);
 			argsForExecution = strippedArgs;
-			if (intent) {
-				toolCall.intent = intent;
-			} else if (typeof tool?.intent === "function") {
+			if (typeof tool?.intent === "function") {
 				try {
 					const derived = tool.intent(strippedArgs as never)?.trim();
 					if (derived) {
 						toolCall.intent = derived;
+					} else if (intent) {
+						toolCall.intent = intent;
 					}
 				} catch {
 					// intent function must never break tool execution
+					if (intent) toolCall.intent = intent;
 				}
+			} else if (intent) {
+				toolCall.intent = intent;
 			}
 		}
 		record.args = argsForExecution;
@@ -6515,7 +6936,7 @@ async function executeToolCalls(
 			args: argsForExecution,
 			parent: invokeAgentSpan,
 		});
-		if (toolSpan && toolCall.intent) {
+		if (toolSpan && intentTracing && toolCall.intent) {
 			toolSpan.setAttribute(PiGenAIAttr.ToolCallIntent, toolCall.intent);
 		}
 
@@ -6525,6 +6946,19 @@ async function executeToolCalls(
 
 		await runInActiveSpan(toolSpan, async () => {
 			try {
+				if (isMissingToolName(toolCall.name, INTENT_FIELD)) {
+					record.argumentValidationFailed = true;
+					const normalizedName = stripToolNamespace(toolCall.name);
+					const nameDetail =
+						normalizedName === INTENT_FIELD || normalizedName.length === 0
+							? `Tool name missing; \`${INTENT_FIELD}\` is a parameter, not a tool.`
+							: `Tool name missing; \`${toolCall.name}\` is not a valid tool name.`;
+					throw markDesignedError(
+						new Error(
+							`${nameDetail} Re-issue the call with the real tool name and keep \`${INTENT_FIELD}\` inside its arguments.`,
+						),
+					);
+				}
 				const metadata = record.metadata;
 				const escapedUnicodeArgumentEvidence = metadata.evidence;
 				const escapedArgumentsGuarded = metadata.guarded;
