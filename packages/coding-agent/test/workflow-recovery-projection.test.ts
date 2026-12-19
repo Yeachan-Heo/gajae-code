@@ -230,6 +230,80 @@ describe("workflow recovery projection (#4560)", () => {
 		}
 	});
 
+	it("recovers indexed Critic receipts through the Windows-safe artifact reader", async () => {
+		const runId = "windows-indexed-critic";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{ stage: "critic", stage_n: 2, path: "stage-02-critic.md" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({ run_id: runId }),
+		);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+			expect(projection?.nextAction.actionClass).toBe("run-plan-review");
+			expect(projection?.nextAction.detail).toContain(
+				"Recover the existing Critic receipt before any fresh lane spawn",
+			);
+		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
+	it("recovers artifact-before-index Critic receipts through the Windows-safe artifact reader", async () => {
+		const runId = "windows-orphan-critic";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{ stage: "architect", stage_n: 2, path: "stage-02-architect.md" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		const artifactPath = path.join(runDir, "stage-02-critic.md");
+		const content = "## Verdict\n**ITERATE**\n";
+		await Bun.write(artifactPath, content);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({ run_id: runId }),
+		);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+			expect(projection?.nextAction.actionClass).toBe("run-plan-review");
+			expect(projection?.nextAction.detail).toContain(artifactPath);
+			expect(projection?.nextAction.detail).toContain(crypto.createHash("sha256").update(content).digest("hex"));
+			expect(projection?.nextAction.detail).toContain("--stage_n 2 --artifact");
+			expect(projection?.nextAction.detail).toContain("--lane-verdict ITERATE");
+		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
 	it.each([
 		"orphan-critic",
 		"orphan ' {{verdict}} & critic",

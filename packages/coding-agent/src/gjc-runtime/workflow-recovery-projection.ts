@@ -15,7 +15,7 @@
  * thin projection rather than failing.
  */
 import * as crypto from "node:crypto";
-import { constants as nodeFsConstants } from "node:fs";
+import { type BigIntStats, constants as nodeFsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { prompt } from "@gajae-code/utils";
@@ -130,26 +130,80 @@ function boundText(value: unknown, maxChars: number): string | undefined {
 	return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars - 1)}…` : trimmed;
 }
 
+/** Whether two stats name the same regular file object. */
+function sameFileObject(left: BigIntStats, right: BigIntStats): boolean {
+	return left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino;
+}
+
+/** Whether two stats bracket one unmodified regular-file incarnation. */
+function sameFileIncarnation(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		sameFileObject(left, right) &&
+		left.nlink === right.nlink &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs
+	);
+}
+
+function artifactDigest(buffer: Buffer): { text: string; sha256: string } {
+	return {
+		text: buffer.toString("utf8"),
+		sha256: `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`,
+	};
+}
+
+/**
+ * Windows has no `O_NOFOLLOW`, so prove the opened regular file's identity
+ * around the read instead: the pre-open `lstat`, opened descriptor stat, and
+ * post-open `lstat` must name the same file object, and the settled descriptor
+ * must still be that unmodified incarnation before any bytes are trusted.
+ */
+async function readArtifactWithDigestWindows(filePath: string): Promise<{ text: string; sha256: string } | undefined> {
+	let before: BigIntStats;
+	try {
+		before = await fs.lstat(filePath, { bigint: true });
+	} catch {
+		return undefined;
+	}
+	if (before.isSymbolicLink() || !before.isFile()) return undefined;
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(filePath, nodeFsConstants.O_RDONLY);
+		const opened = await handle.stat({ bigint: true });
+		if (!sameFileObject(before, opened)) return undefined;
+		const afterOpen = await fs.lstat(filePath, { bigint: true }).catch(() => undefined);
+		if (!afterOpen || afterOpen.isSymbolicLink() || !sameFileObject(before, afterOpen)) return undefined;
+		const buffer = await handle.readFile();
+		const settled = await handle.stat({ bigint: true });
+		if (!sameFileIncarnation(opened, settled) || settled.size !== BigInt(buffer.byteLength)) return undefined;
+		const afterRead = await fs.lstat(filePath, { bigint: true }).catch(() => undefined);
+		if (!afterRead || afterRead.isSymbolicLink() || !sameFileObject(opened, afterRead)) return undefined;
+		return artifactDigest(buffer);
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
 /**
  * Read an artifact exactly once and derive both its text and its digest from
  * the same bytes. Reading for projection and reopening for hashing lets a
  * concurrent replacement produce a digest over benign bytes while different
  * bytes reach the continuation prompt, so the two must never be split.
- * The handle is opened with `O_NOFOLLOW` and its identity is verified to be a
- * regular file before any bytes are trusted.
+ * The handle is opened with `O_NOFOLLOW` on POSIX and identity-checked around
+ * the open on Windows; its identity is verified to be a regular file before
+ * any bytes are trusted.
  */
 async function readArtifactWithDigest(filePath: string): Promise<{ text: string; sha256: string } | undefined> {
-	if (process.platform === "win32") return undefined;
+	if (process.platform === "win32") return await readArtifactWithDigestWindows(filePath);
 	let handle: fs.FileHandle | undefined;
 	try {
 		handle = await fs.open(filePath, nodeFsConstants.O_RDONLY | nodeFsConstants.O_NOFOLLOW);
 		const stat = await handle.stat();
 		if (!stat.isFile()) return undefined;
 		const buffer = await handle.readFile();
-		return {
-			text: buffer.toString("utf8"),
-			sha256: `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`,
-		};
+		return artifactDigest(buffer);
 	} catch {
 		return undefined;
 	} finally {
