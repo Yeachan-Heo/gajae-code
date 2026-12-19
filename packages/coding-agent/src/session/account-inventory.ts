@@ -676,6 +676,15 @@ function selectorMatchesRemovedRow(
 	removedIds: ReadonlySet<number>,
 ): boolean {
 	if (parsed.kind === "id") return removedIds.has(Number(parsed.value));
+	if (parsed.kind === "org") {
+		// Follow the resolver's exact-ID precedence across the whole inventory: a
+		// removed row's display name must not clear a pin that names another row's ID.
+		const wanted = parsed.value.trim().toLowerCase();
+		const providerRows = inventory.filter(row => row.provider === provider);
+		const exactIdRows = providerRows.filter(row => row.organizationId?.trim().toLowerCase() === wanted);
+		if (exactIdRows.length > 0) return exactIdRows.some(row => removedIds.has(row.id));
+		return providerRows.some(row => removedIds.has(row.id) && row.organizationName?.trim().toLowerCase() === wanted);
+	}
 	return inventory.some(
 		row =>
 			row.provider === provider &&
@@ -715,6 +724,54 @@ export function persistentPinRemovalPatches(
 		patches.push({ path: "auth.credentialPinStoreIdentity", op: "unset" });
 	}
 	return patches;
+}
+
+/** Translate numeric pins whose broker row fell back to the same local account into portable selectors. */
+export async function reconcileFallbackCredentialPins(
+	settings: Pick<Settings, "commitAtomicBatchWithCurrent">,
+	pins: Readonly<Record<string, string>>,
+	resolveFallbackPin: (provider: string, brokerCredentialId: number) => AuthCredentialSelector | undefined,
+): Promise<Readonly<Record<string, string>>> {
+	const candidates = new Map<string, string>();
+	for (const [provider, raw] of Object.entries(pins)) {
+		const selector = parsePersistedCredentialSelector(raw);
+		if (selector?.kind !== "id") continue;
+		const target = resolveFallbackPin(provider, Number(selector.value));
+		if (target?.kind === "email" || target?.kind === "account" || target?.kind === "org") {
+			candidates.set(provider, `${target.kind}:${target.value}`);
+		}
+	}
+	if (candidates.size === 0) return pins;
+	let effective: Readonly<Record<string, string>> = pins;
+	await settings.commitAtomicBatchWithCurrent(current => {
+		const auth = asRecord(current.auth);
+		const rawPins = auth?.credentialPins;
+		if (rawPins === undefined) return [];
+		const currentPins = asRecord(rawPins);
+		if (!currentPins || Object.values(currentPins).some(value => typeof value !== "string")) return [];
+		const updated = Object.fromEntries(
+			Object.entries(currentPins).map(([key, value]) => [key, String(value).trim()]),
+		);
+		let changed = false;
+		for (const provider of candidates.keys()) {
+			const existing = updated[provider];
+			if (existing === undefined) continue;
+			const existingSelector = parsePersistedCredentialSelector(existing);
+			if (existingSelector?.kind !== "id") continue;
+			const resolved = resolveFallbackPin(provider, Number(existingSelector.value));
+			if (resolved?.kind !== "email" && resolved?.kind !== "account" && resolved?.kind !== "org") continue;
+			updated[provider] = `${resolved.kind}:${resolved.value}`;
+			if (updated[provider] !== existing) changed = true;
+		}
+		if (!changed) return [];
+		effective = updated;
+		const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: updated }];
+		if (!Object.values(updated).some(value => value.startsWith("id:"))) {
+			patches.push({ path: "auth.credentialPinStoreIdentity", op: "unset" });
+		}
+		return patches;
+	});
+	return effective;
 }
 
 /** After a successful logout, clear only the pin for a row this store actually removed. */

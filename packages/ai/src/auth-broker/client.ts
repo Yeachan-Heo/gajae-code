@@ -17,6 +17,7 @@ import type {
 	CredentialMetadataResponse,
 	CredentialRefreshRequest,
 	CredentialRefreshResponse,
+	CredentialReplaceResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
 	HealthzResponse,
@@ -27,8 +28,14 @@ import type {
 import {
 	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER,
 	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+	AUTH_BROKER_MUTATION_EPOCH_HEADER,
+	AUTH_BROKER_MUTATION_EPOCH_VERSION,
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
+	AUTH_BROKER_REPLACE_RECEIPT_HEADER,
+	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
 } from "./types";
 import {
 	credentialDisableResponseSchema,
@@ -61,11 +68,16 @@ export interface AuthBrokerClientOptions {
 export class AuthBrokerError extends Error {
 	readonly status: number | undefined;
 	readonly body: string | undefined;
-	constructor(message: string, opts: { status?: number; body?: string; cause?: unknown } = {}) {
+	readonly rejectedBeforeMutation: boolean;
+	constructor(
+		message: string,
+		opts: { status?: number; body?: string; cause?: unknown; rejectedBeforeMutation?: boolean } = {},
+	) {
 		super(message, { cause: opts.cause });
 		this.name = "AuthBrokerError";
 		this.status = opts.status;
 		this.body = opts.body;
+		this.rejectedBeforeMutation = opts.rejectedBeforeMutation ?? false;
 	}
 }
 
@@ -176,8 +188,10 @@ export class AuthBrokerClient {
 		const query = new URLSearchParams();
 		if (opts.waitMs !== undefined) query.set("wait", String(opts.waitMs));
 		const path = `/v1/snapshot${query.size > 0 ? `?${query.toString()}` : ""}`;
-		const headers: Record<string, string> = {};
-		headers[AUTH_BROKER_EPOCH_HEADER] = "1";
+		const headers: Record<string, string> = {
+			[AUTH_BROKER_EPOCH_HEADER]: "1",
+			[AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER]: AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
+		};
 		if (opts.ifGenerationGt !== undefined) {
 			const validator = opts.ifEpoch ? `${opts.ifEpoch}:${opts.ifGenerationGt}` : String(opts.ifGenerationGt);
 			headers["If-None-Match"] = `"${validator}"`;
@@ -237,6 +251,7 @@ export class AuthBrokerClient {
 			Accept: "text/event-stream",
 			Authorization: `Bearer ${this.#token}`,
 			[AUTH_BROKER_EPOCH_HEADER]: "1",
+			[AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER]: AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
 		};
 		if (opts.signal?.aborted) {
 			throw new AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
@@ -406,6 +421,7 @@ export class AuthBrokerClient {
 		return this.#request("POST", "/v1/credential", {
 			body,
 			schema: credentialUploadResponseSchema,
+			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
 			signal,
 		}) as Promise<CredentialUploadResponse>;
 	}
@@ -419,6 +435,7 @@ export class AuthBrokerClient {
 		return this.#request("POST", "/v1/credential/if-absent", {
 			body,
 			schema: credentialIfAbsentUploadResponseSchema,
+			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
 			signal,
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
@@ -433,18 +450,29 @@ export class AuthBrokerClient {
 		return this.#request("POST", "/v1/credential/if-provider-empty", {
 			body,
 			schema: credentialIfAbsentUploadResponseSchema,
+			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
+			// A lost acknowledgement must not replay a skipped insert over a later row change.
+			maxRetries: 0,
 			signal,
 		}) as Promise<CredentialIfAbsentUploadResponse>;
 	}
 
-	async replaceCredentials(provider: string, credentials: AuthCredential[], signal?: AbortSignal): Promise<void> {
-		await this.#request("POST", "/v1/credential/replace", {
+	async replaceCredentials(
+		provider: string,
+		credentials: AuthCredential[],
+		signal?: AbortSignal,
+	): Promise<CredentialReplaceResponse> {
+		return this.#request("POST", "/v1/credential/replace", {
 			body: { provider, credentials },
 			schema: credentialReplaceResponseSchema,
+			headers: {
+				[AUTH_BROKER_REPLACE_RECEIPT_HEADER]: AUTH_BROKER_REPLACE_RECEIPT_VERSION,
+				[AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION,
+			},
 			// A lost acknowledgement must not replay a replacement over a newer login.
 			maxRetries: 0,
 			signal,
-		});
+		}) as Promise<CredentialReplaceResponse>;
 	}
 
 	async #request<TSchema extends ZodType>(
@@ -530,7 +558,12 @@ export class AuthBrokerClient {
 					const detail = parseBrokerErrorDetail(text);
 					throw new AuthBrokerError(
 						`Auth broker request failed: ${response.status} ${response.statusText}${detail ? `: ${detail}` : ""}`,
-						{ status: response.status, body: text },
+						{
+							status: response.status,
+							body: text,
+							// A previous lost response may already have mutated broker state.
+							rejectedBeforeMutation: attempt === 0 && response.status === 401,
+						},
 					);
 				}
 				return response;

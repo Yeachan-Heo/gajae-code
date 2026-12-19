@@ -186,6 +186,43 @@ describe("SDK secure-local account and import controls", () => {
 		}
 	});
 
+	it("keeps an org-ID pin when a removed row only matches its display name", async () => {
+		const settings = Settings.isolated();
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "org:acme" } },
+			]);
+			const inventory = [
+				{
+					id: 1,
+					provider: "anthropic",
+					credentialKind: "oauth" as const,
+					identityLabel: "alpha@example.com",
+					organizationId: "acme",
+					organizationName: "Alpha Workspace",
+					disabled: false,
+					disabledCause: null,
+				},
+				{
+					id: 2,
+					provider: "anthropic",
+					credentialKind: "oauth" as const,
+					identityLabel: "other@example.com",
+					organizationId: "other",
+					organizationName: "acme",
+					disabled: false,
+					disabledCause: null,
+				},
+			];
+			expect(await clearPersistentPinForRemovedRows(settings, "anthropic", inventory, [2])).toBe(false);
+			expect(settings.get("auth.credentialPins")).toEqual({ anthropic: "org:acme" });
+			expect(await clearPersistentPinForRemovedRows(settings, "anthropic", inventory, [1])).toBe(true);
+			expect(settings.get("auth.credentialPins")).toEqual({});
+		} finally {
+			await settings.close();
+		}
+	});
+
 	it("clears the pin before removing, so a failed settings write leaves the account intact", async () => {
 		const key = "sk-ant-pinned-key-0001-tail";
 		await auth.set("anthropic", { type: "api_key", key });
