@@ -1821,6 +1821,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				sessionDir: suppliedSessionManager.getSessionDir() || undefined,
 				sessionFile: suppliedSessionManager.getSessionFile(),
 				agentDir,
+				mcpConfigPath: explicitMcpConfigPath,
 			});
 			if (refusal) throw new Error(refusal);
 		}

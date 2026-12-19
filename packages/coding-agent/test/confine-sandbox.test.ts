@@ -7,8 +7,10 @@ import * as nativesModule from "@gajae-code/natives";
 import { AsyncJobManager } from "../src/async";
 import { bashShellSupervisorArgv } from "../src/exec/bash-shell-guardian";
 import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
+import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import { BashTool } from "../src/tools/bash";
 import {
+	CONFINED_CONTAINER_OWNER_FILE,
 	confinedShellContainer,
 	confinedShellEnv,
 	confinedShellHardLinkRefusal,
@@ -65,17 +67,28 @@ describe("--confine shell sandbox", () => {
 		}
 	});
 
-	it("removes container parents of dead processes only", async () => {
+	it("removes container parents of dead or reused-pid processes and keeps matching live owners", async () => {
 		const tmpdir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-containers-"));
 		try {
 			const exited = Bun.spawn(["true"]);
 			await exited.exited;
+			const ownIncarnation = processIncarnation(process.pid);
+			const liveIncarnation = processIncarnation(process.ppid);
+			expect(ownIncarnation).toBeDefined();
+			expect(liveIncarnation).toBeDefined();
 			const dead = path.join(tmpdir, `gjc-confine-${exited.pid}-dead`);
 			const own = path.join(tmpdir, `gjc-confine-${process.pid}-own`);
+			const ownReused = path.join(tmpdir, `gjc-confine-${process.pid}-reused`);
 			const live = path.join(tmpdir, `gjc-confine-${process.ppid}-live`);
+			const reused = path.join(tmpdir, `gjc-confine-${process.ppid}-reused`);
 			const unrelated = path.join(tmpdir, "gjc-confine-unrelated");
-			for (const dir of [dead, own, live, unrelated])
+			for (const dir of [dead, own, ownReused, live, reused, unrelated])
 				await fs.mkdir(path.join(dir, "c-1", "home"), { recursive: true });
+			const ownerFile = (dir: string) => path.join(dir, CONFINED_CONTAINER_OWNER_FILE);
+			await fs.writeFile(ownerFile(own), `${ownIncarnation}\n`);
+			await fs.writeFile(ownerFile(ownReused), `${differentValidIncarnation(ownIncarnation!)}\n`);
+			await fs.writeFile(ownerFile(live), `${liveIncarnation}\n`);
+			await fs.writeFile(ownerFile(reused), `${differentValidIncarnation(liveIncarnation!)}\n`);
 			removeStaleConfinedShellContainers(tmpdir);
 			expect((await fs.readdir(tmpdir)).sort()).toEqual(
 				[own, live, unrelated].map(dir => path.basename(dir)).sort(),
@@ -83,6 +96,15 @@ describe("--confine shell sandbox", () => {
 		} finally {
 			await fs.rm(tmpdir, { recursive: true, force: true });
 		}
+	});
+	it("records this process's incarnation on its container parent", async () => {
+		const root = path.join(os.tmpdir(), "confine-owner-identity");
+		const expected = processIncarnation(process.pid);
+		if (!expected) throw new Error("Expected this process's incarnation to be observable");
+		const container = confinedShellContainer(root);
+		const parent = path.dirname(path.dirname(container.home));
+		const recorded = (await fs.readFile(path.join(parent, CONFINED_CONTAINER_OWNER_FILE), "utf8")).trim();
+		expect(recorded).toBe(expected);
 	});
 	it("keeps a dead process's container when its process sweep fails, so a later sweep can retry", async () => {
 		const tmpdir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-sweep-retry-"));
@@ -930,6 +952,17 @@ describe("--confine shell sandbox", () => {
 		);
 	});
 });
+
+/** A syntactically valid process incarnation different from `value`, as a reused pid's would be. */
+function differentValidIncarnation(value: string): string {
+	if (value.startsWith("linux:")) return `linux:${BigInt(value.slice(6)) + 1n}`;
+	if (value.startsWith("darwin:")) {
+		const [seconds, micros] = value.slice(7).split(":").map(Number);
+		return micros < 999_999 ? `darwin:${seconds}:${micros + 1}` : `darwin:${seconds + 1}:0`;
+	}
+	if (value.startsWith("windows:")) return `windows:${BigInt(value.slice(8)) + 1n}`;
+	return "linux:1";
+}
 
 /** A command that detaches `sleep 60` into a new session (double fork) and writes its pid to `pidFile`. */
 function detachScript(pidFile: string): string {

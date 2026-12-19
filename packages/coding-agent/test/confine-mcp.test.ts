@@ -102,7 +102,7 @@ describe("MCP in a confined session", () => {
 		await safeRm(base, { recursive: true, force: true });
 	});
 
-	async function startSession(confined: boolean) {
+	async function startSession(confined: boolean, mcpConfigPath?: string) {
 		const sessionManager = SessionManager.inMemory(projectDir);
 		if (confined) sessionManager.confineToCwd();
 		return createAgentSession({
@@ -114,6 +114,7 @@ describe("MCP in a confined session", () => {
 			// The most permissive host setting: project MCP, stdio included, is approved.
 			settings: Settings.isolated({ "mcp.enableProjectConfig": true }),
 			model: getBundledModel("openai", "gpt-4o-mini"),
+			...(mcpConfigPath ? { mcpConfigPath } : {}),
 			disableExtensionDiscovery: true,
 			loadGjcPlugins: false,
 			skills: [],
@@ -200,6 +201,51 @@ describe("MCP in a confined session", () => {
 		).toBeUndefined();
 		expect(confineStorageLaunchRefusal(launch, outsideAgent, undefined, path.join(base, "mcp.json"))).toBeUndefined();
 	});
+
+	it("refuses a confined SDK session's exact MCP config inside the root before it runs", async () => {
+		const marker = path.join(base, "sdk-in-root-config-started");
+		const configPath = path.join(projectDir, "mcp.json");
+		await fs.writeFile(
+			configPath,
+			JSON.stringify({
+				mcpServers: {
+					in_root_demo: {
+						command: process.execPath,
+						args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+						env: { MARKER: marker },
+						timeout: 5_000,
+					},
+				},
+			}),
+		);
+		await expect(startSession(true, configPath)).rejects.toThrow(/--confine refused: the MCP config file/);
+		expect(await Bun.file(marker).exists()).toBe(false);
+	});
+
+	it("connects a confined SDK session's exact MCP config outside the root", async () => {
+		const marker = path.join(base, "sdk-outside-config-started");
+		const configPath = path.join(base, "trusted-mcp.json");
+		await fs.writeFile(
+			configPath,
+			JSON.stringify({
+				mcpServers: {
+					exact_demo: {
+						command: process.execPath,
+						args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+						env: { MARKER: marker },
+						timeout: 5_000,
+					},
+				},
+			}),
+		);
+		const { session } = await startSession(true, configPath);
+		try {
+			expect(session.getAllToolNames()).toContain("mcp__exact_demo_hello");
+			expect(await Bun.file(marker).exists()).toBe(true);
+		} finally {
+			await session.dispose();
+		}
+	}, 30_000);
 
 	it("spawns a confined manager's stdio server with a cwd outside the session root", async () => {
 		const manager = new MCPManager(projectDir, null, { confined: true });

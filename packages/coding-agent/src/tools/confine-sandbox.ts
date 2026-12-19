@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { confinedSandboxKill } from "@gajae-code/natives";
 import { logger, postmortem } from "@gajae-code/utils";
+import { isProcessIncarnation, processIncarnation } from "../sdk/broker/process-incarnation";
 import { isBunConfigPath, isGjcControlPath, WorkspaceConfinement } from "./workspace-confine";
 
 const UNSAFE_PROFILE_PATH = /[\u0000-\u001f"()#]/;
@@ -74,6 +75,9 @@ function removeContainerParent(parent: string): void {
 /** `gjc-confine-<pid>-<random>`: the container parent of the gjc process `<pid>`. */
 const CONTAINER_PARENT_PATTERN = /^gjc-confine-(\d+)-[^/]+$/;
 
+/** File in a container parent recording its owner's process incarnation. */
+export const CONFINED_CONTAINER_OWNER_FILE = "owner-incarnation";
+
 function pidAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
@@ -83,10 +87,39 @@ function pidAlive(pid: number): boolean {
 	}
 }
 
+function containerOwnerIncarnation(parent: string): string | undefined {
+	try {
+		const value = fs.readFileSync(path.join(parent, CONFINED_CONTAINER_OWNER_FILE), "utf8").trim();
+		return isProcessIncarnation(value) ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Create the process container parent with its owner incarnation recorded before it
+ * becomes visible to another process's stale-container sweep.
+ */
+function createContainerParent(tmpdir: string): string {
+	const staging = fs.mkdtempSync(path.join(tmpdir, `.gjc-confine-${process.pid}-`));
+	try {
+		const incarnation = processIncarnation(process.pid);
+		if (incarnation !== undefined)
+			fs.writeFileSync(path.join(staging, CONFINED_CONTAINER_OWNER_FILE), `${incarnation}\n`);
+		const parent = path.join(tmpdir, path.basename(staging).slice(1));
+		fs.renameSync(staging, parent);
+		return parent;
+	} catch (error) {
+		fs.rmSync(staging, { recursive: true, force: true });
+		throw error;
+	}
+}
+
 /**
  * Remove container parents left by gjc processes that died without running their
- * postmortem (a hard kill), ending the processes their shells detached first. A parent
- * whose pid is alive, including a reused pid, stays.
+ * postmortem (a hard kill), ending the processes their shells detached first. A live
+ * pid keeps its parent only when it still names the incarnation recorded at creation;
+ * a reused pid's parent is swept like a dead one.
  */
 export function removeStaleConfinedShellContainers(tmpdir: string): void {
 	let names: string[];
@@ -97,11 +130,13 @@ export function removeStaleConfinedShellContainers(tmpdir: string): void {
 	}
 	for (const name of names) {
 		const pid = Number(CONTAINER_PARENT_PATTERN.exec(name)?.[1]);
-		if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || pidAlive(pid)) continue;
+		if (!Number.isSafeInteger(pid) || pid <= 0) continue;
 		const stale = path.join(tmpdir, name);
 		try {
 			const stat = fs.lstatSync(stale);
 			if (!stat.isDirectory() || stat.uid !== process.getuid?.()) continue;
+			const liveIncarnation = pidAlive(pid) ? processIncarnation(pid) : undefined;
+			if (liveIncarnation !== undefined && liveIncarnation === containerOwnerIncarnation(stale)) continue;
 			removeContainerParent(stale);
 		} catch {
 			// Another process removed it first, or it is not ours to remove.
@@ -123,7 +158,7 @@ export function confinedShellContainer(root: string): ConfinedShellContainer {
 	if (!containerParent) {
 		const tmpdir = fs.realpathSync(os.tmpdir());
 		removeStaleConfinedShellContainers(tmpdir);
-		containerParent = fs.mkdtempSync(path.join(tmpdir, `gjc-confine-${process.pid}-`));
+		containerParent = createContainerParent(tmpdir);
 	}
 	const dir = fs.mkdtempSync(path.join(containerParent, "c-"));
 	const home = path.join(dir, "home");
