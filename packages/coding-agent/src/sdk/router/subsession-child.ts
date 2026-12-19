@@ -357,6 +357,19 @@ class RouterSubsessionChild implements SubsessionChild {
 			throw new SubsessionError("unavailable", "Child result correlation mismatch.");
 		if (status === "admitted")
 			throw new SdkClientError("uncertain_after_send", "Prompt preflight is still pending; retry after it settles.");
+		if (status === "failed" && response.acceptedAt === undefined) {
+			if (this.#turns.get(clientRef) === reserved) this.#turns.delete(clientRef);
+			const failure =
+				response.error && typeof response.error === "object" && !Array.isArray(response.error)
+					? (response.error as { message?: unknown })
+					: undefined;
+			throw new SubsessionError(
+				"prompt_rejected",
+				typeof failure?.message === "string" && failure.message
+					? failure.message
+					: "The child rejected the prompt before it was accepted; submit it again.",
+			);
+		}
 		const turn = {
 			clientRef,
 			commandId: string(response.commandId),

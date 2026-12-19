@@ -223,6 +223,7 @@ export class SessionHub extends Container {
 		if (!this.observer)
 			return [truncateToWidth(theme.fg("dim", "Jobs observer unavailable in this session."), width)];
 		if (!this.#jobs) return [truncateToWidth(theme.fg("dim", "Jobs unavailable"), width)];
+		this.#jobs.setViewportHeight(height);
 		const lines = this.#jobs.render(width);
 		return Array.from({ length: height }, (_, index) => truncateToWidth(lines[index] ?? "", width));
 	}
