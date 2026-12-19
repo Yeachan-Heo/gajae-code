@@ -1184,8 +1184,7 @@ function ensureLaunchWorktreeSync(
 		try {
 			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
 			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
-			if (!lockedListed || !lockedExisting)
-				throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
+			if (!lockedListed || !lockedExisting) throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
 			let dirty = isWorktreeDirty(plan.worktreePath);
 			if (plan.detached) {
 				if (!lockedExisting.detached) {
@@ -1224,10 +1223,7 @@ function ensureLaunchWorktreeSync(
 		if (!isReplaceableWorktreeTarget(plan.worktreePath)) {
 			throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
 		}
-		if (
-			plan.branchName &&
-			hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)
-		) {
+		if (plan.branchName && hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)) {
 			throw new Error(`branch_in_use:${plan.branchName}`);
 		}
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;
@@ -1312,8 +1308,7 @@ export async function ensureLaunchWorktreeCancellable(
 		try {
 			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
 			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
-			if (!lockedListed || !lockedExisting)
-				throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
+			if (!lockedListed || !lockedExisting) throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
 			let dirty = isWorktreeDirty(plan.worktreePath);
 			if (plan.detached) {
 				if (!lockedExisting.detached) {
@@ -1353,10 +1348,7 @@ export async function ensureLaunchWorktreeCancellable(
 		if (!isReplaceableWorktreeTarget(plan.worktreePath)) {
 			throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
 		}
-		if (
-			plan.branchName &&
-			hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)
-		) {
+		if (plan.branchName && hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)) {
 			throw new Error(`branch_in_use:${plan.branchName}`);
 		}
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;

@@ -5309,9 +5309,7 @@ export class AcpAgent implements AcpAgentHandlers {
 				this.#brokerEndpoint = { connection: pending, url: discovery.url, token: discovery.token };
 				const client = await SdkClient.connect(discovery.url, discovery.token, {
 					...ACP_SESSION_RECONNECT,
-					...(acpBootstrapToken === null
-						? {}
-						: { acpParentEnrollment: true, acpBootstrapToken }),
+					...(acpBootstrapToken === null ? {} : { acpParentEnrollment: true, acpBootstrapToken }),
 				});
 				const adapter = new AcpSdkAdapter({ client });
 				adapter.onReconnectFailed(() => {
