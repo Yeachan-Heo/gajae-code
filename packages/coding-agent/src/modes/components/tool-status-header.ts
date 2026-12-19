@@ -119,6 +119,7 @@ const ACTION_HINT_PRIORITY: readonly AppKeybinding[] = [
 	"app.message.followUp",
 	"app.message.queue",
 	"app.message.dequeue",
+	"app.session.observe",
 	"app.commandPalette.open",
 	"app.plan.toggle",
 	"app.mode.cycle",

@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@gajae-code/ai/core";
-import { type Component, Loader, Spacer, Text, TruncatedText, type TUI, truncateToWidth } from "@gajae-code/tui";
+import { type Component, Loader, Spacer, Text, TruncatedText, type TUI } from "@gajae-code/tui";
 import { settings } from "../../config/settings";
 import { resolveSubskillActivationForSkillInvocation } from "../../extensibility/gjc-plugins";
 import { buildSkillPromptMessage, parseSkillInvocations } from "../../extensibility/skills";
@@ -17,7 +17,7 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { SkillMessageComponent } from "../../modes/components/skill-message";
-import { ToolExecutionComponent } from "../../modes/components/tool-execution";
+import { hubReceiptOptions, ToolExecutionComponent } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
 import { restorePreflightDraft } from "../../modes/controllers/input-controller";
 import { theme } from "../../modes/theme/theme";
@@ -48,44 +48,9 @@ import {
 import { formatBytes, formatDuration } from "../../tools/render-utils";
 import { imageReferenceNumbers } from "../../utils/pasted-image-path";
 import { buildAbortDisplayMessage } from "./abort-message";
-import {
-	formatIrcMessageBlock,
-	isIrcCustomType,
-	type ParsedIrcMessage,
-	parseIrcMessage,
-	projectIrcText,
-} from "./irc-message";
+import { formatIrcMessageBlock, isIrcCustomType, type ParsedIrcMessage, parseIrcMessage } from "./irc-message";
 
 export type { TranscriptRebuildPolicy } from "../../modes/types";
-
-const IRC_INLINE_MAX_RENDER_ROWS = 2_048;
-const IRC_INLINE_MAX_SOURCE_UTF8_BYTES = 64 * 1_024;
-const IRC_INLINE_ELISION = "  … message elided …";
-
-class BoundedIrcTextComponent implements Component {
-	#text: Text;
-	#sourceTruncated: boolean;
-
-	constructor(text: string, sourceTruncated: boolean) {
-		this.#text = new Text(text, 0, 0);
-		this.#sourceTruncated = sourceTruncated;
-	}
-
-	render(width: number): string[] {
-		const rendered = this.#text.render(width);
-		if (!this.#sourceTruncated && rendered.length <= IRC_INLINE_MAX_RENDER_ROWS) return rendered;
-		const lines = rendered.slice(0, IRC_INLINE_MAX_RENDER_ROWS);
-		const marker = truncateToWidth(theme.fg("dim", IRC_INLINE_ELISION), width);
-		if (lines.length === 0) return [marker];
-		if (this.#sourceTruncated && rendered.length < IRC_INLINE_MAX_RENDER_ROWS) lines.push(marker);
-		else lines[lines.length - 1] = marker;
-		return lines;
-	}
-
-	invalidate(): void {
-		this.#text.invalidate();
-	}
-}
 
 export function prepareTranscriptRebuild(ui: TUI, policy: TranscriptRebuildPolicy): void {
 	if (policy === "replace-identity") ui.resetViewportAnchorIntent();
@@ -395,7 +360,7 @@ export class UiHelpers {
 	#viewportAnchorOccurrences = new WeakMap<object, { base: string; epoch: number; id: string }>();
 	#nextViewportAnchorOccurrence = new Map<string, number>();
 	#viewportAnchorOccurrenceEpoch = 0;
-	#ircSidebarHintShown = false;
+	#ircHintShown = false;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -460,47 +425,37 @@ export class UiHelpers {
 		return components;
 	}
 
-	#addIrcObservationToChat(message: ParsedIrcMessage, sidebarHint?: string): Component[] {
-		const bodyProjection = projectIrcText(message.text, IRC_INLINE_MAX_SOURCE_UTF8_BYTES);
-		const block = formatIrcMessageBlock({ ...message, text: bodyProjection.text });
-		const components: Component[] = [];
-		const header = `${theme.fg("accent", `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`)}${sidebarHint ? theme.fg("dim", sidebarHint) : ""}`;
+	#addIrcObservationToChat(message: ParsedIrcMessage, hint?: string, includeBody = false): Component[] {
+		const block = formatIrcMessageBlock(message);
+		const header = `${theme.fg("accent", `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`)}${hint ? theme.fg("dim", hint) : ""}`;
 		const headerComponent = new Text(header, 1, 0);
 		addChatChild(this.ctx, headerComponent);
-		components.push(headerComponent);
-		if (block.bodyLines.length > 0 || bodyProjection.truncated) {
-			const bodyComponent = new BoundedIrcTextComponent(
-				theme.fg("muted", `  ${block.bodyLines.join("\n  ")}`),
-				bodyProjection.truncated,
-			);
-			addChatChild(this.ctx, bodyComponent);
-			components.push(bodyComponent);
+		const components: Component[] = [headerComponent];
+		if (includeBody) {
+			for (const line of block.bodyLines) {
+				const bodyComponent = new Text(theme.fg("muted", `  ${line}`), 0, 0);
+				addChatChild(this.ctx, bodyComponent);
+				components.push(bodyComponent);
+			}
 		}
 		return components;
 	}
 
 	addLiveIrcObservationToChat(message: ParsedIrcMessage, arrival: IrcArrivalSnapshot): Component[] {
-		// Requested-open panels that merely yielded at narrow widths must not
-		// advertise the toggle key: pressing it would close the pending request.
-		const showSidebarHint =
-			!arrival.panelVisible &&
-			!arrival.panelRequestedVisible &&
-			arrival.sidebarAvailable &&
-			Boolean(arrival.resolvedToggleKey) &&
-			!this.#ircSidebarHintShown;
-		if (showSidebarHint) this.#ircSidebarHintShown = true;
+		const showHint = Boolean(arrival.resolvedToggleKey) && !this.#ircHintShown;
+		if (showHint) this.#ircHintShown = true;
 		return this.#addIrcObservationToChat(
 			message,
-			showSidebarHint ? ` · ${arrival.resolvedToggleKey} opens sidebar` : undefined,
+			showHint ? ` · ${arrival.resolvedToggleKey} opens Agent Hub: IRC` : undefined,
 		);
 	}
 
-	addRebuiltIrcObservationToChat(message: ParsedIrcMessage): Component[] {
-		return this.#addIrcObservationToChat(message);
+	addRebuiltIrcObservationToChat(message: ParsedIrcMessage, options?: { includeBody?: boolean }): Component[] {
+		return this.#addIrcObservationToChat(message, undefined, options?.includeBody === true);
 	}
 
-	resetIrcSidebarHint(): void {
-		this.#ircSidebarHintShown = false;
+	resetIrcHint(): void {
+		this.#ircHintShown = false;
 	}
 
 	/** Extract text content from a user message */
@@ -635,7 +590,10 @@ export class UiHelpers {
 					}
 					if (message.role === "custom" && isIrcCustomType(message.customType)) {
 						const parsed = parseIrcMessage(message);
-						if (parsed) return this.addRebuiltIrcObservationToChat(parsed);
+						if (parsed)
+							return this.addRebuiltIrcObservationToChat(parsed, {
+								includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
+							});
 					}
 					if (message.customType === "subagent:steer" || message.customType === "subagent:steer:relay") {
 						const details = (
@@ -754,7 +712,7 @@ export class UiHelpers {
 	renderSessionContext(
 		sessionContext: SessionContext,
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
-	): Set<string> {
+	): void {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
@@ -768,8 +726,6 @@ export class UiHelpers {
 		const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 		const deferredMessages: AgentMessage[] = [];
 		const persistedIrcObservationIds = new Set<string>();
-		const transcriptOnlyIrcObservationIds = new Set<string>();
-		const now = Date.now();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
 		for (const message of sessionContext.messages) {
@@ -783,16 +739,13 @@ export class UiHelpers {
 				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
 					if (message.display && isTranscriptOnlyIrcMessage(message)) {
-						this.addRebuiltIrcObservationToChat(parsed);
-						transcriptOnlyIrcObservationIds.add(parsed.observationId);
+						this.addRebuiltIrcObservationToChat(parsed, {
+							includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
+						});
 						continue;
 					}
 					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
-					if (
-						record &&
-						(record.mode === "persistent" || now < record.expiresAt!) &&
-						!this.#renderedIrcInlineComponents.has(record.observationId)
-					) {
+					if (record && !this.#renderedIrcInlineComponents.has(record.observationId)) {
 						this.#renderedIrcInlineComponents.set(
 							record.observationId,
 							this.addRebuiltIrcObservationToChat(record),
@@ -872,6 +825,7 @@ export class UiHelpers {
 						renderArgs,
 						{
 							showImages: settings.get("terminal.showImages"),
+							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
 						},
@@ -954,7 +908,7 @@ export class UiHelpers {
 
 		const currentBranchEntryIds = new Set<string>(this.ctx.sessionManager.getBranch().map(entry => entry.id));
 
-		for (const record of this.ctx.ircLedger.getInlineProjection(now)) {
+		for (const record of this.ctx.ircLedger.getHistoryRecords()) {
 			if (
 				persistedIrcObservationIds.has(record.observationId) ||
 				this.#renderedIrcInlineComponents.has(record.observationId)
@@ -962,7 +916,7 @@ export class UiHelpers {
 				continue;
 			}
 			// The ledger spans the whole runtime; an observation made on another branch
-			// stays in the IRC sidebar instead of flooding this branch's transcript.
+			// stays in the IRC tab instead of flooding this branch's transcript.
 			if (record.anchorEntryId !== undefined && !currentBranchEntryIds.has(record.anchorEntryId)) continue;
 
 			this.#renderedIrcInlineComponents.set(record.observationId, this.addRebuiltIrcObservationToChat(record));
@@ -970,7 +924,6 @@ export class UiHelpers {
 
 		this.ctx.pendingTools.clear();
 		this.ctx.ui.requestRender();
-		return transcriptOnlyIrcObservationIds;
 	}
 
 	renderInitialMessages(prebuiltContext?: SessionContext, options: RenderInitialMessagesOptions = {}): void {

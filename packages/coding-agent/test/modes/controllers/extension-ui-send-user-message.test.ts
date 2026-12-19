@@ -99,7 +99,7 @@ function createFixture(initiallyStreaming = false): Fixture {
 		setToolsExpanded: vi.fn(),
 		rebuildInitialMessages: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		reloadTodos: vi.fn(async () => undefined),
 		showStatus: vi.fn(),
 		showError,

@@ -59,7 +59,7 @@ function createContext(session: { switchSession: (path: string, options?: unknow
 			getSessionName: () => undefined,
 			getCwd: () => "/tmp",
 		},
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		resetAssistantTextPresentation: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
 		rebuildInitialMessages: vi.fn(),

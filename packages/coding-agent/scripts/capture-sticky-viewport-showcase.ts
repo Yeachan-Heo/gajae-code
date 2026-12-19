@@ -179,7 +179,7 @@ const PROVENANCE_SOURCES = [
 	"packages/coding-agent/scripts/capture-sticky-viewport-showcase.ts",
 	"packages/coding-agent/scripts/verify-sticky-viewport-showcase.ts",
 	"packages/coding-agent/src/modes/interactive-mode.ts",
-	"packages/coding-agent/src/modes/components/irc-sidebar.ts",
+	"packages/coding-agent/src/modes/components/irc-history.ts",
 	"packages/tui/src/tui.ts",
 ] as const;
 // Working-tree scope for `git_diff_binary_sha256`, persisted alongside the digest
