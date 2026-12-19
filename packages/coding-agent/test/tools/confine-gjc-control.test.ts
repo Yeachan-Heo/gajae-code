@@ -9,7 +9,7 @@ import { createTools, type ToolSession } from "../../src/tools";
 import { confinedShellContainer, confineSandboxProfile } from "../../src/tools/confine-sandbox";
 import { confinedAstEdit } from "../../src/tools/confine-walk";
 import { runWithWorkspaceConfine } from "../../src/tools/path-utils";
-import { WorkspaceConfinement } from "../../src/tools/workspace-confine";
+import { confinedRootRefusal, WorkspaceConfinement } from "../../src/tools/workspace-confine";
 
 const cleanup: string[] = [];
 
@@ -77,6 +77,34 @@ describe("--confine .gjc control directory", () => {
 			await expect(confinement.readFile(candidate)).rejects.toThrow("cannot read .gjc");
 		}
 		expect((await confinement.readFile(path.join(root, ".gjcx.txt"))).toString()).toBe("ok");
+	});
+
+	it("refuses a confined root at or beneath .gjc and denies control-file access before it happens", async () => {
+		const { root: project } = await tempRoot();
+		const controlRoot = path.join(project, ".gjc");
+		const nestedRoot = path.join(controlRoot, "state");
+		const mcpConfig = path.join(controlRoot, "mcp.json");
+		const sdkState = path.join(controlRoot, "state", "sdk", "s.json");
+		await fs.mkdir(path.dirname(sdkState), { recursive: true });
+		await fs.writeFile(mcpConfig, '{"mcpServers":{}}\n');
+		await fs.writeFile(sdkState, "control-token");
+		for (const candidateRoot of [controlRoot, nestedRoot]) {
+			expect(confinedRootRefusal(candidateRoot)).toContain("lies beneath a .gjc control directory");
+			const confinement = WorkspaceConfinement.forRoot(candidateRoot);
+			for (const candidate of [mcpConfig, sdkState]) {
+				await expect(confinement.readFile(candidate)).rejects.toThrow("lies beneath a .gjc control directory");
+				await expect(confinement.writeFile(candidate, "forged")).rejects.toThrow(
+					"lies beneath a .gjc control directory",
+				);
+				await expect(confinement.unlink(candidate)).rejects.toThrow("lies beneath a .gjc control directory");
+			}
+			await expect(confinement.mkdir(path.join(controlRoot, "planted"))).rejects.toThrow(
+				"lies beneath a .gjc control directory",
+			);
+		}
+		expect(await fs.readFile(mcpConfig, "utf8")).toBe('{"mcpServers":{}}\n');
+		expect(await fs.readFile(sdkState, "utf8")).toBe("control-token");
+		expect(await fs.exists(path.join(controlRoot, "planted"))).toBe(false);
 	});
 
 	it.skipIf(process.platform !== "darwin")(

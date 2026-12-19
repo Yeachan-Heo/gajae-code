@@ -161,7 +161,7 @@ import { resolvePromptInput } from "./system-prompt";
 import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } from "./task/token-log";
 import type { LspStartupServerInfo } from "./tools";
 import { confineSourceWorkerRefusal } from "./tools/confine-source-worker";
-import { BUN_CONFIG_FILE, confinedStorageRefusal } from "./tools/workspace-confine";
+import { BUN_CONFIG_FILE, confinedRootRefusal, confinedStorageRefusal } from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -1056,6 +1056,8 @@ export function confineStorageLaunchRefusal(
 	userStorage: readonly string[] = gjcUserStorageDirs(),
 ): string | undefined {
 	const root = sessionManager.getCwd();
+	const rootRefusal = confinedRootRefusal(root);
+	if (rootRefusal) return rootRefusal;
 	const sessionFile = sessionManager.getSessionFile();
 	// The agent directory (credentials, every project's transcripts, the SDK broker's
 	// token) and gjc's user-wide storage (plugins and natives it loads, its databases and
@@ -2665,7 +2667,8 @@ export async function runRootCommand(
 			? path.resolve(process.cwd(), parsedArgs.resume)
 			: undefined;
 	const earlyStorageRefusal = parsedArgs.confine
-		? (confineSourceWorkerRefusal(process.cwd()) ??
+		? (confinedRootRefusal(process.cwd()) ??
+			confineSourceWorkerRefusal(process.cwd()) ??
 			confineStorageLaunchRefusal(
 				{ getCwd: () => process.cwd(), getSessionFile: () => launchResumePath },
 				getAgentDir(),
@@ -3209,7 +3212,8 @@ export async function runRootCommand(
 		return;
 	}
 	const confineLaunchRefusal = sessionManager?.isFilesystemConfined()
-		? (confinedRootMismatch(sessionManager.getCwd(), cwd) ??
+		? (confinedRootRefusal(sessionManager.getCwd()) ??
+			confinedRootMismatch(sessionManager.getCwd(), cwd) ??
 			confineSourceWorkerRefusal(sessionManager.getCwd()) ??
 			(await confineBunConfigRefusal(sessionManager.getCwd())) ??
 			confineStorageLaunchRefusal(sessionManager, getAgentDir(), launchSessionDir, launchMcpConfig))

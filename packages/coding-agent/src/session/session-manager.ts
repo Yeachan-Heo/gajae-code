@@ -144,7 +144,7 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
+import { confinedRootRefusal, confinedStoragePlacementRefusal } from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -19992,8 +19992,13 @@ export class SessionManager {
 	 * the transcript just to learn its scope.
 	 */
 	#inheritForkScope(sourceHeader: SessionHeader | undefined): void {
-		if (!isConfinedScope(sourceHeader)) return;
+		if (!sourceHeader || !isConfinedScope(sourceHeader)) return;
 		assertConfinementSupported();
+		if (!recordsConfinedRoot(sourceHeader, this.cwd)) {
+			throw new Error(
+				`Cannot fork a confined session into ${this.cwd}: the source is not confined to that root or does not record it.`,
+			);
+		}
 		const refusal = this.#confinedStoragePlacementRefusal();
 		if (refusal) throw new Error(refusal);
 		this.#setFilesystemScope("cwd");
@@ -20032,6 +20037,8 @@ export class SessionManager {
 	}
 
 	#assertConfinedStoragePlacement(): void {
+		const rootRefusal = confinedRootRefusal(this.cwd);
+		if (rootRefusal) throw new Error(rootRefusal);
 		const refusal = this.#confinedStoragePlacementRefusal();
 		if (refusal) throw new Error(refusal);
 	}
@@ -25254,6 +25261,13 @@ export class SessionManager {
 		}
 		if (rejected || !sourceHeader || !sawCompaction) return undefined;
 		applyHeaderPatch(sourceHeader, headerPatch);
+		if (isConfinedScope(sourceHeader) && !recordsConfinedRoot(sourceHeader, this.cwd)) {
+			return {
+				kind: "error",
+				reason: "malformed",
+				message: `Cannot fork a confined session into ${this.cwd}: the source is not confined to that root or does not record it.`,
+			};
+		}
 		this.#inheritForkScope(sourceHeader);
 		const fresh = this.#freshSessionState({ parentSession: sourceHeader.id });
 		fresh.header.title = sourceHeader.title;
@@ -27227,6 +27241,15 @@ export class SessionManager {
 		} catch (error) {
 			if (toError(error).message === "identity-mismatch") return { kind: "error", reason: "identity-mismatch" };
 			return { kind: "error", reason: "malformed" };
+		}
+
+		const forkSourceHeader = forkEntries[0] as SessionHeader | undefined;
+		if (forkSourceHeader && isConfinedScope(forkSourceHeader) && !recordsConfinedRoot(forkSourceHeader, cwd)) {
+			return {
+				kind: "error",
+				reason: "malformed",
+				message: `Cannot fork a confined session into ${cwd}: the source is not confined to that root or does not record it.`,
+			};
 		}
 
 		const revalidated = snapshot.revalidate();

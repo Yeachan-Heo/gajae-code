@@ -20,6 +20,7 @@ import {
 	sandboxedShellCommand,
 } from "../src/tools/confine-sandbox";
 import { confinedAstEdit, confinedGrep, confineWalkWorkerArgv } from "../src/tools/confine-walk";
+import { confinedRootRefusal } from "../src/tools/workspace-confine";
 import { createSteerHarness, ptyTurnContext } from "./helpers/steer-fold-harness";
 
 describe("--confine shell sandbox", () => {
@@ -97,6 +98,71 @@ describe("--confine shell sandbox", () => {
 			);
 		} finally {
 			await fs.rm(tmpdir, { recursive: true, force: true });
+		}
+	});
+	it("keeps the shared container parent outside every confined root, refusing a root that contains it", async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-container-parent-")));
+		try {
+			const container = confinedShellContainer(root);
+			const parent = path.dirname(path.dirname(container.home));
+			const containingRoot = path.dirname(parent);
+			expect(confinedRootRefusal(containingRoot)).toContain("contains gjc's confined shell container directory");
+			expect(() => confinedShellContainer(containingRoot)).toThrow(
+				"contains gjc's confined shell container directory",
+			);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+	it("fails closed when TMPDIR is inside a confined root, so another root cannot read or modify its container", async () => {
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-tmpdir-root-")));
+		const rootA = path.join(parent, "a");
+		const rootB = path.join(parent, "b");
+		const tmpInsideA = path.join(rootA, "tmp");
+		await fs.mkdir(tmpInsideA, { recursive: true });
+		await fs.mkdir(rootB);
+		const confineSandboxUrl = new URL("../src/tools/confine-sandbox.ts", import.meta.url).href;
+		const workspaceConfineUrl = new URL("../src/tools/workspace-confine.ts", import.meta.url).href;
+		const script = `
+const fs = require("node:fs");
+const path = require("node:path");
+const { confinedShellContainer } = await import(${JSON.stringify(confineSandboxUrl)});
+const { WorkspaceConfinement } = await import(${JSON.stringify(workspaceConfineUrl)});
+const rootA = ${JSON.stringify(rootA)};
+const rootB = ${JSON.stringify(rootB)};
+const containerB = confinedShellContainer(rootB);
+const privateFile = path.join(containerB.home, "private.txt");
+fs.writeFileSync(privateFile, "private");
+const confinementA = WorkspaceConfinement.forRoot(rootA);
+const outcomes = { parentInsideA: containerB.home.startsWith(rootA + path.sep) };
+try { confinementA.verifiedRoot(); outcomes.verified = "allowed"; } catch (error) { outcomes.verified = error instanceof Error ? error.message : String(error); }
+try { await confinementA.readFile(privateFile); outcomes.read = "read"; } catch (error) { outcomes.read = error instanceof Error ? error.message : String(error); }
+try { await confinementA.writeFile(privateFile, "forged"); outcomes.write = "written"; } catch (error) { outcomes.write = error instanceof Error ? error.message : String(error); }
+try { confinedShellContainer(rootA); outcomes.containerA = "created"; } catch (error) { outcomes.containerA = error instanceof Error ? error.message : String(error); }
+outcomes.content = fs.readFileSync(privateFile, "utf8");
+process.stdout.write(JSON.stringify(outcomes));
+`;
+		try {
+			const proc = Bun.spawn([process.execPath, "-e", script], {
+				env: { ...process.env, TMPDIR: tmpInsideA },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
+			const outcomes = JSON.parse(stdout) as Record<string, string | boolean>;
+			expect(outcomes.parentInsideA).toBe(true);
+			expect(outcomes.verified).toContain("contains gjc's confined shell container directory");
+			expect(outcomes.read).toContain("contains gjc's confined shell container directory");
+			expect(outcomes.write).toContain("contains gjc's confined shell container directory");
+			expect(outcomes.containerA).toContain("contains gjc's confined shell container directory");
+			expect(outcomes.content).toBe("private");
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
 		}
 	});
 	it("records this process's incarnation on its container parent", async () => {
