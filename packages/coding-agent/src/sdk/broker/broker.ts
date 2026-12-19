@@ -747,7 +747,9 @@ function reconcilePreparedWorktree(claim: SpawnClaimV2): boolean {
 		existedBefore: intent.existedBefore,
 		branchExistedBefore: intent.branchExistedBefore,
 	});
-	return result === "absent" || result === "removed" || result === "foreign";
+	// A foreign branch proves the worktree changed outside this claim; it does not prove
+	// the preserved backup was restored, so retain the prepared claim rather than releasing it.
+	return result === "absent" || result === "removed";
 }
 
 function parseSpawnInput(
