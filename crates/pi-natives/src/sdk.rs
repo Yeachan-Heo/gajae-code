@@ -53,13 +53,16 @@ pub struct NotificationEndpoint {
 pub struct ReplyEvent {
 	/// The transient action/presentation id being answered. This is not the
 	/// durable workflow gate id.
-	pub id:               String,
+	pub id:                   String,
 	/// JSON-encoded `ReplyAnswer` (number, string, or `{selected,custom}`).
-	pub answer_json:      String,
+	pub answer_json:          String,
 	/// Optional idempotency key supplied by the client.
-	pub idempotency_key:  Option<String>,
+	pub idempotency_key:      Option<String>,
 	/// One-shot receipt binding this callback to the atomically claimed reply.
-	pub reply_receipt_id: String,
+	pub reply_receipt_id:     String,
+	/// True only when the claiming connection supplied server-verified provider
+	/// provenance for human-blocked replies.
+	pub provider_human_reply: bool,
 }
 
 /// Opaque in-process presentation capability.
@@ -300,6 +303,22 @@ impl NotificationServer {
 		*self.on_connection_close.lock() = Some(callback);
 	}
 
+	/// Configure provider credentials accepted as server-side proof of provider
+	/// provenance for human-blocked ask replies. Must be called before
+	/// [`Self::start`].
+	#[napi]
+	pub fn configure_provider_human_reply_credentials(
+		&self,
+		credentials: Vec<String>,
+	) -> Result<()> {
+		let mut guard = self.config.lock();
+		let config = guard
+			.as_mut()
+			.ok_or_else(|| Error::from_reason("notification server already started"))?;
+		config.set_provider_human_reply_credentials(credentials);
+		Ok(())
+	}
+
 	/// Bind the loopback endpoint and start serving. Resolves with the bound
 	/// endpoint info once the socket is bound.
 	///
@@ -339,11 +358,12 @@ impl NotificationServer {
 			let task = napi::tokio::task::spawn_blocking(move || {
 				while let Some(reply) = rx.blocking_recv() {
 					let event = ReplyEvent {
-						id:               reply.reply.id,
-						answer_json:      serde_json::to_string(&reply.reply.answer)
+						id:                   reply.reply.id,
+						answer_json:          serde_json::to_string(&reply.reply.answer)
 							.unwrap_or_else(|_| "null".to_owned()),
-						idempotency_key:  reply.reply.idempotency_key,
-						reply_receipt_id: reply.reply_receipt_id,
+						idempotency_key:      reply.reply.idempotency_key,
+						reply_receipt_id:     reply.reply_receipt_id,
+						provider_human_reply: reply.provider_human_reply,
 					};
 					if tsfn.call(Ok(event), ThreadsafeFunctionCallMode::Blocking) != napi::Status::Ok {
 						break;

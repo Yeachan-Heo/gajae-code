@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { redactCrashSecrets, redactCrashSecretsV1 } from "../src/crash-redaction";
+import { redactCrashSecrets, redactCrashSecretsPreservingLines, redactCrashSecretsV1 } from "../src/crash-redaction";
 
 const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
@@ -19,6 +19,19 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(redactCrashSecrets('Authorization:\nreturn "opaque-private-value";')).toBe(
 			'Authorization:\nreturn "«redacted»";',
 		);
+	});
+
+	it("keeps quoted assignments line-bounded when another colon exists in the log", () => {
+		const input = 'note: keep\npassword="secret\nstack "frame"\nafter=keep';
+		const expected = 'note: keep\npassword="«redacted»\nstack "frame"\nafter=keep';
+		expect(redactCrashSecrets(input)).toBe(expected);
+		expect(redactCrashSecretsPreservingLines(input)).toBe(expected);
+	});
+
+	it("redacts closed multiline quoted credential values without an unrelated colon", () => {
+		const input = 'password="first\nsecond"\nafter=keep';
+		expect(redactCrashSecrets(input)).toBe('password="«redacted»\n«redacted»"\nafter=keep');
+		expect(redactCrashSecretsPreservingLines(input)).toBe('password="«redacted»\n«redacted»"\nafter=keep');
 	});
 
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {

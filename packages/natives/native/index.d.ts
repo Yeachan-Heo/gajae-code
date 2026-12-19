@@ -231,6 +231,12 @@ export declare class NotificationServer {
    */
   onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void
   /**
+   * Configure provider credentials accepted as server-side proof of provider
+   * provenance for human-blocked ask replies. Must be called before
+   * [`Self::start`].
+   */
+  configureProviderHumanReplyCredentials(credentials: Array<string>): void
+  /**
    * Bind the loopback endpoint and start serving. Resolves with the bound
    * endpoint info once the socket is bound.
    *
@@ -3128,6 +3134,11 @@ export interface ReplyEvent {
   idempotencyKey?: string
   /** One-shot receipt binding this callback to the atomically claimed reply. */
   replyReceiptId: string
+  /**
+   * True only when the claiming connection supplied server-verified provider
+   * provenance for human-blocked replies.
+   */
+  providerHumanReply: boolean
 }
 
 /**

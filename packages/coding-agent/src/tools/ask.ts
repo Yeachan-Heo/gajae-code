@@ -68,6 +68,7 @@ import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import { renderStatusLine } from "../tui";
 import type {
 	AskAnswerRequest,
+	AskAnswerSource,
 	AskRemoteControl,
 	AskRemoteInteraction,
 	AskRemoteReceipt,
@@ -75,7 +76,11 @@ import type {
 	AskSettlementResult,
 	ToolSession,
 } from ".";
-import { GJC_ASK_TIMEOUT_CODE, isWorkflowGateBridgingAskSource } from "./ask-answer-registry";
+import {
+	GJC_ASK_TIMEOUT_CODE,
+	getInteractiveAskAnswerSource,
+	isWorkflowGateBridgingAskSource,
+} from "./ask-answer-registry";
 import {
 	type AskParametersSchema,
 	type AskToolInput,
@@ -1369,12 +1374,19 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		// attended TUI asks would route to emitGate() and hang forever waiting on
 		// a remote responder.
 		const hasInteractiveUi = context?.hasUI === true && !!context.ui;
-		let initialAnswerSource = this.session.getAskAnswerSource?.();
-		// Human-blocked asks permit only interactive UI answers; disable remote/programmatic
-		// sources to enforce human-origin provenance for the answer.
-		if (context?.isHumanBlockedAsk === true && initialAnswerSource) {
-			initialAnswerSource = undefined;
-		}
+		const humanBlockedAsk = context?.isHumanBlockedAsk === true;
+		// Human-blocked asks keep protocol/programmatic sources disabled to preserve
+		// human-origin provenance, but an attended interactive session's notifications
+		// source still presents the prompt on chat surfaces (Telegram/Slack/Discord).
+		// Select the interactive source directly so a protocol-priority winner cannot
+		// suppress notification delivery.
+		const answerSource = (): AskAnswerSource | undefined => {
+			if (humanBlockedAsk) return getInteractiveAskAnswerSource(this.session.getSessionId?.());
+			return this.session.getAskAnswerSource?.();
+		};
+		const withAskProvenance = (request: AskAnswerRequest): AskAnswerRequest =>
+			humanBlockedAsk ? { ...request, humanBlocked: true } : request;
+		const initialAnswerSource = answerSource();
 		// Only sources that explicitly bridge workflow gates are answered through the
 		// durable gate instead of their own interactive path. Protocol bridges own
 		// their answers instead.
@@ -1388,7 +1400,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		// takes priority over the durable gate and owns the answer.
 		const shouldUseWorkflowGate = (): boolean => {
 			if (!gateEmitter || hasInteractiveUi || gateEmitter.supportsRemoteGateAnswers() !== true) return false;
-			const source = this.session.getAskAnswerSource?.();
+			const source = answerSource();
 			return !source || isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), source);
 		};
 		// Headless fallback: an SDK answer source or workflow gate is the non-TUI answer path.
@@ -1441,11 +1453,10 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		const extensionUi = context?.ui;
 		const logicalQuestionIds = params.questions.map(() => randomUUID());
 		let logicalQuestionId: string | undefined;
-		// A human-blocked ask is answered on the attended UI only: it publishes no
-		// pending ask for the session and races no answer source against the dialog,
-		// for the selector and for the custom-input and clarification editors alike.
-		const localOnly = context?.isHumanBlockedAsk === true;
-		const publicSessionId = hasInteractiveUi && !localOnly ? this.session.getSessionId?.() : undefined;
+		// A human-blocked ask never publishes a public pending ask (SDK control cannot
+		// settle it), but an interactive notifications source still races the attended
+		// local UI for both the selector and the custom-input/clarification editors.
+		const publicSessionId = hasInteractiveUi && !humanBlockedAsk ? this.session.getSessionId?.() : undefined;
 		const invokeLocal = <T>(work: () => Promise<T>): Promise<T> => {
 			try {
 				return work();
@@ -1460,7 +1471,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			onOpen?: (handle: PendingAskHandle) => void,
 			onShutdown?: () => void,
 		) => {
-			const source = this.session.getAskAnswerSource?.();
+			request = withAskProvenance(request);
+			const source = answerSource();
 			if (publicSessionId) {
 				if (!logicalQuestionId) throw new ToolError("Ask interaction has no logical question binding");
 				const handle = openPendingAsk(
@@ -1469,6 +1481,23 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					source,
 					remoteSignal,
 					onShutdown,
+				);
+				onOpen?.(handle);
+				return handle.promise;
+			}
+			if (humanBlockedAsk && source) {
+				if (!logicalQuestionId) throw new ToolError("Ask interaction has no logical question binding");
+				const sessionId = this.session.getSessionId?.();
+				if (!sessionId) throw new ToolError("Ask interaction has no session binding");
+				// Private handle: the attended interactive source races the local UI and
+				// can be replaced on inline editor entry, but no SDK pending ask is published.
+				const handle = openPendingAsk(
+					sessionId,
+					{ ...request, questionId: logicalQuestionId },
+					source,
+					remoteSignal,
+					onShutdown,
+					{ publish: false },
 				);
 				onOpen?.(handle);
 				return handle.promise;
@@ -1492,7 +1521,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				let pendingAsk: PendingAskHandle | undefined;
 				const selectorRequest = activeRemoteRequest;
 				let inlineMode: "custom_editor" | "clarification_editor" | undefined;
-				if (localOnly || (!publicSessionId && !this.session.getAskAnswerSource?.())) {
+				if (!publicSessionId && !answerSource()) {
 					if (!extensionUi) throw new ToolAbortError("Ask tool requires interactive mode");
 					return extensionUi.select(prompt, options, dialogOptions);
 				}
@@ -1633,7 +1662,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 														prefill: "",
 													},
 												};
-									if (pendingAsk && !pendingAsk.update(nextRequest)) return;
+									if (pendingAsk && !pendingAsk.update(withAskProvenance(nextRequest))) return;
 									activeRemoteRequest = nextRequest;
 									inlineMode = mode === "selector" ? undefined : mode;
 								},
@@ -1685,7 +1714,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				);
 			},
 			editor: (title, prefill, dialogOptions, editorOptions) => {
-				if (localOnly || (!publicSessionId && !this.session.getAskAnswerSource?.())) {
+				if (!publicSessionId && !answerSource()) {
 					if (!extensionUi) throw new ToolAbortError("Ask tool requires interactive mode");
 					return extensionUi.editor(title, prefill, dialogOptions, editorOptions);
 				}

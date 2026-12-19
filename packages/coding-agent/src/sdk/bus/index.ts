@@ -183,6 +183,7 @@ import {
 	waitForToolCallBoundary,
 } from "../prompt-tool-boundary";
 import { OPERATIONS } from "../protocol/operation-registry";
+import { providerHumanReplyCredentials } from "../provider-human-reply";
 import {
 	lifecycleStartupCapabilityForApi,
 	normalizeSdkStartupFailure,
@@ -602,6 +603,7 @@ interface PendingInteractiveAsk {
 	resolve: (result: AskAnswerSourceResult) => void;
 	options: string[];
 	controls: readonly AskRemoteControl[];
+	humanBlocked: boolean;
 	actionId?: string;
 	retireForDirectControl: () => RetireStatus;
 	reissue: () => boolean;
@@ -2482,6 +2484,7 @@ function registerInteractiveAnswerSource(
 					resolve: settle,
 					options: request.options,
 					controls: request.controls,
+					humanBlocked: request.humanBlocked === true,
 					retireForDirectControl: () => presentationArbiter.retireForDirectControl(presentationId),
 					reissue: () => {
 						if (!pending.actionId) return false;
@@ -3621,6 +3624,10 @@ function sdkControlSurface(
 		answerAsk: (id, answer) => {
 			const pending = pendingInteractive.get(id);
 			if (!pending) throw Object.assign(new Error(`Ask ${id} was not found.`), { code: "resource_gone" });
+			if (pending.humanBlocked)
+				throw Object.assign(new Error("Human-blocked asks can only be answered by a human notification reply."), {
+					code: "operation_prohibited",
+				});
 			const outcome = pending.retireForDirectControl();
 			if (outcome === "claimed")
 				throw Object.assign(new Error("The active action is already being answered."), { code: "action_claimed" });
@@ -5392,6 +5399,12 @@ export function createNotificationsExtension(
 				notificationServer: NotificationServer.prototype,
 			});
 			server = new NotificationServer(id, token, endpointStateRoot, true, releaseIdle !== undefined);
+			if (typeof server.configureProviderHumanReplyCredentials !== "function") {
+				throw new Error(
+					"@gajae-code/natives is out of date: missing configureProviderHumanReplyCredentials. Rebuild the native addon (bun --cwd=packages/natives run build).",
+				);
+			}
+			server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg));
 		} catch (error) {
 			if (lifecycleRequired) return failLifecycleStartup("failed", error);
 			throw error;
@@ -9527,6 +9540,18 @@ export function createNotificationsExtension(
 				};
 				const pending = pendingInteractive.get(reply.id);
 				if (pending) {
+					if (pending.humanBlocked && reply.providerHumanReply !== true) {
+						// Generic SDK replies hold only the session token; only a connection
+						// that proved possession of a configured notification-provider
+						// credential may settle a human-blocked ask. Terminalize the claim and
+						// reissue the action so the ask stays answerable by the provider.
+						if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
+						try {
+							native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");
+						} catch {}
+						if (!pending.reissue()) pending.resolve(undefined);
+						return;
+					}
 					if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
 					let interaction: AskRemoteInteraction | undefined;
 					try {

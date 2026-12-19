@@ -146,10 +146,15 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 95 / Slack generation 102 start the daemon outside the project and
  * without the `.env` of the session that starts it, so a pre-upgrade owner cannot keep passing
  * those values to the SDK broker it starts.
+ * Discord generation 97 / Slack generation 104 negotiate the provider human-reply
+ * capability so human-blocked asks only accept provider-verified chat replies.
+ * Discord generation 98 / Slack generation 105 replace the client-advertised
+ * capability with a connection-bound provider credential attestation verified by
+ * the session server.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 96,
-	slack: 103,
+	discord: 98,
+	slack: 105,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

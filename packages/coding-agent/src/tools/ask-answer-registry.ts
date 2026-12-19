@@ -58,6 +58,15 @@ export function getAskAnswerSource(sessionId: string): AskAnswerSource | undefin
 }
 
 /**
+ * The most recently registered interactive source for `sessionId`, ignoring any
+ * higher-priority protocol source. Used where interaction provenance requires an
+ * interactive surface, such as human-blocked workflow asks.
+ */
+export function getInteractiveAskAnswerSource(sessionId: string | null | undefined): AskAnswerSource | undefined {
+	return sessionId ? sources.get(sessionId)?.findLast(entry => entry.kind === "interactive")?.source : undefined;
+}
+
+/**
  * Whether `source` is the selected interactive source for `sessionId` and
  * explicitly declares that it presents and resolves durable workflow gates.
  * Plain interactive sources retain their own answer path instead of being

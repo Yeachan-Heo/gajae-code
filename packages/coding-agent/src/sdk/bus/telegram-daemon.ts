@@ -5403,6 +5403,7 @@ export class TelegramNotificationDaemon {
 		this.#attachmentRouter = new SessionRouter({
 			agentDir: opts.settings.getAgentDir(),
 			observer: true,
+			providerHumanReplyCredential: opts.botToken,
 			deps: {
 				...opts.routerDeps,
 				onNotificationSubscription: subscription => this.#onAttachment(subscription),
