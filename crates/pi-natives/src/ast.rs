@@ -65,7 +65,17 @@ fn resolve_strictness(value: Option<AstMatchStrictness>) -> MatchStrictness {
 }
 
 fn is_multiply_linked(file: &pi_vfs::File) -> std::io::Result<bool> {
-	Ok(file.metadata()?.nlink().is_some_and(|nlink| nlink > 1))
+	let metadata = file.metadata()?;
+	// On Windows the link count comes from the opened handle; if it cannot be
+	// read (or the platform has no link count), fail closed instead of treating
+	// the file as singly linked.
+	let nlink = metadata.nlink().ok_or_else(|| {
+		std::io::Error::new(
+			std::io::ErrorKind::Unsupported,
+			"cannot determine hard link count for file",
+		)
+	})?;
+	Ok(nlink > 1)
 }
 
 fn multiply_linked_error() -> std::io::Error {
@@ -85,22 +95,98 @@ fn read_source_file(path: &Path, reject_hard_links: bool) -> std::io::Result<Str
 	Ok(source)
 }
 
+#[cfg(test)]
+thread_local! {
+	static AFTER_WRITE_LINK_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_write_link_check() {
+	AFTER_WRITE_LINK_CHECK.with(|slot| {
+		if let Some(hook) = slot.borrow_mut().take() {
+			hook();
+		}
+	});
+}
+
+fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	let parent = path.parent().unwrap_or_else(|| Path::new("."));
+	let name = path
+		.file_name()
+		.map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned());
+	for _ in 0..64 {
+		let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let candidate = parent.join(format!(".{name}.ast-edit-{}-{seq}.tmp", std::process::id()));
+		match std::fs::OpenOptions::new()
+			.create_new(true)
+			.write(true)
+			.open(&candidate)
+		{
+			Ok(file) => return Ok((candidate, file)),
+			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
+			Err(err) => return Err(err),
+		}
+	}
+	Err(std::io::Error::new(
+		std::io::ErrorKind::AlreadyExists,
+		"could not allocate a temporary replacement file",
+	))
+}
+
+fn copy_permissions(path: &Path, permissions: pi_vfs::Permissions) -> std::io::Result<()> {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions.mode()))
+	}
+	#[cfg(not(unix))]
+	{
+		let mut native = std::fs::metadata(path)?.permissions();
+		native.set_readonly(permissions.readonly());
+		std::fs::set_permissions(path, native)
+	}
+}
+
 fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std::io::Result<()> {
 	if !reject_hard_links {
 		return std::fs::write(path, content);
 	}
-	let mut file = pi_vfs::File::from(
-		std::fs::OpenOptions::new()
-			.create(true)
-			.truncate(false)
-			.write(true)
-			.open(path)?,
-	);
+	// Resolve a symlink so replacing the entry keeps the link semantics of
+	// writing through `path`.
+	let target = std::fs::canonicalize(path)?;
+	let file = pi_vfs::File::from(std::fs::File::open(&target)?);
 	if is_multiply_linked(&file)? {
 		return Err(multiply_linked_error());
 	}
-	file.set_len(0)?;
-	std::io::Write::write_all(&mut file, content.as_bytes())
+	let permissions = file.metadata()?.permissions();
+	drop(file);
+	#[cfg(test)]
+	after_write_link_check();
+
+	// Replace the directory entry instead of truncating the opened inode: a
+	// hard link added after the check above can then only keep the old contents,
+	// never observe the rewritten bytes.
+	let (temp_path, mut temp_file) = create_replacement_file(&target)?;
+	let write_result = (|| -> std::io::Result<()> {
+		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
+		temp_file.sync_all()
+	})();
+	drop(temp_file);
+	if let Err(err) = write_result {
+		let _ = std::fs::remove_file(&temp_path);
+		return Err(err);
+	}
+	if let Err(err) = copy_permissions(&temp_path, permissions) {
+		let _ = std::fs::remove_file(&temp_path);
+		return Err(err);
+	}
+	if let Err(err) = std::fs::rename(&temp_path, &target) {
+		let _ = std::fs::remove_file(&temp_path);
+		return Err(err);
+	}
+	Ok(())
 }
 
 /// Options for `astGrep`: patterns, scan scope, and match limits.
@@ -1343,11 +1429,36 @@ mod tests {
 			"confined write must reject hard links"
 		);
 		assert_eq!(fs::read_to_string(&source).unwrap(), "const a = 1;\n");
+		assert_eq!(fs::read_to_string(&alias).unwrap(), "const a = 1;\n");
 
 		fs::remove_file(&alias).expect("hard link should be removed");
 		assert_eq!(read_source_file(&source, true).unwrap(), "const a = 1;\n");
 		write_source_file(&source, "const d = 4;\n", true).expect("single-link write should succeed");
 		assert_eq!(fs::read_to_string(&source).unwrap(), "const d = 4;\n");
+	}
+
+	#[test]
+	fn hard_link_added_after_write_check_does_not_rewrite_alias() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		let alias = tree.root.join("late-alias.ts");
+		let source_for_hook = source.clone();
+		let alias_for_hook = alias.clone();
+		AFTER_WRITE_LINK_CHECK.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move || {
+				fs::hard_link(&source_for_hook, &alias_for_hook)
+					.expect("late hard link should be created");
+			}));
+		});
+
+		write_source_file(&source, "const late = 5;\n", true)
+			.expect("single-link replacement should succeed");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const late = 5;\n");
+		assert_eq!(
+			fs::read_to_string(&alias).unwrap(),
+			"const a = 1;\n",
+			"a link added after the check must keep the old inode contents"
+		);
 	}
 
 	#[test]

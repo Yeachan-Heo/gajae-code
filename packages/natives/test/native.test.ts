@@ -4,6 +4,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	astEdit,
+	astGrep,
 	Ellipsis,
 	executeShell,
 	extractSegments,
@@ -145,6 +147,37 @@ describe("pi-natives", () => {
 			Process.fromPid(root.pid)?.signalRoot(os.constants.signals.SIGKILL);
 			await fs.rm(childPidPath, { force: true });
 		}
+	});
+
+	describe("ast hard-link confinement", () => {
+		it("rejectHardLinks skips astGrep matches and preserves astEdit aliases", async () => {
+			const root = await fs.mkdtemp(path.join(testDir, "ast-hard-links-"));
+			try {
+				const source = path.join(root, "source.ts");
+				const alias = path.join(root, "alias.ts");
+				const original = "const value = legacyWrap(kept, token655);\n";
+				await fs.writeFile(source, original);
+				await fs.link(source, alias);
+
+				const found = await astGrep({
+					patterns: ["legacyWrap($A, $B)"],
+					path: root,
+					rejectHardLinks: true,
+				});
+				expect(found.totalMatches).toBe(0);
+
+				const edited = await astEdit({
+					rewrites: { "legacyWrap($A, $B)": "modernWrap($A, $B)" },
+					path: source,
+					rejectHardLinks: true,
+				});
+				expect(edited.totalReplacements).toBe(0);
+				expect(await fs.readFile(source, "utf8")).toBe(original);
+				expect(await fs.readFile(alias, "utf8")).toBe(original);
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		});
 	});
 
 	describe("summarize", () => {
