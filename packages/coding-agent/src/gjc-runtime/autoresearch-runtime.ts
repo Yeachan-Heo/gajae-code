@@ -523,14 +523,40 @@ export async function readAutoresearchHandoffState(
 			event =>
 				event.event === "verdict_issued" && event.verdictReceipt && belongsToAutoresearchMission(event, mission),
 		);
-	const latestLegacyVerdict =
-		latestVerdict ?? (mission.missionId ? undefined : latestLegacyConclusiveVerdictForMission(ledger, mission));
+	const latestLegacyVerdict = latestVerdict ?? latestLegacyConclusiveVerdictForMission(ledger, mission);
 	return {
 		missionExists: true,
 		...(mission.missionId ? { missionId: mission.missionId } : {}),
 		conclusive: verdictEventDisposition(latestLegacyVerdict) === "conclusive",
 		...(mission.handoffChoice ? { selection: mission.handoffChoice } : {}),
 	};
+}
+
+/**
+ * Establish a mission generation before an Ask handoff question so the answer
+ * can be persisted under the same provenance guard used by other writers.
+ */
+export async function prepareAutoresearchHandoffState(
+	cwd: string,
+	sessionId?: string | null,
+): Promise<AutoresearchHandoffState> {
+	const resolvedSessionId =
+		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
+	await withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd });
+			const mission = await readAutoresearchMission(cwd, resolvedSessionId);
+			await ensureAutoresearchMissionGenerationUnderLock({
+				cwd,
+				sessionId: resolvedSessionId,
+				mission,
+			});
+		},
+		{ cwd },
+	);
+	return readAutoresearchHandoffState(cwd, resolvedSessionId);
 }
 
 /* ------------------------------ verbs ------------------------------ */
@@ -773,7 +799,10 @@ export async function autoresearchClear(
 	return withWorkflowStateLock(
 		paths.missionPath,
 		async () => {
-			const recovery = await recoverInterruptedAutoresearchRetirement(paths, { cwd });
+			const recovery = await recoverInterruptedAutoresearchRetirement(paths, {
+				cwd,
+				allowAmbiguousLegacyClear: true,
+			});
 			return clearAutoresearchMissionUnderLock({
 				cwd,
 				resolvedSessionId,
@@ -870,6 +899,12 @@ function latestLegacyConclusiveVerdictForMission(
 	if (!latest || verdictEventDisposition(latest) !== "conclusive") return undefined;
 	if (!isUnidentifiedLegacyConclusiveVerdict(latest)) return undefined;
 	if (latest.slug !== undefined && latest.slug !== mission.slug) return undefined;
+	if (mission.missionId) {
+		const eventTime = Date.parse(latest.timestamp);
+		const missionCreatedAt = Date.parse(mission.createdAt);
+		if (!Number.isFinite(eventTime) || !Number.isFinite(missionCreatedAt) || eventTime < missionCreatedAt)
+			return undefined;
+	}
 	return latest;
 }
 

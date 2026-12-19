@@ -6343,7 +6343,7 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 		});
 	});
 
-	it("fails closed on the canonical handoff path for a legacy mission without a generation", async () => {
+	it("establishes a generation and records the legacy canonical handoff choice", async () => {
 		const sessionId = "ask-autoresearch-legacy";
 		const cwd = askFixture.path(".");
 		const paths = getAutoresearchPaths(cwd, sessionId);
@@ -6380,30 +6380,84 @@ describe("AskTool autoresearch handoff choice metadata", () => {
 		await fs.writeFile(paths.ledgerPath, `${JSON.stringify(legacyVerdict)}\n`, "utf-8");
 		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
 
-		await expect(
-			tool.execute(
-				"ask-autoresearch-legacy",
-				{
-					questions: [
-						{
-							id: "verdict-handoff",
-							question: "Choose the next step",
-							requireExplicitAnswer: true,
-							options: [
-								{ label: "ralplan" },
-								{ label: "deep-interview" },
-								{ label: "Implementation plan (approval required)" },
-								{ label: "stop" },
-							],
-						},
-					],
-				},
-				undefined,
-				undefined,
-				createContext({ select: async () => "ralplan" }),
-			),
-		).rejects.toThrow("requires a bound mission generation");
-		expect((await autoresearchRead(cwd, sessionId)).mission?.handoffChoice).toBeUndefined();
+		const result = await tool.execute(
+			"ask-autoresearch-legacy",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{ label: "ralplan" },
+							{ label: "deep-interview" },
+							{ label: "Implementation plan (approval required)" },
+							{ label: "stop" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({ select: async () => "ralplan" }),
+		);
+		expect(result.details?.selectedOptions).toEqual(["ralplan"]);
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.missionId).toBeDefined();
+		expect(state.mission?.handoffChoice).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+	});
+
+	it("does not persist a custom Other answer as a handoff choice", async () => {
+		const sessionId = "ask-autoresearch-custom";
+		const cwd = askFixture.path(".");
+		await autoresearchWrite({
+			cwd,
+			sessionId,
+			objective: "Choose the next workflow",
+			mode: "web",
+			slug: "asked-custom-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd,
+			sessionId,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		const tool = new AskTool(createSession({ cwd, getSessionId: () => sessionId }));
+		const result = await tool.execute(
+			"ask-autoresearch-custom",
+			{
+				questions: [
+					{
+						id: "verdict-handoff",
+						question: "Choose the next step",
+						requireExplicitAnswer: true,
+						options: [
+							{
+								label: "ralplan",
+								handoff_choice: { target: "ralplan" as const, execution_boundary: "plan-only" as const },
+							},
+							{ label: "stop", handoff_choice: { target: "stop" as const } },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			createContext({
+				select: async () => "Other (type your own)",
+				editor: async () => "plan it without committing a fixed choice",
+			}),
+		);
+		expect(result.details?.customInput).toBe("plan it without committing a fixed choice");
+		const state = await autoresearchRead(cwd, sessionId);
+		expect(state.mission?.handoffChoice).toBeUndefined();
 	});
 
 	it("rejects a delayed handoff answer after the mission generation changes", async () => {

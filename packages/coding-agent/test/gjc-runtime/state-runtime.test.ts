@@ -1,7 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAutoresearchPaths } from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
+import {
+	autoresearchRecordCritic,
+	getAutoresearchPaths,
+} from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import { deepInterviewCharacterCount } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
 import {
 	activeSnapshotPath,
@@ -784,6 +787,66 @@ describe("native gjc state runtime", () => {
 				},
 			})}\n`,
 		);
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+
+		const result = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--json"],
+			root,
+		);
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("requires a selected Ralplan execution boundary");
+	});
+
+	it("still refuses a boundary-less direct ralplan handoff after a critic-only legacy upgrade", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+		);
+		await fs.writeFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "legacy-mission",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}
+`,
+		);
+		const critic = await autoresearchRecordCritic({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { verdict: "OKAY" },
+			evidence: ["critic reviewed the legacy report"],
+			caveats: [],
+			evaluator: "critic-agent",
+			slug: "legacy-mission",
+		});
+		expect(critic.missionId).toBeDefined();
 		const activation = await runNativeStateCommand(
 			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
 			root,

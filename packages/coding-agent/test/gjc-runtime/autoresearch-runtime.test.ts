@@ -935,6 +935,27 @@ describe("autoresearch ledger", () => {
 		expect(state.conclusive).toBe(true);
 	});
 
+	it("preserves unresolved legacy conclusive status after a critic-only generation upgrade", async () => {
+		const root = await tempDir();
+		await writeLegacyConclusiveMission(root);
+		expect((await readAutoresearchHandoffState(root, TEST_SESSION_ID)).missionId).toBeUndefined();
+
+		const critic = await autoresearchRecordCritic({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { verdict: "OKAY" },
+			evidence: ["critic reviewed the legacy report"],
+			caveats: [],
+			evaluator: "critic-agent",
+			slug: "tokenizer-mission",
+		});
+		expect(critic.missionId).toBeDefined();
+
+		const state = await readAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(state.missionId).toBe(critic.missionId);
+		expect(state.conclusive).toBe(true);
+	});
+
 	it("derives handoff conclusiveness only from the current mission generation", async () => {
 		const root = await tempDir();
 		const first = await autoresearchWrite(baseMission(root));
@@ -1134,6 +1155,102 @@ describe("autoresearch ledger", () => {
 		const retiredDirs = await fs.readdir(paths.retiredRoot);
 		expect(retiredDirs).toHaveLength(1);
 		expect(await Bun.file(path.join(paths.retiredRoot, retiredDirs[0]!, "mission.json")).exists()).toBe(true);
+	});
+
+	it("does not auto-retire a later same-slug rewrite after a base-era clear record", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		const createdAt = "2026-01-01T00:00:00.000Z";
+		const writeMission = (updatedAt: string, objective: string) =>
+			Bun.write(
+				paths.missionPath,
+				JSON.stringify({
+					objective,
+					mode: "web",
+					deliverables: [],
+					constraints: [],
+					assumptions: [],
+					slug: "tokenizer-mission",
+					intake: "cold",
+					createdAt,
+					updatedAt,
+				}),
+			);
+		await writeMission("2026-01-01T00:01:00.000Z", "Legacy mission");
+		await Bun.write(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-created",
+				event: "mission_created",
+				timestamp: createdAt,
+				slug: "tokenizer-mission",
+				mode: "web",
+				objective: "Legacy mission",
+			})}
+${JSON.stringify({
+	eventId: "base-clear-intent",
+	event: "mission_cleared",
+	timestamp: "2026-01-01T00:02:00.000Z",
+	slug: "tokenizer-mission",
+})}
+`,
+		);
+		// A base same-slug, same-mode rewrite preserved createdAt and appended no
+		// ledger event, so only updatedAt proves it happened after the clear.
+		await writeMission("2026-01-01T00:03:00.000Z", "Rewritten live mission");
+
+		const rewritten = await autoresearchWrite({
+			...baseMission(root),
+			objective: "Head rewrite of the live mission",
+			slug: "tokenizer-mission",
+		});
+		expect(rewritten.mission.objective).toBe("Head rewrite of the live mission");
+		const state = await autoresearchRead(root, TEST_SESSION_ID);
+		expect(state.mission?.objective).toBe("Head rewrite of the live mission");
+		const retiredDirs = await fs.readdir(paths.retiredRoot).catch(error => {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [] as string[];
+			throw error;
+		});
+		expect(retiredDirs).toEqual([]);
+	});
+
+	it("requires explicit clear for ambiguous same-timestamp base-era clear state", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		const createdAt = "2026-01-01T00:00:00.000Z";
+		await Bun.write(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "tokenizer-mission",
+				intake: "cold",
+				createdAt,
+				updatedAt: "2026-01-01T00:01:00.000Z",
+			}),
+		);
+		await Bun.write(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "base-clear-intent",
+				event: "mission_cleared",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "tokenizer-mission",
+			})}
+`,
+		);
+
+		await expect(autoresearchRunsStore(root, TEST_SESSION_ID)).rejects.toThrow(/gjc autoresearch clear/);
+		expect(await Bun.file(paths.missionPath).exists()).toBe(true);
+
+		const cleared = await autoresearchClear(root, TEST_SESSION_ID);
+		expect(cleared.cleared).toBe(true);
+		expect(await Bun.file(paths.missionPath).exists()).toBe(false);
 	});
 
 	it("recovers a base-era clear ledger intent before run-store reads", async () => {

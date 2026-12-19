@@ -39,7 +39,7 @@ import {
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import {
 	type AutoresearchHandoffState,
-	readAutoresearchHandoffState,
+	prepareAutoresearchHandoffState,
 	recordAutoresearchHandoffChoice,
 } from "../gjc-runtime/autoresearch-runtime";
 import { appendOrMergeDeepInterviewRound, syncDeepInterviewRecorderHud } from "../gjc-runtime/deep-interview-recorder";
@@ -1188,7 +1188,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 		if (!autoresearchHandoffQuestionKind(q)) return undefined;
 		const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
 		if (!sessionId) return undefined;
-		return await readAutoresearchHandoffState(this.session.cwd, sessionId);
+		return await prepareAutoresearchHandoffState(this.session.cwd, sessionId);
 	}
 
 	async #recordAutoresearchHandoffChoice(
@@ -1231,19 +1231,15 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			}
 			return;
 		}
-		let target: "ralplan" | "deep-interview" | "stop" | "custom" = "custom";
-		let executionBoundary: "plan-only" | "approval-required" | undefined;
-		let selectedOption: string | undefined;
-		if (customInput === undefined && selectedOptions.length === 1) {
-			selectedOption = selectedOptions[0];
-			const chosen = q.options.find(
-				option => option.label === selectedOption && option.handoff_choice !== undefined,
-			);
-			if (chosen?.handoff_choice) {
-				target = chosen.handoff_choice.target;
-				executionBoundary = chosen.handoff_choice.execution_boundary;
-			}
-		}
+		// A fixed-choice handoff answer must map to one declared option target.
+		// Free-text Other input is not persisted as a synthetic "custom" choice:
+		// leaving the mission uncommitted requires an explicit supported target.
+		if (customInput !== undefined || selectedOptions.length !== 1) return;
+		const selectedOption = selectedOptions[0]!;
+		const chosen = q.options.find(option => option.label === selectedOption && option.handoff_choice !== undefined);
+		if (!chosen?.handoff_choice) return;
+		const target = chosen.handoff_choice.target;
+		const executionBoundary = chosen.handoff_choice.execution_boundary;
 		const sessionId = this.session.getSessionId?.() ?? this.session.getActiveSkillState?.()?.session_id;
 		if (!sessionId) {
 			throw new ToolError("autoresearch handoff choice requires a session id");
@@ -1259,7 +1255,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				expectedMissionId,
 				target,
 				...(executionBoundary ? { executionBoundary } : {}),
-				...(selectedOption ? { selectedOption } : {}),
+				selectedOption,
 			});
 		} catch (error) {
 			throw new ToolError(

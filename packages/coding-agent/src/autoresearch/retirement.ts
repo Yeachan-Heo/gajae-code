@@ -154,6 +154,7 @@ interface PendingMissionRecovery {
 	slug: string;
 	missionId?: string;
 	createdAt?: string;
+	updatedAt?: string;
 }
 
 async function readPendingMissionRecovery(
@@ -177,40 +178,51 @@ async function readPendingMissionRecovery(
 		...(typeof record.createdAt === "string" && record.createdAt.trim() !== ""
 			? { createdAt: record.createdAt }
 			: {}),
+		...(typeof record.updatedAt === "string" && record.updatedAt.trim() !== ""
+			? { updatedAt: record.updatedAt }
+			: {}),
 	};
 }
 
-async function hasDurableLedgerClearIntent(
+type LegacyClearIntent = "none" | "clear" | "ambiguous";
+
+async function readLegacyClearIntent(
 	paths: AutoresearchArtifactPaths,
 	mission: PendingMissionRecovery,
-): Promise<boolean> {
+): Promise<LegacyClearIntent> {
 	let raw: string;
 	try {
 		raw = await Bun.file(paths.ledgerPath).text();
 	} catch (error) {
-		if (isEnoent(error)) return false;
+		if (isEnoent(error)) return "none";
 		throw error;
 	}
 	const lines = raw
 		.split(/\r?\n/)
 		.map(line => line.trim())
 		.filter(line => line.length > 0);
-	if (lines.length === 0) return false;
+	if (lines.length === 0) return "none";
 	let value: unknown;
 	try {
 		value = JSON.parse(lines[lines.length - 1]!);
 	} catch {
-		return false;
+		return "none";
 	}
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return "none";
 	const event = value as Record<string, unknown>;
-	if (event.event !== "mission_cleared" || event.slug !== mission.slug) return false;
+	if (event.event !== "mission_cleared" || event.slug !== mission.slug) return "none";
 	if (mission.missionId !== undefined && event.missionId !== undefined && event.missionId !== mission.missionId)
-		return false;
+		return "none";
 	const eventTime = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : Number.NaN;
 	const missionCreatedAt = mission.createdAt ? Date.parse(mission.createdAt) : Number.NaN;
-	if (Number.isFinite(eventTime) && Number.isFinite(missionCreatedAt) && eventTime < missionCreatedAt) return false;
-	return true;
+	if (Number.isFinite(eventTime) && Number.isFinite(missionCreatedAt) && eventTime < missionCreatedAt) return "none";
+	const missionUpdatedAt = mission.updatedAt ? Date.parse(mission.updatedAt) : Number.NaN;
+	if (!Number.isFinite(eventTime) || !Number.isFinite(missionUpdatedAt)) return "ambiguous";
+	// A rewrite after the recorded clear is a live mission, not retirable debris.
+	if (missionUpdatedAt > eventTime) return "none";
+	// Equal timestamps cannot distinguish the original mission from a same-ms rewrite.
+	if (missionUpdatedAt === eventTime) return "ambiguous";
+	return "clear";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -295,12 +307,20 @@ async function ensureMissionClearedRecorded(
 /** Finish an interrupted retirement transaction, if one is recorded or a base-era clear ledger intent remains. */
 export async function recoverInterruptedAutoresearchRetirement(
 	paths: AutoresearchArtifactPaths,
-	options: { cwd: string },
+	options: { cwd: string; allowAmbiguousLegacyClear?: boolean },
 ): Promise<AutoresearchRetirementRecovery> {
 	const marker = await readRetirementMarker(paths);
 	if (!marker) {
 		const mission = await readPendingMissionRecovery(paths);
-		if (!mission || !(await hasDurableLedgerClearIntent(paths, mission))) return { recovered: false };
+		if (!mission) return { recovered: false };
+		const intent = await readLegacyClearIntent(paths, mission);
+		if (intent === "none") return { recovered: false };
+		if (intent === "ambiguous" && options.allowAmbiguousLegacyClear !== true) {
+			throw new Error(
+				`autoresearch mission "${mission.slug}" has an ambiguous base-era clear record that may belong to an earlier retired generation. ` +
+					"Run `gjc autoresearch clear` to retire the live mission explicitly.",
+			);
+		}
 		const retiredTo = await retireAutoresearchMissionArtifacts(paths, mission.slug, {
 			...options,
 			...(mission.missionId ? { missionId: mission.missionId } : {}),
