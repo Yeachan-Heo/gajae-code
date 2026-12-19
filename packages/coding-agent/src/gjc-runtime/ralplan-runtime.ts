@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Dirent } from "node:fs";
+import type { BigIntStats, Dirent } from "node:fs";
 import * as fssync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -862,6 +862,104 @@ export async function assertExplicitTargetGjcNotSymlinked(root: string): Promise
 	}
 }
 
+function sameArtifactFileObject(left: BigIntStats, right: BigIntStats): boolean {
+	return left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino;
+}
+
+function sameArtifactFileIncarnation(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		sameArtifactFileObject(left, right) &&
+		left.nlink === right.nlink &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs
+	);
+}
+
+function assertArtifactWithinRoot(realRoot: string, resolved: string, candidate: string): void {
+	const relative = path.relative(realRoot, resolved);
+	if (relative.startsWith("..") || path.isAbsolute(relative)) {
+		throw new RalplanCommandError(2, `ralplan --artifact path escapes the invoking cwd: ${candidate}`);
+	}
+}
+
+/**
+ * Windows has no `/proc/self/fd` and no `O_NOFOLLOW`. Resolve the candidate first,
+ * verify confinement, then prove the opened regular file is the same unmodified
+ * incarnation before reading any bytes; recheck the resolved path after opening so
+ * a swapped directory link cannot redirect the read outside the invoking cwd.
+ */
+async function readConfinedArtifactFileWindows(candidate: string, realRoot: string): Promise<string> {
+	let candidateStat: BigIntStats;
+	try {
+		candidateStat = await fs.lstat(candidate, { bigint: true });
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	if (candidateStat.isSymbolicLink()) {
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: symbolic links are not allowed`);
+	}
+	if (!candidateStat.isFile()) {
+		throw new RalplanCommandError(2, `ralplan --artifact is not a regular file: ${candidate}`);
+	}
+	let resolved: string;
+	try {
+		resolved = await fs.realpath(candidate);
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	assertArtifactWithinRoot(realRoot, resolved, candidate);
+	let before: BigIntStats;
+	try {
+		before = await fs.lstat(resolved, { bigint: true });
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	if (before.isSymbolicLink() || !before.isFile()) {
+		throw new RalplanCommandError(2, `ralplan --artifact is not a regular file: ${candidate}`);
+	}
+	let handle: fs.FileHandle;
+	try {
+		handle = await fs.open(resolved, fssync.constants.O_RDONLY);
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	try {
+		const opened = await handle.stat({ bigint: true });
+		if (!sameArtifactFileObject(before, opened)) {
+			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
+		}
+		const afterOpen = await fs.lstat(resolved, { bigint: true }).catch(() => undefined);
+		const refreshed = await fs.realpath(candidate).catch(() => undefined);
+		if (
+			!afterOpen ||
+			afterOpen.isSymbolicLink() ||
+			!sameArtifactFileObject(before, afterOpen) ||
+			refreshed !== resolved
+		) {
+			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
+		}
+		assertArtifactWithinRoot(realRoot, refreshed, candidate);
+		const contents = await handle.readFile("utf-8");
+		const settled = await handle.stat({ bigint: true });
+		const afterRead = await fs.lstat(resolved, { bigint: true }).catch(() => undefined);
+		if (
+			!sameArtifactFileIncarnation(opened, settled) ||
+			!afterRead ||
+			afterRead.isSymbolicLink() ||
+			!sameArtifactFileObject(opened, afterRead)
+		) {
+			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
+		}
+		return contents;
+	} finally {
+		await handle.close();
+	}
+}
+
 async function readConfinedArtifactFile(candidate: string, confineRoot: string): Promise<string> {
 	let realRoot: string;
 	try {
@@ -870,6 +968,7 @@ async function readConfinedArtifactFile(candidate: string, confineRoot: string):
 		const err = error as NodeJS.ErrnoException;
 		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
 	}
+	if (process.platform === "win32") return await readConfinedArtifactFileWindows(candidate, realRoot);
 	let handle: fs.FileHandle;
 	try {
 		handle = await fs.open(candidate, fssync.constants.O_RDONLY | fssync.constants.O_NOFOLLOW);
@@ -889,10 +988,7 @@ async function readConfinedArtifactFile(candidate: string, confineRoot: string):
 		} catch {
 			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
 		}
-		const relative = path.relative(realRoot, openedIdentity);
-		if (relative.startsWith("..") || path.isAbsolute(relative)) {
-			throw new RalplanCommandError(2, `ralplan --artifact path escapes the invoking cwd: ${candidate}`);
-		}
+		assertArtifactWithinRoot(realRoot, openedIdentity, candidate);
 		return await handle.readFile("utf-8");
 	} finally {
 		await handle.close();
@@ -1510,6 +1606,7 @@ async function applyLaneVerdictUpdate(
 	sessionId: string,
 	update: LaneVerdictUpdate,
 	expectedActiveRunId?: string,
+	replayContent?: string,
 ): Promise<boolean> {
 	const statePath = ralplanStatePath(cwd, sessionId);
 	const existingRead = await readExistingStateForMutation(statePath);
@@ -1522,6 +1619,48 @@ async function applyLaneVerdictUpdate(
 	let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
 	if (ralplanClearSourceDigest(existing) !== undefined) return false;
 	if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
+	if (replayContent !== undefined) {
+		// Same-pass sibling receipts remain replayable without replacing their
+		// routing projection. Re-read under the state lock rather
+		// than trusting the earlier deduplication snapshot.
+		if (typeof existing.run_id !== "string") return false;
+		const index = await loadRalplanIndexForCap(cwd, sessionId, existing.run_id);
+		const latest = index.rows.at(-1);
+		if (
+			(latest?.stage !== "architect" && latest?.stage !== "critic") ||
+			latest?.stageN !== update.stageN ||
+			index.rows.some(row => (row.stageN ?? 0) > update.stageN) ||
+			(typeof existing.last_review_verdict_stage_n === "number" &&
+				existing.last_review_verdict_stage_n > update.stageN)
+		)
+			return false;
+		// State is authoritative for a completed same-stage write, including
+		// older artifacts that did not carry a machine-readable verdict.
+		if (
+			existing.last_review_verdict_lane === update.lane &&
+			existing.last_review_verdict_stage_n === update.stageN &&
+			typeof existing.last_review_verdict === "string"
+		) {
+			if (existing.last_review_verdict !== update.verdict) {
+				throw new RalplanCommandError(2, "refusing conflicting lane verdict for an existing ralplan artifact");
+			}
+			return true;
+		}
+		// A flag alone is not evidence of the original verdict after a crash.
+		// Require one explicit verdict section in the hash-matched artifact.
+		const heading = update.lane === "critic" ? "Verdict" : "Architectural Status";
+		const sections = [...replayContent.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+			match => match[1].trim() === heading,
+		);
+		const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+		if (sections.length !== 1 || (token?.[1] ?? token?.[2] ?? token?.[3]) !== update.verdict) {
+			throw new RalplanCommandError(
+				2,
+				"cannot repair ralplan review without a matching artifact-bound lane verdict",
+			);
+		}
+		if (latest.stage !== update.lane) return true;
+	}
 	Object.assign(existing, {
 		last_review_verdict: update.verdict,
 		last_review_verdict_lane: update.lane,
@@ -2760,7 +2899,19 @@ async function writeResolvedArtifact(
 		} else if (canRepairArtifactRetry(mode, resolved)) {
 			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
-		return await buildDeduplicatedResult(resolved, existingArtifact, sha256, persistCwd, repositoryBinding);
+		const appliedLaneVerdict =
+			laneVerdict &&
+			(await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId, content))
+				? laneVerdict
+				: undefined;
+		return await buildDeduplicatedResult(
+			resolved,
+			existingArtifact,
+			sha256,
+			persistCwd,
+			repositoryBinding,
+			appliedLaneVerdict,
+		);
 	}
 
 	// `persistArtifact` writes the artifact before its ledger row. If a process crashed
@@ -2804,7 +2955,10 @@ async function writeResolvedArtifact(
 			appliedPersistedRoleState = persistedRoleState;
 		}
 		let appliedLaneVerdict: LaneVerdictUpdate | undefined;
-		if (laneVerdict && (await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId))) {
+		if (
+			laneVerdict &&
+			(await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId, content))
+		) {
 			appliedLaneVerdict = laneVerdict;
 		}
 		return await buildDeduplicatedResult(

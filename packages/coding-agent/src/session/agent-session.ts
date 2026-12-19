@@ -503,6 +503,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with {
 	type: "text",
 };
+import reviewRecoveryOverflowPrompt from "../prompts/system/ralplan-review-recovery-overflow.md" with { type: "text" };
 import responseLanguageReminderTemplate from "../prompts/system/response-language-reminder.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrToolBlockedReminderTemplate from "../prompts/system/ttsr-tool-blocked-reminder.md" with { type: "text" };
@@ -858,6 +859,20 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		? fenceClippedCompactionText(recovery.nextAction.goalId, RECOVERY_GOAL_ID_MAX)
 		: "";
 	lines.push(`Next action: ${recovery.nextAction.actionClass}${nextGoalId ? ` (${nextGoalId})` : ""}`);
+	if (recovery.nextAction.detail) {
+		const raw = recovery.nextAction.detail;
+		const limit = 2400;
+		// Reserve the full escaped size, but keep shell arguments literal in the prompt.
+		const escaped = sanitizeCompactionStateText(raw, limit + 1);
+		let detail = escaped;
+		if (recovery.skill === "ralplan" && raw !== escaped) {
+			detail = `<![CDATA[${raw}]]>`;
+		}
+		if (escaped.length > limit || detail.length > limit || (detail !== escaped && /]]>|\r|\n/.test(raw))) {
+			detail = prompt.render(reviewRecoveryOverflowPrompt).trim();
+		}
+		lines.push(`Recovery procedure: ${detail}`);
+	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);
 	return lines;
 }

@@ -15,9 +15,13 @@
  * thin projection rather than failing.
  */
 import * as crypto from "node:crypto";
-import { constants as nodeFsConstants } from "node:fs";
+import { type BigIntStats, constants as nodeFsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { prompt } from "@gajae-code/utils";
+import indexedReviewRecoveryPrompt from "../prompts/system/ralplan-indexed-review-recovery.md" with { type: "text" };
+import orphanReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-review-recovery.md" with { type: "text" };
+import reviewRecoveryBlockerPrompt from "../prompts/system/ralplan-review-recovery-blocker.md" with { type: "text" };
 import { modeStatePath, sessionPlansDir } from "./session-layout";
 import { getUltragoalPaths, readProjectedUltragoalPlan, readUltragoalLedger } from "./ultragoal-runtime";
 
@@ -126,26 +130,80 @@ function boundText(value: unknown, maxChars: number): string | undefined {
 	return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars - 1)}…` : trimmed;
 }
 
+/** Whether two stats name the same regular file object. */
+function sameFileObject(left: BigIntStats, right: BigIntStats): boolean {
+	return left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino;
+}
+
+/** Whether two stats bracket one unmodified regular-file incarnation. */
+function sameFileIncarnation(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		sameFileObject(left, right) &&
+		left.nlink === right.nlink &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs
+	);
+}
+
+function artifactDigest(buffer: Buffer): { text: string; sha256: string } {
+	return {
+		text: buffer.toString("utf8"),
+		sha256: `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`,
+	};
+}
+
+/**
+ * Windows has no `O_NOFOLLOW`, so prove the opened regular file's identity
+ * around the read instead: the pre-open `lstat`, opened descriptor stat, and
+ * post-open `lstat` must name the same file object, and the settled descriptor
+ * must still be that unmodified incarnation before any bytes are trusted.
+ */
+async function readArtifactWithDigestWindows(filePath: string): Promise<{ text: string; sha256: string } | undefined> {
+	let before: BigIntStats;
+	try {
+		before = await fs.lstat(filePath, { bigint: true });
+	} catch {
+		return undefined;
+	}
+	if (before.isSymbolicLink() || !before.isFile()) return undefined;
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(filePath, nodeFsConstants.O_RDONLY);
+		const opened = await handle.stat({ bigint: true });
+		if (!sameFileObject(before, opened)) return undefined;
+		const afterOpen = await fs.lstat(filePath, { bigint: true }).catch(() => undefined);
+		if (!afterOpen || afterOpen.isSymbolicLink() || !sameFileObject(before, afterOpen)) return undefined;
+		const buffer = await handle.readFile();
+		const settled = await handle.stat({ bigint: true });
+		if (!sameFileIncarnation(opened, settled) || settled.size !== BigInt(buffer.byteLength)) return undefined;
+		const afterRead = await fs.lstat(filePath, { bigint: true }).catch(() => undefined);
+		if (!afterRead || afterRead.isSymbolicLink() || !sameFileObject(opened, afterRead)) return undefined;
+		return artifactDigest(buffer);
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
 /**
  * Read an artifact exactly once and derive both its text and its digest from
  * the same bytes. Reading for projection and reopening for hashing lets a
  * concurrent replacement produce a digest over benign bytes while different
  * bytes reach the continuation prompt, so the two must never be split.
- * The handle is opened with `O_NOFOLLOW` and its identity is verified to be a
- * regular file before any bytes are trusted.
+ * The handle is opened with `O_NOFOLLOW` on POSIX and identity-checked around
+ * the open on Windows; its identity is verified to be a regular file before
+ * any bytes are trusted.
  */
 async function readArtifactWithDigest(filePath: string): Promise<{ text: string; sha256: string } | undefined> {
-	if (process.platform === "win32") return undefined;
+	if (process.platform === "win32") return await readArtifactWithDigestWindows(filePath);
 	let handle: fs.FileHandle | undefined;
 	try {
 		handle = await fs.open(filePath, nodeFsConstants.O_RDONLY | nodeFsConstants.O_NOFOLLOW);
 		const stat = await handle.stat();
 		if (!stat.isFile()) return undefined;
 		const buffer = await handle.readFile();
-		return {
-			text: buffer.toString("utf8"),
-			sha256: `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`,
-		};
+		return artifactDigest(buffer);
 	} catch {
 		return undefined;
 	} finally {
@@ -266,6 +324,7 @@ export interface RalplanFinalProjectionInput {
 interface RalplanProjectionInput extends RalplanFinalProjectionInput {
 	lastReviewVerdict?: string;
 	lastReviewVerdictLane?: string;
+	lastReviewVerdictStageN?: number;
 }
 
 interface RalplanProjectionRow {
@@ -275,6 +334,77 @@ interface RalplanProjectionRow {
 	sha256?: unknown;
 	event?: unknown;
 	planning_stuck?: unknown;
+}
+
+/** Discover the artifact-before-index crash gap before spending another lane pass. */
+async function orphanCriticRecovery(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	rows: RalplanProjectionRow[],
+	plannerReceipt: { path: string; sha256: string; stageN: unknown },
+): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
+	const blocker: WorkflowRecoveryProjection["nextAction"] = {
+		actionClass: "awaiting-approval",
+		detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+	};
+	let names: string[];
+	try {
+		names = await fs.readdir(runDir);
+	} catch {
+		return blocker;
+	}
+	// An invalid Planner pass must not hide the orphan from the blocker below.
+	const validPlannerPass =
+		typeof plannerReceipt.stageN === "number" &&
+		Number.isInteger(plannerReceipt.stageN) &&
+		plannerReceipt.stageN >= 1 &&
+		plannerReceipt.stageN <= 999;
+	const latestStageN = validPlannerPass
+		? Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)))
+		: 0;
+	const candidates = names.filter(name => {
+		const match = /^stage-(\d{2,3})-critic\.md$/.exec(name);
+		if (!match) return false;
+		const stageN = Number(match[1]);
+		return (
+			stageN >= latestStageN &&
+			stageN >= 1 &&
+			stageN <= 999 &&
+			name === `stage-${String(stageN).padStart(2, "0")}-critic.md` &&
+			!rows.some(row => row.stage === "critic" && row.stage_n === stageN)
+		);
+	});
+	if (candidates.length === 0) return undefined;
+	if (candidates.length !== 1 || !validPlannerPass) return blocker;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, candidates[0], plansRoot);
+	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
+	if (!artifact || !artifactPath) return blocker;
+	const sections = [...artifact.text.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+		match => match[1].trim() === "Verdict",
+	);
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+	const verdict = token?.[1] ?? token?.[2] ?? token?.[3];
+	if (sections.length !== 1 || !verdict || !["OKAY", "ITERATE", "REJECT"].includes(verdict)) return blocker;
+	const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+	const stageN = Number(candidates[0].split("-")[1]);
+	return {
+		actionClass: "run-plan-review",
+		detail: prompt
+			.render(orphanReviewRecoveryPrompt, {
+				plannerPath: plannerReceipt.path,
+				plannerSha256: plannerReceipt.sha256,
+				plannerStageN: plannerReceipt.stageN,
+				artifactPath,
+				sha256: artifact.sha256,
+				runId: quote(input.runId),
+				sessionId: quote(input.sessionId),
+				stageN,
+				artifactArgument: quote(artifactPath),
+				verdict,
+			})
+			.trim(),
+	};
 }
 
 /**
@@ -344,16 +474,35 @@ async function projectRalplanRunInternal(
 	const stage = typeof artifactRow.stage === "string" ? artifactRow.stage : "unknown";
 	const latestStage = typeof rows.at(-1)?.stage === "string" ? rows.at(-1)?.stage : undefined;
 	const planningStuck = rows.some(row => row.event === "planning_stuck" && row.planning_stuck === true);
+	const orphanRecovery =
+		!planningStuck && stage !== "final"
+			? await orphanCriticRecovery(input, runDir, plansRoot, rows, {
+					path: artifactPath,
+					sha256,
+					stageN: artifactRow.stage_n,
+				})
+			: undefined;
 	let nextAction: WorkflowRecoveryProjection["nextAction"];
 	if (planningStuck) {
 		nextAction = { actionClass: "awaiting-approval", detail: "planning-stuck" };
 	} else if (stage === "final") {
 		nextAction = { actionClass: "awaiting-approval" };
+	} else if (orphanRecovery) {
+		nextAction = orphanRecovery;
 	} else if (latestStage === "critic") {
+		const currentVerdict =
+			input.lastReviewVerdictLane === "critic" &&
+			Number.isInteger(input.lastReviewVerdictStageN) &&
+			input.lastReviewVerdictStageN === rows.at(-1)?.stage_n;
 		nextAction =
-			input.lastReviewVerdictLane === "critic" && input.lastReviewVerdict === "OKAY"
-				? { actionClass: "reconcile-intent" }
-				: { actionClass: "revise-plan" };
+			!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")
+				? {
+						actionClass: "run-plan-review",
+						detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
+					}
+				: input.lastReviewVerdict === "OKAY"
+					? { actionClass: "reconcile-intent" }
+					: { actionClass: "revise-plan" };
 	} else if (latestStage === "planner" || latestStage === "revision") {
 		// The manifest requires planner -> intent before Architect/Critic consensus.
 		// Resuming straight to review here would spend the expensive consensus lanes
@@ -424,6 +573,7 @@ export async function projectLatestRalplanRun(input: {
 			ralplan_generation?: unknown;
 			last_review_verdict?: unknown;
 			last_review_verdict_lane?: unknown;
+			last_review_verdict_stage_n?: unknown;
 		};
 		try {
 			state = JSON.parse(stateText) as typeof state;
@@ -439,6 +589,8 @@ export async function projectLatestRalplanRun(input: {
 				lastReviewVerdict: typeof state.last_review_verdict === "string" ? state.last_review_verdict : undefined,
 				lastReviewVerdictLane:
 					typeof state.last_review_verdict_lane === "string" ? state.last_review_verdict_lane : undefined,
+				lastReviewVerdictStageN:
+					typeof state.last_review_verdict_stage_n === "number" ? state.last_review_verdict_stage_n : undefined,
 			});
 		}
 		if (state.ralplan_generation !== undefined) return undefined;
