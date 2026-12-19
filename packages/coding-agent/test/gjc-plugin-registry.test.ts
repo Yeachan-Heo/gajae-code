@@ -105,4 +105,22 @@ describe("GJC plugin registry", () => {
 		const projectNames = effective.filter(e => e.scope === "project").map(e => e.name);
 		expect(projectNames).toEqual(["p1", "p2"]);
 	});
+
+	test("loadEffectiveGjcPluginRegistry excludes project entries when the host disables project plugins", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-no-project-"));
+		tempDirs.push(cwd);
+		await fs.mkdir(path.join(cwd, ".gjc", "gjc-plugins"), { recursive: true });
+		await writeRegistry(
+			{ version: 1, scope: "project", plugins: [entry("project-only", "project", "/project")] },
+			cwd,
+		);
+		const previous = process.env.GJC_DISABLE_PROJECT_PLUGINS;
+		process.env.GJC_DISABLE_PROJECT_PLUGINS = "1";
+		try {
+			expect(await loadEffectiveGjcPluginRegistry(cwd)).toEqual([]);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
+			else process.env.GJC_DISABLE_PROJECT_PLUGINS = previous;
+		}
+	});
 });

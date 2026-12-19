@@ -14,6 +14,17 @@ function ownOperatorMessage(error: Error): string | undefined {
 	return typeof operatorMessage === "string" && operatorMessage.trim().length > 0 ? operatorMessage : undefined;
 }
 
+/**
+ * Whether `outer` only re-raises `inner`, its cause, without a failure of its own: it has no
+ * message, or the same message or machine code as `inner`. Any other wrapper reports its own
+ * failure (a failed rollback, an invariant broken while handling `inner`), which must not be
+ * hidden behind `inner`.
+ */
+export function purelyReraises(outer: Error, inner: Error): boolean {
+	const message = outer.message.trim();
+	return message.length === 0 || message === inner.message || message === (inner as { code?: unknown }).code;
+}
+
 interface OperatorMessageMatch {
 	operatorMessage: string;
 	/** The outer error's own message when it reports a different failure than the refusal. */
@@ -32,12 +43,11 @@ function matchOperatorMessage(error: unknown): OperatorMessageMatch | undefined 
 	let current: unknown = error.cause;
 	for (let depth = 1; depth < MAX_CAUSE_DEPTH && current instanceof Error; depth++) {
 		const operatorMessage = ownOperatorMessage(current);
-		if (operatorMessage) {
-			const code = (current as { code?: unknown }).code;
-			const outer = error.message.trim();
-			const reraise = outer.length === 0 || outer === current.message || outer === code;
-			return { operatorMessage, wrapperMessage: reraise ? undefined : outer };
-		}
+		if (operatorMessage)
+			return {
+				operatorMessage,
+				wrapperMessage: purelyReraises(error, current) ? undefined : error.message.trim(),
+			};
 		current = current.cause;
 	}
 	return undefined;

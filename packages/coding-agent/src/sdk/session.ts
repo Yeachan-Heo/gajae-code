@@ -635,6 +635,8 @@ export interface CreateAgentSessionOptions {
 	 * are unaffected. CLI: `--no-mcp`.
 	 */
 	enableMcpAutoload?: boolean;
+	/** Require explicit user/global opt-in for all native project MCP transports, not just stdio. */
+	requireProjectMcpOptIn?: boolean;
 	/**
 	 * Defer connecting an exact MCP config until the interactive UI is ready.
 	 * @internal CLI-only startup optimization; SDK callers retain synchronous loading by default.
@@ -1681,16 +1683,25 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 }
 
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
- *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
+ *  With no global value, a host can require opt-in for non-stdio transports too.
+ *  A requiring host that is not opted in excludes the project scope strictly:
+ *  project registrations cannot shadow user ones and project `disabledServers`
+ *  is ignored.
  */
-function nativeProjectMcpAutoload(settings: Settings): {
+function nativeProjectMcpAutoload(
+	settings: Settings,
+	requireOptIn = false,
+): {
 	enableProjectConfig: boolean;
+	excludeProjectScope: boolean;
 	allowProjectStdio: boolean;
 } {
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
-	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
-	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
-	return { enableProjectConfig: true, allowProjectStdio: false };
+	if (configured === true) return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: true };
+	if (requireOptIn) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
+	if (configured === false)
+		return { enableProjectConfig: false, excludeProjectScope: false, allowProjectStdio: false };
+	return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: false };
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
@@ -3173,17 +3184,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				ownedMcpManagerTools = [];
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
-				const projectMcp = nativeProjectMcpAutoload(settings);
+				const projectMcp = nativeProjectMcpAutoload(settings, options.requireProjectMcpOptIn);
 				try {
 					const loaded = await loadAllMCPConfigs(to, {
 						agentDir,
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
 						autoloadOnly: true,
 						nativeOnly: true,
 						settings,
 					});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
-					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
+					const { configs: pluginConfigs } = await buildPluginMcpConfigs({
+						cwd: to,
+						excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+					});
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
 					const mergedSources = {
@@ -4254,7 +4269,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const projectMcp = nativeProjectMcpAutoload(settings, options.requireProjectMcpOptIn);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (options.enableMcpAutoload !== false) {
@@ -4264,10 +4279,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `gjc mcp add` (user scope) writes; an SDK embedder that runs on
 						// its own agent directory autoloads its own registrations.
 						agentDir,
-						// Non-stdio project MCP stays on unless the user/global layer
-						// sets `mcp.enableProjectConfig` to false. Project files cannot
-						// set that flag. Project stdio also needs it explicitly true.
+						// Project files cannot grant consent. Hosts may require the same
+						// explicit user opt-in for network transports as for stdio.
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
 						autoloadOnly: true,
 						// Runtime authority is GJC's native `.gjc` config in both scopes;
 						// Claude Code/Codex MCP files are explicit import sources into
@@ -4296,7 +4311,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// tools are surfaced as always-on tools rather than gated behind MCP
 			// selection.
 			try {
-				const { configs, quarantine, serverProvenance: pluginMcpProvenance } = await buildPluginMcpConfigs({ cwd });
+				const {
+					configs,
+					quarantine,
+					serverProvenance: pluginMcpProvenance,
+				} = await buildPluginMcpConfigs({
+					cwd,
+					excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+				});
 				for (const q of quarantine) {
 					gjcFindings.add({
 						identity: q.identity,
@@ -6157,10 +6179,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (deferredMcpTurnReady) void deferredMcpTurnReady.promise.catch(() => {});
 
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const projectMcp = nativeProjectMcpAutoload(settings, options.requireProjectMcpOptIn);
 			const loaded = await loadAllMCPConfigs(session?.sessionManager.getCwd() ?? cwd, {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
+				excludeProjectScope: projectMcp.excludeProjectScope,
 				autoloadOnly: false,
 				includeDisabled: true,
 				nativeOnly: true,

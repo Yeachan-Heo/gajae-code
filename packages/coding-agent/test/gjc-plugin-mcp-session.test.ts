@@ -417,4 +417,71 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		await callerManager.disconnectAll();
 		expect(callerManager.getConnectedServers()).toEqual([]);
 	}, 30_000);
+
+	test.each([
+		"unset",
+		"allow",
+	] as const)("requireProjectMcpOptIn gates project-scope plugin MCP when global opt-in is %s", async projectMcp => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-project-consent-"));
+		tempDirs.push(cwd);
+		const installed = await installGjcBundle({ cwd }, "project", mcpBundle);
+		expect(installed.ok).toBe(true);
+		const settings = Settings.isolated(projectMcp === "allow" ? { "mcp.enableProjectConfig": true } : {});
+		const { session, mcpManager } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			requireProjectMcpOptIn: true,
+		});
+		try {
+			if (projectMcp === "allow") {
+				expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
+				expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
+			} else {
+				expect(mcpManager).toBeUndefined();
+				expect(session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
+			}
+		} finally {
+			await session.dispose();
+		}
+	}, 30_000);
+
+	test("requireProjectMcpOptIn preserves user-scope plugin MCP", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-user-consent-"));
+		tempDirs.push(cwd);
+		const installed = await installGjcBundle({ cwd }, "user", mcpBundle);
+		expect(installed.ok).toBe(true);
+		const { session, mcpManager } = await createAgentSession({
+			cwd,
+			agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated(),
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			requireProjectMcpOptIn: true,
+		});
+		try {
+			expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
+			expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
+		} finally {
+			await session.dispose();
+		}
+	}, 30_000);
 });

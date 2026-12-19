@@ -1,0 +1,4 @@
+### Changed
+
+- Adding a ready-made provider or your own server at an address other than the one its key belongs to now asks once before adding it there. `Add at this address` saves the same entry; `Cancel` writes nothing. Before, the add was refused and the only way out was removing the stored key. A key pasted in the add replaces the saved one; without one, a key from your environment or a saved key that isn't tied to another address is used at the new address. Changing an endpoint asks `Change the address?` in the same way: a key from your environment or the provider's settings can be sent to the new address, and so can a saved key that isn't tied to an address; a saved key tied to another address is not, and after a confirmed change the app says to save it again if the provider stops working.
+- An add with a pasted key while your credentials come from a credential broker now says why it can't be saved and what to do instead, rather than "Something went wrong".
