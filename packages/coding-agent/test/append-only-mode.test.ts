@@ -96,6 +96,10 @@ describe("intent tracing sub-session gating", () => {
 			expect(resolveIntentFieldForModel(false, { provider: "openai", id: "gpt-5" })).toBeUndefined();
 			Bun.env.PI_NO_INTENT = "1";
 			expect(resolveIntentFieldForModel(true, { provider: "openai", id: "gpt-5" })).toBeUndefined();
+			for (const value of ["true", "yes", "on"]) {
+				Bun.env.PI_NO_INTENT = value;
+				expect(resolveIntentFieldForModel(true, { provider: "openai", id: "gpt-5" })).toBeUndefined();
+			}
 		} finally {
 			if (previousNoIntent === undefined) delete Bun.env.PI_NO_INTENT;
 			else Bun.env.PI_NO_INTENT = previousNoIntent;

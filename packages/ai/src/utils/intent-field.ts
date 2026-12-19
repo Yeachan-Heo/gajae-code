@@ -5,7 +5,49 @@
  * shared AI layer so provider-side healing and the agent loop agree on the
  * exact field name instead of keeping separate literals in sync.
  */
+import { $flag } from "@gajae-code/utils";
+import { isZodSchema, zodToWireSchema } from "./schema/wire";
+
 export const INTENT_FIELD = "intent";
+/** Pre-rename tracing field still present in persisted base-version sessions. */
+export const LEGACY_INTENT_FIELD = "_i";
+
+/** True when the operator deliberately disabled intent tracing. */
+export function isIntentFieldDisabled(): boolean {
+	return $flag("PI_NO_INTENT");
+}
+
+/** Whether a JSON Schema node or one of its supported union branches declares `field`. */
+export function schemaDeclaresIntentField(schema: unknown, field: string = INTENT_FIELD): boolean {
+	const seen = new Set<object>();
+	const visit = (node: unknown, depth: number): boolean => {
+		if (!node || typeof node !== "object" || Array.isArray(node) || depth > 64) return false;
+		if (seen.has(node)) return false;
+		seen.add(node);
+		const record = node as Record<string, unknown>;
+		const properties = record.properties;
+		if (
+			properties &&
+			typeof properties === "object" &&
+			!Array.isArray(properties) &&
+			Object.hasOwn(properties, field)
+		) {
+			return true;
+		}
+		for (const key of ["anyOf", "oneOf", "allOf"] as const) {
+			const branches = record[key];
+			if (Array.isArray(branches) && branches.some(branch => visit(branch, depth + 1))) return true;
+		}
+		return false;
+	};
+	return visit(schema, 0);
+}
+
+/** Whether tool parameters (wire JSON Schema or Zod) declare their own `field` argument. */
+export function toolParametersOwnIntentField(parameters: unknown, field: string = INTENT_FIELD): boolean {
+	const schema = isZodSchema(parameters) ? zodToWireSchema(parameters) : parameters;
+	return schemaDeclaresIntentField(schema, field);
+}
 
 /** Minimal model identity needed to decide whether the intent field is safe. */
 export interface IntentFieldModel {

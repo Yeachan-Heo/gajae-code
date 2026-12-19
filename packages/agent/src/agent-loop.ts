@@ -37,7 +37,14 @@ import {
 	stripUnusableReasoningItems,
 } from "@gajae-code/ai/utils";
 import { copyProviderResolvedToolCall, isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
-import { INTENT_FIELD, type IntentFieldModel, supportsIntentField } from "@gajae-code/ai/utils/intent-field";
+import {
+	INTENT_FIELD,
+	type IntentFieldModel,
+	isIntentFieldDisabled,
+	LEGACY_INTENT_FIELD,
+	supportsIntentField,
+	toolParametersOwnIntentField,
+} from "@gajae-code/ai/utils/intent-field";
 import {
 	attachUnicodeEscapeEvidence,
 	type UnicodeEscapeEvidence,
@@ -4416,22 +4423,18 @@ async function convertAndNormalizeMessages(
 	return normalizedMessages;
 }
 
-export { INTENT_FIELD, type IntentFieldModel, supportsIntentField };
+export {
+	INTENT_FIELD,
+	type IntentFieldModel,
+	isIntentFieldDisabled,
+	LEGACY_INTENT_FIELD,
+	supportsIntentField,
+	toolParametersOwnIntentField,
+};
 
 /** Whether this request should advertise the intent field to the active model. */
 function resolveIntentInjection(config: AgentLoopConfig): boolean {
-	return !!config.intentTracing && supportsIntentField(config.model);
-}
-
-function schemaHasIntentProperty(schema: unknown): boolean {
-	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return false;
-	const properties = (schema as { properties?: unknown }).properties;
-	return (
-		!!properties &&
-		typeof properties === "object" &&
-		!Array.isArray(properties) &&
-		INTENT_FIELD in (properties as Record<string, unknown>)
-	);
+	return !!config.intentTracing && supportsIntentField(config.model) && !isIntentFieldDisabled();
 }
 
 const toolIntentOwnership = new WeakMap<AgentTool, boolean>();
@@ -4441,8 +4444,7 @@ function toolOwnsIntentField(tool: AgentTool | undefined): boolean {
 	if (!tool) return false;
 	const cached = toolIntentOwnership.get(tool);
 	if (cached !== undefined) return cached;
-	const schema = isZodSchema(tool.parameters) ? zodToWireSchema(tool.parameters) : tool.parameters;
-	const owned = schemaHasIntentProperty(schema);
+	const owned = toolParametersOwnIntentField(tool.parameters);
 	toolIntentOwnership.set(tool, owned);
 	return owned;
 }
@@ -4486,7 +4488,7 @@ function injectIntentIntoSchema(schema: unknown, mode: "require" | "optional" = 
 }
 
 export function normalizeTools(tools: AgentContext["tools"], injectIntent: boolean): Context["tools"] {
-	injectIntent = injectIntent && Bun.env.PI_NO_INTENT !== "1";
+	injectIntent = injectIntent && !isIntentFieldDisabled();
 	return tools?.map(t => {
 		const intentMode = resolveIntentMode(t.intent);
 		const ownsIntent = toolOwnsIntentField(t);
@@ -6305,10 +6307,10 @@ async function executeToolCalls(
 		toolInterruptPolicy = "abort_tools",
 		getToolContext,
 		transformToolCallArguments,
-		intentTracing,
 		beforeToolCall,
 		afterToolCall,
 	} = config;
+	const intentTracing = resolveIntentInjection(config);
 	const emittedToolResults: ToolResultMessage[] = [];
 	const toolCallInfos = getToolContext ? toolCalls.map(call => ({ id: call.id, name: call.name })) : undefined;
 	const batchId = getToolContext ? `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}` : "";

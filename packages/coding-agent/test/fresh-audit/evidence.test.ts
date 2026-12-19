@@ -510,6 +510,42 @@ describe("fresh-audit evidence bundle", () => {
 		expect(serialized).not.toContain('"intent"');
 	});
 
+	it("preserves a tool-owned intent argument and drops legacy _i tracing metadata", () => {
+		const entries = [
+			entry(user("Inspect the custom tool output")),
+			entry(
+				assistant([
+					{
+						type: "toolCall",
+						id: "call-custom",
+						name: "custom",
+						arguments: { intent: "domain intent", path: "charts/summary.png" },
+					},
+					{
+						type: "toolCall",
+						id: "call-read",
+						name: "read",
+						arguments: { _i: "legacy narration", path: "charts/other.png" },
+					},
+				]),
+			),
+			entry(toolResult("call-custom", "custom", "ok")),
+			entry(toolResult("call-read", "read", "ok")),
+		];
+		const bundle = build({
+			sessionId: "s1",
+			cwd: "/work",
+			entries,
+			workspace: NOT_GIT,
+			artifactPaths: [],
+			intentOwnedTools: ["custom"],
+		}).bundle;
+		const serialized = JSON.stringify(bundle);
+		expect(serialized).toContain('"intent":"domain intent"');
+		expect(serialized).not.toContain("legacy narration");
+		expect(serialized).not.toContain('"_i"');
+	});
+
 	it("cannot distinguish a text-only reply from no reply but preserves an explicit repeat request", () => {
 		const question = "Why is the chart blank?";
 		const reRequest = "Investigate why the chart is blank again.";

@@ -308,6 +308,61 @@ describe("system Handlebars prompt templates", () => {
 		const untraced = prompt.render(template, { ...baseRenderContext, intentTracing: false });
 		expect(untraced).not.toContain(`\`${INTENT_FIELD}\` argument`);
 	});
+	test("system-prompt scopes intent instructions away from tool-owned intent fields", async () => {
+		const ownedTool = {
+			name: "constrained",
+			label: "Constrained",
+			description: "Tool with a constrained domain intent",
+			parameters: {
+				type: "object",
+				properties: { intent: { type: "string", enum: ["read", "write"] } },
+			},
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		} as unknown as AgentTool;
+		const readTool = {
+			name: "read",
+			label: "Read",
+			description: "Reads files",
+			parameters: { type: "object", properties: { path: { type: "string" } } },
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		} as unknown as AgentTool;
+		const base = {
+			cwd: os.tmpdir(),
+			contextFiles: [],
+			skills: [],
+			rules: [],
+			intentField: INTENT_FIELD,
+			workspaceTree: {
+				rootPath: os.tmpdir(),
+				rendered: "",
+				truncated: false,
+				totalLines: 0,
+				agentsMdFiles: [],
+			},
+		};
+
+		const onlyOwned = await buildSystemPrompt({
+			...base,
+			toolNames: ["constrained"],
+			tools: buildSystemPromptToolMetadata(new Map([["constrained", ownedTool]])),
+		});
+		expect(onlyOwned.systemPrompt.join("\n")).not.toContain(`\`${INTENT_FIELD}\` argument`);
+
+		const mixed = await buildSystemPrompt({
+			...base,
+			toolNames: ["constrained", "read"],
+			tools: buildSystemPromptToolMetadata(
+				new Map([
+					["constrained", ownedTool],
+					["read", readTool],
+				]),
+			),
+		});
+		const promptText = mixed.systemPrompt.join("\n");
+		expect(promptText).toContain("other than the tool-owned `intent` field of constrained");
+		expect(promptText).toContain("set it inside that tool call's arguments to a concise intent");
+	});
+
 	test("system-prompt omits obsolete MCP discovery plumbing", async () => {
 		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
 		const template = await Bun.file(templatePath).text();

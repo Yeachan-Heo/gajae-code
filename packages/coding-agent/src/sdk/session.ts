@@ -10,6 +10,7 @@ import {
 	type AppendOnlyContextManager,
 	INTENT_FIELD,
 	type IntentFieldModel,
+	isIntentFieldDisabled,
 	supportsIntentField,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
@@ -1417,7 +1418,7 @@ export function resolveIntentFieldForModel(
 	intentTracingEnabled: boolean,
 	model: IntentFieldModel | null | undefined,
 ): string | undefined {
-	if (!intentTracingEnabled || $flag("PI_NO_INTENT") || !supportsIntentField(model)) return undefined;
+	if (!intentTracingEnabled || isIntentFieldDisabled() || !supportsIntentField(model)) return undefined;
 	return INTENT_FIELD;
 }
 
@@ -5886,7 +5887,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						): void;
 					}
 				).importSnapshot(options.forkContextSeed.appendOnlyPrefixSnapshot, {
-					intentTracing: intentTracingEnabled && supportsIntentField(model),
+					intentTracing: intentTracingEnabled && supportsIntentField(model) && !isIntentFieldDisabled(),
 				});
 			}
 			(

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { INTENT_FIELD, supportsIntentField } from "../src/utils/intent-field";
+import {
+	INTENT_FIELD,
+	LEGACY_INTENT_FIELD,
+	schemaDeclaresIntentField,
+	supportsIntentField,
+	toolParametersOwnIntentField,
+} from "../src/utils/intent-field";
 
 describe("intent field policy", () => {
 	it("uses a plain non-underscore argument name", () => {
@@ -17,5 +23,17 @@ describe("intent field policy", () => {
 		expect(supportsIntentField({ provider: "openai", id: "gpt-5", name: "GPT-5" })).toBe(true);
 		expect(supportsIntentField({ provider: "anthropic", id: "claude-sonnet-4" })).toBe(true);
 		expect(supportsIntentField(undefined)).toBe(true);
+	});
+
+	it("detects intent arguments declared in supported union branches", () => {
+		const schema = {
+			anyOf: [
+				{ type: "object", properties: { intent: { type: "string" } }, required: ["intent"] },
+				{ type: "object", properties: { path: { type: "string" } } },
+			],
+		};
+		expect(schemaDeclaresIntentField(schema)).toBe(true);
+		expect(toolParametersOwnIntentField(schema)).toBe(true);
+		expect(toolParametersOwnIntentField(schema, LEGACY_INTENT_FIELD)).toBe(false);
 	});
 });

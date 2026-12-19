@@ -13,12 +13,17 @@ interface FakeCall {
 	signal?: AbortSignal;
 }
 
-function makeFakeTool(name: string, calls: FakeCall[], result: AgentToolResult): AgentTool {
+function makeFakeTool(
+	name: string,
+	calls: FakeCall[],
+	result: AgentToolResult,
+	parameters: unknown = { type: "object" },
+): AgentTool {
 	const tool = {
 		name,
 		label: name,
 		description: name,
-		parameters: { type: "object" },
+		parameters,
 		async execute(id: string, args: unknown, signal?: AbortSignal): Promise<AgentToolResult> {
 			calls.push({ id, args, signal });
 			return result;
@@ -68,6 +73,53 @@ describe("Python tool bridge HTTP server", () => {
 			expect(calls).toHaveLength(1);
 			// `intent` survives the bridge round trip so transcript renderers have a label.
 			expect((calls[0]!.args as { intent?: string }).intent).toBe("py prelude");
+		} finally {
+			unregister();
+		}
+	});
+
+	it("adds py prelude only for omitted non-owned intent and preserves owned values", async () => {
+		const calls: FakeCall[] = [];
+		const readTool = makeFakeTool("read", calls, { content: [{ type: "text", text: "file body" }] });
+		const customTool = makeFakeTool(
+			"custom",
+			calls,
+			{ content: [{ type: "text", text: "custom body" }] },
+			{
+				type: "object",
+				properties: { path: { type: "string" }, intent: { type: "string" } },
+			},
+		);
+		const session = makeSession(
+			new Map([
+				["read", readTool],
+				["custom", customTool],
+			]),
+		);
+		const info = await ensurePyToolBridge();
+		const capability = crypto.randomUUID();
+		const unregister = registerPyToolBridge("owned-intent-session", capability, { toolSession: session });
+		try {
+			await call(info, capability, {
+				session: "owned-intent-session",
+				name: "read",
+				args: { path: "a.ts" },
+			});
+			expect(calls[0]!.args).toEqual({ path: "a.ts", intent: "py prelude" });
+
+			await call(info, capability, {
+				session: "owned-intent-session",
+				name: "custom",
+				args: { path: "b.ts" },
+			});
+			expect(calls[1]!.args).toEqual({ path: "b.ts" });
+
+			await call(info, capability, {
+				session: "owned-intent-session",
+				name: "custom",
+				args: { path: "c.ts", intent: "caller-owned" },
+			});
+			expect(calls[2]!.args).toEqual({ path: "c.ts", intent: "caller-owned" });
 		} finally {
 			unregister();
 		}

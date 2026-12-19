@@ -1,4 +1,9 @@
-import { type AgentTool, type AgentToolResult, INTENT_FIELD } from "@gajae-code/agent-core";
+import {
+	type AgentTool,
+	type AgentToolResult,
+	INTENT_FIELD,
+	toolParametersOwnIntentField,
+} from "@gajae-code/agent-core";
 import type { ToolSession } from "../../tools";
 import { ToolError } from "../../tools/tool-errors";
 import type { JsStatusEvent } from "./shared/types";
@@ -9,6 +14,8 @@ interface ToolBridgeOptions {
 	session: ToolSession;
 	signal?: AbortSignal;
 	emitStatus?: (event: JsStatusEvent) => void;
+	/** Tracing label used when the caller omits intent on a tool that does not own the field. */
+	intentLabel?: string;
 }
 
 type ToolValue =
@@ -37,13 +44,13 @@ function getTool(session: ToolSession, name: string): AgentTool {
 	return tool;
 }
 
-function normalizeArgs(args: unknown): unknown {
+function normalizeArgs(args: unknown, tool: AgentTool, intentLabel: string): unknown {
 	if (!args || typeof args !== "object" || Array.isArray(args)) {
 		return args;
 	}
 	const record = { ...(args as Record<string, unknown>) };
-	if (record[INTENT_FIELD] === undefined) {
-		record[INTENT_FIELD] = "js prelude";
+	if (record[INTENT_FIELD] === undefined && !toolParametersOwnIntentField(tool.parameters)) {
+		record[INTENT_FIELD] = intentLabel;
 	}
 	return record;
 }
@@ -102,7 +109,7 @@ function summarizeToolResult(
 
 export async function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
 	const tool = getTool(options.session, name);
-	const normalizedArgs = normalizeArgs(args);
+	const normalizedArgs = normalizeArgs(args, tool, options.intentLabel ?? "js prelude");
 	const toolCallId = `js-${name}-${crypto.randomUUID()}`;
 	try {
 		const result = await tool.execute(toolCallId, normalizedArgs, options.signal);

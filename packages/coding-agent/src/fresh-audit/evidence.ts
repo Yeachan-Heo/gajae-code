@@ -12,7 +12,7 @@ import type { Dirent, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AgentMessage, INTENT_FIELD } from "@gajae-code/agent-core";
+import { type AgentMessage, INTENT_FIELD, LEGACY_INTENT_FIELD } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent, ToolResultMessage } from "@gajae-code/ai/core";
 import { isRecord } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
@@ -359,12 +359,24 @@ function boundValue(value: unknown, depth = 0): unknown {
 }
 
 /**
- * Drop the model-authored intent narration (`intent`) that tool calls persist
- * alongside their real arguments; it is assistant prose, not evidence.
+ * Drop model-authored tracing narration from tool-call arguments while keeping
+ * a `intent` value that the tool's own schema declares as domain data. Legacy
+ * `_i` narration is always dropped.
  */
-function stripIntent(args: Record<string, unknown>): Record<string, unknown> {
-	if (!args || typeof args !== "object" || Array.isArray(args) || !(INTENT_FIELD in args)) return args;
-	const { [INTENT_FIELD]: _intent, ...rest } = args;
+function stripIntent(
+	args: Record<string, unknown>,
+	toolName: string | undefined,
+	intentOwnedTools?: ReadonlySet<string>,
+): Record<string, unknown> {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+	const ownsIntent = toolName !== undefined && intentOwnedTools?.has(toolName) === true;
+	if ((ownsIntent || !(INTENT_FIELD in args)) && !(LEGACY_INTENT_FIELD in args)) return args;
+	const rest: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(args)) {
+		if (key === LEGACY_INTENT_FIELD) continue;
+		if (!ownsIntent && key === INTENT_FIELD) continue;
+		rest[key] = value;
+	}
 	return rest;
 }
 
@@ -524,7 +536,11 @@ export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinar
  * `\`, or a newline no longer matches the obfuscator's literal values.
  * `fresh-audit` entries hold only hashes and references and stay untouched.
  */
-function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAuditRedactor): SessionEntry[] {
+function redactSessionEntries(
+	entries: readonly SessionEntry[],
+	redact: FreshAuditRedactor,
+	intentOwnedTools?: ReadonlySet<string>,
+): SessionEntry[] {
 	// Both trace and artifact-path projections join calls to results by ID.
 	const originalByMaskedId = new Map<string, string>();
 	const maskId = (id: string) => {
@@ -544,7 +560,7 @@ function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAud
 					...call,
 					id: maskId(call.id),
 					name: redact(call.name),
-					arguments: redactStrings(stripIntent(call.arguments), redact, false),
+					arguments: redactStrings(stripIntent(call.arguments, call.name, intentOwnedTools), redact, false),
 				}));
 			return { ...entry, message: { ...message, content } };
 		}
@@ -866,6 +882,7 @@ function toolOutputTruncated({ details, prunedAt }: ToolResultMessage<unknown>):
 export function extractTrace(
 	entries: readonly SessionEntry[],
 	originalEntries = entries,
+	intentOwnedTools?: ReadonlySet<string>,
 ): FreshAuditEvidenceBundle["trace"] {
 	const results = new Map<string, FreshAuditToolOutcome>();
 	for (const [index, entry] of entries.entries()) {
@@ -910,7 +927,7 @@ export function extractTrace(
 					kind: "tool_call",
 					tool: block.name,
 					toolCallId: block.id,
-					...boundArguments(stripIntent(block.arguments)),
+					...boundArguments(stripIntent(block.arguments, block.name, intentOwnedTools)),
 					result: results.get(block.id) ?? null,
 				});
 			}
@@ -1000,6 +1017,7 @@ function collectArgumentPaths(value: unknown, sink: (candidate: string) => void,
 export function extractArtifactPaths(
 	entries: readonly SessionEntry[],
 	redact?: FreshAuditRedactor,
+	intentOwnedTools?: ReadonlySet<string>,
 ): FreshAuditArtifactPath[] {
 	const found: FreshAuditArtifactPath[] = [];
 	const seen = new Set<string>();
@@ -1022,7 +1040,7 @@ export function extractArtifactPaths(
 			for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
 				const block = message.content[blockIndex];
 				if (block.type !== "toolCall") continue;
-				collectArgumentPaths(stripIntent(block.arguments), candidate =>
+				collectArgumentPaths(stripIntent(block.arguments, block.name, intentOwnedTools), candidate =>
 					add(candidate, "tool_argument", block.name),
 				);
 			}
@@ -2386,6 +2404,8 @@ export interface BuildEvidenceBundleInput {
 	userRequests: FreshAuditEvidenceBundle["userRequests"];
 	workspace?: FreshAuditWorkspaceState;
 	artifactPaths: FreshAuditArtifactPath[];
+	/** Tool names whose own schema declares `intent`, so their value is domain data. */
+	intentOwnedTools?: readonly string[];
 	userFocus?: string;
 }
 
@@ -2416,7 +2436,8 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	evidenceHash: string;
 } {
 	const userRequests = input.userRequests;
-	const trace = extractTrace(input.entries, input.originalEntries);
+	const intentOwnedTools = input.intentOwnedTools ? new Set(input.intentOwnedTools) : undefined;
+	const trace = extractTrace(input.entries, input.originalEntries, intentOwnedTools);
 	const workspace = input.workspace;
 	const sectionHashes: FreshAuditSectionHashes = {
 		userRequests: sha256Hex(sectionHashInput(userRequestsHashView(userRequests))),
@@ -2473,6 +2494,8 @@ export async function collectEvidenceBundle(options: {
 	knownImages?: readonly FreshAuditImageRef[];
 	/** Entry identities resolved from runtime provenance before masking. */
 	recordedSeeds?: ReadonlySet<string>;
+	/** Tool names whose own schema declares `intent`, so their value is domain data. */
+	intentOwnedTools?: readonly string[];
 	userFocus?: string;
 	/** Masks configured secrets in session text, the workspace state, and the focus before bounding. */
 	redact?: FreshAuditRedactor;
@@ -2499,11 +2522,12 @@ export async function collectEvidenceBundle(options: {
 	// Default obfuscation learns matches as literals. Resolve standalone
 	// path anchors before masking the prose that supplied those paths.
 	const originals = redact ? unmaskedArtifactPaths(options.entries, redact) : undefined;
-	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
+	const intentOwnedTools = options.intentOwnedTools ? new Set(options.intentOwnedTools) : undefined;
+	const entries = redact ? redactSessionEntries(options.entries, redact, intentOwnedTools) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
 		collectWorkspaceState(options.cwd, options.signal, gitRedactor),
 		// Paths are taken from the masked text; existence is checked on the paths they were masked from.
-		annotateArtifactPathExistence(extractArtifactPaths(entries, redact), options.cwd, originals),
+		annotateArtifactPathExistence(extractArtifactPaths(entries, redact, intentOwnedTools), options.cwd, originals),
 	]);
 	options.signal?.throwIfAborted();
 	const { userRequests, attachments } = await resolveUserRequestImages(
@@ -2531,6 +2555,7 @@ export async function collectEvidenceBundle(options: {
 			userRequests,
 			workspace,
 			artifactPaths,
+			intentOwnedTools: options.intentOwnedTools,
 			userFocus,
 		}),
 		attachments,

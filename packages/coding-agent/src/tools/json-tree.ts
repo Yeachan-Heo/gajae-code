@@ -1,7 +1,7 @@
 /**
  * JSON tree rendering utilities shared across tool renderers.
  */
-import { INTENT_FIELD } from "@gajae-code/agent-core";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
 import type { Theme } from "../modes/theme/theme";
 import { truncateToWidth } from "./render-utils";
@@ -14,7 +14,7 @@ export const JSON_TREE_MAX_LINES_EXPANDED = 200;
 export const JSON_TREE_SCALAR_LEN_COLLAPSED = 60;
 export const JSON_TREE_SCALAR_LEN_EXPANDED = 2000;
 
-const HIDDEN_ARG_KEYS = { [INTENT_FIELD]: 1, __partialJson: 1 };
+const HIDDEN_ARG_KEYS = { [INTENT_FIELD]: 1, [LEGACY_INTENT_FIELD]: 1, __partialJson: 1 };
 
 const ARGS_INLINE_PAIR_SEP = ", ";
 const ARGS_INLINE_PAIR_SEP_WIDTH = Bun.stringWidth(ARGS_INLINE_PAIR_SEP);
