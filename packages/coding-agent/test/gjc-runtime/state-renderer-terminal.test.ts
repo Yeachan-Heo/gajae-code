@@ -15,6 +15,7 @@ import {
 	renderUltragoalStatusMarkdown,
 } from "../../src/gjc-runtime/state-renderer";
 import { runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
+import { humanCancellationPath } from "../../src/gjc-runtime/ultragoal-cancellation";
 import { runNativeUltragoalCommand } from "../../src/gjc-runtime/ultragoal-runtime";
 import type { SkillManifest, WorkflowTransition } from "../../src/gjc-runtime/workflow-manifest";
 
@@ -340,6 +341,25 @@ describe("state terminal text", () => {
 			expect(status.stdout).toContain("- objective: Ship the status text");
 			expect(status.stdout).toContain("- current: G001 (pending)");
 			expect(status.stdout).toContain("goals.json");
+		});
+	});
+
+	it("ultragoal status reports held when no plan snapshot exists", async () => {
+		await withSession(async cwd => {
+			const missing = await runNativeUltragoalCommand(["status"], cwd);
+			expect(missing.status).toBe(0);
+			expect(missing.stdout).toContain("- status: missing");
+			expect(missing.stdout).toContain("create-goals");
+			const hold = humanCancellationPath(cwd, SESSION);
+			await fs.mkdir(path.dirname(hold), { recursive: true });
+			await fs.writeFile(hold, JSON.stringify({ held: true }));
+			const held = await runNativeUltragoalCommand(["status"], cwd);
+			expect(held.status).toBe(0);
+			expect(held.stdout).toContain("- status: held");
+			expect(held.stdout).not.toContain("- status: missing");
+			expect(held.stdout).not.toContain("create-goals");
+			const json = await runNativeUltragoalCommand(["status", "--json"], cwd);
+			expect(JSON.parse(json.stdout ?? "{}").status).toBe("held");
 		});
 	});
 

@@ -2827,6 +2827,7 @@ function sdkControlSurface(
 		lookupSteer?: KindAwareReconciliation["lookupSteer"];
 	},
 	terminalAbortSeams?: {
+		registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 		getTerminalTurnEpoch: () => number | undefined;
 		cancelPendingPreflightForTerminalAbort: () => void;
 		captureTerminalAbortSteeringSnapshot?: () => void;
@@ -4179,6 +4180,9 @@ function sdkControlSurface(
 		installedOperations: surfacePolicy.installedControls,
 		revisionProvider: resource => (resource === "config" ? String(configRevision.current) : undefined),
 	};
+	terminalAbortSeams?.registerHumanGoalStopAbort?.(async key =>
+		surface.abortTerminal!({ mode: "terminal", scope: "owned", operator: true }, key),
+	);
 	return surface;
 }
 
@@ -4679,6 +4683,7 @@ export function createNotificationsExtension(
 		 * preflight outside the durable admission path (review thread P2).
 		 */
 		terminalAbortSeams?: {
+			registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 			/** Factory-owned identity shared with direct SDK image admission, never client supplied. */
 			getImageAdmissionSession?: () => object;
 			/** Definitive event-driven observation; never mutates the owning run. */

@@ -1,0 +1,74 @@
+import * as crypto from "node:crypto";
+import * as fsSync from "node:fs";
+import * as path from "node:path";
+import { sessionUltragoalDir } from "./session-layout";
+
+export function humanCancellationPath(cwd: string, sessionId: string): string {
+	return path.join(sessionUltragoalDir(cwd, sessionId), "human-cancellation.json");
+}
+
+const INLINE_CANCELLATION_PREFIX = "inline-cancellation-";
+
+export function inlineGoalCancellationPath(cwd: string, sessionId: string, goalId: string): string {
+	const key = crypto.createHash("sha256").update(goalId).digest("hex");
+	return path.join(sessionUltragoalDir(cwd, sessionId), `${INLINE_CANCELLATION_PREFIX}${key}.json`);
+}
+
+export function inlineGoalCancellationMarker(publicationPending: boolean): { held: true; publicationPending?: true } {
+	return publicationPending ? { held: true, publicationPending: true } : { held: true };
+}
+
+/**
+ * A marker written before publication-generation replacement stays pending
+ * until that replacement commits. First-plan admission fails closed while any
+ * pending marker remains, so a failed generation write cannot let a stale
+ * creator publish past an interrupted stop.
+ */
+export function hasPendingInlineGoalCancellation(cwd: string, sessionId: string): boolean {
+	const dir = sessionUltragoalDir(cwd, sessionId);
+	let entries: fsSync.Dirent[];
+	try {
+		entries = fsSync.readdirSync(dir, { withFileTypes: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		// Unreadable state cannot establish that a partial stop is safe to admit.
+		return true;
+	}
+	for (const entry of entries) {
+		if (!entry.name.startsWith(INLINE_CANCELLATION_PREFIX) || !entry.name.endsWith(".json")) continue;
+		if (!entry.isFile()) return true;
+		try {
+			const parsed = JSON.parse(fsSync.readFileSync(path.join(dir, entry.name), "utf8")) as unknown;
+			if (
+				typeof parsed === "object" &&
+				parsed !== null &&
+				!Array.isArray(parsed) &&
+				(parsed as Record<string, unknown>).publicationPending === true
+			) {
+				return true;
+			}
+		} catch {
+			// A malformed marker cannot prove the stop publication committed.
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Project files can veto continuation but never authenticate an operator. Don't follow or parse them. */
+export function isUltragoalRunHeld(cwd: string, sessionId: string): boolean {
+	return cancellationEvidenceExists(humanCancellationPath(cwd, sessionId));
+}
+
+export function inlineGoalCancellationEvidenceExists(cwd: string, sessionId: string, goalId: string): boolean {
+	return cancellationEvidenceExists(inlineGoalCancellationPath(cwd, sessionId, goalId));
+}
+
+export function cancellationEvidenceExists(file: string): boolean {
+	try {
+		return fsSync.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+	} catch {
+		// An unreadable state directory cannot establish that it is safe to continue.
+		return true;
+	}
+}

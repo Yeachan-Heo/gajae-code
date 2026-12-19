@@ -4,6 +4,10 @@ export type GoalStatus = "active" | "paused" | "complete" | "dropped";
 
 export type GoalProvenance = { source: "ultragoal"; runId: string; goalId: string } | { source: "user" };
 
+export function isInheritedUltragoalGoal(goal: Goal | undefined, sessionId: string): boolean {
+	return goal?.provenance?.source === "ultragoal" && goal.provenance.runId !== sessionId;
+}
+
 export interface Goal {
 	id: string;
 	objective: string;

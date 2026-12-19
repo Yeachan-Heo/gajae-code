@@ -102,6 +102,30 @@ const BASH_IN_PLACE_MUTATION_COMMAND_RE = new RegExp(
 	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:sed|perl)\\b([^;&|()\\n]*)`,
 	"gi",
 );
+const BASH_FIND_COMMAND_RE = new RegExp(
+	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?find\\b([^;&|\\n]*)`,
+	"gi",
+);
+const BASH_FIND_MUTATING_EXECUTABLES = new Set([
+	"rm",
+	"rmdir",
+	"unlink",
+	"shred",
+	"mv",
+	"cp",
+	"install",
+	"truncate",
+	"chmod",
+	"chown",
+	"tee",
+	"touch",
+	"ln",
+]);
+/** A directory change retargets every later relative path in the same shell command. */
+const BASH_CWD_CHANGE_COMMAND_RE = new RegExp(
+	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:cd|pushd|popd)\\b`,
+	"i",
+);
 /**
  * Write APIs a planning one-liner cannot be allowed to call. The destination is
  * not a static path the temp allowlist can trust, so a match fails closed the
@@ -230,6 +254,23 @@ interface ExtractedTargets {
 	 * and inspection must not be blocked); only a recognized mutation blocks.
 	 */
 	explicitMutation?: boolean;
+	/**
+	 * Set when a recognized bash mutation targets a shell-expanded or otherwise
+	 * unresolved destination, so runtime-owned `.gjc/**` writes cannot be ruled out.
+	 */
+	unresolved?: boolean;
+	/**
+	 * Roots of recognized recursive deletions whose descendants may reach
+	 * runtime-owned `.gjc/**` state even when the root itself is outside `.gjc`.
+	 */
+	recursivePaths?: string[];
+	/**
+	 * Source operands of link-creating commands. They are not themselves mutated
+	 * by the command, but a later write through the created alias would reach them,
+	 * so they are checked against runtime-owned state without entering the
+	 * planning allowlist/neutral-temp target set.
+	 */
+	aliasSources?: string[];
 }
 
 export interface WorkflowMutationDecision {
@@ -633,6 +674,104 @@ function cleanShellWord(value: string): string {
 	return value.replace(/^['"]|['"]$/g, "");
 }
 
+function addRecursivePath(targets: ExtractedTargets, rawPath: string): void {
+	if (!targets.recursivePaths) targets.recursivePaths = [];
+	if (!targets.recursivePaths.includes(rawPath)) targets.recursivePaths.push(rawPath);
+}
+
+function addAliasSource(targets: ExtractedTargets, rawPath: string): void {
+	if (!targets.aliasSources) targets.aliasSources = [];
+	if (!targets.aliasSources.includes(rawPath)) targets.aliasSources.push(rawPath);
+}
+
+function findCommandIsMutating(parts: readonly string[]): boolean {
+	for (let index = 0; index < parts.length; index++) {
+		const token = cleanShellWord(parts[index] ?? "");
+		if (token === "-delete") return true;
+		if (token === "-exec" || token === "-execdir" || token === "-ok" || token === "-okdir") {
+			const executable = cleanShellWord(parts[index + 1] ?? "");
+			const basename = executable.split("/").pop()?.toLowerCase() ?? "";
+			if (BASH_FIND_MUTATING_EXECUTABLES.has(basename)) return true;
+		}
+	}
+	return false;
+}
+
+function extractFindMutationTargets(matchArgs: string, targets: ExtractedTargets): void {
+	const parts = shellWords(matchArgs);
+	if (!findCommandIsMutating(parts)) return;
+	targets.explicitMutation = true;
+	let index = 0;
+	while (index < parts.length) {
+		const option = cleanShellWord(parts[index] ?? "");
+		if (option === "-H" || option === "-L" || option === "-P" || /^-O\d*$/.test(option)) {
+			index++;
+			continue;
+		}
+		if (option === "-D") {
+			index += 2;
+			continue;
+		}
+		break;
+	}
+	const roots: string[] = [];
+	for (; index < parts.length; index++) {
+		const raw = parts[index] ?? "";
+		const cleaned = cleanShellWord(raw);
+		if (!cleaned) continue;
+		if (cleaned === "!" || cleaned === "(" || cleaned === ")" || cleaned === "," || cleaned.startsWith("-")) break;
+		if (hasUnresolvedShellExpansion(raw)) targets.unresolved = true;
+		roots.push(cleaned);
+	}
+	if (roots.length === 0) roots.push(".");
+	for (const root of roots) {
+		addPath(targets, root);
+		addRecursivePath(targets, root);
+	}
+}
+
+function isShellExpansionStart(value: string, index: number): boolean {
+	const next = value[index + 1];
+	if (next === undefined) return false;
+	return next === "(" || next === "{" || /[A-Za-z0-9_@*#?$!-]/.test(next);
+}
+
+/**
+ * True when a shell word contains a variable, parameter, command, or arithmetic
+ * expansion whose runtime destination cannot be resolved statically. Single-quoted
+ * and backslash-escaped dollars are literal data and do not count.
+ */
+function hasUnresolvedShellExpansion(value: string): boolean {
+	let quote: "'" | '"' | null = null;
+	for (let index = 0; index < value.length; index += 1) {
+		const character = value[index] as string;
+		if (quote === "'") {
+			if (character === "'") quote = null;
+			continue;
+		}
+		if (character === "\\") {
+			index += 1;
+			continue;
+		}
+		if (quote === '"') {
+			if (character === '"') quote = null;
+			else if (character === "`") return true;
+			else if (character === "$" && isShellExpansionStart(value, index)) return true;
+			continue;
+		}
+		if (character === "'") {
+			quote = "'";
+			continue;
+		}
+		if (character === '"') {
+			quote = '"';
+			continue;
+		}
+		if (character === "`" || (character === "$" && isShellExpansionStart(value, index))) return true;
+	}
+	return false;
+}
+
 /**
  * Blank out quoted spans so shell metacharacters inside a literal argument
  * value (e.g. `--evidence "p99 500ms -> 120ms"`) are not misread as
@@ -829,6 +968,13 @@ function maskQuotedSpans(command: string): MaskedQuotedSpans {
 					previous: "",
 					expectCommand: true,
 				});
+				continue;
+			}
+			if (character === "$" && isShellExpansionStart(command, index)) {
+				// Keep a live expansion marker in the dequoted view so destination
+				// extraction can reject unresolved shell-expanded write targets.
+				masked += frame.quotedOperand ? character : " ";
+				dequoted += character;
 				continue;
 			}
 			appendQuoted(character, frame.quotedOperand);
@@ -2059,6 +2205,8 @@ function collectPythonSystemWrites(
 			targets.unknown = true;
 		}
 		if (nested.explicitMutation) targets.explicitMutation = true;
+		if (nested.unresolved) targets.unresolved = true;
+		for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
 	}
 }
 
@@ -2271,6 +2419,8 @@ function collectInterpreterOneLinerWrites(
 				for (const nestedPath of nested.paths) addPath(targets, nestedPath);
 				if (nested.unknown) targets.unknown = true;
 				if (nested.explicitMutation) targets.explicitMutation = true;
+				if (nested.unresolved) targets.unresolved = true;
+				for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
 				continue;
 			}
 			const language = /^(?:python|pypy)/.test(binary)
@@ -2318,6 +2468,15 @@ function containsOpaqueInterpreterSource(source: string, binary: string): boolea
 		(/^php/.test(binary) && /\bassert\b/i.test(source)) ||
 		(/^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary) && SHELL_DOT_SOURCE_RE.test(source))
 	);
+}
+
+/**
+ * `<bridge>.eval(...)` is the eval kernel's nested-tool bridge, not JavaScript
+ * eval: the eval tool refuses recursive eval itself before dispatch. Treating
+ * it as dynamic execution blocks the whole outer cell outside a planning phase.
+ */
+function isEvalBridgeToolCall(script: string, index: number): boolean {
+	return /(?:^|[^\w$.])\(?\s*tool\s*\)?\s*\.\s*$/.test(script.slice(0, index));
 }
 
 function interpreterCodeContainsWriteApi(
@@ -2380,7 +2539,8 @@ function interpreterCodeContainsWriteApi(
 		if (
 			language === "js" &&
 			!/[\w$]/.test(script[index - 1] ?? "") &&
-			JAVASCRIPT_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(script.slice(index))
+			JAVASCRIPT_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(script.slice(index)) &&
+			!isEvalBridgeToolCall(script, index)
 		)
 			return true;
 		if (language === "js" && !/[\w$]/.test(script[index - 1] ?? "") && javaScriptLoadsOpaqueModule(script, index))
@@ -3385,6 +3545,8 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		for (const nestedPath of nested.paths) addPath(targets, nestedPath);
 		if (nested.unknown) targets.unknown = true;
 		if (nested.explicitMutation) targets.explicitMutation = true;
+		if (nested.unresolved) targets.unresolved = true;
+		for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
 	}
 	// `$(...)` / backticks are a nested command list, exactly like `sh -c`: the
 	// statement anchors below (`^`, `;`, `&`, `|`, newline) never see inside one,
@@ -3401,6 +3563,8 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		for (const nestedPath of nested.paths) addPath(targets, nestedPath);
 		if (nested.unknown) targets.unknown = true;
 		if (nested.explicitMutation) targets.explicitMutation = true;
+		if (nested.unresolved) targets.unresolved = true;
+		for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
 	}
 	// Heredoc bodies fed to data consumers are inert document payloads; mask them
 	// so spec/plan text cannot fake redirections. Script-consumer bodies survive
@@ -3429,9 +3593,12 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		targets.explicitMutation = true;
 		targets.unknown = true;
 	}
+	if (BASH_CWD_CHANGE_COMMAND_RE.test(scanned.masked)) targets.unresolved = true;
 	for (const match of scanned.masked.matchAll(BASH_EXTENDED_WRITE_RE)) {
 		targets.explicitMutation = true;
-		const cleaned = cleanShellWord(match[1] ?? "");
+		const rawTarget = match[1] ?? "";
+		if (hasUnresolvedShellExpansion(rawTarget)) targets.unresolved = true;
+		const cleaned = cleanShellWord(rawTarget);
 		if (!cleaned) targets.unknown = true;
 		else if (!isDeviceSinkPath(cleaned)) addPath(targets, cleaned);
 	}
@@ -3442,7 +3609,9 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		const outputs = parts.filter(part => part.startsWith("of="));
 		if (outputs.length === 0) targets.unknown = true;
 		for (const output of outputs) {
-			const outputPath = cleanShellWord(output.slice(3));
+			const rawOutput = output.slice(3);
+			if (hasUnresolvedShellExpansion(rawOutput)) targets.unresolved = true;
+			const outputPath = cleanShellWord(rawOutput);
 			if (!outputPath) targets.unknown = true;
 			else if (!isDeviceSinkPath(outputPath)) addPath(targets, outputPath);
 		}
@@ -3453,13 +3622,16 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		if (!hasInPlaceFlag) continue;
 		targets.explicitMutation = true;
 		const target = [...parts].reverse().find(part => part && !part.startsWith("-"));
-		if (target) addPath(targets, target);
-		else targets.unknown = true;
+		if (target) {
+			if (hasUnresolvedShellExpansion(target)) targets.unresolved = true;
+			addPath(targets, target);
+		} else targets.unknown = true;
 	}
 	for (const match of scanned.masked.matchAll(BASH_MUTATION_COMMAND_RE)) {
 		const redirected = match[2]?.trim();
 		if (!redirected) continue;
 		targets.explicitMutation = true;
+		if (hasUnresolvedShellExpansion(redirected)) targets.unresolved = true;
 		const cleaned = cleanShellWord(redirected);
 		// A capture that dequotes to nothing (e.g. `>" src.ts"`) is a truncated parse, not a safe no-op.
 		if (!cleaned) targets.unknown = true;
@@ -3476,17 +3648,35 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		const chmodModeIndex =
 			commandName === "chmod" ? parts.findIndex(part => BASH_CHMOD_MODE_RE.test(cleanShellWord(part))) : -1;
 		let targetParts = parts;
-		if (
+		const createsLink =
+			commandName === "cp" &&
+			parts.some(part => /^(?:-[^-]*[ls]|--(?:symbolic-link|link)(?:=|$))/.test(cleanShellWord(part)));
+		const sourceParts = commandName === "ln" || createsLink ? parts.slice(0, -1) : commandName === "mv" ? parts : [];
+		if (commandName === "mv") {
+			// mv removes its source operands as well as writing the destination.
+			targetParts = parts;
+		} else if (
 			commandName === "cp" ||
-			commandName === "mv" ||
+			commandName === "ln" ||
 			commandName === "install" ||
-			commandName === "truncate" ||
-			commandName === "ln"
+			commandName === "truncate"
 		) {
 			targetParts = parts.slice(-1);
 		} else if (commandName === "chmod" && chmodModeIndex >= 0) {
 			targetParts = parts.filter((_part, index) => index !== chmodModeIndex);
 		}
+		for (const part of sourceParts) {
+			const cleaned = cleanShellWord(part);
+			if (!cleaned || cleaned.startsWith("-") || /^\d*[<>]/.test(cleaned)) continue;
+			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
+			addAliasSource(targets, cleaned);
+		}
+		const recursiveRemoval =
+			commandName === "rm" &&
+			parts.some(part => {
+				const cleaned = cleanShellWord(part);
+				return cleaned === "--recursive" || /^-[^-]*[rR]/.test(cleaned);
+			});
 		let extractedTarget = false;
 		for (const part of targetParts) {
 			const cleaned = cleanShellWord(part);
@@ -3494,13 +3684,18 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			// Redirection/heredoc operator words (`>/dev/null`, `<<'DOC'`, `2>&1`) are
 			// not argument paths; their targets are captured by the redirect scanners.
 			if (/^\d*[<>]/.test(cleaned)) continue;
+			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
 			addPath(targets, cleaned);
+			if (recursiveRemoval) addRecursivePath(targets, cleaned);
 			extractedTarget = true;
 		}
 		// A recognized mutator with no attributable operand is not a safe no-op:
 		// quote masking, unsupported expansions, and option-only invocations all
 		// fail closed rather than allowing a targetless mutation through planning.
 		if (!extractedTarget) targets.unknown = true;
+	}
+	for (const match of scanned.dequoted.matchAll(BASH_FIND_COMMAND_RE)) {
+		extractFindMutationTargets(match[1] ?? "", targets);
 	}
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
@@ -3602,6 +3797,10 @@ const JS_FS_MUTATORS = new Set(
 	"writeFileSync writeFile appendFileSync appendFile rmSync unlinkSync renameSync copyFileSync mkdirSync openSync".split(
 		" ",
 	),
+);
+/** pathlib methods that mutate the receiver path or its parent entry. */
+const PYTHON_PATH_MUTATING_METHODS = new Set(
+	"unlink rmdir mkdir chmod lchmod rename symlink_to hardlink_to".split(" "),
 );
 
 function nextCallArg(code: string, end: number): { raw: string; end: number } | null {
@@ -3795,7 +3994,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		const unresolvedPathMethod =
 			language === "py" &&
 			code[receiverDot] === "." &&
-			(/^write_\w+$/.test(name) || name === "touch" || name === "open");
+			(/^write_\w+$/.test(name) || PYTHON_PATH_MUTATING_METHODS.has(name) || name === "touch" || name === "open");
 		if (unresolvedPathMethod && !recognizedPathMethodIndexes.has(index)) {
 			const callAt = skipCallGap(code, index + name.length);
 			if (code[callAt] === "(") {
@@ -3842,7 +4041,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				index += 1;
 				continue;
 			}
-			const method = /^\s*\.\s*(write_\w+|open|touch)\s*\(/.exec(code.slice(ctor.after));
+			const method =
+				/^\s*\.\s*(write_\w+|open|touch|unlink|rmdir|mkdir|chmod|lchmod|rename|replace|symlink_to|hardlink_to)\s*\(/.exec(
+					code.slice(ctor.after),
+				);
 			if (method) {
 				if (ctor.parts.length > 1) {
 					recognizedPathMethodIndexes.add(ctor.after + method[0].indexOf(method[1]));
@@ -3853,6 +4055,12 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 					const receiver = literalPathReceiver(ctor.parts);
 					if (writes === null || receiver === null || receiver.length === 0) targets.unknown = true;
 					else addPath(targets, receiver);
+					if (method[1] === "rename" || method[1] === "replace") {
+						const callAt = ctor.after + method[0].indexOf("(");
+						const destination = readArg(code, callAt + 1);
+						if (!destination) targets.unknown = true;
+						else literalWrite(targets, destination.raw, true);
+					}
 				}
 			}
 			// Extra segments stay in the argument walk so a nested mutator is still recorded.
@@ -3896,6 +4104,7 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 		if ((safeString(record.action) || "execute") === "clear") return targets;
 		if (typeof record.code !== "string" || record.code.trim() === "") return targets;
 		scanInterpreterWrites(record.code, "py", targets);
+		collectPythonSystemWrites(record.code, targets, 0, false);
 		return targets;
 	}
 	if (!Array.isArray(record.cells)) {
@@ -3910,8 +4119,10 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 			targets.explicitMutation = true;
 			continue;
 		}
-		if (cellRecord.language === "py") scanInterpreterWrites(cellRecord.code, "py", targets);
-		else if (cellRecord.language === "js") {
+		if (cellRecord.language === "py") {
+			scanInterpreterWrites(cellRecord.code, "py", targets);
+			collectPythonSystemWrites(cellRecord.code, targets, 0, false);
+		} else if (cellRecord.language === "js") {
 			scanInterpreterWrites(cellRecord.code, "js", targets);
 			if (interpreterCodeContainsWriteApi(cellRecord.code, "js")) {
 				targets.unknown = true;
@@ -4064,11 +4275,33 @@ async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> 
 	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
 }
 
+async function recursivePathCanReachBlockedGjc(cwd: string, rawPath: string): Promise<boolean> {
+	const { absolutePath, unknown } = resolveRawPath(cwd, rawPath);
+	if (unknown || !absolutePath) return true;
+	const gjcRoot = path.join(path.resolve(cwd), ".gjc");
+	const [realRoot, realGjcRoot] = await Promise.all([
+		canonicalizeForContainment(absolutePath),
+		canonicalizeForContainment(gjcRoot),
+	]);
+	if (isPathWithin(realGjcRoot, realRoot)) return isBlockedGjcPath(cwd, rawPath);
+	return isPathWithin(realRoot, realGjcRoot);
+}
+
+async function hasBlockedGjcAliasSource(cwd: string, targets: ExtractedTargets): Promise<boolean> {
+	for (const rawPath of targets.aliasSources ?? []) {
+		if (await isBlockedGjcPath(cwd, rawPath)) return true;
+	}
+	return false;
+}
+
 async function hasBlockedGjcTarget(cwd: string, targets: ExtractedTargets): Promise<boolean> {
 	for (const rawPath of targets.paths) {
 		if (await isBlockedGjcPath(cwd, rawPath)) return true;
 	}
-	return false;
+	for (const rawPath of targets.recursivePaths ?? []) {
+		if (await recursivePathCanReachBlockedGjc(cwd, rawPath)) return true;
+	}
+	return hasBlockedGjcAliasSource(cwd, targets);
 }
 
 function allTargetsAllowlisted(cwd: string, targets: ExtractedTargets, sessionId?: string | null): boolean {
@@ -4333,6 +4566,39 @@ export async function getWorkflowMutationDecision(
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const planning = await getActivePlanningSkill(input.cwd, input.sessionId, input.threadId, guardContext);
 	if (!planning) {
+		// Bash is a compound command list and python/eval run arbitrary code, but their
+		// recognized writes to runtime-owned `.gjc/**` paths still bypass the planning
+		// phase guard outside a planning posture (notably during Ultragoal execution),
+		// where they could forge state such as the persistent Ultragoal cancellation
+		// marker. Unresolved, variable-expanded, or dynamically computed destinations
+		// fail closed because their runtime path cannot be verified outside runtime-owned
+		// state. `github` is not a filesystem path mutation, so its non-path
+		// `explicitMutation` marker is excluded.
+		if (input.tool.name !== "github" && input.enforceWorkflowState !== false) {
+			const blockedGjcTarget = input.tool.name === "bash" ? await hasBlockedGjcTarget(input.cwd, targets) : false;
+			const unresolvedMutation = targets.explicitMutation && (targets.unresolved || targets.unknown);
+			if (blockedGjcTarget || unresolvedMutation) {
+				const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
+				const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
+				const message =
+					unresolvedMutation && !blockedGjcTarget
+						? `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nMutation destinations with unresolved, variable-expanded, or dynamically computed paths are blocked because they cannot be verified outside runtime-owned \`.gjc/**\` state. Use a literal path or the sanctioned \`gjc\` CLI.`
+						: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`;
+				return {
+					blocked: true,
+					message,
+					targets: targets.paths,
+					reason: stateSkill
+						? "workflow-state-target"
+						: targets.unresolved && !blockedGjcTarget
+							? "unresolved-target"
+							: unresolvedMutation && !blockedGjcTarget
+								? "unknown-target"
+								: "gjc-target",
+					command,
+				};
+			}
+		}
 		return { blocked: false, targets: [] };
 	}
 	if (input.forceOverride) return { blocked: false, targets: [] };
@@ -4363,6 +4629,17 @@ export async function getWorkflowMutationDecision(
 		(await Promise.all(targets.paths.map(p => hasUnsharedFileTarget(input.cwd, p)))).every(Boolean)
 	) {
 		return { blocked: false, targets: targets.paths };
+	}
+	if (input.tool.name === "bash" && (await hasBlockedGjcAliasSource(input.cwd, targets))) {
+		const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
+		const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
+		return {
+			blocked: true,
+			message: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`,
+			targets: targets.aliasSources ?? targets.paths,
+			reason: stateSkill ? "workflow-state-target" : "gjc-target",
+			command,
+		};
 	}
 	const message = planningPhaseBlockMessage(planning.skill);
 	// Bash during a planning phase blocks only when a filesystem mutation was

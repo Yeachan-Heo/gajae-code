@@ -45,6 +45,7 @@ export default class Ultragoal extends Command {
 		const { objective, goalsPath, provenance } = await readUltragoalGjcObjective(cwd);
 
 		await writeCurrentSessionGoalModeState({
+			cwd,
 			// Bun has already copied the project dotenv into the environment. A
 			// value that matches that snapshot must not select the transcript.
 			sessionFile: trustedCoordinatorEnv(GJC_SESSION_FILE_ENV),

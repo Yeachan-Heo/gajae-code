@@ -475,7 +475,7 @@ export async function projectUltragoalRun(input: {
 	sessionId: string;
 }): Promise<WorkflowRecoveryProjection | undefined> {
 	const plan = await readProjectedUltragoalPlan(input.cwd, input.sessionId).catch(() => null);
-	if (!plan?.goals.length || plan.supersededPlanSha256) return undefined;
+	if (!plan?.goals.length || plan.stopHeld || plan.supersededPlanSha256) return undefined;
 	const ledger = await readUltragoalLedger(input.cwd, input.sessionId).catch(() => null);
 	if (!ledger) return undefined;
 	const paths = getUltragoalPaths(input.cwd, input.sessionId);

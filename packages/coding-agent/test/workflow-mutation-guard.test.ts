@@ -1179,6 +1179,176 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("blocks bash writes to runtime-owned .gjc state during ultragoal execution", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+
+		const marker = ".gjc/_session-session-a/ultragoal/human-cancellation.json";
+		for (const command of [
+			`echo '{}' > ${marker}`,
+			"mkdir -p .gjc/_session-session-a/ultragoal && touch .gjc/_session-session-a/ultragoal/inline-cancellation-abc.json",
+			`python3 -c "open('${marker}', 'w').write('{}')"`,
+			`python3 -c "p='${marker}'; open(p, 'w').write('{}')"`,
+			`python3 -c "import os; os.system('touch ${marker}')"`,
+			`tee ${marker} < /dev/null`,
+			`marker=".gjc/_session-$GJC_SESSION_ID/ultragoal/human-cancellation.json"; touch "$marker"`,
+			`marker='.gjc/_session-session-a/ultragoal/human-cancellation.json'; echo '{}' > "$marker"`,
+			`dir=.gjc/_session-$GJC_SESSION_ID/ultragoal; mkdir -p "$dir"; tee "$dir/human-cancellation.json" < /dev/null`,
+			`ln -s ${marker} /tmp/gjc-marker-alias && printf '{}' > /tmp/gjc-marker-alias`,
+			`ln ${marker} /tmp/gjc-marker-hardlink && printf '{}' > /tmp/gjc-marker-hardlink`,
+			`ln -s ${marker} /tmp/gjc-marker-alias; echo '{}' >> /tmp/gjc-marker-alias`,
+			`cp -s ${marker} /tmp/gjc-marker-copy-link && printf '{}' > /tmp/gjc-marker-copy-link`,
+			`cp -l ${marker} /tmp/gjc-marker-copy-hardlink && printf '{}' > /tmp/gjc-marker-copy-hardlink`,
+			`mv ${marker} /tmp/gjc-marker-moved`,
+			`cd .gjc/_session-session-a/ultragoal && printf '{}' > human-cancellation.json`,
+			`pushd .gjc/_session-session-a/ultragoal && touch human-cancellation.json`,
+			"find .gjc -name human-cancellation.json -delete",
+			"find .gjc -name human-cancellation.json -exec rm {} +",
+			"find . -name human-cancellation.json -delete",
+			"find .. -name human-cancellation.json -delete",
+			'find "$GJC_ROOT" -name human-cancellation.json -delete',
+			"rm -rf .",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect(decision.blocked, command).toBe(true);
+			expect(decision.message).toContain("runtime-owned");
+		}
+
+		for (const command of [
+			`cat ${marker}`,
+			`marker="${marker}"; cat "$marker"`,
+			"echo x > src/product.ts",
+			"gjc ultragoal status --json",
+			"find . -name '*.md'",
+			"find src -name '*.ts' -delete",
+			"ln -sf stage/pwn.txt src/product.ts",
+			"cd .gjc/_session-session-a/ultragoal && cat human-cancellation.json",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect(decision.blocked, command).toBe(false);
+		}
+	});
+
+	it("blocks dynamically constructed python and eval writes outside planning", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		const cases: Array<[string, unknown]> = [
+			[
+				"python",
+				{
+					code: 'marker = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\nopen(marker, "w").write("{}")\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nmarker = Path(".gjc") / "_session-session-a" / "ultragoal" / "human-cancellation.json"\nmarker.write_text("{}")\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nmarker = Path(".gjc/_session-session-a/ultragoal/human-cancellation.json")\nmarker.unlink()\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nfor p in Path(".gjc/_session-session-a/ultragoal").glob("inline-cancellation-*.json"):\n    p.unlink()\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\n[next(Path(".gjc/_session-session-a/ultragoal").glob("inline-cancellation-*.json")).unlink()]\n',
+				},
+			],
+			[
+				"eval",
+				{
+					cells: [
+						{
+							language: "py",
+							code: 'from pathlib import Path\nPath(".gjc/_session-session-a/ultragoal").glob("inline-cancellation-*.json").__next__().unlink()\n',
+						},
+					],
+				},
+			],
+			["python", { code: "import os\nos.system(command)\n" }],
+			[
+				"eval",
+				{
+					cells: [
+						{
+							language: "js",
+							code: 'const p = ".gjc/_session-session-a/ultragoal/human-cancellation.json"; await write(p, "{}")',
+						},
+					],
+				},
+			],
+			[
+				"eval",
+				{
+					cells: [
+						{
+							language: "py",
+							code: 'p = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\nopen(p, "w").write("{}")\n',
+						},
+					],
+				},
+			],
+		];
+		for (const [name, args] of cases) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool(name),
+				args,
+			});
+			expect(decision.blocked, `${name} ${JSON.stringify(args)}`).toBe(true);
+			expect(decision.reason, `${name} ${JSON.stringify(args)}`).toBe("unknown-target");
+		}
+		const direct = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: {
+				code: 'from pathlib import Path\nPath(".gjc/_session-session-a/ultragoal/human-cancellation.json").unlink()\n',
+			},
+		});
+		expect(direct.blocked).toBe(true);
+		expect(direct.reason).toBe("gjc-target");
+
+		for (const [name, args] of [
+			["python", { code: 'p = "src/product.ts"\nopen(p, "r").read()\n' }],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path\nfor p in Path("src").glob("*.ts"):\n    print(p.read_text())\n',
+				},
+			],
+			["eval", { cells: [{ language: "js", code: 'console.log("ok")' }] }],
+		] as const) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool(name),
+				args,
+			});
+			expect(decision.blocked, `${name} ${JSON.stringify(args)}`).toBe(false);
+		}
+	});
+
 	it("selects the most-recently-updated workflow skill when several are momentarily active", async () => {
 		const cwd = await makeTempRoot();
 		const sessionId = "session-a";
@@ -2078,6 +2248,7 @@ describe("bash scanner quoting model", () => {
 			["python", { code: 'write("src/product.ts", "x")\n' }],
 			["python", { code: 'open("src/product.ts", "w").write("x")\n' }],
 			["python", { code: 'from pathlib import Path\nPath("src/product.ts").write_text("x")\n' }],
+			["python", { code: 'from pathlib import Path\nPath("src/product.ts").unlink()\n' }],
 			["python", { code: 'os.remove("src/product.ts")\n' }],
 			["python", { code: 'shutil.copy("/tmp/ralplan-scratch.md", "src/product.ts")\n' }],
 			["python", { code: 'os.rename("/tmp/ralplan-scratch.md", "src/product.ts")\n' }],

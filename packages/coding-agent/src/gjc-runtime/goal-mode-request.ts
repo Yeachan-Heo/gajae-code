@@ -12,6 +12,7 @@ import {
 import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
 import { resolveGjcSessionForRead, resolveGjcSessionForWrite, writeSessionActivityMarker } from "./session-resolution";
 import { removeFileAudited, writeJsonAtomic } from "./state-writer";
+import { cancellationEvidenceExists, isUltragoalRunHeld } from "./ultragoal-cancellation";
 
 export const GJC_SESSION_FILE_ENV = "GJC_SESSION_FILE";
 export const GJC_SESSION_ID_ENV = "GJC_SESSION_ID";
@@ -58,8 +59,21 @@ function requestPath(cwd: string, sessionId: string): string {
 	return path.join(sessionStateDir(cwd, sessionId), "goal-mode-request.json");
 }
 
+export function pendingGoalModeRequestExists(cwd: string, sessionId: string): boolean {
+	return cancellationEvidenceExists(requestPath(cwd, sessionId));
+}
+
 function ultragoalGoalsPath(cwd: string, sessionId: string): string {
 	return path.join(sessionUltragoalDir(cwd, sessionId), "goals.json");
+}
+
+export async function clearPendingGoalModeRequest(cwd: string, sessionId: string): Promise<void> {
+	await removeFileAudited(requestPath(cwd, sessionId), {
+		cwd,
+		audit: { category: "prune", verb: "remove", owner: "gjc-runtime", sessionId },
+	}).catch(error => {
+		if (!isEnoent(error)) throw error;
+	});
 }
 
 function isCreateGoalsArg(value: string): boolean {
@@ -114,6 +128,7 @@ export async function writePendingGoalModeRequest(input: {
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const sessionId = resolvedSessionId;
+	if (isUltragoalRunHeld(input.cwd, sessionId)) throw new Error("Ultragoal is on hold; refusing goal activation.");
 	const request: PendingGoalModeRequest = {
 		version: REQUEST_VERSION,
 		kind: "goal_mode_request",
@@ -186,6 +201,7 @@ function nextSessionEntryId(entries: readonly SessionEntry[]): string {
 }
 
 export async function writeCurrentSessionGoalModeState(input: {
+	cwd?: string;
 	sessionFile?: string | null;
 	objective: string;
 	provenance?: Goal["provenance"];
@@ -201,6 +217,13 @@ export async function writeCurrentSessionGoalModeState(input: {
 	if (fileEntries.length === 0) return { status: "unavailable", reason: "empty_session_file" };
 
 	const requestedProvenance = input.provenance;
+	if (
+		input.cwd &&
+		requestedProvenance?.source === "ultragoal" &&
+		isUltragoalRunHeld(input.cwd, requestedProvenance.runId)
+	) {
+		throw new Error("Ultragoal is on hold; refusing goal activation.");
+	}
 	const context = buildSessionContext(entries);
 	const existingGoal = goalFromModeData(context.modeData);
 	if ((context.mode === "goal" || context.mode === "goal_paused") && isNonTerminalGoal(existingGoal)) {
@@ -237,7 +260,27 @@ export async function consumePendingGoalModeRequest(
 	const session = currentSessionId?.trim()
 		? { gjcSessionId: currentSessionId.trim() }
 		: await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID });
-	const filePath = requestPath(cwd, session.gjcSessionId);
+	const request = await peekPendingGoalModeRequest(cwd, session.gjcSessionId);
+	if (request) await clearPendingGoalModeRequest(cwd, session.gjcSessionId);
+	return request;
+}
+
+/** Cleanup runs after the hold, so inspect the file without admitting it for execution. */
+export async function clearCancelledGoalModeRequest(cwd: string, sessionId: string): Promise<void> {
+	const filePath = requestPath(cwd, sessionId);
+	if (!pendingGoalModeRequestExists(cwd, sessionId)) return;
+	if (
+		!(await fs.lstat(filePath)).isFile() ||
+		!parsePendingGoalModeRequest(await Bun.file(filePath).json(), sessionId)
+	) {
+		throw new Error("Cannot safely remove invalid or foreign pending goal request.");
+	}
+	await clearPendingGoalModeRequest(cwd, sessionId);
+}
+
+async function peekPendingGoalModeRequest(cwd: string, sessionId: string): Promise<PendingGoalModeRequest | null> {
+	const filePath = requestPath(cwd, sessionId);
+	if (isUltragoalRunHeld(cwd, sessionId)) return null;
 	let raw: unknown;
 	try {
 		raw = await Bun.file(filePath).json();
@@ -245,8 +288,14 @@ export async function consumePendingGoalModeRequest(
 		if (isEnoent(error)) return null;
 		throw error;
 	}
+	return parsePendingGoalModeRequest(raw, sessionId);
+}
+
+function parsePendingGoalModeRequest(raw: unknown, sessionId: string): PendingGoalModeRequest | null {
+	if (!raw || typeof raw !== "object") return null;
 	const candidate = raw as Partial<PendingGoalModeRequest>;
 	if (
+		(candidate.sessionId !== undefined && typeof candidate.sessionId !== "string") ||
 		candidate.version !== REQUEST_VERSION ||
 		candidate.kind !== "goal_mode_request" ||
 		candidate.source !== "ultragoal" ||
@@ -260,15 +309,9 @@ export async function consumePendingGoalModeRequest(
 	// (do not delete it) so its rightful owner can still pick it up. Legacy/unscoped
 	// requests (no sessionId) remain consumable by any session in this cwd.
 	const ownerSessionId = typeof candidate.sessionId === "string" ? candidate.sessionId.trim() : "";
-	if (ownerSessionId && ownerSessionId !== session.gjcSessionId) {
+	if (ownerSessionId && ownerSessionId !== sessionId) {
 		return null;
 	}
-	await removeFileAudited(filePath, {
-		cwd,
-		audit: { category: "prune", verb: "remove", owner: "gjc-runtime", sessionId: session.gjcSessionId },
-	}).catch(error => {
-		if (!isEnoent(error)) throw error;
-	});
 	return { ...candidate, objective: candidate.objective.trim() } as PendingGoalModeRequest;
 }
 

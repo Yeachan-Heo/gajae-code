@@ -7,7 +7,8 @@ import {
 	toResultText,
 	turnTimeoutFingerprint,
 } from "../../goals/continuation-timeout-guard";
-import { type Goal, type GoalModeState, normalizeGoal } from "../../goals/state";
+import { confirmInteractiveGoalStop } from "../../goals/interactive-stop";
+import { type Goal, type GoalModeState, isInheritedUltragoalGoal, normalizeGoal } from "../../goals/state";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import type { SessionContext, SessionManager } from "../../session/session-manager";
 import { formatDuration } from "../../slash-commands/helpers/format";
@@ -76,6 +77,7 @@ export class GoalModeController {
 	#turnHadToolCalls = false;
 	#continuationTurnInFlight = false;
 	#suppressNextContinuation = false;
+	#goalStopConfirmationPending = false;
 	#goalTurnToolStarts = new Map<string, { toolName: string; argsKey: string }>();
 	#goalTurnOutcomes: TimeoutToolOutcome[] = [];
 	#goalTurnUnpaired = false;
@@ -146,6 +148,7 @@ export class GoalModeController {
 
 	scheduleContinuation(): void {
 		this.cancelContinuation();
+		if (this.#goalStopConfirmationPending) return;
 		if (this.ctx.session.isAwaitingJobs) {
 			this.#continuationTurnInFlight = false;
 			return;
@@ -160,6 +163,7 @@ export class GoalModeController {
 		if (!prompt) return;
 		this.#continuationTimer = setTimeout(() => {
 			this.#continuationTimer = undefined;
+			if (this.#goalStopConfirmationPending) return;
 			if (this.ctx.session.isAwaitingJobs) return;
 			if (!this.ctx.inputCallback || !this.#enabled || this.#paused) return;
 			if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
@@ -169,6 +173,7 @@ export class GoalModeController {
 			}
 			const latestState = this.ctx.session.getGoalModeState();
 			if (!latestState?.enabled || latestState.goal.status !== "active") return;
+			if (!this.ctx.session.goalRuntime.buildContinuationPrompt()) return;
 			this.#continuationTurnInFlight = true;
 			this.ctx.inputCallback(
 				this.ctx.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
@@ -312,6 +317,23 @@ export class GoalModeController {
 		options?: { recoveryHydration?: boolean },
 	): Promise<boolean> {
 		const recoveryHydration = options?.recoveryHydration === true;
+		const savedGoal = normalizeGoal(sessionContext.modeData?.goal) ?? undefined;
+		if (await this.ctx.session.isGoalRunCancelled({ goal: savedGoal })) {
+			this.cancelContinuation();
+			if (sessionContext.mode !== "goal" && sessionContext.mode !== "goal_paused") return false;
+			this.#enabled = false;
+			this.#paused = false;
+			if (!(await this.ctx.session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal }))) {
+				const goal = savedGoal;
+				if (goal && (goal.status === "active" || goal.status === "paused")) {
+					this.ctx.session.setGoalModeState({ enabled: false, mode: "active", goal });
+				}
+				this.ctx.showWarning(
+					"Automatic continuation held. Confirm /goal drop --force interactively to abandon the goal.",
+				);
+			}
+			return true;
+		}
 		const goalEnabled = this.ctx.session.settings.get("goal.enabled");
 		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {
 			if (recoveryHydration) return false;
@@ -325,10 +347,11 @@ export class GoalModeController {
 				this.ctx.session.appendModeChangeInBackground("none");
 				return true;
 			}
+			const inherited = isInheritedUltragoalGoal(goal, this.ctx.sessionManager.getSessionId());
 			this.ctx.session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
 			if (recoveryHydration) {
-				this.#enabled = sessionContext.mode === "goal";
-				this.#paused = sessionContext.mode === "goal_paused";
+				this.#enabled = sessionContext.mode === "goal" && !inherited;
+				this.#paused = sessionContext.mode === "goal_paused" || inherited;
 				if (this.#enabled || this.#paused) this.ctx.modeGate.enter("goal");
 				this.#updateStatus();
 				return true;
@@ -356,7 +379,7 @@ export class GoalModeController {
 		const pendingGoal = goalEnabled
 			? await consumePendingGoalModeRequest(this.ctx.sessionManager.getCwd(), this.ctx.sessionManager.getSessionId())
 			: null;
-		if (!pendingGoal) return false;
+		if (!pendingGoal || (await this.ctx.session.isGoalRunCancelled())) return false;
 		await this.enter({ objective: pendingGoal.objective, provenance: pendingGoal.provenance, silent: true });
 		this.scheduleContinuation();
 		return true;
@@ -364,6 +387,7 @@ export class GoalModeController {
 
 	async handleCommand(rest?: string, inputRewritten?: true): Promise<void> {
 		try {
+			if (rest?.trim() === "drop --force") return await this.#drop(true);
 			if (this.ctx.planModeActive) return this.ctx.showWarning("Exit plan mode first.");
 			if (!this.ctx.session.settings.get("goal.enabled"))
 				return this.ctx.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
@@ -555,7 +579,8 @@ export class GoalModeController {
 			case "resume":
 				return await this.#resume();
 			case "drop":
-				return await this.#drop();
+				if (rest && rest !== "--force") return this.ctx.showWarning("Usage: /goal drop [--force]");
+				return await this.#drop(rest === "--force");
 		}
 	}
 
@@ -601,12 +626,66 @@ export class GoalModeController {
 		this.scheduleContinuation();
 	}
 
-	async #drop(): Promise<void> {
+	async #drop(force = false): Promise<void> {
+		if (force) {
+			const session = this.ctx.session;
+			const sessionId = session.sessionManager.getSessionId();
+			const cwd = session.sessionManager.getCwd();
+			const goal = session.getGoalModeState()?.goal;
+			const goalId = goal?.id;
+			const source = goal?.provenance?.source;
+			const runId = goal?.provenance?.source === "ultragoal" ? goal.provenance.runId : undefined;
+			this.cancelContinuation();
+			this.#goalStopConfirmationPending = true;
+			let result: { execution?: { turn?: string; ownedWork?: string } } | undefined;
+			try {
+				result = (await confirmInteractiveGoalStop(
+					() => this.ctx.session,
+					() =>
+						this.ctx.showHookConfirm(
+							"Stop and drop this goal?",
+							"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
+						),
+					() => this.cancelContinuation(),
+				)) as { execution?: { turn?: string; ownedWork?: string } } | undefined;
+			} finally {
+				this.#goalStopConfirmationPending = false;
+			}
+			if (!result) {
+				if (
+					this.ctx.session === session &&
+					session.sessionManager.getSessionId() === sessionId &&
+					session.sessionManager.getCwd() === cwd
+				)
+					this.scheduleContinuation();
+				return;
+			}
+			if (this.ctx.session !== session) return;
+			// Cleanup can outlive a switch on the same AgentSession. A successful drop clears the goal.
+			if (session.sessionManager.getSessionId() !== sessionId || session.sessionManager.getCwd() !== cwd) return;
+			const current = session.getGoalModeState()?.goal;
+			if (
+				current &&
+				(current.id !== goalId ||
+					current.provenance?.source !== source ||
+					(current.provenance?.source === "ultragoal" && current.provenance.runId !== runId))
+			)
+				return;
+			await this.exit({ reason: "dropped", silent: true });
+			if (result.execution?.turn === "stopped" && result.execution?.ownedWork === "stopped") {
+				this.ctx.showStatus("Goal dropped. Execution and its exact owned work stopped.");
+			} else {
+				this.ctx.showWarning(
+					"Goal dropped and automatic continuation disabled. Execution termination is uncertain; do not assume the turn or its owned work stopped.",
+				);
+			}
+			return;
+		}
 		if (!this.#enabled && !this.#getPausedState()) return this.ctx.showWarning("No goal to drop.");
 		if (
 			!(await this.ctx.showHookConfirm(
 				"Drop goal?",
-				"This removes the goal record. Accumulated usage stays in the session log.",
+				"Remove the inline goal? This does not interrupt the running turn or cancel the durable Ultragoal plan. Accumulated usage stays in the session log.",
 			))
 		)
 			return;
