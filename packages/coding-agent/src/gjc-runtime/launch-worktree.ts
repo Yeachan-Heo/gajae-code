@@ -1179,26 +1179,36 @@ function ensureLaunchWorktreeSync(
 	const expectedBranchRef = plan.branchName ? `refs/heads/${plan.branchName}` : null;
 
 	if (existingAtPath) {
-		let dirty = isWorktreeDirty(plan.worktreePath);
-		if (plan.detached) {
-			if (!existingAtPath.detached) {
-				throw new Error(formatWorktreeTargetMismatch(plan, existingAtPath));
+		ensureBucketDirUsable(path.dirname(plan.worktreePath));
+		const releaseExistingLock = acquireTargetLock(plan.worktreePath);
+		try {
+			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
+			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+			if (!lockedListed || !lockedExisting)
+				throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
+			let dirty = isWorktreeDirty(plan.worktreePath);
+			if (plan.detached) {
+				if (!lockedExisting.detached) {
+					throw new Error(formatWorktreeTargetMismatch(plan, lockedExisting));
+				}
+				if (lockedExisting.head !== plan.baseRef) {
+					reuseDetachedLaunchHead(plan, lockedExisting.head, dirty);
+					dirty = false;
+				}
+			} else if (lockedExisting.branchRef !== expectedBranchRef) {
+				throw new Error(formatWorktreeTargetMismatch(plan, lockedExisting));
 			}
-			if (existingAtPath.head !== plan.baseRef) {
-				reuseDetachedLaunchHead(plan, existingAtPath.head, dirty);
-				dirty = false;
-			}
-		} else if (existingAtPath.branchRef !== expectedBranchRef) {
-			throw new Error(formatWorktreeTargetMismatch(plan, existingAtPath));
+			return {
+				...plan,
+				worktreePath: path.resolve(plan.worktreePath),
+				created: false,
+				reused: true,
+				createdBranch: false,
+				...(dirty ? { dirty: true } : {}),
+			};
+		} finally {
+			releaseExistingLock();
 		}
-		return {
-			...plan,
-			worktreePath: path.resolve(plan.worktreePath),
-			created: false,
-			reused: true,
-			createdBranch: false,
-			...(dirty ? { dirty: true } : {}),
-		};
 	}
 
 	if (!isReplaceableWorktreeTarget(plan.worktreePath)) throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
@@ -1213,6 +1223,12 @@ function ensureLaunchWorktreeSync(
 		// scan above and now. From here the check, evacuation, add, and restore are serialized.
 		if (!isReplaceableWorktreeTarget(plan.worktreePath)) {
 			throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
+		}
+		if (
+			plan.branchName &&
+			hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)
+		) {
+			throw new Error(`branch_in_use:${plan.branchName}`);
 		}
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;
 		const args = buildWorktreeAddArgs(plan, branchAlreadyExisted);
@@ -1291,26 +1307,36 @@ export async function ensureLaunchWorktreeCancellable(
 	const expectedBranchRef = plan.branchName ? `refs/heads/${plan.branchName}` : null;
 
 	if (existingAtPath) {
-		let dirty = isWorktreeDirty(plan.worktreePath);
-		if (plan.detached) {
-			if (!existingAtPath.detached) {
-				throw new Error(formatWorktreeTargetMismatch(plan, existingAtPath));
+		ensureBucketDirUsable(path.dirname(plan.worktreePath));
+		const releaseExistingLock = acquireTargetLock(plan.worktreePath);
+		try {
+			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
+			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+			if (!lockedListed || !lockedExisting)
+				throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
+			let dirty = isWorktreeDirty(plan.worktreePath);
+			if (plan.detached) {
+				if (!lockedExisting.detached) {
+					throw new Error(formatWorktreeTargetMismatch(plan, lockedExisting));
+				}
+				if (lockedExisting.head !== plan.baseRef) {
+					reuseDetachedLaunchHead(plan, lockedExisting.head, dirty);
+					dirty = false;
+				}
+			} else if (lockedExisting.branchRef !== expectedBranchRef) {
+				throw new Error(formatWorktreeTargetMismatch(plan, lockedExisting));
 			}
-			if (existingAtPath.head !== plan.baseRef) {
-				reuseDetachedLaunchHead(plan, existingAtPath.head, dirty);
-				dirty = false;
-			}
-		} else if (existingAtPath.branchRef !== expectedBranchRef) {
-			throw new Error(formatWorktreeTargetMismatch(plan, existingAtPath));
+			return {
+				...plan,
+				worktreePath: path.resolve(plan.worktreePath),
+				created: false,
+				reused: true,
+				createdBranch: false,
+				...(dirty ? { dirty: true } : {}),
+			};
+		} finally {
+			releaseExistingLock();
 		}
-		return {
-			...plan,
-			worktreePath: path.resolve(plan.worktreePath),
-			created: false,
-			reused: true,
-			createdBranch: false,
-			...(dirty ? { dirty: true } : {}),
-		};
 	}
 
 	if (!isReplaceableWorktreeTarget(plan.worktreePath)) throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
@@ -1326,6 +1352,12 @@ export async function ensureLaunchWorktreeCancellable(
 		// scan above and now. From here the check, evacuation, add, and restore are serialized.
 		if (!isReplaceableWorktreeTarget(plan.worktreePath)) {
 			throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
+		}
+		if (
+			plan.branchName &&
+			hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)
+		) {
+			throw new Error(`branch_in_use:${plan.branchName}`);
 		}
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;
 		const args = buildWorktreeAddArgs(plan, branchAlreadyExisted);

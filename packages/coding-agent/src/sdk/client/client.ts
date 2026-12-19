@@ -103,6 +103,8 @@ export interface SdkClientOptions {
 	capabilities?: readonly string[];
 	/** Request the broker-issued ACP parent-enrollment capability for this connection. */
 	acpParentEnrollment?: boolean;
+	/** Private ACP bootstrap credential; required before the broker issues the capability. */
+	acpBootstrapToken?: string;
 
 	reconnectAttempts?: number;
 	reconnectBackoffMs?: number;
@@ -317,6 +319,7 @@ export class SdkClient {
 	readonly #deadline?: number;
 	readonly #capabilities?: readonly string[];
 	readonly #acpParentEnrollment: boolean;
+	readonly #acpBootstrapToken?: string;
 	#acpParentCapability?: string;
 	#currentSocketRecord: Incarnation | null = null;
 	#opening: Cycle | null = null;
@@ -343,6 +346,7 @@ export class SdkClient {
 			typeof options.deadline === "number" && Number.isFinite(options.deadline) ? options.deadline : undefined;
 		this.#capabilities = options.capabilities;
 		this.#acpParentEnrollment = options.acpParentEnrollment === true;
+		this.#acpBootstrapToken = options.acpBootstrapToken;
 
 		this.#reconnectAttempts = options.reconnectAttempts ?? 3;
 		this.#reconnectBackoffMs = options.reconnectBackoffMs ?? 25;
@@ -926,7 +930,10 @@ export class SdkClient {
 		try {
 			const url = new URL(this.#url);
 			url.searchParams.set("token", this.#token);
-			if (this.#acpParentEnrollment) url.searchParams.set("acpParentEnrollment", "1");
+			if (this.#acpParentEnrollment && this.#acpBootstrapToken) {
+				url.searchParams.set("acpParentEnrollment", "1");
+				url.searchParams.set("acpBootstrap", this.#acpBootstrapToken);
+			}
 			const socket = new WebSocket(url);
 			const incarnation: Incarnation = {
 				generation: ++this.#incarnationGeneration,

@@ -81,6 +81,39 @@ test("retrying an uncertain prompt reconciles the reserved turn without resendin
 	expect(f.prepares).toBe(1);
 });
 
+test("reconciliation resolves a failed turn with a missing receipt instead of resending", async () => {
+	let prompts = 0;
+	let queries = 0;
+	const f = fixture(frame => {
+		if (frame.operation === "turn.prompt") {
+			prompts++;
+			throw new SdkClientError("uncertain_after_send", "delivery uncertain");
+		}
+		if (frame.query === "turn.result") {
+			queries++;
+			return {
+				ok: true,
+				result: {
+					status: "failed",
+					clientRef: "wire-ref",
+					commandId: "command",
+					turnId: "turn",
+					receiptState: "missing",
+					terminalAt: Date.now(),
+					error: { code: "prompt_failed", message: "failed" },
+				},
+			};
+		}
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
+	const turn = await child.prompt("continue", "request-key");
+	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
+	expect(prompts).toBe(1);
+	expect(queries).toBe(1);
+});
+
 test("client_ref_conflict reconciles an accepted turn without a second dispatch", async () => {
 	let prompts = 0;
 	let queries = 0;
