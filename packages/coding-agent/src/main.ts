@@ -1529,8 +1529,8 @@ export async function createSessionManager(
 	activeSettings: Settings = settings,
 	surface: SessionOwnerSurface = sessionOwnerSurface(),
 	startup: SessionStartupNotices = STDERR_STARTUP_NOTICES,
-	options?: { spawnProvenance?: SpawnRelationV1 },
 	loadSettingsForScope: typeof Settings.loadForScope = Settings.loadForScope,
+	options?: { spawnProvenance?: SpawnRelationV1 },
 ): Promise<SessionManager | undefined> {
 	// `gjc acp` never builds an agent here: its sessions run in broker-launched hosts, or in the
 	// process that owns them. A persisting manager would open, and claim, a session it never uses.
