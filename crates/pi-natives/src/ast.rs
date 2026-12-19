@@ -1293,6 +1293,7 @@ mod tests {
 	use std::{
 		fs,
 		path::PathBuf,
+		sync::atomic::{AtomicU64, Ordering},
 		time::{SystemTime, UNIX_EPOCH},
 	};
 
@@ -1308,17 +1309,31 @@ mod tests {
 		}
 	}
 
+	/// Parallel tests may read the same clock value, so the name also carries
+	/// the process id and a per-process sequence number.
+	fn temp_tree_root(nanos: u128) -> PathBuf {
+		static COUNTER: AtomicU64 = AtomicU64::new(0);
+		let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+		let pid = std::process::id();
+		std::env::temp_dir().join(format!("pi-ast-glob-test-{pid}-{nanos}-{seq}"))
+	}
+
 	fn make_temp_tree() -> TempTree {
-		let unique = SystemTime::now()
+		let nanos = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.expect("system time should be after UNIX_EPOCH")
 			.as_nanos();
-		let root = std::env::temp_dir().join(format!("pi-ast-glob-test-{unique}"));
+		let root = temp_tree_root(nanos);
 		fs::create_dir_all(root.join("nested")).expect("temp nested dir should be created");
 		fs::write(root.join("a.ts"), "const a = 1;\n").expect("temp file a.ts should be written");
 		fs::write(root.join("nested").join("b.ts"), "const b = 2;\n")
 			.expect("temp file nested/b.ts should be written");
 		TempTree { root }
+	}
+
+	#[test]
+	fn temp_tree_roots_differ_for_one_clock_value() {
+		assert_ne!(temp_tree_root(7), temp_tree_root(7));
 	}
 
 	#[cfg(unix)]
