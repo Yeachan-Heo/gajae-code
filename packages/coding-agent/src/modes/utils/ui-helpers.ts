@@ -1226,17 +1226,20 @@ export class UiHelpers {
 			const handleLoadFailure = (error: unknown) => {
 				if (stillLoading()) throw error;
 			};
+			const includeProject = this.ctx.sessionManager.isFilesystemConfined?.() !== true;
 			const origin = { cwd: this.ctx.sessionManager.getCwd(), sessionId: session.sessionId };
 			const activationResult = await resolveSubskillActivationForSkillInvocation({
 				...origin,
 				skillName: invocation.skill.name,
 				args: invocation.args,
+				includeProject,
 			}).catch(handleLoadFailure);
 			if (!activationResult || !stillLoading()) return;
 			const built = await buildSkillPromptMessage(invocation.skill, activationResult.cleanedArgs, {
 				subskillActivation: activationResult.activation,
 				subskillActivationSet: activationResult.activeSubskillsToPersist,
 				...origin,
+				includeProject,
 			}).catch(handleLoadFailure);
 			if (!built || !stillLoading()) return;
 			const details = built.details;

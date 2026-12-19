@@ -104,6 +104,7 @@ function createContext(currentSessionFile: string): {
 			getSessionFile: () => sessionFile,
 			getSessionId: () => sessionId,
 			isManagedDestination: () => managedDestination,
+			isFilesystemConfined: () => false,
 			switchTargetAdmission: () => undefined,
 			prepareManagedCandidateForStrictAdoption,
 			listForResumePickerReadOnly,

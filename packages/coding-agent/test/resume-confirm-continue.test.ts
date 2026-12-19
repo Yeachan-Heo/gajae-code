@@ -11,6 +11,7 @@ import {
 	BARE_RESUME_CONFLICT_ERROR,
 	BARE_RESUME_INTERACTIVE_ERROR,
 	BARE_RESUME_OPEN_ERROR,
+	CONFINE_UNSUPPORTED_PLATFORM_ERROR,
 	createSessionManager,
 	operatorFacingSessionOpenMessage,
 	runInteractiveMode,
@@ -154,6 +155,21 @@ describe("bare resume startup gating", () => {
 			parseArgs(["--no-session", "--fork", "source", "--continue", "--resume"]),
 		]) {
 			expect(await expectEarlyBareResumeRejection(args, false)).toBe(`${BARE_RESUME_CONFLICT_ERROR}\n`);
+		}
+	});
+
+	it("rejects --confine off macOS before any startup work or session", async () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		try {
+			// Linux runs the pinned file walk but has no sandbox for the confined shell and walks.
+			for (const value of ["win32", "linux"] as const) {
+				Object.defineProperty(process, "platform", { value });
+				for (const args of [parseArgs(["--confine"]), parseArgs(["--confine", "--resume"])]) {
+					expect(await expectEarlyBareResumeRejection(args, true)).toBe(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+				}
+			}
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
 		}
 	});
 
@@ -323,7 +339,9 @@ describe("bare resume startup gating", () => {
 
 describe("explicit resume destination authority", () => {
 	it("binds both direct resume path forms to the supplied explicit session directory", async () => {
-		const open = vi.spyOn(SessionManager, "open").mockResolvedValue({} as SessionManager);
+		const open = vi
+			.spyOn(SessionManager, "open")
+			.mockResolvedValue({ isFilesystemConfined: () => false } as unknown as SessionManager);
 		const activeSettings = {
 			get: (key: SettingPath) => (key === "sessionMemory.mode" ? "enabled" : "copy-retain"),
 			getGlobal: (key: SettingPath) => (key === "session.ownership.mode" ? "off" : undefined),
@@ -344,6 +362,7 @@ describe("explicit resume destination authority", () => {
 			"copy-retain",
 			"enabled",
 			{ surface: "sdk", mode: "off" },
+			"none",
 		);
 		expect(open).toHaveBeenNthCalledWith(
 			2,
@@ -353,11 +372,14 @@ describe("explicit resume destination authority", () => {
 			"copy-retain",
 			"enabled",
 			{ surface: "sdk", mode: "off" },
+			"none",
 		);
 	});
 
 	it("binds a direct resume path without --session-dir to its parent directory", async () => {
-		const open = vi.spyOn(SessionManager, "open").mockResolvedValue({} as SessionManager);
+		const open = vi
+			.spyOn(SessionManager, "open")
+			.mockResolvedValue({ isFilesystemConfined: () => false } as unknown as SessionManager);
 		const activeSettings = {
 			get: (key: SettingPath) => (key === "sessionMemory.mode" ? "off" : "copy-retain"),
 			getGlobal: (key: SettingPath) => (key === "session.ownership.mode" ? "off" : undefined),
@@ -373,6 +395,7 @@ describe("explicit resume destination authority", () => {
 			"copy-retain",
 			"off",
 			{ surface: "sdk", mode: "off" },
+			"none",
 		);
 	});
 

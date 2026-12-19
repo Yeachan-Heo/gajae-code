@@ -9,6 +9,8 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { applyPatch } from "@gajae-code/coding-agent/edit/modes/patch";
 import { withEditPathMutation } from "@gajae-code/coding-agent/edit/path-mutation-lock";
 import { MAX_EDIT_FILE_BYTES, readEditFileText } from "@gajae-code/coding-agent/edit/read-file";
+import { ToolExecutionComponent } from "@gajae-code/coding-agent/modes/components/tool-execution";
+import * as themeModule from "@gajae-code/coding-agent/modes/theme/theme";
 import { createTools, type ToolSession } from "@gajae-code/coding-agent/tools";
 import {
 	existsInsideActiveWorkspace,
@@ -21,8 +23,10 @@ import {
 } from "@gajae-code/coding-agent/tools/path-utils";
 import { VimTool } from "@gajae-code/coding-agent/tools/vim";
 import { WorkspaceConfinement } from "@gajae-code/coding-agent/tools/workspace-confine";
+import type { TUI } from "@gajae-code/tui";
 import { swapAfterCheck } from "../helpers/confine-swap";
 import { PNG_SIGNATURE, pngChunk } from "../helpers/png";
+import { loadTestTheme } from "../helpers/test-theme";
 
 function session(cwd: string): ToolSession {
 	return {
@@ -333,6 +337,43 @@ describe("--confine specialized file routes read and write through the pinned wa
 		expect(lock).not.toHaveBeenCalled();
 		await withEditPathMutation([target], async () => undefined);
 		expect(lock).toHaveBeenCalledTimes(1);
+	});
+
+	it("reads a confined session's edit preview through the pinned walk", async () => {
+		await fixture();
+		await themeModule.initTheme(false, undefined, undefined, "red-claw", "blue-crab");
+		expect(await loadTestTheme()).toBeDefined();
+		await fs.writeFile(path.join(root, "preview.ts"), "const value = 1;\nconst kept = 'INSIDE';\n");
+		await fs.writeFile(path.join(outside, "secret.ts"), "const value = 1;\nconst hidden = 'TOPSECRET';\n");
+		await fs.symlink(path.join(outside, "secret.ts"), path.join(root, "link.ts"));
+		WorkspaceConfinement.forRoot(root);
+		const patch = (file: string) =>
+			[
+				"*** Begin Patch",
+				`*** Update File: ${file}`,
+				"@@",
+				"-const value = 1;",
+				"+const value = 2;",
+				"*** End Patch",
+			].join("\n");
+		const preview = async (file: string) => {
+			const component = new ToolExecutionComponent(
+				"apply_patch",
+				{ input: patch(file) },
+				{},
+				undefined,
+				{ requestRender() {} } as unknown as TUI,
+				root,
+			);
+			component.setArgsComplete();
+			component.setExpanded(true);
+			await Bun.sleep(100);
+			const rendered = Bun.stripANSI(component.render(160).join("\n"));
+			component.dispose();
+			return rendered;
+		};
+		expect(await preview("preview.ts")).toContain("INSIDE");
+		expect(await preview("link.ts")).not.toContain("TOPSECRET");
 	});
 
 	it("write publishes an in-root archive through the pinned walk", async () => {

@@ -16,7 +16,7 @@ import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProvider } from "@gajae-code/ai/utils/oauth/types";
 import type { Component, OverlayHandle, SlashCommand } from "@gajae-code/tui";
 import { Input, Loader, resolvePetMode, Spacer, Text } from "@gajae-code/tui";
-import { getAgentDbPath, getProjectDir, logger, VERSION } from "@gajae-code/utils";
+import { getAgentDbPath, getProjectDir, logger, resolveEquivalentPath, VERSION } from "@gajae-code/utils";
 import type { AutoroutingSetup } from "../../config/autorouting-contract";
 import type { AppKeybinding } from "../../config/keybindings";
 import {
@@ -85,6 +85,7 @@ import type {
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
 import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
 import { operatorErrorMessage } from "../../session/operator-error-message";
+import { sessionMatchesConfinement } from "../../session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
 import { type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
@@ -2446,7 +2447,14 @@ export class SelectorController {
 	}
 
 	async showSessionSelector(): Promise<void> {
-		const sessions = await this.ctx.sessionManager.listForResumePickerReadOnly();
+		const confined = this.ctx.sessionManager.isFilesystemConfined();
+		// A confined session resumes only transcripts confined to its own root (switchSession refuses others).
+		const root = confined ? resolveEquivalentPath(this.ctx.sessionManager.getCwd()) : undefined;
+		const sessions = (await this.ctx.sessionManager.listForResumePickerReadOnly()).filter(
+			session =>
+				sessionMatchesConfinement(session, confined) &&
+				(root === undefined || resolveEquivalentPath(session.cwd) === root),
+		);
 		if (this.ctx.isStopped?.()) return;
 		// Under enforce, rows other processes hold are marked; choosing one warns (design §1 row 3).
 		const heldProbe = probeHeldSessions(
@@ -2840,8 +2848,9 @@ export class SelectorController {
 			migrationPolicy,
 			this.ctx.settings?.get("sessionMemory.mode"),
 			undefined,
-			// The switch moves the breadcrumb once it lands; an abandoned copy is deleted.
-			{ writeBreadcrumb: false },
+			// The switch moves the breadcrumb once it lands; an abandoned copy is deleted. A confined
+			// session's copy is confined to its root, as the switch to it requires.
+			{ writeBreadcrumb: false, confined: this.ctx.sessionManager.isFilesystemConfined() },
 		);
 		const forkPath = forked.getSessionFile();
 		let admission: SessionOwnerClaim | undefined;
