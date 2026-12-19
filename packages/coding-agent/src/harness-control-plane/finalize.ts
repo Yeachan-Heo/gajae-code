@@ -18,6 +18,7 @@ import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { type LinuxProcPidProbeResult, probeLinuxProcPidSync } from "../gjc-runtime/linux-proc";
 import { omitProjectShellStartupEnv } from "../modes/components/status-line/command";
 import { checkTmuxSelfInjection } from "../tools/tmux-self-injection-guard";
+import { ghSpawnEnv } from "../utils/gh";
 import {
 	buildReceipt,
 	type CompletionEvidence,
@@ -630,6 +631,7 @@ export function defaultFinalizeChecks(
 		async prOrIssue() {
 			try {
 				const out = execFileSync("gh", ["pr", "view", "--json", "url", "-q", ".url"], {
+					env: ghSpawnEnv(),
 					cwd: workspace,
 					encoding: "utf8",
 					stdio: ["ignore", "pipe", "ignore"],

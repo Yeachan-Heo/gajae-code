@@ -240,6 +240,8 @@ export interface AutoCompactionEndEvent {
 	action: "context-full" | "handoff";
 	result: CompactionResult | undefined;
 	aborted: boolean;
+	/** Hook vetoes cancel only maintenance, not the pending prompt or its input queue. */
+	abortSource?: "signal" | "hook";
 	willRetry: boolean;
 	errorMessage?: string;
 	/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */

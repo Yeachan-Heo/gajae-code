@@ -57,7 +57,7 @@ type BillingUsageResponse = {
 
 function resolveGitHubApiBaseUrl(params: UsageFetchParams): string {
 	const baseUrl = params.baseUrl?.replace(/\/$/, "");
-	if (baseUrl && !baseUrl.includes("githubcopilot.com")) return baseUrl;
+	if (baseUrl && URL.parse(baseUrl)?.origin !== "https://api.githubcopilot.com") return baseUrl;
 	const enterpriseUrl = params.credential.enterpriseUrl?.trim();
 	if (!enterpriseUrl) return "https://api.github.com";
 	if (enterpriseUrl.startsWith("http://") || enterpriseUrl.startsWith("https://")) {
@@ -315,6 +315,7 @@ function normalizeBillingUsage(data: BillingUsageResponse): UsageLimit[] {
 
 export const githubCopilotUsageProvider: UsageProvider = {
 	id: "github-copilot",
+	resolveUsageBaseUrl: resolveGitHubApiBaseUrl,
 	supports: ({ provider, credential }) => {
 		if (provider !== "github-copilot") return false;
 		if (credential.type === "oauth") {

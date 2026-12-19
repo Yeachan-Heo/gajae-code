@@ -191,6 +191,50 @@ function createSession(cwd: string, manager: AsyncJobManager, endpointId: string
 }
 
 describe("task admission cwd retention", () => {
+	for (const status of ["running", "paused", "queued"] as const) {
+		it(`rejects unsupported awaited supersede before cancelling a ${status} predecessor`, async () => {
+			const paused = status !== "running";
+			const cwd = await createCwd("await-supersede");
+			const { endpointId, manager } = createManager();
+			const session = createSession(cwd, manager, endpointId, "A");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let calls = 0;
+			const tool = await TaskTool.create(session, {
+				runSubprocess: async options => {
+					calls++;
+					entered.resolve();
+					if (!paused) await release.promise;
+					return makeResult(options, paused);
+				},
+			});
+			try {
+				await startTasks(tool, [task("Earlier", "same assignment")]);
+				await entered.promise;
+				if (paused) await manager.waitForAll();
+				const predecessor = manager.getSubagentRecords({ ownerId: "A-owner" })[0]!;
+				if (status === "queued") {
+					for (let index = 0; index < 8; index++) {
+						manager.register("bash", `occupant-${index}`, async () => {
+							await release.promise;
+							return "done";
+						});
+					}
+					expect(manager.resumeSubagent(predecessor.subagentId, { ownerId: "A-owner" }).queued).toBe(true);
+				}
+				const result = await tool.execute("replacement", {
+					agent: "architect",
+					tasks: [{ ...task("Replacement", "same assignment"), await: true, duplicate_policy: "supersede" }],
+				} as TaskParams);
+				expect(JSON.stringify(result)).toContain("cannot wake");
+				expect(manager.getSubagentRecord(predecessor.subagentId, { ownerId: "A-owner" })?.status).toBe(status);
+				expect(calls).toBe(1);
+			} finally {
+				release.resolve();
+			}
+		});
+	}
+
 	afterEach(async () => {
 		await Promise.all(managers.splice(0).map(manager => manager.dispose({ timeoutMs: 100 })));
 		AsyncJobManager.resetForTests();

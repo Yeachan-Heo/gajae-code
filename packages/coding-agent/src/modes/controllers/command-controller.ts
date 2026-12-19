@@ -14,6 +14,23 @@ import type { KeybindingsManager } from "../../config/keybindings";
 import { clearClaudePluginRootsCache } from "../../discovery/helpers";
 import { loadCustomShare } from "../../export/custom-share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
+import {
+	FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+	type FreshAuditResult,
+	isFreshAuditRunning,
+	parseFreshAuditArgs,
+	renderFreshAuditMarkdown,
+	runFreshAudit,
+} from "../../fresh-audit/audit";
+import { endsAuditReply } from "../../fresh-audit/compaction";
+import { continueWithAudit, renderAuditShare } from "../../fresh-audit/continue";
+import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
+import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
+import {
+	captureFreshAuditTransitionIdentity,
+	type FreshAuditTransitionIdentity,
+	matchesFreshAuditTransitionIdentity,
+} from "../../fresh-audit/seed-transition";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -23,6 +40,7 @@ import { getMarkdownTheme, getSymbolTheme, theme } from "../../modes/theme/theme
 import {
 	clearInteractiveActivityLoaders,
 	type InteractiveModeContext,
+	manualCommandEscapeHandlers,
 	stopInteractiveActivityIndicator,
 	suspendInteractiveActivityIndicator,
 } from "../../modes/types";
@@ -32,6 +50,7 @@ import { buildToolsMarkdown } from "../../modes/utils/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import type { AuthStorage } from "../../session/auth-storage";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../../session/cache-economics";
+import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
 import { outputMeta } from "../../tools/output-meta";
@@ -46,10 +65,12 @@ import {
 	isSessionTitleGenerationCurrent,
 } from "../../utils/session-title-generation";
 import {
-	buildConversationTitleInput,
+	buildConversationTitleInputWithFallback,
 	generateSessionTitle,
 	setSessionTerminalTitle,
 	titleInputObfuscator,
+	titlePersistedHistoryAllowed,
+	titleSummaryFallbackAllowed,
 } from "../../utils/title-generator";
 import { addChatChild, prepareTranscriptRebuild, syncPendingExecutionComponents } from "../utils/ui-helpers";
 
@@ -60,6 +81,12 @@ function loadHindsightModule(): Promise<HindsightModule> {
 	if (hindsightModulePromise) return hindsightModulePromise;
 	hindsightModulePromise = import("../../hindsight");
 	return hindsightModulePromise;
+}
+
+function auditAge(turns: number): string {
+	return turns === 0
+		? ""
+		: `${turns} main-session turn${turns === 1 ? "" : "s"} completed since this audit began. Some findings may be outdated.`;
 }
 
 function showMarkdownPanel(ctx: InteractiveModeContext, title: string, markdown: string): void {
@@ -371,6 +398,8 @@ function ghShareChildEnv(trustedPath: string, env: NodeJS.ProcessEnv = process.e
 }
 
 export class CommandController {
+	#commandEscapeScopes = new Set<{ onEscape: () => void; previous: InteractiveModeContext["editor"]["onEscape"] }>();
+
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	openInBrowser(urlOrPath: string): void {
@@ -1242,9 +1271,14 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<boolean> {
-		if (!(await this.ctx.session.newSession(options))) return false;
-		if (this.ctx.isStopped?.()) return false;
+	async #runNewSessionFlow(
+		options?: NewSessionOptions,
+		label: string | null = "New session started",
+		start: () => Promise<boolean> = () => this.ctx.session.newSession(options),
+		ownsView?: () => boolean,
+	): Promise<boolean> {
+		if (!(await start())) return false;
+		if (this.ctx.isStopped?.() || ownsView?.() === false) return false;
 		clearInteractiveActivityLoaders(this.ctx);
 
 		stopInteractiveActivityIndicator(this.ctx, { foregroundSettled: true });
@@ -1267,9 +1301,11 @@ export class CommandController {
 		this.ctx.streamingMessage = undefined;
 		this.ctx.pendingTools.clear();
 
-		this.ctx.chatContainer.addChild(new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 0));
+		if (label !== null) {
+			this.ctx.chatContainer.addChild(new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 0));
+		}
 		await this.ctx.reloadTodos();
-		if (this.ctx.isStopped?.()) return false;
+		if (this.ctx.isStopped?.() || ownsView?.() === false) return false;
 		this.ctx.ui.requestRender();
 		return true;
 	}
@@ -1289,8 +1325,23 @@ export class CommandController {
 			}
 		}
 		if (this.ctx.isStopped?.()) return;
-		if (!(await this.ctx.session.clearContext())) return;
+		try {
+			if (!(await this.ctx.session.clearContext())) return;
+		} catch (error) {
+			if (error instanceof ContextClearDeliveryError && !this.ctx.isStopped?.()) this.#rebuildClearedContext();
+			throw error;
+		}
 		if (this.ctx.isStopped?.()) return;
+		this.#rebuildClearedContext();
+		this.ctx.chatContainer.addChild(
+			new Text(`${theme.fg("accent", `${theme.status.success} Context cleared`)}`, 1, 0),
+		);
+		await this.ctx.reloadTodos();
+		if (this.ctx.isStopped?.()) return;
+		this.ctx.ui.requestRender();
+	}
+
+	#rebuildClearedContext(): void {
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
 		this.ctx.statusLine.invalidate();
@@ -1299,21 +1350,12 @@ export class CommandController {
 		this.ctx.updateEditorBorderColor();
 		this.ctx.ui.requestRender();
 
-		prepareTranscriptRebuild(this.ctx.ui, "replace-identity");
-		this.ctx.resetAssistantTextPresentation();
-		this.ctx.chatContainer.clear();
 		this.ctx.pendingMessagesContainer.clear();
 		this.ctx.compactionQueuedMessages = [];
 		this.ctx.streamingComponent = undefined;
 		this.ctx.streamingMessage = undefined;
 		this.ctx.pendingTools.clear();
-
-		this.ctx.chatContainer.addChild(
-			new Text(`${theme.fg("accent", `${theme.status.success} Context cleared`)}`, 1, 0),
-		);
-		await this.ctx.reloadTodos();
-		if (this.ctx.isStopped?.()) return;
-		this.ctx.ui.requestRender();
+		this.ctx.rebuildChatFromMessages("replace-identity");
 	}
 
 	async handleDropCommand(): Promise<boolean> {
@@ -1383,7 +1425,15 @@ export class CommandController {
 				const generation = beginSessionTitleGeneration(this.ctx.sessionManager);
 				const activeCwd = this.ctx.sessionManager.getCwd();
 				const obfuscateText = await titleInputObfuscator(this.ctx.settings, activeCwd);
-				const input = buildConversationTitleInput(this.ctx.session.messages, obfuscateText);
+				const input = buildConversationTitleInputWithFallback(
+					this.ctx.session.messages,
+					this.ctx.sessionManager,
+					obfuscateText,
+					{
+						allowPersistedUserText: titlePersistedHistoryAllowed(this.ctx.settings),
+						allowSummaryFallback: titleSummaryFallbackAllowed(this.ctx.settings, this.ctx.sessionManager),
+					},
+				);
 				if (!input) {
 					this.ctx.showError("Nothing to summarize yet — pass a title: /rename <title>");
 					return;
@@ -1398,11 +1448,7 @@ export class CommandController {
 					provider => this.ctx.session.agent.metadataForProvider(provider),
 					activeCwd,
 				);
-				if (
-					!isSessionTitleGenerationCurrent(this.ctx.sessionManager, generation) ||
-					buildConversationTitleInput(this.ctx.session.messages, obfuscateText) !== input
-				)
-					return;
+				if (!isSessionTitleGenerationCurrent(this.ctx.sessionManager, generation)) return;
 				if (!generated) {
 					this.ctx.showError("Could not generate a session title — pass one: /rename <title>");
 					return;
@@ -1571,24 +1617,13 @@ export class CommandController {
 		customInstructionsOrOptions?: string | CompactOptions,
 		isAuto = false,
 	): Promise<CompactionOutcome> {
-		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
-
-		const originalOnEscape = this.ctx.editor.onEscape;
-		this.ctx.editor.onEscape = () => {
-			this.ctx.session.abortCompaction();
-		};
-
+		const session = this.ctx.session;
 		this.ctx.chatContainer.addChild(new Spacer(1));
 		const label = isAuto ? "Auto-compacting context... (esc to cancel)" : "Compacting context... (esc to cancel)";
-		const compactingLoader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			label,
-			getSymbolTheme().spinnerFrames,
-		);
-		this.ctx.statusContainer.addChild(compactingLoader);
-		this.ctx.ui.requestRender();
+		// Bypass older command scopes, not the editor's queue restoration and interrupt fence.
+		const oldest = this.#commandEscapeScopes.values().next().value;
+		const interrupt = oldest ? oldest.previous : this.ctx.editor.onEscape;
+		const releaseLoader = this.#showCancelableCommandLoader(label, () => interrupt?.());
 
 		let outcome: CompactionOutcome = "ok";
 		try {
@@ -1597,7 +1632,7 @@ export class CommandController {
 				customInstructionsOrOptions && typeof customInstructionsOrOptions === "object"
 					? customInstructionsOrOptions
 					: undefined;
-			await this.ctx.session.compact(instructions, options);
+			await session.compact(instructions, options);
 			if (this.ctx.isStopped?.()) return outcome;
 
 			this.ctx.rebuildChatFromMessages("reconcile-same-transcript");
@@ -1613,15 +1648,44 @@ export class CommandController {
 				this.ctx.showError(`Compaction failed: ${operatorErrorMessage(error, String(error))}`);
 			}
 		} finally {
-			compactingLoader.stop();
-			if (!this.ctx.isStopped?.()) {
-				this.ctx.statusContainer.clear();
-				this.ctx.editor.onEscape = originalOnEscape;
-			}
-			releaseActivityIndicator();
+			releaseLoader();
 		}
 		await this.ctx.flushCompactionQueue({ willRetry: false });
 		return outcome;
+	}
+
+	#showCancelableCommandLoader(label: string, onEscape: () => void): () => void {
+		const { editor, statusContainer, ui } = this.ctx;
+		const loader = new Loader(
+			ui,
+			spinner => theme.fg("accent", spinner),
+			text => theme.fg("muted", text),
+			label,
+			getSymbolTheme().spinnerFrames,
+		);
+		const releaseActivityIndicator = suspendInteractiveActivityIndicator(this.ctx);
+		const scope = { onEscape, previous: editor.onEscape };
+		this.#commandEscapeScopes.add(scope);
+		editor.onEscape = onEscape;
+		statusContainer.addChild(loader);
+		ui.requestRender();
+
+		return () => {
+			loader.stop();
+			this.#commandEscapeScopes.delete(scope);
+			manualCommandEscapeHandlers.delete(onEscape);
+			// A newer command may still own Escape. Let it restore this scope's predecessor, not a stale callback.
+			for (const remaining of this.#commandEscapeScopes) {
+				if (remaining.previous === onEscape) remaining.previous = scope.previous;
+			}
+			const stopped = this.ctx.isStopped?.();
+			if (!stopped) {
+				if (editor.onEscape === onEscape) editor.onEscape = scope.previous;
+				statusContainer.removeChild(loader);
+			}
+			releaseActivityIndicator();
+			if (!stopped) ui.requestRender();
+		};
 	}
 
 	async handleHandoffCommand(customInstructions?: string): Promise<void> {
@@ -1710,6 +1774,287 @@ export class CommandController {
 		}
 	}
 
+	async handleFreshAuditCommand(
+		args: string,
+		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
+	): Promise<void> {
+		const parsed = parseFreshAuditArgs(args);
+		if (parsed.kind === "error") {
+			this.ctx.showError(parsed.message);
+			return;
+		}
+		if (this.ctx.session.isStreaming) {
+			this.ctx.showWarning("Wait for the current response to finish or abort it before running /fresh-audit.");
+			return;
+		}
+		const session = this.ctx.session;
+		if (isFreshAuditRunning(session)) {
+			this.ctx.showWarning("A fresh audit is already running in this session.");
+			return;
+		}
+
+		const abortController = new AbortController();
+		// Compaction must still go through InputController's queue restoration and interrupt fence.
+		const cancelAudit = () => abortController.abort();
+		manualCommandEscapeHandlers.add(cancelAudit);
+		const releaseLoader = this.#showCancelableCommandLoader(
+			"Running fresh audit with an isolated critic… (esc to cancel)",
+			cancelAudit,
+		);
+
+		const sourceIdentity = captureFreshAuditTransitionIdentity(session.sessionManager);
+		const shareOption = "Share the audit and continue here";
+		const restartOption = "Restart from audit (new clean session)";
+		let turns = 0;
+		// Observe only this session, not the isolated critic. Keep counting while
+		// the selector is open so the shared report reflects the decision time.
+		const unsubscribe = session.subscribe(
+			event => {
+				// A local tool step also emits turn_end before the assistant replies.
+				// Live provider-resolved calls carry the in-process marker; local
+				// results ride on turn_end, so pass them to keep local calls open.
+				if (
+					event.type === "turn_end" &&
+					event.message.role === "assistant" &&
+					endsAuditReply(event.message, undefined, new Set(event.toolResults.map(result => result.toolCallId)))
+				)
+					turns++;
+			},
+			{ replayPendingFallbackSwitches: false },
+		);
+		let audit: FreshAuditResult;
+		let choice: string | undefined;
+		let canRestart: boolean;
+		let markdown: string;
+		try {
+			try {
+				audit = await runFreshAudit(session, {
+					model: parsed.model,
+					focus: parsed.focus,
+					signal: abortController.signal,
+				});
+			} catch (error) {
+				if (this.ctx.isStopped?.()) return;
+				if (abortController.signal.aborted) {
+					this.ctx.showError("Fresh audit cancelled");
+				} else {
+					const message = error instanceof Error ? error.message : String(error);
+					this.ctx.showError(`Fresh audit failed: ${operatorErrorMessage(error, message)}`);
+				}
+				return;
+			} finally {
+				releaseLoader();
+			}
+			if (this.ctx.isStopped?.()) return;
+
+			markdown = renderFreshAuditMarkdown(audit);
+			const notice = [auditAge(turns), session.isStreaming ? "A main-session response is still in progress." : ""]
+				.filter(Boolean)
+				.join(" ");
+			canRestart =
+				Boolean(session.sessionFile) &&
+				audit.record.verdict.verdict !== "INSUFFICIENT_EVIDENCE" &&
+				session.sessionManager.getAuditRecoveryCaptureLimit() === undefined;
+			const restartNotice = canRestart
+				? "Restart keeps the original requests and audit reference, not the old conversation. It attempts to retire the previous session's superseded ralplan and ultragoal runs only after verifying the saved seed."
+				: "";
+			showMarkdownPanel(this.ctx, "Fresh audit", [notice, markdown, restartNotice].filter(Boolean).join("\n\n"));
+			choice = await this.ctx.showHookSelector(
+				`Fresh audit verdict: ${audit.record.verdict.verdict}${notice ? ` (${notice})` : ""}`,
+				[shareOption, ...(canRestart ? [restartOption] : []), "Continue without sharing"],
+			);
+		} finally {
+			unsubscribe();
+		}
+		if (this.ctx.isStopped?.()) return;
+		if (
+			(choice === restartOption || choice === shareOption) &&
+			(this.ctx.session !== session || !matchesFreshAuditTransitionIdentity(session.sessionManager, sourceIdentity))
+		) {
+			this.ctx.showWarning("The audited session is no longer active. The selection was not applied.");
+			return;
+		}
+		if (canRestart && choice === restartOption) {
+			await this.#restartFromAudit(session, audit, sourceIdentity, captureSessionSwitchCleanup);
+			return;
+		}
+		if (choice === shareOption) {
+			const onBranch =
+				this.ctx.session === session &&
+				session.sessionManager.getSessionId() === audit.record.sourceSessionId &&
+				session.sessionManager.getBranch().some(entry => {
+					if (entry.type !== "custom" || entry.customType !== FRESH_AUDIT_ENTRY_TYPE) return false;
+					const data = entry.data as FreshAuditEntryData | undefined;
+					return data?.artifact === audit.artifact && data.bundleHash === audit.record.bundleHash;
+				});
+			if (!onBranch || session.isStreaming) {
+				this.ctx.showError(
+					`Could not share ${audit.artifact}: the audited branch is no longer active or a response is streaming.`,
+				);
+				return;
+			}
+			// The message reaches the agent's context before it is written to the transcript, so a
+			// failed send is reported as not shared only when the context did not gain it. A latched
+			// write failure blocks turns, but the append may already be on disk.
+			const age = auditAge(turns);
+			const review = renderAuditShare(markdown, age);
+			const isShared = (message: (typeof session.messages)[number]) =>
+				message.role === "custom" &&
+				message.customType === FRESH_AUDIT_SHARED_MESSAGE_TYPE &&
+				message.content === review;
+			const sharedBefore = session.messages.filter(isShared).length;
+			try {
+				await continueWithAudit(
+					session,
+					FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+					markdown,
+					() => this.ctx.isStopped?.() === true || this.ctx.session !== session,
+					age,
+				);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				const reason = operatorErrorMessage(error, message);
+				const inContext = session.messages.filter(isShared).length > sharedBefore;
+				if (!inContext) {
+					this.ctx.showError(`Could not share ${audit.artifact}: ${reason}`);
+				} else if (session.sessionManager.getLatchedPersistenceFailure()) {
+					this.ctx.showError(
+						`New turns are blocked. Persistence of the share for ${audit.artifact} is unconfirmed (${reason}). Check the transcript after reopening the session.`,
+					);
+				} else {
+					this.ctx.showError(
+						`Shared ${audit.artifact}, but continuation or transcript persistence could not be confirmed: ${reason}`,
+					);
+				}
+				return;
+			}
+			if (this.ctx.isStopped?.()) return;
+			try {
+				this.ctx.rebuildChatFromMessages("reconcile-same-transcript");
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.ctx.showError(
+					`Shared ${audit.artifact} with the agent, but the chat view was not refreshed: ${operatorErrorMessage(error, message)}`,
+				);
+				return;
+			}
+		}
+		this.ctx.showStatus(`Fresh audit saved to ${audit.artifact}.`);
+	}
+
+	async #restartFromAudit(
+		session: InteractiveModeContext["session"],
+		audit: FreshAuditResult,
+		sourceIdentity: FreshAuditTransitionIdentity,
+		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
+	): Promise<void> {
+		const manager = session.sessionManager;
+		const isCurrent = (identity: FreshAuditTransitionIdentity) =>
+			this.ctx.session === session &&
+			session.sessionManager === manager &&
+			matchesFreshAuditTransitionIdentity(manager, identity);
+		const isCurrentSource = () => isCurrent(sourceIdentity);
+		if (!isCurrentSource()) {
+			this.ctx.showWarning("Restart from audit failed: the audited session is no longer active.");
+			return;
+		}
+		let cleanupPreviousSessionUi: ((kind: "successor" | "rollback") => void) | undefined;
+		let cleanupBeforeResume: typeof cleanupPreviousSessionUi;
+		let cleanupFailure: string | undefined;
+		let owned: { kind: "successor" | "rollback"; identity: FreshAuditTransitionIdentity } | undefined;
+		const ownsSuccessor = () => owned?.kind === "successor" && isCurrent(owned.identity);
+		let result: RestartFromAuditResult | undefined;
+		let failure: string | undefined;
+		const switched = await this.#runNewSessionFlow(
+			undefined,
+			null,
+			async () => {
+				try {
+					result = await restartFromAuditWithOwner(session, audit.record, audit.artifact, (kind, identity) => {
+						if (!isCurrent(identity)) return;
+						// The failed successor can register more UI during before-resume.
+						// Use that wider snapshot only if the rollback actually commits.
+						if (kind === "beforeRollback") {
+							if (!ownsSuccessor() || this.ctx.isStopped?.()) return;
+							cleanupBeforeResume = captureSessionSwitchCleanup?.();
+							// The predecessor is already retired. Drop only its captured UI now,
+							// while ownership is certain, even if restoring either session fails.
+							try {
+								cleanupPreviousSessionUi?.("rollback");
+							} catch (error) {
+								cleanupFailure = operatorErrorMessage(error, "Previous session UI cleanup failed.");
+							}
+							return;
+						}
+						owned = { kind: kind === "sourceCommitted" ? "rollback" : "successor", identity };
+						// Include registrations from before-switch hooks, but never the resumed UI.
+						if (kind === "successor") cleanupPreviousSessionUi = captureSessionSwitchCleanup?.();
+					});
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					failure = `Restart from audit failed: ${operatorErrorMessage(error, message)}`;
+					if (cleanupFailure) failure += ` Previous session UI cleanup also failed: ${cleanupFailure}`;
+				}
+				// Retire the captured UI and rebuild even after a failed seed if our successor stayed open.
+				if (this.ctx.isStopped?.() || !owned || !isCurrent(owned.identity)) return false;
+				try {
+					const cleanup = owned.kind === "rollback" ? cleanupBeforeResume : cleanupPreviousSessionUi;
+					cleanup?.(owned.kind);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					const reason = operatorErrorMessage(error, message);
+					failure = failure
+						? `${failure} Previous session UI cleanup also failed: ${reason}`
+						: `Restarted from audit, but previous session UI cleanup failed: ${reason}`;
+				}
+				// A resumed source already owns its UI. Do not run the new-session reset.
+				return ownsSuccessor();
+			},
+			ownsSuccessor,
+		);
+		if (this.ctx.isStopped?.()) return;
+		const failedSkills = [...new Set(result?.failed.map(item => item.skill))].join(", ");
+		const cleanupWarning = [
+			failedSkills
+				? `Could not close or confirm closed the previous session's live ${failedSkills} run(s). Do not resume them without checking.`
+				: "",
+			result?.cleanupWarning,
+		]
+			.filter(Boolean)
+			.join(" ");
+		if (failure) {
+			const onSuccessor = ownsSuccessor();
+			// Report the error after rebuilding, since rebuilding clears the chat.
+			if (switched && onSuccessor) this.ctx.rebuildChatFromMessages("replace-identity");
+			// showError resets pending input, which may now belong to another session.
+			if (onSuccessor || isCurrentSource()) this.ctx.showError(failure);
+			else this.ctx.showWarning(failure);
+			if (cleanupWarning) this.ctx.showWarning(cleanupWarning);
+			return;
+		}
+		if (!result) {
+			this.ctx.showStatus(
+				isCurrentSource()
+					? "Restart from audit cancelled; current session is unchanged."
+					: "Restart from audit cancelled.",
+			);
+			return;
+		}
+		if (!ownsSuccessor()) {
+			this.ctx.showStatus(`Restarted from audit in session ${result.sessionId}.`);
+			if (cleanupWarning) this.ctx.showWarning(cleanupWarning);
+			return;
+		}
+		if (!switched) return;
+		this.ctx.rebuildChatFromMessages("replace-identity");
+		this.ctx.chatContainer.addChild(new Spacer(1));
+		this.ctx.chatContainer.addChild(
+			new Text(theme.fg("accent", `${theme.status.success} ${renderRestartReport(result)}`), 1, 1),
+		);
+		if (cleanupWarning) this.ctx.showWarning(`${cleanupWarning} See the restart report.`);
+		this.ctx.ui.requestRender();
+	}
+
 	async handleContributionPrepCommand(customInstructions?: string): Promise<void> {
 		this.ctx.editor.setText("");
 		try {
@@ -1768,6 +2113,7 @@ function truncateJobLabel(label: string, maxWidth: number): string {
 }
 
 function formatProviderName(provider: string): string {
+	if (provider === "agy") return "Antigravity (agy)";
 	return provider
 		.split(/[-_]/g)
 		.map(part => (part ? part[0].toUpperCase() + part.slice(1) : ""))
@@ -1804,6 +2150,7 @@ export function renderProviderSection(details: ProviderDetails, uiTheme: Pick<ty
 }
 
 function resolveFraction(limit: UsageLimit): number | undefined {
+	if (limit.disabled === true) return undefined;
 	const amount = limit.amount;
 	if (amount.usedFraction !== undefined) return amount.usedFraction;
 	if (amount.used !== undefined && amount.limit !== undefined && amount.limit > 0) {
@@ -1996,9 +2343,10 @@ function padColumn(text: string, width: number): string {
 }
 
 function resolveAggregateStatus(limits: UsageLimit[]): UsageLimit["status"] {
-	const hasOk = limits.some(limit => limit.status === "ok");
-	const hasWarning = limits.some(limit => limit.status === "warning");
-	const hasExhausted = limits.some(limit => limit.status === "exhausted");
+	const active = limits.filter(limit => limit.disabled !== true);
+	const hasOk = active.some(limit => limit.status === "ok");
+	const hasWarning = active.some(limit => limit.status === "warning");
+	const hasExhausted = active.some(limit => limit.status === "exhausted");
 	if (!hasOk && !hasWarning && !hasExhausted) return "unknown";
 	if (hasOk) {
 		return hasWarning || hasExhausted ? "warning" : "ok";
@@ -2029,23 +2377,29 @@ function usagePoolKey(label: string, windowLabel: string): string {
 
 function formatAggregateAmount(limits: UsageLimit[], notReportedCount = 0): string {
 	const notReportedSuffix = notReportedCount > 0 ? ` · ${notReportedCount} not reported` : "";
-	const fractions = limits
+	const disabledCount = limits.filter(limit => limit.disabled === true).length;
+	const activeLimits = disabledCount > 0 ? limits.filter(limit => limit.disabled !== true) : limits;
+	const disabledSuffix = disabledCount > 0 ? ` · ${disabledCount} disabled` : "";
+	if (activeLimits.length === 0 && disabledCount > 0) {
+		return `disabled${notReportedSuffix}`;
+	}
+	const fractions = activeLimits
 		.map(limit => resolveFraction(limit))
 		.filter((value): value is number => value !== undefined);
-	if (fractions.length === limits.length && fractions.length > 0) {
+	if (fractions.length === activeLimits.length && fractions.length > 0) {
 		const sum = fractions.reduce((total, value) => total + value, 0);
-		const avgRemaining = Math.max(0, ((limits.length - sum) / limits.length) * 100);
-		return `${formatNumber(avgRemaining)}% free${notReportedSuffix}`;
+		const avgRemaining = Math.max(0, ((activeLimits.length - sum) / activeLimits.length) * 100);
+		return `${formatNumber(avgRemaining)}% free${disabledSuffix}${notReportedSuffix}`;
 	}
 
-	const amounts = limits
+	const amounts = activeLimits
 		.map(limit => limit.amount)
 		.filter(amount => amount.used !== undefined && amount.limit !== undefined && amount.limit > 0);
-	if (amounts.length === limits.length && amounts.length > 0) {
+	if (amounts.length === activeLimits.length && amounts.length > 0) {
 		const totalUsed = amounts.reduce((sum, amount) => sum + (amount.used ?? 0), 0);
 		const totalLimit = amounts.reduce((sum, amount) => sum + (amount.limit ?? 0), 0);
 		const remainingPct = totalLimit > 0 ? Math.max(0, 100 - (totalUsed / totalLimit) * 100) : 0;
-		return `${formatNumber(remainingPct)}% free${notReportedSuffix}`;
+		return `${formatNumber(remainingPct)}% free${disabledSuffix}${notReportedSuffix}`;
 	}
 
 	return `${limits.length + notReportedCount} accts`;
@@ -2086,6 +2440,9 @@ function resolveStatusColor(status: UsageLimit["status"]): "success" | "warning"
 }
 
 function renderUsageBar(limit: UsageLimit, uiTheme: typeof theme, barWidth: number): string {
+	if (limit.disabled === true) {
+		return uiTheme.fg("dim", "·".repeat(barWidth));
+	}
 	const fraction = resolveFraction(limit);
 	if (fraction === undefined) {
 		return uiTheme.fg("dim", "·".repeat(barWidth));

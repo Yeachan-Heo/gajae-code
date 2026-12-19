@@ -1,4 +1,5 @@
 import type * as childProcess from "node:child_process";
+import { gjcChildInheritedEnv, projectEnvLaunchProvenance } from "@gajae-code/utils/shell-config";
 import { FileLockAcquireError } from "../../config/file-lock";
 import {
 	type BrokerDiscovery,
@@ -10,12 +11,14 @@ import {
 import {
 	type BrokerLaunchHandoff,
 	type BrokerLaunchResult,
+	brokerWorkingDirectory,
 	launchBrokerViaHop,
 	launchBrokerViaPosixTrampoline,
 	reapFailedBrokerLaunch,
 	resolveBrokerLaunchMode,
 	withBrokerStartupLock,
 } from "./ensure";
+import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "./launch-environment-provenance";
 import { observeProcessIncarnation } from "./process-incarnation";
 import { resolveSdkInternalSpawnCommand } from "./runtime";
 
@@ -189,11 +192,13 @@ export async function launchAuthorizedBrokerSuccessor(
 						return { kind: "refused" as const, reason: "deadline_elapsed" as const };
 					const command = resolveSdkInternalSpawnCommand("broker-internal");
 					try {
+						const provenance = projectEnvLaunchProvenance(command.env, "live");
 						const env = {
-							...command.env,
+							...gjcChildInheritedEnv(command.env),
 							GJC_BROKER_RESTART_REQUEST: options.requestId,
 							GJC_BROKER_RESTART_DEADLINE: String(intent.expiresAt),
 						};
+						const cwd = brokerWorkingDirectory(command, options.agentDir);
 						const launchMode = resolveBrokerLaunchMode(process.platform, "discovery");
 						if (launchMode === "direct") throw new Error("Broker successor launch cannot use a fixture child.");
 						const timeoutMs = Math.max(0, Math.min(deadline, successorDeadlineAt) - Date.now());
@@ -203,19 +208,26 @@ export async function launchAuthorizedBrokerSuccessor(
 										{
 											command: {
 												file: command.file,
-												args: [...command.args, "--agent-dir", options.agentDir],
+												args: [
+													...command.args,
+													"--agent-dir",
+													options.agentDir,
+													BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+												],
 											},
-											...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+											cwd,
 										},
 										{
 											env,
-											cwd: command.kind === "bun-source" ? command.cwd : undefined,
+											cwd,
+											provenance,
 											timeoutMs,
 										},
 									)
 								: await launchBrokerViaPosixTrampoline(options.agentDir, {
 										env,
-										...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+										cwd,
+										provenance,
 										timeoutMs,
 										retainChildUntilPublication: launchMode === "darwin-trampoline",
 									});

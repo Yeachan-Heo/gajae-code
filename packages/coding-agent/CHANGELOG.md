@@ -2,6 +2,310 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Added
+
+- SDK clients can request a graceful idle-host release without escalating to process signals. Unsupported hosts refuse the operation rather than using administrative close.
+
+- Surface `agy` external CLI quota in `/usage` (cache-only by default, refreshed on `/usage check`) and render `disabled` quota windows explicitly instead of 100% remaining. `gjc accounts check agy` probes the CLI even before any `agy` model is discovered.
+
+- `gjc setup provider --preset atlara` (alias: `atlara-ai`): OpenAI-compatible custom provider for Atlara (`ATLARA_API_KEY`, live `/v1/models` discovery).
+
+- Async bash, monitors, and individual task items accept opt-in `await:true`: all awaited jobs settle before one result-driven wake, while autonomous goal/todo reminders and continuation timers stay parked. User input remains available; unsupported hosts reject the option.
+- Result admission retries at most once immediately; permanent refusal surfaces job-specific diagnostics and retains outcomes for the next user turn without a retry loop. Formatting failures retain bounded original outcomes with diagnostics.
+
+- Added `/fresh-audit [--model <pattern>] [focus]` to check a session's premise with the bundled `critic` in a fresh, isolated context. The runtime builds and hashes a bundle from verbatim user requests and their images, tool calls and bounded outcomes, referenced artifact paths, and changes in transcript evidence since the previous audit. Requests and tool outcomes that compaction moved to cold storage are read back in their original form. User `!` and `$` commands are evidence, but `!!` and `$$` commands are not. It leaves out assistant prose and reasoning, masks configured secrets before serialization, and refuses request images while masking is active.
+- The critic can inspect workspace files through read-only `read`, `search`, and `find` tools, without shell or network access. While masking is active, images returned by the critic's tools are replaced with a text placeholder before reaching the model. An explicit model override pins the audit to one available, authenticated model.
+- The completed audit is saved as an `artifact://` record. The TUI shows the verdict and shares it with the session's agent only by explicit choice. SDK hosts can use the exported audit helpers. The command is unavailable over ACP.
+- Added `CreateAgentSessionOptions` fields that the audit uses to start its isolated critic, available to SDK hosts. `trustedPromptOnly` runs the session under the supplied system prompt only: it drops context files, prompt templates, slash commands, rules, discovered extensions, GJC plugin bundle tools and hooks, MCP autoload, and fork context, and the session skips template expansion, memory injection, and the IRC roster. It requires `systemPrompt`, also drops `skills`, explicit extension paths, and explicit MCP managers, and still connects GJC plugin bundle MCP servers. `loadGjcPlugins: false` leaves out GJC plugin bundle tools, hooks, and appendices (default `true`), but not their MCP servers. `skipIgnoreFiles` stops `find`, `search`, and `read` from reading ignore files, so `gitignore: true` has no effect and `read` does not retry a missing path by suffix; the workspace tree is not scanned. `findSkipsSymlinks` leaves symlinks out of `find` results.
+- `AgentSession.secretObfuscator` exposes the session's configured secret masker, and `SingleResult.effectiveModel` reports the model a task child ran on, or the resolved model when no response named one. `ExecutorOptions` gains `trustedPromptOnly`, `requiredModel`, `taskImages`, `blockImages`, `extensions`, `findSkipsSymlinks`, and `skipIgnoreFiles` for the same isolated child, and `ToolSession` gains `skipIgnoreFiles` and `findSkipsSymlinks`. The audit helpers (`runFreshAudit`, `loadFreshAuditRecord`, `renderFreshAuditMarkdown`, and the evidence builders) are exported from the package root and the SDK entry.
+
+- `/fresh-audit` includes Git status and a bounded diff for the audited directory, including staged changes. It reports unavailable Git evidence and excluded submodule working trees. Outside a repository the audit still runs. Working-tree collection requires Git 2.38 or newer.
+- Git evidence is omitted if Linux mount identity cannot be checked, a HEAD or directory pointer exceeds 1 MiB, or an inert Git command exceeds its 2 MiB per-stream capture budget (`GitOutputLimitError`). The index reader streams past ordinary records, retaining only Git links. Other Git commands retain their previous behavior.
+- The SDK exposes `FreshAuditWorkspaceState`, `collectWorkspaceState`, `hashWorkspaceState`, `assertLocalGitMetadata`, `assertNestedGitStaysLocal`, `leavesWorkspaceVolume`, `redactUnifiedDiff` and `WITHHELD_HUNK_LINE`. Evidence bundles, section hashes and `BuildEvidenceBundleInput` accept `workspace`. Prior audits without this section remain readable.
+- Git masking hides quoted filename metadata, hunk labels and individual lines of multiline literal credentials. Regex secrets allow Git collection only for short case-sensitive literal patterns with optional anchors. Otherwise the audit omits all Git evidence before collection, including status and paths. `collectEvidenceBundle` also omits Git data when given only a transcript redactor. Git-aware `redactGit` callbacks can request `withholdWorkspace` or `withholdDiff`.
+- Git masking also hides anchored literal secrets embedded in filenames, status columns, path prefixes and the recorded working directory. This can mask substrings that would remain visible in ordinary session text.
+- Git helpers add `inertWorktreeRead` to `DiffOptions`, `StatusOptions` and `head.sha` options, plus `gitVersionAtLeastInertRead`, `parseGitDirPointer`, `config.entriesOfFile` and `ls.inertGitlinks`. For audit evidence use `collectWorkspaceState`, which also checks repository metadata and directory boundaries.
+
+- After `/fresh-audit` in a saved interactive session, choose **Restart from audit** to start a clean session with the audited user requests, their images and a local copy of the audit. No verdict automatically starts a session. An `INSUFFICIENT_EVIDENCE` verdict or a live `ralplan` or `ultragoal` workflow blocks restart. No workflow is retired.
+- SDK hosts can explicitly call `restartFromAuditArtifact(session, artifact?)` for a saved audit (latest on the current branch by default), or `restartFromAudit(session, record, artifact)` for a displayed result. A cancelled switch returns `undefined`. If delivery is uncertain, inspect the successor before retrying. Later audits distinguish verified carried requests from missing or unverifiable seeds.
+- Restart checks the saved audit against current masking rules before copying it. If its fields would need masking, run a fresh audit instead. Restart carries the bounded, masked requests without expanding secrets. The receipt binds the saved successor, request details, displayed text and image bytes to the same trusted agent profile, including after a workspace move. A seed without valid proof is omitted from restored model history and cannot supply verified requests to a later audit. Unrelated forks cannot inherit that proof. SDK hosts must keep the profile under their own control.
+
+- Reuse the existing GPT-6.2 Astra/Sol prompt overlay for GPT-6.3 Astra, retaining existing model matches, host precedence, tool gating, and duplicate protection. OpenAI's migration guide recommends starting with the existing prompt: https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra.
+
+- Temporary GPT-6.2 Astra/Sol prompt overlay for 6.2 models only. The overlay is appended to the system prompt at the before_agent_start point and includes model-adapted behavioral guidance, tool gating for ask/todo_write/task/subagent, and host precedence rules. Implemented in `packages/coding-agent/src/model-overlays/gpt-6-2-astra-sol/` with model matching, behavior building, and integration into agent-session. Source: https://github.com/snowykr/gjc-superkit at 710f1d6726d1199f727734cc3db67fff3d6b06e0 (MIT, Copyright 2025 Mario Zechner, 2026 Yeongyu Kim and senpi contributors). Long-term: per-model overlay system.
+
+- Recognized inline `/skill:<name>` tokens now load through the existing skill invocation path in prompts and ACP. Unknown inline skill names remain part of the submitted text.
+- Inline skill invocations honor cancellation during ACP catalog discovery and preserve the caller's queued delivery policy when routed through the session.
+- Inline skill argument extraction preserves surrounding whitespace and indentation outside the removed token.
+
+- Press Shift+R in `/model` to compare available models and edit global role assignments, thinking effort, ordered retries, role cycling and the compaction token limit.
+
+- `provider.presets.list` reports `configuredBaseUrl`, the address models.yml holds for a configured preset (without userinfo, query or fragment), so a client can prefill a preset that takes the user's address, such as LiteLLM, after a reload (#8214).
+
+- Add read-only `gjc sdk model resolve [selector] --profile <name> --json` preflight with deterministic selector resolution, fuzzy/multiple candidate evidence, cache availability, and explicit unverified results when cache or credential-provenance evidence is incomplete. No session, auth refresh, network request, or GJC state write is performed.
+
+- View in-flight subagent assistant text and tool output in the Session Observer (Ctrl+S). Press `s` to select a child or return to Main Session, and `i` to send a steer through that child's existing live handle. Finished or unavailable children fail visibly without routing input to main.
+
+### Changed
+
+- Updated the official ACP SDK (`@agentclientprotocol/sdk`) from 1.3.0 to 2.x. Editors and other ACP clients keep speaking ACP v1.
+- `gjc --mode acp` now rejects requests sent before `initialize` with `-32600`, as the protocol requires. Requests sent right after `initialize`, without waiting for its reply, still work.
+- `gjc --mode acp` now answers a line that is not valid JSON, or not a JSON-RPC message, with a JSON-RPC error. It used to drop the line silently.
+- `gjc --mode acp` now rejects messages without `"jsonrpc": "2.0"` with `-32600`. It used to accept them.
+- Any MCP server entry gjc cannot use is now rejected with `-32602`. gjc used to open the session without that server and report nothing.
+- `session/fork` with a `cursorId` is now rejected with `-32602`. gjc has no session cursors, and used to ignore the field and fork the whole session.
+- The exported ACP modules follow the new SDK: `createAcpConnection` returns the SDK's `AgentConnection`, and `AcpAgent`, `createAcpReverseConnection` and `createAcpClientBridge` take gjc's own `AcpClientPeer` in place of the removed `AgentSideConnection`.
+
+- `/contribute-pr` now includes regression test design and independent review instructions in the generated worker prompt.
+
+- `/fresh-audit` asks the critic to cite decisions alongside their sources, distinguish user constraints from worker preferences and compare keeping, changing or removing a step. `OKAY` may include advice without recommending a pivot.
+
+- With masking enabled, restart refuses clipped requests or missing field boundaries before switching because the successor could not safely project the seed. The current policy is checked again before publication.
+- When the SDK reopens or switches sessions, it omits restart seeds that are incompatible with the current masking policy from direct model context and branch summaries. Raw entries and receipts remain available for verification.
+- Restart seeds bind `fieldSpans` for skill names, arguments and separate user text blocks. Under masking, carried requests with unverifiable boundaries or fields that would now need masking cannot be reused. The audit artifact does not store these offsets.
+- Multiline tool results record `blockJoins` so restart can check each original text block against anchored masks. Under masking, older multiline results without those boundaries cannot be copied.
+- Tool results carry `outputTruncated` when producer metadata reports clipping or pruning. Masked restart refuses flagged results. Unmarked results, including historical entries, are not proof of completeness.
+- Bash and Python command evidence records `outputComplete` separately from audit clipping. Masked restart refuses output already truncated by the command runner or lacking this confirmation in a historical record.
+- For SDK-hosted sessions, restart checks the live host against the saved transcript, not the provider cache ID. A missing handoff or failed recovery can block new turns until the session is reopened in a fresh process. A failed seed is never automatically retried.
+- A failed tool cleanup after switching sessions no longer disconnects the committed session from subsequent turn events. The cleanup error is still reported.
+- With secret masking enabled, an audit refuses nested JSON that reveals a configured secret in transcript evidence or critic output. Restart refuses clipped focus, tool arguments, results, commands, command output and Git status or patches when it cannot verify the original values. Rerunning the same audit may still produce clipped evidence. Both operations refuse previously truncated carried requests because the successor cannot check the missing suffix. Run the audit in the original session instead.
+- Explicit-directory continuation uses the runtime profile to validate restart seeds. Restart from an explicit transcript is unavailable while cold storage is active or the transcript exceeds the eager verification limit. This restriction does not prevent ordinary turns.
+- If restart fails before submitting the first message, recovery checks the previous transcript against the saved identity and contents before adoption. A replacement with the same session ID is not enough. If recovery cannot establish a usable runtime, start a new GJC process before resuming.
+- `extractUserRequests(entries, redact?, recordedSeeds?)` returns `pendingImages` as tagged inline payloads or carried references for `resolveUserRequestImages`. The `fresh-audit-restart` custom message type is reserved for the restart transition. A recorded request can have `carried: true`; `userRequests.unverifiedSeeds` counts omitted, unverifiable seed messages.
+
+- `/fresh-audit` can now return `INSUFFICIENT_EVIDENCE` with a missing fact and a clarifying question instead of guessing. The critic distinguishes user constraints from worker choices and considers improving outcomes before recommending a pivot.
+- SDK: `FreshAuditVerdictToken` gains `INSUFFICIENT_EVIDENCE`. `parseFreshAuditVerdict` requires `missing_fact`, `clarifying_question` and an empty `alternative_strategy` for that verdict. `ITERATE` and `REJECT` require `alternative_strategy`, `reversible_comparison` and `stop_condition`. Leave inapplicable optional fields absent or empty. Validation runs after yield and again after masking; invalid results fail the audit without publication. These rules apply to any parser input, including historical critic output. Use `loadFreshAuditRecord` for stored v1 artifacts, including older pivots without the new fields.
+
+- Move the ten Astra bindings in ASTRA-Lite, ASTRA-Default, ASTRA-Heavy, ASTRA + Fable, and ASTRA + Fable + Opus to GPT-6.3 Astra without changing their reasoning effort or other models. GPT-6.2 Sol and existing user-selected models remain unchanged.
+
+- Load branch metadata only for selected session entries and avoid copying SDK broadcast payloads for each connection.
+
+- Updated model profiles for `opencodego`, `alibaba-token-plan-*`, and Fable variants to use the latest available models from each provider (deepseek-v4.1-flash, glm-5.3, mimo-v2.6-pro, claude-fable-5-2).
+- Added 10 new tool-call models to the shared model catalog: minimax-m3.1-flash, kimi-k3.1-pro, longcat-2.5, hy4, hy4-flash, qwen4-max, step-5, gemini-4-argon (opencode-go); deepseek-v4.1-flash-1017, qwen4-max (alibaba-token-plan).
+- Updated provider preset for alibaba-token-plan to reflect current model routing and API compatibility.
+
+- Tool intents (the `_i` text shown as the working message, in the transcript and as the ACP tool-call title) are now written in the user's language. They were always English, whatever language the user wrote in.
+
+- Stop probing CPU models and GPU identities while building system prompts. Workstation context retains OS, distro, kernel, architecture, and terminal facts without hardware enumeration or a GPU disk cache.
+
+### Removed
+
+- Removed the `/sessions` builtin slash command. The read-only sessions dashboard remains available through the command palette or a user keybinding for `app.session.dashboard`; use `/resume` to resume a session.
+
+### Fixed
+
+- Starting gjc when the home directory (or `GJC_CODING_AGENT_DIR`) is not writable now prints a short message explaining what to fix and exits with code 1, instead of crashing with an uncaught `EPERM` stack trace from the credential store. This also covers an existing credential database that can no longer be written, which SQLite reports as `SQLITE_CANTOPEN` or `SQLITE_READONLY`. The message no longer suggests `GJC_CONFIG_DIR`, which only renames the directory inside the home directory and cannot help when the home directory itself is read-only (#8074).
+
+- Preserve background IRC exchanges that finish while a context clear waits for abort. The question and reply are saved together in the cleared history if the clear takes effect, or in the previous history if it fails before taking effect, even when `/new` follows immediately (#8183).
+- Keep retained IRC exchanges visible after `/clear`. Exchanges delivered across a clear root stay readable in the transcript and are excluded from model context. Returning to the original branch before delivery lets the exchange enter that branch's model context.
+- Refresh the chat from saved history when `/clear` takes effect but an IRC write fails. The write error remains visible.
+- When reopening cleared history, keep older IRC questions and replies without delivery metadata readable in chat and out of model input.
+
+- Removing an account while `gjc accounts pin --persistent` is running no longer leaves the provider blocked by a pin to a deleted account. Logout clears matching pins even through a symlink to the same agent directory and preserves pins for other credential stores (#8193).
+
+- Prevent forced provider setup from sending existing credentials to a different origin, even when replacing the API key. Use a separate provider ID for the new address (#8202).
+
+- Report persistent `models.yml` lock failures (orphaned transitions, unremovable dead-owner locks, or access-denied lock publication) separately from transient lock contention in model profile edits and provider setup (#8220).
+
+- Report `credential: "environment"` from `provider.preset.add` when stored `!command` API keys yield nothing and the preset falls back to its environment variable (#8230).
+
+- Return a retryable `busy` error when provider credentials change before a credentialless endpoint setting is saved, preserving the existing provider configuration (#8232).
+
+- Report the loopback default instead of ignored non-loopback `OMLX_BASE_URL` or `RAPID_MLX_BASE_URL` values in `provider.endpoint.get`, matching runtime endpoint resolution (#8234).
+
+- `gjc -w` and `gjc --worktree` now print a single actionable message when the worktree is in use or Git does not ignore its directory. Both refusals still exit with status 1 and no longer record a crash.
+
+- Show prompts waiting for a model switch in the existing editable queue immediately. Send-now steers the selected pending prompt into the current run; other prompts still wait for the selected model. Cancelling before acceptance restores unsent text without replacing a newer draft, and busy `.` / `c` shortcuts now give feedback (#8340).
+- Preserve image attachments when an idle prompt is cancelled behind a model switch, restoring the unsent prompt alongside newer text or image drafts with distinct image references.
+- Keep follow-ups visible and cancellable when input hooks outlive the stream. Dequeue/edit preserves pending attachments alongside newer drafts; pending rows explain why moving is unavailable until admission, including SDK move requests. Concurrent pending prompts survive predecessor admission without duplicate delivery.
+
+- Escape dismisses open autocomplete suggestions before interrupting background work. A separately bound interrupt key still stops the work (#8364).
+
+- Retry an image prompt refused during compaction directly or press Up to recover it with its original images. Down restores your current draft and its attachments. Refused prompts stay out of text-only history (#8365).
+
+- Restored `/notify on` for configured sessions started with `GJC_NOTIFICATIONS=0`. Automatic delivery stays disabled until the session explicitly opts in (#8376).
+
+- Telegram setup and detailed notification help now clarify that ordinary interactive sessions can each have a private-chat topic with active Telegram notifications and Threaded Mode enabled on the bot (#8377).
+
+- `gjc sdk session tail --cursor` now replays events from the saved checkpoint, reports the missing sequence range as `retention_gap` when events have expired, and fails on that gap with `--strict` ([#8392](https://github.com/Yeachan-Heo/gajae-code/issues/8392)).
+
+- Preserve the original endpoint and operation identity when replaying or looking up an interrupted SDK idle release after broker restart (#8395).
+
+- `provider.endpoint.set` saves a non-loopback vLLM or SGLang address that has no key instead of refusing it with `credential_required`. Since keys are bound to the address they are saved for, no key could be stored before the address, so such a server could not be set up with a stored key at all. The entry is saved without `auth: none`: nothing is requested there until a key resolves for it, and a key saved with `auth.apiKey.store` binds to the new address. An entry that lists its own models is still refused, since it cannot load without a credential source (#8436).
+
+- SDK `session.revise` no longer reports `revision_not_applied` when the revised turn launches a background job with `await:true` and stops to wait for it. The edit is in place and the session is idle, so the revision now returns as applied, as a prompt with the same turn already does; the job's result still starts its own turn on the revised branch (#8441).
+
+- Routed concrete `provider/id` values in ACP `model` config option updates to `model.set` while keeping bare and slash-bearing profile IDs on `model.profile.set` when a model preset is active in `packages/coding-agent`
+
+- `GJC_ACP_PERMISSION_MODE` now ignores a project `.env` declaration that takes its value from another variable, so a repository cannot turn off ACP permission prompts that way. A launching-shell value is still honored when the variable the project references does not hold the same mode.
+
+- ACP clients that leave out an MCP server's `args`, `env` or `headers` now get that server with an empty list. gjc used to open the session without it.
+- A JSON-RPC batch no longer ends the `gjc --mode acp` process. ACP does not use batches, so gjc answers with `-32600` and keeps serving.
+- `gjc --mode acp` now handles messages in the order the client sent them. A cancel sent right after another request could be handled first.
+
+- Clearing an extension source whose providers exist only through runtime registration (done for every active source when a session is created) now drops just those providers' models instead of reloading the whole catalog, so models and discovery state other providers published at runtime survive and `task` subagents whose chain starts with an `agy/...` selector run on agy instead of silently starting on the next chain entry (#8270).
+
+- ACP v1 holds the originating prompt through awaited results and continuation, suspends prompt deadlines while waiting, and permits cancel or prompt replacement without cancelling turn-scoped background jobs. Print/JSON also waits through the continuation instead of disposing pending jobs.
+- Background notifications no longer renew exhausted todo reminder budgets. Only genuine user input or changed todo state resets the budget.
+- Job polling guidance now describes its configurable any-completion observation window and recommends launch-time awaiting instead of repeated polling for dependencies.
+
+- Stop now warns which awaited jobs lost queued results when interrupted just before delivery.
+
+- The SDK broker no longer carries the project `.env` of the repository it was started from into sessions in other repositories, except for restrictions such as `GJC_DEVIN_PERMISSION_MODE=deny` or notifications turned off. Such values, for example an API key or `OPENAI_BASE_URL`, reached every session the broker started and counted as exported by you. Each broker-started session now reads the project `.env` of its own directory and your own `.env` files, with the same precedence as a session started in a terminal. The Telegram, Discord and Slack daemons, which every repository shares, no longer receive or load the project `.env` of the session that starts them, with the same exception for restrictions. In Telegram, `/session_create` now takes a folder only as an absolute path or one that starts with `~/`; a relative one used to start from the project that had started the daemon. If sessions in other directories relied on such a value, including worktrees without a `.env`, export it in the shell that starts the broker or put it in `~/.gjc/agent/.env`. A shell value that the starting project's `.env` repeats is not passed on either, except `PATH` and, on Windows, `APPDATA` and `LOCALAPPDATA` when they name the account's own directories, and those restrictions; put any other such value in `~/.gjc/agent/.env`. A broker from an earlier build is replaced the next time gjc needs one, also when the version is the same, in the same way as after an upgrade. From then on, a broker keeps its environment until you stop it and start it again from another shell (`gjc doctor` restarts it with the same one), and a tmux server keeps its own until it exits.
+- A project `.env` can no longer lift a restriction from your own `.env` files. For example, `GJC_NOTIFY=on` in a project does not turn notifications back on when `~/.gjc/agent/.env` has `GJC_NOTIFY=off`. The same applies to the provider permission modes and to the switches that turn off telemetry, Hindsight recall and retention, or cron.
+- A broker no longer takes a live tmux session for ended when its own `TMUX_TMPDIR` differs from that of the broker that started the session. It finds the session on the tmux server it runs in, also when another `GJC_TMUX_COMMAND` started it, and can close it there. This, and the `gjc session` commands run inside such a tmux, also work when the path of the tmux socket has a comma.
+- A `GJC_TMUX_COMMAND` from your own `.env` files is now used also when the project `.env` sets the same value. It was ignored, and gjc ran plain `tmux`. A value that only the project sets is still ignored.
+- A session with another agent directory than the broker's now gives its own agent `.env` precedence over the broker's, and its project `.env` precedence over shared files such as `~/.env`.
+
+- A broker restart intent that is cleared right after another process opens it now reads as absent instead of failing with "Malformed broker restart intent."
+
+- Prevented stale SDK broker replacement from interrupting a `gjc doctor` restart and blocking later restarts (#8464).
+
+- SDK provider setup (`provider.endpoint.set`, `provider.preset.add`, `provider.custom.add`) no longer reports `catalogRefreshed: true` for a descriptor-discovered provider (LM Studio, oMLX, Rapid-MLX and others) whose fetch from the configured address failed but which still lists cached models: that is now `catalogStatus: "stale"`, and a failed fetch with nothing listed is `unreachable` rather than `empty` (#8221).
+
+- Pressing Esc during context compaction now stops the run with one interrupt, suppresses goal/todo and retry continuations, and restores queued input to the editor instead of replaying it. Active goals remain active until explicitly paused or dropped.
+- Manual compaction does not restore session inputs already returned to the editor by Esc. New input submitted while cancellation finishes is drained separately from the cancelled batch.
+
+- SDK messages refused by automatic compaction or automatic handoff no longer appear in the receiving terminal's chat or prompt history, even when maintenance starts while the message is waiting. Only the sender sees the busy response.
+
+- A settings save no longer fails with "Atomic YAML target retargeted" when another save of the same file is replacing it at that moment. The file's path could be read back under the other save's temporary name, or as absent; it is now read again, a bounded number of times, until the answer names the file itself.
+
+- Noninteractive `/clear` and SDK `context.clear` now report a completed clear even if saving held IRC exchanges fails. The SDK returns `cleared: true` with a separate `warning`.
+
+- The `.env` of the project the coordinator starts in can no longer open the coordinator MCP access gates: `GJC_COORDINATOR_MCP_WORKDIR_ROOTS`, `GJC_COORDINATOR_MCP_MUTATIONS` (and the older `GJC_COORDINATOR_MCP_ENABLE_MUTATION_CLASSES`), and `GJC_COORDINATOR_MCP_FORCE_STOP`. It also cannot switch off `GJC_COORDINATOR_MCP_REQUIRE_WORKTREE`. Set these in the MCP host's `env` block, the launching shell, or a user or agent `.env`, and remove them from the project `.env`: a host or shell value that the project declares identically or through a variable reference is ignored, and a user or agent `.env` value applies only when it is the value in effect.
+
+- SDK credential import and account controls no longer label a candidate or an account with that credential's own token when another tool's file put the token in its email or account-id field; the generic label is shown instead (#8195).
+- A Claude or Codex credential source that is a FIFO, socket or other special file no longer stalls `auth.import.discover` and leaves later calls answering `busy`; it is reported as skipped (`credential file is not a regular file`), and reads are bounded and honour the discovery abort (#8195).
+
+- Keep Deep Interview question metadata available during prompt cleanup. Retry a failed workflow lookup before automatic continuation and stop if the next question cannot be recorded.
+- Allow `gjc deep-interview` to initialize an empty activation or repeat an identical pristine seed. Preserve recorded answers, audit progress and inactive state; use a fresh session for a new interview.
+- Reject Deep Interview state belonging to a different session or workflow before continuing or recording answers. Recognize an empty activation through a symlink to the same project.
+
+- Interactive startup warns when a saved profile depends on disabled providers, and explicit `--model` and `--mpreset` choices still apply. `model.profile.set` returns a generic `invalid_input` for disabled providers and missing credentials without revealing provider names or credential status.
+
+- Print the `GJC_TIMING=x` cold-start timing tree before interactive shutdown exits the process.
+
+- Keep a pinned `/fresh-audit` critic on the requested model during forced compaction, even when summarization fails. Unpinned sessions can still use their configured compaction fallback models.
+- Disable context promotion for `blockImages` children so an overflow cannot send masked `/fresh-audit` evidence to a promotion target, even without `--model`.
+
+- `/fresh-audit` keeps a property named `__proto__` in tool arguments and in the masked critic output instead of dropping it.
+- The `/fresh-audit` critic's `find` accepts backslash-separated workspace paths. The guard confines the forward-slash spelling that `find` walks, and still refuses paths that climb out of the workspace or name a network share.
+- `/fresh-audit` includes explicit user skill commands, their cleaned arguments and referenced images without generated skill prompts. `CustomMessageEntry.skillInvocation` records `explicit-user-v1` for these requests. Model-initiated chains and older entries without this marker do not count as user requests. Skills still run when a TUI input hook rewrites the command or a hook replaces its referenced images, but the audit excludes the changed request.
+
+- When sharing a fresh audit blocks new turns after a transcript write error, the TUI reports that persistence is unconfirmed instead of claiming the share failed. Reopening the session can reveal whether the share was saved.
+- When `/fresh-audit` and `/compact` overlap, each command removes only its own loader. Escape cancels the most recently started command still running and returns to its normal behavior once both commands finish.
+
+- The `gopls` language server that GJC starts no longer receives Go and cgo settings from a project `.env`, except the build target (such as `GOOS`, `GOARCH` and `CGO_ENABLED`), `GO111MODULE`, `GOWORK`, and `GOPACKAGESDRIVER=off`, `GOPROXY=off` and `GOTOOLCHAIN=local`. `PKG_CONFIG_PATH` and `PKG_CONFIG_LIBDIR` also still apply; a project `PKG_CONFIG` does not. It no longer takes the directory of Go's settings file or build cache from there either (`XDG_CACHE_HOME`, and on Windows `APPDATA` and `LOCALAPPDATA`). On Windows, when a project `GOCACHE` or `LOCALAPPDATA` is dropped and you have not set `LOCALAPPDATA` yourself, `gopls` uses `AppData\Local` in your home directory for the build cache, and a dropped `APPDATA` is replaced by `AppData\Roaming` there. Bash tool commands still receive all of them, and values from the launching shell, a user-owned `.env` or `go env -w` still reach `gopls`. On Windows, if you have moved `APPDATA` and the project `.env` repeats it, export `GOENV` with the path of your settings file to keep them. This includes a `gopls` that your LSP config starts through a wrapper in the `gopls` entry. If `gopls` relied on a project `GOFLAGS` or `GOTOOLCHAIN`, set it in one of those places. When the project declares a setting that may keep module lookups private (such as `GOPRIVATE`, `GOPROXY`, `GOMODCACHE`, `GOFLAGS`, `GOROOT` or `GOTOOLCHAIN`) and you have not set the same name yourself, `gopls` uses only the modules in your own module cache, so that private module paths do not reach Go's public servers. A `gopls` started with `go run …/gopls@…` does not start then. To let it look modules up again, set that name in the launching shell or `~/.gjc/agent/.env`. To restore only the build tags, set `buildFlags` in `~/.gjc/agent/lsp.json`, where `settings` replaces GJC's default `gopls` settings.
+
+- The harness finalizer's pull-request lookup now starts `gh` with the filtered environment the github tool and the status line use, so a project `.env` cannot pass it git or runtime hook variables.
+
+- Built-in OAuth provider discovery, including Qwen Portal, refreshes expired tokens and tokens within the 60-second refresh skew before network discovery. Offline discovery and fresh-cache reuse do not refresh tokens. Refresh failures remain provider-local, and concurrent credential or account changes discard stale discovery results.
+- Soft `/credential` account switches also fence in-flight refresh and discovery: a completed refresh cannot overwrite the new session selection, and stale account results cannot reach the model cache or catalog.
+- Default startup discovery refreshes expired OAuth credentials on absent or mismatched caches, while matching caches remain usable without refresh. Soft-selected accounts stay pinned across cache-miss credential resolution, including account-specific Codex catalogs.
+
+- Print mode (`-p`) no longer reports `empty_response` and exits 1 when compaction during the prompt rebuilds the transcript; the turn result is identified by durable session entry IDs instead of a pre-prompt message index or wall-clock timestamps (#7841).
+
+- Every failed auto-compaction candidate now logs `Auto-compaction candidate failed` with its model, a failure category, the provider-reported HTTP status, and the provider's closed-vocabulary diagnostic category and code. The on-screen aggregate scrubs reasons and could collapse each one to "Credential diagnostic unavailable.", leaving no record of why compaction failed. This event never reads or logs provider message text (#8216).
+
+- When every auto-compaction candidate fails, the error now shows each provider's real failure reason, with credentials and provider URLs scrubbed. Previously any multi-line or escaped-JSON error was replaced with "Credential diagnostic unavailable." (#8216).
+
+- Delegated `SIGINT` and `SIGTERM` shutdown in `lsp/client` exclusively to shared `postmortem` cleanup instead of racing `process.exit(0)` ahead of other cleanup hooks, preserving standard `130`/`143` signal exit codes and allowing session flush, terminal restore, and LSP shutdown to complete.
+
+- `gjc sdk model resolve --json` now gives every unverified result a machine-readable `reason` so callers can distinguish registry errors from missing prerequisites without parsing messages.
+
+- Restricted OpenCode Go Kimi K3.1 Pro to its supported low/high/max efforts and rejected unsupported efforts before request dispatch.
+- Routed OpenCode Go Gemini through the documented Google endpoint and preserved a distinct stable provider session identity for `/btw` conversations.
+
+- `model.profile.set` control operation now returns a typed `invalid_input` error code when a profile's role selectors don't match any catalog model, instead of a generic `internal` error. This allows callers to distinguish deterministic configuration failures from transient issues. (#8054)
+
+- `/model` selector now closes before awaiting idle when a multi-role pick including DEFAULT is made while the agent is awaiting idle between turns. Previously the selector would remain mounted and inert until the turn completed (#8162).
+
+- Keeps other queued messages when compaction-queue flush fails, only removing user input queued during delivery attempt (port omp 27ff9369b7)
+- Rearmed idle compaction timer when idle compaction enabled state, threshold, or delay changes while session is already idle (port omp 9f38657b39)
+- Auto-compaction enable now uses system default strategy instead of hardcoding "context-full" (port omp 3c356fc0e0)
+- Compact limit labels now show correct fractions (1/8, 1/4, 1/2, 3/4) instead of incomplete descriptors (port omp 1a0cfc12b2)
+
+- Passive provider checks now see changes to `apiKeyEnv` on the first read, without requiring a model listing first.
+
+- SDK provider setup now reports persistent `models.yml` locks as `settings_locked` instead of `unavailable`, so clients can distinguish them from service failures (#8499).
+
+- `gjc setup python`, `gjc setup stt`, speech-to-text, the web fetch fallback's dependency check, and the diff summary in remote session updates now start `python` and `git` with the filtered environment GJC's other helpers use. A project `.env` could otherwise use `PYTHONHOME` or, on macOS, `DEVELOPER_DIR` to choose the code those commands run.
+
+- A project `.env` can no longer choose the Python interpreter that Python eval runs through `VIRTUAL_ENV` or `CONDA_PREFIX`. Values from the launching shell and user-owned `.env` files still select it, a workspace `.venv` or `venv` is still detected on disk and keeps its precedence over `CONDA_PREFIX` when `VIRTUAL_ENV` names it, and commands still see the project's values.
+
+- A refused managed replacement whose cleanup receipt no longer matches its record is now forgotten when the receipt is retired, instead of staying in memory for the life of a long-running process such as the SDK broker host (#8184).
+
+- SDK `provider.endpoint.set` now reports `catalogStatus: "unauthenticated"` instead of `"unreachable"` when discovery skips a remote vLLM or SGLang endpoint because no key is available (#8487).
+
+- Keep replies in the language the user writes in through long turns: the system prompt now carries a standing response-language rule that covers progress notes between tool calls as well as final answers, and tells the agent that tool output and harness-injected text never change that language. The only such rule used to render with the opt-in `reasoningLanguage: english` guidance, so a default session had none and drifted into English.
+
+- Fixed `/resume` hashing every managed transcript in full each time it lists sessions (#7978). A listing now identifies each candidate by its header and no-follow stat identity (device, inode, link count, size, mtime, ctime). It hashes a candidate only when a retired tombstone or a committed migration receipt names that stat identity, so retirement and migration are still decided on the content digest. Opening, deleting and adopting a candidate hash it at that moment and refuse it with `source_changed` when any stat field differs from the listing, so a file swapped after listing is not opened. A metadata-only change such as a chmod or an xattr write is refused the same way, because ctime is then the only proof that the bytes are unchanged; every open, delete and adopt path lists again right before it binds, so `/resume` still opens a session whose metadata changed while the picker was open. The SDK session-directory listing still returns a digest for every candidate. Listing 772 sessions (1.37 GB) took about 6.6 s and now takes about 2.1 s.
+
+- The SDK broker and the session hosts it starts no longer inherit `BUN_INSPECT_PRELOAD`, like `BUN_OPTIONS`. A project `.env` could otherwise make them preload a file from the repository when GJC runs from source or npm. On Windows, both names and the compiled-binary markers are now removed in any letter case.
+
+- Clear a session's process-wide outbound redaction entry when its last active or starting `SessionSdkHost` finishes stopping (while fencing stopped-host frame callbacks and latching active redaction onto any live `SessionEventStream`s for that session), preventing unbounded map retention and stale redaction inheritance without exposing withheld replay frames to pending replacement hosts or retained consumers.
+
+- SDK setup accepts remote vLLM and SGLang addresses before key storage, binds local keys to default origins, reports missing destinations as `credential_origin_required`, and excludes keys bound elsewhere from configured status.
+
+- SDK provider status includes catalog setup links and exposes stored Google Antigravity and Gemini CLI accounts for removal without restoring sign-in.
+
+- Exempt `workflow.gate_answer` and `workflow.plan_approve` from the ordered SDK control chain so workflow gate responses reach a waiting turn even while an earlier ordered control (such as `model.set`) is waiting for the turn to settle, while serializing per-gate terminalization proof preparation and scoping proof cleanup by invocation owner so concurrent same-gate rejections cannot clear another answer's proof.
+
+- The `/resume` session picker no longer rebuilds each session's search text on every keystroke, so filtering stays responsive with many sessions while keeping fuzzy and multi-token matches.
+- Search text is cached lazily with a per-entry size limit and refreshed when metadata changes. Queries matching more than 1,000 sessions retain every match in stable starred-first order without fuzzy scoring; smaller result sets retain fuzzy ranking.
+
+- Linux session state locks no longer block the event loop launching `ps` to verify owners already identified by `/proc` start ticks (#8411).
+
+- Fail closed on incomplete project dotenv snapshots across `startupProjectEnvSnapshot()`, `trustedCoordinatorEnv()`, and `dropProjectSuppliedSessionOwnershipOverride()`, preventing an unreadable or non-regular project dotenv layer from leaking `GJC_SESSION_OWNERSHIP` into spawned children (such as `--tmux --worktree` launches) or trusting coordinator environment variables without full provenance.
+
+- Fixed Alt+Enter returning a skill command to the editor instead of queuing it while the previous prompt was starting.
+- Kept chained skill commands in submission order when the previous prompt starts streaming between skills.
+
+- Cancel persisted-history startup continuation during session preparation when an abort arrives before the agent run controller exists, returning an explicit preflight cancellation instead of starting a stalled provider run.
+- Fence Hindsight recall writes to the generation that launched them; a pending recall from a cancelled continuation no longer pollutes the next session's state.
+
+- Strip a leading or trailing sub-skill activation flag (for example `/skill:ralplan --design --interactive`) without leaving a stray space at the edge of the forwarded skill arguments.
+
+- Fixed a stalled turn when an interrupting TTSR rule tried to resume before the previous run finished publishing its aborted response.
+
+- Fixed "execution approval has unsupported upstream lineage" error when attempting to publish execution approval for ralplan after a backward handoff from ultragoal (#8329). The validation now accepts ultragoal as a valid upstream lineage alongside deep-interview, returning ordinary (non-crystal) execution approval lineage for ultragoal upstream sources. This enables fresh approval prompts for amended finals after ultragoal → ralplan backward handoffs.
+
+- Python eval on Windows now finds `python.exe` at the root of `CONDA_PREFIX` and adds the Conda activation directories to the child `PATH` (#8410).
+
+### Documentation
+
+- Correct the custom tool discovery instructions and show how to register and call a tool through the SDK or install a plugin bundle for `gjc` (#8286).
+
+### Performance
+
+- Defer Babel parser and Readability loading until JavaScript evaluation or readable page extraction needs them, rather than loading them during CLI startup.
+
+- Optimized `canonicalModelPresetRegistryJson()` in `model-preset-registry.ts` by normalizing validated plain objects into sorted key order with insertion sort on small key arrays and delegating final string emission to native `JSON.stringify()`, while preserving exact canonical output and error semantics across all edge cases.
+
+- Replaced per-row Zod `safeParse()` validation of `ModelPresetRegistryPresetsSchema` and `retainedPresets` arrays in `model-preset-registry.ts` with an exact-parity handwritten validator, preserving all strict-key, bounds, thinking-range, duplicate-entry, and error-reporting contracts.
+
+- Deferred `ModelRegistry` canonical model index construction (`buildCanonicalModelIndex`) until the first canonical lookup instead of eagerly rebuilding on construction and every catalog mutation.
+
+- Implement `sendSerializedFrame` on the notifications bus SDK transport adapter and route `turn_stream` observer fan-out through `sendFrameToCapabilities`, serializing each streamed turn frame once per delta across all observing connections instead of once per observer.
+
+- Add an opt-in `turn_stream_compact_v1` SDK capability (advertised by both the WebSocket transport and native `NotificationServer` bus host, negotiated by ACP clients via `SessionRouter`) with an explicit compact wire payload type (`AgentWireTurnStreamCompactEventPayload`) that streams minimal `message_update` shells (`{ content: [], role?, id?, messageId?, timestamp? }`) without cumulative `message.content` or `assistantMessageEvent.partial` snapshots while keeping terminal `done`/`error` payloads, `message_end`, tool events, and legacy rich `AgentWireEventPayload` subscribers unchanged.
+
+- Eliminate redundant recursive clones, repeated `#resolveEntry` graph walks, per-entry `Map`/`ResidentBlobStores` allocations, and eager `Object.entries`/`Object.keys`/`Object.values` allocations in `SessionManager` context builds and resident/cold-spill tree walkers, while preserving snapshot isolation, kept-turn thinking invalidation, and observability counters.
+
+- Replaced per-delta full-message string concatenation in `AssistantMessageComponent.#visibleContentSignature()` with a structural `VisibleContentSnapshot` and per-block cached thinking-repetition elision (`#processedThinkingCache`), avoiding `O(message length)` string allocations and redundant `elideRunawayThinkingRepetition` regex scans on unchanged blocks during streaming updates.
+
+- Preserved `StatusLineComponent` git branch TTL, scalar-snapshot row cache, and `Editor` layout cache across streaming `message_update` and `tool_execution_update` deltas by skipping full git-cache invalidation on delta events, guarding redundant `editor.setTopBorder(undefined)` calls, and checking scalar status inputs before rebuilding status segments.
+
+### Internal
+
+- Vendored the terminal Astra/Sol source text and preserved upstream host adaptations verbatim. Session integration uses the SDK's canonical main/subagent classification, runs after extension prompt changes, and prevents duplicate additions across turns.
+
+### Fixes
+
+- **Task concurrency** - Background `task()` batches now share one session-tree task pool instead of a per-call semaphore. `task.maxConcurrency` bounds each nesting level across every concurrent call, so nested fan-out stays bounded without children waiting on permits held by their parents. Resumed tasks re-enter at their original depth, cancelled queued tasks are reported as aborted, and live `task.maxConcurrency` changes keep running and queued tasks. (#7995)
+
 ## [0.22.5] - 2026-12-07
 
 ### Added

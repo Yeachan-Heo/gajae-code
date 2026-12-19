@@ -8,6 +8,7 @@ import type { Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState, GoalRuntime } from "../goals";
 import type { HindsightSessionState } from "../hindsight/state";
+import type { LocalProtocolOptions } from "../internal-urls/local-protocol";
 import type { WorkflowGateEmitter } from "../modes/shared/agent-wire/workflow-gate-broker";
 import type { PlanModeState } from "../plan-mode/state";
 import type { AgentRegistry } from "../registry/agent-registry";
@@ -184,6 +185,13 @@ export type AskAnswerSourceResult = AskRemoteReceipt | string | undefined;
 export interface AskAnswerSource {
 	awaitAnswer(question: string, options: string[], signal?: AbortSignal): Promise<string | undefined>;
 	awaitAnswerRequest?(request: AskAnswerRequest, signal?: AbortSignal): Promise<AskAnswerSourceResult>;
+	/**
+	 * Whether this source's presentation surface also bridges durable workflow
+	 * gates for the session. Only sources that explicitly report a gate bridge
+	 * keep headless workflow-gate asks on the emitter; other interactive sources
+	 * keep their own answer path.
+	 */
+	bridgesWorkflowGates?(): boolean;
 }
 
 /** Session context for tool factories */
@@ -319,6 +327,19 @@ export interface ToolSession {
 	bashAllowedPrefixes?: string[];
 	/** Restriction policy for sessions that deliberately expose a narrow bash surface. */
 	bashRestrictionProfile?: BashRestrictionProfile;
+	/**
+	 * `find` leaves symlinks out of its results instead of classifying each one
+	 * by its target's metadata.
+	 */
+	findSkipsSymlinks?: boolean;
+	/**
+	 * Tools read no ignore file (`.gitignore`, `.ignore`, git excludes, the global
+	 * excludes file): recursive `find` and `search` walk as `gitignore: false`,
+	 * whatever the call asks, and `read` has no suffix-match fallback for a missing
+	 * path (that fallback walks the workspace applying them). A workspace ignore
+	 * file may be a symlink to anything, and the walker opens it before any path check.
+	 */
+	skipIgnoreFiles?: boolean;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */
@@ -368,6 +389,8 @@ export interface ToolSession {
 	 * global Settings singleton (which can be reused across sessions).
 	 */
 	getSessionAgentDir?: () => string;
+	/** Local-root options owned by this session, including its selected profile. */
+	getLocalProtocolOptions?: () => LocalProtocolOptions;
 	/** Live service-tier intent of the parent session, inherited by `inherit` subagents. */
 	serviceTier?: ServiceTier;
 	/** Whether the effective subagent tier grants fast mode for a resolved provider. */

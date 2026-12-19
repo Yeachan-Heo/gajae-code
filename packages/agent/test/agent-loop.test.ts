@@ -289,7 +289,7 @@ describe("agentLoop with AgentMessage", () => {
 		expect(convertedMessages.length).toBe(2);
 	});
 
-	it("provides tool call batch context", async () => {
+	it("shares ordered tool call batch context across calls interleaved with text", async () => {
 		const toolSchema = z.object({ value: z.string() });
 		const contexts: ToolCallContext[] = [];
 		const tool: AgentTool<typeof toolSchema, { value: string }> = {
@@ -316,6 +316,7 @@ describe("agentLoop with AgentMessage", () => {
 				{
 					content: [
 						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } },
+						"Another echo follows.",
 						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "world" } },
 					],
 				},
@@ -335,6 +336,7 @@ describe("agentLoop with AgentMessage", () => {
 
 		expect(contexts).toHaveLength(2);
 		expect(contexts[0]?.batchId).toBe(contexts[1]?.batchId);
+		expect(contexts[0]?.toolCalls).toBe(contexts[1]?.toolCalls);
 		expect(contexts[0]?.total).toBe(2);
 		expect(contexts[0]?.toolCalls).toEqual([
 			{ id: "tool-1", name: "echo" },

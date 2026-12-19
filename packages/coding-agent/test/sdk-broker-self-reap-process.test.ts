@@ -223,7 +223,8 @@ test.serial(
 		try {
 			expect(await started.lease.waitForExit(5_500)).toBe(false);
 			await fs.rm(path.join(agentDir, "sdk"), { recursive: true, force: true });
-			expect(await started.lease.waitForExit(24_000)).toBe(true);
+			// Bun 1.4.2 can take 25s after root removal to report the retained child's exit.
+			expect(await started.lease.waitForExit(30_000)).toBe(true);
 			await expect(fs.stat(brokerDiscoveryPath(agentDir))).rejects.toMatchObject({ code: "ENOENT" });
 			await Bun.sleep(250);
 			await expect(fs.stat(path.join(agentDir, "sdk"))).rejects.toMatchObject({ code: "ENOENT" });
@@ -232,7 +233,7 @@ test.serial(
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	},
-	35_000,
+	45_000,
 );
 
 test.serial(

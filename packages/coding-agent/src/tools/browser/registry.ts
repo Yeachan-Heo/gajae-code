@@ -1,7 +1,10 @@
+import type { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Process } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
+import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { Subprocess } from "bun";
 import type { Browser, CDPSession } from "puppeteer-core";
@@ -64,7 +67,69 @@ export interface BrowserHandle {
 type SpawnedChromeProfileKind = Extract<BrowserKind, { kind: "chrome-profile" }>;
 
 const browsers = new Map<string, BrowserHandle>();
-const browserOpenPromises = new Map<string, Promise<BrowserHandle>>();
+interface OpeningWaiter {
+	ownerId?: string;
+	signal?: AbortSignal;
+	expired: boolean;
+}
+
+function activeWaiter(waiter: OpeningWaiter): boolean {
+	return !waiter.expired && !waiter.signal?.aborted;
+}
+
+interface BrowserOpening {
+	key: string;
+	promise: Promise<BrowserHandle>;
+	waiters: OpeningWaiter[];
+	handle?: BrowserHandle;
+	deadline: PromiseWithResolvers<void>;
+}
+
+const browserOpenPromises = new Map<string, BrowserOpening>();
+// An abandoned launch remains deadline-visible while closing, but cannot accept new waiters.
+const pendingLaunches = new Set<BrowserOpening>();
+
+function abandonOpening(opening: BrowserOpening): void {
+	if (opening.waiters.some(activeWaiter)) return;
+	if (browserOpenPromises.get(opening.key) === opening) browserOpenPromises.delete(opening.key);
+	if (opening.handle) terminateReleasedHeadlessBrowser(opening.handle);
+	opening.deadline.resolve();
+}
+
+export function expireBrowserOpeningsForOwner(ownerId: string): void {
+	for (const opening of pendingLaunches) {
+		if (!opening.waiters.some(waiter => waiter.ownerId === ownerId)) continue;
+		for (const waiter of opening.waiters) {
+			if (waiter.ownerId === ownerId) waiter.expired = true;
+		}
+		abandonOpening(opening);
+	}
+}
+const deadlineTerminatedBrowsers = new WeakSet<BrowserHandle>();
+const launchedProcesses = new WeakMap<BrowserHandle, Process>();
+const launchingChildren = new WeakMap<BrowserHandle, ChildProcess>();
+
+/** Pin the launch incarnation once, never reopen its PID during deadline cleanup. */
+async function captureLaunchedProcess(handle: BrowserHandle, opening: BrowserOpening): Promise<void> {
+	const child = handle.browser.process();
+	if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
+	if (process.platform === "win32") launchingChildren.set(handle, child);
+	if (!opening.waiters.some(activeWaiter)) return;
+	try {
+		const owned = nativeProcessBindings().Process.fromPid(child.pid);
+		if (!owned || child.exitCode != null) throw new Error("Launch process identity unavailable");
+		// A fresh request on the launch connection proves Chrome was still alive AFTER
+		// capture. Otherwise even launch-time fromPid could bind a recycled PID before
+		// ChildProcess delivers its exit event. Puppeteer's protocol timeout bounds this.
+		if ((await Promise.race([handle.browser.version(), opening.deadline.promise])) === undefined) return;
+		if (child.exitCode != null || child.signalCode != null)
+			throw new Error("Launch process exited during identity verification");
+		child.once("exit", () => launchedProcesses.delete(handle));
+		launchedProcesses.set(handle, owned);
+	} catch (error) {
+		logger.warn("Cannot pin headless browser process tree", { error: String(error) });
+	}
+}
 
 /**
  * Chrome profile warm-up dirs this module created, keyed by the handle that owns one.
@@ -99,6 +164,7 @@ function browserKey(kind: BrowserKind, geo?: BrowserGeo, profileReuse?: ProfileR
 
 export interface AcquireBrowserOptions {
 	cwd: string;
+	ownerId?: string;
 	viewport?: { width: number; height: number; deviceScaleFactor?: number };
 	appArgs?: string[];
 	signal?: AbortSignal;
@@ -169,6 +235,7 @@ async function processDeferredCleanup(): Promise<void> {
 }
 
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
+	if (opts.signal?.aborted) throw new ToolAbortError();
 	const geo = kind.kind === "headless" ? normalizeGeo(opts.geo) : undefined;
 	const key = browserKey(kind, geo, opts.profileReuse);
 	const existing = browsers.get(key);
@@ -177,22 +244,50 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 		browsers.delete(key);
 		await disposeBrowserHandle(existing, { kill: false });
 	}
-	const pending = browserOpenPromises.get(key);
-	if (pending) return await pending;
-
-	// Opportunistically clean up any deferred dirs when acquiring a new browser.
-	// This ensures they don't pile up across multiple browser sessions.
-	await processDeferredCleanup();
-
-	const opening = openBrowserHandle(kind, opts, geo, key).then(handle => {
-		browsers.set(key, handle);
-		return handle;
-	});
-	browserOpenPromises.set(key, opening);
+	const waiter = { ownerId: opts.ownerId, signal: opts.signal, expired: false };
+	let pending = browserOpenPromises.get(key);
+	if (!pending) {
+		const waiters: OpeningWaiter[] = [];
+		const deadline = Promise.withResolvers<void>();
+		const promise: Promise<BrowserHandle> = Promise.resolve().then(async () => {
+			// Register the shared opening before yielding, including deferred cleanup.
+			await processDeferredCleanup();
+			if (!waiters.some(activeWaiter)) throw new ToolAbortError();
+			const handle = await openBrowserHandle(kind, opts, geo, key);
+			if (kind.kind === "headless") {
+				opening.handle = handle;
+				await captureLaunchedProcess(handle, opening);
+			}
+			if (!waiters.some(activeWaiter)) {
+				// The callers may already have returned via untilAborted. No tab lease
+				// will be installed for them, so the opening itself must release Chrome.
+				if (browserOpenPromises.get(key)?.waiters === waiters) browserOpenPromises.delete(key);
+				await disposeBrowserHandle(handle, { kill: false, abandoned: deadline.promise });
+				throw new ToolAbortError();
+			}
+			// Retain the launch ChildProcess if pinning failed so deadline cleanup still
+			// has an identity-safe signal without reopening an unverified PID.
+			if (launchedProcesses.has(handle)) launchingChildren.delete(handle);
+			browsers.set(key, handle);
+			return handle;
+		});
+		const opening: BrowserOpening = { key, promise, waiters, deadline };
+		pending = opening;
+		if (kind.kind === "headless") pendingLaunches.add(opening);
+		browserOpenPromises.set(key, pending);
+	}
+	const activeOpening = pending;
+	activeOpening.waiters.push(waiter);
+	const onAbort = (): void => abandonOpening(activeOpening);
+	waiter.signal?.addEventListener("abort", onAbort, { once: true });
 	try {
-		return await opening;
+		const handle = await activeOpening.promise;
+		if (!activeWaiter(waiter)) throw new ToolAbortError();
+		return handle;
 	} finally {
-		if (browserOpenPromises.get(key) === opening) browserOpenPromises.delete(key);
+		waiter.signal?.removeEventListener("abort", onAbort);
+		pendingLaunches.delete(activeOpening);
+		if (browserOpenPromises.get(key) === activeOpening) browserOpenPromises.delete(key);
 	}
 }
 
@@ -532,6 +627,46 @@ export async function releaseBrowser(handle: BrowserHandle, opts: { kill: boolea
 	}
 }
 
+/** Deadline fallback: signal only the final-reference Chrome process Puppeteer launched. */
+export function terminateReleasedHeadlessBrowser(handle: BrowserHandle): void {
+	if (handle.kind.kind !== "headless" || handle.refCount !== 0 || deadlineTerminatedBrowsers.has(handle)) return;
+	const launchingChild = launchingChildren.get(handle);
+	const proc = launchingChild ?? handle.browser.process();
+	const pid = proc?.pid;
+	if (
+		!proc ||
+		pid === undefined ||
+		!Number.isInteger(pid) ||
+		pid <= 0 ||
+		proc.exitCode != null ||
+		proc.signalCode != null
+	)
+		return;
+	try {
+		const ownedProcess = launchedProcesses.get(handle);
+		if (process.platform === "win32") {
+			// The launch-time native handle remains bound to Chrome even if its PID is reused.
+			if (ownedProcess) {
+				if (ownedProcess.killTree(9) === 0) return;
+			} else {
+				// Until the native tree is pinned (verification pending or pinning failed),
+				// only the original launch ChildProcess is safe to signal. Never use an
+				// unverified PID-derived tree handle.
+				if (!launchingChild?.kill("SIGKILL")) return;
+			}
+		} else {
+			// A reaped POSIX child can have its numeric PID/PGID recycled before Bun
+			// observes the exit. Fail closed unless the launch-time native reference
+			// still binds this exact process incarnation.
+			if (!ownedProcess) return;
+			if (ownedProcess.killTree(9) === 0) return;
+		}
+		deadlineTerminatedBrowsers.add(handle);
+	} catch (error) {
+		logger.warn("Failed to terminate owned headless browser at disposal deadline", { error: String(error) });
+	}
+}
+
 /**
  * Delete the warm-up dir this module created for `handle`, if any.
  *
@@ -562,28 +697,44 @@ async function removeOwnedWarmupDir(handle: BrowserHandle): Promise<void> {
 	}
 }
 
-async function disposeBrowserHandle(handle: BrowserHandle, opts: { kill: boolean }): Promise<void> {
+async function disposeBrowserHandle(
+	handle: BrowserHandle,
+	opts: { kill: boolean; abandoned?: Promise<void> },
+): Promise<void> {
 	if (handle.kind.kind === "headless") {
 		// Capture the launched Chrome process before close() so a forced (signal-path)
 		// teardown can SIGTERM/SIGKILL the tree even if the CDP close hangs on a wedged
 		// renderer. Otherwise the headless Chrome reparents to PID 1 (#698).
 		const proc = handle.browser.process();
+		let closed = false;
 		if (handle.browser.connected) {
 			try {
 				const closing = handle.browser.close();
 				// Graceful release waits for close() to finish (it also removes the
 				// puppeteer_dev_chrome_profile-* temp dir). Forced release bounds it so
 				// the kill fallback below still runs within the signal handler's budget.
-				await (opts.kill ? Promise.race([closing, Bun.sleep(HEADLESS_FORCE_CLOSE_GRACE_MS)]) : closing);
+				if (opts.abandoned) {
+					closed =
+						(await Promise.race([
+							closing.then(() => true),
+							opts.abandoned,
+							Bun.sleep(HEADLESS_FORCE_CLOSE_GRACE_MS),
+						])) === true;
+				} else {
+					await (opts.kill ? Promise.race([closing, Bun.sleep(HEADLESS_FORCE_CLOSE_GRACE_MS)]) : closing);
+				}
 			} catch (err) {
 				logger.debug("Failed to close headless browser", { error: (err as Error).message });
 			}
 		}
+		if (opts.abandoned && !closed) terminateReleasedHeadlessBrowser(handle);
 		if (opts.kill && proc?.pid !== undefined) await gracefulKillTreeOnce(proc.pid);
 		// Chrome owns files under the warm-up dir until the process is gone, so this
 		// runs after close()/kill rather than alongside them.
 		// Use bounded retry on transient EBUSY to ensure cleanup completes.
 		await removeOwnedWarmupDir(handle);
+		launchingChildren.delete(handle);
+		launchedProcesses.delete(handle);
 		return;
 	}
 	if (handle.kind.kind === "connected") {

@@ -176,9 +176,9 @@ export class BtwController {
 			this.#releaseParkedHandoff(parked);
 		};
 		const details: BtwHandoffDetails = { exchangeCount: exchanges.length };
-		const streaming = this.ctx.session.isStreaming;
+		const queued = this.ctx.session.isStreaming || this.ctx.session.hasPromptAdmission;
 		try {
-			if (streaming) {
+			if (queued) {
 				// The chip text is the command itself: when a queue restore puts it
 				// back in the editor on its own, it can be submitted again as-is.
 				details.__pendingDisplayTag = this.ctx.session.enqueueCustomMessageDisplay("/btw-handoff", "followUp");
@@ -198,7 +198,7 @@ export class BtwController {
 					// acceptance from here. A queued follow-up is accepted only when the
 					// main session takes it from the queue, via `onQueuedPromoted`, so an
 					// enqueue-time acceptance can never release the kept side chat.
-					...(streaming ? {} : { onPreflightAccepted: accept }),
+					...(queued ? {} : { onPreflightAccepted: accept }),
 					// Called when the queued message is taken from the main queue, or
 					// with `removed` when it leaves the queue unconsumed.
 					onQueuedPromoted: promotion => {
@@ -213,7 +213,7 @@ export class BtwController {
 					},
 				},
 			);
-			if (streaming) {
+			if (queued) {
 				this.ctx.updatePendingMessagesDisplay();
 				this.ctx.ui.requestRender();
 			} else {

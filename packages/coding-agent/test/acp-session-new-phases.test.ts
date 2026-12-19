@@ -1,10 +1,11 @@
 import { describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentSideConnection, SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { logger, TempDir } from "@gajae-code/utils";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent } from "../src/modes/acp/acp-agent";
+import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
 
@@ -128,6 +129,8 @@ async function createFixture(attachFails: boolean): Promise<Fixture> {
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "new-phases-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -143,7 +146,7 @@ async function createFixture(attachFails: boolean): Promise<Fixture> {
 			sessionUpdate: async (_update: SessionNotification) => {},
 			signal: abort.signal,
 			closed: Promise.resolve(),
-		} as AgentSideConnection,
+		} as AcpClientPeer,
 		{ agentDir },
 	);
 	return {

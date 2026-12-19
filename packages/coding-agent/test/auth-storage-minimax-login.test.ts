@@ -34,17 +34,18 @@ describe("AuthStorage MiniMax login", () => {
 			onPrompt: async () => currentApiKey,
 		};
 
-		await authStorage.login("minimax-code", loginCallbacks);
+		const baseUrl = "https://api.minimax.io/v1";
+		await authStorage.login("minimax-code", loginCallbacks, { baseUrl });
 		currentApiKey = "sk-new";
-		await authStorage.login("minimax-code", loginCallbacks);
+		await authStorage.login("minimax-code", loginCallbacks, { baseUrl });
 
-		expect(authStorage.get("minimax-code")).toEqual({
-			type: "api_key",
+		const expected = {
+			type: "api_key" as const,
 			key: "sk-new",
-		});
-		expect(authStorage.getAll()["minimax-code"]).toEqual({
-			type: "api_key",
-			key: "sk-new",
-		});
+			origin: "https://api.minimax.io",
+		};
+		expect(authStorage.get("minimax-code")).toEqual(expected);
+		expect(authStorage.getAll()["minimax-code"]).toEqual(expected);
+		expect(await authStorage.getApiKey("minimax-code", undefined, { baseUrl })).toBe("sk-new");
 	});
 });

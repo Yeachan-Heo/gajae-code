@@ -39,14 +39,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type ToolCall as AcpToolCall,
-	type Agent,
-	type Client,
-	ClientSideConnection,
 	type ContentBlock,
 	type InitializeResponse,
 	type McpServer,
 	type NewSessionResponse,
-	ndJsonStream,
 	type PermissionOption,
 	type PromptCapabilities,
 	type PromptResponse,
@@ -57,7 +53,7 @@ import {
 	type SessionNotification,
 	type StopReason,
 	type ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { $credentialEnv, extractRetryHint, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { Effort } from "../model-thinking";
@@ -81,6 +77,13 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
+import {
+	type AcpAgentPeer,
+	type AcpClientHandlers,
+	acpChildExited,
+	acpChildStream,
+	connectAcpChild,
+} from "./acp-transport";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1306,7 +1309,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 	readonly #toolCoalesceMs: number;
 
 	#proc: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
-	#connection: ClientSideConnection | undefined;
+	#connection: AcpAgentPeer | undefined;
 	#workspace: BridgeAgentWorkspace | undefined;
 	#mcpServer: BridgeMcpServer | undefined;
 	#childHasTools = false;
@@ -1423,10 +1426,10 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				}
 			},
 		});
-		const connection = new ClientSideConnection((_agent: Agent) => this.#client(), ndJsonStream(output, proc.stdout));
+		const connection = connectAcpChild(acpChildStream(output, proc.stdout), this.#client());
 		this.#connection = connection;
 		void this.#drainStderr(proc);
-		void this.#watchExit(proc);
+		void this.#watchExit(proc, connection);
 	}
 
 	#stopChildOnly(): void {
@@ -1463,13 +1466,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		if (this.#exitError) return this.#exitError;
 		const proc = this.#proc;
 		if (!proc) return null;
-		const code = proc.exitCode;
+		const code = proc.exitCode ?? proc.signalCode;
 		if (code === null) return null;
 		const tail = this.#stderrTail.trim();
 		return new Error(`Antigravity ACP process exited with code ${code}${tail.length > 0 ? `: ${tail}` : "."}`);
 	}
 
-	#client(): Client {
+	#client(): AcpClientHandlers {
 		return {
 			requestPermission: params => this.#handlePermission(params),
 			sessionUpdate: notification => {
@@ -1548,11 +1551,11 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		}
 	}
 
-	async #watchExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
-		await proc.exited;
+	async #watchExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">, connection: AcpAgentPeer): Promise<void> {
+		await acpChildExited(proc, connection);
 		if (this.#disposed || this.#proc !== proc) return;
 		const tail = this.#stderrTail.trim();
-		const code = proc.exitCode;
+		const code = proc.exitCode ?? proc.signalCode;
 		this.#exitError = new Error(
 			`Antigravity ACP process exited with code ${code ?? "unknown"}${tail.length > 0 ? `: ${tail}` : "."}`,
 		);
@@ -1956,10 +1959,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			const promptCall = this.#connection!.prompt({ sessionId: session.id, prompt: blocks });
 			void promptCall.catch(() => undefined);
 			this.#inFlightPrompt = { promise: promptCall, sessionId: session.id };
-			const response = await Promise.race([promptCall, turn.cancellation.then(() => null)]);
+			const outcome = await Promise.race([
+				promptCall.then(response => ({ response })),
+				turn.cancellation.then(() => null),
+			]);
 			this.#inFlightPrompt = null;
-			if (response === null || turn.settled) {
-				if (response === null) this.#stopChildIfMatches(procAtTurn);
+			if (outcome === null || turn.settled) {
+				if (outcome === null) this.#stopChildIfMatches(procAtTurn);
 				return;
 			}
 			closeTextBlock(turn);
@@ -1971,8 +1977,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				settleTurn(turn, cancelReason ? "error" : "aborted");
 				return;
 			}
-			applyUsageFromPrompt(turn, response, this.#lastUsageUpdateUsed);
-			output.stopReason = agyAcpStopReason(response.stopReason);
+			if (outcome.response === null) {
+				throw new Error(
+					"Antigravity ACP returned an invalid session/prompt response: expected an object, got null.",
+				);
+			}
+			applyUsageFromPrompt(turn, outcome.response, this.#lastUsageUpdateUsed);
+			output.stopReason = agyAcpStopReason(outcome.response.stopReason);
 			if (output.stopReason === "length") {
 				output.errorMessage = "Antigravity ended the turn at its own turn or token limit.";
 			}
@@ -2270,6 +2281,9 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			if (cancelReason) turn.output.errorMessage = errorMessage(cancelReason);
 			settleTurn(turn, cancelReason ? "error" : "aborted");
 			return;
+		}
+		if (outcome.response === null) {
+			throw new Error("Antigravity ACP returned an invalid session/prompt response: expected an object, got null.");
 		}
 		applyUsageFromPrompt(turn, outcome.response, this.#lastUsageUpdateUsed);
 		turn.output.stopReason = agyAcpStopReason(outcome.response.stopReason);

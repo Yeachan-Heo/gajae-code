@@ -67,7 +67,10 @@ describe("Codex web search broker auth", () => {
 
 		expect(result.provider).toBe("codex");
 		expect(result.model).toBe("gpt-6.1-sol");
-		expect(getOAuthAccess).toHaveBeenCalledWith("openai-codex", "codex-broker-session", { signal: undefined });
+		expect(getOAuthAccess).toHaveBeenCalledWith("openai-codex", "codex-broker-session", {
+			baseUrl: "https://chatgpt.com/backend-api/codex/responses",
+			signal: undefined,
+		});
 		expect(modelDiscoveryHeaders).toHaveLength(1);
 		expect(modelDiscoveryHeaders[0]?.get("authorization")).toBe("Bearer broker-refreshed-access-token");
 		expect(modelDiscoveryHeaders[0]?.get("chatgpt-account-id")).toBe("broker-account-id");

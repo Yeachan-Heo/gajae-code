@@ -1,0 +1,7 @@
+### Fixed
+
+- Manual compaction now walks to the next candidate model when the provider refuses the summarization call (`Refusal (...)` / provider safety stop) instead of failing compaction on the first refusal, including each selector in an ordered `modelRoles.default` chain. When every candidate refuses, the surfaced failure leads with the first refusal, appends the later candidates' refusals with attempted credential text withheld instead of reporting only the last one (#8204).
+- When a fallback compaction candidate cannot resolve credentials (for example during quota backoff), the surfaced failure now keeps the active model's refusal and appends the fallback's credential error instead of replacing the refusal with a credential hint (#8204).
+- Summarization refusal classification now recognizes the OpenAI adapter's `Provider finish_reason: content_filter` label, and manual compaction skips maintenance-ineligible models (such as Devin ACP) instead of stopping the candidate chain on their unsupported-maintenance error (#8204).
+- Completed OpenAI Responses and Codex Responses refusals are classified as provider safety stops instead of being accepted as compaction summary text, so manual compaction tries the next candidate instead of persisting the refusal (#8204).
+- Manual compaction whose only candidates cannot serve maintenance calls now reports that maintenance/fallback limitation instead of a misleading credentials error (#8204).

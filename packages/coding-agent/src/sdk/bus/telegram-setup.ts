@@ -151,14 +151,17 @@ interface TelegramUpdate {
 	};
 }
 
+const THREADED_SESSION_TOPICS =
+	"With Threaded Mode enabled on the bot and Telegram notifications configured and active, each session can have its own private-chat topic. This includes ordinary interactive sessions.";
 const THREADED_ENABLED_SUCCESS =
-	"Telegram Threaded Mode capability verified for this bot. GJC will request private-chat topics for coordinator/lifecycle sessions; if Telegram ever refuses topic creation, notifications fall back to this flat chat with inline ask buttons only and a one-time Threaded Mode nudge.\n";
+	`Telegram Threaded Mode capability verified for this bot. ${THREADED_SESSION_TOPICS} ` +
+	"If Telegram ever refuses topic creation, notifications fall back to this flat chat with inline ask buttons only and a one-time Threaded Mode nudge.\n";
 const THREADED_MISSING_WARNING =
 	"Warning: Telegram getMe did not include has_topics_enabled, so GJC cannot verify private-chat Threaded Mode capability for this bot. Setup will continue; flat private-chat fallback supports outbound notifications and inline ask buttons only. Free-text replies and session commands require Threaded Mode/topic routing.\n";
 const THREADED_NONINTERACTIVE_WARNING =
 	"Warning: Telegram Threaded Mode capability is OFF for this bot. Setup will be saved because this run is non-interactive. Flat private-chat fallback supports outbound notifications and inline ask buttons only; free-text replies and session commands require enabling Threaded Mode in @BotFather > Bot Settings > Threads Settings.\n";
 const THREADED_DISABLED_GUIDANCE =
-	"Telegram Threaded Mode is OFF for this bot. GJC needs Telegram private-chat topics for coordinator/lifecycle sessions.\n" +
+	`Telegram Threaded Mode is OFF for this bot. ${THREADED_SESSION_TOPICS}\n` +
 	"GJC cannot enable this through the Bot API. Open @BotFather > Bot Settings > Threads Settings for this bot, enable Threaded Mode / forum topics for private chats, then return here.\n" +
 	"Without Threaded Mode, flat private-chat fallback supports outbound notifications and inline ask buttons only; free-text replies and session commands require topic routing.\n";
 const THREADED_DISABLED_PROMPT =
@@ -235,9 +238,37 @@ function toBot(value: unknown): TelegramBot | undefined {
 	};
 }
 
-export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
-	const dir = path.join(os.tmpdir(), "gjc-telegram-setup");
+/**
+ * Resolve the setup-lease directory under the shared temp root. POSIX hosts
+ * share `/tmp` across users, so the name carries the uid and the directory must
+ * be a real directory owned by this uid with no group/other access; a
+ * pre-created, foreign, or symlinked path is refused rather than used.
+ */
+async function ensureTelegramSetupLeaseDir(): Promise<string> {
+	const uid = process.getuid?.();
+	if (uid === undefined) {
+		const dir = path.join(os.tmpdir(), "gjc-telegram-setup");
+		await fs.mkdir(dir, { recursive: true });
+		return dir;
+	}
+	const dir = path.join(os.tmpdir(), `gjc-telegram-setup-${uid}`);
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	const stat = await fs.lstat(dir);
+	if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== uid) {
+		throw new Error(`Telegram setup lease directory ${dir} is not a private directory owned by this user.`);
+	}
+	if ((stat.mode & 0o077) !== 0) {
+		await fs.chmod(dir, 0o700);
+		const chmodded = await fs.lstat(dir);
+		if (chmodded.isSymbolicLink() || (chmodded.mode & 0o077) !== 0) {
+			throw new Error(`Telegram setup lease directory ${dir} is not a private directory owned by this user.`);
+		}
+	}
+	return dir;
+}
+
+export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
+	const dir = await ensureTelegramSetupLeaseDir();
 	return await withFileLock(path.join(dir, tokenFingerprint(token.trim())), operation);
 }
 

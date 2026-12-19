@@ -1181,6 +1181,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			// Durable allocation failed: keep child session jsonl under local:// only.
 			// Do not advertise agent:// URIs without durable output backing.
 			const asyncLocalOptions: LocalProtocolOptions = {
+				getAgentDir: () => session.getSessionAgentDir?.() ?? session.settings.getAgentDir(),
 				getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
 				isManagedDestination: session.isManagedSessionDestination,
 				getSessionId: session.getSessionId ?? (() => null),
@@ -1409,6 +1410,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					{
 						id: `${descriptor.task.id}-resume-${Snowflake.next()}`,
 						ownerId: session.getAgentId?.() ?? undefined,
+						await: descriptor.task.await,
 						metadata: {
 							subagent: {
 								id: descriptor.task.id,
@@ -1511,6 +1513,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const singleParams: TaskParams = { ...params, tasks: [taskItem] };
 			const label = uniqueId;
 			try {
+				if (taskItem.await) manager.assertAwaitedJobsSupported(session.getAgentId?.() ?? undefined);
 				const managedPersistence = asyncParentArtifactManager?.getManagedStore()
 					? createManagedTaskPersistence(asyncParentArtifactManager, uniqueId)
 					: undefined;
@@ -1658,6 +1661,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					{
 						id: label,
 						ownerId: session.getAgentId?.() ?? undefined,
+						await: taskItem.await,
 						metadata: {
 							subagent: {
 								id: uniqueId,
@@ -2137,6 +2141,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 		// Share the parent session's local:// root with subagents so they read/write the same scratch space
 		const localProtocolOptions: LocalProtocolOptions = {
+			getAgentDir: () => session.getSessionAgentDir?.() ?? session.settings.getAgentDir(),
 			getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
 			isManagedDestination: session.isManagedSessionDestination,
 			getSessionId: session.getSessionId ?? (() => null),

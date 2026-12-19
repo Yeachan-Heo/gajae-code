@@ -69,6 +69,8 @@ export interface UsageLimit {
 	window?: UsageWindow;
 	amount: UsageAmount;
 	status?: UsageStatus;
+	/** True when this window does not currently apply (distinct from 100% remaining). */
+	disabled?: boolean;
 	notes?: string[];
 }
 
@@ -82,6 +84,7 @@ export interface UsageReport {
 }
 
 function usedFractionOf(limit: UsageLimit): number {
+	if (limit.disabled === true) return -1;
 	const { amount } = limit;
 	if (amount.usedFraction !== undefined) return amount.usedFraction;
 	if (amount.remainingFraction !== undefined) return 1 - amount.remainingFraction;
@@ -143,6 +146,7 @@ export const usageLimitSchema = z.object({
 	window: usageWindowSchema.optional(),
 	amount: usageAmountSchema,
 	status: usageStatusSchema.optional(),
+	disabled: z.boolean().optional(),
 	notes: z.array(z.string()).optional(),
 });
 
@@ -208,6 +212,8 @@ export interface UsageFetchContext {
 /** Provider implementation for fetching usage information. */
 export interface UsageProvider {
 	id: Provider;
+	/** Effective usage base after provider defaults, overrides and credential-specific routing. */
+	resolveUsageBaseUrl?(params: UsageFetchParams): string | undefined;
 	fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null>;
 	supports?(params: UsageFetchParams): boolean;
 }

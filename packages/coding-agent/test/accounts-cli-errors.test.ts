@@ -1,6 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { OAuthCredentialSelectorError } from "@gajae-code/ai/core";
 import { AccountsCommandError, runAccountsCommand, toAccountsCommandError } from "../src/cli/accounts-cli";
+import { ConfigDirectoryError } from "../src/config/machine-identity";
+import * as session from "../src/sdk/session";
 
 function captureStream(stream: NodeJS.WriteStream): { chunks: string[]; restore: () => void } {
 	const chunks: string[] = [];
@@ -18,6 +20,29 @@ function captureStream(stream: NodeJS.WriteStream): { chunks: string[]; restore:
 }
 
 describe("accounts command error surfacing", () => {
+	it("reports read-only storage without exposing the profile directory in JSON or stderr", async () => {
+		const error = new ConfigDirectoryError("/private/profile", "SQLITE_READONLY", new Error());
+		const discovery = spyOn(session, "discoverAuthStorage").mockRejectedValueOnce(error);
+		const out = captureStream(process.stdout);
+		const err = captureStream(process.stderr);
+		const priorExitCode = process.exitCode;
+		try {
+			await runAccountsCommand({ action: "list", flags: { json: true } });
+			expect(err.chunks.join("")).toBe("");
+			expect(JSON.parse(out.chunks.join(""))).toEqual({
+				ok: false,
+				error: { code: "accounts-error", message: error.operatorMessage },
+			});
+			expect(out.chunks.join("")).not.toContain("/private/profile");
+			expect(process.exitCode).toBe(1);
+		} finally {
+			discovery.mockRestore();
+			out.restore();
+			err.restore();
+			process.exitCode = priorExitCode ?? 0;
+		}
+	});
+
 	it("renders AccountsCommandError to stderr with exit code 1 in text mode instead of throwing", async () => {
 		const err = captureStream(process.stderr);
 		const priorExitCode = process.exitCode;

@@ -220,6 +220,7 @@ function parseUsagePayload(payload: unknown, nowMs: number): { rows: KimiUsageRo
 
 export const kimiUsageProvider: UsageProvider = {
 	id: "kimi-code",
+	resolveUsageBaseUrl: params => normalizeBaseUrl(params.baseUrl),
 	supports(params: UsageFetchParams): boolean {
 		return params.provider === "kimi-code" && params.credential.type === "oauth";
 	},

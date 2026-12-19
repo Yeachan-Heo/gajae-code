@@ -34,6 +34,48 @@ function liveRunHarness() {
 	return { agent, mock, entered: entered.promise, release: () => release.resolve() };
 }
 
+describe("Agent queue wraparound and growth", () => {
+	it("delivers a steering cohort spanning the end of the ring as one unit", async () => {
+		const h = liveRunHarness();
+		const delivered: unknown[] = [];
+		h.agent.onSteeringConsumed = messages => {
+			delivered.push([...messages]);
+		};
+		const run = h.agent.prompt("go");
+		await h.entered;
+		const cohort = [userMessage("head"), userMessage("tail")];
+		try {
+			for (let i = 0; i < 7; i++) {
+				const filler = userMessage(String(i));
+				h.agent.steer(filler);
+				expect(h.agent.removeSteerAt(0)).toBe(filler);
+			}
+			expect(h.agent.steerCohort(cohort).admitted).toBe(true);
+			expect(h.agent.snapshotSteering()).toEqual(cohort);
+		} finally {
+			h.release();
+			await run;
+		}
+		expect(delivered).toEqual([cohort]);
+	});
+
+	it("grows a wrapped follow-up queue without overwriting either end or aliasing snapshots", () => {
+		const { agent } = liveRunHarness();
+		const messages = Array.from({ length: 40 }, (_, i) => userMessage(String(i)));
+		for (const message of messages.slice(0, 8)) agent.followUp(message);
+		for (const message of messages.slice(0, 5)) expect(agent.removeFollowUpAt(0)).toBe(message);
+		for (const message of messages.slice(8, 13)) agent.followUp(message);
+		const wrapped = agent.snapshotFollowUp();
+		expect(Array.isArray(wrapped)).toBe(true);
+		for (const message of messages.slice(13)) agent.followUp(message);
+		expect(wrapped).toEqual(messages.slice(5, 13));
+		agent.restoreFollowUp(messages.slice(0, 5));
+		expect(agent.snapshotFollowUp()).toEqual(messages);
+		for (const message of messages) expect(agent.removeFollowUpAt(0)).toBe(message);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+});
+
 describe("Agent steering admission", () => {
 	it("rejects a steer when no run is live and queues nothing", async () => {
 		const mock = createMockModel({ responses: [{ content: ["done"] }] });

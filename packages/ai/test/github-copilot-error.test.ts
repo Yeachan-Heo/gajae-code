@@ -25,6 +25,11 @@ describe("rewriteCopilotError", () => {
 		expect(result).toContain("/login github-copilot");
 	});
 
+	it("leaves a displaced 401 message untouched to avoid credential removal", () => {
+		const err = errorWithStatus(401);
+		expect(rewriteCopilotError("401 Unauthorized", err, "github-copilot", true)).toBe("401 Unauthorized");
+	});
+
 	it("rewrites 403 with access-denied message (not auth-failed, to avoid credential removal)", () => {
 		const err = errorWithStatus(403);
 		const result = rewriteCopilotError("403 Forbidden", err, "github-copilot");

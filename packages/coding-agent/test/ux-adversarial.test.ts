@@ -108,6 +108,7 @@ describe("UX change-set adversarial probes", () => {
 			expect(store.listAuthCredentials("qa-provider")[0]?.credential).toEqual({
 				type: "api_key",
 				key: "literal-secret",
+				origin: "https://api.example.test",
 			});
 		} finally {
 			store.close();

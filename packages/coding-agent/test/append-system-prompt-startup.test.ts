@@ -37,6 +37,7 @@ function fakeSession(): CreateAgentSessionResult {
 		model: testModel,
 		extensionRunner: undefined,
 		dispose: async () => {},
+		getBackgroundActivity: () => undefined,
 		subscribe: () => () => {},
 	} as unknown as AgentSession;
 	return {

@@ -1,4 +1,4 @@
-import type { AvailableCommand } from "@agentclientprotocol/sdk";
+import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import {
 	BUILTIN_SLASH_COMMANDS_INTERNAL,
 	formatUnknownBuiltinSlashCommandDiagnostic,

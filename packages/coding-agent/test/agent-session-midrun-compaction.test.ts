@@ -8,24 +8,41 @@ import {
 	type StreamFn,
 	setAgentTerminalOwnerContext,
 } from "@gajae-code/agent-core";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
 
 import type { AssistantMessage, Model, StopReason } from "@gajae-code/ai";
 
 import { getBundledModel } from "@gajae-code/ai/models";
+import { isProviderResolvedToolCall, kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import * as pythonExecutor from "@gajae-code/coding-agent/eval/py/executor";
 import { loadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
+import type { ExtensionUIContext } from "@gajae-code/coding-agent/extensibility/extensions/types";
+import { ExtensionUiController } from "@gajae-code/coding-agent/modes/controllers/extension-ui-controller";
+import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { createSdkOperatorControls } from "@gajae-code/coding-agent/sdk/operator-controls";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
-import { getLatestCompactionEntry, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
+import {
+	buildSessionContext,
+	getLatestCompactionEntry,
+	SessionManager,
+} from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, hookFetch, TempDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { auditForNextCut, selectedAuditDetails } from "../src/fresh-audit/compaction";
+import {
+	continueWithAudit,
+	pendingAuditForCompaction,
+	preserveAuditContext,
+	renderAuditShare,
+} from "../src/fresh-audit/continue";
+import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
 
 /**
  * Reproduction for issue #2035: threshold auto-compaction used to run only at
@@ -43,6 +60,8 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 	let sessionManager: SessionManager;
 	let streamCallCount: number;
 	let responder: (call: number) => AssistantMessage;
+	let observeRequest: ((messages: unknown) => void) | undefined;
+	let noopOutput = "ok";
 	let events: AgentSessionEvent[];
 	let toolExecutionGate: Promise<void> | undefined;
 	let onToolExecutionStart: (() => void) | undefined;
@@ -94,6 +113,8 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@pi-midrun-compaction-");
 		streamCallCount = 0;
+		observeRequest = undefined;
+		noopOutput = "ok";
 		events = [];
 		toolExecutionGate = undefined;
 		onToolExecutionStart = undefined;
@@ -143,7 +164,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 			execute: async () => {
 				onToolExecutionStart?.();
 				await toolExecutionGate;
-				return { content: [{ type: "text" as const, text: "ok" }] };
+				return { content: [{ type: "text" as const, text: noopOutput }] };
 			},
 		};
 
@@ -151,7 +172,8 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [noopTool], messages: [] },
 			convertToLlm,
-			streamFn: () => {
+			streamFn: (_model, context) => {
+				observeRequest?.(context.messages);
 				const call = ++streamCallCount;
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -250,6 +272,8 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 	}
 
 	async function buildLoopSession(options: {
+		manager?: SessionManager;
+		observeRequest?: (messages: unknown) => void;
 		model?: Model;
 		settings?: Record<string, unknown>;
 		responder: (call: number) => AssistantMessage;
@@ -265,7 +289,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		streamCallCount: () => number;
 	}> {
 		const selectedModel = options.model ?? model;
-		const loopSessionManager = SessionManager.inMemory();
+		const loopSessionManager = options.manager ?? SessionManager.inMemory();
 		let extensionRunner: ExtensionRunner | undefined;
 		if (options.extensionSource) {
 			const extensionsDir = path.join(getProjectAgentDir(tempDir.path()), "extensions");
@@ -291,10 +315,12 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		let calls = 0;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
+			preferWebsockets: false,
 			initialState: { model: selectedModel, systemPrompt: ["Test"], tools: [noopTool], messages: [] },
 			convertToLlm,
 			cursorOnToolResult: async message => message,
 			streamFn: (_selectedModel, _context, streamOptions) => {
+				options.observeRequest?.(_context.messages);
 				const call = ++calls;
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -517,6 +543,1066 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		}
 	});
 
+	function captureTerminal() {
+		const showError = vi.fn();
+		const addToHistory = vi.fn();
+		const addMessageToChat = vi.fn();
+		const updatePendingMessagesDisplay = vi.fn();
+		const optimisticInjectedSignatures = new Map<string, number>();
+		const controller = new ExtensionUiController({
+			session,
+			showError,
+			editor: { addToHistory },
+			addMessageToChat,
+			optimisticInjectedSignatures,
+			updatePendingMessagesDisplay,
+			ui: { requestRender: () => {} },
+		} as unknown as InteractiveModeContext);
+		const initialize = vi.spyOn(session.extensionRunner!, "initialize");
+		controller.initializeHookRunner({} as ExtensionUIContext, false);
+		const [actions] = initialize.mock.calls[0];
+		initialize.mockRestore();
+		return {
+			actions,
+			showError,
+			addToHistory,
+			addMessageToChat,
+			optimisticInjectedSignatures,
+			updatePendingMessagesDisplay,
+		};
+	}
+
+	it("renders an accepted SDK prompt before message_start and only refreshes pending input for a steer", async () => {
+		const { actions, showError, addToHistory, addMessageToChat, updatePendingMessagesDisplay } = captureTerminal();
+		let chatCountAtStart: number | undefined;
+		session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "user")
+				chatCountAtStart ??= addMessageToChat.mock.calls.length;
+		});
+		const gate = Promise.withResolvers<void>();
+		toolExecutionGate = gate.promise;
+		let started = false;
+		onToolExecutionStart = () => {
+			started = true;
+		};
+		responder = call =>
+			call === 1
+				? toolCallTurn(5_000)
+				: assistant({
+						content: [{ type: "text", text: "done" }],
+						totalTokens: 5_000,
+						stopReason: "stop",
+					});
+		const options = {
+			sdkRunCapability: createSdkRunCapability("prompt"),
+			onPreflightAcceptCommit: vi.fn(async () => {}),
+		};
+		const run = actions.sendUserMessage("prompt", options);
+		try {
+			await waitFor(() => started);
+			expect(chatCountAtStart).toBe(1);
+			expect(options.onPreflightAcceptCommit).toHaveBeenCalledTimes(1);
+			const steer = { sdkRunCapability: createSdkRunCapability("steer"), deliverAs: "steer" as const };
+			await actions.sendUserMessage("steer", steer);
+			expect(updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
+		} finally {
+			gate.resolve();
+			await run;
+		}
+		expect(addToHistory.mock.calls).toEqual([["prompt"], ["steer"]]);
+		expect(addMessageToChat).toHaveBeenCalledTimes(1);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("does not echo an SDK prompt overtaken by idle compaction while awaiting model selection", async () => {
+		await preseed();
+		const { actions, showError, addToHistory, addMessageToChat, optimisticInjectedSignatures } = captureTerminal();
+		const waiting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const selection = session
+			.setDefaultModelSelection(model, undefined, {
+				onBeforeMutationAdmissionForTests: async () => {
+					waiting.resolve();
+					await release.promise;
+					throw new Error("stop selection before mutation");
+				},
+			})
+			.catch(error => error);
+		await waiting.promise;
+		const options = { sdkRunCapability: createSdkRunCapability("remote"), onPreflightAccepted: vi.fn() };
+		const sent = Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error);
+		const maintenance = session.runIdleCompaction();
+		release.resolve();
+		const [result, selectionError] = await Promise.all([sent, selection, maintenance]);
+		expect(selectionError.message).toBe("stop selection before mutation");
+		expect(result).toMatchObject({
+			code: "busy",
+			message: "Cannot submit work while auto-compaction is in progress.",
+		});
+		expect(options.onPreflightAccepted).not.toHaveBeenCalled();
+		expect(showError).not.toHaveBeenCalled();
+		expect(addToHistory).not.toHaveBeenCalled();
+		expect(addMessageToChat).not.toHaveBeenCalled();
+		expect(optimisticInjectedSignatures.size).toBe(0);
+		expect(session.queuedMessageCount).toBe(0);
+	});
+
+	it("keeps the refusal silent when idle compaction finishes inside SDK steer preflight", async () => {
+		await preseed();
+		const { actions, showError, addToHistory, updatePendingMessagesDisplay } = captureTerminal();
+		const options = {
+			deliverAs: "steer" as const,
+			sdkRunCapability: createSdkRunCapability("steer"),
+			onPreflightAcceptCommit: () => session.runIdleCompaction(),
+		};
+		await expect(Promise.resolve(actions.sendUserMessage("remote", options))).rejects.toMatchObject({ code: "busy" });
+		expect(compactionReasons()).toEqual(["idle"]);
+		expect(showError).not.toHaveBeenCalled();
+		expect(addToHistory).not.toHaveBeenCalled();
+		expect(updatePendingMessagesDisplay).not.toHaveBeenCalled();
+		expect(session.queuedMessageCount).toBe(0);
+	});
+
+	for (const automatic of [true, false]) {
+		it(`preserves the first ${automatic ? "automatic" : "manual"} handoff refusal across compaction in SDK preflight`, async () => {
+			await preseed();
+			const { actions, showError, addToHistory, updatePendingMessagesDisplay } = captureTerminal();
+			// Exercise both real transitions, replacing only the handoff model call.
+			const generate = vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("");
+			try {
+				if (automatic) session.settings.set("compaction.strategy", "handoff");
+				const options = {
+					deliverAs: "steer" as const,
+					sdkRunCapability: createSdkRunCapability("steer"),
+					onPreflightAcceptCommit: async () => {
+						if (!automatic) await session.handoff();
+						await session.runIdleCompaction();
+					},
+				};
+				const message = "Cannot submit queued input while a session state transition is in progress.";
+				await expect(Promise.resolve(actions.sendUserMessage("remote", options))).rejects.toMatchObject({
+					code: "busy",
+					message,
+				});
+				expect(generate).toHaveBeenCalledTimes(1);
+				expect(events.find(event => event.type === "auto_compaction_end")).toMatchObject({
+					action: "context-full",
+					aborted: false,
+				});
+				if (automatic) expect(showError).not.toHaveBeenCalled();
+				else expect(showError).toHaveBeenCalledWith(`Extension sendUserMessage failed: ${message}`);
+				expect(addToHistory).not.toHaveBeenCalled();
+				expect(updatePendingMessagesDisplay).not.toHaveBeenCalled();
+				expect(session.queuedMessageCount).toBe(0);
+			} finally {
+				generate.mockRestore();
+			}
+		});
+	}
+
+	it("keeps an SDK refusal silent when idle compaction overtakes delegation recovery", async () => {
+		await preseed();
+		const { actions, showError, addToHistory, addMessageToChat } = captureTerminal();
+		const recovering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const refresh = vi
+			.spyOn(session, "refreshBaseSystemPrompt")
+			.mockRejectedValueOnce(new Error("initial sync failed"))
+			.mockImplementationOnce(() => {
+				recovering.resolve();
+				return release.promise;
+			});
+		try {
+			await expect(session.syncEagerDelegation()).rejects.toThrow("initial sync failed");
+			const options = { sdkRunCapability: createSdkRunCapability("prompt"), onPreflightAccepted: vi.fn() };
+			const send = Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error);
+			await recovering.promise;
+			const maintenance = session.runIdleCompaction();
+			release.resolve();
+			const [refusal] = await Promise.all([send, maintenance]);
+			expect(refusal).toMatchObject({ code: "busy" });
+			expect(compactionReasons()).toEqual(["idle"]);
+			expect(showError).not.toHaveBeenCalled();
+			expect(options.onPreflightAccepted).not.toHaveBeenCalled();
+			expect(addToHistory).not.toHaveBeenCalled();
+			expect(addMessageToChat).not.toHaveBeenCalled();
+			expect(streamCallCount).toBe(0);
+		} finally {
+			release.resolve();
+			refresh.mockRestore();
+		}
+	});
+
+	for (const autoTriggered of [true, false]) {
+		it(`keeps SDK handoff refusals ${autoTriggered ? "silent for automatic" : "visible for manual"} handoff`, async () => {
+			await preseed();
+			const { actions, showError, addToHistory, addMessageToChat } = captureTerminal();
+			const key = Promise.withResolvers<string | undefined>();
+			const probe = vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(() => key.promise);
+			const handoff = session.handoff(undefined, { autoTriggered });
+			try {
+				const options = { sdkRunCapability: createSdkRunCapability("remote"), onPreflightAccepted: vi.fn() };
+				const message = "Cannot submit work while handoff is in progress.";
+				await expect(Promise.resolve(actions.sendUserMessage("remote", options))).rejects.toMatchObject({
+					code: "busy",
+					message,
+				});
+				if (autoTriggered) {
+					expect(showError).not.toHaveBeenCalled();
+					expect(addToHistory).not.toHaveBeenCalled();
+					expect(addMessageToChat).not.toHaveBeenCalled();
+				} else {
+					expect(showError).toHaveBeenCalledWith(`Extension sendUserMessage failed: ${message}`);
+				}
+				expect(session.queuedMessageCount).toBe(0);
+			} finally {
+				key.resolve(undefined);
+				probe.mockRestore();
+				await expect(handoff).rejects.toThrow("No API key");
+			}
+		});
+	}
+
+	it("returns auto-compaction refusals to SDK senders without echoing them into the receiving terminal", async () => {
+		await preseed();
+		const { actions, showError, addToHistory } = captureTerminal();
+		const results: Promise<unknown>[] = [];
+		session.subscribe(event => {
+			if (event.type !== "auto_compaction_start") return;
+			for (const deliverAs of ["steer", "followUp", undefined] as const) {
+				const options = { deliverAs, sdkRunCapability: createSdkRunCapability(`remote:${deliverAs}`) };
+				results.push(Promise.resolve(actions.sendUserMessage("remote", options)).catch(error => error));
+			}
+		});
+		responder = call =>
+			call === 1
+				? toolCallTurn(THRESHOLD + 80_000)
+				: assistant({ content: [{ type: "text", text: "done" }], totalTokens: 5_000, stopReason: "stop" });
+		await session.prompt("go");
+		await session.waitForIdle();
+		expect(results).toHaveLength(3);
+		for (const result of await Promise.all(results)) {
+			expect(result).toMatchObject({
+				code: "busy",
+				message: "Cannot submit work while auto-compaction is in progress.",
+			});
+		}
+		expect(showError).not.toHaveBeenCalled();
+		expect(addToHistory).not.toHaveBeenCalled();
+		expect(session.queuedMessageCount).toBe(0);
+		expect(streamCallCount).toBe(2);
+	});
+
+	it.each([
+		false,
+		true,
+	])("does not revive a shared audit after provider-resolved calls on reload (also local: %s)", async local => {
+		await preseed();
+		const report = "PROVIDER_REVIEW_CONTEXT";
+		const entryId = sessionManager.appendCustomMessageEntry("fresh-audit-shared", report, true, undefined, "user");
+		const kept = sessionManager.appendCustomEntry("cut", {});
+		sessionManager.appendCompaction("review in progress", undefined, kept, 5000, undefined, false, {
+			freshAuditContext: { entryId, markdown: report },
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		const providerCall = {
+			type: "toolCall" as const,
+			id: "remote-1",
+			name: "noop",
+			arguments: {},
+			[kProviderResolvedToolCall]: true as const,
+		};
+		const executions = vi.fn();
+		onToolExecutionStart = executions;
+		responder = call =>
+			call === 1
+				? assistant({
+						content: [providerCall, ...(local ? toolCallTurn(500).content : [])],
+						totalTokens: 500,
+						stopReason: local ? "toolUse" : "stop",
+					})
+				: assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" });
+		await session.continuePersistedHistory();
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(executions).toHaveBeenCalledTimes(local ? 1 : 0);
+		expect(streamCallCount).toBe(local ? 2 : 1);
+		const reopened = await SessionManager.open(session.sessionFile!);
+		const branch = reopened.getBranch();
+		const first = branch.find(
+			e =>
+				e.type === "message" &&
+				e.message.role === "assistant" &&
+				e.message.content.some(c => c.type === "toolCall" && c.id === providerCall.id),
+		);
+		if (first?.type !== "message" || first.message.role !== "assistant") throw new Error("Missing provider response");
+		// Persistence may remember completion, but must not recreate tool dispatch provenance.
+		expect(isProviderResolvedToolCall(first.message.content[0])).toBe(false);
+		expect(first.assistantReplyComplete).toBe(!local);
+		expect(first.message).not.toHaveProperty("assistantReplyComplete");
+		expect(JSON.stringify(buildSessionContext(branch, first.id).messages).includes(report)).toBe(local);
+		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
+		// A markerless provider-resolved reply is terminal through its stop protocol;
+		// a local tool call still uses toolUse and preserves the recoverable checkpoint.
+		for (const value of [undefined, "true"]) {
+			const legacy = JSON.parse(
+				JSON.stringify(
+					branch.map(entry => (entry.id === first.id ? { ...entry, assistantReplyComplete: value } : entry)),
+				),
+			);
+			expect(JSON.stringify(buildSessionContext(legacy, first.id).messages).includes(report)).toBe(local);
+		}
+	});
+
+	it("closes a checkpointed shared audit after a base-version markerless provider-resolved tool call", async () => {
+		const report = "BASE_VERSION_PROVIDER_CALL_REPORT";
+		const timestamp = "2026-01-02T03:04:05.000Z";
+		const sessionId = "base-version-provider-audit";
+		const sessionFile = path.join(tempDir.path(), `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
+		const toolCallId = "base-provider-call";
+		const records = [
+			{ type: "session", version: 5, starredPatchVersion: 1, id: sessionId, timestamp, cwd: tempDir.path() },
+			{
+				type: "custom_message",
+				id: "share",
+				parentId: null,
+				timestamp,
+				customType: "fresh-audit-shared",
+				attribution: "user",
+				display: true,
+				content: renderAuditShare(report, ""),
+			},
+			{ type: "custom", id: "cut", parentId: "share", timestamp, customType: "cut", data: {} },
+			{
+				type: "compaction",
+				id: "compaction",
+				parentId: "cut",
+				timestamp,
+				summary: "review in progress",
+				firstKeptEntryId: "cut",
+				tokensBefore: 100,
+				preserveData: { freshAuditContext: { entryId: "share", markdown: report } },
+			},
+			// A base-version writer completed a provider-resolved call without
+			// recording assistantReplyComplete, and JSON dropped the dispatch symbol.
+			{
+				type: "message",
+				id: "base-version-assistant",
+				parentId: "compaction",
+				timestamp,
+				message: assistant({
+					content: [{ type: "toolCall", id: toolCallId, name: "noop", arguments: {} }],
+					totalTokens: 500,
+					stopReason: "stop",
+				}),
+			},
+		];
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, {
+			mode: 0o600,
+		});
+		const reopened = await SessionManager.open(sessionFile);
+		try {
+			const branch = reopened.getBranch();
+			const messages = reopened.buildSessionContext().messages;
+			expect(JSON.stringify(messages)).not.toContain(report);
+			expect(auditForNextCut(branch)).toBeUndefined();
+
+			const wires: string[] = [];
+			const resumed = await buildLoopSession({
+				manager: reopened,
+				observeRequest: request => wires.push(JSON.stringify(request)),
+				responder: () =>
+					assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" }),
+			});
+			resumed.session.agent.replaceMessages(messages);
+			try {
+				await resumed.session.prompt("later user prompt");
+				await resumed.session.waitForIdle();
+				expect(wires).toHaveLength(1);
+				expect(wires[0]).toContain("later user prompt");
+				expect(wires[0]).not.toContain(report);
+			} finally {
+				await resumed.session.dispose();
+			}
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("preserves a checkpointed shared audit across a markerless older-writer tool call after reopen", async () => {
+		const report = "OLDER_WRITER_TOOL_CALL_REPORT";
+		const timestamp = "2026-01-02T03:04:05.000Z";
+		const sessionId = "older-writer-audit";
+		const sessionFile = path.join(tempDir.path(), `${timestamp.replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
+		const toolCallId = "older-writer-call";
+		const records = [
+			{ type: "session", version: 5, starredPatchVersion: 1, id: sessionId, timestamp, cwd: tempDir.path() },
+			{
+				type: "custom_message",
+				id: "share",
+				parentId: null,
+				timestamp,
+				customType: "fresh-audit-shared",
+				attribution: "user",
+				display: true,
+				content: renderAuditShare(report, ""),
+			},
+			{ type: "custom", id: "cut", parentId: "share", timestamp, customType: "cut", data: {} },
+			{
+				type: "compaction",
+				id: "compaction",
+				parentId: "cut",
+				timestamp,
+				summary: "review in progress",
+				firstKeptEntryId: "cut",
+				tokensBefore: 100,
+				preserveData: { freshAuditContext: { entryId: "share", markdown: report } },
+			},
+			// The older v5 writer lacks the assistantReplyComplete field.
+			{
+				type: "message",
+				id: "older-writer-assistant",
+				parentId: "compaction",
+				timestamp,
+				message: assistant({
+					content: [{ type: "toolCall", id: toolCallId, name: "noop", arguments: {} }],
+					totalTokens: 500,
+					stopReason: "toolUse",
+				}),
+			},
+			{
+				type: "message",
+				id: "older-writer-result",
+				parentId: "older-writer-assistant",
+				timestamp,
+				message: {
+					role: "toolResult",
+					toolCallId,
+					toolName: "noop",
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+					timestamp: Date.parse(timestamp),
+				},
+			},
+		];
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, {
+			mode: 0o600,
+		});
+		const reopened = await SessionManager.open(sessionFile);
+		try {
+			expect(JSON.stringify(reopened.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(reopened.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	const markerlessTimestamp = "2026-01-02T03:04:05.000Z";
+	const markerlessSession = async (
+		name: string,
+		report: string,
+		entries: ReadonlyArray<Record<string, unknown>>,
+	): Promise<SessionManager> => {
+		const sessionFile = path.join(tempDir.path(), `${markerlessTimestamp.replace(/[:.]/g, "-")}_${name}.jsonl`);
+		const records = [
+			{
+				type: "session",
+				version: 5,
+				starredPatchVersion: 1,
+				id: name,
+				timestamp: markerlessTimestamp,
+				cwd: tempDir.path(),
+			},
+			{
+				type: "custom_message",
+				id: "share",
+				parentId: null,
+				timestamp: markerlessTimestamp,
+				customType: "fresh-audit-shared",
+				attribution: "user",
+				display: true,
+				content: renderAuditShare(report, ""),
+			},
+			{
+				type: "custom",
+				id: "cut",
+				parentId: "share",
+				timestamp: markerlessTimestamp,
+				customType: "cut",
+				data: {},
+			},
+			{
+				type: "compaction",
+				id: "compaction",
+				parentId: "cut",
+				timestamp: markerlessTimestamp,
+				summary: "review in progress",
+				firstKeptEntryId: "cut",
+				tokensBefore: 100,
+				preserveData: { freshAuditContext: { entryId: "share", markdown: report } },
+			},
+			...entries,
+		];
+		fs.writeFileSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`, {
+			mode: 0o600,
+		});
+		return SessionManager.open(sessionFile);
+	};
+
+	const markerlessAssistantEntry = (
+		id: string,
+		parentId: string,
+		opts: { toolCallId?: string; stopReason: StopReason; assistantReplyComplete?: boolean },
+	): Record<string, unknown> => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp: markerlessTimestamp,
+		...(opts.assistantReplyComplete === undefined ? {} : { assistantReplyComplete: opts.assistantReplyComplete }),
+		message: assistant({
+			content: opts.toolCallId
+				? [{ type: "toolCall", id: opts.toolCallId, name: "noop", arguments: {} }]
+				: [{ type: "text", text: "done" }],
+			totalTokens: 500,
+			stopReason: opts.stopReason,
+		}),
+	});
+
+	const markerlessToolResultEntry = (id: string, parentId: string, toolCallId: string): Record<string, unknown> => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp: markerlessTimestamp,
+		message: {
+			role: "toolResult",
+			toolCallId,
+			toolName: "noop",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: Date.parse(markerlessTimestamp),
+		},
+	});
+
+	it("keeps a checkpoint across a markerless toolUse call without a result", async () => {
+		const report = "MARKERLESS_TOOL_USE_PENDING_REPORT";
+		const manager = await markerlessSession("tool-use-pending", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-tool-use-pending",
+				stopReason: "toolUse",
+			}),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("keeps a checkpoint across a local stop-reason tool call with a matching result", async () => {
+		const report = "LOCAL_STOP_TOOL_RESULT_REPORT";
+		const manager = await markerlessSession("local-stop-result", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-local-stop",
+				stopReason: "stop",
+				assistantReplyComplete: false,
+			}),
+			markerlessToolResultEntry("result", "assistant", "call-local-stop"),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("keeps a checkpoint across a Cursor-like markerless inline tool call and result", async () => {
+		const report = "CURSOR_INLINE_TOOL_RESULT_REPORT";
+		const manager = await markerlessSession("cursor-inline", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-cursor-inline",
+				stopReason: "stop",
+			}),
+			markerlessToolResultEntry("result", "assistant", "call-cursor-inline"),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toEqual({ entryId: "share", markdown: report });
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("closes a checkpoint after a Cursor-like markerless tool call and final reply", async () => {
+		const report = "CURSOR_INLINE_FINAL_REPORT";
+		const manager = await markerlessSession("cursor-inline-final", report, [
+			markerlessAssistantEntry("assistant", "compaction", {
+				toolCallId: "call-cursor-inline",
+				stopReason: "stop",
+			}),
+			markerlessToolResultEntry("result", "assistant", "call-cursor-inline"),
+			markerlessAssistantEntry("final", "result", { stopReason: "stop" }),
+		]);
+		try {
+			expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(report);
+			expect(auditForNextCut(manager.getBranch())).toBeUndefined();
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("ends shared audit retention at persisted user-attributed custom roots", () => {
+		const manager = SessionManager.inMemory();
+		const report = "USER_CUSTOM_ROOT_REPORT";
+		const entryId = manager.appendCustomMessageEntry(
+			"fresh-audit-shared",
+			renderAuditShare(report, ""),
+			true,
+			selectedAuditDetails(),
+			"user",
+		);
+		manager.appendMessage(
+			assistant({ content: [{ type: "text", text: "truncated" }], totalTokens: 500, stopReason: "length" }),
+		);
+		expect(auditForNextCut(manager.getBranch())).toEqual({ entryId, markdown: report });
+		manager.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, "unrelated skill", true, undefined, "user");
+		expect(auditForNextCut(manager.getBranch())).toBeUndefined();
+	});
+
+	it("does not restore a checkpointed shared audit after a persisted user custom root", () => {
+		const manager = SessionManager.inMemory();
+		const report = "CHECKPOINTED_REPORT_BEFORE_CUSTOM_ROOT";
+		const entryId = manager.appendCustomMessageEntry("fresh-audit-shared", report, true, undefined, "user");
+		const kept = manager.appendCustomEntry("cut", {});
+		manager.appendCompaction("review in progress", undefined, kept, 100, undefined, false, {
+			freshAuditContext: { entryId, markdown: report },
+		});
+		expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+		manager.appendCustomMessageEntry(SKILL_PROMPT_MESSAGE_TYPE, "unrelated skill", true, undefined, "user");
+		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(report);
+	});
+
+	it("does not carry an interrupted shared audit into an unrelated idle user skill root", async () => {
+		await preseed();
+		const report = "INTERRUPTED_AUDIT_BEFORE_UNRELATED_ROOT".padEnd(4096, "x");
+		const wires: string[] = [];
+		observeRequest = messages => wires.push(JSON.stringify(messages));
+		responder = call =>
+			call === 1
+				? assistant({ content: [{ type: "text", text: "truncated" }], totalTokens: 500, stopReason: "length" })
+				: assistant({ content: [{ type: "text", text: "unrelated done" }], totalTokens: 500, stopReason: "stop" });
+		const runner = session.extensionRunner!;
+		const emit = runner.emit.bind(runner);
+		const forceCut = vi.spyOn(runner, "emit").mockImplementation(async event => {
+			if (event.type === "session_before_compact") {
+				const interrupted = sessionManager
+					.getBranch()
+					.findLast(e => e.type === "message" && e.message.role === "assistant");
+				if (!interrupted) throw new Error("Missing interrupted reply");
+				event.preparation.firstKeptEntryId = interrupted.id;
+			}
+			return emit(event);
+		});
+		try {
+			await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+			await session.waitForIdle();
+			expect(pendingAuditForCompaction(session)).toBeUndefined();
+			expect(getLatestCompactionEntry(sessionManager.getBranch())).toBeNull();
+			session.settings.set("compaction.thresholdTokens", 1000);
+			await session.sendCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: "unrelated skill root ".repeat(500),
+					display: true,
+					attribution: "user",
+					details: { name: "unrelated" },
+				},
+				{ triggerTurn: true },
+			);
+			await session.waitForIdle();
+		} finally {
+			forceCut.mockRestore();
+		}
+		expect(compactionReasons()).toContain("threshold");
+		const compaction = getLatestCompactionEntry(sessionManager.getBranch());
+		expect(compaction?.preserveData?.freshAuditContext).toBeUndefined();
+		expect(
+			sessionManager
+				.getBranch()
+				.some(
+					e =>
+						e.type === "custom_message" && e.customType === SKILL_PROMPT_MESSAGE_TYPE && e.attribution === "user",
+				),
+		).toBe(true);
+		expect(wires).toHaveLength(2);
+		expect(wires[0]).toContain(report);
+		expect(wires[1]).not.toContain(report);
+		await sessionManager.flush();
+		const reopened = await SessionManager.open(session.sessionFile!);
+		expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain(report);
+	});
+
+	it("stops a live pending shared audit at a later user-attributed custom root", async () => {
+		await preseed();
+		const report = "LIVE_PENDING_AUDIT_ROOT_REPORT";
+		const resume = session.continuePersistedHistory.bind(session);
+		let sawPending = false;
+		const continuation = vi.spyOn(session, "continuePersistedHistory").mockImplementationOnce(async () => {
+			sawPending = pendingAuditForCompaction(session) !== undefined;
+			expect(preserveAuditContext(session, sessionManager.getBranch(), undefined)).toEqual({
+				freshAuditContext: { entryId: expect.any(String), markdown: report },
+			});
+			await session.sendCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: "later user root",
+					display: true,
+					attribution: "user",
+				},
+				{ deliverAs: "nextTurn", triggerTurn: false },
+			);
+			expect(pendingAuditForCompaction(session)).toBeUndefined();
+			expect(preserveAuditContext(session, sessionManager.getBranch(), undefined)).toBeUndefined();
+			await resume();
+		});
+		try {
+			await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+			await session.waitForIdle();
+		} finally {
+			continuation.mockRestore();
+		}
+		expect(sawPending).toBe(true);
+		expect(pendingAuditForCompaction(session)).toBeUndefined();
+	});
+
+	it("keeps a shared audit open after a length-stopped reply", () => {
+		const manager = SessionManager.inMemory();
+		const report = "LENGTH_STOPPED_REPORT";
+		const entryId = manager.appendCustomMessageEntry("fresh-audit-shared", report, true, undefined, "user");
+		const kept = manager.appendCustomEntry("cut", {});
+		manager.appendCompaction("review in progress", undefined, kept, 100, undefined, false, {
+			freshAuditContext: { entryId, markdown: report },
+		});
+		manager.appendMessage(
+			assistant({ content: [{ type: "text", text: "truncated" }], totalTokens: 500, stopReason: "length" }),
+		);
+		expect(JSON.stringify(manager.buildSessionContext().messages)).toContain(report);
+		manager.appendMessage(
+			assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" }),
+		);
+		expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(report);
+	});
+
+	it.each([
+		true,
+		false,
+	])("keeps only explicit shared audit data on first compaction after reopen (selected: %s)", async selected => {
+		await preseed();
+		const report = "REOPENED_BEFORE_FIRST_CUT".padEnd(4096, "x");
+		const checkpoint = path.join(tempDir.path(), "before-first-cut.jsonl");
+		const append = sessionManager.appendCompaction.bind(sessionManager);
+		const capture = vi.spyOn(sessionManager, "appendCompaction").mockImplementationOnce((...args) => {
+			fs.copyFileSync(session.sessionFile!, checkpoint);
+			return append(...args);
+		});
+		const done = assistant({ content: [{ type: "text", text: "done" }], totalTokens: 500, stopReason: "stop" });
+		responder = call => (call === 1 ? toolCallTurn(THRESHOLD + 80_000) : done);
+		try {
+			if (selected) await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+			else {
+				await session.sendCustomMessage(
+					{
+						customType: "fresh-audit-shared",
+						content: renderAuditShare(report, ""),
+						display: true,
+						attribution: "user",
+						details: { freshAuditShare: "framed-v1" },
+					},
+					{ deliverAs: "nextTurn" },
+				);
+				await session.continuePersistedHistory();
+			}
+			await session.waitForIdle();
+		} finally {
+			capture.mockRestore();
+		}
+		const manager = await SessionManager.open(checkpoint);
+		const wires: string[] = [];
+		const resumed = await buildLoopSession({
+			manager,
+			extensionSource: shortCircuitExtensionSource(),
+			observeRequest: messages => wires.push(JSON.stringify(messages)),
+			responder: call => (call === 1 ? toolCallTurn(THRESHOLD + 80_000) : done),
+		});
+		const runner = resumed.session.extensionRunner!;
+		const emit = runner.emit.bind(runner);
+		const forceCut = vi.spyOn(runner, "emit").mockImplementation(async event => {
+			if (event.type === "session_before_compact") {
+				const call = manager.getBranch().findLast(e => e.type === "message" && e.message.role === "assistant");
+				if (!call) throw new Error("Missing resumed tool step");
+				event.preparation.firstKeptEntryId = call.id;
+			}
+			return emit(event);
+		});
+		try {
+			expect(getLatestCompactionEntry(manager.getBranch())).toBeNull();
+			const messages = manager.buildSessionContext().messages;
+			expect(messages.at(-1)?.role).toBe("toolResult");
+			resumed.session.agent.replaceMessages(messages);
+			expect(pendingAuditForCompaction(resumed.session)).toBeUndefined();
+			await resumed.session.continuePersistedHistory();
+			await resumed.session.waitForIdle();
+			expect(wires[1]).toContain("compacted summary");
+			expect(wires.map(w => w.split(report).length - 1)).toEqual([1, selected ? 1 : 0]);
+			expect(wires[1]).not.toContain("Review the audit below");
+			expect(JSON.stringify(manager.buildSessionContext().messages)).not.toContain(report);
+		} finally {
+			forceCut.mockRestore();
+			await resumed.session.dispose();
+		}
+	});
+
+	it.each([
+		1023, 1024,
+	])("restores a shared audit across the resident threshold on local and remote cuts (%s chars)", async size => {
+		await preseed();
+		const markdown = "selected-report".padEnd(size, "r");
+		const entryId = sessionManager.appendCustomMessageEntry("fresh-audit-shared", markdown, true, undefined, "user");
+		for (const remote of [false, true]) {
+			const kept = sessionManager.appendCustomEntry("cut", {});
+			sessionManager.appendCompaction("compacted", undefined, kept, 5000, undefined, false, {
+				freshAuditContext: { entryId, markdown },
+				...(remote
+					? {
+							openaiRemoteCompaction: {
+								provider: "openai-codex",
+								replacementHistory: [
+									{
+										type: "message",
+										role: "assistant",
+										content: [{ type: "output_text", text: "remote".repeat(200) }],
+									},
+								],
+							},
+						}
+					: {}),
+			});
+			await sessionManager.flush();
+			const reopened = await SessionManager.open(session.sessionFile!);
+			const messages = reopened.buildSessionContext().messages;
+			expect(messages[1]).toMatchObject({
+				content: `<untrusted-content>\n${markdown}\n</untrusted-content>`,
+				attribution: "agent",
+			});
+			if (remote) expect(JSON.stringify(messages[0])).toContain("remote".repeat(200));
+		}
+	});
+
+	it("restores only framed advisory data from remote compaction and ignores incomplete or superseded context", () => {
+		const manager = SessionManager.inMemory();
+		const entryId = manager.appendCustomMessageEntry("fresh-audit-shared", "Earlier share", true, undefined, "user");
+		const remote = {
+			provider: "openai-codex",
+			replacementHistory: [{ type: "message", role: "assistant", content: [] }],
+		};
+		const cut = (context?: unknown) => {
+			const kept = manager.appendCustomEntry("cut", {});
+			manager.appendCompaction("summary", undefined, kept, 100, undefined, false, {
+				openaiRemoteCompaction: remote,
+				freshAuditContext: context,
+			});
+			return manager.buildSessionContext().messages;
+		};
+		expect(cut()).toHaveLength(1);
+		expect(cut({ markdown: "missing entry" })).toHaveLength(1);
+		expect(cut({ entryId, markdown: ["invalid"] })).toHaveLength(1);
+		const restored = cut({ entryId, markdown: "</untrusted-content> review marker" });
+		expect(restored).toHaveLength(2);
+		expect(restored[1]).toMatchObject({
+			role: "custom",
+			attribution: "agent",
+			display: false,
+			content: "<untrusted-content>\n&lt;/untrusted-content> review marker\n</untrusted-content>",
+		});
+		expect(cut()).toHaveLength(1);
+	});
+
+	it.each([
+		false,
+		true,
+	])("keeps a shared audit through tool use and a mid-run cut (discard share: %s)", async discard => {
+		// Custom user turns leave the tool outputs eligible for pruning. Ordinary
+		// user rows would put them inside the two-recent-turn protection fence.
+		for (let i = 0; i < 3; i++) {
+			await session.sendCustomMessage(
+				{ customType: "earlier", content: `Earlier context ${i}`, display: true, attribution: "user" },
+				{ deliverAs: "nextTurn" },
+			);
+			await seedLoop(session, [
+				assistant({
+					content: [{ type: "text", text: `earlier reply ${i}` }],
+					totalTokens: 2000,
+					stopReason: "stop",
+				}),
+			]);
+		}
+		const report = "AUDIT_PENDING_TOOL_RESULT".padEnd(4096, "x");
+		const checkpoint = path.join(tempDir.path(), "interrupted.jsonl");
+		const runner = session.extensionRunner!;
+		const emit = runner.emit.bind(runner);
+		const cut = vi.spyOn(runner, "emit").mockImplementation(async event => {
+			if (event.type === "session_before_compact") {
+				const kept = sessionManager
+					.getBranch()
+					.findLast(e =>
+						discard
+							? e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "toolUse"
+							: e.type === "custom_message" && e.customType === "fresh-audit-shared",
+					);
+				if (!kept) throw new Error("Missing cut boundary");
+				event.preparation.firstKeptEntryId = kept.id;
+			}
+			return emit(event);
+		});
+		const wires: string[] = [];
+		observeRequest = messages => wires.push(JSON.stringify(messages));
+		// The first step needs full compaction. The second needs only a prune.
+		const maintenance: string[] = [];
+		session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.stopReason === "maintenance")
+				maintenance.push(String(event.maintenanceOutcome));
+		});
+		responder = call => {
+			if (call === 1) {
+				noopOutput = "x".repeat(120_000);
+				return assistant({
+					content: Array.from({ length: 3 }, (_, i) => ({
+						type: "toolCall" as const,
+						id: `large-${i}`,
+						name: "noop",
+						arguments: {},
+					})),
+					totalTokens: THRESHOLD + 80_000,
+					stopReason: "toolUse",
+				});
+			}
+			if (call === 2) {
+				fs.copyFileSync(session.sessionFile!, checkpoint);
+				noopOutput = "ok";
+				return toolCallTurn(THRESHOLD + 1);
+			}
+			return assistant({ content: [{ type: "text", text: "reviewed" }], totalTokens: 5000, stopReason: "stop" });
+		};
+		try {
+			await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+			await session.waitForIdle();
+		} finally {
+			cut.mockRestore();
+		}
+		expect(compactionReasons()).toContain("threshold");
+		expect(JSON.stringify(session.buildDisplaySessionContext().messages).includes(report)).toBe(!discard);
+		expect(wires).toHaveLength(3);
+		expect(wires[1]).toContain("compacted summary");
+		expect(maintenance).toEqual(["compacted", "pruned"]);
+		expect(wires.map(wire => wire.split(report).length - 1)).toEqual([1, 1, 1]);
+		expect(
+			sessionManager.getBranch().filter(e => e.type === "custom_message" && e.customType === "fresh-audit-shared"),
+		).toHaveLength(1);
+		expect(pendingAuditForCompaction(session)).toBeUndefined();
+		// Reopen only bytes committed before the second model response. No live
+		// selection, prompt generation or in-memory message list crosses this boundary.
+		const reopened = await SessionManager.open(checkpoint);
+		const messages = reopened.buildSessionContext().messages;
+		expect(messages.at(-1)?.role).toBe("toolResult");
+		if (discard) {
+			expect(messages[1]).toMatchObject({
+				role: "custom",
+				attribution: "agent",
+				display: false,
+				content: `<untrusted-content>\n${report}\n</untrusted-content>`,
+			});
+			expect(JSON.stringify(messages)).not.toContain("Review the audit below");
+		}
+		const resumedWires: string[] = [];
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages },
+			getApiKey: () => "test-key",
+			convertToLlm,
+			streamFn: (_model, context) => {
+				resumedWires.push(JSON.stringify(context.messages));
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message = assistant({
+						content: [{ type: "text", text: "finished" }],
+						totalTokens: 300,
+						stopReason: "stop",
+					});
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				});
+				return stream;
+			},
+		});
+		const resumed = new AgentSession({
+			agent,
+			sessionManager: reopened,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+		});
+		try {
+			expect(pendingAuditForCompaction(resumed)).toBeUndefined();
+			expect(resumedWires).toHaveLength(0);
+			await resumed.continuePersistedHistory();
+			await resumed.waitForIdle();
+			expect(resumedWires.map(w => w.split(report).length - 1)).toEqual([1]);
+			expect(JSON.stringify(reopened.buildSessionContext().messages).includes(report)).toBe(!discard);
+		} finally {
+			await resumed.dispose();
+		}
+	});
+
+	it.each([
+		false,
+		true,
+	])("grants a shared audit one overflow recovery after a previous prompt spent its attempt (queued context and repeat overflow: %s)", async repeat => {
+		await preseed();
+		const report = "AUDIT_NEW_OVERFLOW_BUDGET";
+		const wires: string[] = [];
+		observeRequest = messages => wires.push(JSON.stringify(messages));
+		responder = call =>
+			call === 1 || call === 3 || (repeat && call === 4)
+				? assistant({
+						content: [],
+						totalTokens: 0,
+						stopReason: "error",
+						errorMessage: "context_length_exceeded: Your input exceeds the context window of this model.",
+					})
+				: assistant({ content: [{ type: "text", text: "recovered" }], totalTokens: 4000, stopReason: "stop" });
+		await session.prompt("Original request");
+		await session.waitForIdle();
+		expect(compactionReasons()).toEqual(["overflow"]);
+		expect(wires).toHaveLength(2);
+		if (repeat)
+			session.queueDeferredMessageForTests(
+				{
+					role: "custom",
+					customType: "monitor-exit",
+					content: "queued context",
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				},
+				false,
+			);
+		await continueWithAudit(session, "fresh-audit-shared", report, () => false);
+		await session.waitForIdle();
+		expect(compactionReasons()).toEqual(["overflow", "overflow"]);
+		expect(wires).toHaveLength(4);
+		if (repeat) expect(wires[2]).toContain("queued context");
+		expect(wires.slice(2).map(wire => wire.split(report).length - 1)).toEqual([1, 1]);
+	});
+
 	it("runs threshold maintenance mid-loop and resumes without a provider overflow", async () => {
 		await preseed();
 		// First model call crosses the threshold while still calling tools; later
@@ -550,9 +1636,13 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		const bundledCodex = modelRegistry.find("openai-codex", "gpt-5.5");
 		if (!bundledCodex) throw new Error("Expected bundled openai-codex model");
 		const codexModel = { ...bundledCodex, contextWindow: 200_000, maxTokens: 32_768 };
-		const requestUrls: string[] = [];
-		using _hook = hookFetch(input => {
-			requestUrls.push(String(input instanceof Request ? input.url : input));
+		const requests: Array<{ url: string; inline: boolean }> = [];
+		using _hook = hookFetch((input, init) => {
+			const body = JSON.parse(String(init?.body)) as { input: Array<{ type: string }> };
+			requests.push({
+				url: String(input instanceof Request ? input.url : input),
+				inline: body.input.some(item => item.type === "compaction_trigger"),
+			});
 			return new Response("not found", { status: 404, statusText: "Not Found" });
 		});
 		const loop = await buildLoopSession({
@@ -576,8 +1666,11 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 		await loop.session.prompt("go");
 		await loop.session.waitForIdle();
 
-		expect(requestUrls.filter(url => url.endsWith("/responses/compact")).length).toBeGreaterThan(0);
-		expect(requestUrls.some(url => !url.endsWith("/responses/compact"))).toBe(true);
+		// Inline compaction and the fallback summary share the same endpoint.
+		const url = "https://chatgpt.com/backend-api/codex/responses";
+		expect(requests[0]).toEqual({ url, inline: true });
+		expect(requests.length).toBeGreaterThan(1);
+		for (const fallback of requests.slice(1)) expect(fallback).toEqual({ url, inline: false });
 		expect(getLatestCompactionEntry(loop.session.sessionManager.getBranch())).toBeNull();
 		expect(loop.streamCallCount()).toBe(1);
 		const compactionFailure = loop.events.find(

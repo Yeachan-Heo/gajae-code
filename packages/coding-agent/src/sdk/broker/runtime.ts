@@ -3,6 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 
 import { currentExecutablePath } from "@gajae-code/natives";
+import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 
 import internalSourceMarker from "./internal-source-marker-2178.txt" with { type: "file" };
 
@@ -108,15 +109,20 @@ function compiledExecutable(options: SdkInternalRuntimeDescriptorTestOptions): s
 	}
 }
 
-function internalEnvironment(environment: NodeJS.ProcessEnv, source: boolean): NodeJS.ProcessEnv {
+/**
+ * A copy of `environment` without Bun's own flags and, for a source-mode child, without the
+ * compiled-binary markers. Names match as the platform reads them: in any case on Windows, whose
+ * environment names are case-insensitive, so `bun_options` is removed like `BUN_OPTIONS`.
+ */
+export function sdkInternalEnvironment(environment: NodeJS.ProcessEnv, source: boolean): NodeJS.ProcessEnv {
+	const scrubbed = new Set(
+		["BUN_OPTIONS", "BUN_INSPECT_PRELOAD", ...(source ? ["PI_COMPILED", "GJC_COMPILED"] : [])].map(canonicalEnvKey),
+	);
 	const isolated = { ...environment };
-	delete isolated.BUN_OPTIONS;
-	if (source) {
-		delete isolated.PI_COMPILED;
-		delete isolated.GJC_COMPILED;
-	}
+	for (const name of Object.keys(isolated)) if (scrubbed.has(canonicalEnvKey(name))) delete isolated[name];
 	return isolated;
 }
+
 function expectedPackageName(packageDirectory: string): void {
 	try {
 		const manifest = JSON.parse(fs.readFileSync(path.join(packageDirectory, "package.json"), "utf8")) as {
@@ -239,7 +245,7 @@ function sourceDescriptor(
 		kind: "bun-source",
 		file: runtime,
 		args: ["--no-env-file", `--config=${config}`, cli, "sdk", action],
-		env: internalEnvironment(options.environment ?? process.env, true),
+		env: sdkInternalEnvironment(options.environment ?? process.env, true),
 		cwd: canonicalBrokerDirectory,
 	};
 }
@@ -254,7 +260,7 @@ function resolveSdkInternalSpawnCommandWithEvidence(
 		kind: "compiled",
 		file: compiledExecutable(options),
 		args: ["sdk", action],
-		env: internalEnvironment(options.environment ?? process.env, false),
+		env: sdkInternalEnvironment(options.environment ?? process.env, false),
 	};
 }
 

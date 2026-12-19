@@ -14,7 +14,7 @@
  * separate, unresolved problem — #5664 stays open for it.
  */
 import { describe, expect, it } from "bun:test";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { AcpPromptFailureError, acpRequestFailure } from "@gajae-code/coding-agent/modes/acp/acp-agent";
 import { failedPromptOutcome } from "../../src/sdk/prompt-failure";
 

@@ -3,13 +3,16 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { FuzzyFindResult } from "@gajae-code/natives";
 import type { SelectListTheme, SymbolTheme } from "@gajae-code/tui";
 import {
 	type AutocompleteItem,
 	type AutocompleteProvider,
 	type AutocompleteSuggestionKind,
+	buildAutocompleteFuzzyDiscoveryProfile,
 	CombinedAutocompleteProvider,
 	extractSlashCommandTokenPrefix,
+	setAutocompleteFuzzyFindForTests,
 } from "@gajae-code/tui/autocomplete";
 import { Editor } from "@gajae-code/tui/components/editor";
 import { SelectList } from "@gajae-code/tui/components/select-list";
@@ -432,6 +435,31 @@ describe("CombinedAutocompleteProvider", () => {
 			const result = await provider.getSuggestions([line], 0, line.length);
 			const values = result?.items.map(item => item.value) ?? [];
 			expect(values).toContain(`@${hangulName}`);
+		});
+
+		it("bounds the fuzzy walk so a symlinked tree cannot freeze the popup", () => {
+			// The native walk follows symlinks with no depth bound and no deadline when
+			// `timeoutMs` is unset; the editor restarts it on every keystroke, so an unbounded
+			// walk never settles. The profile must carry a deadline.
+			expect(buildAutocompleteFuzzyDiscoveryProfile("widget", baseDir).timeoutMs).toBeGreaterThan(0);
+		});
+
+		it("returns collected prefix suggestions when native enumeration stalls", async () => {
+			fs.writeFileSync(path.join(baseDir, "widget.ts"), "export const widget = 1;\n");
+			const stalled = Promise.withResolvers<FuzzyFindResult>();
+			setAutocompleteFuzzyFindForTests(() => stalled.promise);
+			try {
+				const provider = new CombinedAutocompleteProvider([], baseDir);
+				const line = "@widget";
+				const startedAt = Date.now();
+				const result = await provider.getSuggestions([line], 0, line.length);
+				const elapsedMs = Date.now() - startedAt;
+
+				expect(elapsedMs).toBeLessThan(2_500);
+				expect(result?.items.map(item => item.value)).toContain("@widget.ts");
+			} finally {
+				setAutocompleteFuzzyFindForTests(undefined);
+			}
 		});
 	});
 });

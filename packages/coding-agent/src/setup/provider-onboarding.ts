@@ -4,6 +4,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	type AuthStorage,
+	bindCredentialToOrigin,
+	credentialMatchesOrigin,
+	getEnvApiKey,
 	isStoredApiKeyCredentialForProvider,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
@@ -25,6 +28,7 @@ import {
 	type ProviderDiscovery,
 } from "../config/models-config-schema";
 import { compareRankedProviders, famousProviderIndex } from "../config/provider-ranking";
+import { isHeaderCompatibleApiKey } from "../config/resolve-config-value";
 import { AuthStorage as AuthStorageImpl } from "../session/auth-storage";
 import providerPresets from "./provider-presets.json";
 
@@ -44,6 +48,7 @@ interface ModelRegistryModule {
 
 interface ConfigValueResolverModule {
 	resolveConfigValue(config: string, cacheScope?: string): Promise<string | undefined>;
+	resolveApiKeyConfigValue(config: string, cacheScope?: string, provider?: string): Promise<string | undefined>;
 }
 
 // The models-config validator and loader live in model-registry, which is
@@ -87,6 +92,17 @@ function assertModelsConfigPath(modelsPath: string): void {
 
 export type ProviderCompatibility = "openai" | "anthropic";
 export type ProviderSetupApi = "openai-responses" | "openai-completions" | "anthropic-messages";
+type ProviderSetupInputModality = "text" | "image";
+type ProviderSetupReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type ProviderSetupReasoningEffortMap = Readonly<Partial<Record<ProviderSetupReasoningEffort, string>>>;
+const PROVIDER_SETUP_REASONING_EFFORTS: readonly ProviderSetupReasoningEffort[] = [
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+];
 
 export interface ProviderSetupInput {
 	compatibility?: ProviderCompatibility;
@@ -201,7 +217,17 @@ type ProviderSetupCredentialStore = Pick<
 	AuthStorage,
 	"set" | "remove" | "exportSnapshot" | "disableCredentialById" | "reload"
 > &
-	Partial<Pick<AuthStorage, "setApiKeyUnlessSignedIn">> & {
+	Partial<
+		Pick<
+			AuthStorage,
+			| "setApiKeyUnlessSignedIn"
+			| "underCredentialWriteLock"
+			| "listCredentialInventory"
+			| "snapshotBacked"
+			| "hasRuntimeApiKey"
+			| "hasConfigApiKey"
+		>
+	> & {
 		/**
 		 * Resolves a stored api_key value the way the runtime does: a
 		 * `!<command>` value is executed and an env-name value is read from the
@@ -223,6 +249,10 @@ interface ProviderPreset {
 	apiKeyEnv: string;
 	models?: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	/** Input modalities for seeded models that have no bundled reference (e.g. image-capable ids). */
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	/** Fallback effort map for seeded models when live discovery is unavailable. */
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
 	/**
@@ -326,14 +356,15 @@ async function setApiKeyUnlessSignedIn(
 	store: ProviderSetupCredentialStore,
 	providerId: string,
 	apiKey: string,
+	baseUrl: string,
 ): Promise<boolean> {
-	if (store.setApiKeyUnlessSignedIn) return store.setApiKeyUnlessSignedIn(providerId, apiKey);
+	if (store.setApiKeyUnlessSignedIn) return store.setApiKeyUnlessSignedIn(providerId, apiKey, baseUrl);
 	const storageProvider = resolveOAuthStorageProvider(providerId);
 	const signedIn = store
 		.exportSnapshot()
 		.credentials.some(entry => entry.provider === storageProvider && entry.credential.type !== "api_key");
 	if (signedIn) return false;
-	await store.set(providerId, { type: "api_key", key: apiKey });
+	await store.set(providerId, bindCredentialToOrigin({ type: "api_key", key: apiKey }, baseUrl));
 	return true;
 }
 
@@ -443,12 +474,19 @@ async function countStoredApiKeyCredentials(store: ProviderSetupCredentialStore,
 
 /**
  * A credential value may reach the network only when the runtime resolver has
- * produced it: empty values and values that are still `!` references are
- * unresolved and must be treated as absent.
+ * produced a header-compatible value: empty values, header-incompatible strings
+ * (C0/C1 controls or non-Latin-1), and raw `!` command references returned
+ * unchanged by a passthrough resolver (`unresolvedCommandReferences`) are
+ * treated as absent, while validly resolved credentials beginning with `!`
+ * remain accepted.
  */
-function sanitizeResolvedCredentialValue(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed || trimmed.startsWith("!")) return undefined;
+function sanitizeResolvedCredentialValue(
+	value: string | undefined,
+	unresolvedCommandReferences?: ReadonlySet<string>,
+): string | undefined {
+	if (value === undefined) return undefined;
+	const trimmed = value.trim();
+	if (!trimmed || !isHeaderCompatibleApiKey(value) || unresolvedCommandReferences?.has(trimmed)) return undefined;
 	return trimmed;
 }
 
@@ -466,15 +504,17 @@ function sanitizeResolvedCredentialValue(value: string | undefined): string | un
 async function resolveStoredApiKeyValue(
 	store: ProviderSetupCredentialStore,
 	providerId: string,
+	baseUrl: string,
 ): Promise<string | undefined> {
 	const rows = store
 		.exportSnapshot()
-		.credentials.filter(entry => isStoredApiKeyCredentialForProvider(entry, providerId));
+		.credentials.filter(entry => isStoredApiKeyCredentialForProvider(entry, providerId))
+		.filter(entry => credentialMatchesOrigin(entry.credential, baseUrl));
 	if (rows.length === 0) return undefined;
 	let resolved: string | undefined;
 	if (store.peekApiKey) {
 		try {
-			resolved = await store.peekApiKey(providerId);
+			resolved = await store.peekApiKey(providerId, { baseUrl });
 		} catch {
 			// The stored value could not be resolved (for example its command failed).
 			return undefined;
@@ -485,10 +525,12 @@ async function resolveStoredApiKeyValue(
 		// have; the remaining shape is the runtime's env-name-or-literal rule.
 		resolved = raw.startsWith("!") ? undefined : process.env[raw] || raw;
 	}
-	const value = resolved?.trim();
+	const unresolvedCommandReferences = new Set(
+		rows.map(entry => entry.credential.key.trim()).filter(key => key.startsWith("!")),
+	);
 	// Defense in depth for every store provenance: a resolver that returns the
-	// reference unchanged has not resolved it.
-	return sanitizeResolvedCredentialValue(value);
+	// reference unchanged or yields a header-incompatible value is treated as absent.
+	return sanitizeResolvedCredentialValue(resolved, unresolvedCommandReferences);
 }
 
 /**
@@ -497,8 +539,8 @@ async function resolveStoredApiKeyValue(
  * request time (the default resolver treats a `!<command>` value as a literal).
  */
 async function createOwnedCredentialStore(): Promise<AuthStorageImpl> {
-	const { resolveConfigValue } = await loadConfigValueResolverModule();
-	return AuthStorageImpl.create(getAgentDbPath(), { configValueResolver: resolveConfigValue });
+	const { resolveApiKeyConfigValue } = await loadConfigValueResolverModule();
+	return AuthStorageImpl.create(getAgentDbPath(), { configValueResolver: resolveApiKeyConfigValue });
 }
 
 /**
@@ -511,34 +553,11 @@ async function createOwnedCredentialStore(): Promise<AuthStorageImpl> {
 async function resolveLiteralApiKeyForProbe(value: string): Promise<string | undefined> {
 	const { resolveConfigValue } = await loadConfigValueResolverModule();
 	try {
-		return sanitizeResolvedCredentialValue(await resolveConfigValue(value));
+		const trimmedRef = value.trim();
+		const unresolvedCommandReferences = trimmedRef.startsWith("!") ? new Set([trimmedRef]) : undefined;
+		return sanitizeResolvedCredentialValue(await resolveConfigValue(value), unresolvedCommandReferences);
 	} catch {
 		return undefined;
-	}
-}
-
-/**
- * Pick the store a discovery probe resolves through. A caller-supplied store
- * keeps the session's credential ranking (mode and preferences), so it resolves
- * the same row a request would. The store setup opens itself has no session
- * preferences: with multiple active rows it uses the store's default order,
- * which can differ from a session that pins a preferred account. Setup never
- * picks a row itself.
- */
-async function resolveStoredApiKeyForProbe(
-	providerId: string,
-	inputStore: ProviderSetupCredentialStore | undefined,
-): Promise<string | undefined> {
-	let store = inputStore;
-	let ownedStore: AuthStorageImpl | undefined;
-	if (!store) {
-		ownedStore = await createOwnedCredentialStore();
-		store = ownedStore;
-	}
-	try {
-		return await resolveStoredApiKeyValue(store, providerId);
-	} finally {
-		ownedStore?.close();
 	}
 }
 
@@ -563,6 +582,8 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	apiKeyEnv?: string;
 	models: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
@@ -627,11 +648,66 @@ function resolvePresetInput(input: ProviderSetupInput): {
 			input.apiKeyEnv ?? (input.apiKey === undefined && !input.keepStoredKey ? preset?.apiKeyEnv : undefined),
 		models: input.models && input.models.length > 0 ? input.models : (preset?.models ?? []),
 		modelApi: preset?.modelApi,
+		modelInput: preset?.modelInput,
+		modelReasoningEfforts: preset?.modelReasoningEfforts,
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
 		requestedDiscovery: input.discover === true,
 	};
+}
+
+export function validateModelInput(
+	modelInput: Readonly<Record<string, readonly string[]>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelInput) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelInput)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelInput for unknown model '${key}'.`);
+		}
+		if (
+			!Array.isArray(value) ||
+			!value.includes("text") ||
+			!value.every(modality => modality === "text" || modality === "image")
+		) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelInput value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
+}
+
+export function validateModelReasoningEfforts(
+	modelReasoningEfforts: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelReasoningEfforts) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelReasoningEfforts)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelReasoningEfforts for unknown model '${key}'.`);
+		}
+		const entries =
+			value !== null && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : undefined;
+		if (
+			!entries ||
+			entries.length === 0 ||
+			!entries.every(
+				([effort, wireValue]) =>
+					PROVIDER_SETUP_REASONING_EFFORTS.includes(effort as ProviderSetupReasoningEffort) &&
+					typeof wireValue === "string" &&
+					wireValue.trim().length > 0,
+			)
+		) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelReasoningEfforts value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
 }
 
 export function validateModelApi(
@@ -664,6 +740,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	discovery?: ProviderDiscovery;
 	preset?: ProviderPreset;
 } {
@@ -708,6 +786,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 	if (models.length === 0 && !discovery)
 		throw new Error("At least one model id or model discovery is required. Use --model <id> or --discover.");
 	validateModelApi(resolved.modelApi, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelInput(resolved.modelInput, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelReasoningEfforts(resolved.modelReasoningEfforts, models, resolved.preset?.id ?? resolved.providerId);
 
 	return {
 		providerId,
@@ -718,6 +798,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 		compatibility: resolved.compatibility,
 		api: resolved.api,
 		modelApi: resolved.modelApi,
+		modelInput: resolved.modelInput,
+		modelReasoningEfforts: resolved.modelReasoningEfforts,
 		compat: resolved.compat,
 		discovery,
 		preset: resolved.preset,
@@ -835,6 +917,48 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 	if (existing.providers?.[validated.providerId] && !input.force) {
 		throw new Error(`Provider '${validated.providerId}' already exists. Use --force to replace it.`);
 	}
+	// The SDK supplies its own confirmation-aware credential fence. In CLI/wizard setup,
+	// --force replaces settings, not consent to send an existing key to a new origin.
+	const sdkFenced = input.refuseOverSignIn && input.beforeCommit && input.commit;
+	// Removing models.yml does not remove credentials. Without a prior destination,
+	// require every active row to carry its own binding before resolution or rename.
+	const assertBoundCredentials = (store: ProviderSetupCredentialStore): void => {
+		const provider = resolveOAuthStorageProvider(validated.providerId);
+		const rows = store.exportSnapshot().credentials.filter(row => row.provider === provider);
+		if (
+			rows.some(row => !row.credential.origin || !credentialMatchesOrigin(row.credential, validated.baseUrl)) ||
+			store.listCredentialInventory?.(provider).some(row => !row.disabled && !rows.some(key => key.id === row.id))
+		) {
+			throw new Error(
+				`Cannot verify the destination of stored credentials for '${validated.providerId}'. Use a different provider id or remove the old credentials first.`,
+			);
+		}
+	};
+	const needsFence = (entry: ProviderConfig | undefined): entry is ProviderConfig =>
+		entry !== undefined && !sdkFenced && endpointOrigin(entry.baseUrl) !== endpointOrigin(validated.baseUrl);
+	const assertNoInheritedCredential = (store: ProviderSetupCredentialStore, entry: ProviderConfig): void => {
+		const provider = validated.providerId;
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const carriesEnv = validated.preset !== undefined || entry.apiKeyEnv === validated.apiKey;
+		// A pasted key is not published until after rename. Even unresolved rows and
+		// sign-ins can therefore follow the provider. A broker snapshot cannot exclude a race.
+		if (
+			store.snapshotBacked !== false ||
+			!store.underCredentialWriteLock ||
+			!store.listCredentialInventory ||
+			!store.hasRuntimeApiKey ||
+			store.hasRuntimeApiKey(provider) ||
+			store.listCredentialInventory(storageProvider).some(row => !row.disabled) ||
+			getEnvApiKey(storageProvider)?.trim() ||
+			(validated.credentialSource === "env" &&
+				(store.hasConfigApiKey?.(provider) !== false ||
+					(carriesEnv && $rotatingCredentialEnv(validated.apiKey)?.trim())))
+		) {
+			throw new Error(
+				`Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address.`,
+			);
+		}
+	};
 	// Cleanup only exists for a store-declared entry being switched to an env
 	// reference; anything else keeps its stored credential. The replacement env
 	// must also resolve, otherwise deleting the key would leave no credential.
@@ -858,13 +982,19 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 	if (validated.discovery?.type === "openai-models-list" && validated.models.length === 0 && !validated.preset) {
 		const probe = input.probeDiscovery ?? probeOpenAIModelsList;
 		const credentialSource = validated.credentialSource;
+		const entry = existing.providers?.[validated.providerId];
+		const moving = needsFence(entry);
+		if (moving) await withCredentialStore(async store => assertNoInheritedCredential(store, entry));
 		// Probe with the credential the runtime will resolve after this write. A
 		// stored api_key is dropped only for the store->env replacement above;
 		// otherwise it survives and outranks the env indirection (#5387).
-		const storedApiKey =
-			credentialSource === "env" && !willRemoveStoredKey
-				? await resolveStoredApiKeyForProbe(validated.providerId, input.authStorage)
-				: undefined;
+		let storedApiKey: string | undefined;
+		if (credentialSource === "env" && !willRemoveStoredKey && !moving) {
+			await withCredentialStore(async store => {
+				if (!entry && !sdkFenced) assertBoundCredentials(store);
+				storedApiKey = await resolveStoredApiKeyValue(store, validated.providerId, validated.baseUrl);
+			});
+		}
 		// A pasted literal is stored verbatim and resolved by the runtime resolver
 		// at request time, so the probe must resolve it now instead of sending a
 		// `!<command>` or env-name reference.
@@ -904,7 +1034,16 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			? {
 					models: validated.models.map(id => {
 						const api = validated.modelApi?.[id];
-						return api ? { id, api } : { id };
+						const modelInput = validated.modelInput?.[id];
+						const reasoningEfforts = validated.modelReasoningEfforts?.[id];
+						return {
+							id,
+							...(api ? { api } : {}),
+							...(modelInput ? { input: [...modelInput] } : {}),
+							...(reasoningEfforts
+								? { reasoning: true, compat: { reasoningEffortMap: { ...reasoningEfforts } } }
+								: {}),
+						};
 					}),
 				}
 			: {}),
@@ -935,7 +1074,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const priorEntries = store.exportSnapshot().credentials.filter(entry => entry.provider === storageProvider);
 		return priorEntries.some(entry => entry.credential.type !== "api_key");
 	};
-	const withCredentialStore = async (fn: (store: CredentialStore) => Promise<void>): Promise<void> => {
+	async function withCredentialStore(fn: (store: CredentialStore) => Promise<void>): Promise<void> {
 		if (input.authStorage) {
 			await fn(input.authStorage);
 			return;
@@ -949,7 +1088,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		} finally {
 			authStorage.close();
 		}
-	};
+	}
 	const credentialUpdate =
 		validated.credentialSource === "env" ? "disable the previous stored API key" : "publish credentials";
 	let credentialCleanup: ProviderSetupResult["credentialCleanup"];
@@ -992,19 +1131,29 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
-			await writeModelsConfig(
-				modelsPath,
-				{
-					...latest,
-					providers: {
-						...(latest.providers ?? {}),
-						[validated.providerId]: provider,
-					},
-				},
-				input.discoverySignal,
-				{ commit: input.commit },
-			);
-			configCommitted = true;
+			const publish = async (commit?: ModelsConfigCommit): Promise<void> => {
+				await writeModelsConfig(
+					modelsPath,
+					{ ...latest, providers: { ...latest.providers, [validated.providerId]: provider } },
+					input.discoverySignal,
+					{ commit },
+				);
+				configCommitted = true;
+			};
+			if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
+				await withCredentialStore(async store => {
+					await publish(rename => {
+						const commit = (): void => {
+							if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
+							else assertBoundCredentials(store);
+							if (input.commit) input.commit(rename);
+							else rename();
+						};
+						if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
+						else commit();
+					});
+				});
+			} else await publish(input.commit);
 			// Verify the just-written config through the loader before touching the
 			// credential authority: a disagreement rolls back cleanly with no
 			// credential change instead of stranding a committed config whose stored
@@ -1019,10 +1168,15 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 				if (!input.keepStoredKey)
 					await withCredentialStore(async store => {
 						if (!input.refuseOverSignIn) {
-							await store.set(validated.providerId, { type: "api_key", key: validated.apiKey });
+							await store.set(
+								validated.providerId,
+								bindCredentialToOrigin({ type: "api_key", key: validated.apiKey }, validated.baseUrl),
+							);
 							return;
 						}
-						if (!(await setApiKeyUnlessSignedIn(store, validated.providerId, validated.apiKey)))
+						if (
+							!(await setApiKeyUnlessSignedIn(store, validated.providerId, validated.apiKey, validated.baseUrl))
+						)
 							throw new ProviderSignedInError(validated.providerId);
 					});
 			} else if (replacingStoreBackedEntry) {
@@ -1285,13 +1439,17 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 	// Rotating reader (same as the model registry): an agent-.env credential
 	// rotated or removed after startup must be honored live, not served from
 	// the import-time snapshot.
-	const apiKey = input.apiKeyEnv ? $rotatingCredentialEnv(input.apiKeyEnv)?.trim() : input.apiKey?.trim();
+	const rawApiKey = input.apiKeyEnv ? $rotatingCredentialEnv(input.apiKeyEnv) : input.apiKey;
+	const apiKey = rawApiKey?.trim();
 	if (!apiKey) {
 		throw new Error(
 			input.apiKeyEnv
 				? `Discovery needs ${input.apiKeyEnv} set in the trusted environment before ${endpoint} can be probed.`
 				: `Discovery needs an API key before ${endpoint} can be probed.`,
 		);
+	}
+	if (!isHeaderCompatibleApiKey(rawApiKey!)) {
+		throw new Error(`Model discovery failed for ${endpoint}: the API key is not a valid HTTP header value.`);
 	}
 	const headers: Record<string, string> = {};
 	let response: Response;

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { FileLockAcquireError } from "../../config/file-lock";
 import { SdkClient, SdkClientError } from "../client/client";
 import type {
 	BrokerRestartCommitOptions,
@@ -9,7 +10,7 @@ import type {
 } from "./broker";
 import { launchAuthorizedBrokerSuccessor, oldOwnerConfirmedExited } from "./daemon-entry";
 import { type BrokerDiscovery, readBrokerDiscovery } from "./discovery";
-import { isBrokerAttachOnly } from "./ensure";
+import { isBrokerAttachOnly, withBrokerStartupLock } from "./ensure";
 
 export interface DoctorBrokerRestartOptions {
 	agentDir: string;
@@ -105,15 +106,39 @@ async function restartRequest(
 export async function prepareDoctorBrokerRestart(
 	client: SdkClient,
 	discovery: BrokerDiscovery,
-	options: DoctorBrokerRestartOptions & { requestId: string },
+	options: DoctorBrokerRestartOptions & { requestId: string; deadlineAt?: number },
 ): Promise<BrokerRestartResult> {
 	const input: BrokerRestartPrepareOptions = {
 		...identity(discovery),
 		requestId: options.requestId,
-		deadlineAt: Date.now() + (options.deadlineMs ?? 30_000),
+		deadlineAt: options.deadlineAt ?? Date.now() + (options.deadlineMs ?? 30_000),
 		drain: options.drain,
 	};
-	return await restartRequest(client, "broker.prepare_restart", { ...input });
+	// Fence the drain even for an older owner. Once prepare replies, its durable
+	// reservation protects the commit without holding the fence across exit.
+	try {
+		return await withBrokerStartupLock(
+			options.agentDir,
+			async () => {
+				if (Date.now() >= input.deadlineAt)
+					return {
+						ok: false,
+						error: { code: "restart_expired", message: "restart deadline elapsed before prepare" },
+					};
+				return restartRequest(client, "broker.prepare_restart", { ...input });
+			},
+			{ deadlineAt: input.deadlineAt },
+		);
+	} catch (error) {
+		if (!(error instanceof FileLockAcquireError)) throw error;
+		return {
+			ok: false,
+			error: {
+				code: Date.now() >= input.deadlineAt ? "restart_expired" : "startup_lock_unavailable",
+				message: error.message,
+			},
+		};
+	}
 }
 
 export async function commitDoctorBrokerRestart(
@@ -121,11 +146,15 @@ export async function commitDoctorBrokerRestart(
 	discovery: BrokerDiscovery,
 	prepared: BrokerRestartPrepareResult,
 	requestId: string,
+	deadlineAt = prepared.expiresAt,
 ): Promise<BrokerRestartResult> {
+	const commitDeadline = Math.min(deadlineAt, prepared.expiresAt);
+	if (Date.now() >= commitDeadline)
+		return { ok: false, error: { code: "restart_expired", message: "restart deadline elapsed before commit" } };
 	const input: BrokerRestartCommitOptions = {
 		...identity(discovery),
 		requestId,
-		deadlineAt: prepared.expiresAt,
+		deadlineAt: commitDeadline,
 		lease: prepared.lease,
 		occupancyEpoch: prepared.occupancyEpoch,
 	};
@@ -168,28 +197,30 @@ const OLD_OWNER_EXIT_POLL_MS = 50;
  */
 export async function restartBrokerForDoctor(options: DoctorBrokerRestartOptions): Promise<DoctorBrokerRestartOutcome> {
 	if (isBrokerAttachOnly()) return { kind: "attach_only_refused", reason: "supervisor_owned" };
+	const deadlineAt = Date.now() + (options.deadlineMs ?? 30_000);
 	const old = await readBrokerDiscovery(options.agentDir);
 	if (!old) return { kind: "owner_unavailable", reason: "no_discovery" };
 	const oldOwner = identity(old);
 	const requestId = options.requestId ?? randomUUID();
-	const deadlineMs = options.deadlineMs ?? 30_000;
-	const deadlineAt = Date.now() + deadlineMs;
+	const remainingMs = deadlineAt - Date.now();
+	if (remainingMs <= 0)
+		return { kind: "prepare_refused", code: "restart_expired", message: "restart deadline elapsed before connect" };
 
 	let client: SdkClient;
 	try {
-		client = await SdkClient.connect(old.url, old.token, { timeoutMs: deadlineMs });
+		client = await SdkClient.connect(old.url, old.token, { timeoutMs: remainingMs });
 	} catch {
 		return { kind: "owner_unavailable", reason: "owner_not_confirmed_live" };
 	}
 
 	let prepared: BrokerRestartPrepareResult | undefined;
 	try {
-		const prepareResult = await prepareDoctorBrokerRestart(client, old, { ...options, requestId });
+		const prepareResult = await prepareDoctorBrokerRestart(client, old, { ...options, requestId, deadlineAt });
 		if (!prepareResult.ok)
 			return { kind: "prepare_refused", code: prepareResult.error.code, message: prepareResult.error.message };
 		prepared = prepareResult.result as BrokerRestartPrepareResult;
 
-		const commitResult = await commitDoctorBrokerRestart(client, old, prepared, requestId);
+		const commitResult = await commitDoctorBrokerRestart(client, old, prepared, requestId, deadlineAt);
 		if (!commitResult.ok) {
 			// A commit refusal leaves the owner's own reservation in place; the
 			// owner's lease-expiry timer (or an explicit cancel by the same
@@ -220,6 +251,8 @@ export async function restartBrokerForDoctor(options: DoctorBrokerRestartOptions
 	// incarnation to be positively confirmed absent before authorizing any
 	// successor -- never inferred from discovery disappearing or from a
 	// PID-reuse-vulnerable incarnation mismatch alone.
+	// On timeout, retain the committed intent for recovery by a proven startup
+	// owner after expiry; never cancel a restart that may already have stopped.
 	while (Date.now() < deadlineAt) {
 		if (oldOwnerConfirmedExited(oldOwner.pid)) break;
 		await Bun.sleep(OLD_OWNER_EXIT_POLL_MS);
@@ -229,7 +262,7 @@ export async function restartBrokerForDoctor(options: DoctorBrokerRestartOptions
 	const successor = await launchAuthorizedBrokerSuccessor({
 		agentDir: options.agentDir,
 		requestId,
-		deadlineAt: prepared!.expiresAt,
+		deadlineAt: Math.min(deadlineAt, prepared!.expiresAt),
 		packageGeneration: old.packageGeneration,
 	});
 	if (successor.kind === "refused")

@@ -15,6 +15,7 @@ const STORE_HEADINGS: Record<GcStore, string> = {
 	shell_snapshots: "Shell snapshot roots",
 	sdk_snapshots: "SDK snapshot spill roots",
 	python_runners: "Python runner roots",
+	legacy_pi_mirrors: "Legacy extension mirror roots",
 };
 
 function actionLabel(record: GcRecord): string {

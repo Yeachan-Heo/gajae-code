@@ -41,6 +41,62 @@ function picker(sessions: SessionInfo[], save: (session: SessionInfo, starred: b
 }
 
 describe("session picker fuzzy matching", () => {
+	it("navigates from the current directory to all directories and back with the arrow keys", async () => {
+		const local = { ...session("local", "Alpha"), modified: new Date(2026, 0, 1) };
+		const remote = {
+			...session("remote", "Beta"),
+			cwd: "/work/elsewhere",
+			modified: new Date(2026, 0, 2),
+		};
+		const { component, selected, render } = picker([local], async () => {});
+		const load = vi.fn(async () => [local, remote]);
+		expect(render()).not.toContain("Tab");
+		component.setAllSessionsLoader(load);
+		component.handleInput("elsewhere");
+		expect(render()).toContain("Current directory");
+		expect(render()).not.toContain("Beta");
+		expect(load).not.toHaveBeenCalled();
+		// ← moves the search cursor while a query is present, instead of popping a level.
+		component.handleInput("\u001b[D");
+		expect(load).not.toHaveBeenCalled();
+		expect(render()).toContain("Current directory");
+		component.handleInput("\u001b[C");
+		component.handleInput("\u0015");
+		component.handleInput("\u001b[D");
+		await Promise.resolve();
+		expect(render()).toContain("All directories");
+		expect(render()).toContain(remote.cwd);
+		expect(render()).toContain("1 session");
+		expect(render()).not.toContain("Alpha");
+		expect(render()).not.toContain("Beta");
+		expect(load).toHaveBeenCalledTimes(1);
+		// → pushes the selected directory into its session list.
+		component.handleInput("\u001b[C");
+		expect(render()).toContain(`Directory: ${remote.cwd}`);
+		expect(render()).toContain("Beta");
+		expect(render()).not.toContain("Alpha");
+		// ← returns from a pushed directory to the all-directories level.
+		component.handleInput("\u001b[D");
+		expect(render()).toContain("All directories");
+		expect(render()).not.toContain("Beta");
+		// Enter also pushes a directory, and Enter on a session resumes it.
+		component.handleInput("\r");
+		expect(render()).toContain("Beta");
+		component.handleInput("\r");
+		expect(selected).toHaveBeenCalledWith(remote.path);
+		expect(load).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps explicit session directories confined without an upward pop", () => {
+		const local = session("local", "Alpha");
+		const { component, selected, render } = picker([local], async () => {});
+		component.handleInput("\u001b[D");
+		expect(render()).toContain("Alpha");
+		expect(render()).not.toContain("All directories");
+		component.handleInput("\r");
+		expect(selected).toHaveBeenCalledWith(local.path);
+	});
+
 	it("bounds retained search text even when no sessions match and searches uncached sessions", () => {
 		const sessions = Array.from({ length: 80 }, (_, i) => session(`s${i}`, "x".repeat(20_000)));
 		const { component, selected } = picker(sessions, async () => {});

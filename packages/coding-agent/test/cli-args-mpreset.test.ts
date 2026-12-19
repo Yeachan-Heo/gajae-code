@@ -645,6 +645,48 @@ test("lifecycle startup refreshes when fresh provider evidence excludes the cach
 	expect(session.model?.id).toBe("new");
 });
 
+for (const mode of ["interactive", "--model", "--mpreset"]) {
+	test(`${mode} startup recovers from a disabled-only persisted default`, async () => {
+		const session = fakeSession();
+		const registry = fakeRegistry([
+			{
+				name: "blocked",
+				requiredProviders: [],
+				modelMapping: { default: "profile-provider/default" },
+				source: "user",
+			},
+			{ name: "healthy", requiredProviders: [], modelMapping: { default: "cli-provider/explicit" }, source: "user" },
+		]);
+		registry.getAvailable = () => registry.getAll().filter(candidate => candidate.provider === "cli-provider");
+		const exit = spyOn(process, "exit").mockImplementation((() => true) as never);
+		try {
+			const { recoverableErrors } = await applyStartupModelProfilesForRoot({
+				session,
+				settings: Settings.isolated({ "modelProfile.default": "blocked", disabledProviders: ["profile-provider"] }),
+				modelRegistry: registry as never,
+				parsedArgs: {
+					model: mode === "--model" ? "cli-provider/explicit" : undefined,
+					mpreset: mode === "--mpreset" ? "healthy" : undefined,
+				},
+				startupModel: mode === "--model" ? model("cli-provider", "explicit") : undefined,
+				startupThinkingLevel: undefined,
+				isInteractive: mode === "interactive",
+				hasInteractiveTerminal: mode === "interactive",
+				initialMessage: undefined,
+				initialMessages: [],
+				resumeAction: "open-idle",
+			});
+			expect(exit).not.toHaveBeenCalled();
+			expect(session.sessionLifecycle.disposed).toBe(false);
+			if (mode === "interactive")
+				expect(recoverableErrors).toEqual([expect.stringMatching(/disabled.*profile-provider/)]);
+			else expect(session.model).toMatchObject({ provider: "cli-provider", id: "explicit" });
+		} finally {
+			exit.mockRestore();
+		}
+	});
+}
+
 test("interactive default-only startup uses its cached profile before background refresh", async () => {
 	const session = fakeSession();
 	const registry = fakeRegistry([

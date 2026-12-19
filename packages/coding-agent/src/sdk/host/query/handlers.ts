@@ -573,7 +573,7 @@ export class QueryHandlers {
 				request,
 				"invalid_request",
 				false,
-				"session.checkpoint does not accept a cursor; issue a fresh checkpoint on reconnect.",
+				"session.checkpoint does not accept a cursor; pass the saved token in input.checkpointToken on reconnect.",
 			);
 		const input = request.input ?? {};
 		const inputKeys = Object.keys(input);

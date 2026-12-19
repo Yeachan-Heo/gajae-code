@@ -114,6 +114,9 @@
 - Addressing is by exact agent id from the registry; there is no fuzzy lookup or aliasing.
 - `channels` in `list` is synthetic output: `all` plus visible peer ids. Nothing is persisted across calls as channel membership.
 - Recipient history, not sender history, receives accepted IRC custom messages when the recipient flushes its current-session queue. Acceptance is process-local and volatile: it does not promise durable storage, fsync, recovery, deduplication, or replay across process loss.
+- A background reply carries the history root used to generate it. When the question and reply land across a `/clear` root, both stay visible in the transcript and are excluded from model input, including after resume. Returning to the original branch with `/tree` before delivery lets the pair enter that branch's model context as usual.
+- No-reply messages use the recipient's history root at acceptance. They remain in model input after resume on that root, but are transcript-only if delivery crosses a `/clear`.
+- On resume under a `/clear` root, older IRC exchanges without a recorded source root are transcript-only because they may have been generated before the clear.
 - The main UI may show IRC relays for conversations it was not part of, but those relay records are explicitly display-only.
 - Because reply generation snapshots in-flight assistant text, a recipient can answer based on partially streamed context.
 - Direct self-messaging is rejected by resolving the target as unavailable.

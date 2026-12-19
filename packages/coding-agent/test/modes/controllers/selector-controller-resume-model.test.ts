@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import type { Model } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
@@ -54,6 +55,7 @@ function createContext(options: {
 			getSessionDir: () => "/tmp/project/sessions",
 			getSessionFile: () => "/tmp/project/sessions/active.jsonl",
 			getSessionId: () => "session-id",
+			getSessionIdentityGeneration: () => 0,
 			isManagedDestination: () => false,
 			switchTargetAdmission: () => undefined,
 		},
@@ -75,12 +77,20 @@ function createContext(options: {
 		reloadTodos: vi.fn(async () => {}),
 		chatContainer: { clear: vi.fn() },
 		showStatus: vi.fn(),
+		showWarning: vi.fn(),
 		showError: vi.fn(),
 		shutdown: vi.fn(async () => undefined),
 	} as unknown as TestContext;
 
 	return { ctx, setModel: options.setModel };
 }
+
+const receiptWarning = {
+	type: "notice",
+	level: "warning",
+	source: "restart-cleanup",
+	message: "The restart receipt could not be verified.",
+} as const;
 
 beforeAll(() => {
 	initTheme();
@@ -218,6 +228,95 @@ describe("SelectorController resume model choice", () => {
 		expect(retryLoader.stop).toHaveBeenCalledTimes(1);
 		expect(ctx.retryLoader).toBeUndefined();
 		expect(ctx.retryCountdownTimer).toBeUndefined();
+	});
+
+	it.each([
+		"committed",
+		"same-file",
+		"cancelled",
+		"superseded",
+		"stopped",
+	] as const)("displays a restart receipt warning only after a current, committed resume (%s)", async outcome => {
+		const { ctx } = createContext({
+			sessionModel: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			settings: Settings.isolated(),
+			setModel: vi.fn(async () => {}),
+		});
+		const sameFile = outcome === "same-file";
+		const target = `/tmp/project/sessions/${sameFile ? "active" : "target"}.jsonl`;
+		let file = ctx.sessionManager.getSessionFile();
+		let generation = 0;
+		let stopped = false;
+		const chat = ["Previous transcript"];
+		const showWarning = vi.spyOn(ctx, "showWarning").mockImplementation(message => {
+			chat.push(message);
+		});
+		vi.spyOn(ctx, "rebuildInitialMessages").mockImplementation(() => {
+			chat.splice(0, chat.length, "Rebuilt transcript");
+		});
+		vi.spyOn(ctx.sessionManager, "getSessionFile").mockImplementation(() => file);
+		vi.spyOn(ctx.sessionManager, "getSessionIdentityGeneration").mockImplementation(() => generation);
+		Object.defineProperty(ctx.session, "restartCleanupWarning", { get: () => receiptWarning.message });
+		ctx.eventController = new EventController(ctx);
+		ctx.isInitialized = !sameFile;
+		const finishInit = Promise.withResolvers<void>();
+		ctx.init = () => finishInit.promise;
+		// A queued notice from the previous open has the same identity and text on same-file resume.
+		const previousWarning = sameFile ? ctx.eventController.handleEvent(receiptWarning) : undefined;
+		const reports: Promise<void>[] = [];
+		ctx.isStopped = () => stopped;
+		vi.spyOn(ctx.session, "switchSession").mockImplementation(async (sessionPath, options) => {
+			options?.onTransitionMutationStarted?.();
+			if (file !== sessionPath) generation++;
+			file = sessionPath;
+			// An eager dispatch could paint into chat that the rebuild erases. Multiple
+			// reports about the same receipt must still produce only one line.
+			reports.push(ctx.eventController.handleEvent(receiptWarning), ctx.eventController.handleEvent(receiptWarning));
+			if (!sameFile) await Promise.all(reports);
+			expect(chat).toEqual(["Previous transcript"]);
+			if (outcome === "superseded") generation++;
+			if (outcome === "stopped") stopped = true;
+			return outcome !== "cancelled";
+		});
+
+		try {
+			await new SelectorController(ctx).handleResumeSession(target);
+		} finally {
+			ctx.isInitialized = true;
+			finishInit.resolve();
+			await Promise.all([previousWarning, ...reports]);
+		}
+
+		if (outcome === "committed" || sameFile) {
+			expect(chat).toEqual(["Rebuilt transcript", receiptWarning.message]);
+			expect(showWarning).toHaveBeenCalledTimes(1);
+		} else {
+			expect(chat).toEqual([outcome === "superseded" ? "Rebuilt transcript" : "Previous transcript"]);
+			expect(showWarning).not.toHaveBeenCalled();
+		}
+	});
+
+	it("drops a queued receipt warning after identity changes but displays the current receipt and ordinary notices", async () => {
+		const { ctx } = createContext({
+			sessionModel: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			settings: Settings.isolated(),
+			setModel: vi.fn(async () => {}),
+		});
+		let generation = 0;
+		vi.spyOn(ctx.sessionManager, "getSessionIdentityGeneration").mockImplementation(() => generation);
+		Object.defineProperty(ctx.session, "restartCleanupWarning", { get: () => receiptWarning.message });
+		ctx.isInitialized = true;
+		const events = new EventController(ctx);
+		const stale = events.handleEvent(receiptWarning);
+		generation++;
+		await stale;
+		expect(ctx.showWarning).not.toHaveBeenCalled();
+
+		await events.handleEvent(receiptWarning);
+		await events.handleEvent({ ...receiptWarning, source: "unrelated" });
+		expect(ctx.showWarning).toHaveBeenCalledTimes(2);
+		expect(ctx.showWarning).toHaveBeenNthCalledWith(1, receiptWarning.message);
+		expect(ctx.showWarning).toHaveBeenNthCalledWith(2, `unrelated: ${receiptWarning.message}`);
 	});
 
 	it("cancels the next-prompt suggestion before switching sessions from the picker", async () => {
