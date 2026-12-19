@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
+import { isCanonicalSessionId } from "./session-id";
 
 /** Versioned durable parent→child spawn relation. Fork provenance remains separate. */
 export const SPAWN_RELATION_VERSION = 1 as const;
@@ -109,7 +110,8 @@ export function isSpawnRelationV1(value: unknown): value is SpawnRelationV1 {
 		!identifier(relation.relationId) ||
 		!identifier(relation.parentSessionId) ||
 		!identifier(relation.rootSessionId) ||
-		!identifier(relation.childSessionId) ||
+		typeof relation.childSessionId !== "string" ||
+		!isCanonicalSessionId(relation.childSessionId) ||
 		(relation.label !== undefined && !opaque(relation.label, 256)) ||
 		(relation.spawningToolCallId !== undefined && !opaque(relation.spawningToolCallId, 256)) ||
 		!timestamp(relation.createdAt) ||

@@ -14,6 +14,7 @@ import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type { TreeFilterMode } from "../../config/settings-schema";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
+import { isCanonicalSessionId } from "../../sdk/session-id";
 import type { SubsessionGraphChild } from "../../sdk/subsession-service";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
@@ -866,7 +867,7 @@ class SessionGraphList implements Component {
 				width,
 			),
 		);
-		if (selected) {
+		if (selected && isCanonicalSessionId(selected.sessionId)) {
 			lines.push(
 				truncateToWidth(
 					theme.fg(
@@ -891,9 +892,11 @@ class SessionGraphList implements Component {
 			if (selected) this.graph.onSelect(selected.sessionId);
 		} else if (keyData === "a") {
 			const selected = this.graph.children[this.#selectedIndex];
-			if (selected) {
+			if (selected && isCanonicalSessionId(selected.sessionId)) {
 				this.graph.onAttach?.(selected.sessionId);
 				this.#notice = `Copied attach command: gjc attach ${selected.sessionId}`;
+			} else if (selected) {
+				this.#notice = "Attach command unavailable for this session id.";
 			}
 		} else if (matchesAppInterrupt(keyData) || matchesKey(keyData, "ctrl+c")) this.onCancel();
 	}

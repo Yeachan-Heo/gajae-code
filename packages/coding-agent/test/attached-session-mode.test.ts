@@ -388,6 +388,124 @@ describe("attached session terminal mode", () => {
 		await ctx.dispose();
 	});
 
+	test("approval gates expose request-changes and require nonblank comments before submitting", async () => {
+		const ctx = await setup({ controlMode: true });
+		ctx.transport.gates = [
+			{
+				gate_id: "gate-approval",
+				tag: "pending",
+				stage: "ralplan",
+				kind: "approval",
+				schema: {
+					type: "object",
+					properties: {
+						decision: { type: "string", enum: ["approve", "request-changes", "reject"] },
+						comments: { type: "string", description: "required when requesting changes" },
+					},
+					required: ["decision"],
+					additionalProperties: false,
+					anyOf: [
+						{ properties: { decision: { enum: ["approve", "reject"] } } },
+						{
+							properties: {
+								decision: { const: "request-changes" },
+								comments: { type: "string", pattern: "\\S" },
+							},
+							required: ["comments"],
+						},
+					],
+				},
+				context: { title: "Approve the plan?" },
+				options: [
+					{ value: { decision: "approve" }, label: "approve" },
+					{ value: { decision: "reject" }, label: "reject" },
+				],
+			},
+		];
+		await ctx.attached.refreshPending();
+		ctx.keys("p");
+		expect(ctx.view()).toContain("request-changes");
+		expect(ctx.view()).toContain("(comments required)");
+		ctx.keys("\r");
+		ctx.keys("j");
+		ctx.keys("\r");
+		expect(ctx.view()).toContain("Comments for request-changes:");
+		expect(ctx.transport.controls).toHaveLength(0);
+		ctx.keys(" ");
+		ctx.keys("\r");
+		await flush();
+		expect(ctx.transport.controls).toHaveLength(0);
+		expect(ctx.attached.pendingCount).toBe(1);
+		expect(ctx.view()).toContain("Enter non-empty comments.");
+		ctx.keys("\x1b");
+		ctx.keys("\r");
+		ctx.keys("j");
+		ctx.keys("\r");
+		for (const char of "Please revise") ctx.keys(char);
+		expect(ctx.view()).toContain("Please revise");
+		ctx.keys("\r");
+		await waitFor(() => ctx.transport.controls.some(call => call.operation === "workflow.gate_answer"));
+		expect(ctx.transport.controls.find(call => call.operation === "workflow.gate_answer")?.input).toMatchObject({
+			id: "gate-approval",
+			response: { decision: "request-changes", comments: "Please revise" },
+		});
+		await ctx.dispose();
+	});
+
+	test("multi-select workflow gates toggle locally and submit the complete selection on commit", async () => {
+		const ctx = await setup({ controlMode: true });
+		ctx.transport.gates = [
+			{
+				gate_id: "gate-multi",
+				tag: "pending",
+				stage: "deep-interview",
+				kind: "ask",
+				schema: {
+					type: "object",
+					properties: {
+						selected: {
+							type: "array",
+							items: { type: "string", enum: ["Alpha", "Beta"] },
+							uniqueItems: true,
+						},
+					},
+					additionalProperties: false,
+				},
+				context: {
+					title: "Pick directions",
+					stage_state: { multi: true, allow_empty: false },
+				},
+				options: [
+					{ value: { selected: ["Alpha"] }, label: "Alpha" },
+					{ value: { selected: ["Beta"] }, label: "Beta" },
+				],
+			},
+		];
+		await ctx.attached.refreshPending();
+		ctx.keys("p");
+		ctx.keys("\r");
+		expect(ctx.view()).toContain("[ ] Alpha");
+		ctx.keys("\r");
+		await flush();
+		expect(ctx.transport.controls).toHaveLength(0);
+		expect(ctx.view()).toContain("Select at least one option.");
+		ctx.keys(" ");
+		ctx.keys("j");
+		ctx.keys(" ");
+		await flush();
+		expect(ctx.transport.controls).toHaveLength(0);
+		expect(ctx.attached.pendingCount).toBe(1);
+		expect(ctx.view()).toContain("[x] Alpha");
+		expect(ctx.view()).toContain("[x] Beta");
+		ctx.keys("\r");
+		await waitFor(() => ctx.transport.controls.some(call => call.operation === "workflow.gate_answer"));
+		expect(ctx.transport.controls.find(call => call.operation === "workflow.gate_answer")?.input).toMatchObject({
+			id: "gate-multi",
+			response: { selected: ["Alpha", "Beta"] },
+		});
+		await ctx.dispose();
+	});
+
 	test("free-text pending answers accept c and p without toggling controls or closing the pending view", async () => {
 		const ctx = await setup({ controlMode: true });
 		ctx.transport.asks = [

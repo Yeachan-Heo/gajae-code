@@ -8516,7 +8516,9 @@ export class AgentSession {
 
 	/** Refresh durable workflow identity before a terminal or safety-sensitive operation. */
 	async refreshEffectiveActiveWorkflowSkillState(): Promise<{ skill: string; sessionId: string } | undefined> {
-		await this.#attachAskToolIfWorkflowActive();
+		// Safety-sensitive callers (such as the rescope guard) must observe
+		// cross-process workflow activation, so never trust a negative cache.
+		await this.#attachAskToolIfWorkflowActive(undefined, true);
 		return this.getEffectiveActiveWorkflowSkillState();
 	}
 
@@ -19149,7 +19151,7 @@ export class AgentSession {
 		}
 	}
 
-	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence): Promise<void> {
+	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, forceDurableRead = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
 		const promptGeneration = this.#promptGeneration;
@@ -19163,7 +19165,7 @@ export class AgentSession {
 		if (activeSkillState) this.#workflowHydrationEmptySessionId = undefined;
 		let activeSkill = inMemoryActiveSkill;
 		if (!activeSkill) {
-			if (this.#workflowHydrationEmptySessionId === sessionId) {
+			if (this.#workflowHydrationEmptySessionId === sessionId && !forceDurableRead) {
 				if (this.#workflowHydrationRetrySessionId === sessionId) this.#workflowHydrationRetrySessionId = undefined;
 				if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
 				return;
@@ -19215,6 +19217,7 @@ export class AgentSession {
 		this.#workflowHydrationRetrySessionId = undefined;
 		if (!activeSkill && !activeSkillState) this.#workflowHydrationEmptySessionId = sessionId;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			this.#workflowHydrationEmptySessionId = undefined;
 			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.

@@ -118,6 +118,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 	return `${action} failed: credential store operation failed${typeof code === "string" ? ` (${code})` : ""}.`;
 }
 
+import { isCanonicalSessionId } from "../../sdk/session-id";
 import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
 import { type RetainedSubsessionSummary, resolveRetainedTranscriptLinks } from "../../sdk/subsession-service";
 import {
@@ -2469,6 +2470,7 @@ export class SelectorController {
 						this.ctx.showSessionObserver("Sessions", sessionId);
 					},
 					onAttach: sessionId => {
+						if (!isCanonicalSessionId(sessionId)) return;
 						this.clipboard(`gjc attach ${sessionId}`);
 						this.ctx.ui.requestRender();
 					},
