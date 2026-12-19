@@ -4189,6 +4189,110 @@ function fileLockStagingIsOldUnverifiedDirectory(snapshot: NativeDirectoryTreeSn
 	}
 }
 
+async function removeStagedFileLockTransition(
+	transitionPath: string,
+	snapshot: NativeDirectoryTreeSnapshot,
+	ownerHostId: string | undefined,
+	recordedOwner: RemovalTransitionOwnerRecord | null,
+): Promise<{ removed: boolean; reason: string }> {
+	const recordPath = removalRecordPath(transitionPath);
+	if (recordedOwner) {
+		const expectedBytes = JSON.stringify(recordedOwner);
+		const current = await readRemovalTransitionOwnerRecord(transitionPath);
+		if (!current || !sameRemovalRecordBytes(JSON.stringify(current), expectedBytes))
+			return { removed: false, reason: "removal_record_active" };
+		if (localRemovalRecords.get(recordPath)?.inFlight) return { removed: false, reason: "removal_record_busy" };
+		localRemovalRecords.set(recordPath, { bytes: expectedBytes, resumable: true, inFlight: true });
+	} else if (!(await publishRemovalRecord(transitionPath, snapshot, ownerHostId, true))) {
+		// A concurrent remover published its receipt after our absence observation.
+		// The no-replace claim failed, so leave its tree and receipt untouched.
+		return { removed: false, reason: "removal_record_busy" };
+	}
+	const recordBytes = localRemovalRecords.get(recordPath)?.bytes;
+	if (!recordBytes) return { removed: false, reason: "removal_record_busy" };
+	const finish = async (): Promise<{ removed: boolean; reason: string }> => {
+		markLocalRemovalCompleted(transitionPath, recordBytes);
+		await clearRemovalRecord(transitionPath);
+		return { removed: true, reason: "removed" };
+	};
+	try {
+		const removal = nativeFileLockBindings().exactRemoveDirectoryTree(transitionPath, snapshot);
+		if (removal.ok) {
+			return removal.code === undefined && Object.keys(removal).every(key => key === "ok")
+				? await finish()
+				: { removed: false, reason: "cleanup_failed" };
+		}
+		if (removal.code === "not_found" && Object.keys(removal).every(key => key === "ok" || key === "code"))
+			return await finish();
+		const detachedTreeWasDurablyScrubbed =
+			removal.code === "cleanup_pending" &&
+			removal.payloadDurable === true &&
+			removal.detachedPath !== undefined &&
+			sameFileLockPath(removal.detachedPath, transitionPath) &&
+			removal.retainedSuccessorPath === undefined &&
+			removal.retainedPlaceholderPath === undefined &&
+			removal.retainedUnknownPath === undefined &&
+			Object.keys(removal).every(key => ["ok", "code", "payloadDurable", "detachedPath"].includes(key));
+		if (detachedTreeWasDurablyScrubbed) {
+			const removed = await removeDetachedLockQuarantineOnDisk(transitionPath, snapshot.rootDev, snapshot.rootIno);
+			if (removed) return await finish();
+			return { removed: false, reason: "cleanup_pending" };
+		}
+		return { removed: false, reason: removal.code ?? "cleanup_failed" };
+	} finally {
+		markLocalRemovalCompleted(transitionPath, recordBytes);
+	}
+}
+
+type StagedRemovalReceiptInspection =
+	| { ok: true; recordedOwner: RemovalTransitionOwnerRecord | null }
+	| { ok: false; reason: string };
+
+/** Read-only validation of the sibling `.removing.owner` receipt before classifying a transition. */
+async function inspectStagedRemovalReceipt(
+	transitionPath: string,
+	snapshot: NativeDirectoryTreeSnapshot,
+	ownerHostId: string | undefined,
+	previousOwnerHostIds: readonly string[],
+): Promise<StagedRemovalReceiptInspection> {
+	const recordPath = removalRecordPath(transitionPath);
+	let recordExists: boolean;
+	try {
+		await fs.lstat(recordPath);
+		recordExists = true;
+	} catch (error) {
+		if (isEnoent(error)) recordExists = false;
+		else if (isLockInfoChangingError(error)) return { ok: false, reason: "removal_record_busy" };
+		else return { ok: false, reason: "removal_record_unreadable" };
+	}
+	let recordedOwner: RemovalTransitionOwnerRecord | null = null;
+	if (recordExists) {
+		// A malformed/symlinked/oversized/multiply-linked record fails the bounded
+		// reader; it still exists, so never treat it as an ownerless transition.
+		recordedOwner = await readRemovalTransitionOwnerRecord(transitionPath);
+		if (!recordedOwner) return { ok: false, reason: "removal_record_unreadable" };
+		if (recordedOwner.rootDev !== snapshot.rootDev || recordedOwner.rootIno !== snapshot.rootIno)
+			return { ok: false, reason: "removal_owner_mismatch" };
+		if (
+			await retainedRemovalRecordIsForeignHost(
+				transitionPath,
+				recordedOwner.owner,
+				FILE_LOCK_STAGING_UNVERIFIED_GRACE_MS,
+				ownerHostId,
+				previousOwnerHostIds,
+			)
+		)
+			return { ok: false, reason: "removal_owner_foreign_host" };
+		if (isLocalRemovalInFlight(transitionPath, recordedOwner)) return { ok: false, reason: "removal_record_busy" };
+		if (
+			!isResumableLocalRemoval(transitionPath, recordedOwner) &&
+			(ownerIsAlive(recordedOwner.owner) || ownerLiveness(recordedOwner.owner.pid) === "unknown")
+		)
+			return { ok: false, reason: "removal_owner_active" };
+	}
+	return { ok: true, recordedOwner };
+}
+
 /** Observe identity before probing; neither a replacement nor a symlink inherits the verdict. */
 export async function inspectFileLockStagingDir(
 	stagingPath: string,
@@ -4286,8 +4390,8 @@ export async function inspectFileLockStagingDir(
 		// the directory and its empty info file, if any, have been unchanged long
 		// enough for an interrupted publisher to be safely distinguished from a
 		// slow or paused live owner. The staging name must also prove its host,
-		// because the PID in a foreign host's name has no local liveness meaning.
-		// Non-empty malformed info remains fail-closed.
+		// because the PID in a foreign or hostless name has no local liveness
+		// meaning. Non-empty malformed info remains fail-closed.
 		if (!nameHostIdentityIsLocal || !fileLockStagingIsOldUnverifiedDirectory(captured.snapshot))
 			return { ...kept, pid: namePid, reason: "unverified_staging_directory" };
 		pid = namePid;
@@ -4302,28 +4406,23 @@ export async function inspectFileLockStagingDir(
 		removed: false,
 		reason: observation ? `file_lock_staging_owner_${status}` : `unverified_staging_directory_owner_${status}`,
 	};
-	if (status !== "dead" || !remove) return result;
-	if (path.basename(canonical).endsWith(FILE_LOCK_STAGING_REMOVING_SUFFIX)) {
-		const removal = await exactRemoveLockTree(canonical, captured.snapshot);
-		if (removal.ok || removal.code === "not_found") return { ...result, removed: true, reason: "removed" };
-		const detachedTreeWasDurablyScrubbed =
-			removal.code === "cleanup_pending" &&
-			removal.payloadDurable === true &&
-			removal.detachedPath !== undefined &&
-			sameFileLockPath(removal.detachedPath, canonical) &&
-			removal.retainedSuccessorPath === undefined &&
-			removal.retainedPlaceholderPath === undefined &&
-			removal.retainedUnknownPath === undefined &&
-			Object.keys(removal).every(key => ["ok", "code", "payloadDurable", "detachedPath"].includes(key));
-		if (detachedTreeWasDurablyScrubbed) {
-			const removed = await removeDetachedLockQuarantineOnDisk(
-				canonical,
-				captured.snapshot.rootDev,
-				captured.snapshot.rootIno,
-			);
-			return { ...result, removed, reason: removed ? "removed" : "cleanup_pending" };
-		}
-		return { ...result, reason: removal.code ?? "cleanup_failed" };
+	if (status !== "dead") return result;
+	const isRemovalTransition = path.basename(canonical).endsWith(FILE_LOCK_STAGING_REMOVING_SUFFIX);
+	let recordedOwner: RemovalTransitionOwnerRecord | null = null;
+	if (isRemovalTransition) {
+		const receipt = await inspectStagedRemovalReceipt(
+			canonical,
+			captured.snapshot,
+			ownerHostId,
+			previousOwnerHostIds,
+		);
+		if (!receipt.ok) return { ...result, status: "unknown", reason: receipt.reason };
+		recordedOwner = receipt.recordedOwner;
+	}
+	if (!remove) return result;
+	if (isRemovalTransition) {
+		const removal = await removeStagedFileLockTransition(canonical, captured.snapshot, ownerHostId, recordedOwner);
+		return { ...result, removed: removal.removed, reason: removal.reason };
 	}
 	if (observation) {
 		const removal = await removeFileLockDirForGc(canonical, observation.info, observation.identity);
