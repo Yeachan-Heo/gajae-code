@@ -799,7 +799,55 @@ describe("SpawnAuthorityStore", () => {
 		await store.persistTransition("first", {
 			claimId: first.claim.claimId,
 			from: "prepared",
+			to: "substrate_starting",
+			childId: "shared-child",
+		});
+		const activeAt = Date.now();
+		const authority = {
+			version: 1 as const,
+			authorityId: "shared-authority-id",
+			claimId: first.claim.claimId,
+			childId: "shared-child",
+			ownerSessionId: "parent-session",
+			ownerKind: "parent" as const,
+			ownerEndpointGeneration: 1,
+			ownerPid: 123,
+			ownerIncarnation: "owner-inc",
+			ownerCwd: "/workspace/parent",
+			ownerStateRoot: "/workspace/parent/.gjc/state",
+			lifecycleIdentity: "first",
+			substrateKind: "headless" as const,
+			providerIdentity: "shared-provider",
+			pid: 123,
+			processIncarnation: "child-inc",
+			endpointGeneration: 2,
+			endpointPid: 123,
+			endpointIncarnation: "child-inc",
+			endpointCwd: intent.worktreePath,
+			endpointStateRoot: `${intent.worktreePath}/.gjc/state`,
+			closeState: "active" as const,
+			createdAt: activeAt,
+			updatedAt: activeAt,
+		};
+		await store.persistTransition("first", {
+			claimId: first.claim.claimId,
+			from: "substrate_starting",
+			to: "authority_active",
+			childId: "shared-child",
+			authority,
+		});
+		const whileActive = await store.claimOrJoin("active-competing", bindingMac, bindingMac, "parent-session", intent);
+		expect(whileActive).toMatchObject({ kind: "worktree_in_use" });
+		await store.persistTransition("first", {
+			claimId: first.claim.claimId,
+			from: "authority_active",
 			to: "closed",
+			authority: {
+				...authority,
+				closeState: "closed",
+				closedAt: activeAt + 1,
+				updatedAt: activeAt + 1,
+			},
 		});
 		const retried = await store.claimOrJoin("third", bindingMac, bindingMac, "parent-session", intent);
 		expect(retried.kind).toBe("owner");
