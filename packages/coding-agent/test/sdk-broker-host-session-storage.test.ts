@@ -668,4 +668,35 @@ describe("broker host session storage configuration reuse", () => {
 			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
 		}
 	}, 60_000);
+
+	it("does not reuse a rejected broker from an unset caller", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-rejected-"));
+		const agentDir = path.join(root, "agent");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		setBrokerLaunchEnvironment(undefined);
+		process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+		const incumbent = new Broker({ agentDir });
+		try {
+			const rejected = await incumbent.start();
+			expect(rejected.hostSessionStorageModule).toBeUndefined();
+			expect(rejected.hostSessionStorageRejected).toBe(1);
+			delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			expect(await isBrokerReusable(rejected, { rejected: false })).toBe(false);
+			const fresh = await ensureBroker({ agentDir });
+			expect(fresh.ownerId).not.toBe(rejected.ownerId);
+			expect(fresh.hostSessionStorageModule).toBeUndefined();
+			expect(fresh.hostSessionStorageRejected).toBeUndefined();
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
 });
