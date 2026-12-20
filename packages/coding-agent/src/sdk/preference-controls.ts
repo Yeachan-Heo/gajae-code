@@ -586,8 +586,7 @@ export class SdkPreferenceControls {
 	async selectModel(input: SdkSelectModelInput): Promise<SdkSelectModelResult> {
 		const value = record(input);
 		for (const key of Object.keys(value)) {
-			if (key !== "provider" && key !== "modelId" && key !== "scope" && key !== "preserveGlobalProfile")
-				invalid();
+			if (key !== "provider" && key !== "modelId" && key !== "scope" && key !== "preserveGlobalProfile") invalid();
 		}
 		const provider = identity(value.provider);
 		const modelId = identity(value.modelId);
@@ -629,9 +628,7 @@ export class SdkPreferenceControls {
 			const durableSelection = scope === "global" || !preserveGlobalProfile;
 			const persisted =
 				scope === "global" ||
-				(!preserveGlobalProfile &&
-					this.#settings.canPersistDurableConfig() &&
-					after.version !== before.version);
+				(!preserveGlobalProfile && this.#settings.canPersistDurableConfig() && after.version !== before.version);
 			const applied =
 				this.#sameIdentity() && this.#session.model?.provider === provider && this.#session.model.id === modelId;
 			return {

@@ -278,6 +278,7 @@ import {
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	isSessionCredentialPinBlocking,
 	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
@@ -286,7 +287,6 @@ import {
 	recordPublishedModelProfileActivationUsage,
 	resolveMissingSessionModelRecovery,
 	resolveModelProfileDefaultChain,
-	isSessionCredentialPinBlocking,
 	rollbackPreparedModelProfileActivation,
 } from "../config/model-profile-activation";
 import {
@@ -25105,8 +25105,7 @@ export class AgentSession {
 			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
 		// Capture before the successor manager replaces the predecessor transcript.
-		const restoreSessionLocalModel =
-			this.#sessionLocalModelSelection || this.#hasPreservedSessionLocalDefaultChain();
+		const restoreSessionLocalModel = this.#sessionLocalModelSelection || this.#hasPreservedSessionLocalDefaultChain();
 		const adoptSuccessor = (
 			transcript: SessionManager,
 			prepared: PreparedNewSession,
@@ -25492,13 +25491,7 @@ export class AgentSession {
 		if (restoreSessionLocalModel) {
 			const preserved = await this.#resolvePreservedGlobalDefaultRestore();
 			if (preserved?.model && preserved.entries.length > 0) {
-				this.setConfiguredModelChain(
-					"default",
-					preserved.entries,
-					"profile-activation",
-					preserved.identity,
-					true,
-				);
+				this.setConfiguredModelChain("default", preserved.entries, "profile-activation", preserved.identity, true);
 				this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
 			}
 			restoredDefault = preserved?.model ?? preProfileModel;
@@ -27763,9 +27756,7 @@ export class AgentSession {
 				patterns = this.#activeProfileConfiguredDefaultChain;
 			} else {
 				const profile = this.#modelRegistry.getModelProfile?.(activeProfile);
-				patterns = profile
-					? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector)
-					: [];
+				patterns = profile ? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector) : [];
 			}
 		}
 		if (patterns.length > 0) {
@@ -27858,9 +27849,7 @@ export class AgentSession {
 		const expectedSessionId = this.sessionId;
 		const preserveGlobalProfile = options?.preserveGlobalProfile === true;
 		const clearsProfile =
-			options?.persistAsSessionDefault === true &&
-			options.cause === "user-selection" &&
-			!preserveGlobalProfile;
+			options?.persistAsSessionDefault === true && options.cause === "user-selection" && !preserveGlobalProfile;
 		const observedAtRequest = clearsProfile ? readDurableModelProfileOwnership(this.settings) : undefined;
 		const expectedMutationRevision = this.#defaultModelSelectionMutationRevision;
 		let committedOwnership: DurableModelProfileOwnership | undefined;

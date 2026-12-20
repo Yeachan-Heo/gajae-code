@@ -14,7 +14,6 @@ import { Settings } from "../src/config/settings";
 import { validateSettingPatch } from "../src/config/settings-schema";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
 import { createSdkSurfaceFactory } from "../src/sdk/host/session-runtime";
-import { createAgentSession } from "../src/sdk/session";
 import {
 	createSdkPreferenceControls,
 	isSdkPreferenceControlOperation,
@@ -24,6 +23,7 @@ import {
 	SdkPreferenceControls,
 	SdkPreferenceError,
 } from "../src/sdk/preference-controls";
+import { createAgentSession } from "../src/sdk/session";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -1313,9 +1313,7 @@ describe("SDK preference controls", () => {
 			expect(reopenedSettings.get("modelProfile.default")).toBe(firstProfile.name);
 			expect(readDurableModelProfileOwnership(reopenedSettings)).toEqual(ownership);
 			expect(reopenedSettings.getGlobal("modelRoles")).toEqual(runtimeBefore.globalModelRoles);
-			expect(reopenedSettings.getGlobal("task.agentModelOverrides")).toEqual(
-				runtimeBefore.globalAgentOverrides,
-			);
+			expect(reopenedSettings.getGlobal("task.agentModelOverrides")).toEqual(runtimeBefore.globalAgentOverrides);
 			expect(reopenedSettings.getGlobal("defaultThinkingLevel")).toBe(runtimeBefore.globalThinking);
 			expect(await Bun.file(configPath).text()).toBe(configText);
 		} finally {

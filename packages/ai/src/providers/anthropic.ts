@@ -2537,6 +2537,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
 				}
+				options?.onPayloadObserved?.(nextParams, model, options?.attemptScope, options?.signal);
 				// Managed-mode CPA steering (issue #4338): a previous managed attempt of
 				// this exact turn recorded a corrective tool-name message. Apply it only
 				// while the turn is unchanged; a different user prompt expires it so a
