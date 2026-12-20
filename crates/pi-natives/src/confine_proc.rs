@@ -62,15 +62,83 @@ mod macos {
 			buffer: *mut libc::c_void,
 			buffersize: c_int,
 		) -> c_int;
+		fn proc_pidinfo(
+			pid: libc::pid_t,
+			flavor: c_int,
+			arg: u64,
+			buffer: *mut libc::c_void,
+			buffersize: c_int,
+		) -> c_int;
 	}
 
 	const SANDBOX_FILTER_PATH: c_int = 1;
 	/// Ask without logging a violation for the probed process.
 	const SANDBOX_CHECK_NO_REPORT: c_int = 0x4000_0000;
 	const PROC_UID_ONLY: u32 = 4;
+	const PROC_PIDTBSDINFO: c_int = 3;
 	/// A process tree forking faster than it is killed is given this many
 	/// passes.
 	const MAX_PASSES: usize = 64;
+
+	/// Darwin `struct proc_bsdinfo` prefix through the creation timestamp.
+	#[repr(C)]
+	struct ProcBsdInfo {
+		pbi_flags:        u32,
+		pbi_status:       u32,
+		pbi_xstatus:      u32,
+		pbi_pid:          u32,
+		pbi_ppid:         u32,
+		pbi_uid:          libc::uid_t,
+		pbi_gid:          libc::gid_t,
+		pbi_ruid:         libc::uid_t,
+		pbi_rgid:         libc::gid_t,
+		pbi_svuid:        libc::uid_t,
+		pbi_svgid:        libc::gid_t,
+		rfu_1:            u32,
+		pbi_comm:         [c_char; 16],
+		pbi_name:         [c_char; 32],
+		pbi_nfiles:       u32,
+		pbi_pgid:         u32,
+		pbi_pjobc:        u32,
+		e_tdev:           u32,
+		e_tpgid:          u32,
+		pbi_nice:         i32,
+		pbi_start_tvsec:  u64,
+		pbi_start_tvusec: u64,
+	}
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(super) struct ProcessIdentity {
+		pid:        libc::pid_t,
+		uid:        libc::uid_t,
+		start_sec:  u64,
+		start_usec: u64,
+	}
+
+	pub(super) fn process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
+		// SAFETY: zero is a valid initialized representation for this C struct.
+		let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
+		// SAFETY: info is writable for its full size and proc_pidinfo writes at most
+		// that many bytes.
+		let filled = unsafe {
+			proc_pidinfo(
+				pid,
+				PROC_PIDTBSDINFO,
+				0,
+				(&raw mut info).cast(),
+				c_int::try_from(size_of::<ProcBsdInfo>()).ok()?,
+			)
+		};
+		if filled as usize != size_of::<ProcBsdInfo>() || info.pbi_pid != pid as u32 {
+			return None;
+		}
+		Some(ProcessIdentity {
+			pid,
+			uid: info.pbi_uid,
+			start_sec: info.pbi_start_tvsec,
+			start_usec: info.pbi_start_tvusec,
+		})
+	}
 
 	struct Probe {
 		operation: CString,
@@ -135,18 +203,30 @@ mod macos {
 		};
 		// SAFETY: getpid cannot fail.
 		let own = unsafe { libc::getpid() };
+		// SAFETY: getuid cannot fail.
+		let uid = unsafe { libc::getuid() };
 		let mut killed = 0u32;
 		for _ in 0..MAX_PASSES {
 			let mut found = false;
 			for pid in user_pids()? {
-				if pid == own || !probe.confined(pid) {
+				if pid == own {
+					continue;
+				}
+				let Some(identity) = process_identity(pid) else {
+					continue;
+				};
+				if identity.uid != uid || !probe.confined(pid) {
 					continue;
 				}
 				found = true;
-				// Checked again right before the signal: a pid freed and reused since
-				// the scan names a process this profile does not cover.
+				// Binding the final signal to the captured pid + creation-time identity
+				// avoids targeting a pid reused by a different process after the scan.
+				// Darwin has no pidfd; re-reading proc_pidinfo immediately before kill
+				// keeps the window to one syscall and rejects any changed identity.
 				// SAFETY: plain kill(2) on a pid.
-				if probe.confined(pid) && unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+				if process_identity(pid) == Some(identity)
+					&& unsafe { libc::kill(pid, libc::SIGKILL) } == 0
+				{
 					killed += 1;
 				}
 			}
@@ -167,7 +247,7 @@ mod tests {
 		time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 	};
 
-	use super::macos::kill_sandboxed;
+	use super::macos::{kill_sandboxed, process_identity};
 
 	struct TempDirGuard(PathBuf);
 
@@ -237,6 +317,20 @@ mod tests {
 			.stderr(Stdio::null())
 			.spawn()
 			.unwrap()
+	}
+
+	#[test]
+	fn process_identity_is_stable_and_rejects_a_reaped_pid() {
+		let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+		let pid = child.id() as libc::pid_t;
+		let first = process_identity(pid).expect("live process identity");
+		assert_eq!(process_identity(pid), Some(first));
+		child.kill().unwrap();
+		let _ = child.wait();
+		assert!(
+			process_identity(pid).is_none_or(|current| current != first),
+			"a reaped pid must not retain its old identity"
+		);
 	}
 
 	#[test]

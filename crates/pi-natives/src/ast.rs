@@ -110,21 +110,258 @@ fn after_write_link_check() {
 	});
 }
 
+#[cfg(all(target_os = "macos", unix))]
+struct MacAcl(*mut libc::c_void);
+
+#[cfg(all(target_os = "macos", unix))]
+impl Drop for MacAcl {
+	fn drop(&mut self) {
+		// SAFETY: this owns the ACL allocation returned by acl_get_fd.
+		unsafe { acl_free(self.0) };
+	}
+}
+
+#[cfg(all(target_os = "macos", unix))]
+unsafe extern "C" {
+	fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+	fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+	fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+	fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+}
+
+#[cfg(unix)]
+struct UnixAcl {
+	#[cfg(target_os = "linux")]
+	access: Option<Vec<u8>>,
+	#[cfg(target_os = "macos")]
+	acl:    Option<MacAcl>,
+}
+
+#[cfg(all(target_os = "linux", unix))]
+const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
+
+#[cfg(all(target_os = "linux", unix))]
+fn capture_unix_acl(file: &std::fs::File) -> std::io::Result<UnixAcl> {
+	use std::os::unix::io::AsRawFd;
+	let fd = file.as_raw_fd();
+	// SAFETY: fd is live and the attribute name is a static NUL-terminated xattr
+	// name; a null zero-length buffer is a size query.
+	let size = unsafe {
+		libc::fgetxattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast(), std::ptr::null_mut(), 0)
+	};
+	if size < 0 {
+		let err = std::io::Error::last_os_error();
+		return match err.raw_os_error() {
+			Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(UnixAcl { access: None }),
+			_ => Err(err),
+		};
+	}
+	if size == 0 {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			"POSIX access ACL has an empty value",
+		));
+	}
+	let mut acl = vec![
+		0u8;
+		usize::try_from(size).map_err(|_| {
+			std::io::Error::new(std::io::ErrorKind::InvalidData, "POSIX access ACL is too large")
+		})?
+	];
+	// SAFETY: fd is live, the name is NUL-terminated, and acl is writable for its
+	// full length.
+	let read = unsafe {
+		libc::fgetxattr(
+			fd,
+			POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
+			acl.as_mut_ptr().cast(),
+			acl.len(),
+		)
+	};
+	if read < 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	if read as usize != acl.len() {
+		return Err(std::io::Error::other("POSIX access ACL changed while reading"));
+	}
+	Ok(UnixAcl { access: Some(acl) })
+}
+
+#[cfg(all(target_os = "macos", unix))]
+fn capture_unix_acl(file: &std::fs::File) -> std::io::Result<UnixAcl> {
+	use std::os::unix::io::AsRawFd;
+	// SAFETY: fd is live; a non-null result is an owned ACL allocation freed by
+	// MacAcl.
+	let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+	if acl.is_null() {
+		let err = std::io::Error::last_os_error();
+		return match err.raw_os_error() {
+			Some(libc::ENOENT | libc::ENOTSUP) => Ok(UnixAcl { acl: None }),
+			_ => Err(err),
+		};
+	}
+	Ok(UnixAcl { acl: Some(MacAcl(acl)) })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn capture_unix_acl(_file: &std::fs::File) -> std::io::Result<UnixAcl> {
+	Err(std::io::Error::new(
+		std::io::ErrorKind::Unsupported,
+		"cannot preserve POSIX ACL on this platform",
+	))
+}
+
+#[cfg(unix)]
+impl UnixAcl {
+	#[cfg(target_os = "linux")]
+	fn apply(&self, fd: libc::c_int) -> std::io::Result<()> {
+		match self.access.as_deref() {
+			Some(acl) => {
+				// SAFETY: fd is live, the name is NUL-terminated, and acl is readable
+				// for its full length.
+				if unsafe {
+					libc::fsetxattr(
+						fd,
+						POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
+						acl.as_ptr().cast(),
+						acl.len(),
+						0,
+					)
+				} != 0
+				{
+					return Err(std::io::Error::last_os_error());
+				}
+			},
+			None => {
+				// SAFETY: fd is live and the name is NUL-terminated.
+				if unsafe { libc::fremovexattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast()) } != 0 {
+					let err = std::io::Error::last_os_error();
+					match err.raw_os_error() {
+						Some(libc::ENODATA | libc::EOPNOTSUPP) => {},
+						_ => return Err(err),
+					}
+				}
+			},
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn apply(&self, fd: libc::c_int) -> std::io::Result<()> {
+		let acl = match &self.acl {
+			Some(acl) => acl.0,
+			None => {
+				// SAFETY: creates an empty owned ACL allocation cleared below.
+				let empty = unsafe { acl_init(0) };
+				if empty.is_null() {
+					return Err(std::io::Error::last_os_error());
+				}
+				empty
+			},
+		};
+		// SAFETY: fd is live and acl is a live ACL allocation.
+		let result = unsafe { acl_set_fd(fd, acl) };
+		let err = (result != 0).then(std::io::Error::last_os_error);
+		if self.acl.is_none() {
+			// SAFETY: this owns the empty ACL allocation created above.
+			unsafe { acl_free(acl) };
+		}
+		match err {
+			Some(err) if matches!(err.raw_os_error(), Some(libc::ENOTSUP)) => Ok(()),
+			Some(err) => Err(err),
+			None => Ok(()),
+		}
+	}
+}
+
+#[cfg(unix)]
+struct ReplacementPolicy {
+	permissions: pi_vfs::Permissions,
+	acl:         UnixAcl,
+}
+
+#[cfg(unix)]
+impl ReplacementPolicy {
+	fn capture(file: pi_vfs::File, permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
+		let native = file.native().ok_or_else(|| {
+			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file ACL")
+		})?;
+		let acl = capture_unix_acl(native)?;
+		Ok(Self { permissions, acl })
+	}
+}
+
+#[cfg(windows)]
+struct ReplacementPolicy {
+	permissions: pi_vfs::Permissions,
+	source:      std::fs::File,
+}
+
+#[cfg(windows)]
+impl ReplacementPolicy {
+	fn capture(file: pi_vfs::File, permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
+		let source = file.into_native().map_err(|_| {
+			std::io::Error::new(
+				std::io::ErrorKind::Unsupported,
+				"cannot read file security descriptor",
+			)
+		})?;
+		Ok(Self { permissions, source })
+	}
+}
+
+#[cfg(not(any(unix, windows)))]
+struct ReplacementPolicy {
+	permissions: pi_vfs::Permissions,
+}
+
+#[cfg(not(any(unix, windows)))]
+impl ReplacementPolicy {
+	fn capture(_file: pi_vfs::File, _permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
+		Err(std::io::Error::new(
+			std::io::ErrorKind::Unsupported,
+			"cannot preserve file access policy",
+		))
+	}
+}
+
 fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
 	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 	let parent = path.parent().unwrap_or_else(|| Path::new("."));
-	let name = path
-		.file_name()
-		.map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned());
 	for _ in 0..64 {
 		let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let candidate = parent.join(format!(".{name}.ast-edit-{}-{seq}.tmp", std::process::id()));
-		match std::fs::OpenOptions::new()
-			.create_new(true)
-			.write(true)
-			.open(&candidate)
+		// Keep the sibling temp name short and independent of the target name so
+		// legal basenames at the component limit remain replaceable.
+		let candidate = parent.join(format!(".gjc-ast-edit-{}-{seq}.tmp", std::process::id()));
+		let mut options = std::fs::OpenOptions::new();
+		options.create_new(true).write(true);
+		#[cfg(unix)]
 		{
-			Ok(file) => return Ok((candidate, file)),
+			use std::os::unix::fs::OpenOptionsExt;
+			options.mode(0o600);
+		}
+		#[cfg(windows)]
+		{
+			use std::os::windows::fs::OpenOptionsExt;
+			options.access_mode(0x0012_0116 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000);
+		}
+		match options.open(&candidate) {
+			Ok(file) => {
+				#[cfg(windows)]
+				{
+					use std::os::windows::io::AsRawHandle;
+					if !crate::path_identity::harden_owner_only_file_handle(file.as_raw_handle(), "file")
+					{
+						drop(file);
+						let _ = std::fs::remove_file(&candidate);
+						return Err(std::io::Error::new(
+							std::io::ErrorKind::PermissionDenied,
+							"cannot restrict staging file permissions",
+						));
+					}
+				}
+				return Ok((candidate, file));
+			},
 			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(err) => return Err(err),
 		}
@@ -135,17 +372,39 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 	))
 }
 
-fn copy_permissions(path: &Path, permissions: pi_vfs::Permissions) -> std::io::Result<()> {
+fn apply_replacement_policy(
+	temp_file: &std::fs::File,
+	policy: &ReplacementPolicy,
+) -> std::io::Result<()> {
 	#[cfg(unix)]
 	{
-		use std::os::unix::fs::PermissionsExt;
-		std::fs::set_permissions(path, std::fs::Permissions::from_mode(permissions.mode()))
+		use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
+		temp_file.set_permissions(std::fs::Permissions::from_mode(policy.permissions.mode()))?;
+		policy.acl.apply(temp_file.as_raw_fd())
 	}
-	#[cfg(not(unix))]
+	#[cfg(windows)]
 	{
-		let mut native = std::fs::metadata(path)?.permissions();
-		native.set_readonly(permissions.readonly());
-		std::fs::set_permissions(path, native)
+		use std::os::windows::io::AsRawHandle;
+		if !crate::path_identity::copy_file_security(
+			policy.source.as_raw_handle(),
+			temp_file.as_raw_handle(),
+		) {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::PermissionDenied,
+				"cannot preserve file security descriptor",
+			));
+		}
+		let mut native = temp_file.metadata()?.permissions();
+		native.set_readonly(policy.permissions.readonly());
+		temp_file.set_permissions(native)
+	}
+	#[cfg(not(any(unix, windows)))]
+	{
+		let _ = (temp_file, policy);
+		Err(std::io::Error::new(
+			std::io::ErrorKind::Unsupported,
+			"cannot preserve file access policy",
+		))
 	}
 }
 
@@ -161,24 +420,28 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 		return Err(multiply_linked_error());
 	}
 	let permissions = file.metadata()?.permissions();
-	drop(file);
+	let policy = ReplacementPolicy::capture(file, permissions)?;
 	#[cfg(test)]
 	after_write_link_check();
 
 	// Replace the directory entry instead of truncating the opened inode: a
 	// hard link added after the check above can then only keep the old contents,
-	// never observe the rewritten bytes.
+	// never observe the rewritten bytes. The staging file is created private, so
+	// even a crash before rename leaves no world-readable partial content.
 	let (temp_path, mut temp_file) = create_replacement_file(&target)?;
 	let write_result = (|| -> std::io::Result<()> {
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
 		temp_file.sync_all()
 	})();
-	drop(temp_file);
 	if let Err(err) = write_result {
+		drop(temp_file);
 		let _ = std::fs::remove_file(&temp_path);
 		return Err(err);
 	}
-	if let Err(err) = copy_permissions(&temp_path, permissions) {
+	let apply_result = apply_replacement_policy(&temp_file, &policy);
+	drop(temp_file);
+	drop(policy);
+	if let Err(err) = apply_result {
 		let _ = std::fs::remove_file(&temp_path);
 		return Err(err);
 	}
@@ -1568,5 +1831,150 @@ mod tests {
 			Edit::<String> { position: 2, deleted_length: 1, inserted_text: b"y".to_vec() },
 		];
 		assert!(apply_edits(source, &edits).is_err());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn replacement_temp_is_private_and_short_named() {
+		use std::os::unix::fs::PermissionsExt;
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		let (temp_path, file) = create_replacement_file(&source).expect("create staging file");
+		let metadata = fs::metadata(&temp_path).expect("staging metadata");
+		assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+		assert_eq!(metadata.len(), 0, "staging file is empty before writing");
+		let name = temp_path.file_name().unwrap().to_string_lossy();
+		assert!(name.len() < 64, "temp name must stay short: {name}");
+		drop(file);
+		fs::remove_file(&temp_path).expect("remove staging file");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn replacement_preserves_mode_and_handles_long_basenames() {
+		use std::os::unix::fs::PermissionsExt;
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).expect("chmod source");
+		write_source_file(&source, "const mode = 6;\n", true).expect("write with mode");
+		assert_eq!(
+			fs::metadata(&source)
+				.expect("source metadata")
+				.permissions()
+				.mode() & 0o777,
+			0o600
+		);
+
+		let long_name = format!("{}.ts", "a".repeat(249));
+		let long_source = tree.root.join(&long_name);
+		fs::write(&long_source, "const a = 1;\n").expect("write long basename");
+		write_source_file(&long_source, "const b = 2;\n", true)
+			.expect("replace file at component limit");
+		assert_eq!(fs::read_to_string(&long_source).expect("read long basename"), "const b = 2;\n");
+	}
+
+	#[cfg(target_os = "linux")]
+	fn posix_acl_v2(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+		let mut acl = 2_u32.to_le_bytes().to_vec();
+		for &(tag, perm, id) in entries {
+			acl.extend(tag.to_le_bytes());
+			acl.extend(perm.to_le_bytes());
+			acl.extend(id.to_le_bytes());
+		}
+		acl
+	}
+
+	#[cfg(target_os = "linux")]
+	fn linux_xattr(path: &Path, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt};
+		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: path and name are NUL-terminated; null/0 is a size query.
+		let size = unsafe { libc::getxattr(path.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let err = std::io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENODATA) => Ok(None),
+				_ => Err(err),
+			};
+		}
+		let mut value = vec![0u8; usize::try_from(size).map_err(std::io::Error::other)?];
+		// SAFETY: path/name are NUL-terminated and value is writable for its size.
+		let read = unsafe {
+			libc::getxattr(path.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len())
+		};
+		if read < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		value.truncate(read as usize);
+		Ok(Some(value))
+	}
+
+	#[cfg(target_os = "linux")]
+	fn set_linux_xattr(path: &Path, name: &[u8], value: &[u8]) -> std::io::Result<()> {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt};
+		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: path/name are NUL-terminated and value is readable for its size.
+		if unsafe {
+			libc::setxattr(path.as_ptr(), cname.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+		} != 0
+		{
+			return Err(std::io::Error::last_os_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn replacement_preserves_posix_access_acl_and_clears_inherited_default_acl() {
+		use std::{
+			ffi::CString,
+			os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+		};
+		const ACCESS: &[u8] = b"system.posix_acl_access\0";
+		const DEFAULT: &[u8] = b"system.posix_acl_default\0";
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		let acl = posix_acl_v2(&[
+			(0x01, 6, u32::MAX),
+			(0x02, 4, 65534),
+			(0x04, 4, u32::MAX),
+			(0x10, 4, u32::MAX),
+			(0x20, 0, u32::MAX),
+		]);
+		if set_linux_xattr(&source, ACCESS, &acl).is_err() {
+			return;
+		}
+		write_source_file(&source, "const acl = 1;\n", true).expect("write with ACL");
+		assert_eq!(linux_xattr(&source, ACCESS).expect("read ACL"), Some(acl));
+
+		let inherited = tree.root.join("inherited");
+		fs::create_dir(&inherited).expect("create dir");
+		let default_acl = posix_acl_v2(&[
+			(0x01, 7, u32::MAX),
+			(0x02, 5, 65534),
+			(0x04, 0, u32::MAX),
+			(0x10, 5, u32::MAX),
+			(0x20, 0, u32::MAX),
+		]);
+		if set_linux_xattr(&inherited, DEFAULT, &default_acl).is_err() {
+			return;
+		}
+		let child = inherited.join("target.ts");
+		fs::write(&child, "const a = 1;\n").expect("write inherited child");
+		let cpath = CString::new(child.as_os_str().as_bytes()).expect("child path");
+		let cname = CString::new(b"system.posix_acl_access").expect("acl name");
+		// SAFETY: path/name are NUL-terminated; removing a missing ACL is OK.
+		unsafe { libc::removexattr(cpath.as_ptr(), cname.as_ptr()) };
+		fs::set_permissions(&child, fs::Permissions::from_mode(0o600)).expect("chmod child");
+		assert_eq!(linux_xattr(&child, ACCESS).expect("initial ACL"), None);
+		write_source_file(&child, "const b = 2;\n", true).expect("write without ACL");
+		assert_eq!(
+			linux_xattr(&child, ACCESS).expect("final ACL"),
+			None,
+			"replacement must not inherit parent's default ACL"
+		);
+		assert_eq!(fs::metadata(&child).expect("metadata").permissions().mode() & 0o777, 0o600);
 	}
 }

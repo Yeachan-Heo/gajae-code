@@ -12188,6 +12188,22 @@ int main(int argc, char **argv) {
 }
 
 #[cfg(windows)]
+pub(crate) fn harden_owner_only_file_handle(
+	handle: std::os::windows::io::RawHandle,
+	kind: &str,
+) -> bool {
+	platform::harden_owner_only_handle(handle.cast(), kind)
+}
+
+#[cfg(windows)]
+pub(crate) fn copy_file_security(
+	source: std::os::windows::io::RawHandle,
+	dest: std::os::windows::io::RawHandle,
+) -> bool {
+	platform::copy_handle_security(source.cast(), dest.cast())
+}
+
+#[cfg(windows)]
 mod platform {
 	use std::{
 		ffi::{OsString, c_void},
@@ -12210,9 +12226,10 @@ mod platform {
 			Authorization::{
 				ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
 			},
-			DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
-			GetTokenInformation, INHERITED_ACE, InitializeAcl, IsValidSid, LookupAccountSidW,
-			OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+			DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce,
+			GetAclInformation, GetLengthSid, GetTokenInformation, INHERITED_ACE, InitializeAcl,
+			IsValidSid, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
+			PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
 		},
 		Storage::FileSystem::{
 			BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
@@ -14782,6 +14799,61 @@ mod platform {
 		} else {
 			NativeOwnerOnlySecurityResult::failure("acl_apply_failed")
 		}
+	}
+
+	pub(super) fn harden_owner_only_handle(handle: HANDLE, kind: &str) -> bool {
+		let Ok(sid) = current_user_sid() else {
+			return false;
+		};
+		set_owner_only_acl(handle, kind, &sid, false).ok && verify_owner_only_handle(handle, kind).ok
+	}
+
+	pub(super) fn copy_handle_security(source: HANDLE, dest: HANDLE) -> bool {
+		let mut owner = null_mut();
+		let mut group = null_mut();
+		let mut dacl = null_mut();
+		let mut descriptor = null_mut();
+		let info =
+			OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+		// SAFETY: both handles are live and every output pointer is writable until the
+		// returned LocalAlloc descriptor is released below.
+		let status = unsafe {
+			GetSecurityInfo(
+				source,
+				SE_FILE_OBJECT,
+				info,
+				&mut owner,
+				&mut group,
+				&mut dacl,
+				null_mut(),
+				&mut descriptor,
+			)
+		};
+		if status != 0 || descriptor.is_null() {
+			if !descriptor.is_null() {
+				// SAFETY: GetSecurityInfo owns this LocalAlloc descriptor on the error path.
+				unsafe { LocalFree(descriptor) };
+			}
+			return false;
+		}
+		// SAFETY: descriptor is live and its owner/group/DACL pointers remain valid
+		// for this call. PROTECTED_DACL replaces inheritance with the exact source
+		// DACL instead of inheriting the staging parent's default ACL.
+		let set = unsafe {
+			SetSecurityInfo(
+				dest,
+				SE_FILE_OBJECT,
+				info | PROTECTED_DACL_SECURITY_INFORMATION,
+				owner,
+				group,
+				dacl,
+				null_mut(),
+			)
+		};
+		// SAFETY: GetSecurityInfo allocated descriptor with LocalAlloc and it is
+		// released exactly once after SetSecurityInfo returns.
+		unsafe { LocalFree(descriptor) };
+		set == 0
 	}
 	pub(super) fn apply_owner_only_path_security(
 		path: &Path,

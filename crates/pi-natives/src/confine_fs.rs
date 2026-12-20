@@ -117,6 +117,7 @@ mod unix {
 	const TEMP_NAME_MAX: usize = 255;
 	static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+	#[derive(Debug)]
 	pub enum ConfineError {
 		/// A component below the root is a symlink or the path is not normalized.
 		Escape,
@@ -390,8 +391,10 @@ mod unix {
 	pub fn unlink(root: &str, root_id: &str, relative: &str) -> Result<(), ConfineError> {
 		let (parents, leaf) = split_leaf(relative)?;
 		let dir = walk_parents(open_root(root, root_id)?, &parents, false)?;
-		if file_type(&lstat_at(&dir, &leaf)?) == libc::S_IFDIR {
-			return Err(ConfineError::IsDirectory);
+		match file_type(&lstat_at(&dir, &leaf)?) {
+			libc::S_IFLNK => return Err(ConfineError::Escape),
+			libc::S_IFDIR => return Err(ConfineError::IsDirectory),
+			_ => {},
 		}
 		// SAFETY: dir is live and leaf is NUL-terminated. unlinkat removes the
 		// entry itself and never follows a symlink at the final component.
@@ -565,5 +568,144 @@ mod unix {
 			return result;
 		}
 		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
+	}
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use std::{
+		fs,
+		io::Read,
+		os::unix::fs::{PermissionsExt, symlink},
+		path::{Path, PathBuf},
+	};
+
+	use super::unix::{self, to_napi};
+
+	struct Root(PathBuf);
+
+	impl Root {
+		fn new() -> Self {
+			static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+			let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let path =
+				std::env::temp_dir().join(format!("gjc-confine-fs-test-{}-{seq}", std::process::id()));
+			fs::create_dir_all(&path).expect("create test root");
+			Self(path)
+		}
+
+		fn path(&self) -> &Path {
+			&self.0
+		}
+
+		fn id(&self) -> String {
+			use std::os::unix::fs::MetadataExt;
+			let meta = fs::metadata(&self.0).expect("root metadata");
+			format!("{}:{}", meta.dev(), meta.ino())
+		}
+
+		fn str(&self) -> &str {
+			self.0.to_str().expect("utf8 test root")
+		}
+	}
+
+	impl Drop for Root {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	fn reason(err: unix::ConfineError) -> String {
+		to_napi(err).reason
+	}
+
+	#[test]
+	fn open_read_opens_regular_files_and_rejects_links_and_root_mismatch() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "confined").expect("write target");
+		let fd = unix::open_read(root.str(), &root_id, "target.txt").expect("open regular file");
+		// SAFETY: fd is an owned descriptor returned by open_read.
+		let mut file = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+		let mut contents = String::new();
+		file
+			.read_to_string(&mut contents)
+			.expect("read opened file");
+		assert_eq!(contents, "confined");
+
+		let outside = std::env::temp_dir().join(format!(
+			"gjc-confine-outside-{}-{}",
+			root.path().file_name().unwrap().to_string_lossy(),
+			target.file_name().unwrap().to_string_lossy()
+		));
+		fs::write(&outside, "secret").expect("write outside file");
+		symlink(&outside, root.path().join("link.txt")).expect("create symlink");
+		let err = unix::open_read(root.str(), &root_id, "link.txt").expect_err("symlink rejection");
+		assert!(reason(err).contains("confine:escape"));
+
+		fs::hard_link(&target, root.path().join("alias.txt")).expect("create hard link");
+		let err =
+			unix::open_read(root.str(), &root_id, "alias.txt").expect_err("hard-link rejection");
+		assert!(reason(err).contains("confine:multiply_linked"));
+
+		let err = unix::open_read(root.str(), "0:0", "target.txt").expect_err("root mismatch");
+		assert!(reason(err).contains("confine:escape"));
+		let _ = fs::remove_file(&outside);
+	}
+
+	#[test]
+	fn write_atomic_preserves_mode_and_rejects_symlink_targets() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod target");
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(
+			fs::metadata(&target)
+				.expect("target metadata")
+				.permissions()
+				.mode() & 0o777,
+			0o600
+		);
+
+		let outside = root.path().join("outside.txt");
+		fs::write(&outside, "outside").expect("write outside");
+		symlink(&outside, root.path().join("link.txt")).expect("create symlink");
+		let err = unix::write_atomic(root.str(), &root_id, "link.txt", b"overwrite", false)
+			.expect_err("symlink target rejection");
+		assert!(reason(err).contains("confine:escape"));
+		assert_eq!(fs::read_to_string(&outside).expect("outside unchanged"), "outside");
+	}
+
+	#[test]
+	fn unlink_and_mkdir_all_reject_final_and_ancestor_symlinks() {
+		let root = Root::new();
+		let root_id = root.id();
+		let regular = root.path().join("regular.txt");
+		fs::write(&regular, "remove me").expect("write regular");
+		unix::unlink(root.str(), &root_id, "regular.txt").expect("unlink regular file");
+		assert!(!regular.exists());
+
+		let outside = root.path().join("outside.txt");
+		fs::write(&outside, "outside").expect("write outside");
+		symlink(&outside, root.path().join("link.txt")).expect("create final symlink");
+		let err =
+			unix::unlink(root.str(), &root_id, "link.txt").expect_err("final symlink rejection");
+		assert!(reason(err).contains("confine:escape"));
+		assert!(root.path().join("link.txt").symlink_metadata().is_ok());
+
+		unix::mkdir_all(root.str(), &root_id, "a/b/c").expect("mkdir_all");
+		assert!(root.path().join("a/b/c").is_dir());
+		let outside_dir = root.path().join("outside-dir");
+		fs::create_dir(&outside_dir).expect("create outside dir");
+		symlink(&outside_dir, root.path().join("dir-link")).expect("create dir symlink");
+		let err = unix::mkdir_all(root.str(), &root_id, "dir-link/child")
+			.expect_err("symlink ancestor rejection");
+		assert!(reason(err).contains("confine:escape"));
+		assert!(!outside_dir.join("child").exists());
 	}
 }
