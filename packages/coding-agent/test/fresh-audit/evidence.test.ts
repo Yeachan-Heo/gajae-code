@@ -151,13 +151,13 @@ function sampleEntries(): SessionEntry[] {
 					type: "toolCall",
 					id: "call-1",
 					name: "read",
-					arguments: { _i: "ANCHORED_INTENT reading chart", path: "charts/summary.png" },
+					arguments: { intent: "ANCHORED_INTENT reading chart", path: "charts/summary.png" },
 				},
 				{
 					type: "toolCall",
 					id: "call-2",
 					name: "bash",
-					arguments: { _i: "ANCHORED_INTENT one more gate", command: "bun test export" },
+					arguments: { intent: "ANCHORED_INTENT one more gate", command: "bun test export" },
 				},
 			]),
 		),
@@ -507,6 +507,42 @@ describe("fresh-audit evidence bundle", () => {
 		expect(serialized).not.toContain("HANDOFF_PROSE");
 		expect(serialized).not.toContain("auto continue");
 		expect(serialized).not.toContain("ANCHORED_INTENT");
+		expect(serialized).not.toContain('"intent"');
+	});
+
+	it("preserves a tool-owned intent argument and drops legacy _i tracing metadata", () => {
+		const entries = [
+			entry(user("Inspect the custom tool output")),
+			entry(
+				assistant([
+					{
+						type: "toolCall",
+						id: "call-custom",
+						name: "custom",
+						arguments: { intent: "domain intent", path: "charts/summary.png" },
+					},
+					{
+						type: "toolCall",
+						id: "call-read",
+						name: "read",
+						arguments: { _i: "legacy narration", path: "charts/other.png" },
+					},
+				]),
+			),
+			entry(toolResult("call-custom", "custom", "ok")),
+			entry(toolResult("call-read", "read", "ok")),
+		];
+		const bundle = build({
+			sessionId: "s1",
+			cwd: "/work",
+			entries,
+			workspace: NOT_GIT,
+			artifactPaths: [],
+			intentOwnedTools: ["custom"],
+		}).bundle;
+		const serialized = JSON.stringify(bundle);
+		expect(serialized).toContain('"intent":"domain intent"');
+		expect(serialized).not.toContain("legacy narration");
 		expect(serialized).not.toContain('"_i"');
 	});
 

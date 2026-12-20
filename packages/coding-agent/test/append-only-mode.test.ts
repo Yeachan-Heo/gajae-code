@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	providerSupportsAppendOnlyAuto,
 	resolveAppendOnlyMode,
+	resolveIntentFieldForModel,
 	resolveIntentTracingEnabled,
 } from "@gajae-code/coding-agent/sdk";
 
@@ -82,6 +83,26 @@ describe("intent tracing sub-session gating", () => {
 		} finally {
 			if (previousFlag === undefined) delete Bun.env.PI_INTENT_TRACING;
 			else Bun.env.PI_INTENT_TRACING = previousFlag;
+		}
+	});
+
+	it("omits the prompt intent field for DeepSeek models and PI_NO_INTENT", () => {
+		const previousNoIntent = Bun.env.PI_NO_INTENT;
+		delete Bun.env.PI_NO_INTENT;
+		try {
+			expect(resolveIntentFieldForModel(true, { provider: "openai", id: "gpt-5" })).toBe("intent");
+			expect(resolveIntentFieldForModel(true, { provider: "deepseek", id: "deepseek-v4.1-flash" })).toBeUndefined();
+			expect(resolveIntentFieldForModel(true, { provider: "venice", id: "deepseek-v3.2" })).toBeUndefined();
+			expect(resolveIntentFieldForModel(false, { provider: "openai", id: "gpt-5" })).toBeUndefined();
+			Bun.env.PI_NO_INTENT = "1";
+			expect(resolveIntentFieldForModel(true, { provider: "openai", id: "gpt-5" })).toBeUndefined();
+			for (const value of ["true", "yes", "on"]) {
+				Bun.env.PI_NO_INTENT = value;
+				expect(resolveIntentFieldForModel(true, { provider: "openai", id: "gpt-5" })).toBeUndefined();
+			}
+		} finally {
+			if (previousNoIntent === undefined) delete Bun.env.PI_NO_INTENT;
+			else Bun.env.PI_NO_INTENT = previousNoIntent;
 		}
 	});
 });

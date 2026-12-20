@@ -9,6 +9,9 @@ import {
 	type AgentTool,
 	type AppendOnlyContextManager,
 	INTENT_FIELD,
+	type IntentFieldModel,
+	isIntentFieldDisabled,
+	supportsIntentField,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
 import {
@@ -1406,7 +1409,7 @@ function withEmbeddedDefaultGjcSkills(skills: Skill[]): Skill[] {
 }
 
 /**
- * Intent tracing (`_i`) is a model-facing reasoning aid, not a UI feature: it
+ * Intent tracing is a model-facing reasoning aid, not a UI feature: it
  * makes the model state a tool call's purpose before the call executes, and the
  * loop turns that string into `tool_execution_start.intent` for every consumer
  * (TUI transcript, ACP `tool_call.title`, telemetry, session dumps).
@@ -1421,6 +1424,15 @@ export function resolveIntentTracingEnabled(
 	options: { subSession: boolean },
 ): boolean {
 	return (!!intentTracingSetting || $flag("PI_INTENT_TRACING")) && !options.subSession;
+}
+
+/** The intent field advertised in the system prompt for one model, or undefined. */
+export function resolveIntentFieldForModel(
+	intentTracingEnabled: boolean,
+	model: IntentFieldModel | null | undefined,
+): string | undefined {
+	if (!intentTracingEnabled || isIntentFieldDisabled() || !supportsIntentField(model)) return undefined;
+	return INTENT_FIELD;
 }
 
 const MCP_CONFIG_PATH_AND_MANAGER_ERROR = "mcpConfigPath and mcpManager are mutually exclusive";
@@ -5571,7 +5583,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		for (const warning of discoveredContextFileWarnings) {
 			logger.warn("Context file discovery warning", { warning });
 		}
-		const intentField = intentTracingEnabled ? INTENT_FIELD : undefined;
 		const rebuildSystemPrompt = async (
 			toolNames: string[],
 			tools: Map<string, AgentTool>,
@@ -5592,11 +5603,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// epoch additionally fences overlapping rebuilds, so a slower earlier
 			// pass cannot publish over a newer one.
 			const gjcPassEpoch = gjcRuntimeStore.beginPass();
+			const activeModel = candidateModel ?? agent?.state.model ?? model;
 			const promptTools = (() => {
 				const previousPromptMetadataModel = promptMetadataModel;
 				promptMetadataModel = candidateModel;
 				try {
-					const activeModel = candidateModel ?? agent?.state.model ?? model;
 					// Codex renames reserved tool names on the wire; the prompt must
 					// refer to the tools by the names the model actually receives.
 					const overrides =
@@ -5659,7 +5670,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				pluginAppendices: pluginSystemAppendices,
 				repeatToolDescriptions,
 				reasoningLanguage: settings.get("reasoningLanguage"),
-				intentField,
+				intentField: resolveIntentFieldForModel(intentTracingEnabled, activeModel),
 				toolDiscoveryActive: effectiveDiscoveryMode === "all" || mcpDiscoveryEnabled,
 				eagerTasks: resolveEagerTasks(),
 				secretsEnabled,
@@ -6050,7 +6061,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							options: { intentTracing: boolean },
 						): void;
 					}
-				).importSnapshot(options.forkContextSeed.appendOnlyPrefixSnapshot, { intentTracing: !!intentField });
+				).importSnapshot(options.forkContextSeed.appendOnlyPrefixSnapshot, {
+					intentTracing: intentTracingEnabled && supportsIntentField(model) && !isIntentFieldDisabled(),
+				});
 			}
 			(
 				appendOnlyContext as AppendOnlyContextManager & {
@@ -6293,7 +6306,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					registryKey: event.registryKey,
 				});
 			},
-			intentTracing: !!intentField,
+			intentTracing: intentTracingEnabled,
 			getToolChoice: () => session?.nextToolChoice(),
 			telemetry: options.telemetry,
 			appendOnlyContext,
