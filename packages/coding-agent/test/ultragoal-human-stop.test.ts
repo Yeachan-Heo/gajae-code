@@ -846,7 +846,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		try {
 			await entered.promise;
 			expect(abortsAtAudit).toBe(1);
-			expect(await Bun.file(hold).json()).toEqual({ held: true });
+			expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: expect.any(String) });
 			expect(h.session.getGoalModeState()).toBeUndefined();
 			expect(clears).toBe(1);
 		} finally {
@@ -1330,6 +1330,97 @@ describe("human-authoritative Ultragoal stop", () => {
 		} finally {
 			if (previous === undefined) delete process.env.GJC_SESSION_ID;
 			else process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
+	test("a crash after the shared run fence holds session recovery and native plan mutation", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		const hold = humanCancellationPath(cwd, sessionId);
+		const write = stateWriter.writeJsonAtomic;
+		const written: string[] = [];
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			written.push(args[0]);
+			const result = await write(...args);
+			if (args[0] === hold) throw new Error("simulated process exit");
+			return result;
+		});
+		try {
+			await expect(h.stop()).rejects.toThrow("simulated process exit");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(written[0]).toBe(hold);
+		expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
+		expect(fsSync.existsSync(inlineGoalCancellationPath(cwd, sessionId, saved.goal.id))).toBe(false);
+		const restarted = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		const previous = process.env.GJC_SESSION_ID;
+		process.env.GJC_SESSION_ID = sessionId;
+		try {
+			await Bun.sleep(50);
+			expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
+			expect(restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+			const admission = await runNativeUltragoalCommand(["create-goals", "--brief", "late plan"], cwd);
+			expect(admission.status).toBe(1);
+			expect(admission.stderr).toContain("held");
+			const complete = await runNativeUltragoalCommand(["complete-goals", "--json"], cwd);
+			expect(complete.status).toBe(1);
+			expect(complete.stderr).toContain("held");
+			const state = await runNativeStateCommand(
+				["ultragoal", "write", "--input", '{"active":true,"current_phase":"active"}'],
+				cwd,
+			);
+			expect(state.status).not.toBe(0);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
+			await restarted.dispose();
+			h.session.setGoalModeState(undefined);
+		}
+	});
+
+	test("a crash after the shared run fence holds an interrupted user goal", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		const hold = humanCancellationPath(cwd, sessionId);
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			const result = await write(...args);
+			if (args[0] === hold) throw new Error("simulated process exit");
+			return result;
+		});
+		try {
+			await expect(h.stop()).rejects.toThrow("simulated process exit");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
+		expect(fsSync.existsSync(inlineGoalCancellationPath(cwd, sessionId, saved.goal.id))).toBe(false);
+		const restarted = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await Bun.sleep(50);
+			expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
+			expect(restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+		} finally {
+			await restarted.dispose();
+			h.session.setGoalModeState(undefined);
 		}
 	});
 

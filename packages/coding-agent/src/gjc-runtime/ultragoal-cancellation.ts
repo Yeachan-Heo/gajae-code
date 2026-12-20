@@ -19,6 +19,37 @@ export function inlineGoalCancellationMarker(publicationPending: boolean): { hel
 	return publicationPending ? { held: true, publicationPending: true } : { held: true };
 }
 
+/** The shared run-level fence records the inline goal active at confirmation time. */
+export function humanCancellationMarker(goalId?: string): { held: true; goalId?: string } {
+	return goalId ? { held: true, goalId } : { held: true };
+}
+
+/**
+ * User-provenance goals may bypass the Ultragoal run hold so fresh ordinary
+ * goals remain admissible after a stop. The shared fence can still identify
+ * the interrupted user goal. Never follow symlinks; malformed markers fail closed.
+ */
+export function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): boolean {
+	const file = humanCancellationPath(cwd, sessionId);
+	let stat: fsSync.Stats;
+	try {
+		stat = fsSync.lstatSync(file);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		return true;
+	}
+	if (!stat.isFile()) return true;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(fsSync.readFileSync(file, "utf8"));
+	} catch {
+		return true;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return true;
+	const markerGoalId = (parsed as Record<string, unknown>).goalId;
+	return typeof markerGoalId === "string" && markerGoalId === goalId;
+}
+
 /**
  * A marker written before publication-generation replacement stays pending
  * until that replacement commits. First-plan admission fails closed while any

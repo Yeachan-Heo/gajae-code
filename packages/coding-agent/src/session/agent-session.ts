@@ -466,7 +466,11 @@ import {
 	relocateCoordinatorRuntimeStateForRescope,
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
-import { cancellationEvidenceExists, inlineGoalCancellationPath } from "../gjc-runtime/ultragoal-cancellation";
+import {
+	cancellationEvidenceExists,
+	humanCancellationHoldsGoal,
+	inlineGoalCancellationPath,
+} from "../gjc-runtime/ultragoal-cancellation";
 import { cancelUltragoalRun, hasUnfinishedUltragoalState, isUltragoalRunHeld } from "../gjc-runtime/ultragoal-runtime";
 import {
 	isWorkflowRecoveryStalled,
@@ -18837,13 +18841,13 @@ export class AgentSession {
 
 	#isGoalHeld(goal: Goal): boolean {
 		const sessionId = this.sessionManager.getSessionId();
+		const cwd = this.sessionManager.getCwd();
 		if (this.#committingGoalStops.has(sessionId) || this.#inlineGoalHeld(goal.id)) return true;
-		if (goal.provenance?.source === "user") return false;
+		if (goal.provenance?.source === "user") return humanCancellationHoldsGoal(cwd, sessionId, goal.id);
 		return (
 			this.#humanStoppedGoalSessions.has(sessionId) ||
-			isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId) ||
-			(goal.provenance?.source === "ultragoal" &&
-				isUltragoalRunHeld(this.sessionManager.getCwd(), goal.provenance.runId))
+			isUltragoalRunHeld(cwd, sessionId) ||
+			(goal.provenance?.source === "ultragoal" && isUltragoalRunHeld(cwd, goal.provenance.runId))
 		);
 	}
 

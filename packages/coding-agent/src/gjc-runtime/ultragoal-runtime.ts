@@ -16,8 +16,8 @@ import { WORKFLOW_STATE_RECEIPT_VERSION } from "../skill-state/workflow-state-ve
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goal-mode-request";
 import {
-	cancellationEvidenceExists,
 	hasPendingInlineGoalCancellation,
+	humanCancellationMarker,
 	humanCancellationPath,
 	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationMarker,
@@ -1527,13 +1527,19 @@ export async function cancelUltragoalRun(
 		// Only the live host can distinguish a first confirmation from cleanup retry.
 		const holdPath = humanCancellationPath(cwd, sessionId);
 		const { eventId, cancelledAt } = confirmation;
-		// Persist the goal-scoped fence in the durable branch too. Unfinished Ultragoal
-		// state forces a session-wide hold, but user-provenance goals bypass that hold
-		// and would otherwise be restored and continued after a crash before mode:none.
+		// Publish the shared run-level fence before any goal- or plan-scoped markers.
+		// Session recovery and native plan admission/mutation both consume it, so a
+		// crash after this write cannot leave a stopped run restorable or runnable.
+		if (onCommit) {
+			await writeJsonAtomic(holdPath, humanCancellationMarker(confirmation.goalId), { cwd });
+		}
+		// Persist the goal-scoped fences too. User-provenance goals do not otherwise
+		// consult the run hold, so the shared fence carries their live goal id above;
+		// the provenance marker remains for native admission when workspace markers
+		// are reset without parsing marker contents.
 		const inlineMarker = confirmation.goalId
 			? inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId)
 			: undefined;
-		const markerExisted = inlineMarker ? cancellationEvidenceExists(inlineMarker) : true;
 		if (inlineMarker) await writeJsonAtomic(inlineMarker, { held: true }, { cwd });
 		// Ultragoal plan goals use plan-local ids (G001, ...), while the live
 		// goal mode id is a generated id. Persist the provenance goal marker too
@@ -1543,22 +1549,10 @@ export async function cancelUltragoalRun(
 			confirmation.provenanceGoalId && confirmation.provenanceGoalId !== confirmation.goalId
 				? inlineGoalCancellationPath(cwd, sessionId, confirmation.provenanceGoalId)
 				: undefined;
-		const provenanceMarkerExisted = provenanceInlineMarker
-			? cancellationEvidenceExists(provenanceInlineMarker)
-			: true;
 		if (provenanceInlineMarker) await writeJsonAtomic(provenanceInlineMarker, { held: true }, { cwd });
 		if (onCommit) {
 			// Dispatch owned abort at publication, before any retryable accounting or reconciliation.
 			// The callback starts settlement; it must not wait for it under this lock.
-			try {
-				await writeJsonAtomic(holdPath, { held: true }, { cwd });
-			} catch (error) {
-				// Hold publication failed, so this stop is not committed; keep prior continuation state.
-				if (inlineMarker && !markerExisted) await fs.rm(inlineMarker, { force: true }).catch(() => {});
-				if (provenanceInlineMarker && !provenanceMarkerExisted)
-					await fs.rm(provenanceInlineMarker, { force: true }).catch(() => {});
-				throw error;
-			}
 			onCommit();
 		}
 		if (!confirmation.audited) {
