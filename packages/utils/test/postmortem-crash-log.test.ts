@@ -1162,6 +1162,11 @@ after=keep`;
 				expected: 'password: "«redacted»\n«redacted»"tail"suffix"',
 				secrets: ["first-opaque", "second-opaque"],
 			},
+			{
+				input: 'password="first-opaque\nsecond-opaque"tail"suffix"',
+				expected: 'password="«redacted»\n«redacted»"tail"suffix"',
+				secrets: ["first-opaque", "second-opaque"],
+			},
 		];
 		for (const entry of cases) {
 			expect(redactCrashSecrets(entry.input)).toBe(entry.expected);
