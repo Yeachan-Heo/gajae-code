@@ -1145,6 +1145,13 @@ after=keep`;
 		}
 	});
 
+	it("preserves a quote-heavy diagnostic line after an unterminated credential", () => {
+		const diagnostic = `stack ${'"x" '.repeat(256)}`;
+		const redacted = redactCrashSecrets(`password="secret\n${diagnostic}`);
+		expect(redacted).not.toContain("secret");
+		expect(redacted.split("\n")[1]).toBe(diagnostic);
+	});
+
 	it("redacts closed multiline quoted credentials across unindented continuations and suffixes", async () => {
 		const cases = [
 			{

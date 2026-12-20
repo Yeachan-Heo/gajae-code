@@ -587,44 +587,11 @@ function lineEndIndex(text: string, lineStart: number): number {
 	return newline === -1 ? text.length : newline;
 }
 
-function countUnescapedQuotes(text: string, start: number, end: number, quote: string): number {
-	let count = 0;
-	for (let index = start; index < end; index++) {
-		if (text[index] === "\\") {
-			index++;
-			continue;
-		}
-		if (text[index] === quote) count++;
-	}
-	return count;
-}
-
-function hasLaterUnescapedQuote(text: string, start: number, end: number, quote: string): boolean {
-	for (let index = start; index < end; index++) {
-		if (text[index] === "\\") {
-			index++;
-			continue;
-		}
-		if (text[index] === quote) return true;
-	}
-	return false;
-}
-
-function isUnrelatedDiagnosticQuote(text: string, start: number, end: number, quote: string): boolean {
-	if (end <= start) return false;
-	const lineStart = text.lastIndexOf("\n", end - 1) + 1;
-	if (lineStart <= start) return false;
-	if (!MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(text.slice(lineStart, end))) return false;
-	const lineEnd = lineEndIndex(text, lineStart);
-	const quoteCount = countUnescapedQuotes(text, lineStart, lineEnd, quote);
-	if (MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(text.slice(lineStart, end))) {
-		// A balanced quoted literal on a stack/at line is unrelated diagnostic text;
-		// an unmatched quote closes a credential ending on that line.
-		return quoteCount >= 2 && quoteCount % 2 === 0;
-	}
-	// On field-like lines, earlier quotes may be interior quotes in the credential;
-	// the last unescaped quote on the line is the credential boundary.
-	return hasLaterUnescapedQuote(text, end + 1, lineEnd, quote);
+interface DiagnosticLineQuoteInfo {
+	readonly lineStart: number;
+	readonly quoteCount: number;
+	readonly lastQuoteIndex: number;
+	readonly stackDiagnostic: boolean;
 }
 
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
@@ -637,19 +604,60 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const quote = match[2];
 			let end = start;
 			let closed = false;
+			let lineStart = text.lastIndexOf("\n", start - 1) + 1;
+			let diagnosticLine: DiagnosticLineQuoteInfo | undefined;
 			for (; end < text.length; end++) {
-				if (text[end] === "\\") {
-					end++;
+				const char = text[end];
+				if (char === "\\") {
+					const next = end + 1;
+					if (text[next] === "\n") {
+						lineStart = next + 1;
+						diagnosticLine = undefined;
+					}
+					end = next;
 					continue;
 				}
-				if (text[end] === quote) {
-					// A quote on a later diagnostic line can be an unrelated literal (`stack "frame"`),
-					// not the closing quote of an unterminated credential; honor closing quotes on
-					// field-like continuation lines and unmatched stack-line quotes.
-					if (isUnrelatedDiagnosticQuote(text, start, end, quote)) continue;
-					closed = true;
-					break;
+				if (char === "\n") {
+					lineStart = end + 1;
+					diagnosticLine = undefined;
+					continue;
 				}
+				if (char !== quote) continue;
+				if (lineStart > start) {
+					if (!diagnosticLine) {
+						const lineEnd = lineEndIndex(text, lineStart);
+						const lineText = text.slice(lineStart, lineEnd);
+						const stackDiagnostic = MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(lineText);
+						if (!stackDiagnostic && !MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(lineText)) {
+							closed = true;
+							break;
+						}
+						let quoteCount = 0;
+						let lastQuoteIndex = -1;
+						for (let index = lineStart; index < lineEnd; index++) {
+							if (text[index] === "\\") {
+								index++;
+								continue;
+							}
+							if (text[index] === quote) {
+								quoteCount++;
+								lastQuoteIndex = index;
+							}
+						}
+						diagnosticLine = { lineStart, quoteCount, lastQuoteIndex, stackDiagnostic };
+					}
+					// A balanced quoted literal on a stack/at line is unrelated diagnostic text;
+					// an unmatched quote closes a credential ending on that line.
+					if (diagnosticLine.stackDiagnostic) {
+						if (diagnosticLine.quoteCount >= 2 && diagnosticLine.quoteCount % 2 === 0) continue;
+					} else if (diagnosticLine.lastQuoteIndex > end) {
+						// Earlier quotes on a field-like line may be interior quotes in the
+						// credential; the last unescaped quote on the line closes it.
+						continue;
+					}
+				}
+				closed = true;
+				break;
 			}
 			const value = text.slice(start, end);
 			if (!value.includes("\n")) {
