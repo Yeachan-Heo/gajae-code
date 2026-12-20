@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import { startAuthBroker } from "@gajae-code/ai";
+import { AuthBrokerError, startAuthBroker } from "@gajae-code/ai";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
 import * as transport from "@gajae-code/ai/utils/loopback-transport";
@@ -176,6 +176,30 @@ describe("SDK secure-local provider setup controls", () => {
 			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
 			expect(auth.get(provider)).toMatchObject({ origin });
 			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
+
+		it("fails closed at startup for an originless key left by an interrupted older-version endpoint move", async () => {
+			const provider = "litellm";
+			const movedUrl = "https://moved.litellm.example.test/v1";
+			// Older versions published the new endpoint before writing the new credential binding.
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { [provider]: { baseUrl: movedUrl, api: "openai-completions" } } }),
+			);
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-unbound" });
+			const restarted = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				expect(await restarted.getApiKeyForProvider(provider)).toBeUndefined();
+				// An explicit rebind at the configured origin restores resolution.
+				await auth.set(provider, {
+					type: "api_key",
+					key: "sk-rebound",
+					origin: new URL(movedUrl).origin,
+				});
+				expect(await restarted.getApiKeyForProvider(provider)).toBe("sk-rebound");
+			} finally {
+				await restarted.dispose();
+			}
 		});
 
 		it("distinguishes stored from configured after a confirmed move", async () => {
@@ -1226,6 +1250,76 @@ describe("SDK secure-local provider setup controls", () => {
 		}
 	});
 
+	it("maps an older broker without bind-origin to a fixed upgrade error", async () => {
+		const oldUrl = "https://old.broker-upgrade.example.test/v1";
+		const newUrl = "https://new.broker-upgrade.example.test/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { litellm: { baseUrl: oldUrl, api: "openai-responses" } } }),
+		);
+		const serverStore = await SqliteAuthCredentialStore.open(path.join(dir, "broker-upgrade-auth.db"));
+		const serverStorage = new AuthStorage(serverStore);
+		await serverStorage.reload();
+		await serverStorage.set("litellm", { type: "api_key", key: "sk-legacy-broker" });
+		const handle = startAuthBroker({
+			storage: serverStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["upgrade-token"],
+			disableRefresher: true,
+		});
+		const brokerClient = new AuthBrokerClient({ url: handle.url, token: "upgrade-token" });
+		const snapshot = await brokerClient.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: snapshot.snapshot,
+			streamSnapshots: false,
+		});
+		const brokerAuth = new AuthStorage(remoteStore);
+		await brokerAuth.reload();
+		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const refresh = spyOn(brokerRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(brokerRegistry, "refreshProvider").mockResolvedValue(undefined);
+		const brokerSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: brokerRegistry,
+		});
+		const brokerControls = new ProviderSetupControls(brokerSession);
+		const bind = spyOn(brokerClient, "bindCredentialsToOriginHeld").mockRejectedValue(
+			new AuthBrokerError("Auth broker request failed: 404 Not Found: arbitrary broker text", { status: 404 }),
+		);
+		try {
+			const failure = await brokerControls
+				.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: newUrl },
+					keepStoredKey: true,
+				})
+				.catch((error: unknown) => error);
+			expect(failure).toMatchObject({
+				code: "unavailable",
+				message:
+					"The credential broker must be upgraded before this provider's address can be changed. Upgrade and restart the auth broker, then try again.",
+			});
+			expect(String(failure)).not.toContain("arbitrary broker text");
+		} finally {
+			bind.mockRestore();
+			refresh.mockRestore();
+			refreshProvider.mockRestore();
+			await brokerControls.close();
+			await brokerSession.dispose();
+			await handle.close();
+			brokerAuth.close();
+			remoteStore.close();
+			serverStorage.close();
+			serverStore.close();
+		}
+	});
+
 	it("saves a pasted key when the provider's only sign-in is disabled", async () => {
 		await auth.set("minimax-code", {
 			type: "oauth",
@@ -1970,6 +2064,42 @@ describe("SDK secure-local provider setup controls", () => {
 				code: "credential_rebind_required",
 			});
 			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
+		});
+
+		it("pins a legacy unbound key to an implicit prior endpoint on confirmed preset replacement", async () => {
+			const provider = "litellm";
+			const movedUrl = "https://moved-implicit.litellm.example.test/v1";
+			await Bun.write(modelsPath, YAML.stringify({ providers: { [provider]: { api: "openai-completions" } } }));
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-implicit" });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: provider,
+					baseUrl: movedUrl,
+					replace: true,
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true });
+			expect(auth.get(provider)).toEqual({
+				type: "api_key",
+				key: "sk-legacy-implicit",
+				origin: new URL("http://localhost:4000").origin,
+			});
+			expect(await auth.peekApiKey(provider, { baseUrl: movedUrl })).toBeUndefined();
+		});
+
+		it("refuses a replacement whose prior endpoint cannot be resolved while a key exists", async () => {
+			await Bun.write(modelsPath, YAML.stringify({ providers: { "unknown-gw": { api: "openai-completions" } } }));
+			await auth.set("unknown-gw", { type: "api_key", key: "sk-legacy-unknown" });
+			await expect(
+				controls.execute("provider.custom.add", {
+					id: "unknown-gw",
+					compatibility: "openai",
+					baseUrl: "https://new.unknown-gw.example.test/v1",
+					apiKey: "sk-new-unknown",
+					models: ["m"],
+					replace: true,
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
 		});
 
 		it("refuses a first add that would move a stored key off the registry's endpoint", async () => {

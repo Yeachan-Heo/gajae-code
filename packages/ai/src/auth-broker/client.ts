@@ -96,6 +96,17 @@ export class AuthBrokerCredentialMetadataUnsupportedError extends AuthBrokerErro
 	}
 }
 
+/** Thrown when a broker responds 404 to the credential origin-binding routes. */
+export class AuthBrokerOriginBindingUnsupportedError extends AuthBrokerError {
+	constructor(
+		message = "Upgrade the auth broker to support binding legacy credentials before an endpoint move.",
+		opts: { cause?: unknown } = {},
+	) {
+		super(message, { status: 404, cause: opts.cause });
+		this.name = "AuthBrokerOriginBindingUnsupportedError";
+	}
+}
+
 export interface FetchSnapshotOptions {
 	ifGenerationGt?: number;
 	ifEpoch?: string;

@@ -1818,6 +1818,12 @@ export class AuthStorage {
 
 	/** Provider -> credentials cache, populated from store on reload(). */
 	#data: Map<string, StoredCredential[]> = new Map();
+	/**
+	 * Providers whose persisted models.yml configuration combined with an existing originless
+	 * credential at startup makes that credential's historical origin ambiguous (#8202). Their
+	 * originless rows fail closed until explicitly rebound to an origin.
+	 */
+	#originBoundProviders = new Set<string>();
 	#runtimeOverrides: Map<string, string> = new Map();
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
@@ -2919,7 +2925,8 @@ export class AuthStorage {
 		} catch {
 			return undefined;
 		}
-		const matches = (credential: AuthCredential) => credentialMatchesOrigin(credential, options.baseUrl);
+		const matches = (credential: AuthCredential) =>
+			this.credentialMatchesProviderOrigin(provider, credential, options.baseUrl);
 		if (selected && (selected.credential.type === "api_key" || !config?.apiKey)) {
 			if (!matches(selected.credential)) return undefined;
 			return selected.credential.type === "oauth" || this.#storedApiKeyUsability(provider, selected.credential.key)
@@ -4431,6 +4438,28 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Startup recovery for a pre-origin or interrupted endpoint move: when a configured provider
+	 * has active originless credentials, treat their historical origin as ambiguous and fail
+	 * closed at credential resolution instead of assuming they belong to the current endpoint.
+	 */
+	reconcileAmbiguousLegacyCredentialOrigins(configuredProviders: Iterable<string>): void {
+		for (const provider of configuredProviders) {
+			const storageProvider = resolveOAuthStorageProvider(provider);
+			if (this.#store.listAuthCredentials(storageProvider).some(row => row.credential.origin === undefined)) {
+				this.#originBoundProviders.add(storageProvider);
+			}
+		}
+	}
+
+	/** Whether `credential` may serve `provider` at `baseUrl`; ambiguous originless rows fail closed. */
+	credentialMatchesProviderOrigin(provider: string, credential: AuthCredential, baseUrl?: string): boolean {
+		if (credential.origin === undefined && this.#originBoundProviders.has(resolveOAuthStorageProvider(provider))) {
+			return false;
+		}
+		return credentialMatchesOrigin(credential, baseUrl);
+	}
+
+	/**
 	 * Bind every stored credential for `provider` that has no recorded origin to `baseUrl`'s
 	 * canonical origin. Existing bindings are left untouched, so a key entered for one endpoint
 	 * never follows a provider move. The store performs the update in its own transaction, so
@@ -4737,9 +4766,11 @@ export class AuthStorage {
 		if (options?.configOverridePresent ?? this.#hasConfigOverride(storageProvider, owner)) return true;
 		// Omitted means inventory; an explicitly unknown destination cannot use bound rows.
 		if (options && "baseUrl" in options) {
-			if (selected) return credentialMatchesOrigin(selected, options.baseUrl);
+			if (selected) return this.credentialMatchesProviderOrigin(storageProvider, selected, options.baseUrl);
 			if (
-				this.#getCredentialsForProvider(storageProvider).some(row => credentialMatchesOrigin(row, options.baseUrl))
+				this.#getCredentialsForProvider(storageProvider).some(row =>
+					this.credentialMatchesProviderOrigin(storageProvider, row, options.baseUrl),
+				)
 			)
 				return true;
 		} else if (this.#getCredentialsForProvider(storageProvider).length > 0) return true;
@@ -4838,7 +4869,8 @@ export class AuthStorage {
 	): boolean {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const atOrigin = (credential: AuthCredential): boolean =>
-			!(options && "baseUrl" in options) || credentialMatchesOrigin(credential, options.baseUrl);
+			!(options && "baseUrl" in options) ||
+			this.credentialMatchesProviderOrigin(storageProvider, credential, options.baseUrl);
 		try {
 			const selectedCredential = this.#resolveSelectedStoredCredential(storageProvider, options, options?.sessionId);
 			if (this.hasRuntimeApiKey(storageProvider)) return true;
@@ -4913,12 +4945,14 @@ export class AuthStorage {
 			sessionId,
 		);
 		if (selected?.credential.type === "oauth") {
-			return credentialMatchesOrigin(selected.credential, options?.baseUrl) ? selected.credential : undefined;
+			return this.credentialMatchesProviderOrigin(provider, selected.credential, options?.baseUrl)
+				? selected.credential
+				: undefined;
 		}
 		if (selected) return undefined;
 		return this.#getCredentialsForProvider(provider).find(
 			(credential): credential is OAuthCredential =>
-				credential.type === "oauth" && credentialMatchesOrigin(credential, options?.baseUrl),
+				credential.type === "oauth" && this.credentialMatchesProviderOrigin(provider, credential, options?.baseUrl),
 		);
 	}
 
@@ -6196,7 +6230,7 @@ export class AuthStorage {
 		credential: OAuthCredential,
 		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
 	): Promise<UsageReport | null> {
-		if (!credentialMatchesOrigin(credential, options?.baseUrl)) return null;
+		if (!this.credentialMatchesProviderOrigin(provider, credential, options?.baseUrl)) return null;
 		// Store-level hook (e.g. `RemoteAuthCredentialStore`) is authoritative
 		// when present: the broker already aggregates usage from a less-throttled
 		// IP, and falling back to the local per-credential fetch would defeat the
@@ -7231,7 +7265,9 @@ export class AuthStorage {
 						revision: entry.revision,
 					}));
 
-		const credentials = pool.filter(entry => credentialMatchesOrigin(entry.credential, options?.baseUrl));
+		const credentials = pool.filter(entry =>
+			this.credentialMatchesProviderOrigin(provider, entry.credential, options?.baseUrl),
+		);
 		if (credentials.length === 0) return undefined;
 
 		const providerKey = this.#getProviderTypeKey(provider, "oauth");
@@ -7297,7 +7333,8 @@ export class AuthStorage {
 		await Promise.all(
 			candidates.map(async candidate => {
 				if (!this.#reconcileOAuthCredentialSelection(provider, candidate.selection)) return;
-				if (!credentialMatchesOrigin(candidate.selection.credential, options?.baseUrl)) return;
+				if (!this.credentialMatchesProviderOrigin(provider, candidate.selection.credential, options?.baseUrl))
+					return;
 				if (Date.now() + OAUTH_REFRESH_SKEW_MS < candidate.selection.credential.expires) return;
 				const latestCredential = candidate.selection.credential;
 				if (latestCredential?.type === "oauth" && Date.now() + OAUTH_REFRESH_SKEW_MS < latestCredential.expires) {
@@ -7744,7 +7781,7 @@ export class AuthStorage {
 		options: AuthApiKeyOptions | undefined,
 	): Promise<boolean> {
 		if (!this.#reconcileOAuthCredentialSelection(provider, selection)) return false;
-		if (!credentialMatchesOrigin(selection.credential, options?.baseUrl)) return false;
+		if (!this.credentialMatchesProviderOrigin(provider, selection.credential, options?.baseUrl)) return false;
 		const prepare = this.#store.prepareForRequest?.bind(this.#store);
 		if (!prepare) return true;
 		const stored = this.#getStoredCredentials(provider);
@@ -7761,7 +7798,10 @@ export class AuthStorage {
 		const latestIndex = latestRows.findIndex(row => row.id === selection.id);
 		if (latestIndex === -1) return false;
 		const latest = latestRows[latestIndex];
-		if (latest?.credential.type !== "oauth" || !credentialMatchesOrigin(latest.credential, options?.baseUrl))
+		if (
+			latest?.credential.type !== "oauth" ||
+			!this.credentialMatchesProviderOrigin(provider, latest.credential, options?.baseUrl)
+		)
 			return false;
 		selection.index = latestIndex;
 		selection.credential = latest.credential;
@@ -7825,7 +7865,7 @@ export class AuthStorage {
 
 		try {
 			if (!this.#reconcileOAuthCredentialSelection(provider, selection)) return undefined;
-			if (!credentialMatchesOrigin(selection.credential, options?.baseUrl)) return undefined;
+			if (!this.credentialMatchesProviderOrigin(provider, selection.credential, options?.baseUrl)) return undefined;
 			const selectionCredentialId = selection.id;
 			let result: { newCredentials: OAuthCredentials; apiKey: string } | null;
 			// The refresh result carries the effective (possibly guard-adopted)
@@ -7924,7 +7964,7 @@ export class AuthStorage {
 			}
 			if (!this.#reconcileOAuthCredentialSelection(provider, selection)) return undefined;
 			if (
-				!credentialMatchesOrigin(updated, options?.baseUrl) ||
+				!this.credentialMatchesProviderOrigin(provider, updated, options?.baseUrl) ||
 				!authCredentialEquals(selection.credential, updated)
 			) {
 				return undefined;
@@ -8168,7 +8208,7 @@ export class AuthStorage {
 		credential: ApiKeyCredential,
 		baseUrl?: string,
 	): Promise<string | undefined> {
-		if (!credentialMatchesOrigin(credential, baseUrl)) return undefined;
+		if (!this.credentialMatchesProviderOrigin(provider, credential, baseUrl)) return undefined;
 		const { key } = credential;
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const configurationGeneration = this.#getSharedProviderConfigurationGeneration(storageProvider);
@@ -8279,7 +8319,8 @@ export class AuthStorage {
 
 		// Return current OAuth access token only if it is not already expired.
 		if (selectedCredential?.credential.type === "oauth") {
-			if (!credentialMatchesOrigin(selectedCredential.credential, options?.baseUrl)) return undefined;
+			if (!this.credentialMatchesProviderOrigin(provider, selectedCredential.credential, options?.baseUrl))
+				return undefined;
 			const expiresAt = selectedCredential.credential.expires;
 			if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
 				if (provider === "kiro") {
@@ -8313,7 +8354,7 @@ export class AuthStorage {
 		}
 
 		const oauthSelection = this.#selectCredentialByType(provider, "oauth", undefined, credential =>
-			credentialMatchesOrigin(credential, options?.baseUrl),
+			this.credentialMatchesProviderOrigin(provider, credential, options?.baseUrl),
 		);
 		if (oauthSelection) {
 			const expiresAt = oauthSelection.credential.expires;
@@ -8439,7 +8480,8 @@ export class AuthStorage {
 		this.#assertSessionCredentialAvailable(provider, sessionId, options);
 
 		if (selectedCredential?.credential.type === "api_key") {
-			if (!credentialMatchesOrigin(selectedCredential.credential, options?.baseUrl)) return undefined;
+			if (!this.credentialMatchesProviderOrigin(provider, selectedCredential.credential, options?.baseUrl))
+				return undefined;
 			this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
 			const apiKey = await this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
 			if (apiKey) onCredentialRowResolved?.(selectedCredential.id);

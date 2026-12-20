@@ -17,7 +17,6 @@ import {
 	codexContextOverrideKey,
 	createModelManager,
 	createTrustedStrippedModelClone,
-	credentialMatchesOrigin,
 	Effort,
 	enrichModelThinking,
 	getBundledModels,
@@ -5351,6 +5350,9 @@ export class ModelRegistry {
 		for (const provider of this.#pendingStoreCredentialDeclarationWarnings) {
 			if (!configuredProviders.has(provider)) this.#pendingStoreCredentialDeclarationWarnings.delete(provider);
 		}
+		// Fail closed for originless credentials paired with a configured endpoint at startup:
+		// a move interrupted in an older version left no provenance, so it must be explicitly rebound.
+		this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(configuredProviders);
 
 		return {
 			models: this.#parseModels(value),
@@ -6584,7 +6586,7 @@ export class ModelRegistry {
 				// Refresh if token is already expired or within AuthStorage's 60-second skew window.
 				if (
 					oauthCred?.type === "oauth" &&
-					credentialMatchesOrigin(oauthCred, baseUrl) &&
+					this.authStorage.credentialMatchesProviderOrigin(descriptor.providerId, oauthCred, baseUrl) &&
 					Date.now() + 60_000 >= oauthCred.expires
 				) {
 					refreshOAuth = true;

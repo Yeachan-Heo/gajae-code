@@ -39,6 +39,7 @@ import {
 	type AuthBrokerClient,
 	AuthBrokerCredentialMetadataUnsupportedError,
 	AuthBrokerError,
+	AuthBrokerOriginBindingUnsupportedError,
 	AuthBrokerStreamUnsupportedError,
 } from "./client";
 import {
@@ -1060,10 +1061,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			return bound;
 		} catch (error) {
 			if (error instanceof AuthBrokerError && error.status === 404) {
-				throw new AuthBrokerError(
-					"Upgrade the auth broker to support binding legacy credentials before an endpoint move.",
-					{ status: 404, cause: error },
-				);
+				throw new AuthBrokerOriginBindingUnsupportedError(undefined, { cause: error });
 			}
 			throw error;
 		}
@@ -1079,10 +1077,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			response = await this.#client.bindCredentialsToOriginHeld(provider, baseUrl);
 		} catch (error) {
 			if (error instanceof AuthBrokerError && error.status === 404) {
-				throw new AuthBrokerError(
-					"Upgrade the auth broker to support binding legacy credentials before an endpoint move.",
-					{ status: 404, cause: error },
-				);
+				throw new AuthBrokerOriginBindingUnsupportedError(undefined, { cause: error });
 			}
 			throw error;
 		}

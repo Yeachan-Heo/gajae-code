@@ -1,4 +1,5 @@
 import {
+	AuthBrokerOriginBindingUnsupportedError,
 	type CredentialOriginTransition,
 	credentialMatchesOrigin,
 	getBundledProviders,
@@ -441,6 +442,13 @@ export class ProviderSetupControls {
 		} catch (error) {
 			// Rebuild only our fixed-text errors; dependency text, paths and values never cross.
 			if (error instanceof ProviderSetupError) throw new ProviderSetupError(error.code, error.message);
+			// A pre-origin-binding broker has no bind-origin route: name the required upgrade without
+			// forwarding the broker's response text.
+			if (error instanceof AuthBrokerOriginBindingUnsupportedError)
+				throw new ProviderSetupError(
+					"unavailable",
+					"The credential broker must be upgraded before this provider's address can be changed. Upgrade and restart the auth broker, then try again.",
+				);
 			// A write the retirement signal stopped (at the lock or before the rename) is not a setup failure.
 			if (!this.#current())
 				throw new ProviderSetupError("resource_gone", "Provider setup is no longer active for this session.");
@@ -514,8 +522,9 @@ export class ProviderSetupControls {
 	/**
 	 * The one rebind rule for preset.add, custom.add and endpoint.set: whether saving `baseUrl` would
 	 * send a credential to another origin. The previous origin is the configured URL, else the
-	 * registry's endpoint, else the endpoint default; when none is known nothing was bound to a host,
-	 * so a first endpoint is not a move. What counts as a credential:
+	 * registry's endpoint, else the endpoint default; when none is known and no credential exists
+	 * nothing was bound to a host, so a first endpoint is not a move. When a credential exists but
+	 * the previous endpoint cannot be resolved, fail closed. What counts as a credential:
 	 * - a runtime key override (it outranks even a pasted key);
 	 * - any enabled stored row, usable or not (a pasted key replaces the rows only after the models.yml
 	 *   commit); on a broker any origin change, since another client's write is not ordered with this one;
@@ -533,19 +542,29 @@ export class ProviderSetupControls {
 
 	#movesCredential(
 		provider: string,
-		configuredBaseUrl: string | undefined,
+		previousEndpointUrl: string | undefined,
 		baseUrl: string,
 		savedSends: boolean,
 		pastedKey: boolean,
+		hasPreviousConfig: boolean,
 	): boolean {
-		const previous = endpointOrigin(this.#previousEndpointUrl(provider, configuredBaseUrl));
-		if (previous === undefined || previous === endpointOrigin(baseUrl)) return false;
+		const previous = endpointOrigin(previousEndpointUrl);
+		if (previous !== undefined && previous === endpointOrigin(baseUrl)) return false;
 		const auth = this.#session.modelRegistry.authStorage;
-		if (auth.hasRuntimeApiKey(provider) || this.#hasCredentialRow(provider) || this.#brokerStore()) return true;
-		// The provider's env key is what the new entry resolves until a pasted key is stored (after the
-		// commit; for good, if the process stops in between), so it counts either way.
-		if (getEnvApiKey(resolveOAuthStorageProvider(provider))?.trim()) return true;
-		return !pastedKey && (savedSends || this.#ambientKey(provider));
+		const carriesCredential =
+			auth.hasRuntimeApiKey(provider) ||
+			this.#hasCredentialRow(provider) ||
+			this.#brokerStore() ||
+			// The provider's env key is what the new entry resolves until a pasted key is stored (after the
+			// commit; for good, if the process stops in between), so it counts either way.
+			Boolean(getEnvApiKey(resolveOAuthStorageProvider(provider))?.trim()) ||
+			(!pastedKey && (savedSends || this.#ambientKey(provider)));
+		if (!carriesCredential) return false;
+		if (previous === undefined) {
+			if (hasPreviousConfig) throw this.#moveRefusal();
+			return false;
+		}
+		return true;
 	}
 
 	/** Confirming a move does not change a stored key's origin binding. */
@@ -821,6 +840,7 @@ export class ProviderSetupControls {
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
 		let originPin: { provider: string; baseUrl: string } | undefined;
+		let replacementOriginBaseUrl: string | undefined;
 		const commit = this.#reloadAtCommit();
 		const result = await addApiCompatibleProvider({
 			...setup,
@@ -829,6 +849,7 @@ export class ProviderSetupControls {
 			authStorage: this.#session.modelRegistry.authStorage,
 			discoverySignal: this.#abort.signal,
 			probeDiscovery: probeModels,
+			resolveReplacementOriginBaseUrl: () => replacementOriginBaseUrl,
 			// The pasted key is refused, atomically at the credential store, if a sign-in appeared meanwhile.
 			refuseOverSignIn: true,
 			// An add at another origin than the provider's current one could send its credentials to the new
@@ -845,20 +866,23 @@ export class ProviderSetupControls {
 				const carriedEnv =
 					setup.apiKey === undefined && setup.preset ? findProviderPreset(setup.preset)?.apiKeyEnv : undefined;
 				const savedSends = carriedEnv !== undefined && envKeyResolves(carriedEnv);
+				const priorEndpoint = this.#previousEndpointUrl(provider, replaced?.baseUrl);
+				replacementOriginBaseUrl = priorEndpoint;
 				refuseMove = () => {
-					if (
-						!moveConfirmed &&
-						this.#movesCredential(provider, replaced?.baseUrl, baseUrl, savedSends, setup.apiKey !== undefined)
-					)
-						throw this.#moveRefusal();
+					const moves = this.#movesCredential(
+						provider,
+						priorEndpoint,
+						baseUrl,
+						savedSends,
+						setup.apiKey !== undefined,
+						replaced !== undefined,
+					);
+					if (!moveConfirmed && moves) throw this.#moveRefusal();
 				};
 				refuseMove();
-				if (
-					replaced &&
-					endpointOrigin(replaced.baseUrl) !== undefined &&
-					endpointOrigin(replaced.baseUrl) !== endpointOrigin(baseUrl)
-				)
-					originPin = { provider, baseUrl: replaced.baseUrl! };
+				const priorOrigin = endpointOrigin(priorEndpoint);
+				if (priorOrigin !== undefined && priorOrigin !== endpointOrigin(baseUrl))
+					originPin = { provider, baseUrl: priorEndpoint! };
 			},
 			// Again at the rename, under the credential store's write lock (its rows are read directly), so
 			// no key stored after the decision above can move with the provider.
@@ -1016,18 +1040,26 @@ export class ProviderSetupControls {
 					// Credentials follow the provider: moving them to another origin is the caller's explicit choice.
 					// The prior origin is the endpoint in effect, with the runtime's precedence (Azure: env first).
 					const prior = spec.envFirst ? (spec.env() ?? current?.baseUrl) : (current?.baseUrl ?? spec.env());
+					// Resolve the effective prior endpoint once: the move guard, credential pin and
+					// transition must agree on it, including the registry and provider default endpoints.
+					const priorEndpoint = this.#previousEndpointUrl(provider, prior);
 					// The entry is kept across the change, with whatever key and headers it sends.
 					const savedSends = entrySendsCredential(current);
 					refuseMove = () => {
-						if (!keepStoredKey && this.#movesCredential(provider, prior, baseUrl, savedSends, false))
-							throw this.#moveRefusal();
+						const moves = this.#movesCredential(
+							provider,
+							priorEndpoint,
+							baseUrl,
+							savedSends,
+							false,
+							current !== undefined,
+						);
+						if (!keepStoredKey && moves) throw this.#moveRefusal();
 					};
 					refuseMove();
 					// Pin legacy unbound rows to the address they were already sent to before the move,
 					// so neither a kept key nor a crash after the rename can pair them with the new
-					// origin (#8202). Use the same prior origin as the move guard, including the
-					// registry and provider default endpoints. Existing bindings are left untouched.
-					const priorEndpoint = this.#previousEndpointUrl(provider, prior);
+					// origin (#8202). Existing bindings are left untouched.
 					if (
 						priorEndpoint &&
 						endpointOrigin(priorEndpoint) &&

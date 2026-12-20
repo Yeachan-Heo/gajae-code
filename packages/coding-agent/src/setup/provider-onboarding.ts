@@ -163,6 +163,12 @@ export interface ProviderSetupInput {
 	beforeCommit?: (current: ModelsConfig) => void | Promise<void>;
 	/** Performs the models.yml rename inside the caller's fence; see {@link ModelsConfigCommit}. */
 	commit?: ModelsConfigCommit;
+	/**
+	 * SDK setup resolves the effective prior endpoint from the locked models config (including a
+	 * registry or provider default when the replaced entry has no explicit baseUrl); the origin
+	 * transition uses that same value instead of only the replaced entry's field.
+	 */
+	resolveReplacementOriginBaseUrl?: () => string | undefined;
 }
 
 /**
@@ -1168,13 +1174,12 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			// pair them with the new origin (#8202). CLI/wizard moves with credentials are refused
 			// by the fence below instead. A broker-backed store also holds its provider write
 			// guard across binding and the models.yml rename.
-			if (
-				sdkFenced &&
-				replacedEntry &&
-				endpointOrigin(replacedEntry.baseUrl) !== endpointOrigin(validated.baseUrl)
-			) {
-				const replacedBaseUrl = replacedEntry.baseUrl;
-				if (endpointOrigin(replacedBaseUrl) !== undefined) {
+			if (sdkFenced) {
+				const replacedBaseUrl = input.resolveReplacementOriginBaseUrl
+					? input.resolveReplacementOriginBaseUrl()
+					: replacedEntry?.baseUrl;
+				const replacedOrigin = endpointOrigin(replacedBaseUrl);
+				if (replacedOrigin !== undefined && replacedOrigin !== endpointOrigin(validated.baseUrl)) {
 					await withCredentialStore(async store => {
 						originTransition = await beginCredentialOriginTransition(
 							store,
