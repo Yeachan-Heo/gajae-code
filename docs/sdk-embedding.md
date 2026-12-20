@@ -392,9 +392,13 @@ roles; if profile default candidates cannot resolve, the configured profile
 chain is retained for later managed fallback while the Settings default model
 executes the first and subsequent requests. The runtime fallback places the
 Settings default after those candidates, does not persist it into the profile
-chain, and reconsiders recovered candidates on later turns; a profile
-validation failure such as an unavailable required proxy does not fall back to
-the profile's raw selectors. If a concurrent global profile change occurs
+chain, and reconsiders candidates skipped as unavailable on later turns; a
+profile validation failure such as an unavailable required proxy does not fall
+back to the profile's raw selectors. Candidates that failed an actual request
+remain governed by the managed fallback policy and are not retried by this
+reconsideration, so `retry.fallbackRevertPolicy: "never"` keeps the fallback
+model sticky; a resolution switch event is emitted only when the active model
+actually changes. If a concurrent global profile change occurs
 while that restore is in progress, ownership is verified before and after role
 preparation and again before the default model and chain are published. Roles
 restored by an in-flight restore are temporarily visible in shared `Settings`
@@ -405,7 +409,13 @@ override paths still owned by its own revision, preserving a sibling's
 same-valued or newer write, and releases the stale session-local profile cache
 without clearing shared overrides. If that global profile has not yet been
 activated in the process, the new-session boundary activates its runtime role
-bindings before restoring the default.
+bindings before restoring the default. If profile ownership keeps changing
+through the bounded restore retries, `newSession()` rejects after adopting the
+successor identity; the successor does not record the predecessor's concrete
+model, keeps its pending restore state, and rejects requests with a busy error
+until a later `newSession()` call succeeds after ownership stabilizes. That
+retry restores the configured global default profile, chain, and
+`model_change`.
 `preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
 the existing behavior where a concrete session selection supersedes and
 materializes a durable profile.

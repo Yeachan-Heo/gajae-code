@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type StreamFn } from "@gajae-code/agent-core";
-import { bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
+import { type AssistantMessage, bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { YAML } from "bun";
 import * as atomicYamlPatch from "../src/config/atomic-yaml-patch";
@@ -25,7 +25,7 @@ import {
 	SdkPreferenceError,
 } from "../src/sdk/preference-controls";
 import { createAgentSession } from "../src/sdk/session";
-import { AgentSession } from "../src/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -186,6 +186,35 @@ function successfulStream(model: Model): AssistantMessageEventStream {
 		};
 		stream.push({ type: "start", partial: message });
 		stream.push({ type: "done", reason: "stop", message });
+	});
+	return stream;
+}
+
+function failingStream(model: Model): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "upstream server failure",
+			errorStatus: 500,
+			transportFailure: { kind: "transport", status: 500 },
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "error", reason: "error", error: message });
 	});
 	return stream;
 }
@@ -1797,10 +1826,30 @@ describe("SDK preference controls", () => {
 			return "fixture-key";
 		});
 		try {
+			const previousSessionId = session.sessionId;
+			expect(session.model).toBe(second);
 			await expect(session.newSession()).rejects.toThrow("ownership changed repeatedly");
 			expect(mutations).toBe(4);
+			const failedSessionId = session.sessionId;
+			expect(failedSessionId).not.toBe(previousSessionId);
+			expect(session.model).toBe(second);
 			expect(session.sessionManager.getBranch().some(entry => entry.type === "model_change")).toBe(false);
 			expect(session.getActiveModelProfile()).toBeUndefined();
+			await expect(session.prompt("blocked until restored")).rejects.toMatchObject({ code: "busy" });
+			await expect(session.newSession()).resolves.toBe(true);
+			expect(session.sessionId).not.toBe(failedSessionId);
+			expect(session.model).toBe(first);
+			expect(session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
+			expect(session.getConfiguredModelChainState("default")).toMatchObject({
+				origin: "profile-activation",
+				identity: firstDefaultProfile.name,
+			});
+			expect(
+				session.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "model_change")
+					.at(-1),
+			).toMatchObject({ type: "model_change", model: "fixture/first" });
 		} finally {
 			siblingControls.dispose();
 			await sibling.dispose();
@@ -1972,6 +2021,77 @@ describe("SDK preference controls", () => {
 		await f.session.waitForIdle();
 		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
 		expect(f.session.model).toBe(first);
+	});
+
+	it("honors sticky fallback and avoids duplicate resolution switches for preserved profile candidates", async () => {
+		const requests: Model[] = [];
+		const f = await fixture(true, true, model => {
+			requests.push(model);
+			return model.id === "first" ? failingStream(model) : successfulStream(model);
+		});
+		const third: Model = { ...first, id: "nested/third", name: "Third" };
+		const chainProfile: ModelProfileDefinition = {
+			name: "fixture/single-chain-profile",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: ["fixture/first"], executor: "fixture/first:low" },
+		};
+		installProfiles(f, chainProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		await f.controls.selectProfile({ name: chainProfile.name, scope: "global" });
+		f.settings.setGlobalModelRole("default", "fixture/nested/third");
+		f.settings.set("fallback.maxAttempts", 1);
+		f.settings.set("fallback.circuitCooldownMs", 0);
+		f.settings.set("retry.baseDelayMs", 1);
+		await f.settings.flush();
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/third",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([third]);
+		const switches: Array<Extract<AgentSessionEvent, { type: "model_fallback_switched" }>> = [];
+		f.session.subscribe(event => {
+			if (event.type === "model_fallback_switched") switches.push(event);
+		});
+		await f.session.newSession();
+		expect(f.session.model).toBe(third);
+		expect(f.session.getDefaultFallbackRuntimeState().chain.entries).toEqual([
+			"fixture/first",
+			"fixture/nested/third",
+		]);
+		switches.length = 0;
+		await f.session.prompt("unavailable one");
+		await f.session.waitForIdle();
+		await f.session.prompt("unavailable two");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual([
+			"fixture/nested/third",
+			"fixture/nested/third",
+		]);
+		expect(switches).toEqual([]);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		requests.length = 0;
+		await f.session.prompt("profile candidate fails");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual([
+			"fixture/first",
+			"fixture/nested/third",
+		]);
+		expect(f.session.model).toBe(third);
+		expect(switches).toEqual([expect.objectContaining({ from: "fixture/first", to: "fixture/nested/third" })]);
+		f.settings.set("retry.fallbackRevertPolicy", "never");
+		const switchCount = switches.length;
+		requests.length = 0;
+		await f.session.prompt("sticky settings fallback");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
+		expect(switches).toHaveLength(switchCount);
+		expect(f.session.model).toBe(third);
 	});
 
 	it("does not resolve raw profile providers after required proxy validation fails during restore", async () => {

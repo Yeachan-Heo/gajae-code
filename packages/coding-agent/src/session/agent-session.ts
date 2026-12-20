@@ -3711,6 +3711,8 @@ export class AgentSession {
 	#unavailableModelProfile: string | undefined;
 	/** Session-only model pick kept the shared global profile and roles intact. */
 	#sessionLocalModelSelection = false;
+	/** A new-session model restore did not finish; keep the successor blocked until it does. */
+	#pendingSessionModelRestore = false;
 	#sessionAgentModelSelections: Record<string, string> = {};
 	#sessionAgentModelSelectionOwner:
 		| {
@@ -4859,6 +4861,8 @@ export class AgentSession {
 	#retryPromise: Promise<void> | undefined = undefined;
 	#retryResolve: (() => void) | undefined = undefined;
 	#defaultFallbackController: FallbackChainController | undefined;
+	/** Selectors that failed an actual managed request on a controller's current sticky selection. */
+	#preservedProfileRequestFailedSelectors = new WeakMap<FallbackChainController, Set<string>>();
 	#activeProfileConfiguredDefaultChain: readonly string[] | undefined;
 	#startupRecoveryBindingsRequired = false;
 	#fallbackTransitionGeneration = 0;
@@ -5656,6 +5660,19 @@ export class AgentSession {
 		});
 	}
 
+	#sessionModelRestorePendingError(): AgentBusyError {
+		return Object.assign(
+			new AgentBusyError(
+				"Session model restore is incomplete; start a new session after profile ownership stabilizes.",
+			),
+			{ code: "busy" },
+		);
+	}
+
+	#assertSessionModelRestoreReady(): void {
+		if (this.#pendingSessionModelRestore) throw this.#sessionModelRestorePendingError();
+	}
+
 	/**
 	 * Refuse a new turn before any effect once this session's transcript is known to
 	 * refuse writes. The manager has latched a persistence failure that its next append
@@ -5696,7 +5713,8 @@ export class AgentSession {
 		if (appendRejection && appendRejection !== latchedAtEntry) throw appendRejection;
 	}
 
-	#assertSessionAdmissionOpen(): void {
+	#assertSessionAdmissionOpen(options?: { allowPendingModelRestore?: boolean }): void {
+		if (options?.allowPendingModelRestore !== true) this.#assertSessionModelRestoreReady();
 		if (
 			this.#sessionAdmissionClosing ||
 			this.#sessionAdmissionClosed ||
@@ -5710,13 +5728,13 @@ export class AgentSession {
 
 	/** Atomically refuse busy retirement or fence every prompt admission until disposal. */
 	prepareCloseIfIdle(): void {
-		this.#assertSessionAdmissionOpen();
+		this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 		this.#assertIdleForRetirement();
 		this.#sessionAdmissionClosing = true;
 	}
 
 	async [prepareIdleRelease](sessionId: string): Promise<{ released: true }> {
-		this.#assertSessionAdmissionOpen();
+		this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 		const transcript = this.sessionManager;
 		const file = transcript.getSessionFile();
 		if (!file || !transcript.isPersisted() || transcript.getSessionId() !== sessionId)
@@ -6484,6 +6502,7 @@ export class AgentSession {
 			this.#sessionAdmissionClosed === "dispose" &&
 			options?.closedSelectionTransaction !== undefined &&
 			options.closedSelectionTransaction === this.#authorizedClosedSelectionTransaction;
+		this.#assertSessionModelRestoreReady();
 		if (
 			this.#uninitializedAuditRuntime() ||
 			(this.#sessionAdmissionClosed && !closedSelectionAuthorized()) ||
@@ -6525,6 +6544,7 @@ export class AgentSession {
 		}
 		try {
 			await options?.onAfterReadyForTests?.();
+			this.#assertSessionModelRestoreReady();
 			if (
 				entry.released ||
 				this.#uninitializedAuditRuntime() ||
@@ -6541,6 +6561,7 @@ export class AgentSession {
 			};
 			const admittedBody = () =>
 				this.#sessionAdmissionContext.run(entry, async () => {
+					this.#assertSessionModelRestoreReady();
 					if (kind === "prompt") {
 						await this.#recoverEagerDelegation();
 						if (
@@ -25116,7 +25137,10 @@ export class AgentSession {
 			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
 		// Capture before the successor manager replaces the predecessor transcript.
-		const restoreSessionLocalModel = this.#sessionLocalModelSelection || this.#hasPreservedSessionLocalDefaultChain();
+		const restoreSessionLocalModel =
+			this.#sessionLocalModelSelection ||
+			this.#pendingSessionModelRestore ||
+			this.#hasPreservedSessionLocalDefaultChain();
 		const adoptSuccessor = (
 			transcript: SessionManager,
 			prepared: PreparedNewSession,
@@ -25631,7 +25655,8 @@ export class AgentSession {
 		// or its runtime role overrides; a durable `modelProfile.default` is
 		// reapplied by the startup policy on a fresh launch instead.
 		const activeProfile = this.getActiveModelProfile();
-		const restoreSessionLocalModel = restoreSessionLocalModelFlag || this.#sessionLocalModelSelection;
+		const restoreSessionLocalModel =
+			restoreSessionLocalModelFlag || this.#sessionLocalModelSelection || this.#pendingSessionModelRestore;
 		const droppingSessionOnlyProfile =
 			activeProfile !== undefined &&
 			!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile);
@@ -25645,6 +25670,7 @@ export class AgentSession {
 		let restoreOwnershipChanged = false;
 		if (restoreSessionLocalModel) {
 			const restoreSessionId = this.sessionId;
+			this.#pendingSessionModelRestore = true;
 			const maxRestoreAttempts = 4;
 			let restoreResolved = false;
 			for (let attempt = 0; attempt < maxRestoreAttempts; attempt++) {
@@ -25744,6 +25770,7 @@ export class AgentSession {
 					"Model profile ownership changed repeatedly while restoring the preserved global default.",
 				);
 			}
+			if (restoreResolved || this.sessionId !== restoreSessionId) this.#pendingSessionModelRestore = false;
 		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
@@ -34113,6 +34140,7 @@ export class AgentSession {
 		if (this.#defaultFallbackExhaustedLastTurn) {
 			this.#defaultFallbackExhaustedLastTurn = false;
 			controller.resetForNewTurn();
+			this.#clearPreservedProfileRequestFailures(controller);
 			if (controller.chain.entries.length > 1) await this.#advanceDefaultFallback(controller, "new_turn", 0);
 			return;
 		}
@@ -34124,6 +34152,7 @@ export class AgentSession {
 				this.#modelRegistry.isSelectorCircuitHalfOpen(head))
 		) {
 			controller.resetForNewTurn();
+			this.#clearPreservedProfileRequestFailures(controller);
 		}
 	}
 
@@ -34140,6 +34169,19 @@ export class AgentSession {
 		return explicitThinkingLevel ? resolvedThinkingLevel : this.thinkingLevel;
 	}
 
+	#recordPreservedProfileRequestFailure(controller: FallbackChainController, selector: string): void {
+		let failed = this.#preservedProfileRequestFailedSelectors.get(controller);
+		if (!failed) {
+			failed = new Set<string>();
+			this.#preservedProfileRequestFailedSelectors.set(controller, failed);
+		}
+		failed.add(selector);
+	}
+
+	#clearPreservedProfileRequestFailures(controller: FallbackChainController): void {
+		this.#preservedProfileRequestFailedSelectors.delete(controller);
+	}
+
 	/**
 	 * Number of preserved profile candidates ahead of appended Settings default
 	 * entries in a restored runtime fallback chain, or zero for any other chain.
@@ -34153,15 +34195,24 @@ export class AgentSession {
 		for (let index = 0; index < configured.entries.length; index += 1) {
 			if (controller.chain.entries[index] !== configured.entries[index]) return 0;
 		}
-		// Once a preserved candidate fails at runtime, managed fallback policy owns
-		// its suppression and cooldown; only reconsider candidates that were never tried.
-		if (controller.tried.some(failure => configured.entries.includes(failure.selector))) return 0;
+		// Once a preserved candidate fails an actual request, managed fallback policy
+		// owns its suppression and cooldown; only reconsider candidates that were
+		// skipped as unavailable during resolution.
+		const failed = this.#preservedProfileRequestFailedSelectors.get(controller);
+		if (failed && configured.entries.some(selector => failed.has(selector))) return 0;
 		return configured.entries.length;
 	}
 
 	async #ensureDefaultFallbackResolution(): Promise<void> {
 		const controller = this.#defaultFallbackChain();
 		if (controller.chain.entries.length < 2) return;
+		const currentModelSelector = this.model ? formatModelString(this.model) : undefined;
+		const previousSelector =
+			(currentModelSelector
+				? controller.chain.entries.find(
+						entry => entry === currentModelSelector || entry.startsWith(`${currentModelSelector}:`),
+					)
+				: undefined) ?? controller.currentSelector();
 		const preservedCandidateCount = this.#preservedProfileFallbackCandidateCount(controller);
 		// Reconsider preserved profile candidates on each new turn while the
 		// runtime chain is positioned on the appended Settings default.
@@ -34189,13 +34240,15 @@ export class AgentSession {
 			preservedCandidateCount > 0 && resolutionStart === 0
 				? resolution.skips
 				: [...controller.skips, ...resolution.skips];
-		if (activeIndex > resolutionStart) {
-			this.seedDefaultFallbackResolution(activeIndex, skips);
-		} else {
-			controller.seedResolution(activeIndex, skips);
-		}
+		controller.seedResolution(activeIndex, skips);
 		if (!resolution.model) throw new Error(this.#fallbackExhaustionError(controller));
 		const model = resolution.model;
+		if (
+			(!this.model || !modelsAreEqual(this.model, model)) &&
+			controller.currentSelector() !== previousSelector
+		) {
+			this.#emitResolutionFallbackSwitch(controller, previousSelector);
+		}
 		const previousEditMode = this.#resolveActiveEditMode();
 		this.#setModelAuthoritatively(model, "restore");
 		this.setThinkingLevel(thinkingLevel);
@@ -34402,6 +34455,7 @@ export class AgentSession {
 								await restoreOwnedTransition();
 								return;
 							}
+							if (fallbackFrom) this.#recordPreservedProfileRequestFailure(controller, fallbackFrom);
 							this.#emitFallbackSwitchEvent(
 								controller,
 								fallbackFrom,
@@ -35002,10 +35056,10 @@ export class AgentSession {
 		}
 	}
 
-	#emitResolutionFallbackSwitch(controller: FallbackChainController): void {
+	#emitResolutionFallbackSwitch(controller: FallbackChainController, previousSelector?: string): void {
 		if (controller.activeIndex <= 0) return;
 		const to = controller.currentSelector();
-		const from = controller.chain.entries[controller.activeIndex - 1];
+		const from = previousSelector ?? controller.chain.entries[controller.activeIndex - 1];
 		if (!from || !to || from === to) return;
 		const event: Extract<AgentSessionEvent, { type: "model_fallback_switched" }> = {
 			type: "model_fallback_switched",
@@ -35708,6 +35762,7 @@ export class AgentSession {
 				this.emitNotice("error", errorMessage, "fallback");
 				this.#defaultFallbackExhaustedLastTurn = true;
 				controller.resetSticky();
+				this.#clearPreservedProfileRequestFailures(controller);
 				return managedOutcome ? this.#managedFallbackExhaustionDecision(message, errorMessage) : false;
 			}
 			if (classification === "first_event_timeout" || providerRetryMaxAttempts !== undefined) {
@@ -35810,6 +35865,7 @@ export class AgentSession {
 			}
 			if (retryCancelled()) {
 				controller.resetForNewTurn();
+				this.#clearPreservedProfileRequestFailures(controller);
 				return;
 			}
 			if (!advanced) {
@@ -35829,6 +35885,7 @@ export class AgentSession {
 				}
 				this.#defaultFallbackExhaustedLastTurn = true;
 				controller.resetSticky();
+				this.#clearPreservedProfileRequestFailures(controller);
 				this.#retryAttempt = 0;
 				this.#resolveRetry();
 				// The chain ran out without a retry: this turn is over, and a same-generation queued follow-up
@@ -35837,6 +35894,9 @@ export class AgentSession {
 				return;
 			}
 
+			if (managedFallback && failedSelector) {
+				this.#recordPreservedProfileRequestFailure(controller, failedSelector);
+			}
 			this.#retryAttempt = attemptsUsed;
 			if (!this.#retryPromise) {
 				const { promise, resolve } = Promise.withResolvers<void>();
