@@ -2134,8 +2134,6 @@ export type WritableOpenOutcome =
 export interface CommittedTranscriptSnapshot {
 	readonly sessionFile: string;
 	readonly sessionId: string;
-	/** Persisted header version; undefined for unversioned (v1) transcripts with no stable entry ids. */
-	readonly headerVersion?: number;
 	readonly entryIds: readonly string[];
 	readonly leafId: string | null;
 	readonly digest: string;
@@ -22042,7 +22040,6 @@ export class SessionManager {
 			snapshot: {
 				sessionFile,
 				sessionId: header.id,
-				headerVersion: header.version,
 				entryIds,
 				leafId: entryIds.at(-1) ?? null,
 				digest: crypto.createHash("sha256").update(snapshot.bytes).digest("hex"),

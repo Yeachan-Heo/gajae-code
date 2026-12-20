@@ -78,6 +78,13 @@ test("has nothing to show for a transcript beyond the eager-read cap", async () 
 	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
 });
 
+test.skipIf(process.platform === "win32")("has nothing to show for a FIFO without blocking", async () => {
+	const { directory } = await transcript();
+	const fifo = path.join(directory, "pipe.jsonl");
+	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+	expect(await readEmbeddedTranscriptHistory(fifo)).toBeUndefined();
+});
+
 test("has nothing to show for a v1 transcript whose entry ids are not stable", async () => {
 	const { directory } = await transcript();
 	const legacy = path.join(directory, "legacy-v1.jsonl");

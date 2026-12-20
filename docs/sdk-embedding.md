@@ -301,9 +301,9 @@ console.log(session.sessionFile); // absolute .jsonl path
 
 For a read-only preview, `readEmbeddedTranscriptHistory(file, { entryId, whenTail })` returns the messages, displayed leaf, transcript ID and newest entry without opening a writer or updating the file. Save `whenTail` alongside the selection: if another surface appends, the preview follows the new tail. An unknown selection also falls back to the tail. Without `whenTail`, a strict ancestor of the tail follows newer entries; `isEmbeddedAncestor` exposes this check.
 
-Both previews require stable entry IDs: legacy version 1 and unversioned transcripts return `undefined`. Stored image references are not expanded into image bytes. History previews read one opened descriptor and enforce the eager-read size cap on the bytes read.
+Both previews require stable entry IDs: legacy version 1 and unversioned transcripts return `undefined`. Stored image references are not expanded into image bytes. Both read one nonblocking descriptor, reject non-regular or oversized files before reading, and enforce the eager-read size cap on the bytes read.
 
-`readEmbeddedTranscriptTail(session)` checks the committed tail without moving the open session's cursor. It returns `undefined` when the transcript exceeds the eager-read size cap instead of materializing a large transcript, or when its persisted entry IDs are unavailable. This is a display hint, not authorization to write: a filesystem that cannot distinguish same-size rewrites by its timestamps can serve a stale result. An unavailable transcript or mismatched session identity yields `undefined`, not an empty conversation.
+`readEmbeddedTranscriptTail(session)` checks the committed tail without moving the open session's cursor. It reads one nonblocking descriptor under the eager-read size cap and returns `undefined` for an oversized, changing, or non-regular transcript, or when its persisted entry IDs are unavailable. This is a display hint, not authorization to write: a filesystem that cannot distinguish same-size rewrites by its timestamps can serve a stale result. An unavailable transcript or mismatched session identity yields `undefined`, not an empty conversation.
 
 ### In-memory
 

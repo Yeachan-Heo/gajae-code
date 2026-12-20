@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import {
@@ -71,6 +72,51 @@ function readAfterSettled(stamp: TranscriptStamp, readStartedNs: bigint): boolea
 	return readStartedNs - changed > (fine ? 10_000_000n : 2_000_000_000n);
 }
 
+interface BoundedTranscriptRead {
+	bytes: Uint8Array;
+	dev: bigint;
+	ino: bigint;
+	size: number;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}
+
+/**
+ * Read a transcript from one nonblocking descriptor, bounded before allocation and during reads.
+ * A FIFO, device, oversized file, or file that changes while it is read yields undefined.
+ */
+async function readBoundedTranscript(file: string): Promise<BoundedTranscriptRead | undefined> {
+	let handle: fs.FileHandle | undefined;
+	try {
+		const flags = fsConstants.O_RDONLY | (process.platform === "win32" ? 0 : (fsConstants.O_NONBLOCK ?? 0));
+		handle = await fs.open(file, flags);
+		const before = await handle.stat({ bigint: true });
+		if (!before.isFile() || before.size > BigInt(RESUME_TRANSCRIPT_MAX_BYTES)) return undefined;
+		const size = Number(before.size);
+		const bytes = Buffer.allocUnsafe(size);
+		let offset = 0;
+		while (offset < size) {
+			const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+			if (bytesRead === 0) return undefined;
+			offset += bytesRead;
+		}
+		const after = await handle.stat({ bigint: true });
+		if (
+			after.dev !== before.dev ||
+			after.ino !== before.ino ||
+			after.size !== before.size ||
+			after.mtimeNs !== before.mtimeNs ||
+			after.ctimeNs !== before.ctimeNs
+		)
+			return undefined;
+		return { bytes, dev: before.dev, ino: before.ino, size, mtimeNs: before.mtimeNs, ctimeNs: before.ctimeNs };
+	} catch {
+		return undefined;
+	} finally {
+		if (handle) await handle.close().catch(() => {});
+	}
+}
+
 /**
  * Read the committed transcript without touching the session's cursor, entries or writer state.
  * Undefined when nothing readable is published for this session: absent, unsupported, larger
@@ -90,7 +136,8 @@ export async function readEmbeddedTranscriptTail(
 ): Promise<EmbeddedTranscriptTail | undefined> {
 	const manager = session.sessionManager;
 	const file = manager.getSessionFile();
-	const before = file ? await stampTranscript(file, manager.getSessionId()) : undefined;
+	const sessionId = manager.getSessionId();
+	const before = file ? await stampTranscript(file, sessionId) : undefined;
 	if (before && before.size > BigInt(RESUME_TRANSCRIPT_MAX_BYTES)) {
 		transcriptTails.delete(manager);
 		return undefined;
@@ -105,27 +152,34 @@ export async function readEmbeddedTranscriptTail(
 	)
 		return { ...cached.tail };
 	transcriptTails.delete(manager);
+	if (!file) return undefined;
 	const readStartedNs = BigInt(Date.now()) * 1_000_000n;
-	const read = await manager.captureCommittedSnapshot();
-	if (read.kind !== "snapshot" || read.snapshot.sessionId !== manager.getSessionId()) return undefined;
-	if (read.snapshot.size > RESUME_TRANSCRIPT_MAX_BYTES) return undefined;
-	if (read.snapshot.headerVersion === undefined || read.snapshot.headerVersion < 2) return undefined;
-	const { entryIds } = read.snapshot;
+	const read = await readBoundedTranscript(file);
+	if (!read) return undefined;
+	let entries: FileEntry[];
+	try {
+		entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes));
+	} catch {
+		return undefined;
+	}
+	const header = entries[0];
+	if (header?.type !== "session" || header.id !== sessionId) return undefined;
+	if (header.version === undefined || header.version < 2) return undefined;
+	const entryIds = entries
+		.slice(1)
+		.flatMap(entry => ("id" in entry && typeof entry.id === "string" ? [entry.id] : []));
 	const held = manager.lastHeldEntryId(entryIds);
 	const tail: EmbeddedTranscriptTail = { committed: entryIds.at(-1) ?? null, held };
-	// Remember the read only when nothing changed the file while it ran.
-	const after =
-		before && read.snapshot.sessionFile === before.file
-			? await stampTranscript(before.file, before.sessionId)
-			: undefined;
-	if (
-		before &&
-		after &&
-		sameStamp(before, after) &&
-		after.size === BigInt(read.snapshot.size) &&
-		readAfterSettled(after, readStartedNs)
-	)
-		transcriptTails.set(manager, { stamp: after, tail: { ...tail } });
+	const after: TranscriptStamp = {
+		file,
+		sessionId,
+		dev: read.dev,
+		ino: read.ino,
+		size: BigInt(read.size),
+		mtimeNs: read.mtimeNs,
+		ctimeNs: read.ctimeNs,
+	};
+	if (readAfterSettled(after, readStartedNs)) transcriptTails.set(manager, { stamp: after, tail: { ...tail } });
 	return tail;
 }
 
@@ -158,35 +212,12 @@ export async function readEmbeddedTranscriptHistory(
 	leaf?: { entryId: string | null; whenTail?: string | null },
 ): Promise<EmbeddedTranscriptHistory | undefined> {
 	try {
-		const bytes = await readTranscriptBytes(file);
-		if (!bytes) return undefined;
-		const entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+		const read = await readBoundedTranscript(file);
+		if (!read) return undefined;
+		const entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes));
 		return projectHistory(entries, leaf);
 	} catch {
 		return undefined;
-	}
-}
-
-async function readTranscriptBytes(file: string): Promise<Uint8Array | undefined> {
-	let handle: fs.FileHandle | undefined;
-	try {
-		handle = await fs.open(file, "r");
-		const before = await handle.stat();
-		if (!before.isFile() || before.size > RESUME_TRANSCRIPT_MAX_BYTES) return undefined;
-		const bytes = Buffer.allocUnsafe(before.size);
-		let offset = 0;
-		while (offset < bytes.length) {
-			const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-			if (bytesRead === 0) return undefined;
-			offset += bytesRead;
-		}
-		const after = await handle.stat();
-		if (after.size !== before.size) return undefined;
-		return bytes;
-	} catch {
-		return undefined;
-	} finally {
-		if (handle) await handle.close().catch(() => {});
 	}
 }
 

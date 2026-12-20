@@ -145,10 +145,103 @@ test("has no tail to report for a transcript beyond the eager-read cap", async (
 	await app.ensureOnDisk();
 	await app.flush();
 	await fs.truncate(app.getSessionFile()!, RESUME_TRANSCRIPT_MAX_BYTES + 1);
-	const reads = vi.spyOn(SessionManager.prototype, "captureCommittedSnapshot");
-	cleanups.push(async () => reads.mockRestore());
+	const open = vi.spyOn(fs, "open");
+	cleanups.push(async () => open.mockRestore());
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
-	expect(reads).not.toHaveBeenCalled();
+	expect(open).not.toHaveBeenCalled();
+});
+
+test.skipIf(process.platform === "win32")("has no tail for a FIFO without blocking", async () => {
+	const { directory } = await store();
+	const fifo = path.join(directory, "pipe.jsonl");
+	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+	const manager = {
+		getSessionFile: () => fifo,
+		getSessionId: () => "fifo",
+		lastHeldEntryId: () => null,
+	} as unknown as SessionManager;
+	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
+});
+
+test("a transcript that grows past the cap after the pre-read stat is refused without reading", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	const counts = { reads: 0, bytes: 0 };
+	const realOpen = fs.open;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		await fs.truncate(file, RESUME_TRANSCRIPT_MAX_BYTES + 1);
+		return trackHandleReads(await realOpen(...args), counts);
+	});
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+	expect(counts).toEqual({ reads: 0, bytes: 0 });
+});
+
+test("a transcript replaced past the cap after the pre-read stat is refused without reading", async () => {
+	const { directory } = await store();
+	const file = path.join(directory, "target.jsonl");
+	await Bun.write(
+		file,
+		`${JSON.stringify({ type: "session", version: 5, id: "s", timestamp: "0", cwd: directory })}\n`,
+	);
+	const manager = {
+		getSessionFile: () => file,
+		getSessionId: () => "s",
+		lastHeldEntryId: () => null,
+	} as unknown as SessionManager;
+	const oversized = path.join(directory, "oversized.jsonl");
+	await fs.writeFile(oversized, "");
+	await fs.truncate(oversized, RESUME_TRANSCRIPT_MAX_BYTES + 1);
+	const counts = { reads: 0, bytes: 0 };
+	const realOpen = fs.open;
+	let replaced = false;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		if (!replaced) {
+			replaced = true;
+			await fs.rename(oversized, file);
+		}
+		return trackHandleReads(await realOpen(...args), counts);
+	});
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
+	expect(replaced).toBe(true);
+	expect(counts).toEqual({ reads: 0, bytes: 0 });
+});
+
+test("a transcript that grows while being read is refused without reading past the checked size", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	const size = (await fs.stat(file)).size;
+	const counts = { reads: 0, bytes: 0 };
+	let grown = false;
+	const realOpen = fs.open;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		const handle = await realOpen(...args);
+		return trackHandleReads(handle, counts, async () => {
+			if (grown) return;
+			grown = true;
+			const append = await realOpen(file, "a");
+			try {
+				await append.writeFile("x");
+			} finally {
+				await append.close();
+			}
+		});
+	});
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+	expect(grown).toBe(true);
+	expect(counts.bytes).toBe(size);
 });
 
 /**
@@ -165,6 +258,22 @@ async function settledTail(session: Parameters<typeof readEmbeddedTranscriptTail
 	}
 }
 
+function trackHandleReads(
+	handle: fs.FileHandle,
+	counts: { reads: number; bytes: number },
+	afterRead?: () => Promise<void>,
+): fs.FileHandle {
+	const realRead = handle.read.bind(handle);
+	handle.read = (async (...readArgs: unknown[]) => {
+		const result = await (realRead as (...a: unknown[]) => Promise<{ bytesRead: number }>)(...readArgs);
+		counts.reads++;
+		counts.bytes += result.bytesRead;
+		await afterRead?.();
+		return result;
+	}) as typeof handle.read;
+	return handle;
+}
+
 test("an unchanged transcript is read once; later checks only stat it", async () => {
 	const { cwd, destination } = await store();
 	const app = SessionManager.create(cwd, destination);
@@ -172,17 +281,18 @@ test("an unchanged transcript is read once; later checks only stat it", async ()
 	const own = app.appendMessage(user("app turn"));
 	await app.ensureOnDisk();
 	await app.flush();
-	const reads = vi.spyOn(SessionManager.prototype, "captureCommittedSnapshot");
-	cleanups.push(async () => reads.mockRestore());
+	const open = vi.spyOn(fs, "open");
+	cleanups.push(async () => open.mockRestore());
 	for (let index = 0; index < 3; index++)
 		expect(await settledTail({ sessionManager: app })).toEqual({ committed: own, held: own });
-	expect(reads).toHaveBeenCalledTimes(1);
+	expect(open).toHaveBeenCalledTimes(1);
 
 	// The session's own write changes the file, so the next check reads it again.
 	const next = app.appendMessage(user("second app turn"));
 	await app.flush();
+	open.mockClear();
 	expect(await settledTail({ sessionManager: app })).toEqual({ committed: next, held: next });
-	expect(reads).toHaveBeenCalledTimes(2);
+	expect(open).toHaveBeenCalledTimes(1);
 });
 
 test("a cached tail still sees another process's append", async () => {
@@ -247,48 +357,51 @@ test("a read that cannot be told apart from a write in the same tick is not reus
 	// The file's last change is not clearly before the read: here its modification time is ahead.
 	const ahead = new Date(Date.now() + 60_000);
 	await fs.utimes(app.getSessionFile()!, ahead, ahead);
-	const reads = vi.spyOn(SessionManager.prototype, "captureCommittedSnapshot");
-	cleanups.push(async () => reads.mockRestore());
+	const open = vi.spyOn(fs, "open");
+	cleanups.push(async () => open.mockRestore());
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
 	// A write in that tick could leave every stat field equal, so each check reads the file again.
-	expect(reads).toHaveBeenCalledTimes(2);
+	expect(open).toHaveBeenCalledTimes(2);
 });
 
-test("a read during which another process appended is not reused, even when file times look old", async () => {
+test("a pre-read stat does not hide another process's append, even when file times look old", async () => {
 	const { cwd, destination } = await store();
 	const app = SessionManager.create(cwd, destination);
 	cleanups.push(() => app.close());
 	const own = app.appendMessage(user("app turn"));
 	await app.ensureOnDisk();
 	await app.flush();
+	const file = app.getSessionFile()!;
 	// A filesystem whose clock lags this process (a network share, say) makes every change look settled.
 	const now = Date.now();
 	const lagging = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
 	cleanups.push(async () => lagging.mockRestore());
-	const capture = SessionManager.prototype.captureCommittedSnapshot;
+	const realOpen = fs.open;
 	let foreign: string | undefined;
-	const reads = vi.spyOn(SessionManager.prototype, "captureCommittedSnapshot").mockImplementation(async function (
-		this: SessionManager,
-	) {
-		const read = await capture.call(this);
-		if (foreign === undefined) {
-			// Another process appends after the snapshot was read, before this check finishes.
-			const terminal = await SessionManager.open(app.getSessionFile()!, destination);
-			foreign = terminal.appendMessage(user("terminal turn"));
-			await terminal.flush();
-			await terminal.closeStrict();
+	let mutating = false;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		if (!mutating && foreign === undefined) {
+			mutating = true;
+			try {
+				const terminal = await SessionManager.open(file, destination);
+				foreign = terminal.appendMessage(user("terminal turn"));
+				await terminal.flush();
+				await terminal.closeStrict();
+			} finally {
+				mutating = false;
+			}
 		}
-		return read;
+		return realOpen(...args);
 	});
-	cleanups.push(async () => reads.mockRestore());
-	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
-	if (foreign === undefined) throw new Error("The other process did not append during the read");
-	// The file changed while it was read, so the next check reads it again and sees the append.
+	cleanups.push(async () => open.mockRestore());
+	const first = await readEmbeddedTranscriptTail({ sessionManager: app });
+	if (foreign === undefined) throw new Error("The other process did not append before the read");
+	expect(first).toEqual({ committed: foreign, held: own });
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: foreign, held: own });
 });
 
-test("a read during which another process rewrote the file in place is not reused", async () => {
+test("a same-size rewrite after the pre-read stat is seen even when file times look old", async () => {
 	const { cwd, destination } = await store();
 	const app = SessionManager.create(cwd, destination);
 	cleanups.push(() => app.close().catch(() => {}));
@@ -296,33 +409,27 @@ test("a read during which another process rewrote the file in place is not reuse
 	await app.ensureOnDisk();
 	await app.flush();
 	const file = app.getSessionFile()!;
+	const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
 	// A lagging filesystem clock makes the rewrite look settled, and its size is unchanged.
 	const now = Date.now();
 	const lagging = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
 	cleanups.push(async () => lagging.mockRestore());
-	const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
-	const capture = SessionManager.prototype.captureCommittedSnapshot;
+	const realOpen = fs.open;
 	let rewritten = false;
-	const reads = vi.spyOn(SessionManager.prototype, "captureCommittedSnapshot").mockImplementation(async function (
-		this: SessionManager,
-	) {
-		const read = await capture.call(this);
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
 		if (!rewritten) {
-			// Same inode, same size, a different newest entry id, after the snapshot was read.
 			rewritten = true;
 			const text = await Bun.file(file).text();
-			const handle = await fs.open(file, "r+");
+			const handle = await realOpen(file, "r+");
 			try {
 				await handle.write(text.replaceAll(own, replacement), 0, "utf8");
 			} finally {
 				await handle.close();
 			}
 		}
-		return read;
+		return realOpen(...args);
 	});
-	cleanups.push(async () => reads.mockRestore());
-	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
-	expect(rewritten).toBe(true);
-	// Only the file's identity before and after the read tells it changed: the next check reads it again.
+	cleanups.push(async () => open.mockRestore());
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: replacement, held: null });
+	expect(rewritten).toBe(true);
 });
