@@ -72,6 +72,7 @@ export interface WindowsAclOps {
 		sacl: number | bigint | null,
 	): number;
 	getSecurityDescriptorControl(descriptor: number, control: Uint16Array, revision: Uint32Array): number;
+	setRestrictiveDacl(path: string): void;
 	localFree(pointer: number): number | bigint;
 	lastError(): number;
 }
@@ -278,6 +279,14 @@ function windowsAclOps(): WindowsAclOps {
 			args: [FFIType.ptr, FFIType.ptr, FFIType.ptr],
 			returns: FFIType.i32,
 		},
+		ConvertStringSecurityDescriptorToSecurityDescriptorW: {
+			args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		GetSecurityDescriptorDacl: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
 	});
 	const kernel32 = dlopen("kernel32.dll", {
 		LocalFree: { args: [FFIType.ptr], returns: FFIType.ptr },
@@ -307,6 +316,18 @@ function windowsAclOps(): WindowsAclOps {
 			descriptor: number,
 			control: ReturnType<typeof ptr>,
 			revision: ReturnType<typeof ptr>,
+		) => number;
+		ConvertStringSecurityDescriptorToSecurityDescriptorW: (
+			sddl: ReturnType<typeof ptr>,
+			revision: number,
+			descriptor: ReturnType<typeof ptr>,
+			size: ReturnType<typeof ptr> | null,
+		) => number;
+		GetSecurityDescriptorDacl: (
+			descriptor: number,
+			present: ReturnType<typeof ptr>,
+			dacl: ReturnType<typeof ptr>,
+			defaulted: ReturnType<typeof ptr>,
 		) => number;
 	};
 	const kernelSymbols = kernel32.symbols as unknown as {
@@ -341,6 +362,43 @@ function windowsAclOps(): WindowsAclOps {
 		},
 		getSecurityDescriptorControl: (descriptor, control, revision) =>
 			advapiSymbols.GetSecurityDescriptorControl(descriptor, ptr(control), ptr(revision)),
+		setRestrictiveDacl: path => {
+			const sddl = widePath("D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+			const descriptor = new BigUint64Array(1);
+			if (!advapiSymbols.ConvertStringSecurityDescriptorToSecurityDescriptorW(ptr(sddl), 1, ptr(descriptor), null)) {
+				throw new Error(`failed to build restrictive staging DACL: Windows error ${kernelSymbols.GetLastError()}`);
+			}
+			const descriptorPtr = Number(descriptor[0] ?? 0);
+			if (!descriptorPtr) {
+				throw new Error("failed to build restrictive staging DACL: empty descriptor");
+			}
+			try {
+				const present = new Int32Array(1);
+				const dacl = new BigUint64Array(1);
+				const defaulted = new Int32Array(1);
+				if (!advapiSymbols.GetSecurityDescriptorDacl(descriptorPtr, ptr(present), ptr(dacl), ptr(defaulted))) {
+					throw new Error(
+						`failed to inspect restrictive staging DACL: Windows error ${kernelSymbols.GetLastError()}`,
+					);
+				}
+				const daclPtr = dacl[0] ? Number(dacl[0]) : null;
+				const targetWide = widePath(path);
+				const applied = advapiSymbols.SetNamedSecurityInfoW(
+					ptr(targetWide),
+					SE_FILE_OBJECT,
+					DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+					null,
+					null,
+					daclPtr,
+					null,
+				);
+				if (applied !== 0) {
+					throw new Error(`failed to apply restrictive staging DACL: Windows error ${applied}`);
+				}
+			} finally {
+				kernelSymbols.LocalFree(descriptorPtr);
+			}
+		},
 		localFree: pointer => kernelSymbols.LocalFree(pointer),
 		lastError: () => kernelSymbols.GetLastError(),
 	};
@@ -595,36 +653,70 @@ function readWindowsSecurityDescriptor(
 	dacl: BigUint64Array,
 	sacl: BigUint64Array,
 	descriptor: BigUint64Array,
+	includeSacl = true,
 ): { status: number; securityInfo: number; includesSacl: boolean } {
-	const securityInfo = WINDOWS_FULL_SECURITY_INFORMATION;
+	const securityInfo = includeSacl ? WINDOWS_FULL_SECURITY_INFORMATION : WINDOWS_BASE_SECURITY_INFORMATION;
 	const status = ops.getNamedSecurityInfoW(source, SE_FILE_OBJECT, securityInfo, owner, group, dacl, sacl, descriptor);
-	// Reading a SACL requires SeSecurityPrivilege. Do not silently fall back to a
-	// base descriptor: publishing a staged replacement without a readable source
-	// SACL would drop audit entries and SACL protection state.
-	return { status, securityInfo, includesSacl: true };
+	return { status, securityInfo, includesSacl: includeSacl };
 }
 
 /**
- * Verify up front that the destination security descriptor, including its
- * SACL, can be read before any update staging or publication begins. Fails
- * closed when the token cannot read the SACL.
+ * Apply an owner-and-SYSTEM-only DACL to a Windows staging file before any
+ * replacement content is written so a permissive parent ACE cannot expose it.
  */
-export function preflightWindowsSecurityDescriptor(source: string): void {
+export function applyRestrictiveWindowsStageAcl(target: string): void {
+	windowsAclOps().setRestrictiveDacl(target);
+}
+
+/**
+ * Verify up front that the destination security descriptor can be read before
+ * update staging begins. Returns true when the SACL was readable, false when
+ * only the owner/group/DACL descriptor is readable because the token lacks
+ * SeSecurityPrivilege. Fails closed when even the base descriptor is unreadable.
+ */
+export function preflightWindowsSecurityDescriptor(source: string): boolean {
 	const ops = windowsAclOps();
 	const owner = new BigUint64Array(1);
 	const group = new BigUint64Array(1);
 	const dacl = new BigUint64Array(1);
 	const sacl = new BigUint64Array(1);
 	const descriptor = new BigUint64Array(1);
-	const { status } = readWindowsSecurityDescriptor(ops, source, owner, group, dacl, sacl, descriptor);
-	if (status !== 0) {
-		throw new Error(windowsSecurityDescriptorReadError(status));
+	const full = readWindowsSecurityDescriptor(ops, source, owner, group, dacl, sacl, descriptor, true);
+	if (full.status === 0) {
+		const descriptorPtr = descriptor[0];
+		if (!descriptorPtr) {
+			throw new Error("failed to read destination security descriptor: empty descriptor");
+		}
+		ops.localFree(Number(descriptorPtr));
+		return true;
 	}
-	const descriptorPtr = descriptor[0];
-	if (!descriptorPtr) {
+	if (full.status !== ERROR_PRIVILEGE_NOT_HELD) {
+		throw new Error(windowsSecurityDescriptorReadError(full.status));
+	}
+	const baseOwner = new BigUint64Array(1);
+	const baseGroup = new BigUint64Array(1);
+	const baseDacl = new BigUint64Array(1);
+	const baseSacl = new BigUint64Array(1);
+	const baseDescriptor = new BigUint64Array(1);
+	const base = readWindowsSecurityDescriptor(
+		ops,
+		source,
+		baseOwner,
+		baseGroup,
+		baseDacl,
+		baseSacl,
+		baseDescriptor,
+		false,
+	);
+	if (base.status !== 0) {
+		throw new Error(windowsSecurityDescriptorReadError(base.status));
+	}
+	const basePtr = baseDescriptor[0];
+	if (!basePtr) {
 		throw new Error("failed to read destination security descriptor: empty descriptor");
 	}
-	ops.localFree(Number(descriptorPtr));
+	ops.localFree(Number(basePtr));
+	return false;
 }
 
 /**

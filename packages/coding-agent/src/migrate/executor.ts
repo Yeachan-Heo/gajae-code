@@ -27,7 +27,12 @@ import {
 	withAgentTransactionLock,
 	writeAgentTransactionMarker,
 } from "./agent-transaction";
-import { copyExtendedAttributes, preflightWindowsEncryption, preflightWindowsSecurityDescriptor } from "./fs-metadata";
+import {
+	applyRestrictiveWindowsStageAcl,
+	copyExtendedAttributes,
+	preflightWindowsEncryption,
+	preflightWindowsSecurityDescriptor,
+} from "./fs-metadata";
 import type { MigrateAction } from "./types";
 
 function trustedSkillDestinationBase(destination: string): string {
@@ -76,12 +81,39 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 		// creating a marker or publishing a replacement.
 		await assertSafeAgentTransactionDirectory(destination);
 	}
-	// Establish Windows EFS and descriptor/SACL access before creating any staging file.
+	// Establish Windows EFS and descriptor access before creating any staging file.
+	let windowsDescriptorReadable = true;
 	if (process.platform === "win32") {
 		preflightWindowsEncryption(destination);
-		preflightWindowsSecurityDescriptor(destination);
+		windowsDescriptorReadable = preflightWindowsSecurityDescriptor(destination);
 	}
 	return withAgentStagingDirectoryLock(path.dirname(destination), async () => {
+		if (process.platform === "win32" && !windowsDescriptorReadable) {
+			// Reading a SACL requires SeSecurityPrivilege. Preserve the existing
+			// destination descriptor exactly by updating its inode in place instead
+			// of publishing a replacement without SACL-read privilege.
+			const currentContent = await fs.readFile(destination, "utf-8");
+			if (expectedContent !== undefined && currentContent !== expectedContent) {
+				throw new Error("agent destination changed after planning; rerun migration");
+			}
+			const handle = await fs.open(destination, fsSync.constants.O_WRONLY | fsSync.constants.O_NOFOLLOW);
+			try {
+				const stat = await handle.stat({ bigint: true });
+				if (
+					!stat.isFile() ||
+					(destinationSnapshot && (stat.dev !== destinationSnapshot.dev || stat.ino !== destinationSnapshot.ino))
+				) {
+					throw new Error("agent destination changed after planning; rerun migration");
+				}
+				await handle.truncate(0);
+				await handle.writeFile(content, "utf-8");
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			await flushAgentTransactionDirectory(path.dirname(destination));
+			return;
+		}
 		// Acquire the durability handle before publication, so access failures leave the original intact.
 		const directory =
 			process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
@@ -97,6 +129,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 				original.mode & 0o777,
 			);
 			try {
+				if (process.platform === "win32") applyRestrictiveWindowsStageAcl(tempFile);
 				await handle.writeFile(content, "utf-8");
 				if (process.platform !== "win32") {
 					const staged = await handle.stat();

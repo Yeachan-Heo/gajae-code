@@ -1247,6 +1247,101 @@ describe("legacy agent repair regressions", () => {
 		},
 	);
 
+	test.skipIf(process.platform !== "linux")(
+		"retry cleanup reconciles POSIX metadata changed on the retained predecessor",
+		async () => {
+			const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", oldContent);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const oldStat = await fs.lstat(destination, { bigint: true });
+			const predecessorPath = path.join(
+				dest.agentsDir,
+				`.gjc-exact-replace-destination-${hexU64(oldStat.dev)}-${hexU64(oldStat.ino)}`,
+			);
+			await fs.rename(destination, predecessorPath);
+			const newContent = "---\nname: claude-code-executor\n---\nRepaired prompt";
+			await fs.writeFile(destination, newContent, "utf-8");
+			expect(setTestXattr(predecessorPath, "user.gjc-race", Buffer.from("concurrent"))).toBe(true);
+			await writeRetainedTransactionMarker(destination, oldStat, oldContent, newContent);
+			expect(await cleanupRetainedAgentTransaction(destination)).toBe(true);
+			expect(getTestXattr(destination, "user.gjc-race")).toEqual(Buffer.from("concurrent"));
+			expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		},
+	);
+
+	test("Windows staged agent replacement applies a restrictive stage DACL before writing content", async () => {
+		const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+		await writeDestAgentContent("claude-code-executor", content);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", content)] })],
+			destinations: dest,
+			force: false,
+		});
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalAcl = FsMetadataTestHooks.windowsAclOps;
+		const originalFile = FsMetadataTestHooks.windowsFileOps;
+		const originalStream = FsMetadataTestHooks.windowsStreamOps;
+		const originalFlush = AgentTransactionTestHooks.flushWindowsDirectory;
+		const events: string[] = [];
+		Object.defineProperty(process, "platform", { get: () => "win32", configurable: true });
+		FsMetadataTestHooks.windowsFileOps = { getFileAttributesW: () => 0x80, lastError: () => 0 };
+		FsMetadataTestHooks.windowsStreamOps = {
+			findFirstStreamW: () => null,
+			lastError: () => 38,
+		} as unknown as WindowsStreamOps;
+		FsMetadataTestHooks.windowsAclOps = {
+			getNamedSecurityInfoW(_path, _objectType, _securityInfo, owner, group, dacl, sacl, descriptor) {
+				owner[0] = 101n;
+				group[0] = 202n;
+				dacl[0] = 303n;
+				sacl[0] = 404n;
+				descriptor[0] = 505n;
+				return 0;
+			},
+			setNamedSecurityInfoW: () => 0,
+			getSecurityDescriptorControl: (_descriptor, control) => {
+				control[0] = 0;
+				return 1;
+			},
+			setRestrictiveDacl(target) {
+				events.push(`acl:${target}`);
+			},
+			localFree: () => 0,
+			lastError: () => 0,
+		};
+		AgentTransactionTestHooks.flushWindowsDirectory = () => {};
+		const open = fs.open;
+		const openSpy = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+			const handle = await open(...args);
+			if (String(args[0]).includes(".gjc-migrate-agent-stage-")) {
+				const write = handle.writeFile.bind(handle);
+				handle.writeFile = (async (...writeArgs: Parameters<typeof handle.writeFile>) => {
+					events.push("write");
+					return write(...writeArgs);
+				}) as typeof handle.writeFile;
+			}
+			return handle;
+		});
+		try {
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		} finally {
+			openSpy.mockRestore();
+			AgentTransactionTestHooks.flushWindowsDirectory = originalFlush;
+			FsMetadataTestHooks.windowsAclOps = originalAcl;
+			FsMetadataTestHooks.windowsFileOps = originalFile;
+			FsMetadataTestHooks.windowsStreamOps = originalStream;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+		const aclIndex = events.findIndex(event => event.startsWith("acl:"));
+		const writeIndex = events.indexOf("write");
+		expect(aclIndex).toBeGreaterThanOrEqual(0);
+		expect(events[aclIndex]).toContain(".gjc-migrate-agent-stage-");
+		expect(writeIndex).toBeGreaterThan(aclIndex);
+		expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+	});
+
 	test.skipIf(process.platform === "win32")(
 		"preserves a differently owned destination's UID and GID across staged replacement",
 		async () => {
@@ -1503,7 +1598,7 @@ describe("legacy agent repair regressions", () => {
 		}
 	});
 
-	test("Windows update fails closed when the destination SACL cannot be read", async () => {
+	test("Windows update preserves the destination descriptor in place when the SACL cannot be read", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
 		const planned = await planMigration({
@@ -1518,6 +1613,7 @@ describe("legacy agent repair regressions", () => {
 		const originalFileOps = FsMetadataTestHooks.windowsFileOps;
 		const originalFlush = AgentTransactionTestHooks.flushWindowsDirectory;
 		const setSecurityInfo: number[] = [];
+		const restrictiveCalls: string[] = [];
 		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 		AgentTransactionTestHooks.flushWindowsDirectory = () => {};
 		FsMetadataTestHooks.windowsFileOps = {
@@ -1538,6 +1634,9 @@ describe("legacy agent repair regressions", () => {
 				return 0;
 			},
 			getSecurityDescriptorControl: () => 1,
+			setRestrictiveDacl(target) {
+				restrictiveCalls.push(target);
+			},
 			localFree: () => 0,
 			lastError: () => 0,
 		};
@@ -1547,9 +1646,9 @@ describe("legacy agent repair regressions", () => {
 		} as unknown as WindowsStreamOps;
 		try {
 			const [executed] = await executeActions(planned.actions, { project: true });
-			expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
-			expect(executed.reason).toContain("SeSecurityPrivilege");
+			expect(executed).toMatchObject({ operation: "update", status: "updated" });
 			expect(setSecurityInfo).toEqual([]);
+			expect(restrictiveCalls).toEqual([]);
 		} finally {
 			FsMetadataTestHooks.windowsAclOps = originalAclOps;
 			FsMetadataTestHooks.windowsStreamOps = originalStreamOps;
@@ -1557,7 +1656,7 @@ describe("legacy agent repair regressions", () => {
 			AgentTransactionTestHooks.flushWindowsDirectory = originalFlush;
 			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 		}
-		expect(await fs.readFile(destination, "utf-8")).toBe(content);
+		expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
@@ -1786,12 +1885,14 @@ describe("legacy agent repair regressions", () => {
 			force: false,
 		};
 		const planned = await planMigration(input);
+		let injectionReached = false;
 		const open = fs.open;
 		const injected = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
 			const handle = await open(...args);
-			if (String(args[0]).startsWith(destination)) {
+			if (String(args[0]).includes(".gjc-migrate-agent-stage-")) {
 				const write = handle.writeFile.bind(handle);
 				handle.writeFile = async () => {
+					injectionReached = true;
 					await write("partial");
 					throw new Error("injected write failure");
 				};
@@ -1804,6 +1905,7 @@ describe("legacy agent repair regressions", () => {
 		} finally {
 			injected.mockRestore();
 		}
+		expect(injectionReached).toBe(true);
 		expect(await fs.readFile(destination, "utf-8")).toBe(content);
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 		const retried = await planMigration(input);
@@ -3358,6 +3460,7 @@ describe("copyExtendedAttributes", () => {
 				setCalls.push({ path, objectType, securityInfo, owner, group, dacl, sacl });
 				return 0;
 			},
+			setRestrictiveDacl: () => {},
 			localFree(pointer) {
 				freed = pointer;
 				return 0;
@@ -3406,19 +3509,52 @@ describe("copyExtendedAttributes", () => {
 				control[0] = 0;
 				return 1;
 			},
+			setRestrictiveDacl: () => {},
 			localFree: () => 0,
 			lastError: () => 0,
 		};
 		const original = FsMetadataTestHooks.windowsAclOps;
 		FsMetadataTestHooks.windowsAclOps = ops;
 		try {
-			expect(() => preflightWindowsSecurityDescriptor("C:\\source.md")).toThrow(/SeSecurityPrivilege/);
 			expect(() => copyWindowsSecurityDescriptor("C:\\source.md", "C:\\target.md")).toThrow(/SeSecurityPrivilege/);
 		} finally {
 			FsMetadataTestHooks.windowsAclOps = original;
 		}
-		expect(readCalls).toBe(2);
+		expect(readCalls).toBe(1);
 		expect(setCalls).toEqual([]);
+	});
+
+	test("Windows descriptor preflight falls back to the base descriptor without SACL privilege", () => {
+		const securityInfoReads: number[] = [];
+		let freed: number | undefined;
+		const ops: WindowsAclOps = {
+			getNamedSecurityInfoW(_path, _objectType, securityInfo, owner, group, dacl, _sacl, descriptor) {
+				securityInfoReads.push(securityInfo);
+				if ((securityInfo & 0x8) !== 0) return 1314;
+				owner[0] = 101n;
+				group[0] = 202n;
+				dacl[0] = 303n;
+				descriptor[0] = 505n;
+				return 0;
+			},
+			setNamedSecurityInfoW: () => 0,
+			getSecurityDescriptorControl: () => 1,
+			setRestrictiveDacl: () => {},
+			localFree(pointer) {
+				freed = pointer;
+				return 0;
+			},
+			lastError: () => 0,
+		};
+		const original = FsMetadataTestHooks.windowsAclOps;
+		FsMetadataTestHooks.windowsAclOps = ops;
+		try {
+			expect(preflightWindowsSecurityDescriptor("C:\\source.md")).toBe(false);
+		} finally {
+			FsMetadataTestHooks.windowsAclOps = original;
+		}
+		expect(securityInfoReads).toEqual([0x1 | 0x2 | 0x4 | 0x8, 0x1 | 0x2 | 0x4]);
+		expect(freed).toBe(505);
 	});
 
 	test("preflight fails closed when both SACL and base descriptor reads return 1314", () => {
@@ -3427,6 +3563,7 @@ describe("copyExtendedAttributes", () => {
 			getNamedSecurityInfoW: () => 1314,
 			setNamedSecurityInfoW: () => 0,
 			getSecurityDescriptorControl: () => 1,
+			setRestrictiveDacl: () => {},
 			localFree(pointer) {
 				freed = pointer;
 				return 0;
@@ -3459,6 +3596,7 @@ describe("copyExtendedAttributes", () => {
 				return 1;
 			},
 			setNamedSecurityInfoW: () => 5,
+			setRestrictiveDacl: () => {},
 			localFree(pointer) {
 				freed = pointer;
 				return 0;

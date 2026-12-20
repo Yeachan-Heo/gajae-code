@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { directoryCaseSensitive, flushDirectoryEntryPath, renameNoReplacePathAsync } from "@gajae-code/natives";
 import { isFsError } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
+import { copyExtendedAttributes } from "./fs-metadata";
 
 export interface AgentTransactionMarker {
 	version: 1;
@@ -728,14 +729,50 @@ export async function cleanupUnmarkedAgentStages(directory: string): Promise<boo
 	return withAgentStagingDirectoryLock(resolvedDirectory, () => cleanupUnmarkedAgentStagesLocked(resolvedDirectory));
 }
 
+async function reconcileRetainedPredecessorMetadata(
+	destination: string,
+	predecessorPath: string,
+	marker: AgentTransactionMarker,
+): Promise<void> {
+	const stat = await lstatOptional(predecessorPath);
+	if (!stat) return;
+	if (!stat.isFile() || stat.isSymbolicLink()) {
+		throw new Error("retained agent transaction residue is not a regular file");
+	}
+	if (stat.dev !== BigInt(marker.destinationDev) || stat.ino !== BigInt(marker.destinationIno)) {
+		throw new Error("refusing to reconcile a retained transaction file with an unexpected identity");
+	}
+	const content = await fs.readFile(predecessorPath, "utf-8");
+	if (sha256(content) !== marker.destinationSha256) {
+		throw new Error("refusing to reconcile a retained transaction file with unexpected contents");
+	}
+	if (process.platform !== "linux" && process.platform !== "darwin") return;
+	const destinationStat = await fs.lstat(destination, { bigint: true });
+	if (!destinationStat.isFile() || destinationStat.isSymbolicLink()) {
+		throw new Error("agent destination is not a regular file");
+	}
+	if (destinationStat.uid !== stat.uid || destinationStat.gid !== stat.gid) {
+		await fs.chown(destination, Number(stat.uid), Number(stat.gid));
+	}
+	const mode = Number(stat.mode & 0o7777n);
+	if (Number(destinationStat.mode & 0o7777n) !== mode) await fs.chmod(destination, mode);
+	// A concurrent pre-exchange metadata change can survive only on the retained
+	// predecessor while the published successor still holds the earlier copy.
+	// Reapply the predecessor's metadata before retiring residue so retry cleanup
+	// never deletes the sole copy of the newer ACL/xattrs.
+	copyExtendedAttributes(predecessorPath, destination);
+}
+
 async function cleanupMarkerResidue(destination: string, marker: AgentTransactionMarker): Promise<void> {
 	if (!markerDestinationNameMatches(marker, destination)) {
 		throw new Error("retained agent transaction marker belongs to a different destination");
 	}
 	await assertSafeAgentTransactionDirectory(destination);
 	const dir = path.dirname(destination);
+	const predecessorPath = nativeRetainedPredecessorPath(destination, marker.destinationDev, marker.destinationIno);
+	await reconcileRetainedPredecessorMetadata(destination, predecessorPath, marker);
 	await removeVerifiedRetainedFile(
-		nativeRetainedPredecessorPath(destination, marker.destinationDev, marker.destinationIno),
+		predecessorPath,
 		BigInt(marker.destinationDev),
 		BigInt(marker.destinationIno),
 		marker.destinationSha256,
