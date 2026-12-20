@@ -353,6 +353,22 @@ try {
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
 - A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
 
+## Embedded session factory
+
+`createEmbeddedAgentSession(options)` owns a session's creation, initialization and scoped resource cleanup for applications embedding the SDK. It extends `createAgentSession()` options with required `cwd` and `agentDir`, plus `storage`:
+
+- `{ directory, file?, manager? }` opens or creates a transcript in that directory;
+- `{ managed: true, file?, manager? }` resolves the canonical managed destination inside the SDK;
+- `{ persist: false }` creates an in-memory session.
+
+The factory opens a supplied `file` under the `owner` surface (default `sdk`), refuses a transcript whose recorded directory does not match `cwd` (`Session project does not match catalog`), and runs the managed `local://` migration barrier before constructing the session. `createSession` can be injected to replace the SDK constructor in integration tests.
+
+`primaryControlSurface: "cli"` keeps the embedding's own UI as the session's primary control surface. Remote clients such as ACP then attach beside it without installing their own permission provider, and their close only detaches. The default stays `"sdk"`.
+
+`initializeUI(options)` binds the host UI through SDK-owned extension initialization; it runs once per extension runner and later calls only rebind the UI context. It may await an interactive `session_start`. `refreshCommands()` and `refreshModels(strategy)` refresh discovery through the same factory owner and reject a retired session identity. `releaseResources()` joins actual session disposal before closing the embedding's scoped registry and settings; it is idempotent, and a cancellation acknowledgement alone is not resource-settlement proof. Dispose the session first.
+
+Initialization failures clean up before rejecting: the factory closes the session manager, disposes a constructed session, and releases scoped dependencies independently, preserving the original failure and aggregating any cleanup failures. A successful `releaseResources()` does not certify transcript durability; observe session disposal separately.
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.
@@ -913,31 +929,17 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 ## Minimal controlled embed example
 
 ```ts
-import {
-  createAgentSession,
-  discoverAuthStorage,
-  ModelRegistry,
-  SessionManager,
-  Settings,
-} from "@gajae-code/coding-agent";
+import { createEmbeddedAgentSession, createSdkPreferenceControls } from "@gajae-code/coding-agent/sdk";
 
-const authStorage = await discoverAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
-await modelRegistry.refresh();
-
-const settings = Settings.isolated({
-  "compaction.enabled": true,
-  "retry.enabled": true,
-});
-
-const { session } = await createAgentSession({
-  authStorage,
-  modelRegistry,
-  settings,
-  sessionManager: SessionManager.inMemory(),
+const embedded = await createEmbeddedAgentSession({
+  cwd: projectDirectory,
+  agentDir: configurationDirectory,
+  storage: { persist: false },
   toolNames: ["read", "search", "find", "edit", "write"],
   enableLsp: true,
 });
+const { session } = embedded;
+const preferences = createSdkPreferenceControls(session);
 
 session.subscribe((event) => {
   if (
@@ -948,6 +950,15 @@ session.subscribe((event) => {
   }
 });
 
-await session.prompt("Find all TODO comments in this repo and propose fixes.");
-await session.dispose();
+try {
+  await preferences.patchConfig({
+    scope: "session",
+    patch: { "compaction.enabled": true, "retry.enabled": true },
+  });
+  await session.prompt("Find all TODO comments in this repo and propose fixes.");
+} finally {
+  preferences.dispose();
+  await session.dispose();
+  await embedded.releaseResources();
+}
 ```
