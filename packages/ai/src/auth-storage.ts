@@ -4408,6 +4408,13 @@ export class AuthStorage {
 		this.#resetProviderAssignments(storageProvider);
 	}
 
+	/** Report whether the store currently exposes any active unbound credential for `provider`. */
+	hasUnboundCredentials(provider: string): boolean {
+		return this.#store
+			.listAuthCredentials(resolveOAuthStorageProvider(provider))
+			.some(row => row.credential.origin === undefined);
+	}
+
 	/**
 	 * Bind every stored credential for `provider` that has no recorded origin to `baseUrl`'s
 	 * canonical origin. Existing bindings are left untouched, so a key entered for one endpoint

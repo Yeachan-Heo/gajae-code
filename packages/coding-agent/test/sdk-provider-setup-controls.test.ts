@@ -2297,6 +2297,36 @@ describe("SDK secure-local provider setup controls", () => {
 		);
 	});
 
+	it("refuses a confirmed move when an originless credential appears after the pre-move bind", async () => {
+		const oldUrl = "https://old.litellm.example.test/v1";
+		const newUrl = "https://new.litellm.example.test/v1";
+		await Bun.write(modelsPath, YAML.stringify({ providers: { litellm: { baseUrl: oldUrl } } }));
+		await auth.set("litellm", { type: "api_key", key: "sk-legacy" });
+		const bind = auth.bindUnboundCredentialsToOrigin.bind(auth);
+		let injected = false;
+		const bindSpy = spyOn(auth, "bindUnboundCredentialsToOrigin").mockImplementation(
+			async (provider, baseUrl, options) => {
+				const bound = await bind(provider, baseUrl, options);
+				if (!injected) {
+					injected = true;
+					await auth.set(provider, { type: "api_key", key: "sk-concurrent" });
+				}
+				return bound;
+			},
+		);
+		restore.push(() => bindSpy.mockRestore());
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: newUrl },
+				keepStoredKey: true,
+			}),
+		).rejects.toMatchObject({ code: "busy" });
+		const saved = await Bun.file(modelsPath).text();
+		expect(saved).toContain(oldUrl);
+		expect(saved).not.toContain(newUrl);
+	});
+
 	it("pins a legacy unbound stored key to the provider default origin before a confirmed move", async () => {
 		const newUrl = "https://new.litellm.example.test/v1";
 		const defaultUrl = "http://localhost:4000/v1";

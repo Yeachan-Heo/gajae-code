@@ -149,6 +149,27 @@ describe("auth-broker wire surface", () => {
 		);
 	});
 
+	test("broker pins later unbound uploads to the last bound provider origin", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const provider = "litellm";
+		await storage!.set(provider, { type: "api_key", key: "legacy-key" });
+		expect(await client.bindCredentialsToOrigin(provider, "https://old.litellm.example.test/v1")).toEqual({
+			bound: 1,
+		});
+		await client.uploadCredential(provider, { type: "api_key", key: "concurrent-key" });
+		let rows = store!.listAuthCredentials(provider);
+		expect(
+			rows.find(row => row.credential.type === "api_key" && row.credential.key === "concurrent-key")?.credential
+				.origin,
+		).toBe("https://old.litellm.example.test");
+		await client.replaceCredentials(provider, [{ type: "api_key", key: "replacement-key" }]);
+		rows = store!.listAuthCredentials(provider);
+		expect(
+			rows.find(row => row.credential.type === "api_key" && row.credential.key === "replacement-key")?.credential
+				.origin,
+		).toBe("https://old.litellm.example.test");
+	});
+
 	test("broker origin binding never binds host-local local-inference keys even to loopback origins", async () => {
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		for (const provider of ["vllm", "sglang"] as const) {

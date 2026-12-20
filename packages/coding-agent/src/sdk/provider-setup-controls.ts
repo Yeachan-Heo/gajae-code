@@ -961,6 +961,7 @@ export class ProviderSetupControls {
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
 		let recheckKeyless: (() => void) | undefined;
+		let verifyCredentialBinding: (() => void) | undefined;
 		let needsKey = false;
 		const commit = this.#reloadAtCommit();
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
@@ -1009,7 +1010,17 @@ export class ProviderSetupControls {
 					endpointOrigin(priorEndpoint) &&
 					endpointOrigin(priorEndpoint) !== endpointOrigin(baseUrl)
 				) {
-					if ((await auth.bindUnboundCredentialsToOrigin(provider, priorEndpoint)) > 0 && spec.keyless) {
+					const bound = await auth.bindUnboundCredentialsToOrigin(provider, priorEndpoint);
+					await auth.reloadFresh();
+					verifyCredentialBinding = () => {
+						if (auth.hasUnboundCredentials(provider))
+							throw new ProviderSetupError(
+								"busy",
+								"This provider's credentials changed while saving. Try again.",
+							);
+					};
+					verifyCredentialBinding();
+					if (bound > 0 && spec.keyless) {
 						credentialRows = auth.listCredentialRemovalTargets(storageProvider);
 					}
 				}
@@ -1071,6 +1082,7 @@ export class ProviderSetupControls {
 			this.#commitUnderCredentialLock(() => {
 				refuseMove?.();
 				recheckKeyless?.();
+				verifyCredentialBinding?.();
 			}, commit),
 		)
 			.catch((error: unknown) => {
