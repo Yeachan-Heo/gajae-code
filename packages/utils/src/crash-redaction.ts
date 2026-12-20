@@ -599,12 +599,17 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
 		let output = "";
 		let copied = 0;
+		let lineScan = 0;
+		let lineStart = 0;
 		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 			const start = pattern.lastIndex;
+			while (lineScan < start) {
+				if (text[lineScan] === "\n") lineStart = lineScan + 1;
+				lineScan++;
+			}
 			const quote = match[2];
 			let end = start;
 			let closed = false;
-			let lineStart = text.lastIndexOf("\n", start - 1) + 1;
 			let diagnosticLine: DiagnosticLineQuoteInfo | undefined;
 			for (; end < text.length; end++) {
 				const char = text[end];
@@ -666,6 +671,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				continue;
 			}
 			let maskedValue: string;
+			let resumeAt = end;
 			if (closed) {
 				maskedValue = value
 					.split("\n")
@@ -683,11 +689,19 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 						break;
 					}
 				}
-				maskedValue = [...lines.slice(0, boundary).map(() => "«redacted»"), ...lines.slice(boundary)].join("\n");
+				if (boundary < lines.length) {
+					resumeAt = start;
+					for (let index = 0; index < boundary; index++) resumeAt += lines[index]!.length + 1;
+				}
+				maskedValue = lines
+					.slice(0, boundary)
+					.map(() => "«redacted»")
+					.join("\n");
+				if (boundary < lines.length) maskedValue += "\n";
 			}
 			output += text.slice(copied, start) + maskedValue;
-			copied = end;
-			pattern.lastIndex = Math.min(end + 1, text.length);
+			copied = resumeAt;
+			pattern.lastIndex = resumeAt < end ? resumeAt : Math.min(end + 1, text.length);
 		}
 		if (copied > 0) text = output + text.slice(copied);
 	}

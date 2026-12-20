@@ -1152,6 +1152,17 @@ after=keep`;
 		expect(redacted.split("\n")[1]).toBe(diagnostic);
 	});
 
+	it("resumes multiline redaction inside a preserved diagnostic tail", () => {
+		const input = `password="first\nstatus: failed\napi_key: 'second\nthird'`;
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const redacted = redact(input);
+			expect(redacted).toContain("status: failed");
+			expect(redacted).not.toContain("first");
+			expect(redacted).not.toContain("second");
+			expect(redacted).not.toContain("third");
+		}
+	});
+
 	it("redacts closed multiline quoted credentials across unindented continuations and suffixes", async () => {
 		const cases = [
 			{
