@@ -1377,6 +1377,84 @@ function retiredIdentityKey(identity: RetiredTargetStatIdentity): string {
 export type RetiredTargets = ReadonlyMap<string, ReadonlySet<string>>;
 
 /**
+ * Validates the approval evidence carried by a schema-3 tombstone target. The
+ * read-only index grants retirement authority only for evidence the write
+ * protocol can parse, so a malformed approval never hides or refuses a target.
+ */
+function parseRetiredTargetApprovalEvidence(value: unknown): boolean {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const record = value as Record<string, unknown>;
+	const parent = record.transcriptParentIdentity;
+	if (!parent || typeof parent !== "object" || Array.isArray(parent)) return false;
+	const parentRecord = parent as Record<string, unknown>;
+	if (typeof parentRecord.dev !== "string" || typeof parentRecord.ino !== "string") return false;
+	try {
+		BigInt(parentRecord.dev);
+		BigInt(parentRecord.ino);
+	} catch {
+		return false;
+	}
+	const artifacts = record.artifacts;
+	if (!artifacts || typeof artifacts !== "object" || Array.isArray(artifacts)) return false;
+	const artifactsRecord = artifacts as Record<string, unknown>;
+	if (artifactsRecord.kind === "absent") return Object.keys(artifactsRecord).every(key => key === "kind");
+	if (artifactsRecord.kind !== "present") return false;
+	const identity = artifactsRecord.identity;
+	if (!identity || typeof identity !== "object" || Array.isArray(identity)) return false;
+	const identityRecord = identity as Record<string, unknown>;
+	if (
+		typeof identityRecord.dev !== "string" ||
+		typeof identityRecord.ino !== "string" ||
+		typeof identityRecord.size !== "number" ||
+		!Number.isSafeInteger(identityRecord.size) ||
+		typeof identityRecord.mtimeNs !== "string" ||
+		typeof identityRecord.sha256 !== "string" ||
+		(identityRecord.nlink !== undefined && typeof identityRecord.nlink !== "string")
+	)
+		return false;
+	const tree = artifactTreeSnapshot(artifactsRecord.tree);
+	if (!tree) return false;
+	let dev: bigint;
+	let ino: bigint;
+	try {
+		dev = BigInt(identityRecord.dev);
+		ino = BigInt(identityRecord.ino);
+		BigInt(identityRecord.mtimeNs);
+		if (identityRecord.nlink !== undefined) BigInt(identityRecord.nlink);
+	} catch {
+		return false;
+	}
+	return tree.rootDev === String(dev) && tree.rootIno === String(ino);
+}
+
+/** Validates an approval-bound schema-3 target before it can grant retirement authority. */
+function parseApprovalBoundRetiredTarget(
+	scope: ManagedScope,
+	target: unknown,
+): { stat: RetiredTargetStatIdentity; sha256: string } | undefined {
+	if (!target || typeof target !== "object" || Array.isArray(target)) return undefined;
+	const item = target as Record<string, unknown>;
+	if (!Object.hasOwn(item, "managedDeleteApprovalEvidence")) return undefined;
+	if (!parseRetiredTargetApprovalEvidence(item.managedDeleteApprovalEvidence)) return undefined;
+	if (item.provenance !== undefined && item.provenance !== "v2" && item.provenance !== "legacy") return undefined;
+	const identity = parseRetiredTargetIdentity(target);
+	if (!identity) return undefined;
+	const relative = path.relative(scope.sessionsRoot, identity.stat[0]);
+	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+	const [, , , , dev, ino, , mtimeNs] = identity.stat;
+	try {
+		BigInt(dev);
+		BigInt(ino);
+		BigInt(mtimeNs);
+	} catch {
+		return undefined;
+	}
+	const rawIdentity = item.identity as Record<string, unknown>;
+	if (typeof rawIdentity.mtimeMs !== "number") return undefined;
+	return identity;
+}
+
+/**
  * Snapshot of the identities retired by a scope's tombstones.
  *
  * Tombstones are visited in directory order and the walk stops at the first
@@ -1394,17 +1472,38 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			const pathname = path.join(directory, name);
 			const value: unknown = JSON.parse(captureManagedFileNoFollow(pathname).bytes.toString("utf8"));
 			if (!value || typeof value !== "object") continue;
-			const record = value as { schemaVersion?: unknown; state?: unknown; scope?: unknown; targets?: unknown };
+			const record = value as {
+				schemaVersion?: unknown;
+				state?: unknown;
+				scope?: unknown;
+				supersedes?: unknown;
+				targets?: unknown;
+			};
+			const approvalBound = record.schemaVersion === 3;
 			if (
-				record.schemaVersion !== 2 ||
+				(record.schemaVersion !== 2 && !approvalBound) ||
 				record.state !== "retired" ||
 				record.scope !== digest ||
 				!Array.isArray(record.targets)
 			)
 				continue;
-			for (const target of record.targets) {
-				const identity = parseRetiredTargetIdentity(target);
-				if (!identity) continue;
+			const identities: Array<{ stat: RetiredTargetStatIdentity; sha256: string }> = [];
+			if (approvalBound) {
+				if (
+					record.targets.length !== 1 ||
+					(record.supersedes !== undefined &&
+						(typeof record.supersedes !== "string" || !/^[a-f0-9]{64}\.json$/u.test(record.supersedes)))
+				)
+					continue;
+				const identity = parseApprovalBoundRetiredTarget(scope, record.targets[0]);
+				if (identity) identities.push(identity);
+			} else {
+				for (const target of record.targets) {
+					const identity = parseRetiredTargetIdentity(target);
+					if (identity) identities.push(identity);
+				}
+			}
+			for (const identity of identities) {
 				const key = retiredIdentityKey(identity.stat);
 				const digests = keys.get(key) ?? new Set<string>();
 				digests.add(identity.sha256);
