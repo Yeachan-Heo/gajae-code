@@ -1408,6 +1408,36 @@ function modelPresetConfigOptions(query: unknown, current: string): { value: str
 	return [...options].map(([value, name]) => ({ value, name }));
 }
 
+/**
+ * Extract the configured default model selector from a `model.roles.get` response.
+ * Prefers a resolved effective model, then the concrete `modelRoles.default`
+ * selector. Returns undefined when no concrete model is configured.
+ */
+export function acpDefaultModelSelectorFromRoles(query: unknown): string | undefined {
+	const response = object(query);
+	const result = object(response?.result) ?? response;
+	if (!result) return undefined;
+	const roleRows: unknown[] = [];
+	if (Array.isArray(result.roles)) roleRows.push(...result.roles);
+	const defaults = object(result.defaults);
+	if (Array.isArray(defaults?.roles)) roleRows.push(...defaults.roles);
+	const concreteSelector = (value: unknown): string | undefined => {
+		const selector = Array.isArray(value) ? value[0] : value;
+		return typeof selector === "string" && selector.trim().length > 0 ? selector.trim() : undefined;
+	};
+	let configured: string | undefined;
+	for (const raw of roleRows) {
+		const row = object(raw);
+		if (!row || row.role !== "default") continue;
+		const effective = object(row.effective);
+		if (effective && typeof effective.provider === "string" && typeof effective.modelId === "string")
+			return `${effective.provider}/${effective.modelId}`;
+		if (row.target !== undefined && row.target !== "modelRoles") continue;
+		configured ??= concreteSelector(row.configured) ?? concreteSelector(row.global);
+	}
+	return configured;
+}
+
 function hasCatalogModelProfile(query: unknown, profileId: string): boolean {
 	for (const item of pageItems(query)) {
 		const profile = object(item);
@@ -2197,6 +2227,7 @@ export class AcpAgent implements AcpAgentHandlers {
 			phases.startupOptionsMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
 			await this.#waitForModelSettle(id);
+			await this.#bindConfiguredDefaultModel(id);
 			phases.modelSettleMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
 			const response = { sessionId: id, ...(await this.#sessionState(id, true)) };
@@ -6557,6 +6588,33 @@ export class AcpAgent implements AcpAgentHandlers {
 			if (configValues(nextConfig).get(MODEL_CONFIG_ID) !== undefined) return; // Settled.
 		}
 		// Budget exhausted: proceed without model. The model option may be missing from the response.
+	}
+
+	/**
+	 * Older hosts or a startup that raced discovery can return a session with no
+	 * selected model even though a default role is configured. Bind that concrete
+	 * default through the same model.set control the client uses so session/new
+	 * exposes the model config option and prompts are admitted.
+	 */
+	async #bindConfiguredDefaultModel(id: string): Promise<void> {
+		const record = this.#sessions.get(id);
+		if (!record) return;
+		const config = await record.adapter.query("config.list/get").catch(() => undefined);
+		if (config !== undefined && configValues(config).get(MODEL_CONFIG_ID) !== undefined) return;
+		let roles: unknown;
+		try {
+			roles = await record.adapter.query("model.roles.get");
+		} catch {
+			return;
+		}
+		const selector = acpDefaultModelSelectorFromRoles(roles);
+		if (!selector) return;
+		try {
+			await record.adapter.setModel(selector);
+		} catch {
+			// The default may reference a model this session's catalog cannot resolve; keep
+			// the unselected session rather than discarding a successfully launched one.
+		}
 	}
 
 	/**
