@@ -630,6 +630,34 @@ describe("Codex inline remote compaction", () => {
 		expect(JSON.stringify(kept[0])).toContain("new ");
 	});
 
+	test("deduplicates retained user messages already carried in previous replacement history", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "shared request", timestamp: Date.now() },
+					{ role: "user", content: "new request", timestamp: Date.now() },
+				],
+			},
+			retainedUserMessages: [
+				{ role: "user", content: "shared request", timestamp: Date.now() },
+				{ role: "user", content: "new request", timestamp: Date.now() },
+			],
+			previousReplacementHistory: [userMessage("shared request")],
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(result.replacementHistory).toEqual([
+			userMessage("shared request"),
+			userMessage("new request"),
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+	});
+
 	test("fails when the stream has no compaction item, so local summarization runs", async () => {
 		let failure: unknown;
 		try {

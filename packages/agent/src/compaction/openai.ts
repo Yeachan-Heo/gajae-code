@@ -668,6 +668,41 @@ async function serializeCodexRetainedUserMessages(
 	return input;
 }
 
+function codexUserContentSignature(content: unknown): string | undefined {
+	if (typeof content === "string") {
+		return JSON.stringify([{ type: "input_text", text: content }]);
+	}
+	if (!Array.isArray(content)) return undefined;
+	const normalized: Array<Record<string, unknown>> = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") return undefined;
+		const record = block as Record<string, unknown>;
+		if ((record.type === "text" || record.type === "input_text") && typeof record.text === "string") {
+			normalized.push({ type: "input_text", text: record.text });
+		} else if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string") {
+			normalized.push({ type: "input_image", image_url: `data:${record.mimeType};base64,${record.data}` });
+		} else if (record.type === "input_image" && typeof record.image_url === "string") {
+			normalized.push({ type: "input_image", image_url: record.image_url });
+		} else {
+			return undefined;
+		}
+	}
+	return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
+}
+
+function collectCodexUserMessageSignatures(items: Array<Record<string, unknown>>): Map<string, number> {
+	const counts = new Map<string, number>();
+	for (const item of items) {
+		if (!item || typeof item !== "object") continue;
+		if (item.type !== undefined && item.type !== "message") continue;
+		if (item.role !== "user") continue;
+		const signature = codexUserContentSignature(item.content);
+		if (!signature) continue;
+		counts.set(signature, (counts.get(signature) ?? 0) + 1);
+	}
+	return counts;
+}
+
 async function resolveCodexRetainedCandidates(
 	model: Model,
 	fallbackInput: Array<Record<string, unknown>>,
@@ -679,7 +714,19 @@ async function resolveCodexRetainedCandidates(
 		options.retainedUserMessages,
 		options.sessionId,
 	);
-	return [...(options.previousReplacementHistory ?? []), ...serialized];
+	const previous = options.previousReplacementHistory ?? [];
+	const previousUserCounts = collectCodexUserMessageSignatures(previous);
+	const deduped = serialized.filter(item => {
+		if (item.type !== undefined && item.type !== "message") return true;
+		if (item.role !== "user") return true;
+		const signature = codexUserContentSignature(item.content);
+		if (!signature) return true;
+		const remaining = previousUserCounts.get(signature) ?? 0;
+		if (remaining <= 0) return true;
+		previousUserCounts.set(signature, remaining - 1);
+		return false;
+	});
+	return [...previous, ...deduped];
 }
 
 /**

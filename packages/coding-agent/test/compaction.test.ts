@@ -977,6 +977,41 @@ describe("remote compaction setting", () => {
 		expect(summaryIndex).toBeLessThan(serialized.indexOf("Retained old user"));
 	});
 
+	it("does not duplicate a kept user turn already present in codex replacement history", () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		} as Model<"openai-codex-responses">;
+
+		const keptUser = createMessageEntry(createUserMessage("Kept user"));
+		const keptAssistant = createMessageEntry(
+			createOpenAiAssistantMessage("Kept answer", model, createMockUsage(0, 100, 4000, 0)),
+		);
+		const compaction = createCompactionEntry("Local compaction summary", keptUser.id);
+		compaction.preserveData = {
+			openaiRemoteCompaction: {
+				provider: "openai-codex",
+				replacementHistory: [
+					{ type: "message", role: "user", content: [{ type: "input_text", text: "Kept user" }] },
+					{ type: "compaction", encrypted_content: "opaque_checkpoint" },
+				],
+				compactionItem: { type: "compaction", encrypted_content: "opaque_checkpoint" },
+			},
+		};
+
+		const context = buildSessionContext([keptUser, keptAssistant, compaction]);
+		const input = convertCodexResponsesMessages(model, { messages: convertToLlm(context.messages) });
+		const serialized = JSON.stringify(input);
+
+		expect(serialized.match(/Kept user/g)?.length ?? 0).toBe(1);
+		expect(serialized).toContain("Kept answer");
+		expect(serialized).toContain("opaque_checkpoint");
+	});
+
 	it("preserves codex assistant text signature metadata in remote compaction history", async () => {
 		const baseModel = getBundledModel("openai", "gpt-5.1");
 		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
