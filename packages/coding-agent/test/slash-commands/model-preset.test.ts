@@ -218,6 +218,13 @@ describe("/model <preset> activation", () => {
 		expect(activateSpy).not.toHaveBeenCalled();
 	});
 
+	test("/modelpreset is explicitly unavailable over ACP instead of forwarding as a prompt", async () => {
+		const { output, runtime } = createRuntime();
+		const result = await executeAcpBuiltinSlashCommand("/modelpreset", runtime);
+		expect(result).toEqual({ consumed: true });
+		expect(output[0]).toContain("Slash command /modelpreset is unavailable over ACP");
+	});
+
 	test("/model <preset> activates the named profile for the session", async () => {
 		const { output, runtime } = createRuntime();
 		let titleNotified = 0;

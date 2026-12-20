@@ -1370,6 +1370,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "modelpreset",
 		description: "Switch to a saved model preset for this session",
+		acp: false,
 		handleTui: async (_command, runtime) => {
 			const { ctx } = runtime;
 			ctx.editor.setText("");

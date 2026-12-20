@@ -111,6 +111,7 @@ import {
 	logCredentialAutoImportFailures,
 	runExternalCredentialAutoImport,
 } from "../../setup/credential-auto-import";
+import { calculateTokensPerSecond } from "../components/status-line/token-rate";
 
 function credentialStoreOperationError(action: "Login" | "Logout", error: unknown): string {
 	const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
@@ -2040,6 +2041,27 @@ export class SelectorController {
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
 					activeModelProfile:
 						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+					roleRate: model => {
+						const last = this.ctx.session.messages.findLast(
+							message =>
+								message.role === "assistant" &&
+								message.provider === model.provider &&
+								message.model === model.id &&
+								message.stopReason !== "error" &&
+								message.stopReason !== "aborted",
+						);
+						return last?.role === "assistant" ? calculateTokensPerSecond([last], false) : null;
+					},
+					onRoleDefaultsChanged: async change => {
+						if (change.role === "default" && change.target === "modelRoles" && change.chain) {
+							this.ctx.session.setConfiguredModelChain?.("default", change.chain, "modelRoles");
+						}
+						refreshRoleAssignments();
+						this.ctx.statusLine.invalidate();
+						this.ctx.updateEditorBorderColor();
+						await this.ctx.notifyConfigChanged?.();
+						this.ctx.ui.requestRender();
+					},
 					isFastForProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForProvider(provider, supportsServiceTier),
 					isFastForSubagentProvider: (provider, supportsServiceTier) =>

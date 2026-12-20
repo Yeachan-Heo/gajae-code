@@ -22,7 +22,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@gajae-code/tui";
-import { sanitizeText } from "@gajae-code/utils";
+import { sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import {
 	type AutoroutingProviderOrderHint,
 	type AutoroutingSetup,
@@ -53,6 +53,7 @@ import type { GjcModelAssignmentTargetId, ModelRegistry } from "../../config/mod
 import {
 	GJC_MODEL_ASSIGNMENT_TARGET_IDS,
 	GJC_MODEL_ASSIGNMENT_TARGETS,
+	getKnownRoleIds,
 	isAuthenticated,
 	kNoAuth,
 	requiresExplicitThinkingChoice,
@@ -68,7 +69,7 @@ import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } fr
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { getProviderAuthHealth } from "../../config/provider-auth-health";
 import { compareRankedProviders, type ProviderAuthState } from "../../config/provider-ranking";
-import type { Settings } from "../../config/settings";
+import type { RawSettings, Settings, SettingsAtomicPatch } from "../../config/settings";
 import { type ThemeColor, theme } from "../../modes/theme/theme";
 import type { RoutingSettingsPreview } from "../../sdk/routing-settings";
 import { formatModelOnboardingInlineHint } from "../../setup/model-onboarding-guidance";
@@ -476,6 +477,55 @@ function isInheritedRoleSelector(value: string): boolean {
 /** Width bound for an unresolvable selector echoed back into the assignment menu. */
 const ROLE_BINDING_MAX_WIDTH = 48;
 
+const ROLE_SWITCH_LIMITS = [-1, 25000, 50000, 100000, 150000, 200000, 300000, 500000] as const;
+
+export type ModelRoleSettingsPath = "modelRoles" | "task.agentModelOverrides";
+
+interface ModelRoleTarget {
+	name: string;
+	path: ModelRoleSettingsPath;
+}
+
+interface ModelRoleRow {
+	role: ModelRoleTarget;
+	index: number;
+}
+
+interface ModelRoleEditRequest {
+	role: ModelRoleTarget;
+	index: number;
+	append: boolean;
+	existing: string[];
+}
+
+export interface ModelRoleDefaultsChange {
+	role?: string;
+	target?: ModelRoleSettingsPath;
+	chain?: string[];
+	cycleOrder?: string[];
+	thresholdTokens?: number;
+}
+
+function modelIdentity(model: Model): string {
+	return `${model.provider}/${model.id}`;
+}
+
+function splitRoleSelector(
+	value: string,
+	models: readonly Model[],
+): { base: string; effort: ThinkingLevel | undefined } {
+	const colon = value.lastIndexOf(":");
+	const effort =
+		colon > 0 && !models.some(model => modelIdentity(model) === value)
+			? parseThinkingLevel(value.slice(colon + 1))
+			: undefined;
+	return { base: effort ? value.slice(0, colon) : value, effort };
+}
+
+function cleanRoleText(value: string): string {
+	return sanitizeDisplayLine(value).replaceAll("\t", " ");
+}
+
 function getDefaultAliasThinkingLevel(value: string | undefined): ThinkingLevel | undefined {
 	const normalized = value?.trim();
 	if (!normalized?.startsWith("pi/default:")) return undefined;
@@ -626,6 +676,15 @@ export class ModelSelectorComponent extends Container {
 	#pickerEffort?: ThinkingLevel;
 	#roleIndex = 0;
 	#assigningRole?: GjcModelAssignmentTargetId;
+	#roleEditRequest?: ModelRoleEditRequest;
+	#newRoleName?: string;
+	#roleNotice = "";
+	#roleSaving = false;
+	#imageInputFilter = false;
+	#reasoningFilter = false;
+	#pinnedCompare?: Model;
+	#roleRate: (model: Model) => number | null = () => null;
+	#onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void | Promise<void>;
 
 	constructor(
 		tui: TUI,
@@ -660,6 +719,10 @@ export class ModelSelectorComponent extends Container {
 			isBillingDismissed?: (key: string) => boolean;
 			/** Test seam: record that a billing notice was shown/dismissed. */
 			markBillingDismissed?: (key: string) => void;
+			/** Per-model session output rate (tokens/sec) for picker comparison details. */
+			roleRate?: (model: Model) => number | null;
+			/** Called after this component atomically commits a role default edit. */
+			onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void | Promise<void>;
 		},
 	) {
 		super();
@@ -678,6 +741,8 @@ export class ModelSelectorComponent extends Container {
 		this.#isSmartRoutingStateUnknown = options?.smartRoutingStateUnknown;
 		this.#isBillingDismissed = (options as any)?.isBillingDismissed;
 		this.#markBillingDismissed = (options as any)?.markBillingDismissed;
+		this.#roleRate = options?.roleRate ?? (() => null);
+		this.#onRoleDefaultsChanged = options?.onRoleDefaultsChanged;
 		this.#currentModel = _currentModel;
 		this.#currentThinkingLevel = options?.currentThinkingLevel;
 		this.#activeModelProfile = options?.activeModelProfile;
@@ -857,6 +922,61 @@ export class ModelSelectorComponent extends Container {
 		});
 	}
 
+	#roleDescriptors(): ModelRoleTarget[] {
+		const roles: ModelRoleTarget[] = GJC_MODEL_ASSIGNMENT_TARGET_IDS.map(id => ({
+			name: id,
+			path: GJC_MODEL_ASSIGNMENT_TARGETS[id].settingsPath,
+		}));
+		const seen = new Set(roles.map(role => role.name));
+		const add = (name: string): void => {
+			if (!name || name in Object.prototype || seen.has(name)) return;
+			seen.add(name);
+			roles.push({ name, path: "modelRoles" });
+		};
+		for (const name of getKnownRoleIds(this.#settings)) add(name);
+		for (const name of this.#settings.getGlobal("cycleOrder") ?? []) add(name);
+		for (const name of Object.keys(this.#settings.getGlobal("modelRoles") ?? {})) add(name);
+		return roles;
+	}
+
+	#globalRoleValue(role: ModelRoleTarget): ModelSelectorValue | undefined {
+		return role.path === "modelRoles"
+			? this.#settings.getGlobal("modelRoles")?.[role.name]
+			: this.#settings.getGlobal("task.agentModelOverrides")?.[role.name];
+	}
+
+	#globalRoleChain(role: ModelRoleTarget): string[] {
+		return normalizeModelSelectorValue(this.#globalRoleValue(role));
+	}
+
+	#roleRows(): ModelRoleRow[] {
+		const rows: ModelRoleRow[] = [];
+		for (const role of this.#roleDescriptors()) {
+			const count = Math.max(1, this.#globalRoleChain(role).length);
+			for (let index = 0; index < count; index++) rows.push({ role, index });
+		}
+		return rows;
+	}
+
+	#roleAvailableModels(role: ModelRoleTarget): Model[] {
+		const models =
+			this.#scopedModels.length > 0
+				? this.#scopedModels.map(scoped => scoped.model)
+				: this.#modelRegistry.getAvailable(this.#authSessionId);
+		return models.filter(model =>
+			role.name === "image"
+				? (model.output?.includes("image") ?? false)
+				: !model.output || model.output.includes("text"),
+		);
+	}
+
+	#focusRoleRow(roleName: string, index: number): void {
+		const rows = this.#roleRows();
+		const exact = rows.findIndex(row => row.role.name === roleName && row.index === index);
+		const roleOnly = rows.findIndex(row => row.role.name === roleName);
+		this.#roleIndex = Math.max(0, exact >= 0 ? exact : roleOnly);
+	}
+
 	#loadRoleModels(): RoleAssignments {
 		const roles: RoleAssignments = {};
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
@@ -866,15 +986,15 @@ export class ModelSelectorComponent extends Container {
 			? this.#modelRegistry.getModelProfile(this.#activeModelProfile)
 			: undefined;
 		const activeProfileBindings = activeProfile ? resolveProfileBindings(activeProfile) : undefined;
-		for (const role of GJC_MODEL_ASSIGNMENT_TARGET_IDS) {
-			const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+		for (const roleTarget of this.#roleDescriptors()) {
+			const role = roleTarget.name;
 			const roleValue =
-				target.settingsPath === "modelRoles" ? this.#settings.getModelRole(role) : agentModelOverrides[role];
+				roleTarget.path === "modelRoles" ? this.#settings.getModelRole(role) : agentModelOverrides[role];
 			if (!roleValue) continue;
 			const profileOwnsRole =
 				role === "default"
 					? activeProfileBindings?.defaultSelector !== undefined
-					: target.settingsPath === "modelRoles"
+					: roleTarget.path === "modelRoles"
 						? Object.hasOwn(activeProfileBindings?.modelRoles ?? {}, role)
 						: Object.hasOwn(activeProfileBindings?.agentModelOverrides ?? {}, role);
 
@@ -1245,7 +1365,7 @@ export class ModelSelectorComponent extends Container {
 		tabBar.onTabChange = (_tab, index) => {
 			this.#pickerEffort = undefined;
 			this.#activeTabIndex = index;
-			if (this.#getActiveTabId() === ROLES_TAB && this.#assigningRole) {
+			if (this.#getActiveTabId() === ROLES_TAB && (this.#assigningRole || this.#roleEditRequest)) {
 				this.#returnToRoles();
 				return;
 			}
@@ -1261,11 +1381,8 @@ export class ModelSelectorComponent extends Container {
 		this.#headerContainer.addChild({
 			invalidate() {},
 			render: width => {
-				const title = this.#assigningRole
-					? `Assign ${this.#assigningRole}`
-					: this.#temporaryOnly
-						? "Session model"
-						: "Models";
+				const pickingRole = this.#assigningRole ?? this.#roleEditRequest?.role.name;
+				const title = pickingRole ? `Assign ${pickingRole}` : this.#temporaryOnly ? "Session model" : "Models";
 				const profile = this.#activeModelProfile;
 				const definition = profile ? this.#getProfileByName(profile) : undefined;
 				const preset = profile
@@ -1294,15 +1411,14 @@ export class ModelSelectorComponent extends Container {
 		];
 		if (!roles && !this.#pendingActionItem && !this.#pendingThinkingChoice) {
 			const hint = this.#temporaryOnly ? "Enter switch · Alt+←/→ effort" : "Enter assign";
-			body.push(
-				theme.fg(
-					"dim",
-					truncateToWidth(
-						`${hint} · Esc ${this.#assigningRole ? "back" : "cancel"} · ↑↓ move · PgUp/PgDn page · @role filter`,
-						bodyWidth,
-					),
-				),
-			);
+			const picking = this.#assigningRole || this.#roleEditRequest;
+			const extra = this.#temporaryOnly ? "" : " · Ctrl+V image · Ctrl+R reasoning · Ctrl+P pin";
+			for (const line of this.#wrapHintText(
+				`${hint} · Esc ${picking ? "back" : "cancel"} · ↑↓ move · PgUp/PgDn page · @role filter${extra}`,
+				bodyWidth,
+			)) {
+				body.push(theme.fg("dim", line));
+			}
 		}
 		if (this.#scopedModels.length)
 			body.push(theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth)));
@@ -1330,36 +1446,139 @@ export class ModelSelectorComponent extends Container {
 		return [...border, ...body, ...border];
 	}
 
+	#wrapHintText(text: string, width: number): string[] {
+		if (width <= 0) return [];
+		const tokens = text
+			.split(" · ")
+			.map(token => token.trim())
+			.filter(Boolean);
+		const lines: string[] = [];
+		let line = "";
+		for (const token of tokens) {
+			const candidate = line ? `${line} · ${token}` : token;
+			if (line && visibleWidth(candidate) > width) {
+				lines.push(theme.fg("dim", truncateToWidth(line, width)));
+				line = token;
+			} else {
+				line = candidate;
+			}
+		}
+		if (line) lines.push(theme.fg("dim", truncateToWidth(line, width)));
+		return lines;
+	}
+
 	#renderRoles(width: number): string[] {
-		const rows = GJC_MODEL_ASSIGNMENT_TARGET_IDS.map((role, index) => {
-			const selected = index === this.#roleIndex;
-			const binding = this.#formatRoleBinding(role);
+		const rows = this.#roleRows();
+		if (rows.length === 0) {
+			return [
+				theme.fg("muted", truncateToWidth("  Role       Model / thinking", width)),
+				theme.fg("muted", truncateToWidth("No roles", width)),
+			];
+		}
+		this.#roleIndex = Math.max(0, Math.min(this.#roleIndex, rows.length - 1));
+		const maxVisible = 12;
+		const start = Math.max(0, Math.min(this.#roleIndex - Math.floor(maxVisible / 2), rows.length - maxVisible));
+		const end = Math.min(rows.length, start + maxVisible);
+		const lines: string[] = [theme.fg("muted", truncateToWidth("  Role       Model / thinking", width))];
+		for (let i = start; i < end; i++) {
+			const row = rows[i];
+			if (!row) continue;
+			const selected = i === this.#roleIndex;
+			const binding =
+				row.index === 0 ? this.#formatRoleBindingFor(row.role) : this.#formatRoleChainEntry(row.role, row.index);
 			const label =
-				binding === "unset" ? "Unassigned" : binding.startsWith("inherits") ? `Auto · ${binding}` : binding;
-			return theme.fg(
-				selected ? "accent" : "text",
-				truncateToWidth(`${selected ? "›" : " "} ${role.padEnd(11)}${label}`, width),
+				row.index > 0
+					? binding
+					: binding === "unset"
+						? "Unassigned"
+						: binding.startsWith("inherits")
+							? `Auto · ${binding}`
+							: binding;
+			const rawLabel =
+				row.index === 0
+					? cleanRoleText(row.role.name)
+					: `  ${row.role.name === "image" ? "alt" : "retry"} ${row.index}`;
+			const roleLabel = truncateToWidth(rawLabel, 11);
+			const pad = " ".repeat(Math.max(1, 11 - visibleWidth(roleLabel)));
+			lines.push(
+				theme.fg(
+					selected ? "accent" : "text",
+					truncateToWidth(`${selected ? "›" : " "} ${roleLabel}${pad}${label}`, width),
+				),
 			);
-		});
-		return [
-			theme.fg("muted", truncateToWidth("  Role       Model / thinking", width)),
-			...rows,
-			theme.fg("dim", truncateToWidth("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all", width)),
-		];
+		}
+		if (rows.length > maxVisible) {
+			lines.push(theme.fg("dim", truncateToWidth(`  (${this.#roleIndex + 1}/${rows.length})`, width)));
+		}
+		const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
+		const limit = this.#settings.getGlobal("compaction.thresholdTokens") ?? -1;
+		lines.push(
+			theme.fg("dim", truncateToWidth(`Cycle: ${cleanRoleText(cycle.join(" > ")) || "none"}`, width)),
+			theme.fg("dim", truncateToWidth(`Compaction: ${limit < 0 ? "default" : `${limit} tokens`}`, width)),
+		);
+		if (this.#newRoleName !== undefined) {
+			lines.push(
+				theme.fg("accent", truncateToWidth(`New role: ${this.#newRoleName}_`, width)),
+				theme.fg("dim", truncateToWidth("Enter pick · Esc cancel", width)),
+			);
+		}
+		if (this.#roleNotice) {
+			lines.push(theme.fg("warning", truncateToWidth(this.#roleNotice, width)));
+		}
+		const selectedRow = rows[this.#roleIndex];
+		const image = selectedRow?.role.name === "image";
+		if (image) {
+			lines.push(
+				theme.fg("dim", truncateToWidth("Image: skip unavailable models only; no retry on request failure", width)),
+			);
+		}
+		if (this.#newRoleName === undefined) {
+			const hints = [
+				"Enter pick",
+				image ? "f add alternative" : "f add retry",
+				"t thinking",
+				"x clear",
+				"[ ] reorder",
+				"c cycle",
+				"l limit",
+				"n new role",
+				"F2 presets",
+				"Esc cancel",
+				"Tab scope",
+				"↑↓ move",
+				"Type to search all",
+			];
+			lines.push(...this.#wrapHintText(hints.join(" · "), width));
+		}
+		return lines;
 	}
 
 	#returnToRoles(): void {
 		this.#assigningRole = undefined;
+		this.#roleEditRequest = undefined;
+		this.#newRoleName = undefined;
+		this.#roleNotice = "";
 		this.#imageRoleFilter = false;
-		this.#activeTabIndex = 0;
+		this.#imageInputFilter = false;
+		this.#reasoningFilter = false;
+		this.#pinnedCompare = undefined;
+		const rolesIndex = this.#providers.findIndex(tab => tab.id === ROLES_TAB);
+		this.#activeTabIndex = rolesIndex >= 0 ? rolesIndex : 0;
 		this.#setSearchInputValue("");
 		this.#updateTabBar();
 		this.#applyTabFilter();
+		this.#requestRender();
 	}
 
 	#openAllModels(role?: GjcModelAssignmentTargetId): void {
 		this.#assigningRole = role;
+		this.#roleEditRequest = undefined;
+		this.#newRoleName = undefined;
+		this.#roleNotice = "";
 		this.#imageRoleFilter = role === "image";
+		this.#imageInputFilter = false;
+		this.#reasoningFilter = false;
+		this.#pinnedCompare = undefined;
 		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
 		this.#selectedIndex = 0;
 		this.#setSearchInputValue("");
@@ -1372,6 +1591,219 @@ export class ModelSelectorComponent extends Container {
 				this.#selectedIndex = index;
 				this.#updateList();
 			}
+		}
+	}
+
+	#openRoleChainPicker(role: ModelRoleTarget, index: number, append: boolean): void {
+		this.#roleNotice = "";
+		const existing = this.#globalRoleChain(role);
+		if (append && existing.length === 0) {
+			this.#roleNotice = "Pick a primary first";
+			this.#requestRender();
+			return;
+		}
+		this.#roleEditRequest = { role, index: append ? existing.length : index, append, existing };
+		this.#assigningRole = undefined;
+		this.#imageRoleFilter = role.name === "image";
+		this.#imageInputFilter = false;
+		this.#reasoningFilter = false;
+		this.#pinnedCompare = undefined;
+		const allIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+		this.#activeTabIndex = allIndex >= 0 ? allIndex : 0;
+		this.#selectedIndex = 0;
+		this.#setSearchInputValue("");
+		this.#updateTabBar();
+		this.#applyTabFilter();
+		const models = this.#roleAvailableModels(role);
+		const current = append ? undefined : splitRoleSelector(existing[index] ?? "", models).base;
+		if (current) {
+			const selected = this.#filteredModels.findIndex(item => modelIdentity(item.model) === current);
+			if (selected >= 0) {
+				this.#selectedIndex = selected;
+				this.#updateList();
+			}
+		}
+	}
+
+	async #commitRoleDefaults(
+		buildPatches: (current: Readonly<RawSettings>) => readonly SettingsAtomicPatch[],
+		change: ModelRoleDefaultsChange,
+		focus?: { role: string; index: number },
+	): Promise<void> {
+		this.#roleNotice = "Saving…";
+		this.#roleSaving = true;
+		this.#requestRender();
+		try {
+			await this.#settings.commitAtomicBatchWithCurrent(current => buildPatches(current));
+		} catch {
+			this.#roleSaving = false;
+			this.#roleNotice = "Save failed; check config or reopen";
+			if (focus) this.#focusRoleRow(focus.role, focus.index);
+			this.#requestRender();
+			return;
+		}
+		this.#rebuildRoleModels();
+		if (focus) this.#focusRoleRow(focus.role, focus.index);
+		this.#roleNotice = "";
+		try {
+			await this.#onRoleDefaultsChanged?.(change);
+		} catch {
+			// Settings are already durable; a runtime refresh failure must not show a failed save.
+		} finally {
+			this.#roleSaving = false;
+		}
+		this.#requestRender();
+	}
+
+	#commitRoleChain(role: ModelRoleTarget, chain: string[], focusIndex: number): void {
+		void this.#commitRoleDefaults(
+			current => {
+				const raw =
+					role.path === "modelRoles"
+						? current.modelRoles
+						: (current.task as Record<string, unknown> | undefined)?.agentModelOverrides;
+				if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) {
+					throw new Error("invalid role config");
+				}
+				const next: Record<string, ModelSelectorValue> = {
+					...(raw as Record<string, ModelSelectorValue> | undefined),
+				};
+				if (chain.length > 0) next[role.name] = chain.length === 1 ? chain[0]! : [...chain];
+				else delete next[role.name];
+				return [{ path: role.path, op: "set", value: next }];
+			},
+			{ role: role.name, target: role.path, chain: [...chain] },
+			{ role: role.name, index: focusIndex },
+		);
+	}
+
+	#commitCycleOrder(cycleOrder: string[], focus: { role: string; index: number }): void {
+		void this.#commitRoleDefaults(
+			() => [{ path: "cycleOrder", op: "set", value: [...cycleOrder] }],
+			{ cycleOrder: [...cycleOrder] },
+			focus,
+		);
+	}
+
+	#commitThreshold(thresholdTokens: number, focus: { role: string; index: number }): void {
+		void this.#commitRoleDefaults(
+			() => [{ path: "compaction.thresholdTokens", op: "set", value: thresholdTokens }],
+			{ thresholdTokens },
+			focus,
+		);
+	}
+
+	#handleRoleChainPick(item: ModelItem | CanonicalModelItem): void {
+		const request = this.#roleEditRequest;
+		if (!request) return;
+		const { role } = request;
+		const models = this.#roleAvailableModels(role);
+		const chosen = modelIdentity(item.model);
+		const chain = [...request.existing];
+		const target = request.append ? chain.length : request.index;
+		this.#roleEditRequest = undefined;
+		this.#returnToRoles();
+		if (!models.some(model => modelIdentity(model) === chosen)) {
+			this.#roleNotice = "Model no longer available";
+			this.#requestRender();
+			return;
+		}
+		if (chain.some((selector, i) => i !== target && splitRoleSelector(selector, models).base === chosen)) {
+			this.#roleNotice = "Already in chain";
+			this.#requestRender();
+			return;
+		}
+		if (request.append) {
+			chain.push(chosen);
+		} else if (splitRoleSelector(chain[target] ?? "", models).base !== chosen) {
+			chain[target] = chosen;
+		}
+		this.#commitRoleChain(role, chain, target);
+	}
+
+	#handleRoleRowAction(keyData: string, row: ModelRoleRow): void {
+		const { role, index } = row;
+		const chain = this.#globalRoleChain(role);
+		const focus = { role: role.name, index };
+		if (keyData === "f") {
+			this.#openRoleChainPicker(role, chain.length, true);
+			return;
+		}
+		if (keyData === "x") {
+			if (chain.length === 0) return;
+			if (index === 0) chain.length = 0;
+			else chain.splice(index, 1);
+			const focusIndex = index === 0 ? 0 : Math.max(1, index - 1);
+			this.#commitRoleChain(role, chain, focusIndex);
+			return;
+		}
+		if (keyData === "t") {
+			const raw = chain[index];
+			if (raw === undefined) {
+				this.#roleNotice = "No selectable effort";
+				this.#requestRender();
+				return;
+			}
+			const models = this.#roleAvailableModels(role);
+			const { base, effort } = splitRoleSelector(raw, models);
+			let model = models.find(candidate => modelIdentity(candidate) === base);
+			if (!model) {
+				const resolved = resolveModelRoleValue(base, models, {
+					settings: this.#settings,
+					matchPreferences: { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() },
+					modelRegistry: this.#modelRegistry,
+					credentialSessionId: this.#authSessionId,
+				});
+				model = resolved.model;
+			}
+			const levels = model ? [ThinkingLevel.Inherit, ...getSelectableThinkingLevels(model)] : [];
+			if (levels.length < 2) {
+				this.#roleNotice = "No selectable effort";
+				this.#requestRender();
+				return;
+			}
+			const current = Math.max(0, levels.indexOf(effort ?? ThinkingLevel.Inherit));
+			chain[index] = formatModelSelectorValue(base, levels[(current + 1) % levels.length]);
+			this.#commitRoleChain(role, chain, index);
+			return;
+		}
+		if (keyData === "c") {
+			if (role.path !== "modelRoles" || role.name === "image") {
+				this.#roleNotice = "Cycle uses text model roles only";
+				this.#requestRender();
+				return;
+			}
+			const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
+			const next = cycle.includes(role.name) ? cycle.filter(name => name !== role.name) : [...cycle, role.name];
+			this.#commitCycleOrder(next, focus);
+			return;
+		}
+		if (keyData === "[" || keyData === "]") {
+			const delta = keyData === "[" ? -1 : 1;
+			if (index > 0) {
+				const to = index + delta;
+				if (to < 1 || to >= chain.length) return;
+				[chain[index], chain[to]] = [chain[to]!, chain[index]!];
+				this.#commitRoleChain(role, chain, to);
+				return;
+			}
+			if (role.path !== "modelRoles" || role.name === "image") {
+				this.#roleNotice = "Cycle uses text model roles only";
+				this.#requestRender();
+				return;
+			}
+			const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
+			const from = cycle.indexOf(role.name);
+			if (from < 0) {
+				this.#roleNotice = "Add to cycle first (c)";
+				this.#requestRender();
+				return;
+			}
+			const to = from + delta;
+			if (to < 0 || to >= cycle.length) return;
+			[cycle[from], cycle[to]] = [cycle[to]!, cycle[from]!];
+			this.#commitCycleOrder(cycle, focus);
+			return;
 		}
 	}
 
@@ -1409,6 +1841,14 @@ export class ModelSelectorComponent extends Container {
 			baseModels = baseModels.filter(m => !m.model.output || m.model.output.includes("text"));
 			baseCanonicalModels = baseCanonicalModels.filter(m => !m.model.output || m.model.output.includes("text"));
 		}
+		if (this.#imageInputFilter) {
+			baseModels = baseModels.filter(m => m.model.input.includes("image"));
+			baseCanonicalModels = baseCanonicalModels.filter(m => m.model.input.includes("image"));
+		}
+		if (this.#reasoningFilter) {
+			baseModels = baseModels.filter(m => m.model.reasoning);
+			baseCanonicalModels = baseCanonicalModels.filter(m => m.model.reasoning);
+		}
 		if (activeProviderId) {
 			baseModels = baseModels.filter(m => m.provider === activeProviderId);
 		}
@@ -1421,7 +1861,9 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (query.startsWith("@")) {
 			const roleQuery = query.slice(1).trim().toLowerCase();
-			const roles = GJC_MODEL_ASSIGNMENT_TARGET_IDS.filter(role => role.includes(roleQuery));
+			const roles = this.#roleDescriptors()
+				.map(role => role.name)
+				.filter(role => role.includes(roleQuery));
 			const assigned = (item: ModelItem | CanonicalModelItem) =>
 				roles.some(role => {
 					const assignment = this.#roles[role];
@@ -2654,6 +3096,9 @@ export class ModelSelectorComponent extends Container {
 
 			if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model))
 				line += theme.fg("success", " · current");
+			if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) {
+				line += theme.fg("dim", " · pinned");
+			}
 			this.#listContainer.addChild({ invalidate() {}, render: width => [truncateToWidth(line, width)] });
 		}
 
@@ -2704,6 +3149,43 @@ export class ModelSelectorComponent extends Container {
 					0,
 				),
 			);
+			const detailNumber = (value: number): string =>
+				Number.isFinite(value) && value >= 0 ? String(value) : "unknown";
+			const formatRate = (model: Model): string => {
+				try {
+					const rate = this.#roleRate(model);
+					return rate !== null && Number.isFinite(rate) && rate >= 0 ? `${rate.toFixed(1)} tok/s` : "unknown";
+				} catch {
+					return "unknown";
+				}
+			};
+			const costSummary = (model: Model): string => {
+				if (!model.cost) return "unavailable";
+				return `$/1M in ${detailNumber(model.cost.input)} out ${detailNumber(model.cost.output)} · Cache R ${detailNumber(model.cost.cacheRead)} W ${detailNumber(model.cost.cacheWrite)}`;
+			};
+			const addDetailLine = (text: string, color: "dim" | "muted" | "warning" = "dim"): void => {
+				this.#listContainer.addChild({
+					invalidate() {},
+					render: width => [theme.fg(color, truncateToWidth(text, width))],
+				});
+			};
+			addDetailLine(`  Catalog ${costSummary(selected.model)}`);
+			addDetailLine(`  Session output: ${formatRate(selected.model)}`);
+			if (this.#imageInputFilter || this.#reasoningFilter) {
+				const filters = [
+					this.#imageInputFilter ? "image input" : undefined,
+					this.#reasoningFilter ? "reasoning" : undefined,
+				].filter(Boolean);
+				addDetailLine(`  Filters: ${filters.join(" · ")}`, "warning");
+			}
+			if (this.#pinnedCompare) {
+				const pinned = this.#pinnedCompare;
+				addDetailLine(`  Pinned comparison: ${sanitizeText(modelIdentity(pinned)).replace(/\s+/g, " ").trim()}`);
+				addDetailLine(`  Pinned ${costSummary(pinned)}`);
+				addDetailLine(
+					`  Pinned context ${detailNumber(pinned.contextWindow)} · max output ${detailNumber(pinned.maxTokens)} · Session ${formatRate(pinned)}`,
+				);
+			}
 			if (this.#pendingThinkingChoice) {
 				this.#renderThinkingMenu(this.#pendingThinkingChoice);
 			} else if (this.#pendingActionItem) {
@@ -2743,17 +3225,23 @@ export class ModelSelectorComponent extends Container {
 	 * for role badges.
 	 */
 	#formatRoleBinding(role: GjcModelAssignmentTargetId): string {
-		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+		return this.#formatRoleBindingFor({
+			name: role,
+			path: GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath,
+		});
+	}
+
+	#formatRoleBindingFor(role: ModelRoleTarget): string {
 		const configured =
-			target.settingsPath === "modelRoles"
-				? this.#settings.getModelRole(role)
-				: this.#settings.get("task.agentModelOverrides")[role];
+			role.path === "modelRoles"
+				? this.#settings.getModelRole(role.name)
+				: this.#settings.get("task.agentModelOverrides")[role.name];
 		const selectors = normalizeModelSelectorValue(configured);
 		const head = selectors[0];
-		const assigned = this.#roles[role];
+		const assigned = this.#roles[role.name];
 		if (!head) {
 			if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel);
-			return role === "default" ? "unset" : "inherits default";
+			return role.name === "default" ? "unset" : "inherits default";
 		}
 		const inheritedThinkingLevel = getDefaultAliasThinkingLevel(head);
 		const isInheritedAlias = head === "pi/default" || inheritedThinkingLevel !== undefined;
@@ -2763,13 +3251,36 @@ export class ModelSelectorComponent extends Container {
 		// inheritance. A fallback chain merely headed by the alias is NOT inherited —
 		// resolution can advance to a tail entry — so it falls through to the resolved
 		// binding below.
-		if (role !== "default" && selectors.length === 1 && isInheritedAlias) {
+		if (role.name !== "default" && selectors.length === 1 && isInheritedAlias) {
 			return inheritedThinkingLevel ? `inherits default (${inheritedThinkingLevel})` : "inherits default";
 		}
 		if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel);
 		// Configured selectors are permissively validated, so bound and sanitize the raw
 		// value before it reaches the terminal.
 		const displayed = truncateToWidth(sanitizeText(head).replace(/\s+/g, " ").trim(), ROLE_BINDING_MAX_WIDTH);
+		return `${displayed} (unavailable)`;
+	}
+
+	#formatRoleChainEntry(role: ModelRoleTarget, index: number): string {
+		const raw = this.#globalRoleChain(role)[index];
+		if (!raw) return role.name === "default" ? "unset" : "inherits default";
+		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
+		const resolved = resolveModelRoleValue(raw, allModels, {
+			settings: this.#settings,
+			matchPreferences: { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() },
+			modelRegistry: this.#modelRegistry,
+			aliasIntent: this.#activeModelProfile ? "preset-equivalent" : undefined,
+			credentialSessionId: this.#authSessionId,
+		});
+		if (resolved.model) {
+			return this.#formatAssignedModelLabel(
+				resolved.model,
+				resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined
+					? resolved.thinkingLevel
+					: ThinkingLevel.Inherit,
+			);
+		}
+		const displayed = truncateToWidth(cleanRoleText(raw).replace(/\s+/g, " ").trim(), ROLE_BINDING_MAX_WIDTH);
 		return `${displayed} (unavailable)`;
 	}
 
@@ -2825,6 +3336,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	handleInput(keyData: string): void {
+		if (this.#roleSaving) return;
 		if (this.#viewMode === "smart-routing") {
 			if (this.#smartRoutingPanel) {
 				this.#smartRoutingPanel.handleInput(keyData);
@@ -2868,6 +3380,137 @@ export class ModelSelectorComponent extends Container {
 			return;
 		}
 
+		if (this.#getActiveTabId() === ROLES_TAB) {
+			const bindings = getKeybindings();
+			const rows = this.#roleRows();
+			const count = rows.length;
+			const up = bindings.matches(keyData, "tui.select.up");
+			const down = bindings.matches(keyData, "tui.select.down");
+			const pageUp = bindings.matches(keyData, "tui.select.pageUp");
+			const pageDown = bindings.matches(keyData, "tui.select.pageDown");
+			if (this.#newRoleName !== undefined) {
+				if (matchesKey(keyData, "backspace")) {
+					this.#newRoleName = this.#newRoleName.slice(0, -1);
+					this.#requestRender();
+				} else if (bindings.matches(keyData, "tui.select.cancel") || matchesKey(keyData, "escape")) {
+					this.#newRoleName = undefined;
+					this.#roleNotice = "";
+					this.#requestRender();
+				} else if (bindings.matches(keyData, "tui.select.confirm") || keyData === "\n" || keyData === "\r") {
+					const name = this.#newRoleName;
+					if (
+						!/^[a-z][a-z0-9_-]*$/.test(name) ||
+						name in Object.prototype ||
+						this.#roleDescriptors().some(role => role.name === name)
+					) {
+						this.#roleNotice = "Choose a unique lowercase name";
+						this.#requestRender();
+						return;
+					}
+					this.#newRoleName = undefined;
+					this.#roleNotice = "";
+					this.#openRoleChainPicker({ name, path: "modelRoles" }, 0, false);
+				} else if (/^[a-z0-9_-]$/.test(keyData) && this.#newRoleName.length < 32) {
+					this.#newRoleName += keyData;
+					this.#requestRender();
+				}
+				return;
+			}
+			if (this.#tabBar?.handleInput(keyData)) {
+				this.#roleNotice = "";
+				return;
+			}
+			if (up || down) {
+				if (count === 0) return;
+				this.#roleIndex = (this.#roleIndex + (up ? -1 : 1) + count) % count;
+				this.#requestRender();
+				return;
+			}
+			if (pageUp || pageDown) {
+				if (count === 0) return;
+				this.#roleIndex = pageUp ? 0 : count - 1;
+				this.#requestRender();
+				return;
+			}
+			if (bindings.matches(keyData, "tui.select.cancel") || matchesKey(keyData, "escape")) {
+				this.#onCancelCallback();
+				return;
+			}
+			if (matchesKey(keyData, "f2")) {
+				this.#viewMode = "presets";
+				this.#renderPresetLanding();
+				void this.#initializePresetLanding();
+				return;
+			}
+			if (bindings.matches(keyData, "tui.select.confirm") || keyData === "\n" || keyData === "\r") {
+				const row = rows[this.#roleIndex];
+				if (!row) return;
+				if (row.index > 0) {
+					this.#openRoleChainPicker(row.role, row.index, false);
+					return;
+				}
+				if (!(row.role.name in GJC_MODEL_ASSIGNMENT_TARGETS)) {
+					this.#openRoleChainPicker(row.role, 0, false);
+					return;
+				}
+				this.#openAllModels(row.role.name as GjcModelAssignmentTargetId);
+				return;
+			}
+			if (keyData === "n") {
+				this.#newRoleName = "";
+				this.#roleNotice = "";
+				this.#requestRender();
+				return;
+			}
+			if (keyData === "l") {
+				const row = rows[this.#roleIndex];
+				if (!row) return;
+				const limit = this.#settings.getGlobal("compaction.thresholdTokens") ?? -1;
+				const index = ROLE_SWITCH_LIMITS.indexOf(limit as (typeof ROLE_SWITCH_LIMITS)[number]);
+				const next = ROLE_SWITCH_LIMITS[(index + 1 + ROLE_SWITCH_LIMITS.length) % ROLE_SWITCH_LIMITS.length] ?? -1;
+				this.#commitThreshold(next, { role: row.role.name, index: row.index });
+				return;
+			}
+			if (
+				keyData === "f" ||
+				keyData === "t" ||
+				keyData === "x" ||
+				keyData === "c" ||
+				keyData === "[" ||
+				keyData === "]"
+			) {
+				const row = rows[this.#roleIndex];
+				if (row) this.#handleRoleRowAction(keyData, row);
+				return;
+			}
+			if (isPrintableCharacter(keyData)) {
+				this.#openAllModels();
+				this.#searchInput.handleInput(keyData);
+				this.#filterModels(this.#searchInput.getValue());
+			}
+			return;
+		}
+
+		if (matchesKey(keyData, "ctrl+v") || matchesKey(keyData, "ctrl+r") || matchesKey(keyData, "ctrl+p")) {
+			if (matchesKey(keyData, "ctrl+v")) {
+				this.#imageInputFilter = !this.#imageInputFilter;
+				this.#selectedIndex = 0;
+				this.#filterModels(this.#searchInput.getValue());
+			} else if (matchesKey(keyData, "ctrl+r")) {
+				this.#reasoningFilter = !this.#reasoningFilter;
+				this.#selectedIndex = 0;
+				this.#filterModels(this.#searchInput.getValue());
+			} else {
+				const item = this.#getSelectedItem();
+				if (item) {
+					this.#pinnedCompare =
+						this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model) ? undefined : item.model;
+					this.#updateList();
+				}
+			}
+			return;
+		}
+
 		// Tab bar navigation
 		if (this.#tabBar?.handleInput(keyData)) {
 			return;
@@ -2878,25 +3521,6 @@ export class ModelSelectorComponent extends Container {
 		const down = bindings.matches(keyData, "tui.select.down");
 		const pageUp = bindings.matches(keyData, "tui.select.pageUp");
 		const pageDown = bindings.matches(keyData, "tui.select.pageDown");
-		if (this.#getActiveTabId() === ROLES_TAB) {
-			const count = GJC_MODEL_ASSIGNMENT_TARGET_IDS.length;
-			if (up || down) this.#roleIndex = (this.#roleIndex + (up ? -1 : 1) + count) % count;
-			else if (pageUp || pageDown) this.#roleIndex = pageUp ? 0 : count - 1;
-			else if (bindings.matches(keyData, "tui.select.cancel")) this.#onCancelCallback();
-			else if (matchesKey(keyData, "f2")) {
-				this.#viewMode = "presets";
-				this.#renderPresetLanding();
-				void this.#initializePresetLanding();
-			} else if (!this.#tabBar) return;
-			else if (bindings.matches(keyData, "tui.select.confirm") || keyData === "\n")
-				this.#openAllModels(GJC_MODEL_ASSIGNMENT_TARGET_IDS[this.#roleIndex]);
-			else if (isPrintableCharacter(keyData)) {
-				this.#openAllModels();
-				this.#searchInput.handleInput(keyData);
-				this.#filterModels(this.#searchInput.getValue());
-			}
-			return;
-		}
 		if (up || down || pageUp || pageDown) {
 			const itemCount = this.#isCanonicalTab() ? this.#filteredCanonicalModels.length : this.#filteredModels.length;
 			if (itemCount === 0) return;
@@ -2922,7 +3546,7 @@ export class ModelSelectorComponent extends Container {
 
 		// Escape or Ctrl+C - close selector
 		if (getKeybindings().matches(keyData, "tui.select.cancel")) {
-			if (this.#assigningRole) {
+			if (this.#assigningRole || this.#roleEditRequest) {
 				this.#returnToRoles();
 				return;
 			}
@@ -3182,6 +3806,10 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#beginActionMenuOrSelect(item: ModelItem | CanonicalModelItem): void {
+		if (this.#roleEditRequest) {
+			this.#handleRoleChainPick(item);
+			return;
+		}
 		if (this.#assigningRole) {
 			this.#handleSelect(item, this.#assigningRole);
 			return;
