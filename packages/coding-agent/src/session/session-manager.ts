@@ -112,6 +112,7 @@ import {
 	type EntryPatchRecord as StoredEntryPatchRecord,
 } from "../sdk/session-readonly/format";
 import {
+	canonicalDeviceId,
 	captureManagedFileNoFollow,
 	captureManagedFilePrefixNoFollow,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
@@ -7720,7 +7721,7 @@ export function readAuthorizedProjectSessionTranscript(
 				if (expected.size > BigInt(maxBytes)) return undefined;
 				captured = captureManagedFilePrefixNoFollow(candidate, maxBytes + 1);
 				if (
-					captured.identity.dev !== BigInt.asUintN(64, expected.dev) ||
+					captured.identity.dev !== canonicalDeviceId(expected.dev) ||
 					captured.identity.ino !== BigInt.asUintN(64, expected.ino) ||
 					captured.identity.nlink !== expected.nlink ||
 					captured.identity.size !== Number(expected.size) ||
