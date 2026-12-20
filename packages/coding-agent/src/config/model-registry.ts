@@ -1589,6 +1589,14 @@ function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boole
 	);
 }
 
+// Catalog formats whose wire rows need policy-only admission signals: a cached
+// Model cannot be re-admitted, so offline refreshes must prove current provenance
+// and authoritative refreshes replace the provider's discovered catalog.
+function usesStrictCatalogFormat(providerConfig: DiscoveryProviderConfig): boolean {
+	const format = providerConfig.discovery.catalogFormat;
+	return format === "kunavo" || format === "aigrow";
+}
+
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
  * identity: non-secret credential evidence, normalized endpoint, effective
@@ -1633,6 +1641,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
+		...(providerConfig.discovery.catalogFormat === "aigrow" ? { aigrowCatalog: "text-v1" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -5895,10 +5904,10 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
-			// A verified offline Kunavo snapshot can retract dynamic IDs without
+			// A verified offline strict-catalog snapshot can retract dynamic IDs without
 			// establishing new online credential evidence.
 			const replacesOfflineCatalog =
-				provider.discovery.catalogFormat === "kunavo" &&
+				usesStrictCatalogFormat(provider) &&
 				state?.status === "cached" &&
 				!state.stale &&
 				state.error === undefined;
@@ -5931,9 +5940,11 @@ export class ModelRegistry {
 			}
 		}
 		this.#rebuildProviderActivity();
-		// A successful authoritative Impact Relay or Kunavo refresh replaces the provider's
-		// discovered catalog, including a fresh authoritative cache hit consumed by
-		// online-if-uncached. An authoritative empty OpenAI models-list refresh (for
+		// A successful authoritative Impact Relay, Kunavo, or AIGROW refresh replaces the
+		// provider's discovered catalog, including a fresh authoritative cache hit consumed by
+		// online-if-uncached. Previously published discovered rows that disappeared
+		// or lost recognized pricing must stop being selectable (and must not keep
+		// their old cost). An authoritative empty OpenAI models-list refresh (for
 		// example when every safe row is excluded by endpoint-type or modality filters)
 		// likewise retires dynamic chat rows so discovery state ("empty") and the live
 		// model list stay consistent, while static/configured overrides remain intact.
@@ -5959,9 +5970,7 @@ export class ModelRegistry {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				}
 				retireAllDiscovered =
-					usesImpactRelayCatalog(effective) ||
-					effective.discovery.catalogFormat === "kunavo" ||
-					authoritativeEmptyCatalog;
+					usesImpactRelayCatalog(effective) || usesStrictCatalogFormat(effective) || authoritativeEmptyCatalog;
 			} catch {
 				continue;
 			}
@@ -6133,7 +6142,7 @@ export class ModelRegistry {
 		const provider = providerConfig.provider;
 		// Resolve a changed environment reference before taking the generation
 		// snapshot so this offline refresh cannot invalidate its own eviction.
-		if (strategy === "offline" && providerConfig.discovery.catalogFormat === "kunavo") {
+		if (strategy === "offline" && usesStrictCatalogFormat(providerConfig)) {
 			this.#refreshRotatingConfigApiKey(provider);
 		}
 		const preflightEpoch = this.#optionalAuthPreflightEpoch;
@@ -6251,7 +6260,7 @@ export class ModelRegistry {
 		// must not fall back to the previous key when computing cache provenance.
 		if (
 			strategy === "offline" &&
-			effectiveProviderConfig.discovery.catalogFormat === "kunavo" &&
+			usesStrictCatalogFormat(effectiveProviderConfig) &&
 			preflightCompleted &&
 			!preflightFailed
 		) {
@@ -6290,15 +6299,15 @@ export class ModelRegistry {
 		// itself carries the current provenance. Rows from any other policy are
 		// refused instead of published, while generic providers retain stale-cache
 		// behavior for their offline refresh.
-		// Kunavo's endpoint discriminator also exists only on the wire. Models-list
-		// endpoint-type admission likewise runs only while parsing the live wire
-		// response, so an offline read must not reuse a cache that predates the
-		// current parser policy.
+		// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
+		// exist only on the wire. Models-list endpoint-type admission likewise runs
+		// only while parsing the live wire response, so an offline read must not
+		// reuse a cache that predates the current parser policy.
 		const requiresCurrentOfflineProvenance =
 			requiresWireAdmission ||
 			usesModelsListDiscovery(effectiveProviderConfig) ||
 			usesImpactRelayCatalog(effectiveProviderConfig) ||
-			effectiveProviderConfig.discovery.catalogFormat === "kunavo";
+			usesStrictCatalogFormat(effectiveProviderConfig);
 		// Read the shared cache once; the same verified snapshot seeds both offline
 		// admission and discovery, so a concurrent writer cannot invalidate the
 		// row between those two reads.
@@ -6315,7 +6324,7 @@ export class ModelRegistry {
 			strategy === "offline"
 		) {
 			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
-			if (effectiveProviderConfig.discovery.catalogFormat === "kunavo") {
+			if (usesStrictCatalogFormat(effectiveProviderConfig)) {
 				this.#discoveryManager.invalidate(provider);
 				// A previous failed fetch may have cleared evidence but left rows visible.
 				// The final removal pass preserves static IDs.
@@ -7499,6 +7508,7 @@ export class ModelRegistry {
 		const discovered: Model<Api>[] = [];
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
 		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
+		const aigrow = providerConfig.discovery.catalogFormat === "aigrow";
 		let recognizedKunavoRows = 0;
 		let safeCatalogRows = 0;
 		let capabilityFilteredRows = 0;
@@ -7506,6 +7516,7 @@ export class ModelRegistry {
 		// endpoint capability. The registry retires these previously discovered
 		// rows even when the refresh still publishes other chat models.
 		const withheldModelIds: string[] = [];
+		let recognizedAigrowImageOnlyRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7546,9 +7557,17 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
-			validCatalogRows++;
 			const id = item.id.trim();
 			const referenceModel = resolveCustomModelReference(id);
+			// AIGROW advertises no modality fields and uses Chat Completions only, so
+			// reference metadata is the only signal that a row is image-only. Such
+			// rows cannot be selected as chat models or generated through the
+			// hosted image path.
+			if (aigrow && referenceModel?.output !== undefined && !referenceModel.output.includes("text")) {
+				recognizedAigrowImageOnlyRows++;
+				continue;
+			}
+			validCatalogRows++;
 			// Names render directly in the model selector: apply the same
 			// text-safety admission, falling back to the reference name or
 			// the safe ID.
@@ -7688,14 +7707,18 @@ export class ModelRegistry {
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
 			withheldModelIds,
-			// Count safe, recognized Kunavo rows before modality filters. A fully
-			// filtered list retires old chats, but media cannot mask a malformed row.
+			// Count safe, recognized Kunavo rows before modality filters and safe,
+			// recognized AIGROW image-only rows before image filtering. A fully
+			// filtered list retires old chats, but media or malformed rows cannot mask
+			// a malformed/unknown catalog as authoritative.
 			authoritativeEmpty:
 				discovered.length === 0 &&
 				(kunavo
 					? recognizedKunavoRows === models.length
-					: allRowsExcludedByPolicy ||
-						(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
+					: aigrow
+						? recognizedAigrowImageOnlyRows === models.length
+						: allRowsExcludedByPolicy ||
+							(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
 		};
 	}
 

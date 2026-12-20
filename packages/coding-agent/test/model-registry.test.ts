@@ -317,7 +317,12 @@ describe("ModelRegistry", () => {
 		authEvidence: string,
 		endpoint: string,
 		api: Api,
-		options?: { catalogPolicy?: string; metadataParserPolicy?: string | null },
+		options?: {
+			catalogPolicy?: string;
+			metadataParserPolicy?: string | null;
+			aigrowCatalog?: string;
+			apiByModelPrefix?: Array<[string, string]>;
+		},
 	): string {
 		const metadataParserPolicy =
 			options?.metadataParserPolicy === null
@@ -329,10 +334,11 @@ describe("ModelRegistry", () => {
 			headers: [],
 			discoveryType: "openai-models-list",
 			api,
-			apiByModelPrefix: [],
+			apiByModelPrefix: options?.apiByModelPrefix ?? [],
 			modelsDevProvider: "",
 			...(metadataParserPolicy ? { metadataParserPolicy } : {}),
 			...(options?.catalogPolicy ? { catalogPolicy: options.catalogPolicy } : {}),
+			...(options?.aigrowCatalog ? { aigrowCatalog: options.aigrowCatalog } : {}),
 		});
 		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 	}
@@ -8580,6 +8586,164 @@ describe("ModelRegistry", () => {
 					false,
 				);
 				expect(registry.getAll().some(model => model.provider === provider && model.id === modelId)).toBe(false);
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW offline refresh refuses base-era provenance-mismatched image-only cache rows", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const imageModelId = "gpt-image-2.6-flare";
+			const apiKey = "offline-aigrow-key";
+			const apiByModelPrefix: Array<[string, string]> = [
+				["anthropic/claude", "openai-completions"],
+				["claude", "openai-completions"],
+			];
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: Object.fromEntries(apiByModelPrefix),
+					},
+				},
+			});
+			const cachedImageModel = {
+				id: imageModelId,
+				name: imageModelId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				output: ["image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			} as Model<"openai-completions">;
+			// Base-era fingerprint before the AIGROW catalog policy was added.
+			const baseProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ apiByModelPrefix },
+			);
+			writeModelCache(
+				provider,
+				Date.now(),
+				[cachedImageModel],
+				true,
+				"",
+				cacheDbPath,
+				[imageModelId],
+				baseProvenance,
+			);
+			using _hook = hookFetch(input => {
+				throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, imageModelId)).toBeUndefined();
+
+				await registry.refreshProvider(provider, "offline");
+
+				expect(registry.find(provider, imageModelId)).toBeUndefined();
+				expect(registry.getAll().some(model => model.provider === provider && model.id === imageModelId)).toBe(
+					false,
+				);
+				expect(
+					registry.getAvailable().some(model => model.provider === provider && model.id === imageModelId),
+				).toBe(false);
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW image-only catalog retires removed chat models without stale fallback", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const chatId = "claude-haiku-5.5";
+			const imageModelId = "gpt-image-2.6-flare";
+			authStorage.setRuntimeApiKey(provider, "online-aigrow-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				requests++;
+				return Response.json({ data: requests === 1 ? [{ id: chatId }] : [{ id: imageModelId }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, chatId)?.api).toBe("openai-completions");
+
+				await registry.refreshProvider(provider, "online");
+
+				expect(registry.find(provider, chatId)).toBeUndefined();
+				expect(registry.getAll().some(model => model.provider === provider && model.id === chatId)).toBe(false);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW image-only catalog mixed with malformed rows is not authoritative", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const chatId = "claude-haiku-5.5";
+			const imageModelId = "gpt-image-2.6-flare";
+			authStorage.setRuntimeApiKey(provider, "malformed-aigrow-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				requests++;
+				const data = requests === 1 ? [{ id: chatId }] : [{ id: imageModelId }, { id: "unsafe\nrow" }];
+				return Response.json({ data });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, chatId)).toBeDefined();
+
+				await registry.refreshProvider(provider, "online");
+
+				expect(registry.find(provider, chatId)).toBeDefined();
+				expect(registry.getProviderDiscoveryState(provider)?.error).toBeDefined();
 			} finally {
 				await registry.dispose();
 			}
