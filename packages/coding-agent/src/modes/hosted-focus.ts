@@ -11,6 +11,10 @@ export type FocusService = Pick<
 // Keep an uncertain request's identity across closing and reopening the overlay.
 const unconfirmed = new WeakMap<FocusService, Map<string, { text: string; key: string }>>();
 
+function pendingKey(target: HostedFocusTarget): string {
+	return JSON.stringify([target.handle, target.turn.clientRef]);
+}
+
 const DEFINITE_REJECTION_CODES = new Set([
 	"invalid_input",
 	"unknown_operation",
@@ -114,13 +118,16 @@ export class HostedFocus {
 			clearTimeout(timer);
 		}
 	}
+	pendingSteerDraft(): string | undefined {
+		return unconfirmed.get(this.service)?.get(pendingKey(this.target))?.text;
+	}
 	async steer(text: string) {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
 		unconfirmed.set(service, pending);
 		if (pending.has(JSON.stringify(["prompt", target.handle])))
 			throw new Error("Delivery unconfirmed; retry the original draft first.");
-		const run = JSON.stringify([target.handle, target.turn.clientRef]);
+		const run = pendingKey(target);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
 		const request = prior ?? { text, key: crypto.randomUUID() };
