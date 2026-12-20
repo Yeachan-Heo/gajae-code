@@ -27673,6 +27673,8 @@ export class AgentSession {
 		thinkingLevel?: ThinkingLevel,
 		options?: {
 			persistAsSessionDefault?: boolean;
+			/** Keep durable global profile ownership and roles; separate only this session runtime. */
+			preserveGlobalProfile?: boolean;
 			cause?: ModelChangeCause;
 			reason?: TemporaryModelReason;
 			providerSessionScope?: TemporaryProviderSessionScope;
@@ -27689,7 +27691,11 @@ export class AgentSession {
 		if (suppliedScope && this.#temporaryProviderSessionScopes.at(-1)?.token !== suppliedScope) return;
 		const previousEditMode = this.#resolveActiveEditMode();
 		const expectedSessionId = this.sessionId;
-		const clearsProfile = options?.persistAsSessionDefault === true && options.cause === "user-selection";
+		const preserveGlobalProfile = options?.preserveGlobalProfile === true;
+		const clearsProfile =
+			options?.persistAsSessionDefault === true &&
+			options.cause === "user-selection" &&
+			!preserveGlobalProfile;
 		const observedAtRequest = clearsProfile ? readDurableModelProfileOwnership(this.settings) : undefined;
 		const expectedMutationRevision = this.#defaultModelSelectionMutationRevision;
 		let committedOwnership: DurableModelProfileOwnership | undefined;
@@ -27802,7 +27808,10 @@ export class AgentSession {
 			// configured defaultLevel; otherwise re-clamp the current level.
 			this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
 			if (options?.persistAsSessionDefault === true && options.cause !== "profile-activation") {
-				if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
+				if (preserveGlobalProfile) {
+					this.settings.clearOverride("modelProfile.default");
+					this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
+				} else if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
 				else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
 				const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
 				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;

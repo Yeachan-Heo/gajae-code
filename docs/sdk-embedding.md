@@ -374,6 +374,16 @@ commit, the durable winner is retained and the requesting session closes;
 reopen and inspect the committed state instead of retrying the old mutation.
 These are in-process controls, not additional transport mutation authority.
 
+For an SDK model selection (`model.select`) with `scope: "session"`, passing
+`preserveGlobalProfile: true` keeps the durable global profile ownership,
+`modelRoles`, `task.agentModelOverrides` and `defaultThinkingLevel` unchanged,
+so sibling and future sessions keep the global profile and roles. The selected
+model is still recorded as the session's resume default, canonical variant and
+`model_selection` default chain; an active profile is detached only from the
+current session runtime. `preserveGlobalProfile` is rejected with
+`scope: "global"`, and omitting it keeps the existing behavior where a concrete
+session selection supersedes and materializes a durable profile.
+
 ### Live session task-role selections
 
 `session.setSessionAgentModelSelection(role, model)` selects a concrete available model for `executor`, `planner`, `critic` or `architect` without changing the main model, thinking level or shared `Settings`. These choices last only for the live session: passing `null` removes the session choice and reveals the current inherited profile/configuration. `getAgentModelOverrides()` returns a cloned effective selector map; `hasSessionAgentModelOverride(role)` distinguishes the session-owned source. Real task dispatch, detached task snapshots and eager-delegation prompts consume the same map. Successful explicit profile or session-identity replacement retires choices; failed activation/transition and ordinary configuration refresh preserve them. Default model selection remains the separate durable `setDefaultModelSelection` operation. These are in-process APIs, not new transport mutation authority.

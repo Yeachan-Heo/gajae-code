@@ -1122,6 +1122,116 @@ describe("SDK preference controls", () => {
 		expect(f.session.getConfiguredModelChain("default")?.[0]).toContain("fixture/first");
 	});
 
+	it("rejects preserveGlobalProfile outside session scope and with invalid values", async () => {
+		const f = await fixture(true);
+		const before = await globalConfig(f);
+		const invalidInputs = [
+			{ provider: "fixture", modelId: "nested/second", scope: "global", preserveGlobalProfile: true },
+			{ provider: "fixture", modelId: "nested/second", scope: "global", preserveGlobalProfile: false },
+			{ provider: "fixture", modelId: "nested/second", scope: "session", preserveGlobalProfile: "true" },
+			{
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+				extra: true,
+			},
+		];
+		for (const input of invalidInputs)
+			await expect(f.controls.selectModel(input as never)).rejects.toMatchObject({ code: "invalid_input" });
+		expect(await globalConfig(f)).toEqual(before);
+		expect(f.session.model).toBe(first);
+	});
+
+	it("keeps the durable global profile and sibling sessions while resuming a session-local model", async () => {
+		const f = await fixture(true);
+		await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.High } });
+		const profilePick = await f.controls.selectProfile({ name: profile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(f.session.getActiveModelProfile()).toBe(profile.name);
+		const siblingSettings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+		openedSettings.push(siblingSettings);
+		const sibling = createSession(
+			siblingSettings,
+			f.registry,
+			SessionManager.create(f.cwd, path.join(f.root, "sibling-sessions")),
+			false,
+		);
+		f.sessions.push(sibling);
+		const siblingBefore = {
+			model: sibling.model,
+			profile: sibling.getActiveModelProfile(),
+			roles: siblingSettings.get("modelRoles"),
+			overrides: siblingSettings.get("task.agentModelOverrides"),
+			thinking: siblingSettings.get("defaultThinkingLevel"),
+			defaultSelector: sibling.getSessionDefaultModelSelector(),
+		};
+		await f.session.sessionManager.flush();
+		const configPath = path.join(f.agentDir, "config.yml");
+		const configText = await Bun.file(configPath).text();
+		const ownership = readDurableModelProfileOwnership(f.settings);
+		const globalBefore = await globalConfig(f);
+		const globalState = {
+			modelRoles: f.settings.getGlobal("modelRoles"),
+			agentModelOverrides: f.settings.getGlobal("task.agentModelOverrides"),
+			defaultThinkingLevel: f.settings.getGlobal("defaultThinkingLevel"),
+		};
+		expect(globalState.defaultThinkingLevel).toBe(Effort.High);
+		const temporary = vi.spyOn(f.session, "setModelTemporary");
+		const canonicalRevision = f.session.getUserCanonicalVariantSelection().revision;
+		const result = await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(result).toMatchObject({ scope: "session", durability: "session", applied: true });
+		expect(result).not.toHaveProperty("committedVersion");
+		expect(temporary).toHaveBeenCalledWith(
+			second,
+			undefined,
+			expect.objectContaining({
+				persistAsSessionDefault: true,
+				cause: "user-selection",
+				preserveGlobalProfile: true,
+			}),
+		);
+		expect(f.session.model).toBe(second);
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+		expect(f.session.getConfiguredModelChainState("default")).toMatchObject({
+			entries: [expect.stringContaining("fixture/nested/second")],
+			origin: "model_selection",
+		});
+		expect(f.session.getUserCanonicalVariantSelection().revision).toBeGreaterThan(canonicalRevision);
+		await f.session.sessionManager.flush();
+		expect(await Bun.file(configPath).text()).toBe(configText);
+		expect(await globalConfig(f)).toEqual(globalBefore);
+		expect(readDurableModelProfileOwnership(f.settings)).toEqual(ownership);
+		expect(f.settings.getGlobal("modelRoles")).toEqual(globalState.modelRoles);
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual(globalState.agentModelOverrides);
+		expect(f.settings.getGlobal("defaultThinkingLevel")).toBe(globalState.defaultThinkingLevel);
+		expect({
+			model: sibling.model,
+			profile: sibling.getActiveModelProfile(),
+			roles: siblingSettings.get("modelRoles"),
+			overrides: siblingSettings.get("task.agentModelOverrides"),
+			thinking: siblingSettings.get("defaultThinkingLevel"),
+			defaultSelector: sibling.getSessionDefaultModelSelector(),
+		}).toEqual(siblingBefore);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const reopened = await SessionManager.open(sessionFile);
+		expect(reopened.buildSessionContext().models.default).toBe("fixture/nested/second");
+		const reloaded = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+		openedSettings.push(reloaded);
+		expect(reloaded.get("modelProfile.default")).toBe(profile.name);
+		expect(readDurableModelProfileOwnership(reloaded)).toEqual(ownership);
+		expect(reloaded.getGlobal("modelRoles")).toEqual(globalState.modelRoles);
+		expect(reloaded.getGlobal("task.agentModelOverrides")).toEqual(globalState.agentModelOverrides);
+		expect(reloaded.getGlobal("defaultThinkingLevel")).toBe(globalState.defaultThinkingLevel);
+	});
+
 	it("activates exact profile identities session-locally, then persists through native ownership", async () => {
 		const f = await fixture(true);
 		const activate = vi.spyOn(f.session, "setDefaultModelProfileForControl");
