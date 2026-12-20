@@ -4959,6 +4959,10 @@ export class TUI extends Container {
 			const scroll = `\x1b[${Math.max(1, height)};1H${"\r\x1bD".repeat(chunk)}`;
 			if (!this.#writeTerminal(scroll)) return false;
 			top += chunk;
+			// Persist the committed cursor after every successful chunk so a later
+			// write or repaint failure retries only the uncommitted suffix.
+			this.#liveTailBaselineViewportTop = top;
+			this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, top);
 		}
 		return true;
 	}
@@ -5964,7 +5968,14 @@ export class TUI extends Container {
 					this.#transcriptIdentityReplaced = false;
 					if (liveTailPresent) {
 						this.#liveTailActive = true;
-						this.#liveTailBaselineViewportTop = Math.max(0, newLines.length - height);
+						const committedFrontier = Math.max(
+							this.#nativeScrollbackViewportTop,
+							this.#scrollbackResumeViewportTop ?? 0,
+						);
+						this.#liveTailBaselineViewportTop = Math.max(
+							Math.max(0, newLines.length - height),
+							committedFrontier,
+						);
 					}
 				})
 			)
@@ -6092,11 +6103,35 @@ export class TUI extends Container {
 			// The debounced repair is the only permitted full clear/replay after a
 			// resize storm. It must run before resize-only admission so old-width
 			// wraps are replaced in native scrollback as well as the live viewport.
-			this.#widthSettleRepairPending = false;
-			fullRender(true, "width settled", true);
-			return;
+			// Never replay unsettled rows into native scrollback; defer the repair
+			// until the live tail settles.
+			if (!liveTailPresent && !wasLiveTailActive) {
+				this.#widthSettleRepairPending = false;
+				fullRender(true, "width settled", true);
+				return;
+			}
 		}
 		const useViewportRepaintPath = this.#viewportRepaintHost();
+		// Running/unsettled transcript content stays in the live viewport. Repainting
+		// in place (never scrolling) keeps its transient rows out of native scrollback,
+		// so a later contraction only shrinks live rows instead of stranding committed
+		// history behind spacer rows. Initial renders still use the full-render path.
+		if (liveTailPresent && !initialRender) {
+			if (!this.#liveTailActive) {
+				this.#liveTailActive = true;
+				const committedFrontier = Math.max(
+					this.#nativeScrollbackViewportTop,
+					this.#scrollbackResumeViewportTop ?? 0,
+				);
+				this.#liveTailBaselineViewportTop = Math.max(
+					Math.max(0, this.#durableLineCount - height),
+					committedFrontier,
+				);
+			}
+			this.#nativeScrollbackAdmissionPending = false;
+			viewportRepaint("live transcript tail", Math.max(0, newLines.length - height));
+			return;
+		}
 		if (
 			widthChanged &&
 			!this.#legacyMultiplexerFullRender &&
@@ -6243,21 +6278,6 @@ export class TUI extends Container {
 			return;
 		}
 
-		// Running/unsettled transcript content stays in the live viewport. Repainting
-		// in place (never scrolling) keeps its transient rows out of native scrollback,
-		// so a later contraction only shrinks live rows instead of stranding committed
-		// history behind spacer rows.
-		if (liveTailPresent) {
-			if (!this.#liveTailActive) {
-				this.#liveTailActive = true;
-				this.#liveTailBaselineViewportTop = Math.max(0, this.#durableLineCount - height);
-			}
-			this.#scrollbackResumeViewportTop = undefined;
-			this.#nativeScrollbackAdmissionPending = false;
-			viewportRepaint("live transcript tail", Math.max(0, newLines.length - height));
-			return;
-		}
-
 		// The live tail reached its final height. Commit only the settled rows between
 		// the frozen baseline and the final viewport top into native scrollback, then
 		// paint the final viewport in place. A contraction below the baseline keeps the
@@ -6277,6 +6297,9 @@ export class TUI extends Container {
 				this.#durableRawLines = rawLines.slice();
 				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, paintTop);
 				this.#nativeScrollbackAdmissionPending = false;
+				if (this.#widthSettleRepairPending) {
+					this.requestRender(true, "resize.width-settled.deferred");
+				}
 			}
 			return;
 		}
