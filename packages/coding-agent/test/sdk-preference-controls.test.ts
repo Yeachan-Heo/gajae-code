@@ -1803,7 +1803,8 @@ describe("SDK preference controls", () => {
 
 	it("rejects preserved restore when profile ownership keeps changing across retries", async () => {
 		const f = await fixture(true);
-		await preparePreservedProfileRestoreFixture(f);
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		const third = await preparePreservedProfileRestoreFixture(f);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		await f.session.sessionManager.flush();
@@ -1836,8 +1837,24 @@ describe("SDK preference controls", () => {
 			expect(session.sessionManager.getBranch().some(entry => entry.type === "model_change")).toBe(false);
 			expect(session.getActiveModelProfile()).toBeUndefined();
 			await expect(session.prompt("blocked until restored")).rejects.toMatchObject({ code: "busy" });
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([]);
+			const unavailableSessionId = session.sessionId;
+			await expect(session.newSession()).rejects.toThrow("No usable model");
+			expect(session.sessionId).not.toBe(unavailableSessionId);
+			expect(session.sessionManager.getBranch().some(entry => entry.type === "model_change")).toBe(false);
+			expect(session.getActiveModelProfile()).toBeUndefined();
+			await expect(session.prompt("blocked while no model resolves")).rejects.toMatchObject({ code: "busy" });
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+			const requests: Model[] = [];
+			session.agent.streamFn = model => {
+				requests.push(model);
+				return successfulStream(model);
+			};
 			await expect(session.newSession()).resolves.toBe(true);
 			expect(session.sessionId).not.toBe(failedSessionId);
+			expect(session.sessionId).not.toBe(unavailableSessionId);
 			expect(session.model).toBe(first);
 			expect(session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
 			expect(session.getConfiguredModelChainState("default")).toMatchObject({
@@ -1850,9 +1867,61 @@ describe("SDK preference controls", () => {
 					.filter(entry => entry.type === "model_change")
 					.at(-1),
 			).toMatchObject({ type: "model_change", model: "fixture/first" });
+			requests.length = 0;
+			await session.prompt("first request after restore");
+			await session.waitForIdle();
+			expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
 		} finally {
 			siblingControls.dispose();
 			await sibling.dispose();
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
+	it("clears a pending successor model restore only after a different session commits", async () => {
+		const f = await fixture(true);
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		const third = await preparePreservedProfileRestoreFixture(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await f.session.sessionManager.flush();
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		const targetManager = SessionManager.create(f.cwd, path.join(f.root, "target-sessions"));
+		targetManager.appendMessage({ role: "user", content: "target transcript", timestamp: 1 });
+		targetManager.appendModelChange("fixture/nested/third", "default");
+		await targetManager.ensureOnDisk();
+		await targetManager.flush();
+		const targetSessionFile = targetManager.getSessionFile();
+		if (!targetSessionFile) throw new Error("Expected target session file");
+		await targetManager.close();
+		try {
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([]);
+			await expect(session.newSession()).rejects.toThrow("No usable model");
+			const pendingSessionId = session.sessionId;
+			await expect(session.prompt("blocked while pending")).rejects.toMatchObject({ code: "busy" });
+
+			await expect(session.switchSession(targetSessionFile)).resolves.toBe(false);
+			expect(session.sessionId).toBe(pendingSessionId);
+			await expect(session.prompt("still blocked after failed switch")).rejects.toMatchObject({ code: "busy" });
+
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+			const requests: Model[] = [];
+			session.agent.streamFn = model => {
+				requests.push(model);
+				return successfulStream(model);
+			};
+			await expect(session.switchSession(targetSessionFile)).resolves.toBe(true);
+			expect(session.sessionId).not.toBe(pendingSessionId);
+			expect(session.model).toBe(third);
+			requests.length = 0;
+			await session.prompt("admitted after switch");
+			await session.waitForIdle();
+			expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
+		} finally {
 			await session.dispose();
 			await manager.close();
 			await settings.close();

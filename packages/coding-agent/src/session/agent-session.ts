@@ -25762,6 +25762,11 @@ export class AgentSession {
 					}
 				}
 				restoredDefault = preserved?.model ?? preProfileModel;
+				if (!restoredDefault) {
+					throw new Error(
+						"No usable model was resolved while restoring the preserved global default.",
+					);
+				}
 				restoreResolved = true;
 				break;
 			}
@@ -38459,6 +38464,9 @@ export class AgentSession {
 					transitionCleanupCommitted = true;
 					sessionIdentityCommitted = true;
 					differentSessionCommitted = true;
+					// The pending restore belongs to the failed successor. A committed
+					// cross-file switch replaces it with a fully resolved target.
+					this.#pendingSessionModelRestore = false;
 					// Report the adopted source even if post-commit cleanup fails.
 					if (stagedAuditSource) {
 						this.#adoptedAuditIdentity = stagedAuditSource;
