@@ -155,6 +155,13 @@ export { isAuthenticated, kNoAuth };
 
 const MAX_SESSION_CANONICAL_VARIANTS = 64;
 const GENERATED_AUTH_HEADER = Symbol("generated-auth-header");
+
+/** Providers that declare `credential: store`, whose stored rows are bound to their configured endpoint. */
+function storeCredentialProviderIds(providers: ModelsConfig["providers"]): string[] {
+	return Object.entries(providers ?? {})
+		.filter(([, config]) => config.credential === PROVIDER_CREDENTIAL_STORE)
+		.map(([provider]) => provider);
+}
 function firstPositiveDiscoveryNumber(...values: readonly unknown[]): number | undefined {
 	for (const value of values) {
 		const number =
@@ -3444,7 +3451,10 @@ export class ModelRegistry {
 			rebaseProviderDiscoveryAfterQueuedRefresh();
 			previousOriginBoundProviders ??= this.authStorage.getOriginBoundProviders();
 			this.#swapReloadableState(registry);
-			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(this.#configuredProviderIds);
+			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
+				this.#configuredProviderIds,
+				storeCredentialProviderIds(nextConfigValue?.providers),
+			);
 			try {
 				this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
 				this.#acceptedModelsConfigPresent = source.status === "ok";
@@ -5364,7 +5374,10 @@ export class ModelRegistry {
 		// a move interrupted in an older version left no provenance, so it must be explicitly rebound.
 		// Staged reload candidates must not mutate live quarantine state; publication applies it.
 		if (!this.#stagedReloadCandidate) {
-			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(configuredProviders);
+			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
+				configuredProviders,
+				storeCredentialProviderIds(value.providers),
+			);
 		}
 
 		return {

@@ -4475,17 +4475,33 @@ export class AuthStorage {
 	}
 
 	/**
-	 * Startup recovery for a pre-origin or interrupted endpoint move: when a configured provider
-	 * has active originless credentials, treat their historical origin as ambiguous and fail
-	 * closed at credential resolution instead of assuming they belong to the current endpoint.
+	 * Startup recovery for a pre-origin or interrupted endpoint move: when a provider that owns its
+	 * stored credential has active originless credentials, treat their historical origin as ambiguous
+	 * and fail closed at credential resolution instead of assuming they belong to the current endpoint.
+	 *
+	 * @param configuredProviders every configured provider, which alone is enough to quarantine
+	 * imports that arrive after startup.
+	 * @param endpointOwnedProviders the subset whose stored credentials are bound to the configured
+	 * endpoint (`credential: store`). Api-key indirections and locally written credentials keep their
+	 * provider-scoped legacy behavior.
 	 */
-	reconcileAmbiguousLegacyCredentialOrigins(configuredProviders: Iterable<string>): void {
+	reconcileAmbiguousLegacyCredentialOrigins(
+		configuredProviders: Iterable<string>,
+		endpointOwnedProviders: Iterable<string> = configuredProviders,
+	): void {
 		// Pull authoritative persisted rows into the in-memory cache before deciding quarantine, so a
 		// concurrent bind in another process cannot leave a stale originless row usable at a moved endpoint.
 		this.#reloadCredentialRowsFromStore();
+		const endpointOwned = new Set([...endpointOwnedProviders].map(resolveOAuthStorageProvider));
 		for (const provider of configuredProviders) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
 			this.#configuredProviders.add(storageProvider);
+			if (!endpointOwned.has(storageProvider)) {
+				// The reload above fails closed for every configured provider; api-key indirections and
+				// locally written credentials keep their provider-scoped legacy resolution instead.
+				this.#originBoundProviders.delete(storageProvider);
+				continue;
+			}
 			const persistedOriginless = this.#store
 				.listAuthCredentials(storageProvider)
 				.some(row => row.credential.origin === undefined);
@@ -4609,9 +4625,10 @@ export class AuthStorage {
 	 */
 	underCredentialWriteLockWithOriginPin<T>(provider: string, baseUrl: string, fn: () => T): T {
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		const lock = this.#store.withWriteLock;
+		const lock: (<T>(fn: () => T) => T) | undefined = this.#store.withWriteLock;
 		const bind = this.#store.bindUnboundCredentialsToOrigin;
 		if (!lock || !bind) return fn();
+		const runLocked = lock.bind(this.#store) as <U>(fn: () => U) => U;
 		let changed = 0;
 		try {
 			for (let attempt = 0; ; attempt += 1) {
@@ -4619,17 +4636,19 @@ export class AuthStorage {
 				// rename cannot roll it back; the lock itself performs no writes, so it has nothing
 				// to lose on a crash and still blocks originless writes until the rename returns.
 				changed += bind.call(this.#store, storageProvider, baseUrl);
-				const outcome = lock.call(this.#store, (): { raced: false; value: T } | { raced: true } => {
-					const remaining = this.#store
-						.listAuthCredentials(storageProvider)
-						.filter(
-							row =>
-								row.credential.origin === undefined &&
-								!isBrokerRestrictedLocalInferenceCredential(storageProvider, row.credential),
-						);
-					if (remaining.length > 0) return { raced: true };
-					return { raced: false, value: fn() };
-				});
+				const outcome = runLocked<{ raced: false; value: T } | { raced: true }>(
+					(): { raced: false; value: T } | { raced: true } => {
+						const remaining = this.#store
+							.listAuthCredentials(storageProvider)
+							.filter(
+								row =>
+									row.credential.origin === undefined &&
+									!isBrokerRestrictedLocalInferenceCredential(storageProvider, row.credential),
+							);
+						if (remaining.length > 0) return { raced: true };
+						return { raced: false, value: fn() };
+					},
+				);
 				if (!outcome.raced) return outcome.value;
 				if (attempt >= 4) {
 					throw new Error("Unbound credentials remain while changing a provider origin.");

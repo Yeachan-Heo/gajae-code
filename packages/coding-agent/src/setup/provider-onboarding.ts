@@ -1006,7 +1006,9 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 							hasConfigCredential ? "the provider's config key" : undefined,
 						]
 							.filter(Boolean)
-							.join(", ")}. Use a different provider id for the new address, or unset/change that credential source first${
+							.join(
+								", ",
+							)}. Use a different provider id for the new address, or unset/change that credential source first${
 							hasStoredCredentials
 								? `; stored credentials can be removed with \`gjc accounts logout ${provider} --all\``
 								: ""
