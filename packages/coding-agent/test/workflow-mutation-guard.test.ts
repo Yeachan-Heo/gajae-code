@@ -1195,6 +1195,8 @@ describe("workflow mutation guard", () => {
 			`git apply ${patchFile}`,
 			`git apply < ${patchFile}`,
 			`git apply --directory=.gjc/_session-session-a/ultragoal <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n+{}\nEOF`,
+			`GOAL_DIR=.gjc/_session-session-a/ultragoal; git apply --directory="$GOAL_DIR" <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n+{}\nEOF`,
+			`goal_dir='.gjc/_session-session-a/ultragoal'; git apply --directory="$goal_dir" <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n+{}\nEOF`,
 			`echo '{}' > ${marker}`,
 			"mkdir -p .gjc/_session-session-a/ultragoal && touch .gjc/_session-session-a/ultragoal/inline-cancellation-abc.json",
 			`python3 -c "open('${marker}', 'w').write('{}')"`,
@@ -1301,6 +1303,30 @@ describe("workflow mutation guard", () => {
 			],
 			["python", { code: "import os\nos.system(command)\n" }],
 			[
+				"python",
+				{
+					code: 'from os import open as create\nimport os\nmarker_path = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\ncreate(marker_path, os.O_CREAT | os.O_WRONLY, 0o600)\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from os import remove as rm\nmarker_path = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\nrm(marker_path)\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'import os as o\nmarker_path = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\no.remove(marker_path)\n',
+				},
+			],
+			[
+				"python",
+				{
+					code: 'from pathlib import Path as P\nmarker_path = ".gjc/_session-session-a/ultragoal/human-cancellation.json"\nP(marker_path).write_text("{}")\n',
+				},
+			],
+			[
 				"eval",
 				{
 					cells: [
@@ -1344,6 +1370,20 @@ describe("workflow mutation guard", () => {
 		expect(direct.blocked).toBe(true);
 		expect(direct.reason).toBe("gjc-target");
 		for (const code of [
+			'from os import open as create\nimport os\ncreate(".gjc/_session-session-a/ultragoal/human-cancellation.json", os.O_CREAT | os.O_WRONLY, 0o600)\n',
+			'from os import remove as rm\nrm(".gjc/_session-session-a/ultragoal/human-cancellation.json")\n',
+			'from pathlib import Path as P\nP(".gjc/_session-session-a/ultragoal/human-cancellation.json").write_text("{}")\n',
+		]) {
+			const aliased = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect(aliased.blocked, code).toBe(true);
+			expect(aliased.reason, code).toBe("gjc-target");
+		}
+		for (const code of [
 			'from pathlib import Path\nPath("marker-alias").symlink_to(".gjc/_session-session-a/ultragoal")\nPath("marker-alias/human-cancellation.json").write_text("{}")\n',
 			'from pathlib import Path\nPath("marker-alias").hardlink_to(".gjc/_session-session-a/ultragoal/human-cancellation.json")\n',
 		]) {
@@ -1368,6 +1408,8 @@ describe("workflow mutation guard", () => {
 		expect(unresolvedLink.reason).toBe("unknown-target");
 
 		for (const [name, args] of [
+			["python", { code: 'from os import open as unused; from os import remove as gone; print("status")\n' }],
+			["python", { code: 'import os as unused; print("status")\n' }],
 			["python", { code: 'p = "src/product.ts"\nopen(p, "r").read()\n' }],
 			[
 				"python",
@@ -2580,10 +2622,10 @@ describe("bash scanner quoting model", () => {
 		});
 		expect(dynamic.blocked).toBe(true);
 		expect(dynamic.reason).toBe("unknown-target");
-		for (const code of [
-			'from pathlib import Path as P; P("src/product.ts").write_text("x")\n',
-			'from pathlib import Path; Path("src").joinpath("product.ts").write_text("x")\n',
-		]) {
+		for (const [code, reason] of [
+			['from pathlib import Path as P; P("src/product.ts").write_text("x")\n', "phase-boundary"],
+			['from pathlib import Path; Path("src").joinpath("product.ts").write_text("x")\n', "unknown-target"],
+		] as const) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
 				sessionId: "session-a",
@@ -2591,7 +2633,7 @@ describe("bash scanner quoting model", () => {
 				args: { code },
 			});
 			expect(decision.blocked, code).toBe(true);
-			expect(decision.reason, code).toBe("unknown-target");
+			expect(decision.reason, code).toBe(reason);
 		}
 	});
 
@@ -2831,10 +2873,11 @@ describe("bash scanner quoting model", () => {
 				target: "src/product.ts",
 			},
 			{
-				name: "Python pathlib Path imported under an alias fails closed",
+				name: "Python pathlib Path imported under an alias resolves its target",
 				command: `python3 -c 'from pathlib import Path as P; P("src/product.ts").write_text("PWNED")'`,
 				blocked: true,
-				reason: "unknown-target",
+				reason: "phase-boundary",
+				target: "src/product.ts",
 			},
 			{
 				name: "Python chained pathlib write fails closed",

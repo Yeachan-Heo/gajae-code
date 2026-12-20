@@ -3769,6 +3769,10 @@ async function collectPatchApplicationWrites(
 			if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
 			patchFiles.push(word);
 		}
+		if (directoryPrefix && hasUnresolvedShellExpansion(directoryPrefix)) {
+			targets.unresolved = true;
+			targets.unknown = true;
+		}
 		const sources: string[] = [];
 		let sourceKnown = true;
 		const files = patchFiles.filter(file => file !== "-");
@@ -4246,10 +4250,65 @@ function pathlibOpenModeWrites(code: string, methodAt: number): boolean | null {
 	return unknownMode ? null : modeWrites(mode);
 }
 
+type PythonFileImportModule = "os" | "shutil" | "pathlib";
+
+interface PythonFileImportAliases {
+	direct: Map<string, { module: PythonFileImportModule; name: string }>;
+	modules: Map<string, PythonFileImportModule>;
+	star: Set<PythonFileImportModule>;
+}
+
+/** Track imported filesystem mutator and module aliases so direct spellings are not required. */
+function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
+	let sanitized = "";
+	for (let index = 0; index < code.length; ) {
+		const next = skipNoise(code, index, "py");
+		if (next !== index) {
+			sanitized += code.slice(index, next).replace(/[^\n]/g, " ");
+			index = next;
+		} else {
+			sanitized += code[index];
+			index += 1;
+		}
+	}
+	sanitized = sanitized.replace(/\\\r?\n/g, " ");
+	const direct = new Map<string, { module: PythonFileImportModule; name: string }>();
+	const modules = new Map<string, PythonFileImportModule>();
+	const star = new Set<PythonFileImportModule>();
+	const known = (value: string): value is PythonFileImportModule =>
+		value === "os" || value === "shutil" || value === "pathlib";
+	for (const statement of sanitized.matchAll(/(?:^|[;\n])\s*import\s+([^\n;]+)/g)) {
+		for (const item of (statement[1] ?? "").split(",")) {
+			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
+			if (!match || !known(match[1] ?? "")) continue;
+			modules.set(match[2] ?? match[1]!, match[1] as PythonFileImportModule);
+		}
+	}
+	for (const statement of sanitized.matchAll(
+		/(?:^|[;\n])\s*from\s+(os|shutil|pathlib)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
+	)) {
+		const module = statement[1] as PythonFileImportModule;
+		for (const rawItem of (statement[2] ?? statement[3] ?? "").split(",")) {
+			const item = rawItem.trim();
+			if (!item) continue;
+			if (item === "*") {
+				star.add(module);
+				continue;
+			}
+			const match = /^([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?$/.exec(item);
+			if (!match) continue;
+			const imported = match[1]!;
+			direct.set(match[2] ?? imported, { module, name: imported });
+		}
+	}
+	return { direct, modules, star };
+}
+
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
 function scanInterpreterWrites(code: string, language: "py" | "js", targets: ExtractedTargets): void {
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
+	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
 	while (index < code.length) {
 		const trivia = skipNoise(code, index, language);
 		if (trivia !== index) {
@@ -4316,13 +4375,27 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			cursor = methodAt + dotted.length;
 		}
 		const paren = /^\s*\(/.exec(code.slice(cursor));
-		const helper = (name === "write" || name === "append") && dotted === "";
+		const importedDirect = language === "py" && dotted === "" ? pythonAliases?.direct.get(name) : undefined;
+		const importedModule = language === "py" ? pythonAliases?.modules.get(name) : undefined;
+		const effectiveName = importedDirect?.name ?? name;
+		const helper = (effectiveName === "write" || effectiveName === "append") && dotted === "";
 		const open = (name === "open" && language === "py") || (name === "openSync" && language === "js");
 		const pathCtor =
-			(name === "Path" && dotted === "") || (language === "py" && name === "pathlib" && dotted === "Path");
+			(dotted === "" &&
+				(name === "Path" || (importedDirect?.module === "pathlib" && importedDirect.name === "Path"))) ||
+			(language === "py" && dotted === "Path" && (name === "pathlib" || importedModule === "pathlib"));
+		const moduleName = importedModule ?? (name === "os" || name === "shutil" ? (name as "os" | "shutil") : undefined);
+		const starMutator =
+			dotted === "" &&
+			((pythonAliases?.star.has("os") ?? false) || (pythonAliases?.star.has("shutil") ?? false)) &&
+			PY_OS_MUTATORS.has(name);
 		const osCall =
 			language === "py" &&
-			((name === "os" && PY_OS_MUTATORS.has(dotted)) || (name === "shutil" && PY_OS_MUTATORS.has(dotted)));
+			((importedDirect !== undefined &&
+				(importedDirect.module === "os" || importedDirect.module === "shutil") &&
+				PY_OS_MUTATORS.has(importedDirect.name)) ||
+				(importedDirect === undefined && moduleName !== undefined && PY_OS_MUTATORS.has(dotted)) ||
+				starMutator);
 		const jsCall =
 			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
 		if (!paren || (!helper && !(open && dotted === "") && !pathCtor && !osCall && !jsCall)) {
@@ -4384,7 +4457,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		}
 		literalWrite(targets, first.raw, true);
 		let end = first.end;
-		if (TWO_ARG_MUTATORS.has(dotted || name)) {
+		if (TWO_ARG_MUTATORS.has(dotted || effectiveName)) {
 			const second = nextCallArg(code, first.end);
 			if (!second) literalWrite(targets, undefined, null);
 			else {

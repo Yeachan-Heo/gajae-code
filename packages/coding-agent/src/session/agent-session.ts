@@ -8385,7 +8385,8 @@ export class AgentSession {
 		this.#syncTodoPhasesFromBranch();
 		this.#goalRuntime = new GoalRuntime({
 			assertCanActivate: async (operation, provenance) => {
-				const held = operation === "create" ? this.#goalCreateHeld(provenance) : await this.#goalContinuationHeld();
+				const held =
+					operation === "create" ? await this.#goalCreateHeld(provenance) : await this.#goalContinuationHeld();
 				if (held) throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 			},
 
@@ -18816,21 +18817,21 @@ export class AgentSession {
 		this.#humanGoalStopAbort = abort;
 	}
 
-	#inlineGoalHeld(goalId: string): boolean {
+	async #inlineGoalHeld(goalId: string): Promise<boolean> {
 		const { sessionManager } = this;
 		return cancellationEvidenceExists(
 			inlineGoalCancellationPath(sessionManager.getCwd(), sessionManager.getSessionId(), goalId),
 		);
 	}
 
-	#goalCreateHeld(provenance?: Goal["provenance"]): boolean {
+	async #goalCreateHeld(provenance?: Goal["provenance"]): Promise<boolean> {
 		const sessionId = this.sessionManager.getSessionId();
 		if (this.#committingGoalStops.has(sessionId)) return true;
 		if (provenance?.source !== "ultragoal") return false;
 		return (
 			this.#humanStoppedGoalSessions.has(sessionId) ||
-			isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId) ||
-			isUltragoalRunHeld(this.sessionManager.getCwd(), provenance.runId)
+			(await isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId)) ||
+			(await isUltragoalRunHeld(this.sessionManager.getCwd(), provenance.runId))
 		);
 	}
 
@@ -18843,21 +18844,21 @@ export class AgentSession {
 	async #isGoalHeld(goal: Goal): Promise<boolean> {
 		const sessionId = this.sessionManager.getSessionId();
 		const cwd = this.sessionManager.getCwd();
-		if (this.#committingGoalStops.has(sessionId) || this.#inlineGoalHeld(goal.id)) return true;
+		if (this.#committingGoalStops.has(sessionId) || (await this.#inlineGoalHeld(goal.id))) return true;
 		if (goal.provenance?.source === "user") return humanCancellationHoldsGoal(cwd, sessionId, goal.id);
 		return (
 			this.#humanStoppedGoalSessions.has(sessionId) ||
-			isUltragoalRunHeld(cwd, sessionId) ||
-			(goal.provenance?.source === "ultragoal" && isUltragoalRunHeld(cwd, goal.provenance.runId))
+			(await isUltragoalRunHeld(cwd, sessionId)) ||
+			(goal.provenance?.source === "ultragoal" && (await isUltragoalRunHeld(cwd, goal.provenance.runId)))
 		);
 	}
 
-	#goalSessionHeld(): boolean {
+	async #goalSessionHeld(): Promise<boolean> {
 		const sessionId = this.sessionManager.getSessionId();
 		return (
 			this.#committingGoalStops.has(sessionId) ||
 			this.#humanStoppedGoalSessions.has(sessionId) ||
-			isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId)
+			(await isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId))
 		);
 	}
 
@@ -19192,15 +19193,20 @@ export class AgentSession {
 		this.#goalModeState = state;
 	}
 
-	setGoalModeState(state: GoalModeState | undefined): void {
+	setGoalModeState(state: GoalModeState | undefined): Promise<void> {
 		// An inherited fork goal belongs to its parent run, not this session ID.
 		const normalized = normalizeInheritedGoalState(state, this.sessionManager.getSessionId());
 		// Restored project evidence can veto activation, never authorize deletion.
-		this.#applyGoalModeState(
-			normalized?.enabled && this.#inlineGoalHeld(normalized.goal.id)
-				? { ...normalized, enabled: false }
-				: normalized,
-		);
+		this.#applyGoalModeState(normalized);
+		if (!normalized?.enabled) return Promise.resolve();
+		return this.#vetoHeldGoalModeState(normalized.goal.id);
+	}
+
+	async #vetoHeldGoalModeState(goalId: string): Promise<void> {
+		if (!(await this.#inlineGoalHeld(goalId))) return;
+		const current = this.#goalModeState;
+		if (!current?.enabled || current.goal.id !== goalId) return;
+		this.#applyGoalModeState({ ...current, enabled: false });
 	}
 
 	/**
@@ -19209,7 +19215,7 @@ export class AgentSession {
 	 * are available, and only with a session-scoped plan path. A saved goal is
 	 * installed only when goal mode is enabled; otherwise the goal slot is cleared.
 	 */
-	#rebindSwitchedSessionMode(sessionContext: SessionContext): void {
+	async #rebindSwitchedSessionMode(sessionContext: SessionContext): Promise<void> {
 		const mode = sessionContext.mode;
 		const planEligible = mode === "plan" && this.settings.get("plan.enabled") && !this.isExplicitEmptyToolSelection();
 		if (planEligible) {
@@ -19222,7 +19228,9 @@ export class AgentSession {
 			(mode === "goal" || mode === "goal_paused") && this.settings.get("goal.enabled")
 				? normalizeGoal(sessionContext.modeData?.goal)
 				: undefined;
-		this.setGoalModeState(savedGoal ? { enabled: mode === "goal", mode: "active", goal: savedGoal } : undefined);
+		await this.setGoalModeState(
+			savedGoal ? { enabled: mode === "goal", mode: "active", goal: savedGoal } : undefined,
+		);
 		this.#resetInjectedContextSignatures();
 	}
 
@@ -19674,7 +19682,7 @@ export class AgentSession {
 			this.sessionManager.getSessionId(),
 		);
 		// The run may have been stopped while the bridge request was being consumed.
-		if (!pendingGoal || (await this.isGoalRunCancelled()) || this.#goalSessionHeld()) return false;
+		if (!pendingGoal || (await this.isGoalRunCancelled()) || (await this.#goalSessionHeld())) return false;
 		const currentState = this.getGoalModeState();
 		if (currentState?.goal && currentState.goal.status !== "complete" && currentState.goal.status !== "dropped") {
 			return false;
@@ -21254,7 +21262,7 @@ export class AgentSession {
 			generation,
 			this.#terminalLineageSecret,
 		);
-		if ((options?.resetRetryReplaySafety && this.#goalSessionHeld()) || inheritedIndependentPostStopTurn) {
+		if ((options?.resetRetryReplaySafety && (await this.#goalSessionHeld())) || inheritedIndependentPostStopTurn) {
 			this.#independentPostStopTurnLineages.add(`${this.sessionManager.getSessionId()}\0${this.#turnLineageIdHash}`);
 		}
 
@@ -24021,7 +24029,7 @@ export class AgentSession {
 		if (!savedGoal) return;
 		if (await this.isGoalRunCancelled({ goal: savedGoal })) {
 			if (!this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()) && savedGoal.status === "active") {
-				this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
+				await this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
 			}
 			return;
 		}
@@ -24038,16 +24046,16 @@ export class AgentSession {
 		// Set the initial goal state, preserving terminal states for completed/dropped goals
 		if (savedGoal.status === "complete") {
 			// A completed goal must be disabled and in exiting mode
-			this.setGoalModeState({ enabled: false, mode: "exiting", reason: "completed", goal: savedGoal });
+			await this.setGoalModeState({ enabled: false, mode: "exiting", reason: "completed", goal: savedGoal });
 		} else if (savedGoal.status === "dropped") {
 			// A dropped goal should not be restored as active
 			return;
 		} else if (savedGoal.status === "paused") {
 			// A paused goal is disabled but remains in active mode
-			this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
+			await this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
 		} else {
 			// An active goal is enabled in active mode (or mode_change persisted it as "goal")
-			this.setGoalModeState({ enabled: true, mode: "active", goal: savedGoal });
+			await this.setGoalModeState({ enabled: true, mode: "active", goal: savedGoal });
 		}
 
 		// Call onThreadResumed to set up the accounting baseline, just like the
@@ -24104,7 +24112,7 @@ export class AgentSession {
 					bypassCache: true,
 				},
 			);
-			const cancelled = (await this.isGoalRunCancelled()) || this.#goalSessionHeld();
+			const cancelled = (await this.isGoalRunCancelled()) || (await this.#goalSessionHeld());
 			snapshot.activeSkills = (state?.active_skills ?? [])
 				.filter(entry => entry.active !== false && !(cancelled && entry.skill === "ultragoal"))
 				.slice(0, 5)
@@ -24186,7 +24194,7 @@ export class AgentSession {
 		// Ultragoal runs own the live execution contract; prefer their plan.
 		if (
 			entries.some(entry => entry.skill === "ultragoal") &&
-			!((await this.isGoalRunCancelled()) || this.#goalSessionHeld())
+			!((await this.isGoalRunCancelled()) || (await this.#goalSessionHeld()))
 		) {
 			const projection = await projectUltragoalRun({ cwd, sessionId: this.sessionManager.getSessionId() }).catch(
 				() => undefined,
@@ -25514,10 +25522,10 @@ export class AgentSession {
 			? () => this.#assertAuditRestartPredecessor(auditPredecessor)
 			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
-		const adoptSuccessor = (
+		const adoptSuccessor = async (
 			transcript: SessionManager,
 			prepared: PreparedNewSession,
-		): AdoptedAuditSuccessor | undefined => {
+		): Promise<AdoptedAuditSuccessor | undefined> => {
 			// Construct before adoption: opening the durable gate store may fail. Publish only
 			// after the identity moves, before any fallible teardown can strand the old emitter.
 			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
@@ -25566,7 +25574,7 @@ export class AgentSession {
 			} finally {
 				this.#assertAdoptedAuditOwner();
 				try {
-					this.#resetAdoptedAuditConversation();
+					await this.#resetAdoptedAuditConversation();
 				} finally {
 					this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
 				}
@@ -25652,7 +25660,7 @@ export class AgentSession {
 				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				auditSuccessor = adoptSuccessor(transcript, prepared);
+				auditSuccessor = await adoptSuccessor(transcript, prepared);
 				await exactRetirement?.commit();
 				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
@@ -25746,7 +25754,7 @@ export class AgentSession {
 				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				auditSuccessor = adoptSuccessor(transcript, prepared);
+				auditSuccessor = await adoptSuccessor(transcript, prepared);
 				await exactRetirement?.commit();
 				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
@@ -25811,7 +25819,7 @@ export class AgentSession {
 		}
 	}
 
-	#resetAdoptedAuditConversation(): void {
+	async #resetAdoptedAuditConversation(): Promise<void> {
 		// Identity has moved. Never leave predecessor messages or executable work in the live successor,
 		// even when a later cleanup rejects and the caller cannot restore the predecessor.
 		const queued = this.#queuedMessagesForSessionTransition();
@@ -25831,7 +25839,7 @@ export class AgentSession {
 		this.#resetActiveSdkRunOwnership();
 		this.#retirePredecessorAwaitedWork();
 		this.yieldQueue.clearKind("async-result");
-		this.#rebindSwitchedSessionMode(this.sessionManager.buildSessionContext());
+		await this.#rebindSwitchedSessionMode(this.sessionManager.buildSessionContext());
 		this.#checkpointState = undefined;
 		this.#pendingRewindReport = undefined;
 		this.#releasePredecessorResolveDispatch();
@@ -26470,7 +26478,7 @@ export class AgentSession {
 				});
 			}
 		}
-		this.setGoalModeState(state);
+		await this.setGoalModeState(state);
 	}
 
 	// =========================================================================
@@ -36138,7 +36146,7 @@ export class AgentSession {
 		if (this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
 			if (goal && (await this.#isGoalHeld(goal))) return false;
-		} else if (this.#goalSessionHeld() || (await this.#goalContinuationHeld())) return false;
+		} else if ((await this.#goalSessionHeld()) || (await this.#goalContinuationHeld())) return false;
 
 		const messages = this.agent.state.messages;
 		let tailIndex = messages.length - 1;
@@ -38344,7 +38352,7 @@ export class AgentSession {
 					this.yieldQueue.clearKind("async-result");
 					// Bind plan before post-commit cleanup. A cleanup failure leaves this
 					// successor active and must not keep the predecessor plan slot.
-					this.#rebindSwitchedSessionMode(sessionContext);
+					await this.#rebindSwitchedSessionMode(sessionContext);
 					// A checkpoint count and entry id belong to the predecessor file.
 					// Leaving them armed lets a later rewind slice the successor and
 					// branch it from a missing entry, which falls back to the root.

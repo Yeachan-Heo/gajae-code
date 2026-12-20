@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import * as fsSync from "node:fs";
+import type * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { sessionUltragoalDir } from "./session-layout";
@@ -31,7 +31,7 @@ export function humanCancellationMarker(goalId?: string): { held: true; goalId?:
  */
 export async function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): Promise<boolean> {
 	const file = humanCancellationPath(cwd, sessionId);
-	let stat: Awaited<ReturnType<typeof fs.lstat>>;
+	let stat: fsSync.Stats;
 	try {
 		stat = await fs.lstat(file);
 	} catch (error) {
@@ -88,18 +88,24 @@ export async function hasPendingInlineGoalCancellation(cwd: string, sessionId: s
 }
 
 /** Project files can veto continuation but never authenticate an operator. Don't follow or parse them. */
-export function isUltragoalRunHeld(cwd: string, sessionId: string): boolean {
+export async function isUltragoalRunHeld(cwd: string, sessionId: string): Promise<boolean> {
 	return cancellationEvidenceExists(humanCancellationPath(cwd, sessionId));
 }
 
-export function inlineGoalCancellationEvidenceExists(cwd: string, sessionId: string, goalId: string): boolean {
+export async function inlineGoalCancellationEvidenceExists(
+	cwd: string,
+	sessionId: string,
+	goalId: string,
+): Promise<boolean> {
 	return cancellationEvidenceExists(inlineGoalCancellationPath(cwd, sessionId, goalId));
 }
 
-export function cancellationEvidenceExists(file: string): boolean {
+export async function cancellationEvidenceExists(file: string): Promise<boolean> {
 	try {
-		return fsSync.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
-	} catch {
+		await fs.lstat(file);
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		// An unreadable state directory cannot establish that it is safe to continue.
 		return true;
 	}

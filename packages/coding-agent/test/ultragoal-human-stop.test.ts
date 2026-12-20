@@ -148,6 +148,8 @@ async function harness(
 	if (hosted) session.registerHumanGoalStopAbort(abortHosted);
 	let confirm: boolean | Promise<boolean> = true;
 	let confirmations = 0;
+	const confirmMessages: string[] = [];
+	const statuses: string[] = [];
 	const errors: string[] = [];
 	const warnings: string[] = [];
 	const submissions: SubmittedUserInput[] = [];
@@ -161,11 +163,12 @@ async function harness(
 		hasPendingImages: false,
 		editorText: "",
 		startPendingSubmission: input => ({ ...input, cancelled: false, started: true }),
-		showStatus: () => {},
+		showStatus: message => statuses.push(message),
 		showWarning: message => warnings.push(message),
 		showError: message => errors.push(message),
-		showHookConfirm: async () => {
+		showHookConfirm: async (_title: string, message: string) => {
 			confirmations++;
+			confirmMessages.push(message);
 			return confirm;
 		},
 		showHookSelector: async () => undefined,
@@ -217,6 +220,8 @@ async function harness(
 		errors,
 		warnings,
 		submissions,
+		confirmMessages: () => confirmMessages,
+		statuses: () => statuses,
 		started,
 		nextStarted,
 		requests: () => requests,
@@ -412,7 +417,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			modelRegistry: h.registry,
 		});
 		try {
-			restarted.setGoalModeState(saved);
+			await restarted.setGoalModeState(saved);
 			expect(restarted.getGoalModeState()?.enabled).toBe(false);
 			expect(await restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
 			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
@@ -683,6 +688,11 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(fsSync.existsSync(humanCancellationPath(cwd, parentId))).toBe(false);
 		expect((await readUltragoalPlan(cwd, parentId))?.stopHeld).toBeUndefined();
 		expect(fsSync.existsSync(inlineGoalCancellationPath(cwd, forkId, inheritedGoalId))).toBe(true);
+		const prompt = h.confirmMessages().join("\n");
+		expect(prompt).toContain("fork-local");
+		expect(prompt).toContain("parent Ultragoal run remains active");
+		expect(h.warnings.join("\n")).toContain("Goal dropped locally");
+		expect(h.warnings.join("\n")).toContain("parent Ultragoal run remains active");
 	});
 
 	test("restoring an inherited Ultragoal in a forked session keeps it paused and stoppable", async () => {
@@ -1032,7 +1042,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			return 1;
 		}) as unknown as typeof setTimeout);
 		try {
-			h.goal.scheduleContinuation();
+			await h.goal.scheduleContinuation();
 		} finally {
 			timer.mockRestore();
 		}
@@ -1068,7 +1078,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			return 1;
 		}) as unknown as typeof setTimeout);
 		try {
-			h.goal.scheduleContinuation();
+			await h.goal.scheduleContinuation();
 		} finally {
 			timer.mockRestore();
 		}
@@ -1101,7 +1111,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			continuation = callback;
 			return 1;
 		}) as unknown as typeof setTimeout);
-		h.goal.scheduleContinuation();
+		await h.goal.scheduleContinuation();
 		timer.mockRestore();
 		expect(continuation).toBeDefined();
 		const request = await writePendingGoalModeRequest({
@@ -1546,6 +1556,63 @@ describe("human-authoritative Ultragoal stop", () => {
 		} finally {
 			await reloaded.dispose();
 		}
+	});
+
+	test("owned goal stop confirmation keeps Ultragoal abandon wording", async () => {
+		const h = await harness();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const prompt = h.confirmMessages().join("\n");
+		expect(prompt).toContain("abandon any associated Ultragoal run");
+		expect(prompt).not.toContain("parent Ultragoal run");
+	});
+
+	test("a stop during awaited goal restoration prevents stale controller adoption", async () => {
+		const h = await harness();
+		const saved = h.session.getGoalModeState()!;
+		const context = h.manager.buildSessionContext();
+		const controller = new GoalModeController({
+			session: h.session,
+			sessionManager: h.manager,
+			modeGate: new ModeGate(),
+			planModeActive: false,
+			inputCallback: undefined,
+			hasPendingSubmission: false,
+			hasPendingImages: false,
+			editorText: "",
+			startPendingSubmission: input => ({ ...input, cancelled: false, started: true }),
+			showStatus: () => {},
+			showWarning: () => {},
+			showError: () => {},
+			showHookConfirm: async () => true,
+			showHookSelector: async () => undefined,
+			showHookEditor: async () => undefined,
+			updateGoalModeStatus: () => {},
+		});
+		const original = h.session.goalRuntime.onThreadResumed.bind(h.session.goalRuntime);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const spy = vi.spyOn(h.session.goalRuntime, "onThreadResumed").mockImplementation(async () => {
+			const restored = await original();
+			entered.resolve();
+			await release.promise;
+			return restored;
+		});
+		const setTools = vi.spyOn(h.session, "setActiveToolsByName");
+		const pending = controller.restoreFromSession({ ...context, mode: "goal", modeData: { goal: saved.goal } });
+		await entered.promise;
+		try {
+			await h.stop();
+		} finally {
+			release.resolve();
+		}
+		await pending;
+		spy.mockRestore();
+		expect(controller.enabled).toBe(false);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(await h.session.isGoalRunCancelled()).toBe(true);
+		expect(setTools.mock.calls.some(([names]) => Array.isArray(names) && names.includes("goal"))).toBe(false);
+		setTools.mockRestore();
 	});
 
 	test("model goal tool rejects force", async () => {

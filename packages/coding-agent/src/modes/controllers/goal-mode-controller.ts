@@ -333,7 +333,7 @@ export class GoalModeController {
 			if (!(await this.ctx.session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal }))) {
 				const goal = savedGoal;
 				if (goal && (goal.status === "active" || goal.status === "paused")) {
-					this.ctx.session.setGoalModeState({ enabled: false, mode: "active", goal });
+					await this.ctx.session.setGoalModeState({ enabled: false, mode: "active", goal });
 				}
 				this.ctx.showWarning(
 					"Automatic continuation held. Confirm /goal drop --force interactively to abandon the goal.",
@@ -348,14 +348,17 @@ export class GoalModeController {
 			return true;
 		}
 		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
+			const session = this.ctx.session;
+			const sessionId = this.ctx.sessionManager.getSessionId();
+			const cwd = this.ctx.sessionManager.getCwd();
 			const goal = normalizeGoal(sessionContext.modeData?.goal) ?? undefined;
 			if (!goal) {
 				if (recoveryHydration) throw new Error("Recovery hydration rejected an invalid persisted goal state.");
-				this.ctx.session.appendModeChangeInBackground("none");
+				session.appendModeChangeInBackground("none");
 				return true;
 			}
-			const inherited = isInheritedUltragoalGoal(goal, this.ctx.sessionManager.getSessionId());
-			this.ctx.session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
+			const inherited = isInheritedUltragoalGoal(goal, sessionId);
+			await session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
 			if (recoveryHydration) {
 				this.#enabled = sessionContext.mode === "goal" && !inherited;
 				this.#paused = sessionContext.mode === "goal_paused" || inherited;
@@ -363,19 +366,55 @@ export class GoalModeController {
 				this.#updateStatus();
 				return true;
 			}
-			const restored = await this.ctx.session.goalRuntime.onThreadResumed();
-			this.#enabled = restored?.enabled === true;
-			this.#paused = restored?.enabled !== true && restored?.goal.status === "paused";
+			const restored = await session.goalRuntime.onThreadResumed();
+			// A confirmed stop or session switch can land while onThreadResumed awaits
+			// continuation checks or goal-update delivery. Do not adopt stale state.
+			if (!restored?.goal || !(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
+				this.#clearRestoredState();
+				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+				const currentState = session.getGoalModeState();
+				if (
+					currentState?.goal &&
+					(currentState.goal.status === "active" || currentState.goal.status === "paused") &&
+					!(await session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal }))
+				) {
+					await session.setGoalModeState({ enabled: false, mode: "active", goal: currentState.goal });
+					this.ctx.showWarning(
+						"Automatic continuation held. Confirm /goal drop --force interactively to abandon the goal.",
+					);
+				}
+				this.#updateStatus();
+				return true;
+			}
+			this.#enabled = restored.enabled === true;
+			this.#paused = restored.enabled !== true && restored.goal.status === "paused";
 			if (this.#enabled || this.#paused) this.ctx.modeGate.enter("goal");
-			if (restored?.goal) {
-				this.#previousTools = this.ctx.session.getActiveToolNames();
-				this.#previousMCPToolNames = this.ctx.session.getActiveMCPToolNames();
-				if (!this.ctx.session.isExplicitEmptyToolSelection()) {
-					await this.ctx.session.setActiveToolsByName([...new Set([...this.#previousTools, "goal"])], {
-						explicit: false,
-						persistMCPSelection: false,
-						retryOnMcpCatalogChange: true,
-					});
+			this.#previousTools = session.getActiveToolNames();
+			this.#previousMCPToolNames = session.getActiveMCPToolNames();
+			if (!session.isExplicitEmptyToolSelection()) {
+				await session.setActiveToolsByName([...new Set([...this.#previousTools, "goal"])], {
+					explicit: false,
+					persistMCPSelection: false,
+					retryOnMcpCatalogChange: true,
+				});
+				if (!(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
+					const sameSession = this.#isSameLogicalSession(session, sessionId, cwd);
+					const previousTools = this.#previousTools;
+					if (sameSession && previousTools) {
+						await session.setActiveToolsByName(this.#restoreToolsWithCurrentMCPSelection(previousTools), {
+							explicit: false,
+							persistMCPSelection: false,
+							retryOnMcpCatalogChange: true,
+						});
+					}
+					this.#clearRestoredState();
+					if (sameSession) {
+						this.ctx.modeGate.exit("goal");
+						this.#updateStatus();
+						return true;
+					}
+					this.#updateStatus();
+					return false;
 				}
 			}
 			this.#updateStatus();
@@ -390,6 +429,31 @@ export class GoalModeController {
 		await this.enter({ objective: pendingGoal.objective, provenance: pendingGoal.provenance, silent: true });
 		this.scheduleContinuation();
 		return true;
+	}
+
+	#isSameLogicalSession(session: AgentSession, sessionId: string, cwd: string): boolean {
+		return (
+			this.ctx.session === session &&
+			this.ctx.sessionManager.getSessionId() === sessionId &&
+			this.ctx.sessionManager.getCwd() === cwd
+		);
+	}
+
+	async #restoreStillValid(session: AgentSession, sessionId: string, cwd: string, goalId: string): Promise<boolean> {
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		const current = session.getGoalModeState()?.goal;
+		if (!current || current.id !== goalId) return false;
+		return !(await session.isGoalRunCancelled({ goal: current }));
+	}
+
+	#clearRestoredState(): void {
+		this.#enabled = false;
+		this.#paused = false;
+		this.#previousTools = undefined;
+		this.#previousMCPToolNames = undefined;
+		this.#continuationTurnInFlight = false;
+		this.#resetContinuationSuppression();
+		this.cancelContinuation();
 	}
 
 	async handleCommand(rest?: string, inputRewritten?: true): Promise<void> {
@@ -485,7 +549,7 @@ export class GoalModeController {
 			}
 			throw error;
 		}
-		this.ctx.session.setGoalModeState(state);
+		await this.ctx.session.setGoalModeState(state);
 		this.#enabled = true;
 		this.#resetContinuationSuppression();
 		this.#updateStatus();
@@ -510,7 +574,7 @@ export class GoalModeController {
 			});
 		const currentState = this.ctx.session.getGoalModeState();
 		if (options?.reason === "completed") {
-			this.ctx.session.setGoalModeState(undefined);
+			await this.ctx.session.setGoalModeState(undefined);
 			this.ctx.session.appendModeChangeInBackground("none");
 			this.ctx.session.appendCustomEntryInBackground("goal-completed", {
 				objective: currentState?.goal?.objective,
@@ -642,17 +706,17 @@ export class GoalModeController {
 			const goalId = goal?.id;
 			const source = goal?.provenance?.source;
 			const runId = goal?.provenance?.source === "ultragoal" ? goal.provenance.runId : undefined;
+			const inherited = isInheritedUltragoalGoal(goal, sessionId);
+			const confirmationDetail = inherited
+				? "Stop the current turn and its exact owned background work, disable automatic continuation, and stop only this fork-local goal? The parent Ultragoal run remains active. The plan and ledger are retained; unfinished work is not marked complete."
+				: "Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.";
 			this.cancelContinuation();
 			this.#goalStopConfirmationPending = true;
 			let result: { execution?: { turn?: string; ownedWork?: string } } | undefined;
 			try {
 				result = (await confirmInteractiveGoalStop(
 					() => this.ctx.session,
-					() =>
-						this.ctx.showHookConfirm(
-							"Stop and drop this goal?",
-							"Stop the current turn and its exact owned background work, disable automatic continuation, and abandon any associated Ultragoal run? The plan and ledger are retained; unfinished work is not marked complete.",
-						),
+					() => this.ctx.showHookConfirm("Stop and drop this goal?", confirmationDetail),
 					() => this.cancelContinuation(),
 				)) as { execution?: { turn?: string; ownedWork?: string } } | undefined;
 			} finally {
@@ -664,7 +728,7 @@ export class GoalModeController {
 					session.sessionManager.getSessionId() === sessionId &&
 					session.sessionManager.getCwd() === cwd
 				)
-					this.scheduleContinuation();
+					await this.scheduleContinuation();
 				return;
 			}
 			if (this.ctx.session !== session) return;
@@ -679,11 +743,13 @@ export class GoalModeController {
 			)
 				return;
 			await this.exit({ reason: "dropped", silent: true });
+			const inheritedNote = inherited ? " The parent Ultragoal run remains active." : "";
+			const droppedLabel = inherited ? "Goal dropped locally" : "Goal dropped";
 			if (result.execution?.turn === "stopped" && result.execution?.ownedWork === "stopped") {
-				this.ctx.showStatus("Goal dropped. Execution and its exact owned work stopped.");
+				this.ctx.showStatus(`${droppedLabel}. Execution and its exact owned work stopped.${inheritedNote}`);
 			} else {
 				this.ctx.showWarning(
-					"Goal dropped and automatic continuation disabled. Execution termination is uncertain; do not assume the turn or its owned work stopped.",
+					`${droppedLabel} and automatic continuation disabled. Execution termination is uncertain; do not assume the turn or its owned work stopped.${inheritedNote}`,
 				);
 			}
 			return;
@@ -710,7 +776,7 @@ export class GoalModeController {
 
 	async #replaceFromObjective(objective: string, inputRewritten?: true): Promise<void> {
 		const state = await this.ctx.session.goalRuntime.replaceGoal({ objective });
-		this.ctx.session.setGoalModeState(state);
+		await this.ctx.session.setGoalModeState(state);
 		this.#enabled = true;
 		this.#paused = false;
 		this.#resetContinuationSuppression();

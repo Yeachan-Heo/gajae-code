@@ -261,7 +261,7 @@ export class GoalRuntime {
 	}
 
 	async onThreadResumed(): Promise<GoalModeState | undefined> {
-		if (this.#host.canContinue?.() === false) return undefined;
+		if ((await this.#host.canContinue?.()) === false) return undefined;
 		const state = this.#getStateClone();
 		if (!state) return undefined;
 		if (state.goal.status === "active") {

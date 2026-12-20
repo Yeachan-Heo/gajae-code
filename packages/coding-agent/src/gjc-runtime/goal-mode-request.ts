@@ -59,7 +59,7 @@ function requestPath(cwd: string, sessionId: string): string {
 	return path.join(sessionStateDir(cwd, sessionId), "goal-mode-request.json");
 }
 
-export function pendingGoalModeRequestExists(cwd: string, sessionId: string): boolean {
+export function pendingGoalModeRequestExists(cwd: string, sessionId: string): Promise<boolean> {
 	return cancellationEvidenceExists(requestPath(cwd, sessionId));
 }
 
@@ -128,7 +128,8 @@ export async function writePendingGoalModeRequest(input: {
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const sessionId = resolvedSessionId;
-	if (isUltragoalRunHeld(input.cwd, sessionId)) throw new Error("Ultragoal is on hold; refusing goal activation.");
+	if (await isUltragoalRunHeld(input.cwd, sessionId))
+		throw new Error("Ultragoal is on hold; refusing goal activation.");
 	const request: PendingGoalModeRequest = {
 		version: REQUEST_VERSION,
 		kind: "goal_mode_request",
@@ -220,7 +221,7 @@ export async function writeCurrentSessionGoalModeState(input: {
 	if (
 		input.cwd &&
 		requestedProvenance?.source === "ultragoal" &&
-		isUltragoalRunHeld(input.cwd, requestedProvenance.runId)
+		(await isUltragoalRunHeld(input.cwd, requestedProvenance.runId))
 	) {
 		throw new Error("Ultragoal is on hold; refusing goal activation.");
 	}
@@ -268,7 +269,7 @@ export async function consumePendingGoalModeRequest(
 /** Cleanup runs after the hold, so inspect the file without admitting it for execution. */
 export async function clearCancelledGoalModeRequest(cwd: string, sessionId: string): Promise<void> {
 	const filePath = requestPath(cwd, sessionId);
-	if (!pendingGoalModeRequestExists(cwd, sessionId)) return;
+	if (!(await pendingGoalModeRequestExists(cwd, sessionId))) return;
 	if (
 		!(await fs.lstat(filePath)).isFile() ||
 		!parsePendingGoalModeRequest(await Bun.file(filePath).json(), sessionId)
@@ -280,7 +281,7 @@ export async function clearCancelledGoalModeRequest(cwd: string, sessionId: stri
 
 async function peekPendingGoalModeRequest(cwd: string, sessionId: string): Promise<PendingGoalModeRequest | null> {
 	const filePath = requestPath(cwd, sessionId);
-	if (isUltragoalRunHeld(cwd, sessionId)) return null;
+	if (await isUltragoalRunHeld(cwd, sessionId)) return null;
 	let raw: unknown;
 	try {
 		raw = await Bun.file(filePath).json();

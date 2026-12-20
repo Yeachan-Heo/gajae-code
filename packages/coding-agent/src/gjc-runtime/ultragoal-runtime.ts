@@ -764,17 +764,21 @@ function publicationGeneration(cwd: string, sessionId: string): string {
 	return `${file}:${stat?.ino}:${stat?.ctimeNs}`;
 }
 
-function planHasInlineCancellationEvidence(cwd: string, sessionId: string, plan: UltragoalPlan): boolean {
+async function planHasInlineCancellationEvidence(
+	cwd: string,
+	sessionId: string,
+	plan: UltragoalPlan,
+): Promise<boolean> {
 	if (plan.goals.length === 0 || plan.goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status))) return false;
 	const ids = new Set<string>(["aggregate", ...plan.goals.map(goal => goal.id)]);
 	for (const id of ids) {
-		if (inlineGoalCancellationEvidenceExists(cwd, sessionId, id)) return true;
+		if (await inlineGoalCancellationEvidenceExists(cwd, sessionId, id)) return true;
 	}
 	return false;
 }
 
-function planHasCancellationEvidence(cwd: string, sessionId: string, plan: UltragoalPlan): boolean {
-	return isUltragoalRunHeld(cwd, sessionId) || planHasInlineCancellationEvidence(cwd, sessionId, plan);
+async function planHasCancellationEvidence(cwd: string, sessionId: string, plan: UltragoalPlan): Promise<boolean> {
+	return (await isUltragoalRunHeld(cwd, sessionId)) || planHasInlineCancellationEvidence(cwd, sessionId, plan);
 }
 
 export async function writePlan(
@@ -796,7 +800,7 @@ export async function writePlan(
 		});
 	}
 	if (
-		planHasCancellationEvidence(cwd, resolvedSessionId, plan) ||
+		(await planHasCancellationEvidence(cwd, resolvedSessionId, plan)) ||
 		(await hasPendingInlineGoalCancellation(cwd, resolvedSessionId))
 	) {
 		throw new Error("Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.");
@@ -1459,7 +1463,7 @@ export async function readUltragoalPlan(cwd: string, sessionId?: string | null):
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
-	if (plan && planHasCancellationEvidence(cwd, resolvedSessionId, plan)) plan.stopHeld = true;
+	if (plan && (await planHasCancellationEvidence(cwd, resolvedSessionId, plan))) plan.stopHeld = true;
 	return plan ?? null;
 }
 
@@ -1468,7 +1472,7 @@ function isCompletePlan(plan: UltragoalPlan): boolean {
 }
 
 export async function hasUnfinishedUltragoalState(cwd: string, sessionId: string): Promise<boolean> {
-	if (pendingGoalModeRequestExists(cwd, sessionId)) return true;
+	if (await pendingGoalModeRequestExists(cwd, sessionId)) return true;
 	const file = getUltragoalPaths(cwd, sessionId).goalsPath;
 	try {
 		const stat = fsSync.lstatSync(file, { throwIfNoEntry: false });
@@ -1500,7 +1504,7 @@ export async function cancelUltragoalRun(
 		if (
 			onCommit &&
 			!durable &&
-			!isUltragoalRunHeld(cwd, sessionId) &&
+			!(await isUltragoalRunHeld(cwd, sessionId)) &&
 			!(await hasUnfinishedUltragoalState(cwd, sessionId))
 		) {
 			// Publish the durable goal-scoped fence before the publication generation.
@@ -1597,7 +1601,7 @@ export async function readUltragoalPlanSnapshot(cwd: string, sessionId: string):
 		const bytes = await fs.readFile(getUltragoalPaths(cwd, sessionId).goalsPath);
 		const raw = JSON.parse(bytes.toString()) as JsonObject;
 		const plan = normalizePlan(raw);
-		if (planHasCancellationEvidence(cwd, sessionId, plan)) plan.stopHeld = true;
+		if (await planHasCancellationEvidence(cwd, sessionId, plan)) plan.stopHeld = true;
 		return {
 			plan,
 			sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
@@ -1743,7 +1747,7 @@ export async function getUltragoalStatus(
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
 	const snapshot = await readUltragoalPlanSnapshot(cwd, resolvedSessionId);
 	const counts = emptyCounts();
-	const held = isUltragoalRunHeld(cwd, resolvedSessionId);
+	const held = await isUltragoalRunHeld(cwd, resolvedSessionId);
 	if (!snapshot)
 		return {
 			exists: false,
@@ -6153,7 +6157,7 @@ async function dispatchResolvedUltragoalCommand(
 	try {
 		const command = commandName(args);
 		const successionStatus = command === "succession" && args.filter(arg => !arg.startsWith("-"))[1] === "status";
-		if (command !== "status" && !successionStatus && isUltragoalRunHeld(cwd, sessionId)) {
+		if (command !== "status" && !successionStatus && (await isUltragoalRunHeld(cwd, sessionId))) {
 			return {
 				status: 1,
 				stderr: "Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.\n",

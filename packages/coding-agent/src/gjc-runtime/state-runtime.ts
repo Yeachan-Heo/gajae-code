@@ -1530,7 +1530,7 @@ async function reconcileWorkflowSkillStateUnlocked(
 	sessionId: string,
 ): Promise<{ stateFile: string }> {
 	const { cwd, mode, threadId, turnId, active, payload } = options;
-	if (mode === "ultragoal" && active && isUltragoalRunHeld(cwd, sessionId)) {
+	if (mode === "ultragoal" && active && (await isUltragoalRunHeld(cwd, sessionId))) {
 		throw new StateCommandError(2, "Ultragoal is on hold; refusing reactivation. Start a new run in a new session.");
 	}
 	const filePath = modeStateFile(cwd, mode, sessionId);
@@ -1845,7 +1845,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	const { gjcSessionId: sessionId, threadId, turnId, payload } = selectors;
 	if (!payload) throw new StateCommandError(2, "gjc state write requires --input '<json>'");
 	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
-	if (mode === "ultragoal" && isUltragoalRunHeld(cwd, sessionId)) {
+	if (mode === "ultragoal" && (await isUltragoalRunHeld(cwd, sessionId))) {
 		throw new StateCommandError(
 			2,
 			"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
@@ -5182,7 +5182,7 @@ async function handleHandoffUnlocked(
 ): Promise<StateCommandResult> {
 	const { selectors, caller, callee, calleeIsWorkflow, callerPath, calleePath } = resolved;
 	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
-	if (callee === "ultragoal" && isUltragoalRunHeld(cwd, sessionId)) {
+	if (callee === "ultragoal" && (await isUltragoalRunHeld(cwd, sessionId))) {
 		throw new StateCommandError(2, "Ultragoal is on hold; refusing handoff. Start a new run in a new session.");
 	}
 	const forced = hasFlag(args, "--force");
