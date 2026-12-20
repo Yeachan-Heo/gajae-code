@@ -313,6 +313,34 @@ describe("stored credentials respect the saved destination", () => {
 		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
 	});
 
+	test("post-startup broker imports are quarantined for configured providers", async () => {
+		const listeners = new Set<() => void>();
+		const snapshotStore = new Proxy(store, {
+			get(target, property) {
+				if (property === "onSnapshotChanged") {
+					return (listener: () => void) => {
+						listeners.add(listener);
+						return () => listeners.delete(listener);
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const auth = new AuthStorage(snapshotStore);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		store.upsertAuthCredentialForProvider(provider, {
+			type: "oauth",
+			access: "broker-access",
+			refresh: "broker-refresh",
+			expires: Date.now() + 3600_000,
+		});
+		for (const listener of listeners) listener();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
+	});
+
 	test("quarantine snapshot and restore support staged reload rollback", async () => {
 		const auth = new AuthStorage(store);
 		await auth.set(provider, key);

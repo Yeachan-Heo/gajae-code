@@ -3368,6 +3368,18 @@ export class AuthStorage {
 		for (const [provider, entries] of dedupedGrouped) {
 			this.#setStoredCredentials(provider, entries);
 			removedProviders.delete(provider);
+			// A configured provider that gains an originless row outside startup reconciliation (for
+			// example a broker CLI import) is as ambiguous as a legacy row: fail closed for it too.
+			if (
+				this.#configuredProviders.has(provider) &&
+				entries.some(
+					entry =>
+						entry.credential.origin === undefined &&
+						!isBrokerRestrictedLocalInferenceCredential(provider, entry.credential),
+				)
+			) {
+				this.#originBoundProviders.add(provider);
+			}
 		}
 		for (const provider of removedProviders) {
 			this.#setStoredCredentials(provider, []);
