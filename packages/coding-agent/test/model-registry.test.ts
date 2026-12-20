@@ -8520,7 +8520,9 @@ describe("ModelRegistry", () => {
 				await registry.refreshProvider(provider, "offline");
 
 				expect(registry.find(provider, imageModelId)).toBeUndefined();
-				expect(registry.getAll().some(model => model.provider === provider && model.id === imageModelId)).toBe(false);
+				expect(registry.getAll().some(model => model.provider === provider && model.id === imageModelId)).toBe(
+					false,
+				);
 				expect(
 					registry.getAvailable().some(model => model.provider === provider && model.id === imageModelId),
 				).toBe(false);
@@ -8594,8 +8596,7 @@ describe("ModelRegistry", () => {
 			using _hook = hookFetch(input => {
 				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
 				requests++;
-				const data =
-					requests === 1 ? [{ id: chatId }] : [{ id: imageModelId }, { id: "unsafe\nrow" }];
+				const data = requests === 1 ? [{ id: chatId }] : [{ id: imageModelId }, { id: "unsafe\nrow" }];
 				return Response.json({ data });
 			});
 			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
