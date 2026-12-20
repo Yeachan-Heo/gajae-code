@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { buildGoogleGenerateContentParams, mapToolChoice, streamGoogleGenAI } from "../src/providers/google-shared";
+import { streamGoogleVertex } from "../src/providers/google-vertex";
 import type { Context, Model, Tool } from "../src/types";
 import {
 	clearToolChoiceIncapabilityRegistryForTests,
@@ -31,6 +32,12 @@ const model: Model<"google-generative-ai"> = {
 	maxTokens: 1024,
 };
 
+const vertexModel: Model<"google-vertex"> = {
+	...model,
+	api: "google-vertex",
+	provider: "google-vertex",
+};
+
 const context: Context = {
 	messages: [{ role: "user", content: "hi", timestamp: 1 }],
 	tools: [tool],
@@ -49,6 +56,91 @@ describe("Google shared tool choice", () => {
 	it("builds required as ANY", () => {
 		const params = buildGoogleGenerateContentParams(model, context, { toolChoice: "required" });
 		expect(params.config?.toolConfig?.functionCallingConfig?.mode).toBe("ANY");
+	});
+
+	it.each([
+		"gemini-3-pro-preview",
+		"gemini-3.1-pro",
+		"gemini-4-argon",
+	])("enables argument streaming with tools on Vertex v1 for %s", id => {
+		const params = buildGoogleGenerateContentParams({ ...vertexModel, id }, context, {});
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({
+			mode: "AUTO",
+			streamFunctionCallArguments: true,
+		});
+		const withoutTools = buildGoogleGenerateContentParams({ ...vertexModel, id }, { ...context, tools: [] }, {});
+		expect(withoutTools.config?.toolConfig).toBeUndefined();
+	});
+
+	it.each([
+		"gemini-2.5-pro",
+		"gemini-1.5-pro",
+		"claude-sonnet",
+		"gemini-test",
+		"gemini-3-pro-preview",
+		"gemini-3.1-pro",
+		"gemini-4-argon",
+	])("does not enable argument streaming on native Gemini for %s", id => {
+		const params = buildGoogleGenerateContentParams({ ...model, id }, context, { toolChoice: "required" });
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({ mode: "ANY" });
+	});
+
+	it.each([
+		"gemini-2.5-pro",
+		"gemini-1.5-pro",
+		"claude-sonnet",
+		"gemini-test",
+		"gemini-3.1-flash-lite",
+		"gemini-3.5-flash-lite",
+	])("does not enable argument streaming on Vertex for unsupported %s", id => {
+		const params = buildGoogleGenerateContentParams({ ...vertexModel, id }, context, { toolChoice: "required" });
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({ mode: "ANY" });
+	});
+
+	it("keeps streamFunctionCallArguments off Vertex Flash-Lite request bodies and on Argon", async () => {
+		for (const [id, expectedStreaming] of [
+			["gemini-3.1-flash-lite", false],
+			["gemini-4-argon", true],
+		] as const) {
+			const bodies: Record<string, unknown>[] = [];
+			const stream = streamGoogleVertex({ ...vertexModel, id }, context, {
+				apiKey: "vertex-test-key",
+				toolChoice: "required",
+				fetch: async (_input, init) => {
+					bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+					return createSseResponse([
+						{
+							candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+							usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+						},
+					]);
+				},
+			});
+			await collectEvents(stream);
+			await stream.result();
+			expect(bodies).toHaveLength(1);
+			expect(bodies[0]?.tools).toBeDefined();
+			expect(bodies[0]?.toolConfig).toEqual({
+				functionCallingConfig: {
+					mode: "ANY",
+					...(expectedStreaming ? { streamFunctionCallArguments: true } : {}),
+				},
+			});
+		}
+	});
+
+	it("keeps streaming with auto-only capability and explicit NONE", () => {
+		const target = { ...vertexModel, id: "gemini-4-argon", compat: { toolChoiceSupport: "auto" as const } };
+		const params = buildGoogleGenerateContentParams(target, context, { toolChoice: "required" });
+		expect(params.config?.toolConfig?.functionCallingConfig).toEqual({
+			mode: "AUTO",
+			streamFunctionCallArguments: true,
+		});
+		const none = buildGoogleGenerateContentParams(target, context, { toolChoice: "none" });
+		expect(none.config?.toolConfig?.functionCallingConfig).toEqual({
+			mode: "NONE",
+			streamFunctionCallArguments: true,
+		});
 	});
 
 	it("omits toolConfig for static forced-tool incapability while keeping tools", () => {
