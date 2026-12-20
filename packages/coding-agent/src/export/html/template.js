@@ -13,6 +13,8 @@
       }
       const data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
       const { header, entries, leafId: defaultLeafId, systemPrompt, tools } = data;
+      // `null` means ownership was not supplied (file-only export): keep `intent` as data.
+      const intentOwnedTools = Array.isArray(data.intentOwnedTools) ? new Set(data.intentOwnedTools) : null;
 
       // ============================================================
       // URL PARAMETER HANDLING
@@ -395,6 +397,14 @@
       }
 
       function formatToolCall(name, args) {
+        const visibleArgs = {};
+        const ownsIntent = intentOwnedTools === null || intentOwnedTools.has(name);
+        for (const key of Object.keys(args || {})) {
+          if (key === '_i') continue;
+          if (key === 'intent' && !ownsIntent) continue;
+          visibleArgs[key] = args[key];
+        }
+        args = visibleArgs;
         switch (name) {
           case 'read': {
             const path = shortenPath(String(args.path || args.file_path || ''));
@@ -1593,14 +1603,19 @@
         const isError = result?.isError || false;
         const statusClass = result ? (isError ? 'error' : 'success') : 'pending';
         const rawArgs = call.arguments || {};
-        const intent = typeof rawArgs._i === 'string' ? rawArgs._i.trim() : '';
-        // Strip internal _i intent so renderers don't dump it as JSON.
+        const name = call.name;
+        const ownsIntent = intentOwnedTools === null || intentOwnedTools.has(name);
+        let intent = '';
+        if (!ownsIntent && typeof rawArgs.intent === 'string') intent = rawArgs.intent.trim();
+        else if (typeof rawArgs._i === 'string') intent = rawArgs._i.trim();
+        // Strip tracing metadata (and legacy `_i`) so renderers don't dump it as JSON.
+        // A tool-owned `intent` argument is domain data and stays visible.
         const args = {};
         for (const k of Object.keys(rawArgs)) {
-          if (k !== '_i') args[k] = rawArgs[k];
+          if (k === '_i') continue;
+          if (k === 'intent' && !ownsIntent) continue;
+          args[k] = rawArgs[k];
         }
-        const name = call.name;
-
         const ctx = {
           intent,
           getResultText: () => {

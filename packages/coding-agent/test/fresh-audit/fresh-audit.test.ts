@@ -176,7 +176,7 @@ function assistantWithTool(): AssistantMessage {
 				type: "toolCall",
 				id: "call-1",
 				name: "bash",
-				arguments: { _i: "ANCHORED_INTENT one more gate", command: "bun test export" },
+				arguments: { intent: "ANCHORED_INTENT one more gate", command: "bun test export" },
 			},
 		],
 		api: "anthropic-messages",

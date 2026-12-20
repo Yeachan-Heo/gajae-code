@@ -354,6 +354,7 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 			if (replacementPayload !== undefined) {
 				requestBody = replacementPayload as typeof requestBody;
 			}
+			options?.onPayloadObserved?.(requestBody, model, options?.attemptScope, options?.signal);
 
 			const url = `https://codewhisperer.${region}.amazonaws.com/`;
 

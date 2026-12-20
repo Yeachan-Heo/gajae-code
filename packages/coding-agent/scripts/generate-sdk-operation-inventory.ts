@@ -44,7 +44,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:clearPlanModeBinding":
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
 	"agent_session:publishRestartCleanupWarning":
-		"internal restart-cleanup warning delivery shared by live restart and open-time recovery; not a user-facing SDK control seam",
+		"internal restart-recovery warning delivery shared by live recovery and open-time recovery; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
 	"slash_command:mcp":

@@ -276,8 +276,8 @@ describe("executeJs", () => {
 			agentOutput: "from-agent",
 		});
 		expect(execute).toHaveBeenCalledTimes(2);
-		expect(execute.mock.calls[0]?.[1]).toEqual({ path: "package.json", _i: "js prelude" });
-		expect(execute.mock.calls[1]?.[1]).toEqual({ path: "agent://agent-42", _i: "js prelude" });
+		expect(execute.mock.calls[0]?.[1]).toEqual({ path: "package.json", intent: "js prelude" });
+		expect(execute.mock.calls[1]?.[1]).toEqual({ path: "agent://agent-42", intent: "js prelude" });
 	});
 
 	it("auto-displays the final awaited expression result", async () => {

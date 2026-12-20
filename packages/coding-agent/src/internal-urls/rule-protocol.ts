@@ -5,29 +5,38 @@
  * - rule://<name> - Reads rule content
  */
 import { pathIsWithin } from "@gajae-code/utils";
-import { getActiveRules, getActiveRulesConfinedRoot } from "../capability/rule";
+import { getActiveRules, getActiveRulesConfinedRoot, type Rule } from "../capability/rule";
 import { getActiveWorkspaceConfinement } from "../tools/path-utils";
-import type { InternalResource, InternalUrl, ProtocolHandler } from "./types";
+import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext } from "./types";
 
 export class RuleProtocolHandler implements ProtocolHandler {
 	readonly scheme = "rule";
 	readonly immutable = true;
 
-	async resolve(url: InternalUrl): Promise<InternalResource> {
-		// The snapshot is process-global; a confined call reads it only when a session
-		// confined to this root, or to an ancestor of it (a task child confined to a
-		// subdirectory of its parent's root), loaded it.
-		const confinement = getActiveWorkspaceConfinement();
-		const rulesRoot = getActiveRulesConfinedRoot();
-		if (
-			confinement &&
-			(rulesRoot === undefined || (rulesRoot !== confinement.root && !pathIsWithin(rulesRoot, confinement.root)))
-		) {
-			throw new Error(
-				"rule:// is unavailable in this confined session: the loaded rules belong to another session.",
-			);
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+		// A caller that supplies a rule scope owns it: an empty list means no rule
+		// is visible, not "read another session's registry". Callers that omit the
+		// property (the reader route) keep the process-global snapshot.
+		let rules: readonly Rule[];
+		if (context?.rules) {
+			rules = context.rules;
+		} else {
+			// The snapshot is process-global; a confined call reads it only when a session
+			// confined to this root, or to an ancestor of it (a task child confined to a
+			// subdirectory of its parent's root), loaded it.
+			const confinement = getActiveWorkspaceConfinement();
+			const rulesRoot = getActiveRulesConfinedRoot();
+			if (
+				confinement &&
+				(rulesRoot === undefined ||
+					(rulesRoot !== confinement.root && !pathIsWithin(rulesRoot, confinement.root)))
+			) {
+				throw new Error(
+					"rule:// is unavailable in this confined session: the loaded rules belong to another session.",
+				);
+			}
+			rules = getActiveRules();
 		}
-		const rules = getActiveRules();
 
 		const ruleName = url.rawHost || url.hostname;
 		if (!ruleName) {

@@ -42,6 +42,7 @@ import {
 	reconcileWorkflowSkillState,
 	recordDeepInterviewExecutionApproval,
 	recordNonCrystalExecutionApproval,
+	revokeDeepInterviewExecutionApproval,
 	runNativeStateCommand,
 	type StateCommandResult,
 } from "../../src/gjc-runtime/state-runtime";
@@ -293,6 +294,7 @@ async function recordExecutionApproval(
 		selectedOptions: ["Approve execution via ultragoal"],
 		transcriptPath,
 		transcriptSha256: createHash("sha256").update(transcript).digest("hex"),
+		answerProvenance: "interactive-ui",
 		approvalStage,
 		presentation: await captureExecutionApprovalPresentation(cwd, TEST_SESSION_ID, approvalStage),
 	});
@@ -489,6 +491,31 @@ describe("gjc state handoff", () => {
 			const callee = (await readJson(modeStatePath(cwd, sessionId, "ultragoal")))!;
 			expect(callee.handoff_from).toBe("deep-interview");
 			expect((await readJson(recordPath))?.status).toBe("consumed");
+		});
+	});
+
+	it("replaces or retires a base-version pending approval record with missing provenance", async () => {
+		await withPersistedApprovalSession(async (cwd, manager, sessionId) => {
+			await askAndPersistExecutionApproval(cwd, manager, "legacy-provenance-record");
+			const recordPath = deepInterviewExecutionApprovalRecordPath(cwd, sessionId);
+			const legacy = (await readJson(recordPath))! as Record<string, unknown>;
+			delete legacy.answer_provenance;
+			await writeJson(recordPath, legacy);
+
+			await askAndPersistExecutionApproval(cwd, manager, "fresh-provenance-record");
+			const fresh = (await readJson(recordPath))! as Record<string, unknown>;
+			expect(fresh).toMatchObject({
+				status: "pending",
+				question_id: "fresh-provenance-record",
+				answer_provenance: "interactive-ui",
+			});
+
+			delete fresh.answer_provenance;
+			await writeJson(recordPath, fresh);
+			await revokeDeepInterviewExecutionApproval(cwd, sessionId);
+			const revoked = (await readJson(recordPath))! as Record<string, unknown>;
+			expect(revoked.status).toBe("consumed");
+			expect(revoked).not.toHaveProperty("answer_provenance");
 		});
 	});
 

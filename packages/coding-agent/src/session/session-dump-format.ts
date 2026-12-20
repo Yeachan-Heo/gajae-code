@@ -2,7 +2,7 @@
  * Plain-text / markdown session formatting (same shape as /dump clipboard export).
  */
 import type { AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
-import { INTENT_FIELD } from "@gajae-code/agent-core";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD, toolParametersOwnIntentField } from "@gajae-code/agent-core";
 import type { AssistantMessage, Model } from "@gajae-code/ai/core";
 import { buildCacheEconomicsWarning, type CacheWarningBuildState } from "./cache-economics";
 import {
@@ -81,10 +81,10 @@ function formatParameterValue(value: unknown): string {
 }
 
 /** Serialize an object as XML parameter elements, one per key. */
-function formatArgsAsXml(args: Record<string, unknown>, indent = "\t"): string {
+function formatArgsAsXml(args: Record<string, unknown>, indent = "\t", hiddenKeys?: ReadonlySet<string>): string {
 	const parts: string[] = [];
 	for (const [key, value] of Object.entries(args)) {
-		if (key === INTENT_FIELD) continue;
+		if (hiddenKeys?.has(key)) continue;
 		const escapedKey = escapeXmlAttribute(key);
 		const text = formatParameterValue(value);
 		if (text.includes("\n")) {
@@ -126,6 +126,15 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 	lines.push("\n");
 
 	const tools = options.tools ?? [];
+	const toolParametersByName = new Map(tools.map(tool => [tool.name, tool.parameters]));
+	const hiddenIntentKeysForTool = (name: string): ReadonlySet<string> => {
+		const parameters = toolParametersByName.get(name);
+		const hidden = new Set<string>();
+		if (parameters === undefined || !toolParametersOwnIntentField(parameters, INTENT_FIELD)) hidden.add(INTENT_FIELD);
+		if (parameters === undefined || !toolParametersOwnIntentField(parameters, LEGACY_INTENT_FIELD))
+			hidden.add(LEGACY_INTENT_FIELD);
+		return hidden;
+	};
 	if (tools.length > 0) {
 		lines.push("## Available Tools\n");
 		for (const tool of tools) {
@@ -169,7 +178,9 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 				} else if (c.type === "toolCall") {
 					lines.push(`<invoke name="${c.name}">`);
 					if (c.arguments && typeof c.arguments === "object") {
-						lines.push(formatArgsAsXml(c.arguments as Record<string, unknown>));
+						lines.push(
+							formatArgsAsXml(c.arguments as Record<string, unknown>, "\t", hiddenIntentKeysForTool(c.name)),
+						);
 					}
 					lines.push("<" + "/invoke>\n");
 				}

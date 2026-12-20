@@ -27,6 +27,8 @@ import { BASH_DEFAULT_PREVIEW_LINES } from "../../tools/bash";
 import { EVAL_DEFAULT_PREVIEW_LINES } from "../../tools/eval";
 import {
 	formatArgsInline,
+	type IntentArgumentVisibility,
+	intentArgumentVisibilityForParameters,
 	JSON_TREE_MAX_DEPTH_COLLAPSED,
 	JSON_TREE_MAX_DEPTH_EXPANDED,
 	JSON_TREE_MAX_LINES_COLLAPSED,
@@ -595,6 +597,7 @@ export class ToolExecutionComponent extends Container {
 	#editAllowFuzzy: boolean | undefined;
 	#isPartial = true;
 	#tool?: AgentTool;
+	#intentArgVisibility?: IntentArgumentVisibility;
 	#ui: TUI;
 	#cwd: string;
 	/** Set when `cwd` is beneath a confined session root; edit previews then read through its pinned walk. */
@@ -663,6 +666,7 @@ export class ToolExecutionComponent extends Container {
 		this.#onVisibleTranscriptMutation = options.onVisibleTranscriptMutation;
 
 		this.#tool = tool;
+		this.#intentArgVisibility = intentArgumentVisibilityForParameters(tool?.parameters);
 		this.#ui = ui;
 		this.#cwd = cwd;
 		const confinedRoot = WorkspaceConfinement.rootContaining(cwd);
@@ -1415,7 +1419,7 @@ export class ToolExecutionComponent extends Container {
 
 		const argsObject = this.#args && typeof this.#args === "object" ? (this.#args as Record<string, unknown>) : null;
 		if (!this.#expanded && argsObject && Object.keys(argsObject).length > 0) {
-			const preview = formatArgsInline(argsObject, 70);
+			const preview = formatArgsInline(argsObject, 70, this.#intentArgVisibility);
 			if (preview) {
 				lines.push(` ${theme.fg("dim", theme.tree.last)} ${theme.fg("dim", preview)}`);
 			}
@@ -1430,6 +1434,7 @@ export class ToolExecutionComponent extends Container {
 				JSON_TREE_MAX_DEPTH_EXPANDED,
 				JSON_TREE_MAX_LINES_EXPANDED,
 				JSON_TREE_SCALAR_LEN_EXPANDED,
+				this.#intentArgVisibility,
 			);
 			lines.push(...tree.lines);
 			if (tree.truncated) {

@@ -5568,6 +5568,7 @@ async function releaseForcedStaleWorktree(broker: Broker, id: string, expected: 
 		...(current.processIncarnation === undefined ? {} : { processIncarnation: current.processIncarnation }),
 		...(current.hostIncarnation === undefined ? {} : { hostIncarnation: current.hostIncarnation }),
 		...(current.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: current.endpointMtimeMs }),
+		...(current.endpointFileId === undefined ? {} : { endpointFileId: current.endpointFileId }),
 		...(current.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: current.lifecycleRequestId }),
 		terminalUncertain: true,
 		// Marks this claim as the forced release, which is the only terminal-uncertain
@@ -5575,6 +5576,7 @@ async function releaseForcedStaleWorktree(broker: Broker, id: string, expected: 
 		// `terminalUncertain` without it and keeps its checkout (see `worktreeOccupant`).
 		forcedStaleRelease: true,
 	});
+	if (observation === "exited") await broker.index.recordTerminalUncertainExitReceipt(current);
 }
 
 async function waitUntil(timing: LifecycleTiming, deadline: number): Promise<void> {
@@ -9509,6 +9511,7 @@ async function appendSessionDeletedEvidence(broker: Broker, record: IndexedSessi
 		...(record.processIncarnation === undefined ? {} : { processIncarnation: record.processIncarnation }),
 		...(record.hostIncarnation === undefined ? {} : { hostIncarnation: record.hostIncarnation }),
 		...(record.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: record.endpointMtimeMs }),
+		...(record.endpointFileId === undefined ? {} : { endpointFileId: record.endpointFileId }),
 		...(record.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: record.lifecycleRequestId }),
 	});
 }
@@ -10038,10 +10041,11 @@ export function sessionHostWorkLeaseActive(): boolean {
 export const BROKER_DEAD_REGISTRATION_SWEEP_MS = 60_000;
 
 /**
- * Registrations reaped per sweep. Every reap is its own locked index transaction,
- * so an uncapped sweep over a long-lived index turns one broker into a continuous
- * holder of the shared session-index lock and starves unrelated `gjc` launches out
- * of their bounded retry budget. Surplus dead rows are reaped by later sweeps.
+ * Dead rows processed per sweep (reaps and terminal-uncertain receipts). Each
+ * receipt or reap is its own locked index transaction, so an uncapped sweep
+ * over a long-lived index turns one broker into a continuous holder of the
+ * shared session-index lock and starves unrelated `gjc` launches out of their
+ * bounded retry budget. Surplus dead rows are handled by later sweeps.
  */
 export const BROKER_DEAD_REGISTRATION_SWEEP_LIMIT = 64;
 
@@ -10061,29 +10065,48 @@ export interface ReapedSessionRegistration {
  * missing heartbeat merely makes a session read as not-live — the host may
  * still be running ahead of the next heartbeat checkpoint pass, so it is never
  * grounds for a reap. EPERM and unreadable incarnations stay "uncertain", so an
- * alien or unreadable process is never mistaken for a dead one. Terminal and
- * terminal-uncertain identities are retained. Identity-level rows let the sweep
- * retire a dead losing root without disturbing the surviving authority.
+ * alien or unreadable process is never mistaken for a dead one. Terminal
+ * identities are retained; terminal-uncertain rows stay fenced and retained too,
+ * but positive process-exit proof records their exact idempotent receipt.
+ * Identity-level rows let the sweep retire a dead losing root without disturbing
+ * the surviving authority.
  */
 export async function reapDeadSessionRegistrations(
 	broker: BrokerIndex,
 	limit = BROKER_DEAD_REGISTRATION_SWEEP_LIMIT,
 ): Promise<ReapedSessionRegistration[]> {
 	await broker.index.refresh();
-	const dead = broker.index
-		.listSessionIdentities()
-		.filter(session => {
-			if (session.terminal || session.terminalUncertain) return false;
-			const recordedIncarnation = session.hostIncarnation ?? session.processIncarnation;
-			return (
-				observeProcess(session.pid, recordedIncarnation, pid => processIncarnationForBroker(broker, pid)) ===
-				"exited"
-			);
-		})
-		.slice(0, Math.max(0, limit));
+	const dead = broker.index.listSessionIdentities().filter(session => {
+		if (session.terminal) return false;
+		const recordedIncarnation = session.hostIncarnation ?? session.processIncarnation;
+		return (
+			observeProcess(session.pid, recordedIncarnation, pid => processIncarnationForBroker(broker, pid)) === "exited"
+		);
+	});
 	const reaped: ReapedSessionRegistration[] = [];
-	for (const session of dead) {
-		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) continue;
+	const maxRows = Math.max(0, limit);
+	// Receipt sidecars do not change the indexed projection, so exclude rows whose
+	// exact receipt already exists before applying the per-sweep cap; otherwise a
+	// capped sweep would revisit the same prefix forever and never reach later rows.
+	const pendingUncertain = await broker.index.pendingTerminalUncertainExitReceipts(
+		dead.filter(session => session.terminalUncertain),
+		maxRows,
+	);
+	for (const session of pendingUncertain) {
+		// Terminal-uncertain rows stay fenced from authority changes, but positive
+		// process-exit proof still yields its exact idempotent receipt.
+		await broker.index.recordTerminalUncertainExitReceipt(session);
+	}
+	// One shared per-sweep budget covers both categories so a mixed batch never
+	// exceeds the documented cap (and its index-lock contention bound).
+	const remainingRows = Math.max(0, maxRows - pendingUncertain.length);
+	for (const session of dead.filter(session => !session.terminalUncertain).slice(0, remainingRows)) {
+		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) {
+			// A process-proven dead superseded generation stays fenced from current
+			// authority, but its exact exit receipt must still be recorded.
+			await broker.index.recordDeadHistoricalIdentityReceipt(session);
+			continue;
+		}
 		const record = {
 			sessionId: session.sessionId,
 			pid: session.pid,

@@ -688,7 +688,7 @@ function legacyFallbackChains(value: unknown): Record<string, unknown> {
 // chain owns its entire value, even after that override disappears.
 function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch[]): void {
 	const roles = patches.find(patch => patch.path === "modelRoles");
-	if (!roles || roles.op !== "set") return;
+	if (roles?.op !== "set") return;
 	const tails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
 	const before = rawSettingsRecord(current.modelRoles);
 	const after = rawSettingsRecord(roles.value);

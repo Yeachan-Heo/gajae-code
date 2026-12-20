@@ -22,18 +22,28 @@
  */
 
 import type { AgentTool, AgentToolResult } from "@gajae-code/agent-core";
-import { prompt, untilAborted } from "@gajae-code/utils";
+import { logger, prompt, untilAborted } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
 import { resolveSubskillActivationForSkillInvocation } from "../extensibility/gjc-plugins";
 import { findRuntimeSkillByName } from "../extensibility/runtime-skill-discovery";
 import { buildSkillPromptMessage } from "../extensibility/skills";
 import {
+	autoresearchRetireConclusiveMissionAfterHandoff,
+	readAutoresearchHandoffState,
+} from "../gjc-runtime/autoresearch-runtime";
+import {
+	parseRalplanExecutionBoundary,
+	parseRalplanExecutionBoundaryArgs,
+	type RalplanExecutionBoundary,
+} from "../gjc-runtime/ralplan-execution-boundary";
+import {
 	executionApprovalLineage,
 	hasSanctionedRalplanFinalAdmissionForHandoff,
 	runNativeStateCommand,
 } from "../gjc-runtime/state-runtime";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
+import cleanupWarning from "../prompts/tools/autoresearch-cleanup-warning.md" with { type: "text" };
 import skillDescription from "../prompts/tools/skill.md" with { type: "text" };
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { isCanonicalGjcWorkflowSkill } from "../skill-state/active-state";
@@ -174,6 +184,7 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 			}
 			const activeState = this.#session.getActiveSkillState?.();
 			const activeSkill = normalizeSkillName(activeState?.skill);
+			let args = (input.args ?? "").trim();
 			if (activeSkill && requestedName === activeSkill) {
 				throw new ToolError(
 					`skill tool: refusing to chain into currently active skill "${requestedName}". Follow the active skill instructions instead of invoking it recursively.`,
@@ -206,6 +217,7 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				throw new ToolError(`skill tool: unknown skill "${requestedName}".${hint}`);
 			}
 
+			let autoresearchMissionId: string | undefined;
 			// Phase guard + atomic native handoff only apply to canonical workflow
 			// skills. Runtime project/user skills do not have a native mode-state,
 			// so there is no `gjc state <skill>` command to run for them.
@@ -218,6 +230,67 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				}
 				const cwd = this.#session.cwd;
 				const sessionId = activeState?.session_id?.trim();
+				let autoresearchExecutionBoundary: RalplanExecutionBoundary | undefined;
+				if (activeSkill === "autoresearch") {
+					const resolutionSessionId = sessionId || this.#session.getSessionId?.()?.trim();
+					const handoffState = resolutionSessionId
+						? await readAutoresearchHandoffState(cwd, resolutionSessionId)
+						: { missionExists: false, conclusive: false, verdictIssued: false };
+					autoresearchMissionId = handoffState.missionId;
+					if (handoffState.ambiguousLegacyConclusive && !handoffState.conclusive) {
+						throw new ToolError(
+							"skill tool: ambiguous legacy conclusive autoresearch verdict cannot be identity-matched; issue a fresh verdict or run `gjc autoresearch clear` before handoff",
+						);
+					}
+					const selection = handoffState.selection;
+					if (selection && selection.target !== requestedName) {
+						throw new ToolError(
+							`skill tool: the user selected "${selection.target}" for this handoff, not "${requestedName}"`,
+						);
+					}
+					if (handoffState.verdictIssued && !selection) {
+						if (requestedName === "ralplan") {
+							throw new ToolError(
+								"skill tool: post-verdict autoresearch handoff to ralplan requires a bound execution boundary; answer the verdict handoff with a ralplan option before handoff",
+							);
+						}
+						throw new ToolError(
+							`skill tool: post-verdict autoresearch handoff to ${requestedName} requires a recorded post-verdict handoff choice; answer the verdict handoff ask before handoff`,
+						);
+					}
+					if (selection && !handoffState.missionId) {
+						throw new ToolError(
+							"skill tool: recorded autoresearch handoff choice is not bound to the active mission generation",
+						);
+					}
+					if (requestedName === "ralplan") {
+						const tokens = args ? args.split(/\s+/) : [];
+						const argsBoundaryFlag = parseRalplanExecutionBoundaryArgs(tokens);
+						if (argsBoundaryFlag.present && "error" in argsBoundaryFlag) {
+							throw new ToolError(`skill tool: ${argsBoundaryFlag.error}`);
+						}
+						const argsBoundary = argsBoundaryFlag.present ? argsBoundaryFlag.value : undefined;
+						if (selection) {
+							const selectedBoundary = parseRalplanExecutionBoundary(selection.executionBoundary);
+							if (!selectedBoundary) {
+								throw new ToolError("skill tool: selected Ralplan handoff is missing its execution boundary");
+							}
+							if (argsBoundary && argsBoundary !== selectedBoundary) {
+								throw new ToolError(
+									`skill tool: --execution-boundary "${argsBoundary}" conflicts with the selected "${selectedBoundary}" restriction`,
+								);
+							}
+							autoresearchExecutionBoundary = selectedBoundary;
+							if (!argsBoundary) {
+								args = args
+									? `--execution-boundary ${selectedBoundary} ${args}`
+									: `--execution-boundary ${selectedBoundary}`;
+							}
+						} else if (argsBoundary) {
+							autoresearchExecutionBoundary = argsBoundary;
+						}
+					}
+				}
 				if (activeSkill === "ralplan" && requestedName === "ultragoal") {
 					if (!sessionId) {
 						throw new ToolError("skill tool: Ralplan to Ultragoal handoff requires a session id");
@@ -240,6 +313,12 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				if (sessionId) {
 					handoffArgs.push("--session-id", sessionId);
 				}
+				if (autoresearchExecutionBoundary) {
+					handoffArgs.push("--execution-boundary", autoresearchExecutionBoundary);
+				}
+				if (autoresearchMissionId) {
+					handoffArgs.push("--mission-id", autoresearchMissionId);
+				}
 				const handoff = await runNativeStateCommand(handoffArgs, cwd);
 				if (handoff.status !== 0) {
 					throw new ToolError(
@@ -248,7 +327,6 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				}
 			}
 
-			const args = (input.args ?? "").trim();
 			const activationResult = await resolveSubskillActivationForSkillInvocation({
 				cwd: this.#session.cwd,
 				sessionId: this.#session.getSessionId?.() ?? activeState?.session_id?.trim() ?? undefined,
@@ -283,12 +361,37 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 				// the callee in an extra turn.
 				{ triggerTurn: false, deliverAs: "steer" },
 			);
+			let autoresearchMissionRetirementFailed = false;
+			if (activeSkill === "autoresearch" && isCanonicalGjcWorkflowSkill(skill.name)) {
+				const sessionId = activeState?.session_id?.trim() || this.#session.getSessionId?.()?.trim();
+				if (sessionId) {
+					try {
+						await autoresearchRetireConclusiveMissionAfterHandoff(
+							this.#session.cwd,
+							sessionId,
+							autoresearchMissionId,
+						);
+					} catch (error) {
+						autoresearchMissionRetirementFailed = true;
+						logger.warn("Autoresearch mission retirement failed after handoff dispatch", {
+							sessionId,
+							error: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
+			}
 
 			const summary = JSON.stringify({
 				callee: skill.name,
 				path: skill.filePath,
 				args: activationResult.cleanedArgs || undefined,
 				lineCount: built.details.lineCount,
+				...(autoresearchMissionRetirementFailed
+					? {
+							autoresearchMissionRetirementFailed: true,
+							warning: cleanupWarning.trim(),
+						}
+					: {}),
 			});
 			return {
 				content: [{ type: "text", text: summary }],
@@ -297,6 +400,7 @@ export class SkillTool implements AgentTool<typeof skillSchema, SkillToolDetails
 					path: skill.filePath,
 					args: activationResult.cleanedArgs || undefined,
 					lineCount: built.details.lineCount,
+					...(autoresearchMissionRetirementFailed ? { autoresearchMissionRetirementFailed: true } : {}),
 				},
 			};
 		});

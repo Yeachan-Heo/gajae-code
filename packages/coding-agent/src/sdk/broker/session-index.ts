@@ -237,6 +237,72 @@ export interface SessionList {
 	warnings: string[];
 }
 
+export const SESSION_EXIT_RECEIPT_VERSION = 1;
+
+/** Why an exact host incarnation stopped owning a session. */
+export type SessionExitReason =
+	| "host_unregistered"
+	| "process_exited"
+	| "detached_idle"
+	| "session_closed"
+	| "session_deleted";
+
+/** Whether the receipt was derived from an indexed terminal event or direct process-exit proof. */
+export type SessionExitReceiptSource = "terminal_event" | "process_exit";
+
+/**
+ * Durable proof that one session host incarnation ended. Kept until the client
+ * acknowledges it, independent of heartbeat freshness or a later incarnation
+ * claiming the same session id. `acknowledgedAt` is retained as an idempotency
+ * tombstone and excluded from receipt queries.
+ */
+export interface SessionExitReceiptV1 {
+	version: typeof SESSION_EXIT_RECEIPT_VERSION;
+	source: SessionExitReceiptSource;
+	receiptId: string;
+	sessionId: string;
+	locator: SessionLocatorV2;
+	endpointGeneration: number;
+	pid: number;
+	/** Effective host process incarnation at session end (`hostIncarnation ?? processIncarnation`). */
+	hostIncarnation?: string;
+	processIncarnation?: string;
+	endpointIncarnation?: string;
+	endpointMtimeMs?: number;
+	endpointFileId?: string;
+	lifecycleRequestId?: string;
+	reason: SessionExitReason;
+	endedAt: number;
+	/** Terminal event sequence; present only for `terminal_event` receipts. */
+	indexSeq?: number;
+	acknowledgedAt?: number;
+}
+
+/** Rejection raised when an acknowledgement filter matches more than one durable exit receipt. */
+export class SessionExitReceiptAmbiguousError extends Error {
+	readonly matchCount: number;
+
+	constructor(matchCount: number) {
+		super(
+			`Exit receipt acknowledgement matched ${matchCount} receipts; specify receiptId or a narrower exact identity.`,
+		);
+		this.name = "SessionExitReceiptAmbiguousError";
+		this.matchCount = matchCount;
+	}
+}
+
+/** Exact identity filter for one session exit receipt. */
+export interface SessionExitReceiptFilter {
+	sessionId: string;
+	receiptId?: string;
+	endpointGeneration?: number;
+	pid?: number;
+	hostIncarnation?: string;
+	processIncarnation?: string;
+	endpointIncarnation?: string;
+	stateRoot?: string;
+}
+
 export type SessionGenerationIndexStatus =
 	| {
 			status: "current";
@@ -1149,10 +1215,10 @@ async function appendSync(file: string, value: string): Promise<void> {
 	if (failure !== undefined) throw failure.error;
 }
 
-async function syncDirectory(file: string): Promise<void> {
+async function syncDirectoryPath(dir: string): Promise<void> {
 	let handle: fs.FileHandle;
 	try {
-		handle = await fs.open(path.dirname(file), "r");
+		handle = await fs.open(dir, "r");
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) return;
@@ -1172,6 +1238,10 @@ async function syncDirectory(file: string): Promise<void> {
 		throw closeError;
 	}
 	if (syncError) throw syncError;
+}
+
+async function syncDirectory(file: string): Promise<void> {
+	await syncDirectoryPath(path.dirname(file));
 }
 
 async function writeAndSync(file: string, contents: Buffer | string): Promise<void> {
@@ -1212,6 +1282,268 @@ async function replaceAtomically(file: string, contents: Buffer | string): Promi
 		throw new AggregateError([primaryError, cleanupError], "session-index replace and cleanup failed");
 	if (primaryError) throw primaryError;
 	if (cleanupError) throw cleanupError;
+}
+
+const SESSION_EXIT_REASONS: ReadonlySet<string> = new Set([
+	"host_unregistered",
+	"process_exited",
+	"detached_idle",
+	"session_closed",
+	"session_deleted",
+]);
+const exitReceiptDirFor = (agentDir: string) => path.join(dirFor(agentDir), "exit-receipts");
+const exitReceiptSessionDirFor = (agentDir: string, sessionId: string) =>
+	path.join(exitReceiptDirFor(agentDir), createHash("sha256").update(sessionId).digest("hex"));
+const exitReceiptFileFor = (agentDir: string, sessionId: string, receiptId: string) =>
+	path.join(exitReceiptSessionDirFor(agentDir, sessionId), `${receiptId}.json`);
+
+function sessionExitReasonFor(event: SessionIndexEvent): SessionExitReason {
+	if (event.type === "host_unregistered")
+		return event.hostUnregisteredReason === "process_exited" || event.hostUnregisteredReason === "detached_idle"
+			? event.hostUnregisteredReason
+			: "host_unregistered";
+	return event.type === "session_closed" || event.type === "session_deleted" ? event.type : "host_unregistered";
+}
+
+function sessionExitReceiptIdFor(event: SessionIndexEvent): string {
+	const identity = [
+		event.sessionId,
+		String(event.endpointGeneration),
+		resolveEquivalentPath(event.locator.stateRoot),
+		String(event.pid),
+		event.hostIncarnation ?? "",
+		event.processIncarnation ?? "",
+		event.endpointFileId ?? "",
+	].join("\u0000");
+	return createHash("sha256").update(identity).digest("hex");
+}
+
+function withRegisteredEndpointFileId(
+	event: SessionIndexEvent,
+	registration: SessionIndexEvent | undefined,
+): SessionIndexEvent {
+	if (event.endpointFileId !== undefined || registration?.endpointFileId === undefined) return event;
+	return { ...event, endpointFileId: registration.endpointFileId };
+}
+
+type SessionExitReceiptIdentityFields = Omit<
+	SessionExitReceiptV1,
+	"source" | "reason" | "endedAt" | "indexSeq" | "acknowledgedAt"
+>;
+
+function sessionExitReceiptIdentityFields(event: SessionIndexEvent): SessionExitReceiptIdentityFields {
+	const hostIncarnation = event.hostIncarnation ?? event.processIncarnation;
+	const endpoint = endpointIncarnation(event, event.sessionId);
+	return {
+		version: SESSION_EXIT_RECEIPT_VERSION,
+		receiptId: sessionExitReceiptIdFor(event),
+		sessionId: event.sessionId,
+		locator: event.locator,
+		endpointGeneration: event.endpointGeneration,
+		pid: event.pid,
+		...(hostIncarnation === undefined ? {} : { hostIncarnation }),
+		...(event.processIncarnation === undefined ? {} : { processIncarnation: event.processIncarnation }),
+		...(endpoint === undefined ? {} : { endpointIncarnation: endpoint }),
+		...(event.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: event.endpointMtimeMs }),
+		...(event.endpointFileId === undefined ? {} : { endpointFileId: event.endpointFileId }),
+		...(event.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: event.lifecycleRequestId }),
+	};
+}
+
+function sessionExitReceiptFromEvent(event: SessionIndexEvent): SessionExitReceiptV1 {
+	return {
+		...sessionExitReceiptIdentityFields(event),
+		source: "terminal_event",
+		reason: sessionExitReasonFor(event),
+		endedAt: event.ts,
+		indexSeq: event.indexSeq,
+	};
+}
+
+function sessionExitReceiptFromProcessExit(registration: SessionIndexEvent, endedAt: number): SessionExitReceiptV1 {
+	return {
+		...sessionExitReceiptIdentityFields(registration),
+		source: "process_exit",
+		reason: "process_exited",
+		endedAt,
+	};
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+	return value === undefined || typeof value === "string";
+}
+
+function isOptionalFiniteNumber(value: unknown): value is number | undefined {
+	return value === undefined || (typeof value === "number" && Number.isFinite(value));
+}
+
+export function isSessionExitReceiptV1(value: unknown): value is SessionExitReceiptV1 {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const record = value as Partial<SessionExitReceiptV1>;
+	const validSource = record.source === "terminal_event" || record.source === "process_exit";
+	const validIndexSeq =
+		record.source === "terminal_event"
+			? typeof record.indexSeq === "number" && Number.isSafeInteger(record.indexSeq) && record.indexSeq >= 0
+			: record.indexSeq === undefined;
+	return (
+		record.version === SESSION_EXIT_RECEIPT_VERSION &&
+		validSource &&
+		typeof record.receiptId === "string" &&
+		record.receiptId.length > 0 &&
+		typeof record.sessionId === "string" &&
+		record.sessionId.length > 0 &&
+		sessionLocatorV2(record.locator) &&
+		typeof record.endpointGeneration === "number" &&
+		Number.isSafeInteger(record.endpointGeneration) &&
+		record.endpointGeneration >= 0 &&
+		typeof record.pid === "number" &&
+		Number.isSafeInteger(record.pid) &&
+		record.pid >= 0 &&
+		isOptionalString(record.hostIncarnation) &&
+		isOptionalString(record.processIncarnation) &&
+		isOptionalString(record.endpointIncarnation) &&
+		isOptionalFiniteNumber(record.endpointMtimeMs) &&
+		isOptionalString(record.endpointFileId) &&
+		isOptionalString(record.lifecycleRequestId) &&
+		typeof record.reason === "string" &&
+		SESSION_EXIT_REASONS.has(record.reason) &&
+		typeof record.endedAt === "number" &&
+		Number.isFinite(record.endedAt) &&
+		record.endedAt >= 0 &&
+		validIndexSeq &&
+		isOptionalFiniteNumber(record.acknowledgedAt)
+	);
+}
+
+function sessionExitReceiptMatches(receipt: SessionExitReceiptV1, filter: SessionExitReceiptFilter): boolean {
+	if (receipt.sessionId !== filter.sessionId) return false;
+	if (filter.receiptId !== undefined && receipt.receiptId !== filter.receiptId) return false;
+	if (filter.endpointGeneration !== undefined && receipt.endpointGeneration !== filter.endpointGeneration)
+		return false;
+	if (filter.pid !== undefined && receipt.pid !== filter.pid) return false;
+	if (
+		filter.hostIncarnation !== undefined &&
+		receipt.hostIncarnation !== filter.hostIncarnation &&
+		receipt.processIncarnation !== filter.hostIncarnation
+	)
+		return false;
+	if (
+		filter.processIncarnation !== undefined &&
+		receipt.processIncarnation !== filter.processIncarnation &&
+		receipt.hostIncarnation !== filter.processIncarnation
+	)
+		return false;
+	if (filter.endpointIncarnation !== undefined && receipt.endpointIncarnation !== filter.endpointIncarnation)
+		return false;
+	if (
+		filter.stateRoot !== undefined &&
+		resolveEquivalentPath(receipt.locator.stateRoot) !== resolveEquivalentPath(filter.stateRoot)
+	)
+		return false;
+	return true;
+}
+
+async function readSessionExitReceiptsUnderLock(agentDir: string, sessionId: string): Promise<SessionExitReceiptV1[]> {
+	const dir = exitReceiptSessionDirFor(agentDir, sessionId);
+	let names: string[];
+	try {
+		names = await fs.readdir(dir);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const receipts: SessionExitReceiptV1[] = [];
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		const file = path.join(dir, name);
+		try {
+			const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+			if (!isSessionExitReceiptV1(parsed) || parsed.sessionId !== sessionId) {
+				logger.warn("sdk broker: ignoring malformed session exit receipt", { file });
+				continue;
+			}
+			receipts.push(parsed);
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			logger.warn("sdk broker: ignoring unreadable session exit receipt", { file, error: String(error) });
+		}
+	}
+	return receipts;
+}
+
+function exitReceiptSupersedes(candidate: SessionExitReceiptV1, existing: SessionExitReceiptV1): boolean {
+	if (existing.acknowledgedAt !== undefined) return false;
+	if (candidate.source === "process_exit") return false;
+	if (existing.source === "process_exit") return true;
+	return candidate.indexSeq !== undefined && existing.indexSeq !== undefined && candidate.indexSeq > existing.indexSeq;
+}
+
+async function writeSessionExitReceiptUnderLock(
+	agentDir: string,
+	receipt: SessionExitReceiptV1,
+	options: { readonly preserveExisting?: boolean } = {},
+): Promise<void> {
+	const file = exitReceiptFileFor(agentDir, receipt.sessionId, receipt.receiptId);
+	try {
+		const existing: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+		if (isSessionExitReceiptV1(existing) && existing.receiptId === receipt.receiptId) {
+			if (options.preserveExisting || !exitReceiptSupersedes(receipt, existing)) return;
+		}
+	} catch {
+		// A missing or malformed receipt is replaced by the authoritative terminal event.
+	}
+	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+	await replaceExitReceiptAtomically(agentDir, file, `${JSON.stringify(receipt)}\n`);
+}
+
+/**
+ * Replace one receipt and durably link the receipt directory hierarchy. The
+ * atomic replacement syncs the receipt's hash directory; the hash directory's
+ * entry in `exit-receipts` and that directory's entry in `sessions` must also
+ * be flushed before compaction can prune the terminal history a missing or
+ * reconstructed receipt depends on.
+ */
+async function replaceExitReceiptAtomically(agentDir: string, file: string, contents: string): Promise<void> {
+	await replaceAtomically(file, contents);
+	await syncDirectoryPath(exitReceiptDirFor(agentDir));
+	await syncDirectoryPath(dirFor(agentDir));
+}
+
+/** Derive the latest receipt for each admitted identity-bound terminal event. */
+function exitReceiptsFromTerminalEvents(
+	events: readonly SessionIndexEvent[],
+	sessionId?: string,
+): Map<string, SessionExitReceiptV1[]> {
+	const scoped = sessionId === undefined ? events : events.filter(event => event.sessionId === sessionId);
+	const admitted = admitEvents([...scoped]).admitted;
+	const registrations = new Map<string, SessionIndexEvent[]>();
+	const receiptsBySession = new Map<string, Map<string, SessionExitReceiptV1>>();
+	for (const event of admitted) {
+		const identity = identityKey(event);
+		if (event.type === "host_registered") {
+			const list = registrations.get(identity);
+			if (list === undefined) registrations.set(identity, [event]);
+			else list.push(event);
+			continue;
+		}
+		if (!isTerminalEvent(event) || !hasSessionLocatorV2(event)) continue;
+		let registration: SessionIndexEvent | undefined;
+		for (const candidate of registrations.get(identity) ?? []) {
+			if (candidate.indexSeq >= event.indexSeq) continue;
+			if (registration === undefined || candidate.indexSeq > registration.indexSeq) registration = candidate;
+		}
+		if (registration === undefined) continue;
+		const receipt = sessionExitReceiptFromEvent(withRegisteredEndpointFileId(event, registration));
+		let sessionReceipts = receiptsBySession.get(event.sessionId);
+		if (sessionReceipts === undefined) {
+			sessionReceipts = new Map();
+			receiptsBySession.set(event.sessionId, sessionReceipts);
+		}
+		const previous = sessionReceipts.get(receipt.receiptId);
+		if (previous === undefined || (receipt.indexSeq !== undefined && receipt.indexSeq > (previous.indexSeq ?? -1)))
+			sessionReceipts.set(receipt.receiptId, receipt);
+	}
+	return new Map([...receiptsBySession].map(([sid, receipts]) => [sid, [...receipts.values()]]));
 }
 
 const EVENT_GENERATION_RECORD_VERSION = 1;
@@ -1327,6 +1659,19 @@ type SessionIdentityExpectation = {
 	endpointMtimeMs?: number;
 	lifecycleRequestId?: string;
 };
+
+type SessionExitReceiptIdentity = Pick<
+	IndexedSession,
+	| "sessionId"
+	| "locator"
+	| "endpointGeneration"
+	| "pid"
+	| "processIncarnation"
+	| "hostIncarnation"
+	| "endpointMtimeMs"
+	| "endpointFileId"
+	| "lifecycleRequestId"
+>;
 
 function sameSessionTuple(
 	event: SessionIndexEvent,
@@ -1618,6 +1963,34 @@ export class SessionIndex {
 		await this.#writeAuditUnderLock();
 		this.#changeStamp = await readIndexChangeStamp(this.#agentDir);
 	}
+	/**
+	 * Recover missing receipt sidecars from retained terminal history under the index lock.
+	 * A crash between the durable terminal append and its sidecar write, or history written
+	 * before receipts existed, must not hide an exit proof or overwrite acknowledgement state.
+	 */
+	async #reconcileExitReceiptsUnderLock(
+		sessionId?: string,
+		existingReceipts?: readonly SessionExitReceiptV1[],
+		events: readonly SessionIndexEvent[] = this.#events,
+	): Promise<boolean> {
+		const eligible = exitReceiptsFromTerminalEvents(events, sessionId);
+		if (eligible.size === 0) return false;
+		let wrote = false;
+		for (const [candidateSessionId, receipts] of eligible) {
+			const existing =
+				sessionId === candidateSessionId && existingReceipts !== undefined
+					? existingReceipts
+					: await readSessionExitReceiptsUnderLock(this.#agentDir, candidateSessionId);
+			const existingById = new Map(existing.map(receipt => [receipt.receiptId, receipt]));
+			for (const receipt of receipts) {
+				const current = existingById.get(receipt.receiptId);
+				if (current !== undefined && !exitReceiptSupersedes(receipt, current)) continue;
+				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt);
+				wrote = true;
+			}
+		}
+		return wrote;
+	}
 	#adoptScan(scan: SessionIndexScan): void {
 		if (scan.diagnosis.status === "unsupported") throw scan.unsupportedError!;
 		this.#events = [...scan.snapshotEvents, ...scan.validLogEvents];
@@ -1867,7 +2240,9 @@ export class SessionIndex {
 		// unbounded snapshot, and every later locked transaction then re-parsed that
 		// whole history while holding the index lock — the broker burns CPU and
 		// unrelated launches time out waiting for the lock.
-		const events = compactEvents([...scan.snapshotEvents, ...scan.validLogEvents], this.#policy);
+		const survivingEvents = [...scan.snapshotEvents, ...scan.validLogEvents];
+		await this.#reconcileExitReceiptsUnderLock(undefined, undefined, survivingEvents);
+		const events = compactEvents(survivingEvents, this.#policy);
 		const snapshot = JSON.stringify({
 			version: SESSION_INDEX_SNAPSHOT_VERSION,
 			indexSeq: scan.diagnosis.validPrefixSeq,
@@ -2019,6 +2394,97 @@ export class SessionIndex {
 		// capturing here covers the tail-only and missing-log paths.
 		this.#changeStamp = await readIndexChangeStamp(this.#agentDir);
 	}
+	async #recordExitReceiptUnderLock(event: SessionIndexEvent): Promise<void> {
+		if (!isTerminalEvent(event)) return;
+		const admitted = admitEvents(this.#events).admitted;
+		if (!admitted.some(candidate => candidate.indexSeq === event.indexSeq && candidate.sessionId === event.sessionId))
+			return;
+		const identity = identityKey(event);
+		const registration = admitted.findLast(
+			candidate =>
+				candidate.type === "host_registered" &&
+				candidate.sessionId === event.sessionId &&
+				candidate.indexSeq < event.indexSeq &&
+				identityKey(candidate) === identity,
+		);
+		if (registration === undefined) return;
+		await writeSessionExitReceiptUnderLock(
+			this.#agentDir,
+			sessionExitReceiptFromEvent(withRegisteredEndpointFileId(event, registration)),
+		);
+	}
+
+	async #hasExitReceiptState(sessionId: string): Promise<boolean> {
+		try {
+			await fs.stat(exitReceiptSessionDirFor(this.#agentDir, sessionId));
+			return true;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		try {
+			await fs.stat(dirFor(this.#agentDir));
+			return true;
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			throw error;
+		}
+	}
+
+	/** Active (unacknowledged) durable receipts for one exact session exit identity. */
+	async listExitReceipts(filter: SessionExitReceiptFilter): Promise<SessionExitReceiptV1[]> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			if (!(await this.#hasExitReceiptState(filter.sessionId))) return [];
+			return await withSessionIndexLock("exit receipt query", this.#agentDir, async () => {
+				await this.#refreshUnderLock();
+				await this.#reconcileExitReceiptsUnderLock(filter.sessionId);
+				const receipts = await readSessionExitReceiptsUnderLock(this.#agentDir, filter.sessionId);
+				return receipts
+					.filter(receipt => receipt.acknowledgedAt === undefined && sessionExitReceiptMatches(receipt, filter))
+					.sort((a, b) => b.endedAt - a.endedAt || (b.indexSeq ?? 0) - (a.indexSeq ?? 0));
+			});
+		});
+	}
+
+	/**
+	 * Mark matching receipts acknowledged. Returns true when an exact matching
+	 * receipt existed, including an already-acknowledged one (idempotent retry).
+	 * Filters that match more than one receipt clear nothing: callers that need
+	 * to reject the ambiguity explicitly (the Broker boundary) pass
+	 * `rejectAmbiguous`, while the direct boolean API reports no acknowledgement.
+	 */
+	async acknowledgeExitReceipt(
+		filter: SessionExitReceiptFilter,
+		options: { readonly rejectAmbiguous?: boolean } = {},
+	): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			if (!(await this.#hasExitReceiptState(filter.sessionId))) return false;
+			return await withSessionIndexLock("exit receipt acknowledgement", this.#agentDir, async () => {
+				await this.#refreshUnderLock();
+				await this.#reconcileExitReceiptsUnderLock(filter.sessionId);
+				const receipts = await readSessionExitReceiptsUnderLock(this.#agentDir, filter.sessionId);
+				const matching = receipts.filter(receipt => sessionExitReceiptMatches(receipt, filter));
+				if (matching.length === 0) return false;
+				if (matching.length > 1) {
+					if (options.rejectAmbiguous) throw new SessionExitReceiptAmbiguousError(matching.length);
+					return false;
+				}
+				const now = this.#policy.clock();
+				for (const receipt of matching) {
+					if (receipt.acknowledgedAt !== undefined) continue;
+					const updated: SessionExitReceiptV1 = { ...receipt, acknowledgedAt: now };
+					await replaceExitReceiptAtomically(
+						this.#agentDir,
+						exitReceiptFileFor(this.#agentDir, updated.sessionId, updated.receiptId),
+						`${JSON.stringify(updated)}\n`,
+					);
+				}
+				return true;
+			});
+		});
+	}
+
 	get indexSeq(): number {
 		return this.#events.at(-1)?.indexSeq ?? 0;
 	}
@@ -2118,6 +2584,7 @@ export class SessionIndex {
 				this.#events.push(JSON.parse(serialized) as SessionIndexEvent);
 				this.#logOffset += Buffer.byteLength(serialized) + 1;
 				if (!hasSessionLocatorV2(event)) this.#warn(legacyLocatorDiagnostic(event));
+				await this.#recordExitReceiptUnderLock(event);
 				await this.#writeAuditUnderLock();
 				if (this.#logOffset >= ROTATE_BYTES) await this.#rotate();
 				this.#changeStamp = await readIndexChangeStamp(this.#agentDir);
@@ -2195,6 +2662,7 @@ export class SessionIndex {
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				await appendSync(logFor(this.#agentDir), JSON.stringify(event));
 				await this.#refreshUnderLock();
+				await this.#recordExitReceiptUnderLock(event);
 				if ((await fs.stat(logFor(this.#agentDir))).size >= ROTATE_BYTES) await this.#rotate();
 				return "retired";
 			});
@@ -2301,8 +2769,174 @@ export class SessionIndex {
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				await appendSync(logFor(this.#agentDir), JSON.stringify(event));
 				await this.#refreshUnderLock();
+				await this.#recordExitReceiptUnderLock(event);
 				if ((await fs.stat(logFor(this.#agentDir))).size >= ROTATE_BYTES) await this.#rotate();
 				return true;
+			});
+		});
+	}
+
+	#exitReceiptIdentityContext(expected: SessionExitReceiptIdentity):
+		| {
+				target: IndexedSession;
+				identities: IndexedSession[];
+				matching: SessionIndexEvent[];
+				registration: SessionIndexEvent;
+		  }
+		| undefined {
+		const expectedRoot = resolveEquivalentPath(expected.locator.stateRoot);
+		const expectedCwd = resolveEquivalentPath(expected.locator.cwd);
+		const expectedIncarnation = expected.hostIncarnation ?? expected.processIncarnation;
+		const admitted = admitEvents(this.#events).admitted;
+		const matching = admitted.filter(
+			event =>
+				event.sessionId === expected.sessionId &&
+				event.endpointGeneration === expected.endpointGeneration &&
+				event.pid === expected.pid &&
+				resolveEquivalentPath(event.locator.stateRoot) === expectedRoot &&
+				resolveEquivalentPath(event.locator.cwd) === expectedCwd &&
+				(event.hostIncarnation ?? event.processIncarnation) === expectedIncarnation,
+		);
+		const registration = matching.findLast(event => event.type === "host_registered");
+		if (registration === undefined) return undefined;
+		const identities = this.listSessionIdentities(new Map(), new Set([expected.sessionId]));
+		const target = identities.find(
+			session =>
+				session.sessionId === expected.sessionId &&
+				session.endpointGeneration === expected.endpointGeneration &&
+				session.pid === expected.pid &&
+				session.endpointMtimeMs === expected.endpointMtimeMs &&
+				session.endpointFileId === expected.endpointFileId &&
+				session.lifecycleRequestId === expected.lifecycleRequestId &&
+				session.processIncarnation === expected.processIncarnation &&
+				(session.hostIncarnation ?? session.processIncarnation) ===
+					(expected.hostIncarnation ?? expected.processIncarnation) &&
+				resolveEquivalentPath(session.locator.cwd) === resolveEquivalentPath(expected.locator.cwd) &&
+				path.resolve(session.locator.stateRoot) === path.resolve(expected.locator.stateRoot),
+		);
+		if (target === undefined) return undefined;
+		return { target, identities, matching, registration };
+	}
+
+	/**
+	 * Record the process-exit proof for a dead historical identity without
+	 * unregistering or changing authority for the current generation. The
+	 * current-root fence remains authoritative for current-authority operations.
+	 */
+	async recordDeadHistoricalIdentityReceipt(expected: SessionExitReceiptIdentity): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			try {
+				await fs.stat(dirFor(this.#agentDir));
+			} catch (error) {
+				if (isEnoent(error)) return false;
+				throw error;
+			}
+			return await withSessionIndexLock("historical exit receipt", this.#agentDir, async () => {
+				await this.#replayUnderLock();
+				if (this.#corruptSuffix) throw new Error("Cannot record a historical receipt from a corrupt session index");
+				const context = this.#exitReceiptIdentityContext(expected);
+				if (context === undefined) return false;
+				const { target, identities, matching, registration } = context;
+				let currentRoot: IndexedSession | undefined;
+				for (const session of identities) {
+					if (
+						session.sessionId !== expected.sessionId ||
+						session.terminal ||
+						resolveEquivalentPath(session.locator.cwd) !== resolveEquivalentPath(expected.locator.cwd) ||
+						path.resolve(session.locator.stateRoot) !== path.resolve(expected.locator.stateRoot)
+					)
+						continue;
+					if (
+						currentRoot === undefined ||
+						session.endpointGeneration > currentRoot.endpointGeneration ||
+						(session.endpointGeneration === currentRoot.endpointGeneration &&
+							session.indexSeq > currentRoot.indexSeq)
+					)
+						currentRoot = session;
+				}
+				// Keep the current-root fence for current-authority operations; only a
+				// superseded/historical identity gets a receipt without unregistering it.
+				if (target === currentRoot && !target.terminal) return false;
+				const terminal = matching.findLast(event => isTerminalEvent(event));
+				const receipt =
+					terminal !== undefined
+						? sessionExitReceiptFromEvent(withRegisteredEndpointFileId(terminal, registration))
+						: sessionExitReceiptFromProcessExit(registration, this.#policy.clock());
+				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt, { preserveExisting: true });
+				return true;
+			});
+		});
+	}
+
+	/**
+	 * Record positive process-exit proof for an exact terminal-uncertain identity
+	 * without unregistering it or relaxing its authority fence. The caller has
+	 * already observed that exact process as exited; this only persists the
+	 * idempotent receipt sidecar.
+	 */
+	async recordTerminalUncertainExitReceipt(expected: SessionExitReceiptIdentity): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			try {
+				await fs.stat(dirFor(this.#agentDir));
+			} catch (error) {
+				if (isEnoent(error)) return false;
+				throw error;
+			}
+			return await withSessionIndexLock("terminal uncertain exit receipt", this.#agentDir, async () => {
+				await this.#replayUnderLock();
+				if (this.#corruptSuffix)
+					throw new Error("Cannot record a terminal-uncertain receipt from a corrupt session index");
+				const context = this.#exitReceiptIdentityContext(expected);
+				if (context === undefined || context.target.terminal || !context.target.terminalUncertain) return false;
+				const receipt = sessionExitReceiptFromProcessExit(context.registration, this.#policy.clock());
+				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt, { preserveExisting: true });
+				return true;
+			});
+		});
+	}
+
+	/**
+	 * Select terminal-uncertain identities whose exact exit receipt has not been
+	 * materialized yet. Receipt sidecars do not change the indexed projection, so
+	 * a capped receipt-only sweep must exclude identities that already have their
+	 * receipt to advance past the same prefix.
+	 */
+	async pendingTerminalUncertainExitReceipts(
+		candidates: readonly SessionExitReceiptIdentity[],
+		limit: number,
+	): Promise<SessionExitReceiptIdentity[]> {
+		const maxCandidates = Math.max(0, limit);
+		if (maxCandidates === 0 || candidates.length === 0) return [];
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			try {
+				await fs.stat(dirFor(this.#agentDir));
+			} catch (error) {
+				if (isEnoent(error)) return [];
+				throw error;
+			}
+			return await withSessionIndexLock("terminal uncertain receipt selection", this.#agentDir, async () => {
+				await this.#replayUnderLock();
+				if (this.#corruptSuffix)
+					throw new Error("Cannot select terminal-uncertain receipts from a corrupt session index");
+				const existingBySession = new Map<string, Set<string>>();
+				const pending: SessionExitReceiptIdentity[] = [];
+				for (const expected of candidates) {
+					if (pending.length >= maxCandidates) break;
+					const context = this.#exitReceiptIdentityContext(expected);
+					if (context === undefined || context.target.terminal || !context.target.terminalUncertain) continue;
+					let existing = existingBySession.get(expected.sessionId);
+					if (existing === undefined) {
+						const receipts = await readSessionExitReceiptsUnderLock(this.#agentDir, expected.sessionId);
+						existing = new Set(receipts.map(receipt => receipt.receiptId));
+						existingBySession.set(expected.sessionId, existing);
+					}
+					if (existing.has(sessionExitReceiptIdFor(context.registration))) continue;
+					pending.push(expected);
+				}
+				return pending;
 			});
 		});
 	}
@@ -2332,6 +2966,9 @@ export class SessionIndex {
 	}
 	async #snapshotUnderLock(): Promise<void> {
 		await this.#replayUnderLock();
+		// Recover crash-orphaned receipts before retention pruning can drop the
+		// terminal history they are reconstructed from.
+		await this.#reconcileExitReceiptsUnderLock();
 		const file = snapshotFor(this.#agentDir);
 		let current: unknown;
 		try {
@@ -2366,6 +3003,9 @@ export class SessionIndex {
 		// Every caller has already replayed/refreshed under this same lock.
 		// Replaying before snapshot and again after rotation needlessly parses
 		// the entire history multiple times in the append critical section.
+		// Recover missing receipts first: pruning terminal rows would erase the
+		// durable proof they are reconstructed from.
+		await this.#reconcileExitReceiptsUnderLock();
 		const events = compactEvents(this.#events, this.#policy);
 		await replaceAtomically(
 			snapshotFor(this.#agentDir),
