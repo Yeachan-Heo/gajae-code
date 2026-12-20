@@ -1847,8 +1847,8 @@ export class AuthStorage {
 	 * originless rows fail closed until explicitly rebound to an origin.
 	 */
 	#originBoundProviders = new Set<string>();
-	/** Providers whose endpoint policy is active for originless credential quarantine. */
-	#configuredProviders = new Set<string>();
+	/** Configured endpoint-owned providers whose originless credentials are quarantined. */
+	#endpointOwnedProviders = new Set<string>();
 	#runtimeOverrides: Map<string, string> = new Map();
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
@@ -3390,10 +3390,11 @@ export class AuthStorage {
 		for (const [provider, entries] of dedupedGrouped) {
 			this.#setStoredCredentials(provider, entries);
 			removedProviders.delete(provider);
-			// A configured provider that gains an originless row outside startup reconciliation (for
-			// example a broker CLI import) is as ambiguous as a legacy row: fail closed for it too.
+			// A configured endpoint-owned provider that gains an originless row outside startup
+			// reconciliation (for example a broker CLI import) is as ambiguous as a legacy row: fail
+			// closed for it too. Other configured providers keep their provider-scoped legacy behavior.
 			if (
-				this.#configuredProviders.has(provider) &&
+				this.#endpointOwnedProviders.has(provider) &&
 				entries.some(
 					entry =>
 						entry.credential.origin === undefined &&
@@ -4479,11 +4480,11 @@ export class AuthStorage {
 	 * stored credential has active originless credentials, treat their historical origin as ambiguous
 	 * and fail closed at credential resolution instead of assuming they belong to the current endpoint.
 	 *
-	 * @param configuredProviders every configured provider, which alone is enough to quarantine
-	 * imports that arrive after startup.
+	 * @param configuredProviders every configured provider, reconciled so endpoint-owned status is
+	 * updated for each one.
 	 * @param endpointOwnedProviders the subset whose stored credentials are bound to the configured
-	 * endpoint (`credential: store`). Api-key indirections and locally written credentials keep their
-	 * provider-scoped legacy behavior.
+	 * endpoint (`credential: store`). Only this subset is quarantined for later reloads and imports;
+	 * api-key indirections and locally written credentials keep their provider-scoped legacy behavior.
 	 */
 	reconcileAmbiguousLegacyCredentialOrigins(
 		configuredProviders: Iterable<string>,
@@ -4495,13 +4496,14 @@ export class AuthStorage {
 		const endpointOwned = new Set([...endpointOwnedProviders].map(resolveOAuthStorageProvider));
 		for (const provider of configuredProviders) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
-			this.#configuredProviders.add(storageProvider);
 			if (!endpointOwned.has(storageProvider)) {
-				// The reload above fails closed for every configured provider; api-key indirections and
-				// locally written credentials keep their provider-scoped legacy resolution instead.
+				// Api-key indirections and locally written credentials keep their provider-scoped
+				// legacy resolution instead, including across later reloads and imports.
+				this.#endpointOwnedProviders.delete(storageProvider);
 				this.#originBoundProviders.delete(storageProvider);
 				continue;
 			}
+			this.#endpointOwnedProviders.add(storageProvider);
 			const persistedOriginless = this.#store
 				.listAuthCredentials(storageProvider)
 				.some(row => row.credential.origin === undefined);
@@ -4546,7 +4548,7 @@ export class AuthStorage {
 
 	/** Quarantine originless imports that arrive after startup reconciliation for configured providers. */
 	#quarantineUnboundImport(storageProvider: string, credential: AuthCredential): void {
-		if (credential.origin === undefined && this.#configuredProviders.has(storageProvider)) {
+		if (credential.origin === undefined && this.#endpointOwnedProviders.has(storageProvider)) {
 			this.#originBoundProviders.add(storageProvider);
 		}
 	}

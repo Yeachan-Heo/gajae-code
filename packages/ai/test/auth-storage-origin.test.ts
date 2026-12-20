@@ -170,7 +170,9 @@ describe("stored credentials respect the saved destination", () => {
 			late.upsertAuthCredentialForProvider(provider, { type: "api_key", key: "sk-late-originless" });
 			let inside: string | undefined;
 			auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
-				inside = store.listAuthCredentials(provider).find(row => row.credential.key === "sk-late-originless")
+				inside = store
+					.listAuthCredentials(provider)
+					.find(row => row.credential.type === "api_key" && row.credential.key === "sk-late-originless")
 					?.credential.origin;
 			});
 			expect(inside).toBe(origin);
@@ -189,7 +191,9 @@ describe("stored credentials respect the saved destination", () => {
 			let observed: string | undefined;
 			expect(() =>
 				auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
-					observed = late.listAuthCredentials(provider).find(row => row.credential.key === "sk-late-originless")
+					observed = late
+						.listAuthCredentials(provider)
+						.find(row => row.credential.type === "api_key" && row.credential.key === "sk-late-originless")
 						?.credential.origin;
 					throw new Error("simulated exit after rename");
 				}),
@@ -217,7 +221,9 @@ describe("stored credentials respect the saved destination", () => {
 		try {
 			let inside: string | undefined;
 			auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
-				inside = store.listAuthCredentials(provider).find(row => row.credential.key === "sk-raced-originless")
+				inside = store
+					.listAuthCredentials(provider)
+					.find(row => row.credential.type === "api_key" && row.credential.key === "sk-raced-originless")
 					?.credential.origin;
 			});
 			expect(lockCalls).toBe(2);
@@ -311,6 +317,32 @@ describe("stored credentials respect the saved destination", () => {
 			expires: Date.now() + 3600_000,
 		});
 		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
+	});
+
+	test("non-endpoint-owned configured providers stay unquarantined across reloads and imports", async () => {
+		const importProvider = "fixture-non-store-import";
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider, importProvider], []);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+		const oauth = {
+			type: "oauth" as const,
+			access: "late-access",
+			refresh: "late-refresh",
+			expires: Date.now() + 3600_000,
+		};
+		await auth.importCredentialIfAbsent(importProvider, oauth);
+		expect(auth.getOriginBoundProviders().has(importProvider)).toBe(false);
+		expect(await auth.getOAuthAccess(importProvider, undefined, { baseUrl: other })).toMatchObject({
+			accessToken: "late-access",
+		});
 	});
 
 	test("post-startup broker imports are quarantined for configured providers", async () => {
