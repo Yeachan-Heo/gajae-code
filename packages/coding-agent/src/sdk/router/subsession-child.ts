@@ -217,11 +217,13 @@ function transcriptPreview(entry: { id: string; text: string }, maxBytes: number
 	const row = record(JSON.parse(entry.text));
 	const body = typeof row.body === "string" ? row.body : entry.text;
 	const characters = Array.from(body);
+	const toolCallId = typeof row.toolCallId === "string" ? row.toolCallId.slice(0, 512) : undefined;
 	const preview = (length: number) => ({
 		id: entry.id,
 		text: JSON.stringify({
 			role: typeof row.role === "string" ? row.role.slice(0, 64) : "assistant",
 			ts: typeof row.ts === "string" ? row.ts.slice(0, 64) : "",
+			...(toolCallId ? { toolCallId } : {}),
 			body: `${characters.slice(0, length).join("")}\n[Transcript entry truncated]`,
 			preview: true,
 		}),
