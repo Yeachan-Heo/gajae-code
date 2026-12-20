@@ -2741,7 +2741,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (cpaSteering) {
 					if (cpaSteering.turnFingerprint === cpaTurnFingerprint(context.messages)) {
 						appendCpaSteeringToMessages(nextParams, cpaSteering.message);
-					} else {
+					} else if (providerSessionState) {
 						providerSessionState.cpaToolAliasSteering = undefined;
 					}
 				}
