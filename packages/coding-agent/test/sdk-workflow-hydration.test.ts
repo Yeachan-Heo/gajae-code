@@ -98,6 +98,25 @@ for (const failure of ["rejected", "failed", "unresolved"] as const) {
 	}, 30_000);
 }
 
+test("continuePersistedHistory retries pending resumed workflow hydration before agent.continue", async () => {
+	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+	const current = await resumeSession("deep-interview", () => {
+		stateRead.mockRejectedValueOnce(new Error("Transient state read failure"));
+	});
+	expect(current.getEffectiveActiveWorkflowSkillState()).toBeUndefined();
+	expect(current.getActiveToolNames()).not.toContain("ask");
+	expect(current.getDeepInterviewAskStage()).toBeUndefined();
+	const continueSpy = vi.spyOn(current.agent, "continue").mockResolvedValue();
+	await current.continuePersistedHistory();
+	expect(continueSpy).toHaveBeenCalledTimes(1);
+	expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({
+		skill: "deep-interview",
+		sessionId: current.sessionId,
+	});
+	expect(current.getActiveToolNames()).toContain("ask");
+	expect(current.getDeepInterviewAskStage()).toBe("topology");
+}, 30_000);
+
 test("confirmed empty restoration adds no hydration or terminal reads on ordinary turns", async () => {
 	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
 	const current = await resumeSession();

@@ -9813,7 +9813,9 @@ export class AgentSession {
 			return this.#checkRestartCleanup("turn")?.then(async changed => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
-				if (changed) await this.#attachAskToolIfWorkflowActive();
+				if (changed || this.#workflowHydrationRetrySessionId === manager.getSessionId()) {
+					await this.#attachAskToolIfWorkflowActive();
+				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
