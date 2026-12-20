@@ -1003,7 +1003,9 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		}
 
 		expect(executions).toEqual(["hello"]);
-		const items = assistant?.providerPayload?.items;
+		const payload = assistant?.providerPayload;
+		expect(payload?.type).toBe("openaiResponsesHistory");
+		const items = payload?.type === "openaiResponsesHistory" ? payload.items : undefined;
 		expect(items).toHaveLength(2);
 		expect(items?.[0]).toEqual({ type: "reasoning", id: "rs_1", summary: [] });
 		expect(items?.[1]).toMatchObject({

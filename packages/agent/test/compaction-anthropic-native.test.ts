@@ -320,7 +320,7 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(wire.calls).toHaveLength(2);
 		const properties = (call: WireCall) =>
 			Object.keys((call.body.tools as Array<{ input_schema: { properties: object } }>)[0].input_schema.properties);
-		expect(properties(wire.calls[0])).toEqual(["_i", "path"]);
+		expect(properties(wire.calls[0])).toEqual(["path", "intent"]);
 		expect(properties(wire.calls[1])).toEqual(["path"]);
 	});
 
