@@ -3078,11 +3078,12 @@ export class TUI extends Container {
 			this.#manualResumeViewportTop = undefined;
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
-		if (displayedFrameLines > 0 && this.#manualViewportTop !== undefined) {
-			// The manual viewport's logical row is not a physical screen coordinate.
+		if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive)) {
+			// The manual viewport's logical row is not a physical screen coordinate, and
+			// a live tail's unsettled rows must never scroll into native scrollback.
 			// Insert a blank bottom handoff row and discard the pinned row rather than
-			// scrolling committed history into native scrollback. start() redraws the
-			// pinned suffix on resume.
+			// emitting a scroll-producing CRLF at the bottom margin. start() redraws the
+			// viewport and pinned suffix on resume.
 			const bottomRow = Math.max(1, this.terminal.rows);
 			this.#writeTerminal(`\x1b[${bottomRow};1H\x1b[1L`);
 			this.#hardwareCursorRow = bottomRow - 1;
@@ -6132,6 +6133,41 @@ export class TUI extends Container {
 			viewportRepaint("live transcript tail", Math.max(0, newLines.length - height));
 			return;
 		}
+		// The live tail reached its final height. Commit only the settled rows between
+		// the frozen baseline and the final viewport top into native scrollback, then
+		// paint the final viewport in place. A contraction below the baseline keeps the
+		// retained-frontier spacer behavior (clearOnShrink remains the explicit opt-in).
+		// This runs before width/height full-render branches so a resize coinciding
+		// with settlement never replays unsettled rows through a plain-terminal clear.
+		if (settlingLiveTail && !(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)) {
+			const baselineTop = this.#liveTailBaselineViewportTop;
+			const finalTop = Math.max(0, newLines.length - height);
+			const paintTop = liveTailRetainedFrontier ? baselineTop : finalTop;
+			if (!liveTailRetainedFrontier && finalTop > baselineTop) {
+				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
+			}
+			if (viewportRepaint("live transcript tail settled", paintTop)) {
+				this.#liveTailActive = false;
+				this.#scrollbackResumeViewportTop = undefined;
+				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
+				this.#durableRenderedLines = newLines.slice();
+				this.#durableRawLines = rawLines.slice();
+				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, paintTop);
+				this.#nativeScrollbackAdmissionPending = false;
+				if (restartViewportRepaintPending) {
+					this.#restartDurableLineCount = 0;
+					this.#restartDurableRenderedLines = [];
+					this.#restartDurableRawLines = [];
+					this.#restartDurableWidth = 0;
+					this.#handoffHeight = 0;
+					this.#restartViewportRepaintPending = false;
+				}
+				if (this.#widthSettleRepairPending) {
+					this.requestRender(true, "resize.width-settled.deferred");
+				}
+			}
+			return;
+		}
 		if (
 			widthChanged &&
 			!this.#legacyMultiplexerFullRender &&
@@ -6165,6 +6201,28 @@ export class TUI extends Container {
 		};
 
 		if (restartViewportRepaintPending && initialRender) {
+			if (liveTailPresent) {
+				// A live tail surviving a temporary stop must stay viewport-only:
+				// never append unsettled rows into native scrollback on restart.
+				if (!this.#liveTailActive) {
+					this.#liveTailActive = true;
+					const committedFrontier = Math.max(
+						this.#nativeScrollbackViewportTop,
+						this.#scrollbackResumeViewportTop ?? 0,
+					);
+					this.#liveTailBaselineViewportTop = Math.max(Math.max(0, newLines.length - height), committedFrontier);
+				}
+				this.#nativeScrollbackAdmissionPending = false;
+				if (viewportRepaint("live transcript tail after temporary stop")) {
+					this.#restartDurableLineCount = 0;
+					this.#restartDurableRenderedLines = [];
+					this.#restartDurableRawLines = [];
+					this.#restartDurableWidth = 0;
+					this.#handoffHeight = 0;
+					this.#restartViewportRepaintPending = false;
+				}
+				return;
+			}
 			const restartAppendProven =
 				width === this.#restartDurableWidth &&
 				rawLines.length >= this.#restartDurableLineCount &&
@@ -6275,32 +6333,6 @@ export class TUI extends Container {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
 			this.#liveTailActive = false;
 			fullRender(true, "clearOnShrink", true, true);
-			return;
-		}
-
-		// The live tail reached its final height. Commit only the settled rows between
-		// the frozen baseline and the final viewport top into native scrollback, then
-		// paint the final viewport in place. A contraction below the baseline keeps the
-		// retained-frontier spacer behavior (clearOnShrink remains the explicit opt-in).
-		if (settlingLiveTail) {
-			const baselineTop = this.#liveTailBaselineViewportTop;
-			const finalTop = Math.max(0, newLines.length - height);
-			const paintTop = liveTailRetainedFrontier ? baselineTop : finalTop;
-			if (!liveTailRetainedFrontier && finalTop > baselineTop) {
-				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
-			}
-			if (viewportRepaint("live transcript tail settled", paintTop)) {
-				this.#liveTailActive = false;
-				this.#scrollbackResumeViewportTop = undefined;
-				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
-				this.#durableRenderedLines = newLines.slice();
-				this.#durableRawLines = rawLines.slice();
-				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, paintTop);
-				this.#nativeScrollbackAdmissionPending = false;
-				if (this.#widthSettleRepairPending) {
-					this.requestRender(true, "resize.width-settled.deferred");
-				}
-			}
 			return;
 		}
 

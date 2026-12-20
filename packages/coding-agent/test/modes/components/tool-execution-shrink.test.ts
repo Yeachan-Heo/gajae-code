@@ -185,53 +185,60 @@ describe("tool completion compacts the pinned TUI", () => {
 		expect(outer.isTranscriptSettled()).toBe(true);
 	});
 
-	it("does not admit multi-card live-tail rows during a width-settle replay", async () => {
-		const terminal = new VirtualTerminal(100, 24, { isProcessTerminal: true });
-		const tui = new TUI(terminal, undefined, { widthSettleMs: 20 });
-		const history = Array.from({ length: 12 }, (_, i) => `history-${i}`);
-		const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
-		const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
-		const footer = fixed(["editor", "footer"]);
-		tui.addChild(fixed(history));
-		tui.addChild(toolA);
-		tui.addChild(toolB);
-		tui.addChild(footer);
-		tui.setBottomPinnedComponent(footer);
-		try {
-			tui.start();
-			await terminal.waitForRender();
-			const stream = (prefix: string) => Array.from({ length: 40 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
-			toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
-			toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
-			tui.requestRender();
-			await terminal.waitForRender();
-			expect(toolA.render(80).length + toolB.render(80).length).toBeGreaterThan(24);
+	for (const isProcessTerminal of [false, true]) {
+		it(`does not admit multi-card live-tail rows during a width-settle replay (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(100, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 20 });
+			const history = Array.from({ length: 12 }, (_, i) => `history-${i}`);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(fixed(history));
+			tui.addChild(toolA);
+			tui.addChild(toolB);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				const stream = (prefix: string) => Array.from({ length: 40 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
+				toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
+				toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
+				tui.requestRender();
+				await terminal.waitForRender();
+				expect(toolA.render(80).length + toolB.render(80).length).toBeGreaterThan(24);
 
-			terminal.resize(120, 24);
-			await terminal.waitForRender();
-			await Bun.sleep(80);
-			await terminal.waitForRender();
-			const unsettledScrollback = plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
-			expect(unsettledScrollback.some(line => line.includes("stream-"))).toBe(false);
+				terminal.resize(120, 24);
+				await terminal.waitForRender();
+				await Bun.sleep(80);
+				await terminal.waitForRender();
+				const unsettledScrollback = plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
+				expect(unsettledScrollback.some(line => line.includes("stream-"))).toBe(false);
 
-			toolA.updateResult({ content: [{ type: "text", text: "done-a" }] }, false);
-			toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
-			tui.requestRender();
-			await terminal.waitForRender();
-			await terminal.waitForRender();
-			const settledScrollback = plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
-			expect(settledScrollback.some(line => line.includes("stream-"))).toBe(false);
-		} finally {
-			toolA.dispose();
-			toolB.dispose();
-			tui.stop();
-		}
-	});
+				toolA.updateResult({ content: [{ type: "text", text: "done-a" }] }, false);
+				toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+				const settledScrollback = plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
+				expect(settledScrollback.some(line => line.includes("stream-"))).toBe(false);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
 
 	class FailingScrollTerminal extends VirtualTerminal {
 		scrollWrites = 0;
 		failOnScrollNumber = 0;
+		failNextWriteAfterScrolls = 0;
 		override write(data: string): void {
+			if (this.failNextWriteAfterScrolls > 0 && this.scrollWrites === this.failNextWriteAfterScrolls) {
+				this.failNextWriteAfterScrolls = 0;
+				throw new Error("injected post-scroll render failure");
+			}
 			if (data.includes("\r\x1bD")) {
 				this.scrollWrites += 1;
 				if (this.scrollWrites === this.failOnScrollNumber) {
@@ -317,4 +324,90 @@ describe("tool completion compacts the pinned TUI", () => {
 			tui.stop();
 		}
 	});
+
+	it("does not duplicate committed settlement chunks after a repaint failure and restart", async () => {
+		const terminal = new FailingScrollTerminal(40, 8, { isProcessTerminal: true });
+		const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+		let rows = 4;
+		let settled = true;
+		const transcript: Component = {
+			render: () => Array.from({ length: rows }, (_, i) => `row-${i}`),
+			invalidate() {},
+			isTranscriptSettled: () => settled,
+		};
+		tui.addChild(transcript);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			rows = 12;
+			settled = false;
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			rows = 20;
+			settled = true;
+			terminal.failNextWriteAfterScrolls = terminal.scrollWrites + 2;
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(terminal.scrollWrites).toBe(2);
+
+			terminal.failNextWriteAfterScrolls = 0;
+			tui.stop();
+			tui.start();
+			await terminal.waitForRender();
+			tui.requestRender();
+			await terminal.waitForRender();
+			const scrollback = plain(terminal.getScrollBuffer())
+				.slice(0, -terminal.rows)
+				.filter(line => line.startsWith("row-"));
+			expect(scrollback).toEqual(Array.from({ length: 12 }, (_, i) => `row-${i}`));
+		} finally {
+			tui.stop();
+		}
+	});
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps a suspended live tail screen-local and admits rows only after settlement (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(40, 8, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			let rows = 4;
+			let settled = true;
+			const transcript: Component = {
+				render: () => Array.from({ length: rows }, (_, i) => `row-${i}`),
+				invalidate() {},
+				isTranscriptSettled: () => settled,
+			};
+			tui.addChild(transcript);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				rows = 20;
+				settled = false;
+				tui.requestRender();
+				await terminal.waitForRender();
+				const scrollback = () =>
+					plain(terminal.getScrollBuffer())
+						.slice(0, -terminal.rows)
+						.filter(line => line.startsWith("row-"));
+				expect(scrollback()).toEqual([]);
+
+				terminal.clearWriteLog();
+				tui.suspend();
+				expect(terminal.getWriteLog().join("")).not.toContain("\r\n");
+				expect(scrollback()).toEqual([]);
+
+				tui.start();
+				await terminal.waitForRender();
+				expect(scrollback()).toEqual([]);
+
+				settled = true;
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+				expect(scrollback()).toEqual(Array.from({ length: 12 }, (_, i) => `row-${i}`));
+			} finally {
+				tui.stop();
+			}
+		});
+	}
 });
