@@ -286,6 +286,7 @@ import {
 	recordPublishedModelProfileActivationUsage,
 	resolveMissingSessionModelRecovery,
 	resolveModelProfileDefaultChain,
+	isSessionCredentialPinBlocking,
 	rollbackPreparedModelProfileActivation,
 } from "../config/model-profile-activation";
 import {
@@ -27780,6 +27781,8 @@ export class AgentSession {
 						canonicalSessionId: this.sessionId,
 						circuitProbeOwner: this.sessionId,
 						chatRoleFilter: "chat",
+						isCredentialUnavailable: provider =>
+							isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
 					},
 				);
 				if (resolved.model) {
