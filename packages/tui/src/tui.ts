@@ -5545,7 +5545,11 @@ export class TUI extends Container {
 					frontierPreviousHeight === height &&
 					prevViewportTop > 0 &&
 					newLines.length < this.#latestRenderedLines.length - this.#latestRenderedFrontierSpacerLineCount;
-				const minimumLineCount = preserveLiveFrontier ? prevViewportTop + height : height;
+				// A stranded contraction would otherwise repaint the whole live viewport as frontier
+				// padding. Drop the frontier padding for it so the transcript tail stays visible;
+				// the viewport-only repaint below still preserves native scrollback.
+				const strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
+				const minimumLineCount = preserveLiveFrontier && !strandedContraction ? prevViewportTop + height : height;
 				const padded = this.#padBeforeBottomPinnedComponent(
 					newLines,
 					minimumLineCount,
