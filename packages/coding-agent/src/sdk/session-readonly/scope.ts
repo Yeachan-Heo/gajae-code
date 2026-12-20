@@ -1385,13 +1385,30 @@ function isCanonicalDecimal(value: unknown): value is string {
 	return typeof value === "string" && /^(?:0|[1-9][0-9]*)$/u.test(value);
 }
 
-function parseRetiredTargetApprovalEvidence(value: unknown): boolean {
+function isCanonicalSignedDecimal(value: unknown): value is string {
+	return typeof value === "string" && /^(?:0|-?[1-9][0-9]*)$/u.test(value);
+}
+
+function parseRetiredTargetApprovalEvidence(value: unknown, transcriptPath: string): boolean {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
 	const record = value as Record<string, unknown>;
 	const parent = record.transcriptParentIdentity;
 	if (!parent || typeof parent !== "object" || Array.isArray(parent)) return false;
 	const parentRecord = parent as Record<string, unknown>;
 	if (!isCanonicalDecimal(parentRecord.dev) || !isCanonicalDecimal(parentRecord.ino)) return false;
+	let observedParent: fs.BigIntStats;
+	try {
+		observedParent = fs.lstatSync(path.dirname(transcriptPath), { bigint: true });
+	} catch {
+		return false;
+	}
+	if (
+		!observedParent.isDirectory() ||
+		observedParent.isSymbolicLink() ||
+		observedParent.dev !== BigInt(parentRecord.dev) ||
+		observedParent.ino !== BigInt(parentRecord.ino)
+	)
+		return false;
 	const artifacts = record.artifacts;
 	if (!artifacts || typeof artifacts !== "object" || Array.isArray(artifacts)) return false;
 	const artifactsRecord = artifacts as Record<string, unknown>;
@@ -1401,28 +1418,19 @@ function parseRetiredTargetApprovalEvidence(value: unknown): boolean {
 	if (!identity || typeof identity !== "object" || Array.isArray(identity)) return false;
 	const identityRecord = identity as Record<string, unknown>;
 	if (
-		typeof identityRecord.dev !== "string" ||
-		typeof identityRecord.ino !== "string" ||
+		!isCanonicalDecimal(identityRecord.dev) ||
+		!isCanonicalDecimal(identityRecord.ino) ||
 		typeof identityRecord.size !== "number" ||
 		!Number.isSafeInteger(identityRecord.size) ||
-		typeof identityRecord.mtimeNs !== "string" ||
+		identityRecord.size < 0 ||
+		!isCanonicalSignedDecimal(identityRecord.mtimeNs) ||
 		typeof identityRecord.sha256 !== "string" ||
-		(identityRecord.nlink !== undefined && typeof identityRecord.nlink !== "string")
+		(identityRecord.nlink !== undefined && !isCanonicalDecimal(identityRecord.nlink))
 	)
 		return false;
 	const tree = artifactTreeSnapshot(artifactsRecord.tree);
 	if (!tree) return false;
-	let dev: bigint;
-	let ino: bigint;
-	try {
-		dev = BigInt(identityRecord.dev);
-		ino = BigInt(identityRecord.ino);
-		BigInt(identityRecord.mtimeNs);
-		if (identityRecord.nlink !== undefined) BigInt(identityRecord.nlink);
-	} catch {
-		return false;
-	}
-	return tree.rootDev === String(dev) && tree.rootIno === String(ino);
+	return tree.rootDev === identityRecord.dev && tree.rootIno === identityRecord.ino;
 }
 
 /** Validates an approval-bound schema-3 target before it can grant retirement authority. */
@@ -1433,12 +1441,12 @@ function parseApprovalBoundRetiredTarget(
 	if (!target || typeof target !== "object" || Array.isArray(target)) return undefined;
 	const item = target as Record<string, unknown>;
 	if (!Object.hasOwn(item, "managedDeleteApprovalEvidence")) return undefined;
-	if (!parseRetiredTargetApprovalEvidence(item.managedDeleteApprovalEvidence)) return undefined;
 	if (item.provenance !== undefined && item.provenance !== "v2" && item.provenance !== "legacy") return undefined;
 	const identity = parseRetiredTargetIdentity(target);
 	if (!identity) return undefined;
 	const relative = path.relative(scope.sessionsRoot, identity.stat[0]);
 	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+	if (!parseRetiredTargetApprovalEvidence(item.managedDeleteApprovalEvidence, identity.stat[0])) return undefined;
 	const [, , , , dev, ino, , mtimeNs] = identity.stat;
 	try {
 		BigInt(dev);

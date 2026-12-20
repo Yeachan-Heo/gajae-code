@@ -270,6 +270,62 @@ describe("managed retired target read-only index", () => {
 		}
 	});
 
+	it("rejects schema-3 approval evidence whose canonical parent identity differs from the target transcript parent", async () => {
+		const fixture = await makeFixture();
+		const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
+		const otherParent = path.join(fixture.root, "other-parent");
+		fs.mkdirSync(otherParent, { mode: 0o700 });
+		const other = parentIdentity(path.join(otherParent, "transcript.jsonl"));
+		writeSchema3Tombstone(fixture.scope, candidate, {
+			transcriptParentIdentity: { dev: String(other.dev), ino: String(other.ino) },
+			artifacts: { kind: "absent" },
+		});
+
+		const restarted = restart(fixture);
+		const listed = listManagedCandidates(restarted);
+		if (listed.kind !== "complete") throw new Error(listed.message);
+		expect(listed.owned.some(item => item.path === fixture.transcriptPath)).toBe(true);
+
+		const opened = await openManagedCandidateForWrite(restarted, candidate);
+		expect(opened).toMatchObject({ kind: "opened", path: fixture.transcriptPath });
+	});
+
+	it("rejects schema-3 present-artifact evidence with malformed identity values", async () => {
+		const mutations: Array<(identity: Record<string, unknown>) => void> = [
+			identity => {
+				identity.size = -1;
+			},
+			identity => {
+				identity.dev = `0x${BigInt(String(identity.dev)).toString(16)}`;
+			},
+			identity => {
+				identity.ino = `0x${BigInt(String(identity.ino)).toString(16)}`;
+			},
+			identity => {
+				identity.mtimeNs = `0x${BigInt(String(identity.mtimeNs)).toString(16)}`;
+			},
+			identity => {
+				identity.nlink = `0x${BigInt(String(identity.nlink)).toString(16)}`;
+			},
+		];
+		for (const mutate of mutations) {
+			const fixture = await makeFixture({ artifacts: true });
+			const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
+			const evidence = approvalEvidenceFor(fixture.transcriptPath);
+			const artifacts = evidence.artifacts as { identity: Record<string, unknown> };
+			mutate(artifacts.identity);
+			writeSchema3Tombstone(fixture.scope, candidate, evidence);
+
+			const restarted = restart(fixture);
+			const listed = listManagedCandidates(restarted);
+			if (listed.kind !== "complete") throw new Error(listed.message);
+			expect(listed.owned.some(item => item.path === fixture.transcriptPath)).toBe(true);
+
+			const opened = await openManagedCandidateForWrite(restarted, candidate);
+			expect(opened).toMatchObject({ kind: "opened", path: fixture.transcriptPath });
+		}
+	});
+
 	it("keeps schema-2 tombstones retired in the read-only index", async () => {
 		const fixture = await makeFixture();
 		const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
