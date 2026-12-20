@@ -1163,6 +1163,47 @@ after=keep`;
 		}
 	});
 
+	it("keeps opaque generic field continuations masked in unterminated credentials", async () => {
+		for (const input of [
+			'password="first-line\nDiagnostic: opaque-secret',
+			`password="first-line\nDiagnostic: opaque-secret\nstatus: failed`,
+		]) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const redacted = redact(input);
+				expect(redacted).not.toContain("first-line");
+				expect(redacted).not.toContain("opaque-secret");
+				expect(redacted).toContain("«redacted»");
+			}
+		}
+		const withLaterDiagnostic = 'password="first-line\nDiagnostic: opaque-secret\nstatus: failed';
+		expect(redactCrashSecrets(withLaterDiagnostic)).toBe('password="«redacted»\n«redacted»\nstatus: failed');
+		const target = tempCrashLog();
+		recordFatalCrash("Uncaught Exception", new Error('password="first-line\nDiagnostic: opaque-secret'), {
+			path: target,
+		});
+		const contents = await Bun.file(target).text();
+		expect(contents).not.toContain("first-line");
+		expect(contents).not.toContain("opaque-secret");
+	});
+
+	it("keeps closed credentials masked across diagnostics and repeated tail recovery bounded", () => {
+		const closedAcrossDiagnostic = 'password="first-opaque\nstack "frame"\nthird-opaque"';
+		expect(redactCrashSecrets(closedAcrossDiagnostic)).toBe('password="«redacted»\n«redacted»\n«redacted»"');
+		const repeated = 'stack password="first password="second\n'.repeat(4000);
+		const startedAt = performance.now();
+		const redacted = redactCrashSecrets(repeated);
+		expect(performance.now() - startedAt).toBeLessThan(2_000);
+		expect(redacted).not.toContain("first");
+		expect(redacted).not.toContain("second");
+		const tail = `password="first\nstatus: failed\napi_key: 'second\nthird'\nstack "frame"\npassword="fourth\nDiagnostic: opaque-secret`;
+		const tailRedacted = redactCrashSecrets(tail);
+		expect(tailRedacted).toContain("status: failed");
+		expect(tailRedacted).toContain('stack "frame"');
+		for (const secret of ["first", "second", "third", "fourth", "opaque-secret"]) {
+			expect(tailRedacted).not.toContain(secret);
+		}
+	});
+
 	it("redacts closed multiline quoted credentials across unindented continuations and suffixes", async () => {
 		const cases = [
 			{

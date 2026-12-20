@@ -153,6 +153,13 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("inference");
 	});
 
+	it("keeps opaque generic-field continuations redacted in unterminated credentials", () => {
+		const output = sanitized('password="first-line\nDiagnostic: opaque-secret');
+		expect(output).not.toContain("first-line");
+		expect(output).not.toContain("opaque-secret");
+		expect(output).toContain("«redacted»");
+	});
+
 	it("keeps prefix lookalikes that are too short to be tokens", () => {
 		const output = sanitized("npm install express and the hf_ prefix and glpat-short");
 		expect(output).toContain("npm install express");

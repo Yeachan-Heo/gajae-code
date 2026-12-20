@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
+	computeCrashFingerprintV3,
 	computeHandledErrorFingerprint,
 	formatCrashRecordMarker,
 	postmortem,
@@ -133,6 +134,22 @@ describe("parseCrashRecords", () => {
 			["20a425c9f49be2245e39b3aa95ea0ce5", 3, recordId],
 		]);
 		expect(findRecordById(text, "20a425c9f49be2245e39b3aa95ea0ce5", recordId)?.recordId).toBe(recordId);
+	});
+
+	it("keeps fpv:3 record recovery bound when a base continuation resembles a generic field", () => {
+		const message = 'password="«redacted»\nDiagnostic: opaque-secret';
+		const stack = `Error: ${message}\n    at frame (packages/utils/src/x.ts:1:1)`;
+		const historical = computeCrashFingerprintV3({ name: "Error", message, stack }, { installRoot: process.cwd() });
+		const recordId = "4123456789abcdef";
+		const text =
+			`2026-08-11T12:00:00.000Z pid=4242 [Uncaught Exception] Error: ${message}\n` +
+			`${stack}\n${formatCrashRecordMarker(historical.fingerprint, 3, recordId)}\n\n`;
+
+		expect(historical.version).toBe(3);
+		expect(
+			parseRecoverableCrashRecords(text).map(record => [record.fingerprint, record.fpv, record.recordId]),
+		).toEqual([[historical.fingerprint, 3, recordId]]);
+		expect(findRecordById(text, historical.fingerprint, recordId)?.recordId).toBe(recordId);
 	});
 
 	it("recomputes historical v1 markers with the pre-alias normalizer", () => {
