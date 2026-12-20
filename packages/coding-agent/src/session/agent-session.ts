@@ -12018,6 +12018,10 @@ export class AgentSession {
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);
+									const queuedBeforeContinuation = new Set([
+										...this.agent.snapshotSteering(),
+										...this.agent.snapshotFollowUp(),
+									]);
 									let continuationRunAccepted = false;
 									try {
 										await continueQueued({
@@ -12104,7 +12108,18 @@ export class AgentSession {
 											// run started and no agent_end will fire. Hand off queued work
 											// (release a deferred SDK follow-up first so it becomes the
 											// sole first message, or otherwise deliver the remaining queue).
-											if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages()) {
+											const queuedAfterContinuation = [
+												...this.agent.snapshotSteering(),
+												...this.agent.snapshotFollowUp(),
+											];
+											const queuedChanged =
+												queuedAfterContinuation.length !== queuedBeforeContinuation.size ||
+												queuedAfterContinuation.some(message => !queuedBeforeContinuation.has(message));
+											if (
+												!this.#releaseDeferredSdkFollowUps() &&
+												queuedChanged &&
+												this.agent.hasQueuedMessages()
+											) {
 												this.#scheduleQueuedDelivery();
 											}
 										}
