@@ -5555,6 +5555,8 @@ export class AgentSession {
 	#publishingSdkTerminals = new Set<PromiseWithResolvers<void>>();
 
 	#obfuscator: SecretObfuscator | undefined;
+	/** The upcoming request has no request-scoped prefix context and no transform divergence. */
+	#requestThinkingPrefixDurable = false;
 	/** Captures the last completed main request so /btw can extend its provider prefix. */
 	#btwPrefixLedger = new BtwPrefixLedger();
 	/** Candidate material is keyed by scope and never reachable from the scope's serializable fields. */
@@ -8034,7 +8036,12 @@ export class AgentSession {
 				this.awaitPendingContextTransformations().then(() => this.#runMidRunMaintenance(context, lifecycle)),
 			),
 		);
-		this.agent.setBeforeModelRequest(context => this.#deliverQueuedResponseLanguageReminder(context));
+		this.agent.setBeforeModelRequest(async context => {
+			this.#deliverQueuedResponseLanguageReminder(context);
+			this.#requestThinkingPrefixDurable = !context.messages.some(
+				message => this.#requestScopedType(message) !== undefined,
+			);
+		});
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -10785,7 +10792,17 @@ export class AgentSession {
 				event.message.role === "fileMention"
 			) {
 				try {
-					const appendedEntryId = this.sessionManager.appendMessage(event.message);
+					const thinkingPrefixProvenance =
+						event.message.role === "assistant" &&
+						hasSignedThinking(event.message) &&
+						this.#requestThinkingPrefixDurable
+							? ("durable-v1" as const)
+							: undefined;
+					this.#requestThinkingPrefixDurable = false;
+					const appendedEntryId = this.sessionManager.appendMessage(
+						event.message,
+						thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined,
+					);
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
 				} catch (error) {
 					canonicalAdmission?.fail(error);
@@ -32223,6 +32240,7 @@ export class AgentSession {
 		| "requestConvertToLlm"
 		| "turnReasoning"
 		| "onPayload"
+		| "obfuscateText"
 		| "anthropicNativeCompactionPrefixComplete"
 	> {
 		const live = this.agent.state.model;
@@ -32235,7 +32253,11 @@ export class AgentSession {
 			tools: this.agent.state.tools,
 			intentTracing: this.agent.intentTracing,
 			onPayload: this.#onPayload,
-			anthropicNativeCompactionPrefixComplete: () => nativePrefixComplete,
+			obfuscateText: this.#obfuscator?.hasSecrets()
+				? (text: string) => this.#obfuscator!.obfuscate(text)
+				: undefined,
+			anthropicNativeCompactionPrefixComplete: () =>
+				nativePrefixComplete && this.#persistedSignedThinkingPrefixDurable(),
 			requestConvertToLlm: async (messages, signal) => {
 				// Ordinary turns hand the transform the complete live conversation, including the
 				// retained suffix. Run it on that full view (never on persisted scoped input), then
@@ -32278,6 +32300,20 @@ export class AgentSession {
 	 * existing conversion and obfuscate with the session registry prompt turns
 	 * already use.
 	 */
+	/** Provider request transforms must not alter the persisted prefix of a signed turn. */
+	noteProviderRequestContextTransform(original: AgentMessage[], transformed: AgentMessage[]): void {
+		if (!util.isDeepStrictEqual(original, transformed)) this.#requestThinkingPrefixDurable = false;
+	}
+
+	#persistedSignedThinkingPrefixDurable(): boolean {
+		for (const entry of this.sessionManager.getBranch()) {
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			if (!hasSignedThinking(entry.message)) continue;
+			if (entry.thinkingPrefixProvenance !== "durable-v1") return false;
+		}
+		return true;
+	}
+
 	#summaryConvertToLlm(messages: AgentMessage[]): Message[] {
 		const converted = convertToLlm(messages);
 		const obfuscator = this.#obfuscator;

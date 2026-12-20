@@ -4663,6 +4663,15 @@ function findRecordedUserLanguageLine(text: string): string | undefined {
 	return recorded;
 }
 
+function hasReplayableSignedThinking(message: Message): boolean {
+	if (message.role !== "assistant") return false;
+	return message.content.some(
+		block =>
+			(block.type === "thinking" && !!block.thinkingSignature?.trim()) ||
+			(block.type === "redactedThinking" && block.data.trim().length > 0),
+	);
+}
+
 function messageText(message: Message | undefined): string {
 	if (!message) return "";
 	if (typeof message.content === "string") return message.content;
@@ -5132,6 +5141,7 @@ export function convertAnthropicMessages(
 			options?.repairAllAssistantThinking === true || (hasNativeCompactionSummary && compactionBlock === undefined),
 		dropPrefixInvalidatedThinking: !isNonSigningAnthropicEndpoint(model),
 	});
+	let deferredReplayContext: Array<{ type: "text"; text: string }> | undefined;
 	if (compactionBlock) {
 		params.push({
 			role: "assistant",
@@ -5150,7 +5160,14 @@ export function convertAnthropicMessages(
 			replayContext.push({ type: "text", text: recordedLanguage });
 		}
 		if (replayContext.length > 0) {
-			params.push({ role: "user", content: replayContext });
+			// A synthetic user message between the signed block and retained signed thinking
+			// changes the prefix those signatures bind to. Keep the suffix sequence intact and
+			// deliver the context after it instead.
+			if (transformedMessages.slice(1).some(hasReplayableSignedThinking)) {
+				deferredReplayContext = replayContext;
+			} else {
+				params.push({ role: "user", content: replayContext });
+			}
 		}
 	}
 
@@ -5280,6 +5297,10 @@ export function convertAnthropicMessages(
 				content: toolResults,
 			});
 		}
+	}
+
+	if (deferredReplayContext) {
+		params.push({ role: "user", content: deferredReplayContext });
 	}
 
 	// Final send-time invariant (issue #4416): collapse any run of adjacent

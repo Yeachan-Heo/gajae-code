@@ -881,6 +881,37 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(result.summary).toContain("- User language: Korean");
 	});
 
+	it("obfuscates a secret registered after the summary was saved in native instructions", async () => {
+		using wire = hookAnthropic(() => compactionResponse("## Goal\nFinish the migration."));
+		const secret = "sk-ant-later-secret-123";
+		const previousSummary = `## Goal\nEarlier work.\n\n## Constraints & Preferences\n- User language: Korean ${secret}`;
+
+		await compact(
+			preparation({
+				previousSummary,
+				previousSummaryMessage: createCompactionSummaryMessage(
+					previousSummary,
+					40_000,
+					"2026-12-01T10:00:00.000Z",
+					"Earlier short.",
+				),
+			}),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			{
+				systemPrompt: SYSTEM_PROMPT,
+				tools: TOOLS,
+				obfuscateText: text => text.split(secret).join("<secret-placeholder>"),
+			},
+		);
+
+		const instructions = (wire.calls[0].body.compaction as { instructions: string }).instructions;
+		expect(instructions).not.toContain(secret);
+		expect(instructions).toContain("<secret-placeholder>");
+	});
+
 	it("keeps the recorded user language visible when a signed block omits it on native compaction", async () => {
 		using wire = hookAnthropic(() => compactionResponse("## Goal\nFinish the migration."));
 		const previousSummary = "## Goal\nEarlier work.\n\n## Constraints & Preferences\n- User language: Korean";

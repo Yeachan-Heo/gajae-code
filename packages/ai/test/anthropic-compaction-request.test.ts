@@ -1007,6 +1007,51 @@ describe("Anthropic signed compaction block preservation", () => {
 		expect(replayContext).toContain("src/a.ts");
 	});
 
+	it("keeps replay context out of the prefix of retained signed thinking", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("Next answer."));
+		const providerPayload: AnthropicCompactionPayload = {
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+		};
+		const summaryMessage: Message = {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "<summary>## Goal\nEarlier work.\n\n<read-files>\nnotes.txt\n</read-files></summary>",
+				},
+			],
+			providerPayload,
+			timestamp: 3,
+		};
+		const retainedSigned: Message = {
+			...assistantTurn,
+			content: [
+				{ type: "thinking", thinking: "retained reasoning", thinkingSignature: "sig-retained" },
+				{ type: "text", text: "Old answer." },
+			],
+			stopReason: "stop",
+			timestamp: 4,
+		};
+
+		await streamAnthropic(
+			firstPartyModel,
+			{
+				...context,
+				messages: [summaryMessage, retainedSigned, { role: "user", content: "Next turn.", timestamp: 5 }],
+			},
+			{ apiKey: "test-key", fetch },
+		).result();
+
+		const messages = calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
+		expect(messages[0]).toEqual({ role: "assistant", content: [providerPayload.block] });
+		expect(JSON.stringify(messages[1])).toContain('"signature":"sig-retained"');
+		expect(JSON.stringify(messages[1])).not.toContain("read-files");
+		const replayContextIndex = messages.findIndex(message => JSON.stringify(message).includes("<read-files>"));
+		expect(replayContextIndex).toBeGreaterThan(2);
+	});
+
 	it("replays a signed block only on the Foundry endpoint that issued it", async () => {
 		const previousUseFoundry = Bun.env.CLAUDE_CODE_USE_FOUNDRY;
 		const previousFoundryBaseUrl = Bun.env.FOUNDRY_BASE_URL;
