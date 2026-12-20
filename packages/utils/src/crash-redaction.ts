@@ -612,9 +612,16 @@ function findMultilineQuotedValueEnd(
 				const quoteIndex = runEnd + 1;
 				const escaped = backslashCount % 2 === 1;
 				const matchesOpening = backslashCount === openingBackslashCount;
-				let lineEnd = quoteIndex + 1;
-				while (lineEnd < text.length && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd++;
-				const lineContinuation = /^\\+$/.test(text.slice(quoteIndex + 1, lineEnd));
+				let lineContinuation = false;
+				if (onOpeningLine) {
+					// Only inspect the backslash run immediately after the quote instead of
+					// rescanning to the line end, so every run is visited at most once.
+					let suffixEnd = quoteIndex + 1;
+					while (text[suffixEnd] === "\\") suffixEnd++;
+					lineContinuation =
+						suffixEnd > quoteIndex + 1 &&
+						(suffixEnd >= text.length || text[suffixEnd] === "\n" || text[suffixEnd] === "\r");
+				}
 				// An odd backslash run escapes the quote unless it matches the opening
 				// delimiter's run. On the opening line an inline suffix stays with the
 				// line-bounded redactor, but a trailing backslash continues the line so

@@ -147,7 +147,8 @@ describe("session HTML export embed", () => {
 			expect(exportedContent).toContain('password="«redacted»" note=keep');
 			expect(exportedContent).toContain("password=«redacted» status: failed");
 			expect(exportedContent).toContain("password=«redacted» token=«redacted» note=keep");
-			expect(exportedContent).toContain('password="«redacted»\nstack "frame"\nafter=keep');
+			expect(exportedContent).toContain('password="«redacted»\n«redacted»"\nafter=keep');
+			expect(embedded).not.toContain('stack "frame"');
 			expect(exportedContent).toContain("credentials=«redacted»\nstack frame\nafter=keep");
 			expect(embedded).toContain("credentials=«redacted»");
 			expect(embedded).toContain("cookie=«redacted»");

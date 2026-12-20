@@ -172,6 +172,26 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("scans long escaped-quote multiline diagnostics linearly", () => {
+		const candidateCount = 20_000;
+		const mismatchedEscapedQuotes = Array.from(
+			{ length: candidateCount },
+			(_, index) => `${"\\".repeat(index % 2 === 0 ? 3 : 5)}"`,
+		).join("");
+		for (const newline of ["\n", "\r\n"]) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const escapedInput = `password=\\"${mismatchedEscapedQuotes}${newline}leak=opaque-secret`;
+				const startedAt = performance.now();
+				const escapedOutput = redact(escapedInput);
+				expect(performance.now() - startedAt).toBeLessThan(1_000);
+				expect(escapedOutput).toBe([`password=\\"«redacted»`, "«redacted»"].join(newline));
+
+				const rawInput = `password="${mismatchedEscapedQuotes}${newline}leak=opaque-secret`;
+				expect(redact(rawInput)).toBe([`password="«redacted»`, "«redacted»"].join(newline));
+			}
+		}
+	});
+
 	it("scans many adjacent single-line credential fields linearly", () => {
 		const fieldCount = 4000;
 		const fields = Array.from({ length: fieldCount }, (_, index) => `token="value-${index}"`).join(" ");
