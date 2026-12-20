@@ -1381,19 +1381,17 @@ export type RetiredTargets = ReadonlyMap<string, ReadonlySet<string>>;
  * read-only index grants retirement authority only for evidence the write
  * protocol can parse, so a malformed approval never hides or refuses a target.
  */
+function isCanonicalDecimal(value: unknown): value is string {
+	return typeof value === "string" && /^(?:0|[1-9][0-9]*)$/u.test(value);
+}
+
 function parseRetiredTargetApprovalEvidence(value: unknown): boolean {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
 	const record = value as Record<string, unknown>;
 	const parent = record.transcriptParentIdentity;
 	if (!parent || typeof parent !== "object" || Array.isArray(parent)) return false;
 	const parentRecord = parent as Record<string, unknown>;
-	if (typeof parentRecord.dev !== "string" || typeof parentRecord.ino !== "string") return false;
-	try {
-		BigInt(parentRecord.dev);
-		BigInt(parentRecord.ino);
-	} catch {
-		return false;
-	}
+	if (!isCanonicalDecimal(parentRecord.dev) || !isCanonicalDecimal(parentRecord.ino)) return false;
 	const artifacts = record.artifacts;
 	if (!artifacts || typeof artifacts !== "object" || Array.isArray(artifacts)) return false;
 	const artifactsRecord = artifacts as Record<string, unknown>;

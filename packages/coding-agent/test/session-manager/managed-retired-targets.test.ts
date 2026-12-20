@@ -224,6 +224,52 @@ describe("managed retired target read-only index", () => {
 		expect(opened).toMatchObject({ kind: "opened", path: fixture.transcriptPath });
 	});
 
+	it("hides an approved schema-3 target whose artifacts are absent and refuses its direct write", async () => {
+		const fixture = await makeFixture();
+		const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
+		const evidence = approvalEvidenceFor(fixture.transcriptPath);
+		expect(evidence.artifacts).toEqual({ kind: "absent" });
+		writeSchema3Tombstone(fixture.scope, candidate, evidence);
+
+		const restarted = restart(fixture);
+		const listed = listManagedCandidates(restarted);
+		if (listed.kind !== "complete") throw new Error(listed.message);
+		expect(listed.owned.some(item => item.path === fixture.transcriptPath)).toBe(false);
+
+		const refused = await openManagedCandidateForWrite(restarted, candidate);
+		expect(refused).toMatchObject({ kind: "error", code: "migration_retired" });
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+	});
+
+	it("rejects schema-3 approval evidence with empty, whitespace, or non-canonical decimal parent dev/ino", async () => {
+		const invalidParentIdentities = [
+			{ dev: "", ino: "0" },
+			{ dev: "0", ino: "" },
+			{ dev: " ", ino: "0" },
+			{ dev: "0", ino: " 0" },
+			{ dev: "0 ", ino: "0" },
+			{ dev: "+0", ino: "0" },
+			{ dev: "00", ino: "0" },
+			{ dev: "0x0", ino: "0" },
+		];
+		for (const transcriptParentIdentity of invalidParentIdentities) {
+			const fixture = await makeFixture();
+			const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
+			writeSchema3Tombstone(fixture.scope, candidate, {
+				transcriptParentIdentity,
+				artifacts: { kind: "absent" },
+			});
+
+			const restarted = restart(fixture);
+			const listed = listManagedCandidates(restarted);
+			if (listed.kind !== "complete") throw new Error(listed.message);
+			expect(listed.owned.some(item => item.path === fixture.transcriptPath)).toBe(true);
+
+			const opened = await openManagedCandidateForWrite(restarted, candidate);
+			expect(opened).toMatchObject({ kind: "opened", path: fixture.transcriptPath });
+		}
+	});
+
 	it("keeps schema-2 tombstones retired in the read-only index", async () => {
 		const fixture = await makeFixture();
 		const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
