@@ -76,6 +76,7 @@ import {
 	type ModelProfileRoleWriteSettingsPath,
 	modelProfileRoleWriteRolesForPatches,
 	modelProfileRoleWriteRolesForValue,
+	readDurableModelProfileConfigFingerprint,
 } from "./model-profile-ownership";
 import { isModelSelectorValue, type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
 
@@ -865,6 +866,8 @@ export class Settings implements NotificationSettingsReader {
 	#pendingSaveSlot?: PendingSaveSlot;
 	/** In-process count of durable config writes, used to exclude our own saves from external-write detection. */
 	#durableWriteEpoch = 0;
+	/** Config identity observed right after this instance's last durable write. */
+	#durableWriteConfigFingerprint: string | undefined;
 
 	/** Legacy fallback migration warnings emitted once per settings instance. */
 	#legacyFallbackMigrationWarnings = 0;
@@ -1211,6 +1214,20 @@ export class Settings implements NotificationSettingsReader {
 	/** Monotonic count of durable config writes completed by this Settings instance. */
 	getDurableWriteEpoch(): number {
 		return this.#durableWriteEpoch;
+	}
+
+	/**
+	 * Config identity observed immediately after this instance's last durable write.
+	 * A later fingerprint mismatch reveals an external write even after a local save
+	 * advanced the write epoch.
+	 */
+	getDurableWriteConfigFingerprint(): string | undefined {
+		return this.#durableWriteConfigFingerprint;
+	}
+
+	#recordDurableWrite(): void {
+		this.#durableWriteEpoch++;
+		this.#durableWriteConfigFingerprint = readDurableModelProfileConfigFingerprint(this.#configPath);
 	}
 
 	/**
@@ -1892,7 +1909,7 @@ export class Settings implements NotificationSettingsReader {
 		const failureRefresh = this.#reserveAtomicFailureRefresh(commit);
 		try {
 			const receipt = await commit;
-			this.#durableWriteEpoch++;
+			this.#recordDurableWrite();
 			await failureRefresh;
 			const publication = this.#applyDurableBatch(revisions);
 			if (publication.supersededByOverlap) await this.#refreshAfterSupersededPublication();
@@ -1993,7 +2010,7 @@ export class Settings implements NotificationSettingsReader {
 		const failureRefresh = this.#reserveAtomicFailureRefresh(commit);
 		try {
 			const receipt = await commit;
-			this.#durableWriteEpoch++;
+			this.#recordDurableWrite();
 			await failureRefresh;
 			const publication = this.#applyDurableBatch(revisions);
 			if (publication.supersededByOverlap) await this.#refreshAfterSupersededPublication();
@@ -6856,7 +6873,7 @@ export class Settings implements NotificationSettingsReader {
 					shouldWrite: result => result.shouldWrite,
 					mutationPaths: () => captured.map(settingsPatchKey),
 					committed: (current, result) => {
-						if (result.shouldWrite) this.#durableWriteEpoch++;
+						if (result.shouldWrite) this.#recordDurableWrite();
 						for (const patch of captured) {
 							const key = settingsPatchStorageKey(patch);
 							if (this.#modified.get(key)?.generation === patch.generation) this.#modified.delete(key);

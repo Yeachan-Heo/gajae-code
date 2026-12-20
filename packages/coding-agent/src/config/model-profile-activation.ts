@@ -38,6 +38,7 @@ import {
 	readDurableModelProfileRoleWrites,
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
+	readSettingsDurableWriteConfigFingerprint,
 	readSettingsDurableWriteEpoch,
 } from "./model-profile-ownership";
 import {
@@ -602,16 +603,25 @@ function materializationRoleBases(
 	const activationConfigWriteEpoch = installedState?.activationDurableConfigWriteEpoch;
 	const currentConfigFingerprint = readSettingsConfigFingerprint(options.settings);
 	const currentConfigWriteEpoch = readSettingsDurableWriteEpoch(options.settings);
+	const lastDurableWriteConfigFingerprint = readSettingsDurableWriteConfigFingerprint(options.settings);
+	// A local save advances our write epoch, but an older external writer can still
+	// change the file afterward without moving that epoch. A fingerprint that no
+	// longer matches our last acknowledged write reveals that external rewrite.
+	const hasExternalConfigChangeAfterLocalWrite =
+		lastDurableWriteConfigFingerprint !== undefined && currentConfigFingerprint !== lastDurableWriteConfigFingerprint;
 	const untrackedDurableWrite =
 		durableBaseline?.configFingerprint !== undefined &&
 		currentConfigFingerprint !== durableBaseline.configFingerprint &&
 		(durableBaseline.configWriteEpoch === undefined ||
-			currentConfigWriteEpoch === durableBaseline.configWriteEpoch) &&
+			currentConfigWriteEpoch === durableBaseline.configWriteEpoch ||
+			hasExternalConfigChangeAfterLocalWrite) &&
 		util.isDeepStrictEqual(baselineRoleWrites, currentRoleWrites);
 	const activationUntrackedDurableWrite =
 		activationConfigFingerprint !== undefined &&
 		currentConfigFingerprint !== activationConfigFingerprint &&
-		(activationConfigWriteEpoch === undefined || currentConfigWriteEpoch === activationConfigWriteEpoch) &&
+		(activationConfigWriteEpoch === undefined ||
+			currentConfigWriteEpoch === activationConfigWriteEpoch ||
+			hasExternalConfigChangeAfterLocalWrite) &&
 		(activationRoleWrites === undefined || util.isDeepStrictEqual(activationRoleWrites, currentRoleWrites));
 	const owned = profileOwnedRuntimeRoles(options);
 	const concretizeModelRoles = new Set<string>();

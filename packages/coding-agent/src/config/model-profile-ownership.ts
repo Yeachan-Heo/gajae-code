@@ -202,6 +202,13 @@ export function readSettingsDurableWriteEpoch(settings: unknown): number | undef
 	return getter.call(settings);
 }
 
+export function readSettingsDurableWriteConfigFingerprint(settings: unknown): string | undefined {
+	const getter = (settings as { getDurableWriteConfigFingerprint?: () => string | undefined } | undefined)
+		?.getDurableWriteConfigFingerprint;
+	if (typeof getter !== "function") return undefined;
+	return getter.call(settings);
+}
+
 /**
  * Rebuild the shared role-write record during rollback from the current durable
  * state so generations written by unrelated roles survive. Only the generation

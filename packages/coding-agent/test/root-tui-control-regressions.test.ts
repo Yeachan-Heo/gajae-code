@@ -819,6 +819,31 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 	});
 
+	it("preserves a same-value legacy role rewrite after an unrelated durable local save", async () => {
+		const f = await fixture();
+		await activatePreset(f);
+		const configPath = path.join(f.agentDir, "config.yml");
+		await f.settings.commitAtomicBatchWithCurrent(() => [{ path: "compaction.enabled", op: "set", value: true }]);
+		const configText = await Bun.file(configPath).text();
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+		// A base-version CLI rewrites the same durable role value after a local save
+		// advanced this process's write epoch, before default-selection staging.
+		const legacyWritable = `${configPath}.legacy-write`;
+		await Bun.write(legacyWritable, configText);
+		await fs.rename(legacyWritable, configPath);
+
+		await f.session.setModel(initial, "default", {
+			cause: "user-selection",
+			selector: initialSelector,
+			thinkingLevel: ThinkingLevel.Off,
+		});
+
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+	});
+
 	it("preserves a role reasserted by a base-version client during default selection", async () => {
 		const f = await fixture();
 		await activatePreset(f);
