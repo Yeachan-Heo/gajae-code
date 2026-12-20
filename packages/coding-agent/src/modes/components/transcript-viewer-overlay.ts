@@ -252,14 +252,14 @@ export class TranscriptViewerOverlay extends Container {
 	}
 
 	/** Render only the scrolling transcript rows for an embedding host. */
-	renderEmbedded(width: number, viewportHeight: number): { lines: string[]; range?: string } {
+	renderEmbedded(width: number, viewportHeight: number, contentOrigin = 0): { lines: string[]; range?: string } {
 		const nextWidth = Math.max(1, width);
 		const widthChanged = nextWidth !== this.#width;
 		this.#width = nextWidth;
 		if (widthChanged) this.#layoutCache.clear();
 		if (widthChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
 		this.#viewportHeight = Math.max(1, viewportHeight);
-		this.#contentOrigin = 0;
+		this.#contentOrigin = Math.max(0, contentOrigin);
 		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
 		if (this.#followTailPending || this.#followTailActive) {
 			this.#scrollOffset = maxScroll;
