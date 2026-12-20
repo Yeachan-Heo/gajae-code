@@ -6,6 +6,7 @@ import {
 	createEmbeddedAgentSession,
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
+	type EmbeddedSessionInitializationError,
 } from "../src/sdk";
 import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
 import type { SessionManager } from "../src/session/session-manager";
@@ -100,20 +101,28 @@ function stubResult(options: {
 	return { result: result as unknown as CreateAgentSessionResult, calls, lifecycle };
 }
 
-function trackSettingsClose(options: CreateAgentSessionOptions, onClose: () => void): void {
+function trackSettingsClose(options: CreateAgentSessionOptions): () => number {
 	const settings = options.settings;
 	if (!settings) throw new Error("Missing scoped settings");
+	let calls = 0;
 	const close = settings.close.bind(settings);
 	settings.close = async () => {
-		onClose();
+		calls++;
 		await close();
 	};
+	return () => calls;
 }
+
+const failureOf = (promise: Promise<unknown>): Promise<unknown> =>
+	promise.then(
+		() => undefined,
+		(failure: unknown) => failure,
+	);
 
 const stopped = new Error("stopped after session construction");
 
 test("the primary control surface reaches the session factory and defaults to sdk", async () => {
-	const { root, agentDir, cwd } = await workspace();
+	const { agentDir, cwd } = await workspace();
 	const surfaces: string[] = [];
 	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
 		surfaces.push(primaryControlSurfaceFor(options));
@@ -125,7 +134,7 @@ test("the primary control surface reaches the session factory and defaults to sd
 			createEmbeddedAgentSession({
 				cwd,
 				agentDir,
-				storage: { directory: path.join(root, "sessions"), manager },
+				storage: { manager },
 				...(primaryControlSurface ? { primaryControlSurface } : {}),
 				createSession,
 			}),
@@ -158,7 +167,7 @@ test("a transcript recorded for another project is refused before construction a
 		createEmbeddedAgentSession({
 			cwd,
 			agentDir,
-			storage: { directory: path.join(root, "sessions"), manager },
+			storage: { manager },
 			createSession: async () => {
 				constructed = true;
 				throw stopped;
@@ -170,74 +179,60 @@ test("a transcript recorded for another project is refused before construction a
 });
 
 test("a failed construction closes the manager and releases settings even when the close fails", async () => {
-	const { root, agentDir, cwd } = await workspace();
+	const { agentDir, cwd } = await workspace();
 	const initError = new Error("session construction failed");
 	const closeError = new Error("manager close failed");
 	const { manager, closeCalls } = stubManager({ cwd, closeError });
-	let settingsCloseCalls = 0;
+	let settingsCloseCalls = () => 0;
 	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-		trackSettingsClose(options, () => {
-			settingsCloseCalls++;
-		});
+		settingsCloseCalls = trackSettingsClose(options);
 		throw initError;
 	};
-	const error = await createEmbeddedAgentSession({
-		cwd,
-		agentDir,
-		storage: { directory: path.join(root, "sessions"), manager },
-		createSession,
-	}).then(
-		() => undefined,
-		(failure: unknown) => failure,
+	const error = await failureOf(
+		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
 	);
 	expect(error).toBeInstanceOf(AggregateError);
 	expect((error as AggregateError).errors).toEqual([initError, closeError]);
 	expect(closeCalls()).toBe(1);
-	expect(settingsCloseCalls).toBe(1);
+	expect(settingsCloseCalls()).toBe(1);
 });
 
 test("an initialization failure disposes the constructed session and releases scoped settings", async () => {
-	const { root, agentDir, cwd } = await workspace();
+	const { agentDir, cwd } = await workspace();
 	const initError = new Error("slash command initialization failed");
 	const { manager } = stubManager({ cwd });
-	let settingsCloseCalls = 0;
+	let settingsCloseCalls = () => 0;
 	let stub: ReturnType<typeof stubResult> | undefined;
 	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-		trackSettingsClose(options, () => {
-			settingsCloseCalls++;
-		});
+		settingsCloseCalls = trackSettingsClose(options);
 		stub = stubResult({ manager, setSlashCommandsError: initError });
 		return stub.result;
 	};
-	const error = await createEmbeddedAgentSession({
-		cwd,
-		agentDir,
-		storage: { directory: path.join(root, "sessions"), manager },
-		createSession,
-	}).then(
-		() => undefined,
-		(failure: unknown) => failure,
+	const error = await failureOf(
+		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
 	);
 	expect(error).toBe(initError);
 	expect(stub?.calls.dispose).toBe(1);
 	expect(stub?.calls.awaitDispose).toBe(1);
-	expect(settingsCloseCalls).toBe(1);
+	expect(settingsCloseCalls()).toBe(1);
 });
 
-test("a disposal failure during initialization cleanup is aggregated with the original failure", async () => {
-	const { root, agentDir, cwd } = await workspace();
+test("independent dispose and completion failures are aggregated with the original failure", async () => {
+	const { agentDir, cwd } = await workspace();
 	const initError = new Error("slash command initialization failed");
-	const disposeError = new Error("dispose failed");
+	const disposeError = new Error("dispose completion failed");
+	const requestError = new Error("dispose request failed");
 	const { manager } = stubManager({ cwd });
-	let settingsCloseCalls = 0;
+	let settingsCloseCalls = () => 0;
 	let stub: ReturnType<typeof stubResult> | undefined;
 	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-		trackSettingsClose(options, () => {
-			settingsCloseCalls++;
-		});
+		settingsCloseCalls = trackSettingsClose(options);
 		stub = stubResult({
 			manager,
 			setSlashCommandsError: initError,
+			dispose: async () => {
+				throw requestError;
+			},
 			awaitDispose: async () => {
 				throw disposeError;
 			},
@@ -245,31 +240,77 @@ test("a disposal failure during initialization cleanup is aggregated with the or
 		});
 		return stub.result;
 	};
-	const error = await createEmbeddedAgentSession({
-		cwd,
-		agentDir,
-		storage: { directory: path.join(root, "sessions"), manager },
-		createSession,
-	}).then(
-		() => undefined,
-		(failure: unknown) => failure,
+	const error = await failureOf(
+		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
+	);
+	expect(error).toBeInstanceOf(AggregateError);
+	expect((error as AggregateError).errors).toEqual([initError, disposeError, requestError]);
+	expect(stub?.calls.dispose).toBe(1);
+	expect(settingsCloseCalls()).toBe(1);
+});
+
+test("the same disposal failure from dispose and completion is aggregated once", async () => {
+	const { agentDir, cwd } = await workspace();
+	const initError = new Error("slash command initialization failed");
+	const disposeError = new Error("dispose failed");
+	const { manager } = stubManager({ cwd });
+	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		trackSettingsClose(options);
+		return stubResult({
+			manager,
+			setSlashCommandsError: initError,
+			dispose: async () => {
+				throw disposeError;
+			},
+			awaitDispose: async () => {
+				throw disposeError;
+			},
+			canReleaseAfterDisposeFailure: error => error === disposeError,
+		}).result;
+	};
+	const error = await failureOf(
+		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
+	);
+	expect((error as AggregateError).errors).toEqual([initError, disposeError]);
+});
+
+test("failed initialization exposes releaseResources to reclaim deferred cleanup", async () => {
+	const { agentDir, cwd } = await workspace();
+	const initError = new Error("slash command initialization failed");
+	const disposeError = new Error("dispose failed");
+	const { manager } = stubManager({ cwd });
+	let settingsCloseCalls = () => 0;
+	let releaseAllowed = false;
+	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		settingsCloseCalls = trackSettingsClose(options);
+		return stubResult({
+			manager,
+			setSlashCommandsError: initError,
+			awaitDispose: async () => {
+				if (!releaseAllowed) throw disposeError;
+			},
+			canReleaseAfterDisposeFailure: error => releaseAllowed && error === disposeError,
+		}).result;
+	};
+	const error = await failureOf(
+		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
 	);
 	expect(error).toBeInstanceOf(AggregateError);
 	expect((error as AggregateError).errors).toEqual([initError, disposeError]);
-	expect(stub?.calls.dispose).toBe(1);
-	expect(settingsCloseCalls).toBe(1);
+	expect(settingsCloseCalls()).toBe(0);
+	releaseAllowed = true;
+	await (error as EmbeddedSessionInitializationError).releaseResources();
+	expect(settingsCloseCalls()).toBe(1);
 });
 
 test("releaseResources joins disposal, closes settings once, and retries after a failure", async () => {
-	const { root, agentDir, cwd } = await workspace();
+	const { agentDir, cwd } = await workspace();
 	const disposeError = new Error("disposal incomplete");
 	const { manager } = stubManager({ cwd });
-	let settingsCloseCalls = 0;
+	let settingsCloseCalls = () => 0;
 	let attempts = 0;
 	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-		trackSettingsClose(options, () => {
-			settingsCloseCalls++;
-		});
+		settingsCloseCalls = trackSettingsClose(options);
 		return stubResult({
 			manager,
 			awaitDispose: async () => {
@@ -282,29 +323,29 @@ test("releaseResources joins disposal, closes settings once, and retries after a
 	const embedded = await createEmbeddedAgentSession({
 		cwd,
 		agentDir,
-		storage: { directory: path.join(root, "sessions"), manager },
+		storage: { manager },
 		slashCommands: [],
 		createSession,
 	});
 	await expect(embedded.releaseResources()).rejects.toBe(disposeError);
-	expect(settingsCloseCalls).toBe(0);
+	expect(settingsCloseCalls()).toBe(0);
 	await embedded.releaseResources();
 	expect(attempts).toBe(2);
-	expect(settingsCloseCalls).toBe(1);
+	expect(settingsCloseCalls()).toBe(1);
 	await embedded.releaseResources();
 	expect(attempts).toBe(2);
-	expect(settingsCloseCalls).toBe(1);
+	expect(settingsCloseCalls()).toBe(1);
 });
 
 test("initializeUI binds the UI context and guards retired sessions", async () => {
-	const { root, agentDir, cwd } = await workspace();
+	const { agentDir, cwd } = await workspace();
 	const { manager } = stubManager({ cwd });
 	const lifecycle: StubLifecycle = { generation: 0, transitioning: false, disposed: false };
 	const stub = stubResult({ manager, lifecycle });
 	const embedded = await createEmbeddedAgentSession({
 		cwd,
 		agentDir,
-		storage: { directory: path.join(root, "sessions"), manager },
+		storage: { manager },
 		slashCommands: [],
 		createSession: async () => stub.result,
 	});
@@ -321,15 +362,35 @@ test("initializeUI binds the UI context and guards retired sessions", async () =
 	expect(() => embedded.initializeUI(options)).toThrow("Session changed before extension initialization");
 });
 
-test("refreshCommands and refreshModels use the factory-owned session identity and refuse stale sessions", async () => {
-	const { root, agentDir, cwd } = await workspace();
+test("initializeUI retries an attempt that did not start after the session settles", async () => {
+	const { agentDir, cwd } = await workspace();
 	const { manager } = stubManager({ cwd });
 	const lifecycle: StubLifecycle = { generation: 0, transitioning: false, disposed: false };
 	const stub = stubResult({ manager, lifecycle });
 	const embedded = await createEmbeddedAgentSession({
 		cwd,
 		agentDir,
-		storage: { directory: path.join(root, "sessions"), manager },
+		storage: { manager },
+		slashCommands: [],
+		createSession: async () => stub.result,
+	});
+	const options = { reportSendError: () => {}, reportRuntimeError: () => {} };
+	const pending = embedded.initializeUI(options);
+	expect(embedded.initializeUI(options)).toBe(pending);
+	lifecycle.generation = 1;
+	await expect(pending).rejects.toThrow("Session changed before extension initialization");
+	await embedded.initializeUI(options);
+});
+
+test("refreshCommands and refreshModels use the factory-owned session identity and refuse stale sessions", async () => {
+	const { agentDir, cwd } = await workspace();
+	const { manager } = stubManager({ cwd });
+	const lifecycle: StubLifecycle = { generation: 0, transitioning: false, disposed: false };
+	const stub = stubResult({ manager, lifecycle });
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
 		slashCommands: [],
 		createSession: async () => stub.result,
 	});

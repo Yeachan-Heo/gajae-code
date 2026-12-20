@@ -18,10 +18,12 @@ export interface EmbeddedAgentSessionOptions
 	extends Omit<CreateAgentSessionOptions, "sessionManager" | "settings" | "modelRegistry" | "agentRegistry"> {
 	cwd: string;
 	agentDir: string;
+	/** `{ manager }` hands over an already open/claimed manager: the factory adopts its cwd, path, destination and claim, and owns closing it. */
 	storage:
-		| { directory: string; file?: string; manager?: CreateAgentSessionResult["session"]["sessionManager"] }
-		| { managed: true; file?: string; manager?: CreateAgentSessionResult["session"]["sessionManager"] }
-		| { persist: false };
+		| { directory: string; file?: string }
+		| { managed: true; file?: string }
+		| { persist: false }
+		| { manager: CreateAgentSessionResult["session"]["sessionManager"] };
 	/** Trusted factory injection for embedding integration tests. */
 	createSession?: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
 	/**
@@ -44,6 +46,12 @@ export interface EmbeddedAgentSessionResult extends CreateAgentSessionResult {
 	modelProfileWarning?: string;
 }
 
+/** Initialization failure after a session was constructed; `releaseResources` retries deferred cleanup. */
+export interface EmbeddedSessionInitializationError extends AggregateError {
+	/** Retry joining failed session disposal and releasing the factory's scoped dependencies. */
+	releaseResources(): Promise<void>;
+}
+
 /** The claim decision for a manager an embedding factory builds: its `owner` surface, else the process's. */
 function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
 	readonly surface: SessionOwnerSurface;
@@ -62,21 +70,24 @@ export async function createEmbeddedAgentSession(
 		...sessionOptions
 	} = options;
 	const destination =
-		"persist" in storage
+		"manager" in storage
 			? undefined
-			: "managed" in storage
-				? SessionManager.managedDestination(options.cwd, options.agentDir)
-				: storage.directory;
+			: "persist" in storage
+				? undefined
+				: "managed" in storage
+					? SessionManager.managedDestination(options.cwd, options.agentDir)
+					: storage.directory;
 	// A manager this factory builds claims its session under the embedding's `owner` surface, as one
 	// `createAgentSession` builds does; a held session throws `SessionHeldError` here, before any write.
 	const ownership = embeddedOwnership(options.owner);
 	const manager =
-		"persist" in storage
-			? SessionManager.inMemory(options.cwd)
-			: (storage.manager ??
-				(storage.file
+		"manager" in storage
+			? storage.manager
+			: "persist" in storage
+				? SessionManager.inMemory(options.cwd)
+				: storage.file
 					? await SessionManager.open(storage.file, destination, undefined, undefined, undefined, ownership)
-					: SessionManager.create(options.cwd, destination, undefined, ownership)));
+					: SessionManager.create(options.cwd, destination, undefined, ownership);
 	let settings: Settings;
 	try {
 		// The same directory, not the same spelling: a transcript a terminal wrote through a symlinked
@@ -99,12 +110,17 @@ export async function createEmbeddedAgentSession(
 		}
 		throw error;
 	}
-	const closeSettings = async (): Promise<void> => {
-		try {
-			await settings.close();
-		} finally {
-			releaseSettingsScope(settings);
-		}
+	let closingSettings: Promise<void> | undefined;
+	const closeSettings = (): Promise<void> => {
+		if (closingSettings) return closingSettings;
+		closingSettings = (async () => {
+			try {
+				await settings.close();
+			} finally {
+				releaseSettingsScope(settings);
+			}
+		})();
+		return closingSettings;
 	};
 	let registry: ModelRegistry | undefined;
 	let result: CreateAgentSessionResult | undefined;
@@ -207,18 +223,26 @@ export async function createEmbeddedAgentSession(
 					return initialization;
 				}
 				initializedRunner = runner;
-				initialization = Promise.resolve().then(() => {
+				let attempt: Promise<void> | undefined;
+				const started = Promise.resolve().then(() => {
 					const current = created.session.sessionLifecycle;
 					if (
 						current.disposed ||
 						current.transitioning ||
 						current.generation !== generation ||
 						created.session.extensionRunner !== runner
-					)
+					) {
+						if (initialization === attempt) {
+							initialization = undefined;
+							initializedRunner = undefined;
+						}
 						throw new Error("Session changed before extension initialization");
+					}
 					return initializeExtensions(created.session, uiOptions);
 				});
-				return initialization;
+				attempt = started;
+				initialization = started;
+				return started;
 			},
 			async refreshCommands(): Promise<void> {
 				const session = created.session;
@@ -286,27 +310,50 @@ export async function createEmbeddedAgentSession(
 			if (failures.length > 1) throw new AggregateError(failures, "Embedding initialization and cleanup failed");
 			throw error;
 		}
+		const created = result;
 		const failures: unknown[] = [error];
+		const addFailure = (failure: unknown): void => {
+			if (failure !== undefined && !failures.includes(failure)) failures.push(failure);
+		};
+		let disposeOutcome: Promise<unknown>;
 		try {
-			void result.session.dispose().catch(() => {});
+			disposeOutcome = created.session.dispose().then(
+				() => undefined,
+				failure => failure,
+			);
 		} catch (failure) {
-			failures.push(failure);
+			disposeOutcome = Promise.resolve(failure);
 		}
 		let releaseDependenciesAllowed = true;
 		try {
-			await result.session.awaitDisposeCompletion();
+			await created.session.awaitDisposeCompletion();
 		} catch (failure) {
-			if (!result.session.canReleaseDependenciesAfterDisposeFailure(failure)) releaseDependenciesAllowed = false;
-			failures.push(failure);
+			if (!created.session.canReleaseDependenciesAfterDisposeFailure(failure)) releaseDependenciesAllowed = false;
+			addFailure(failure);
 		}
+		addFailure(await disposeOutcome);
+		let cleanupComplete = false;
+		let retryCleanup: () => Promise<void>;
 		if (releaseDependenciesAllowed) {
 			try {
 				await releaseDependencies();
+				cleanupComplete = true;
 			} catch (failure) {
-				failures.push(failure);
+				addFailure(failure);
 			}
+			retryCleanup = async () => {
+				if (cleanupComplete) return;
+				await releaseDependencies();
+				cleanupComplete = true;
+			};
+		} else {
+			retryCleanup = () => releaseDependencies(created);
 		}
-		if (failures.length > 1) throw new AggregateError(failures, "Embedding initialization and cleanup failed");
+		if (failures.length > 1) {
+			const aggregate = new AggregateError(failures, "Embedding initialization and cleanup failed");
+			Object.defineProperty(aggregate, "releaseResources", { value: retryCleanup });
+			throw aggregate as EmbeddedSessionInitializationError;
+		}
 		throw error;
 	}
 }
