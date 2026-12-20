@@ -2782,7 +2782,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#selectorController.showAgentsDashboard();
 	}
 
-	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
+	showModelSelector(options?: {
+		temporaryOnly?: boolean;
+		smartRoutingOnly?: boolean;
+		initialView?: "roles" | "presets" | "preset-picker" | "models";
+	}): void {
 		this.#selectorController.showModelSelector(options);
 	}
 

@@ -235,7 +235,7 @@ function createControllerContext() {
 }
 
 async function openSelector(ctx: ReturnType<typeof createControllerContext>["ctx"]): Promise<ModelSelectorComponent> {
-	new SelectorController(ctx as never).showModelSelector();
+	new SelectorController(ctx as never).showModelSelector({ initialView: "models" });
 	return ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 }
 async function settleSelectorInput(): Promise<void> {
@@ -372,11 +372,11 @@ describe("SelectorController model batch assignments", () => {
 			await originalSetModel(nextModel, role, options);
 		};
 		const controller = new SelectorController(ctx as never);
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 		selectMenuAction(ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent, 0);
 		await settleSelectorInput();
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 0);
 		await settleSelectorInput();
@@ -403,7 +403,7 @@ describe("SelectorController model batch assignments", () => {
 			staleDone = done;
 			return { component: {} as never, focus: {} as never };
 		});
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 
 		staleDone?.();
@@ -925,13 +925,13 @@ describe("SelectorController model batch assignments", () => {
 		};
 		const controller = new SelectorController(ctx as never);
 		// First pick: single DEFAULT
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 		selectMenuAction(ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent, 0);
 		// Don't await, so the first pick is blocked on setModel waiting for turnEnded
 
 		// Second pick: try to pick all-targets including DEFAULT (should be refused)
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 		// Select "all targets" (index 7 in the menu)
 		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 7);
@@ -963,14 +963,14 @@ describe("SelectorController model batch assignments", () => {
 		});
 		const controller = new SelectorController(ctx as never);
 		// First pick: starts and blocks on getApiKey
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 		const firstSelector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 		selectMenuAction(firstSelector, 0);
 		// Don't await, so it's blocked on getApiKey
 
 		// Second pick: should be refused immediately because guard is already claimed
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 		selectMenuAction(ctx.editorContainer.addChild.mock.calls[1]?.[0] as ModelSelectorComponent, 0);
 		await settleSelectorInput();
@@ -999,7 +999,7 @@ describe("SelectorController model batch assignments", () => {
 			await originalSetModel(nextModel, role, options);
 		};
 		const controller = new SelectorController(ctx as never);
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "models" });
 		await settleSelectorInput();
 		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 		// Select "all targets" (index 7 in the menu) which includes default

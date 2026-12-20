@@ -428,7 +428,7 @@ describe("custom model preset creation", () => {
 				selections.push(selection);
 			},
 			() => {},
-			{ currentThinkingLevel: ThinkingLevel.Low },
+			{ currentThinkingLevel: ThinkingLevel.Low, initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -476,7 +476,7 @@ describe("custom model preset creation", () => {
 				selections.push(selection);
 			},
 			() => {},
-			{ currentThinkingLevel: ThinkingLevel.Low },
+			{ currentThinkingLevel: ThinkingLevel.Low, initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -511,6 +511,7 @@ describe("custom model preset creation", () => {
 				selections.push(selection);
 			},
 			() => {},
+			{ initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -546,6 +547,7 @@ describe("custom model preset creation", () => {
 				selections.push(selection);
 			},
 			() => {},
+			{ initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -577,7 +579,7 @@ describe("custom model preset creation", () => {
 				selections.push(selection);
 			},
 			() => {},
-			{ currentThinkingLevel: ThinkingLevel.Low },
+			{ currentThinkingLevel: ThinkingLevel.Low, initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -622,7 +624,7 @@ describe("custom model preset creation", () => {
 				selections.push(selection);
 			},
 			() => {},
-			{ currentThinkingLevel: ThinkingLevel.Low },
+			{ currentThinkingLevel: ThinkingLevel.Low, initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -664,6 +666,7 @@ describe("custom model preset creation", () => {
 				selections.push(selection);
 			},
 			() => {},
+			{ initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -692,6 +695,7 @@ describe("custom model preset creation", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -727,6 +731,7 @@ describe("custom model preset creation", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 		await Bun.sleep(0);
 
@@ -843,7 +848,7 @@ describe("custom model preset creation", () => {
 			},
 		};
 
-		new SelectorController(ctx as never).showModelSelector();
+		new SelectorController(ctx as never).showModelSelector({ initialView: "presets" });
 		await Bun.sleep(0);
 		await selector?.__testSelectPresetAction("custom-default", "delete");
 

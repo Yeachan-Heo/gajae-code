@@ -72,7 +72,7 @@ function createSelector(
 		[],
 		onSelect,
 		() => {},
-		{ temporaryOnly: options.temporaryOnly },
+		{ temporaryOnly: options.temporaryOnly, initialView: "presets" },
 	);
 }
 

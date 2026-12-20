@@ -462,7 +462,11 @@ export interface InteractiveModeContext {
 	showExtensionsDashboard(): void;
 	showCustomizationDashboard(): void;
 	showAgentsDashboard(): void;
-	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void;
+	showModelSelector(options?: {
+		temporaryOnly?: boolean;
+		smartRoutingOnly?: boolean;
+		initialView?: "roles" | "presets" | "preset-picker" | "models";
+	}): void;
 	setAutoroutingEnabled(enabled: boolean): Promise<void>;
 	showEffortSelector(): void;
 	showProviderOnboarding(): void;

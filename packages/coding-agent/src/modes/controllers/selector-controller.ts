@@ -1689,7 +1689,11 @@ export class SelectorController {
 		await this.#runSmartRoutingIntent("Toggle", () => this.#smartRouting.setAutoroutingEnabled(enabled));
 	}
 
-	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
+	showModelSelector(options?: {
+		temporaryOnly?: boolean;
+		smartRoutingOnly?: boolean;
+		initialView?: "roles" | "presets" | "preset-picker" | "models";
+	}): void {
 		this.showSelector(done => {
 			let modelSelector: ModelSelectorComponent;
 			const refreshRoleAssignments = () => {

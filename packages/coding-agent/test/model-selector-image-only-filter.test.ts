@@ -85,6 +85,7 @@ test("image-only models excluded from ordinary chat selection", async () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "models" },
 		);
 
 		const container = new Container();

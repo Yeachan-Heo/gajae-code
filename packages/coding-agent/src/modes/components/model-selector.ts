@@ -101,6 +101,10 @@ function compactSearchText(value: string): string {
 	return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
+function cleanProfileLabel(value: string): string {
+	return sanitizeText(value).replace(/\s+/g, " ").trim();
+}
+
 function getAlphaSearchTokens(query: string): string[] {
 	return [...normalizeSearchText(query).matchAll(/[a-z]+/g)].map(match => match[0]).filter(token => token.length > 0);
 }
@@ -370,7 +374,8 @@ function createProviderTab(providerId: string): ProviderTabState {
 	return { id: providerId, label: formatProviderTabLabel(providerId), providerId };
 }
 
-type ModelSelectorViewMode = "presets" | "models" | "smart-routing";
+type ModelSelectorViewMode = "roles" | "presets" | "preset-picker" | "models" | "smart-routing";
+export type ModelSelectorInitialView = "roles" | "presets" | "preset-picker" | "models";
 
 interface PresetGroupRow {
 	kind: "group";
@@ -588,9 +593,11 @@ export class ModelSelectorComponent extends Container {
 	#smartRoutingOnly = false;
 
 	// Preset landing state
-	#viewMode: ModelSelectorViewMode = "presets";
+	#viewMode: ModelSelectorViewMode = "roles";
 	#presetCursor: number = 0;
 	#roleEditor?: ModelRoleEditor;
+	#pendingProviderFilter?: string;
+	#presetPickerCommitted = false;
 	#roleRate: (model: Model) => number | null;
 	#expandedPresetProviderId?: string;
 	#previewProfileName?: string;
@@ -646,6 +653,8 @@ export class ModelSelectorComponent extends Container {
 			smartRoutingPreview?: (draft: AutoroutingSetup) => RoutingSettingsPreview;
 			smartRoutingDiscardPreview?: (preview: RoutingSettingsPreview) => void;
 			smartRoutingStateUnknown?: () => boolean;
+			/** Initial view for the selector (default: roles-first landing). */
+			initialView?: ModelSelectorInitialView;
 			/** Open the smart-routing panel directly instead of the preset landing. */
 			smartRoutingOnly?: boolean;
 			/** Test seam: synchronous persisted-dismissal check to avoid async render churn. */
@@ -703,7 +712,7 @@ export class ModelSelectorComponent extends Container {
 			? "smart-routing"
 			: this.#temporaryOnly || initialSearchInput || scopedModels.length > 0
 				? "models"
-				: "presets";
+				: (options?.initialView ?? "roles");
 
 		// Load current role assignments from settings
 		this.#rebuildRoleModels();
@@ -749,6 +758,15 @@ export class ModelSelectorComponent extends Container {
 		if (typeof this.#modelRegistry.onCatalogChanged === "function") {
 			this.#unsubscribeCatalogChanged = this.#modelRegistry.onCatalogChanged(() => {
 				if (this.#disposed) return;
+				if (this.#viewMode === "roles") {
+					this.#requestRender();
+					return;
+				}
+				if (this.#viewMode === "preset-picker") {
+					this.#clampPresetPickerCursor();
+					this.#requestRender();
+					return;
+				}
 				if (this.#viewMode === "presets") {
 					if (this.#presetCatalogRefreshPending) return;
 					this.#rebuildRoleModels();
@@ -780,6 +798,7 @@ export class ModelSelectorComponent extends Container {
 				path === "disabledProviders"
 			) {
 				if (this.#viewMode === "presets") void this.#refreshProviderAuth();
+				else if (this.#viewMode === "roles") this.#requestRender();
 				return;
 			}
 			if (path !== "modelProviderOrder") return;
@@ -791,8 +810,9 @@ export class ModelSelectorComponent extends Container {
 		});
 		this.#unsubscribeAuthGeneration =
 			this.#modelRegistry.authStorage?.onGenerationChanged?.(() => {
-				if (this.#disposed || this.#viewMode !== "presets") return;
-				void this.#refreshProviderAuth();
+				if (this.#disposed) return;
+				if (this.#viewMode === "presets") void this.#refreshProviderAuth();
+				else if (this.#viewMode === "roles") this.#requestRender();
 			}) ?? (() => {});
 
 		if (this.#viewMode === "presets") {
@@ -807,6 +827,12 @@ export class ModelSelectorComponent extends Container {
 			}
 			this.#requestRender();
 			void this.#initializePresetLanding();
+		} else if (this.#viewMode === "roles") {
+			this.#openRoles();
+			this.#requestRender();
+		} else if (this.#viewMode === "preset-picker") {
+			this.#resetPresetPickerCursor();
+			this.#requestRender();
 		} else {
 			void this.#initializeCatalogView();
 		}
@@ -1890,8 +1916,10 @@ export class ModelSelectorComponent extends Container {
 		this.#requestRender();
 	}
 
-	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean }): void {
+	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean; provider?: string }): void {
 		this.#viewMode = "models";
+		this.#roleEditor = undefined;
+		this.#pendingProviderFilter = options?.provider;
 		this.#expandedPresetProviderId = undefined;
 		this.#previewProfileName = undefined;
 		this.#presetScopeMenuOpen = false;
@@ -1943,6 +1971,12 @@ export class ModelSelectorComponent extends Container {
 
 	#presentCatalogView(): void {
 		this.#buildProviderTabs();
+		if (this.#pendingProviderFilter !== undefined) {
+			const provider = this.#pendingProviderFilter;
+			this.#pendingProviderFilter = undefined;
+			const index = this.#providers.findIndex(tab => tab.providerId === provider || tab.id === provider);
+			if (index >= 0) this.#activeTabIndex = index;
+		}
 		this.#updateTabBar();
 		// Apply the latest query: input remains responsive while the catalog loads.
 		this.#filterModels(this.#searchInput.getValue());
@@ -2181,7 +2215,7 @@ export class ModelSelectorComponent extends Container {
 		this.#headerContainer.clear();
 		this.#tabBar = null;
 		this.#listContainer.clear();
-		this.#headerContainer.addChild(new Text(theme.fg("accent", "Model presets · R Roles & retries"), 0, 0));
+		this.#headerContainer.addChild(new Text(theme.fg("accent", "Model presets"), 0, 0));
 		for (const line of this.#formatCurrentSessionLines()) {
 			this.#headerContainer.addChild(new Text(line, 0, 0));
 		}
@@ -2635,6 +2669,7 @@ export class ModelSelectorComponent extends Container {
 
 	render(width: number): string[] {
 		if (this.#roleEditor) return this.#roleEditor.render(width);
+		if (this.#viewMode === "preset-picker") return this.#renderPresetPickerLines(width);
 		// The service does not notify the TUI: observe shared invalidation on the next render.
 		if (this.#viewMode === "presets" && this.#smartRoutingUnknown() && !this.#smartRoutingStateUnknown) {
 			this.#smartRoutingStateUnknown = true;
@@ -2647,6 +2682,10 @@ export class ModelSelectorComponent extends Container {
 		if (this.#roleEditor) {
 			this.#roleEditor.handleInput(keyData);
 			this.#requestRender();
+			return;
+		}
+		if (this.#viewMode === "preset-picker") {
+			this.#handlePresetPickerInput(keyData);
 			return;
 		}
 		if (this.#viewMode === "smart-routing") {
@@ -2742,6 +2781,15 @@ export class ModelSelectorComponent extends Container {
 				return [];
 			}
 		};
+		const providerStatus = (providerId: string): boolean => {
+			const known = this.#isProviderAuthenticated(providerId);
+			if (known !== undefined) return known;
+			try {
+				return this.#modelRegistry.hasConfiguredProviderAuth?.(providerId) ?? true;
+			} catch {
+				return true;
+			}
+		};
 		const editor = new ModelRoleEditor(
 			this.#settings,
 			available,
@@ -2751,11 +2799,21 @@ export class ModelSelectorComponent extends Container {
 			saved => {
 				if (this.#disposed) return;
 				this.#roleEditor = undefined;
-				if (saved) this.#rebuildRoleModels();
-				this.#renderPresetLanding();
+				if (saved) {
+					this.#rebuildRoleModels();
+					this.#openRoles();
+				} else {
+					this.#onCancelCallback();
+				}
 				this.#requestRender();
 			},
 			() => this.#requestRender(),
+			{
+				browse: provider => this.#browseModelsFromRoles(provider),
+				presets: () => this.#openPresetPickerFromRoles(),
+				presetLabel: () => this.#activePresetLabel(),
+				providerStatus,
+			},
 		);
 		this.#roleEditor = editor;
 		this.#requestRender();
@@ -2773,11 +2831,118 @@ export class ModelSelectorComponent extends Container {
 		});
 	}
 
-	#handlePresetLandingInput(keyData: string): void {
-		if (keyData === "R" && !this.#previewProfileName && !this.#temporaryOnly) {
-			this.#openRoles();
+	#activePresetLabel(): string {
+		if (!this.#activeModelProfile) return "custom";
+		return getModelProfilePresentation(this.#activeModelProfile).displayName;
+	}
+
+	#browseModelsFromRoles(provider?: string): void {
+		this.#roleEditor = undefined;
+		this.#viewMode = "models";
+		this.#switchToModelMode(undefined, { provider });
+	}
+
+	#openPresetPickerFromRoles(): void {
+		this.#roleEditor = undefined;
+		this.#viewMode = "preset-picker";
+		this.#presetPickerCommitted = false;
+		this.#resetPresetPickerCursor();
+		this.#requestRender();
+	}
+
+	#presetPickerProfiles(): ModelProfileDefinition[] {
+		const profiles = this.#modelRegistry.getModelProfiles?.();
+		const values = profiles && profiles.size > 0 ? [...profiles.values()] : [];
+		const fallback =
+			values.length > 0
+				? values
+				: (this.#modelRegistry.getAvailableModelProfileNames?.() ?? [])
+						.map(name => this.#modelRegistry.getModelProfile?.(name))
+						.filter((profile): profile is ModelProfileDefinition => profile !== undefined);
+		return [...fallback].sort((left, right) => {
+			const leftLabel = getModelProfilePresentation(left).displayName;
+			const rightLabel = getModelProfilePresentation(right).displayName;
+			return leftLabel.localeCompare(rightLabel) || left.name.localeCompare(right.name);
+		});
+	}
+
+	#resetPresetPickerCursor(): void {
+		const profiles = this.#presetPickerProfiles();
+		const activeIndex = this.#activeModelProfile
+			? profiles.findIndex(profile => profile.name === this.#activeModelProfile)
+			: -1;
+		this.#presetCursor = activeIndex >= 0 ? activeIndex : 0;
+	}
+
+	#clampPresetPickerCursor(): void {
+		const profiles = this.#presetPickerProfiles();
+		this.#presetCursor = Math.max(0, Math.min(this.#presetCursor, Math.max(0, profiles.length - 1)));
+	}
+
+	#renderPresetPickerLines(width: number): string[] {
+		const columns = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
+		if (!columns) return [];
+		const fit = (line: string) => truncateToWidth(line, columns);
+		const profiles = this.#presetPickerProfiles();
+		const lines = [theme.bold(theme.fg("accent", "Switch to model preset")), ""];
+		if (profiles.length === 0) {
+			lines.push(
+				theme.fg("muted", "No saved model presets."),
+				theme.fg("muted", "Create one under `profiles:` in ~/.gjc/agent/models.yml"),
+				theme.fg("muted", "or launch with `gjc --mpreset <name>`."),
+				"",
+				theme.fg("muted", "up/down navigate  enter select  esc cancel"),
+			);
+			return lines.map(fit);
+		}
+		this.#clampPresetPickerCursor();
+		const start = Math.max(0, Math.min(this.#presetCursor - 4, profiles.length - 10));
+		const end = Math.min(start + 10, profiles.length);
+		for (let i = start; i < end; i++) {
+			const profile = profiles[i]!;
+			const selected = i === this.#presetCursor;
+			const current = profile.name === this.#activeModelProfile;
+			const label = `${selected ? theme.nav.cursor : " "} ${cleanProfileLabel(profile.name)}${current ? " (current)" : ""}`;
+			lines.push(selected || current ? theme.fg("accent", label) : label);
+		}
+		lines.push("", theme.fg("muted", "up/down navigate  enter select  esc cancel"));
+		return lines.map(fit);
+	}
+
+	#handlePresetPickerInput(keyData: string): void {
+		if (this.#presetPickerCommitted) return;
+		const bindings = getKeybindings();
+		if (bindings.matches(keyData, "tui.select.cancel") || matchesKey(keyData, "escape")) {
+			this.#onCancelCallback();
 			return;
 		}
+		const profiles = this.#presetPickerProfiles();
+		if (profiles.length === 0) return;
+		const up = matchesKey(keyData, "up") || bindings.matches(keyData, "tui.select.up");
+		const down = matchesKey(keyData, "down") || bindings.matches(keyData, "tui.select.down");
+		if (up) {
+			this.#presetCursor = (this.#presetCursor + profiles.length - 1) % profiles.length;
+			return;
+		}
+		if (down) {
+			this.#presetCursor = (this.#presetCursor + 1) % profiles.length;
+			return;
+		}
+		if (
+			matchesKey(keyData, "enter") ||
+			matchesKey(keyData, "return") ||
+			keyData === "\n" ||
+			bindings.matches(keyData, "tui.select.confirm")
+		) {
+			const profile = profiles[this.#presetCursor];
+			if (!profile) return;
+			this.#presetPickerCommitted = true;
+			const result = this.#onSelectCallback({ kind: "profile", profileName: profile.name, setDefault: false });
+			if (result instanceof Promise) void result.catch(() => {});
+		}
+	}
+
+	#handlePresetLandingInput(keyData: string): void {
 		if (keyData === "d" || keyData === "D") {
 			if (this.#previewProfileName) {
 				this.#presetScopeMenuOpen = true;

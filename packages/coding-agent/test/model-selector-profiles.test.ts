@@ -95,6 +95,7 @@ function createSelector(
 		configuredDefaultChain?: readonly string[];
 		registry?: TestModelRegistry;
 		sessionId?: string;
+		initialView?: "roles" | "presets" | "preset-picker";
 	} = {},
 ) {
 	const ui = { requestRender: vi.fn() } as unknown as TUI;
@@ -106,19 +107,23 @@ function createSelector(
 		[],
 		onSelect,
 		() => {},
-		{ ...options, sessionId: options.sessionId },
+		{ initialView: "presets", ...options, sessionId: options.sessionId },
 	);
 }
 
-test("R opens global roles from presets and Escape returns without a session assignment", async () => {
+test("default roles-first landing opens directly and Escape returns without a session assignment", async () => {
 	setThemeInstance(testTheme);
 	const select = vi.fn();
-	const picker = createSelector(select);
-	picker.handleInput("R");
+	const picker = createSelector(select, { initialView: "roles" });
 	await Bun.sleep(0);
-	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Auto: provider-a/default");
+	const rendered = normalizeRenderedText(picker.render(140).join("\n"));
+	expect(rendered).toContain("Models");
+	expect(rendered).toContain("Model roles");
+	expect(rendered).toContain("Roles");
+	expect(rendered).toContain("All models");
+	expect(rendered).toContain("Auto: provider-a/default");
+	expect(rendered).not.toContain("Model presets");
 	picker.handleInput("\x1b");
-	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Model presets");
 	expect(select).not.toHaveBeenCalled();
 	picker.dispose();
 });

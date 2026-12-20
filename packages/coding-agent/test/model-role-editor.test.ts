@@ -61,7 +61,7 @@ test("remapped selection takes precedence over role shortcuts and picker search"
 		settings.setGlobalModelRole("default", ids[0]);
 		const { keys, view, closed } = open(settings);
 		keys("j", "k", "f", "j", "j", "k", "f");
-		expect(view()).toContain("Roles · All");
+		expect(view()).toContain("Model roles");
 		keys("s");
 		expect(await closed).toBe(true);
 		expect(settings.getGlobal("modelRoles")?.default).toBe(ids[1]);
@@ -78,7 +78,7 @@ test("remapped cancel backs out before picker search, name entry or save", async
 		const settings = Settings.isolated();
 		const { keys, view, closed } = open(settings);
 		keys("\r", "s");
-		expect(view()).toContain("Roles · All");
+		expect(view()).toContain("Model roles");
 		keys("n", "a", "s");
 		expect(view()).not.toContain("New role:");
 		keys("\r", "\r", "s");

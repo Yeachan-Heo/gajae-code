@@ -4,7 +4,7 @@ import { Settings } from "../../src/config/settings";
 import type { AgentSession } from "../../src/session/agent-session";
 import type { SessionManager } from "../../src/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../src/slash-commands/acp-builtins";
-import { resolvePresetSelector } from "../../src/slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, resolvePresetSelector } from "../../src/slash-commands/builtin-registry";
 
 interface StubRegistry {
 	getModelProfile: (name: string) => unknown;
@@ -286,5 +286,116 @@ describe("/model <preset> activation", () => {
 		expect(settings.getModelRole("default")).toBe("anthropic/claude-3-5-sonnet");
 		expect(session.model).toMatchObject({ provider: "anthropic", id: "claude-3-5-sonnet" });
 		expect(output[0]).toContain("Default model set to anthropic/claude-3-5-sonnet");
+	});
+
+	describe("/modelpreset command", () => {
+		test("/modelpreset bare lists saved presets over ACP with the current marker", async () => {
+			const { output, runtime, session } = createRuntime();
+			const profiles = new Map<string, unknown>([
+				["alpha-preset", { name: "alpha-preset", displayName: "Alpha Preset" }],
+				["beta-preset", { name: "beta-preset" }],
+			]);
+			Object.assign(runtime.session.modelRegistry, {
+				getModelProfiles: () => profiles,
+				getModelProfile: (name: string) => profiles.get(name),
+			});
+			session.setActiveModelProfile("beta-preset");
+
+			const result = await executeAcpBuiltinSlashCommand("/modelpreset", runtime);
+
+			expect(result).toEqual({ consumed: true });
+			expect(output[0]).toContain("Saved model presets:");
+			expect(output[0]).toContain("Alpha Preset (alpha-preset)");
+			expect(output[0]).toContain("beta-preset (current)");
+			expect(output[0]).toContain("/modelpreset <name>");
+		});
+
+		test("/modelpreset bare reports empty-state guidance", async () => {
+			const { output, runtime } = createRuntime();
+
+			const result = await executeAcpBuiltinSlashCommand("/modelpreset", runtime);
+
+			expect(result).toEqual({ consumed: true });
+			expect(output[0]).toContain("No saved model presets.");
+			expect(output[0]).toContain("~/.gjc/agent/models.yml");
+			expect(output[0]).toContain("gjc --mpreset <name>");
+		});
+
+		test("/modelpreset <preset> activates the named profile once", async () => {
+			const { output, runtime } = createRuntime();
+			let titleNotified = 0;
+			let configNotified = 0;
+			runtime.notifyTitleChanged = () => {
+				titleNotified++;
+			};
+			runtime.notifyConfigChanged = () => {
+				configNotified++;
+			};
+
+			const result = await executeAcpBuiltinSlashCommand("/modelpreset codex-medium", runtime);
+
+			expect(result).toEqual({ consumed: true });
+			expect(activateSpy).toHaveBeenCalledTimes(1);
+			expect(activateSpy.mock.calls[0]?.[0].profileName).toBe("codex-medium");
+			expect(activateSpy.mock.calls[0]?.[1]).toEqual({ persistDefault: false });
+			expect(runtime.session.markUserModelSelection).toHaveBeenCalledTimes(1);
+			expect(output[0]).toContain("Model profile: codex-medium");
+			expect(titleNotified).toBe(1);
+			expect(configNotified).toBe(1);
+		});
+
+		test("/modelpreset <unknown> reports an unknown preset", async () => {
+			const { output, runtime } = createRuntime();
+
+			const result = await executeAcpBuiltinSlashCommand("/modelpreset not-a-preset", runtime);
+
+			expect(result).toEqual({ consumed: true });
+			expect(activateSpy).not.toHaveBeenCalled();
+			expect(output[0]).toContain("Unknown model preset: not-a-preset");
+		});
+
+		test("/modelpreset bare TUI opens the preset picker and clears the editor", async () => {
+			const setText = vi.fn();
+			const showModelSelector = vi.fn();
+			const runtime = {
+				ctx: {
+					editor: { setText },
+					showModelSelector,
+					statusLine: { invalidate: vi.fn() },
+					updateEditorBorderColor: vi.fn(),
+					ui: { requestRender: vi.fn() },
+					settings: Settings.isolated(),
+				},
+				handleBackgroundCommand: () => undefined,
+			} as never;
+
+			const result = await executeBuiltinSlashCommand("/modelpreset", runtime);
+
+			expect(result).toBe(true);
+			expect(showModelSelector).toHaveBeenCalledWith({ initialView: "preset-picker" });
+			expect(setText).toHaveBeenCalledWith("");
+		});
+
+		test("/model bare TUI opens the roles-first selector", async () => {
+			const setText = vi.fn();
+			const showModelSelector = vi.fn();
+			const runtime = {
+				ctx: {
+					editor: { setText },
+					showModelSelector,
+					statusLine: { invalidate: vi.fn() },
+					updateEditorBorderColor: vi.fn(),
+					ui: { requestRender: vi.fn() },
+					settings: Settings.isolated(),
+				},
+				handleBackgroundCommand: () => undefined,
+			} as never;
+
+			const result = await executeBuiltinSlashCommand("/model", runtime);
+
+			expect(result).toBe(true);
+			expect(showModelSelector).toHaveBeenCalledWith();
+			expect(setText).toHaveBeenCalledWith("");
+		});
 	});
 });

@@ -161,7 +161,7 @@ async function openPanel(options: Parameters<typeof createContext>[0] & { smartR
 }> {
 	const { ctx, settings, editorContainer, notifyCatalogChanged } = createContext(options);
 	const controller = new SelectorController(ctx as never);
-	controller.showModelSelector(options.smartRoutingOnly ? { smartRoutingOnly: true } : undefined);
+	controller.showModelSelector(options.smartRoutingOnly ? { smartRoutingOnly: true } : { initialView: "presets" });
 	const selector = editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 	await drainMicrotasks();
 	installTheme();
@@ -506,7 +506,7 @@ describe("/model smart-routing panel integration", () => {
 			selector.__testOpenSmartRoutingPanel();
 			expect(selector.__testGetSmartRoutingPanel()).toBeUndefined();
 			expect(renderText(selector)).toContain("reload Settings before continuing");
-			controller.showModelSelector();
+			controller.showModelSelector({ initialView: "presets" });
 			const reopened = ctx.editorContainer.addChild.mock.calls.at(-1)?.[0] as ModelSelectorComponent;
 			await drainMicrotasks();
 			expect(renderText(reopened)).toContain("Smart routing (unknown)");
@@ -859,7 +859,7 @@ describe("/model smart-routing panel integration", () => {
 		const gate = Promise.withResolvers<void>();
 		const { ctx, editorContainer } = createContext({ refreshStaticGate: gate.promise });
 		const controller = new SelectorController(ctx as never);
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "presets" });
 		const selector = editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 		for (let index = 0; index < 20 && selector.__testSelectedPresetRowIdentity() !== "smartRouting"; index++) {
 			selector.handleInput("\x1b[B");
@@ -937,7 +937,7 @@ describe("provider-order derived seeding (Steps 3-4)", () => {
 	test("refuses to open the panel when no providers are available", async () => {
 		const { ctx, editorContainer } = createContext({ providerOrder: [] });
 		const controller = new SelectorController(ctx as never);
-		controller.showModelSelector();
+		controller.showModelSelector({ initialView: "presets" });
 		const selector = editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 		await drainMicrotasks();
 		installTheme();

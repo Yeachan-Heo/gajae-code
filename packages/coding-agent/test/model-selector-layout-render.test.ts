@@ -196,7 +196,7 @@ async function replayPresetLanding(renderScope?: "layout"): Promise<Capture[]> {
 	try {
 		tui.start();
 		await terminal.waitForRender();
-		// Omit temporaryOnly and all other view overrides: production opens presets.
+		// Omit temporaryOnly and other browsing overrides; the preset landing remains testable explicitly.
 		const selector = new ModelSelectorComponent(
 			tui,
 			model,
@@ -205,7 +205,7 @@ async function replayPresetLanding(renderScope?: "layout"): Promise<Capture[]> {
 			[],
 			() => {},
 			() => {},
-			{ renderScope },
+			{ renderScope, initialView: "presets" },
 		);
 		composer.addChild(selector);
 		tui.setFocus(selector);

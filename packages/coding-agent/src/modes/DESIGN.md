@@ -1,14 +1,21 @@
 # Modes TUI design system
 
-## Model role editor — existing design system
+## Model roles landing — design system
 
-Extend the preset landing with a keyboard-only Roles panel. Accent and `>`
-mark focus, indentation and retry numbers convey order without color. Keep
-effort aligned right and collapse the sidebar into a heading at narrow widths.
-Use cell truncation, a scrolling window and explicit Auto, empty, saving and
-error text. Enter moves focus into the searchable provider catalog; Escape
-returns one level without writing. Comparison stays inline, without motion.
-Exercise these states in the role editor and picker test harnesses.
+`/model` opens one Roles-first landing: a left `Models` sidebar (`Roles x/y`,
+`All models <count>`, provider status dots and counts) and a right `Model roles`
+pane (role rows with status dot, uppercase role, provider/model or Auto/Inherited
+or dash, right-aligned thinking/fallback count, and tree-glyph fallback rows).
+There is no separate Shift+R role editor entry point; fallback, thinking, clear,
+cycle order, compaction limit, and atomic save/Esc discard live in this single
+view. Accent and `>` mark focus; indentation and retry numbers convey order
+without color. Collapse the sidebar into a heading at narrow widths. Use cell
+truncation, a scrolling window and explicit Auto, empty, saving and error text.
+Enter moves focus into the searchable provider catalog; Escape returns one level
+without writing. Comparison stays inline, without motion. Bare `/modelpreset`
+uses a plain `Switch to model preset` list with up/down, Enter select, Escape
+cancel and empty guidance. Exercise these states in the role editor, picker
+and preset switcher test harnesses.
 
 ## Live subagent session focus
 

@@ -53,6 +53,7 @@ function createSelector(
 		scopedModels,
 		() => {},
 		() => {},
+		{ initialView: "models" },
 	);
 }
 

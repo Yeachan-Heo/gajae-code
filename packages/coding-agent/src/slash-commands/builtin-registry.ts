@@ -579,6 +579,98 @@ function matchProfileName(
 	return modelRegistry.getModelProfile?.(candidate) ? candidate : undefined;
 }
 
+type NamedPresetActivation =
+	| { matched: false }
+	| { matched: true; ok: true; label: string }
+	| { matched: true; ok: false; error: string };
+
+async function tryActivateNamedModelPreset(
+	runtime: SlashCommandRuntime,
+	selector: string,
+): Promise<NamedPresetActivation> {
+	const presetName = resolvePresetSelector(selector, runtime.session.modelRegistry);
+	if (!presetName) return { matched: false };
+	try {
+		const profileLabel = formatModelProfileDisplayLabel(
+			runtime.session.modelRegistry.getModelProfile?.(presetName) ?? { name: presetName },
+		);
+		runtime.session.markUserModelSelection();
+		await runtime.session.withSdkControlMutation(() =>
+			activateModelProfile(
+				{
+					session: runtime.session,
+					modelRegistry: runtime.session.modelRegistry,
+					settings: runtime.settings,
+					profileName: presetName,
+				},
+				{ persistDefault: false },
+			),
+		);
+		return { matched: true, ok: true, label: profileLabel };
+	} catch (err) {
+		return { matched: true, ok: false, error: errorMessage(err) };
+	}
+}
+
+function savedModelPresets(runtime: SlashCommandRuntime): Array<{ name: string; displayName: string }> {
+	const registry = runtime.session.modelRegistry;
+	const profiles = [...(registry.getModelProfiles?.()?.values() ?? [])];
+	const resolved =
+		profiles.length > 0
+			? profiles
+			: (registry.getAvailableModelProfileNames?.() ?? [])
+					.map(name => registry.getModelProfile?.(name))
+					.filter(profile => profile !== undefined);
+	return resolved
+		.map(profile => ({
+			name: profile.name,
+			displayName: formatModelProfileDisplayLabel(profile),
+		}))
+		.sort((left, right) => left.displayName.localeCompare(right.displayName) || left.name.localeCompare(right.name));
+}
+
+const MODEL_PRESET_EMPTY_GUIDANCE = [
+	"No saved model presets.",
+	"Create one under `profiles:` in ~/.gjc/agent/models.yml or launch with `gjc --mpreset <name>`.",
+].join("\n");
+
+async function handleModelPresetCommand(
+	command: ParsedSlashCommand,
+	runtime: SlashCommandRuntime,
+): Promise<SlashCommandResult> {
+	const selector = command.args.trim();
+	if (selector) {
+		const activation = await tryActivateNamedModelPreset(runtime, selector);
+		if (!activation.matched) {
+			return usage(`Unknown model preset: ${selector}. Run /modelpreset to list saved presets.`, runtime);
+		}
+		if (!activation.ok) {
+			return usage(`Failed to activate model profile: ${activation.error}`, runtime);
+		}
+		await runtime.output(`Model profile: ${activation.label}`);
+		await runtime.notifyTitleChanged?.();
+		await runtime.notifyConfigChanged?.();
+		return commandConsumed();
+	}
+	const presets = savedModelPresets(runtime);
+	if (presets.length === 0) {
+		await runtime.output(MODEL_PRESET_EMPTY_GUIDANCE);
+		return commandConsumed();
+	}
+	const active = runtime.session.getActiveModelProfile?.();
+	const lines = [
+		"Saved model presets:",
+		...presets.map(preset => {
+			const name = preset.name === preset.displayName ? "" : ` (${preset.name})`;
+			const current = preset.name === active ? " (current)" : "";
+			return `  ${preset.displayName}${name}${current}`;
+		}),
+		"Use /modelpreset <name> or /model <name> to switch.",
+	];
+	await runtime.output(lines.join("\n"));
+	return commandConsumed();
+}
+
 function splitExplicitThinkingSelector(selector: string): { baseSelector: string; thinkingLevel?: ThinkingLevel } {
 	const trimmed = selector.trim();
 	const { selector: baseSelector, thinkingLevel } = splitSelectorThinkingSuffix(trimmed);
@@ -1226,31 +1318,15 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				// as a model id and failing with "Unknown model". Explicit targets,
 				// including `/model default <preset>`, remain ordinary assignments.
 				if (parsedArgs.targetId === "default" && !parsedArgs.hasExplicitTarget) {
-					const presetName = resolvePresetSelector(modelId, runtime.session.modelRegistry);
-					if (presetName) {
-						try {
-							const profileLabel = formatModelProfileDisplayLabel(
-								runtime.session.modelRegistry.getModelProfile(presetName) ?? { name: presetName },
-							);
-							runtime.session.markUserModelSelection();
-							await runtime.session.withSdkControlMutation(() =>
-								activateModelProfile(
-									{
-										session: runtime.session,
-										modelRegistry: runtime.session.modelRegistry,
-										settings: runtime.settings,
-										profileName: presetName,
-									},
-									{ persistDefault: false },
-								),
-							);
-							await runtime.output(`Model profile: ${profileLabel}`);
-							await runtime.notifyTitleChanged?.();
-							await runtime.notifyConfigChanged?.();
-							return commandConsumed();
-						} catch (err) {
-							return usage(`Failed to activate model profile: ${errorMessage(err)}`, runtime);
+					const activation = await tryActivateNamedModelPreset(runtime, modelId);
+					if (activation.matched) {
+						if (!activation.ok) {
+							return usage(`Failed to activate model profile: ${activation.error}`, runtime);
 						}
+						await runtime.output(`Model profile: ${activation.label}`);
+						await runtime.notifyTitleChanged?.();
+						await runtime.notifyConfigChanged?.();
+						return commandConsumed();
 					}
 				}
 				const observedOwnership = readDurableModelProfileOwnership(runtime.settings);
@@ -1369,6 +1445,30 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			}
 			runtime.ctx.showModelSelector();
 			runtime.ctx.editor.setText("");
+		},
+	},
+	{
+		name: "modelpreset",
+		description: "Switch model preset (opens picker UI)",
+		acpDescription: "List or switch model preset",
+		inlineHint: "[name]",
+		acpInputHint: "[name]",
+		allowArgs: true,
+		handle: handleModelPresetCommand,
+		handleTui: async (command, runtime) => {
+			if (command.args.trim()) {
+				const result = await BUILTIN_SLASH_COMMAND_LOOKUP.get(command.name)?.handle?.(
+					command,
+					toSlashCommandRuntime(runtime),
+				);
+				runtime.ctx.statusLine.invalidate();
+				runtime.ctx.updateEditorBorderColor();
+				runtime.ctx.editor.setText("");
+				runtime.ctx.ui.requestRender();
+				return result;
+			}
+			runtime.ctx.editor.setText("");
+			runtime.ctx.showModelSelector({ initialView: "preset-picker" });
 		},
 	},
 	{

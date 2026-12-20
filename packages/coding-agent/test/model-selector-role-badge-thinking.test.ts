@@ -510,7 +510,7 @@ describe("ModelSelector canonical model selection", () => {
 			[],
 			() => {},
 			() => {},
-			{ sessionId: "selector-refresh-session" },
+			{ sessionId: "selector-refresh-session", initialView: "models" },
 		);
 		await Bun.sleep(0);
 		setThemeInstance(testTheme);

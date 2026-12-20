@@ -165,7 +165,7 @@ function createSelector(
 		options.scopedModels ?? [],
 		options.onSelect ?? (() => {}),
 		options.onCancel ?? (() => {}),
-		{ temporaryOnly: options.temporaryOnly, initialSearchInput: options.initialSearchInput },
+		{ temporaryOnly: options.temporaryOnly, initialSearchInput: options.initialSearchInput, initialView: "presets" },
 	);
 }
 
@@ -197,6 +197,7 @@ describe("preset landing adversarial QA", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 
 		await rendered(selector);
@@ -223,6 +224,7 @@ describe("preset landing adversarial QA", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 
 		await rendered(selector);
@@ -249,6 +251,7 @@ describe("preset landing adversarial QA", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 
 		await rendered(selector);
@@ -271,6 +274,7 @@ describe("preset landing adversarial QA", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 
 		const text = await rendered(selector);
@@ -294,6 +298,7 @@ describe("preset landing adversarial QA", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 		expect(await rendered(added)).toContain("Model presets");
 		expect(addedRegistry.refresh).not.toHaveBeenCalled();
@@ -314,6 +319,7 @@ describe("preset landing adversarial QA", () => {
 			[],
 			() => {},
 			() => {},
+			{ initialView: "presets" },
 		);
 		const removedText = await rendered(removed);
 		expect(removedText).toContain("Models");
