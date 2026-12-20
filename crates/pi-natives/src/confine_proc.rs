@@ -18,13 +18,17 @@ use napi_derive::napi;
 /// profile granting `inside` but not `outside`, and return how many were
 /// signalled.
 ///
+/// The calling process is always excluded from the sweep and must run outside
+/// the target profile; a caller that matches the target profile is left alive.
+///
 /// `inside` is an existing directory only the profile grants (the container's
 /// home) and `outside` an existing directory the profile denies but an
 /// unsandboxed process may read (the directory that holds the container). Both
-/// must be canonical. A process is checked again immediately before its
-/// `SIGKILL`, and the scan repeats until a pass finds none, so children forked
-/// during the sweep are caught too. Other platforms have no confined shell and
-/// return zero.
+/// must be canonical. Targeting is bound to the validated process incarnation;
+/// platforms without such an identity-bound signal primitive fail closed when a
+/// matching process exists instead of signalling a raw PID. The scan repeats
+/// until a pass finds none, so children forked during the sweep are caught too.
+/// Other platforms have no confined shell and return zero.
 #[napi]
 pub fn confined_sandbox_kill(inside: String, outside: String) -> Result<u32> {
 	#[cfg(target_os = "macos")]
@@ -212,7 +216,7 @@ mod macos {
 		FList: FnMut() -> io::Result<Vec<libc::pid_t>>,
 		FIdentity: FnMut(libc::pid_t) -> Option<ProcessIdentity>,
 		FConfined: FnMut(libc::pid_t) -> Option<bool>,
-		FKill: FnMut(libc::pid_t, ProcessIdentity) -> bool,
+		FKill: FnMut(libc::pid_t, ProcessIdentity) -> io::Result<bool>,
 	{
 		let mut killed = 0u32;
 		for _ in 0..MAX_PASSES {
@@ -240,11 +244,7 @@ mod macos {
 					continue;
 				}
 				found = true;
-				// Binding the final signal to the captured pid + creation-time identity
-				// avoids targeting a pid reused by a different process after the scan.
-				// Darwin has no pidfd; re-reading proc_pidinfo immediately before kill
-				// keeps the window to one syscall and rejects any changed identity.
-				if kill(pid, identity) {
+				if kill(pid, identity)? {
 					killed += 1;
 				}
 			}
@@ -269,11 +269,16 @@ mod macos {
 			user_pids,
 			process_identity,
 			|pid| probe.confined_status(pid),
-			|pid, identity| {
-				// SAFETY: plain kill(2) on a pid; identity was checked immediately
-				// before the signal.
-				process_identity(pid) == Some(identity)
-					&& unsafe { libc::kill(pid, libc::SIGKILL) } == 0
+			|_pid, _identity| {
+				// Darwin has no atomic signal primitive bound to a process
+				// incarnation (no pidfd equivalent): a kill by numeric PID after an
+				// identity recheck can still land on a reused PID. Fail closed when a
+				// matching confined process exists rather than signalling a raw PID.
+				Err(io::Error::new(
+					io::ErrorKind::Unsupported,
+					"confined sandbox cleanup requires an identity-bound signal primitive unavailable \
+					 on Darwin",
+				))
 			},
 			own,
 			uid,
@@ -377,35 +382,26 @@ mod tests {
 	}
 
 	#[test]
-	fn kills_a_detached_process_of_its_container_and_spares_others() {
+	fn fails_closed_without_signalling_a_matching_confined_process() {
 		let base = TempDirGuard::new();
 		let ours = base.0.join("ours");
-		let theirs = base.0.join("theirs");
-		for dir in [&ours, &theirs] {
-			std::fs::create_dir_all(dir.join("home")).unwrap();
-		}
+		std::fs::create_dir_all(ours.join("home")).unwrap();
 		let mut shell = spawn_detached(&ours, &ours.join("home"), &ours.join("home/pid"));
-		let mut other_shell = spawn_detached(&theirs, &theirs.join("home"), &theirs.join("home/pid"));
 		let detached = wait_for_pid(&ours.join("home/pid"));
-		let other_detached = wait_for_pid(&theirs.join("home/pid"));
-		let mut unsandboxed = Command::new("/bin/sleep").arg("60").spawn().unwrap();
 
-		let killed = kill_sandboxed(&canonical(&ours.join("home")), &canonical(&ours)).unwrap();
+		let err = kill_sandboxed(&canonical(&ours.join("home")), &canonical(&ours))
+			.expect_err("Darwin must fail closed without an identity-bound signal primitive");
+		assert!(
+			err.to_string().contains("identity-bound signal primitive"),
+			"unexpected fail-closed error: {err}"
+		);
+		assert!(alive(detached), "the confined process must not be signalled by raw PID");
+		assert!(shell.try_wait().unwrap().is_none(), "the sandbox shell must remain alive");
 
-		assert!(killed >= 2, "the shell and its detached process are both killed, got {killed}");
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while alive(detached) && Instant::now() < deadline {
-			thread::sleep(Duration::from_millis(20));
-		}
-		assert!(!alive(detached), "the detached process outlived the kill");
-		assert!(shell.wait().is_ok());
-		assert!(alive(other_detached), "another container's process was killed");
-		assert!(unsandboxed.try_wait().unwrap().is_none(), "an unsandboxed process was killed");
-
-		kill_sandboxed(&canonical(&theirs.join("home")), &canonical(&theirs)).unwrap();
-		let _ = other_shell.wait();
-		let _ = unsandboxed.kill();
-		let _ = unsandboxed.wait();
+		// SAFETY: test cleanup signals the detached pid it spawned.
+		unsafe { libc::kill(detached, libc::SIGKILL) };
+		let _ = shell.kill();
+		let _ = shell.wait();
 	}
 
 	#[test]
@@ -431,7 +427,7 @@ mod tests {
 			|pid, _| {
 				assert_eq!(pid, child);
 				kills += 1;
-				true
+				Ok(true)
 			},
 			own,
 			uid,
@@ -447,7 +443,8 @@ mod tests {
 		let own = unsafe { libc::getpid() };
 		let uid = unsafe { libc::getuid() };
 		let vanished = own + 1;
-		let result = kill_sweep(|| Ok(vec![vanished]), |_| None, |_| None, |_, _| false, own, uid);
+		let result =
+			kill_sweep(|| Ok(vec![vanished]), |_| None, |_| None, |_, _| Ok(false), own, uid);
 		assert!(result.is_err(), "a stable pass with indeterminate entries must fail");
 	}
 }

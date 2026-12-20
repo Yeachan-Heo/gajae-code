@@ -132,59 +132,68 @@ unsafe extern "C" {
 #[cfg(unix)]
 struct UnixAcl {
 	#[cfg(target_os = "linux")]
-	access: Option<Vec<u8>>,
+	access:  Option<Vec<u8>>,
+	#[cfg(target_os = "linux")]
+	selinux: Option<Vec<u8>>,
 	#[cfg(target_os = "macos")]
-	acl:    Option<MacAcl>,
+	acl:     Option<MacAcl>,
 }
 
 #[cfg(all(target_os = "linux", unix))]
 const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
 
 #[cfg(all(target_os = "linux", unix))]
-fn capture_unix_acl(file: &std::fs::File) -> std::io::Result<UnixAcl> {
-	use std::os::unix::io::AsRawFd;
-	let fd = file.as_raw_fd();
-	// SAFETY: fd is live and the attribute name is a static NUL-terminated xattr
-	// name; a null zero-length buffer is a size query.
-	let size = unsafe {
-		libc::fgetxattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast(), std::ptr::null_mut(), 0)
-	};
+const SELINUX_CONTEXT_XATTR: &[u8] = b"security.selinux\0";
+
+#[cfg(all(target_os = "linux", unix))]
+fn capture_linux_xattr(fd: libc::c_int, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+	// SAFETY: fd is live and name is a static NUL-terminated xattr name; a null
+	// zero-length buffer is a size query.
+	let size = unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), std::ptr::null_mut(), 0) };
 	if size < 0 {
 		let err = std::io::Error::last_os_error();
 		return match err.raw_os_error() {
-			Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(UnixAcl { access: None }),
+			Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(None),
 			_ => Err(err),
 		};
 	}
-	if size == 0 {
-		return Err(std::io::Error::new(
-			std::io::ErrorKind::InvalidData,
-			"POSIX access ACL has an empty value",
-		));
-	}
-	let mut acl = vec![
+	let mut value = vec![
 		0u8;
 		usize::try_from(size).map_err(|_| {
-			std::io::Error::new(std::io::ErrorKind::InvalidData, "POSIX access ACL is too large")
+			std::io::Error::new(std::io::ErrorKind::InvalidData, "xattr value is too large")
 		})?
 	];
-	// SAFETY: fd is live, the name is NUL-terminated, and acl is writable for its
+	if value.is_empty() {
+		return Ok(Some(value));
+	}
+	// SAFETY: fd is live, name is NUL-terminated, and value is writable for its
 	// full length.
-	let read = unsafe {
-		libc::fgetxattr(
-			fd,
-			POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
-			acl.as_mut_ptr().cast(),
-			acl.len(),
-		)
-	};
+	let read =
+		unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), value.as_mut_ptr().cast(), value.len()) };
 	if read < 0 {
 		return Err(std::io::Error::last_os_error());
 	}
-	if read as usize != acl.len() {
-		return Err(std::io::Error::other("POSIX access ACL changed while reading"));
+	if read as usize != value.len() {
+		return Err(std::io::Error::other("xattr changed while reading"));
 	}
-	Ok(UnixAcl { access: Some(acl) })
+	Ok(Some(value))
+}
+
+#[cfg(all(target_os = "linux", unix))]
+fn capture_unix_acl(file: &std::fs::File) -> std::io::Result<UnixAcl> {
+	use std::os::unix::io::AsRawFd;
+	let fd = file.as_raw_fd();
+	let access = match capture_linux_xattr(fd, POSIX_ACL_ACCESS_XATTR)? {
+		Some(acl) if acl.is_empty() => {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::InvalidData,
+				"POSIX access ACL has an empty value",
+			));
+		},
+		value => value,
+	};
+	let selinux = capture_linux_xattr(fd, SELINUX_CONTEXT_XATTR)?;
+	Ok(UnixAcl { access, selinux })
 }
 
 #[cfg(all(target_os = "macos", unix))]
@@ -215,33 +224,36 @@ fn capture_unix_acl(_file: &std::fs::File) -> std::io::Result<UnixAcl> {
 impl UnixAcl {
 	#[cfg(target_os = "linux")]
 	fn apply(&self, fd: libc::c_int) -> std::io::Result<()> {
-		match self.access.as_deref() {
-			Some(acl) => {
-				// SAFETY: fd is live, the name is NUL-terminated, and acl is readable
-				// for its full length.
-				if unsafe {
-					libc::fsetxattr(
-						fd,
-						POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
-						acl.as_ptr().cast(),
-						acl.len(),
-						0,
-					)
-				} != 0
-				{
-					return Err(std::io::Error::last_os_error());
-				}
-			},
-			None => {
-				// SAFETY: fd is live and the name is NUL-terminated.
-				if unsafe { libc::fremovexattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast()) } != 0 {
-					let err = std::io::Error::last_os_error();
-					match err.raw_os_error() {
-						Some(libc::ENODATA | libc::EOPNOTSUPP) => {},
-						_ => return Err(err),
+		for (name, value) in [
+			(POSIX_ACL_ACCESS_XATTR, self.access.as_deref()),
+			(SELINUX_CONTEXT_XATTR, self.selinux.as_deref()),
+		] {
+			let current = capture_linux_xattr(fd, name)?;
+			if current.as_deref() == value {
+				continue;
+			}
+			match value {
+				Some(bytes) => {
+					// SAFETY: fd is live, name is NUL-terminated, and bytes is
+					// readable for its full length.
+					if unsafe {
+						libc::fsetxattr(fd, name.as_ptr().cast(), bytes.as_ptr().cast(), bytes.len(), 0)
+					} != 0
+					{
+						return Err(std::io::Error::last_os_error());
 					}
-				}
-			},
+				},
+				None => {
+					// SAFETY: fd is live and name is NUL-terminated.
+					if unsafe { libc::fremovexattr(fd, name.as_ptr().cast()) } != 0 {
+						let err = std::io::Error::last_os_error();
+						match err.raw_os_error() {
+							Some(libc::ENODATA | libc::EOPNOTSUPP) => {},
+							_ => return Err(err),
+						}
+					}
+				},
+			}
 		}
 		Ok(())
 	}
@@ -342,35 +354,29 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 		// Keep the sibling temp name short and independent of the target name so
 		// legal basenames at the component limit remain replaceable.
 		let candidate = parent.join(format!(".gjc-ast-edit-{}-{seq}.tmp", std::process::id()));
-		let mut options = std::fs::OpenOptions::new();
-		options.create_new(true).write(true);
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::OpenOptionsExt;
-			options.mode(0o600);
-		}
-		#[cfg(windows)]
-		{
-			use std::os::windows::fs::OpenOptionsExt;
-			options.access_mode(0x0012_0116 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000);
-		}
-		match options.open(&candidate) {
-			Ok(file) => {
-				#[cfg(windows)]
+		let opened = {
+			#[cfg(windows)]
+			{
+				// Create the staging file with an explicit owner-only, protected
+				// security descriptor and deny concurrent opens, so an inheritable
+				// parent read ACE cannot grant another principal a handle before the
+				// restrictive DACL is installed.
+				crate::path_identity::create_owner_only_file_exclusive(&candidate)
+			}
+			#[cfg(not(windows))]
+			{
+				let mut options = std::fs::OpenOptions::new();
+				options.create_new(true).write(true);
+				#[cfg(unix)]
 				{
-					use std::os::windows::io::AsRawHandle;
-					if !crate::path_identity::harden_owner_only_file_handle(file.as_raw_handle(), "file")
-					{
-						drop(file);
-						let _ = std::fs::remove_file(&candidate);
-						return Err(std::io::Error::new(
-							std::io::ErrorKind::PermissionDenied,
-							"cannot restrict staging file permissions",
-						));
-					}
+					use std::os::unix::fs::OpenOptionsExt;
+					options.mode(0o600);
 				}
-				return Ok((candidate, file));
-			},
+				options.open(&candidate)
+			}
+		};
+		match opened {
+			Ok(file) => return Ok((candidate, file)),
 			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(err) => return Err(err),
 		}
@@ -1944,6 +1950,25 @@ mod tests {
 
 	#[cfg(target_os = "linux")]
 	#[test]
+	fn replacement_preserves_selinux_context() {
+		const SELINUX: &[u8] = b"security.selinux";
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		let label = b"unconfined_u:object_r:user_home_t:s0";
+		let set = set_linux_xattr(&source, SELINUX, label).is_ok();
+		let before = linux_xattr(&source, SELINUX).expect("read initial SELinux context");
+		write_source_file(&source, "const label = 1;\n", true)
+			.expect("replacement must preserve or fail closed on SELinux context");
+		let after = linux_xattr(&source, SELINUX).expect("read final SELinux context");
+		if set {
+			assert_eq!(after.as_deref(), Some(label.as_slice()), "SELinux context must be preserved");
+		} else {
+			assert_eq!(after, before, "replacement must not alter the existing SELinux context");
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
 	fn replacement_preserves_posix_access_acl_and_clears_inherited_default_acl() {
 		use std::{
 			ffi::CString,
@@ -1993,5 +2018,52 @@ mod tests {
 			"replacement must not inherit parent's default ACL"
 		);
 		assert_eq!(fs::metadata(&child).expect("metadata").permissions().mode() & 0o777, 0o600);
+	}
+	#[cfg(windows)]
+	#[test]
+	fn windows_staging_is_owner_only_despite_inheritable_parent_read_ace() {
+		use std::{os::windows::io::AsRawHandle, process::Command};
+
+		fn icacls(args: &[&std::ffi::OsStr]) {
+			let status = Command::new("icacls")
+				.args(args)
+				.status()
+				.expect("run icacls");
+			assert!(status.success(), "icacls failed: {args:?}");
+		}
+
+		let tree = make_temp_tree();
+		let root = tree.root.as_os_str();
+		// Grant Everyone inheritable read on the parent so any staging file that
+		// relies on DACL inheritance exposes a second-principal read handle.
+		let everyone_read = std::ffi::OsString::from("*S-1-1-0:(OI)(CI)(R)");
+		icacls(&[root, std::ffi::OsStr::new("/grant"), everyone_read.as_os_str()]);
+
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		let username = std::env::var("USERNAME").expect("USERNAME");
+		let grant = std::ffi::OsString::from(format!("{username}:(F)"));
+		icacls(&[
+			source.as_os_str(),
+			std::ffi::OsStr::new("/inheritance:r"),
+			std::ffi::OsStr::new("/grant:r"),
+			grant.as_os_str(),
+		]);
+
+		let (temp_path, staging) = create_replacement_file(&source).expect("create staging file");
+		assert!(
+			crate::path_identity::verify_owner_only_file_handle(staging.as_raw_handle(), "file"),
+			"staging file must be owner-only before any rewritten bytes are written"
+		);
+		drop(staging);
+		fs::remove_file(&temp_path).expect("remove staging file");
+
+		write_source_file(&source, "const b = 2;\n", true).expect("write with protected source DACL");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const b = 2;\n");
+		let final_file = fs::File::open(&source).expect("open replaced source");
+		assert!(
+			crate::path_identity::verify_owner_only_file_handle(final_file.as_raw_handle(), "file"),
+			"replacement must retain the protected owner-only source DACL"
+		);
 	}
 }

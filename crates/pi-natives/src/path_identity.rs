@@ -12204,6 +12204,21 @@ pub(crate) fn copy_file_security(
 }
 
 #[cfg(windows)]
+pub(crate) fn create_owner_only_file_exclusive(
+	path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+	platform::create_owner_only_file_exclusive(path)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn verify_owner_only_file_handle(
+	handle: std::os::windows::io::RawHandle,
+	kind: &str,
+) -> bool {
+	platform::verify_owner_only_handle_for_test(handle.cast(), kind)
+}
+
+#[cfg(windows)]
 mod platform {
 	use std::{
 		ffi::{OsString, c_void},
@@ -12228,19 +12243,21 @@ mod platform {
 			},
 			DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce,
 			GetAclInformation, GetLengthSid, GetTokenInformation, INHERITED_ACE, InitializeAcl,
-			IsValidSid, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
-			PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+			InitializeSecurityDescriptor, IsValidSid, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
+			PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+			SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+			TOKEN_QUERY, TOKEN_USER,
 		},
 		Storage::FileSystem::{
-			BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
-			FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-			FILE_BASIC_INFO, FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-			FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-			FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-			FileDispositionInfo, FlushFileBuffers, GetFileInformationByHandle,
-			GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL,
-			ReadFile, SetFileInformationByHandle, SetFilePointerEx, VOLUME_NAME_GUID, WRITE_DAC,
-			WRITE_OWNER,
+			BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS,
+			FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+			FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_BEGIN, FILE_DISPOSITION_INFO,
+			FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+			FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+			FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FlushFileBuffers,
+			GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+			OPEN_EXISTING, READ_CONTROL, ReadFile, SetFileInformationByHandle, SetFilePointerEx,
+			VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
 		},
 		System::Threading::{GetCurrentProcess, OpenProcessToken},
 	};
@@ -14799,6 +14816,66 @@ mod platform {
 		} else {
 			NativeOwnerOnlySecurityResult::failure("acl_apply_failed")
 		}
+	}
+
+	pub(super) fn create_owner_only_file_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
+		use std::os::windows::io::FromRawHandle;
+		let sid = current_user_sid().map_err(|()| {
+			std::io::Error::new(std::io::ErrorKind::PermissionDenied, "cannot read current user SID")
+		})?;
+		let mut dacl = owner_only_dacl(&sid, "file").map_err(|()| {
+			std::io::Error::new(std::io::ErrorKind::PermissionDenied, "cannot build owner-only DACL")
+		})?;
+		// SAFETY: zero is a valid initialization for SECURITY_DESCRIPTOR.
+		let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+		let sd_ptr = (&raw mut sd).cast::<c_void>();
+		// SAFETY: sd is live and writable; the revision is SECURITY_DESCRIPTOR_REVISION
+		// (1).
+		let initialized = unsafe { InitializeSecurityDescriptor(sd_ptr, 1) } != 0
+			// SAFETY: sd is initialized, sid is a validated live SID.
+			&& unsafe { SetSecurityDescriptorOwner(sd_ptr, sid.as_ptr().cast_mut().cast(), 0) } != 0
+			// SAFETY: sd is initialized and dacl is a live, aligned ACL allocation.
+			&& unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, dacl.as_ptr().cast::<ACL>(), 0) } != 0
+			// SAFETY: sd is initialized; protect the DACL from parent inheritance.
+			&& unsafe {
+				SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+			} != 0;
+		if !initialized {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::PermissionDenied,
+				"cannot build owner-only security descriptor",
+			));
+		}
+		let sa = SECURITY_ATTRIBUTES {
+			nLength:              u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+			lpSecurityDescriptor: sd_ptr,
+			bInheritHandle:       0,
+		};
+		let wide_path = wide(path);
+		// SAFETY: wide_path is NUL-terminated, sa and its referenced descriptor/ACL/SID
+		// stay live for the call, share mode 0 denies other handles, and CREATE_NEW
+		// never reuses a pre-existing entry.
+		let handle = unsafe {
+			CreateFileW(
+				wide_path.as_ptr(),
+				0x0012_0116 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000,
+				0,
+				&sa,
+				CREATE_NEW,
+				FILE_ATTRIBUTE_NORMAL,
+				null_mut(),
+			)
+		};
+		if handle == INVALID_HANDLE_VALUE {
+			return Err(std::io::Error::last_os_error());
+		}
+		// SAFETY: handle is a freshly owned successful CreateFileW handle.
+		Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+	}
+
+	#[cfg(test)]
+	pub(super) fn verify_owner_only_handle_for_test(handle: HANDLE, kind: &str) -> bool {
+		verify_owner_only_handle(handle, kind).ok
 	}
 
 	pub(super) fn harden_owner_only_handle(handle: HANDLE, kind: &str) -> bool {

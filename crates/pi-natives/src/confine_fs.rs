@@ -121,6 +121,8 @@ mod unix {
 	std::thread_local! {
 		static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
+		static BEFORE_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
 	}
 
 	#[cfg(test)]
@@ -129,8 +131,22 @@ mod unix {
 	}
 
 	#[cfg(test)]
+	pub(super) fn set_before_rollback_hook(hook: Box<dyn FnOnce()>) {
+		BEFORE_ROLLBACK.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
 	fn before_publish() {
 		BEFORE_PUBLISH.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn before_rollback() {
+		BEFORE_ROLLBACK.with(|slot| {
 			if let Some(hook) = slot.borrow_mut().take() {
 				hook();
 			}
@@ -158,57 +174,67 @@ mod unix {
 
 	struct UnixAcl {
 		#[cfg(target_os = "linux")]
-		access: Option<Vec<u8>>,
+		access:  Option<Vec<u8>>,
+		#[cfg(target_os = "linux")]
+		selinux: Option<Vec<u8>>,
 		#[cfg(target_os = "macos")]
-		acl:    Option<MacAcl>,
+		acl:     Option<MacAcl>,
 	}
 
 	#[cfg(target_os = "linux")]
 	const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
 
 	#[cfg(target_os = "linux")]
-	fn capture_unix_acl(fd: libc::c_int) -> io::Result<UnixAcl> {
-		// SAFETY: fd is live and the name is a static NUL-terminated xattr name;
-		// a null zero-length buffer is a size query.
-		let size = unsafe {
-			libc::fgetxattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast(), std::ptr::null_mut(), 0)
-		};
+	const SELINUX_CONTEXT_XATTR: &[u8] = b"security.selinux\0";
+
+	#[cfg(target_os = "linux")]
+	fn capture_linux_xattr(fd: libc::c_int, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
+		// SAFETY: fd is live and name is a static NUL-terminated xattr name; a null
+		// zero-length buffer is a size query.
+		let size = unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), std::ptr::null_mut(), 0) };
 		if size < 0 {
 			let err = io::Error::last_os_error();
 			return match err.raw_os_error() {
-				Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(UnixAcl { access: None }),
+				Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(None),
 				_ => Err(err),
 			};
 		}
-		if size == 0 {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidData,
-				"POSIX access ACL has an empty value",
-			));
-		}
-		let mut acl = vec![
+		let mut value = vec![
 			0u8;
 			usize::try_from(size).map_err(|_| {
-				io::Error::new(io::ErrorKind::InvalidData, "POSIX access ACL is too large")
+				io::Error::new(io::ErrorKind::InvalidData, "xattr value is too large")
 			})?
 		];
-		// SAFETY: fd is live, the name is NUL-terminated, and acl is writable for
-		// its full length.
+		if value.is_empty() {
+			return Ok(Some(value));
+		}
+		// SAFETY: fd is live, name is NUL-terminated, and value is writable for its
+		// full length.
 		let read = unsafe {
-			libc::fgetxattr(
-				fd,
-				POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
-				acl.as_mut_ptr().cast(),
-				acl.len(),
-			)
+			libc::fgetxattr(fd, name.as_ptr().cast(), value.as_mut_ptr().cast(), value.len())
 		};
 		if read < 0 {
 			return Err(io::Error::last_os_error());
 		}
-		if read as usize != acl.len() {
-			return Err(io::Error::other("POSIX access ACL changed while reading"));
+		if read as usize != value.len() {
+			return Err(io::Error::other("xattr changed while reading"));
 		}
-		Ok(UnixAcl { access: Some(acl) })
+		Ok(Some(value))
+	}
+
+	#[cfg(target_os = "linux")]
+	fn capture_unix_acl(fd: libc::c_int) -> io::Result<UnixAcl> {
+		let access = match capture_linux_xattr(fd, POSIX_ACL_ACCESS_XATTR)? {
+			Some(acl) if acl.is_empty() => {
+				return Err(io::Error::new(
+					io::ErrorKind::InvalidData,
+					"POSIX access ACL has an empty value",
+				));
+			},
+			value => value,
+		};
+		let selinux = capture_linux_xattr(fd, SELINUX_CONTEXT_XATTR)?;
+		Ok(UnixAcl { access, selinux })
 	}
 
 	#[cfg(target_os = "macos")]
@@ -234,33 +260,42 @@ mod unix {
 	impl UnixAcl {
 		#[cfg(target_os = "linux")]
 		fn apply(&self, fd: libc::c_int) -> io::Result<()> {
-			match self.access.as_deref() {
-				Some(acl) => {
-					// SAFETY: fd is live, the name is NUL-terminated, and acl is
-					// readable for its full length.
-					if unsafe {
-						libc::fsetxattr(
-							fd,
-							POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
-							acl.as_ptr().cast(),
-							acl.len(),
-							0,
-						)
-					} != 0
-					{
-						return Err(io::Error::last_os_error());
-					}
-				},
-				None => {
-					// SAFETY: fd is live and the name is NUL-terminated.
-					if unsafe { libc::fremovexattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast()) } != 0 {
-						let err = io::Error::last_os_error();
-						match err.raw_os_error() {
-							Some(libc::ENODATA | libc::EOPNOTSUPP) => {},
-							_ => return Err(err),
+			for (name, value) in [
+				(POSIX_ACL_ACCESS_XATTR, self.access.as_deref()),
+				(SELINUX_CONTEXT_XATTR, self.selinux.as_deref()),
+			] {
+				let current = capture_linux_xattr(fd, name)?;
+				if current.as_deref() == value {
+					continue;
+				}
+				match value {
+					Some(bytes) => {
+						// SAFETY: fd is live, name is NUL-terminated, and bytes is
+						// readable for its full length.
+						if unsafe {
+							libc::fsetxattr(
+								fd,
+								name.as_ptr().cast(),
+								bytes.as_ptr().cast(),
+								bytes.len(),
+								0,
+							)
+						} != 0
+						{
+							return Err(io::Error::last_os_error());
 						}
-					}
-				},
+					},
+					None => {
+						// SAFETY: fd is live and name is NUL-terminated.
+						if unsafe { libc::fremovexattr(fd, name.as_ptr().cast()) } != 0 {
+							let err = io::Error::last_os_error();
+							match err.raw_os_error() {
+								Some(libc::ENODATA | libc::EOPNOTSUPP) => {},
+								_ => return Err(err),
+							}
+						}
+					},
+				}
 			}
 			Ok(())
 		}
@@ -312,6 +347,9 @@ mod unix {
 		HardLinked,
 		/// A read target has more than one hard link.
 		MultiplyLinked,
+		/// A concurrent replacement raced publication and rollback could not
+		/// restore the previous entry; the staged bytes may remain published.
+		Indeterminate,
 		Io(io::Error),
 	}
 
@@ -329,6 +367,10 @@ mod unix {
 			},
 			ConfineError::MultiplyLinked => "confine:multiply_linked: the file has another hard \
 			                                 link, which may lie outside the confined session root"
+				.to_owned(),
+			ConfineError::Indeterminate => "confine:indeterminate: destination changed during \
+			                                publication and rollback failed; staged data may remain \
+			                                published"
 				.to_owned(),
 			ConfineError::Io(err) => {
 				let code = err.raw_os_error().unwrap_or(0);
@@ -832,8 +874,11 @@ mod unix {
 									&& current.st_ino == target.stat.st_ino
 						);
 						if !matches {
+							#[cfg(test)]
+							before_rollback();
 							if rename_exchange(&dir, &tmp, &leaf).is_err() {
 								cleanup_temp = false;
+								return Err(ConfineError::Indeterminate);
 							}
 							return Err(ConfineError::Io(io::Error::other(
 								"destination was replaced while staging; refusing to overwrite a \
@@ -1010,6 +1055,36 @@ mod tests {
 			.expect_err("concurrent replacement must fail publication");
 		assert!(reason(err).contains("replaced while staging"));
 		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+	}
+
+	#[test]
+	fn write_atomic_rollback_failure_reports_indeterminate() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let replacement = root.path().join("replacement.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::write(&replacement, "concurrent").expect("write replacement");
+		let hook_target = target.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::rename(&replacement, &hook_target).expect("replace target concurrently");
+		}));
+		let root_for_cleanup = root.path().to_path_buf();
+		unix::set_before_rollback_hook(Box::new(move || {
+			for entry in fs::read_dir(&root_for_cleanup).expect("list root") {
+				let path = entry.expect("entry").path();
+				let name = path.file_name().unwrap().to_string_lossy().into_owned();
+				if name.ends_with(".gjc-confine.tmp") {
+					fs::remove_file(&path).expect("remove displaced sibling before rollback");
+				}
+			}
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("failed rollback must not report an ordinary refusal");
+		assert!(
+			reason(err).contains("confine:indeterminate"),
+			"failed rollback must report an indeterminate publication outcome"
+		);
 	}
 
 	#[test]
