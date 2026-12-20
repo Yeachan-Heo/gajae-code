@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@gajae-code/agent-core";
+import { Agent, AgentBusyError } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import type { ImageContent } from "@gajae-code/ai/core";
 import { createMockModel, type MockModel, type MockResponse } from "@gajae-code/ai/providers/mock";
@@ -668,22 +668,51 @@ describe("SDK same-session native prompt revision", () => {
 		const original = await prompt("original");
 		const events: string[] = [];
 		const handles: unknown[] = [];
+		const commitProviderCalls: number[] = [];
+		const acceptedProviderCalls: number[] = [];
 		const result = await reviseSession(session, input(original.id), {
 			onPreflightAcceptCommit: async () => {
 				events.push("preflight-commit");
-				expect(model.calls).toHaveLength(1);
+				commitProviderCalls.push(model.calls.length);
 			},
 			onRunAccepted: handle => {
 				events.push("run-accepted");
 				handles.push(handle);
-				expect(model.calls).toHaveLength(1);
+				acceptedProviderCalls.push(model.calls.length);
 			},
 		});
 		expect(events).toEqual(["preflight-commit", "run-accepted"]);
 		expect(handles).toHaveLength(1);
 		expect(handles[0]).toBeDefined();
+		expect(commitProviderCalls).toEqual([1]);
+		expect(acceptedProviderCalls).toEqual([1]);
 		expect(result.status).toBe("completed");
 		expect(model.calls).toHaveLength(2);
+	});
+
+	it("refuses a host preflight-commit AgentBusyError without native busy retry or duplicate commit", async () => {
+		const original = await prompt("original");
+		const manager = session.sessionManager;
+		const previousLeaf = manager.getLeafId()!;
+		const entries = manager.getEntries();
+		let commitCalls = 0;
+		let runAcceptedCalls = 0;
+		await expect(
+			reviseSession(session, input(original.id), {
+				onPreflightAcceptCommit: async () => {
+					commitCalls += 1;
+					throw new AgentBusyError();
+				},
+				onRunAccepted: () => {
+					runAcceptedCalls += 1;
+				},
+			}),
+		).rejects.toMatchObject({ code: "busy", rollbackFailed: false });
+		expect(commitCalls).toBe(1);
+		expect(runAcceptedCalls).toBe(0);
+		expect(manager.getLeafId()).toBe(previousLeaf);
+		expect(manager.getEntries()).toEqual(entries);
+		expect(model.calls).toHaveLength(1);
 	});
 
 	it("restores the prior leaf and skips provider work when preflight commit rejects", async () => {
@@ -742,6 +771,97 @@ describe("SDK same-session native prompt revision", () => {
 		expect(userTexts(model, 1)).toEqual(["competing turn"]);
 		expect(manager.getLeafId()).toBe(competingLeaf);
 		expect(manager.getBranch().map(entry => entry.id)).toEqual(competingBranch);
+	});
+
+	it("rejects a competing streaming turn released from its run-accepted boundary without revision provider work", async () => {
+		const original = await prompt("original");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let runAcceptedCalls = 0;
+		const revision = reviseSession(session, input(original.id), {
+			onPreflightAcceptCommit: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+			onRunAccepted: () => {
+				runAcceptedCalls += 1;
+			},
+		});
+		await entered.promise;
+		let streamingAtRelease = false;
+		const competing = session.agent.prompt("competing turn", {
+			onRunAccepted: () => {
+				streamingAtRelease = session.agent.state.isStreaming;
+				release.resolve();
+			},
+		});
+		await Promise.all([competing, expect(revision).rejects.toMatchObject({ code: "busy" })]);
+		await session.waitForIdle();
+		expect(streamingAtRelease).toBe(true);
+		expect(runAcceptedCalls).toBe(0);
+		expect(model.calls).toHaveLength(2);
+		expect(userTexts(model, 1)).toEqual(["competing turn"]);
+		const branch = session.sessionManager.getBranch();
+		expect(
+			branch.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					JSON.stringify(entry.message.content).includes("competing turn"),
+			),
+		).toBe(true);
+		expect(
+			branch.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					JSON.stringify(entry.message.content).includes("replacement user text"),
+			),
+		).toBe(false);
+		expect(session.sessionManager.getEntry(original.id)).toEqual(original);
+	});
+
+	it("rechecks the revision guard before a native busy retry instead of following the competing branch", async () => {
+		const original = await prompt("original");
+		const manager = session.sessionManager;
+		let coreAttempts = 0;
+		const corePrompt = spyOn(session.agent, "prompt").mockImplementation(async () => {
+			coreAttempts += 1;
+			if (coreAttempts === 1) {
+				manager.appendMessage({ role: "user", content: "competing branch", timestamp: Date.now() });
+				throw new AgentBusyError();
+			}
+		});
+		restores.push(() => corePrompt.mockRestore());
+		let runAcceptedCalls = 0;
+		await expect(
+			reviseSession(session, input(original.id), {
+				onRunAccepted: () => {
+					runAcceptedCalls += 1;
+				},
+			}),
+		).rejects.toMatchObject({ code: "busy" });
+		expect(coreAttempts).toBe(1);
+		expect(runAcceptedCalls).toBe(0);
+		expect(model.calls).toHaveLength(1);
+		const branch = manager.getBranch();
+		expect(
+			branch.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					JSON.stringify(entry.message.content).includes("competing branch"),
+			),
+		).toBe(true);
+		expect(
+			branch.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					JSON.stringify(entry.message.content).includes("replacement user text"),
+			),
+		).toBe(false);
+		expect(manager.getEntry(original.id)).toEqual(original);
 	});
 
 	it("rejects an independent prompt completing during revision settlement instead of returning its assistant ID", async () => {

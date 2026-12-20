@@ -360,8 +360,10 @@ export async function reviseSession(
 
 			const assertPreflightCurrent = () => {
 				current();
-				// Native prompt admission may have waited behind another prompt.
-				// Refuse rather than append this edit to that competing turn.
+				// Native prompt admission may have waited behind another prompt. Refuse
+				// rather than append this edit to that competing turn, even when the
+				// competing core run is streaming before its branch entry is recorded.
+				if (session.agent.state.isStreaming) throw new SdkRevisionError("busy");
 				if (
 					manager
 						.getBranch()
@@ -384,11 +386,18 @@ export async function reviseSession(
 					? {
 							onPreflightAcceptCommit: async () => {
 								assertPreflightCurrent();
-								await onPreflightAcceptCommit();
+								try {
+									await onPreflightAcceptCommit();
+								} catch (error) {
+									// A host refusal is not a core busy signal; keep the native
+									// admission retry loop from re-invoking the durable commit.
+									throw failure(error);
+								}
 								assertPreflightCurrent();
 							},
 						}
 					: {}),
+				onAttemptPreflight: assertPreflightCurrent,
 				onRunAccepted: handle => {
 					acceptedScope = handle.scope;
 					imageRunId = String(handle.logicalRunId);

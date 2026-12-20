@@ -1429,6 +1429,12 @@ export interface PromptOptions {
 	 * agent execution begins. SDK bus installs a closure that fsyncs acceptance.
 	 */
 	onPreflightAcceptCommit?: () => void | Promise<void>;
+	/**
+	 * @internal Side-effect-free guard re-run immediately before every core agent
+	 * attempt, including native busy-wait retries. Unlike onPreflightAcceptCommit
+	 * it may run more than once and must not persist or mutate.
+	 */
+	onAttemptPreflight?: () => void;
 	/** Ordinary model prompt's core acceptance observer, initially before agent_start, then for replacement
 	 * handles of that exact logical run until prompt settles. Observer errors are contained.
 	 * Does not fire for locally handled commands or skill invocations. Not a persistence fence. */
@@ -20799,6 +20805,7 @@ export class AgentSession {
 			| "skipCompactionCheck"
 			| "onPreflightAccepted"
 			| "onPreflightAcceptCommit"
+			| "onAttemptPreflight"
 			| "preflightSignal"
 		> & {
 			sdkRunToken?: string;
@@ -21291,6 +21298,7 @@ export class AgentSession {
 					else options?.onPreflightAccepted?.();
 					this.#assertExternalSessionIngress({ allowCancelAndSubmit: true });
 				},
+				...(options?.onAttemptPreflight ? { onAttemptPreflight: options.onAttemptPreflight } : {}),
 				onAccepted: () => {
 					this.#assertRecoveryPublicationSafe();
 					// A new root prompt alone decides which request, if any, its turn's recap summarizes.
@@ -35567,6 +35575,7 @@ export class AgentSession {
 			signal?: AbortSignal;
 			resourceRunId?: string;
 			onPreflightAccepted?: () => void | Promise<void>;
+			onAttemptPreflight?: () => void;
 			onAccepted?: () => void | Promise<void>;
 		},
 	): Promise<void> {
@@ -35601,6 +35610,7 @@ export class AgentSession {
 						if (acceptance !== undefined) await acceptance;
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
+					seam?.onAttemptPreflight?.();
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
