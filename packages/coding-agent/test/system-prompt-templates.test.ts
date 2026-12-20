@@ -422,10 +422,13 @@ describe("system Handlebars prompt templates", () => {
 		expect(rendered).not.toContain("delegate implementation through `task` with `isolated: true`");
 	});
 
-	test("documents that hosted children cannot delegate through subsession", async () => {
+	test("documents nested subsession delegation bounds", async () => {
 		const sdkDocs = await Bun.file(path.resolve(import.meta.dir, "../../../docs/sdk.md")).text();
-		expect(sdkDocs).toContain("Hosted children cannot delegate\nthrough `subsession` or `task`");
-		expect(sdkDocs).not.toContain("Hosted children can delegate");
+		expect(sdkDocs).toContain(
+			"Hosted children may also delegate while `subsession`\nremains in their inherited allowlist",
+		);
+		expect(sdkDocs).toContain("Hosted children cannot\ndelegate through `task`");
+		expect(sdkDocs).not.toContain("Hosted children cannot delegate\nthrough `subsession` or `task`");
 	});
 
 	test("switches default delegation guidance to subsession when the tool is available", async () => {
