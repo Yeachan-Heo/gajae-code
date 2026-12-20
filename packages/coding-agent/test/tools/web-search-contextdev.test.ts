@@ -199,6 +199,18 @@ describe("Context.dev web search provider", () => {
 		});
 	});
 
+	it("propagates a body-read timeout instead of reporting invalid JSON", async () => {
+		const timedOut = new DOMException("hard timeout", "TimeoutError");
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				controller.error(timedOut);
+			},
+		});
+		using _hook = hookFetch(() => new Response(body, { status: 200 }));
+
+		await expect(searchContextDev(makeParams("body timeout"))).rejects.toBe(timedOut);
+	});
+
 	it.each([
 		["a null row", [null]],
 		[

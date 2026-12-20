@@ -204,12 +204,10 @@ async function callContextDevSearch(apiKey: string, params: ContextDevSearchPara
 		);
 	}
 
-	let body: unknown;
-	try {
-		body = await response.json();
-	} catch {
-		malformedResponse("invalid JSON");
-	}
+	const body = await response.json().catch(error => {
+		if (error instanceof SyntaxError) malformedResponse("invalid JSON");
+		throw error;
+	});
 	return parseSearchResponse(body);
 }
 
