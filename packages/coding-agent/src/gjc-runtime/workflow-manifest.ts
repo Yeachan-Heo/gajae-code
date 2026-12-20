@@ -506,11 +506,7 @@ export const WORKFLOW_MANIFEST: Record<CanonicalGjcWorkflowSkill, SkillManifest>
 			{ from: "research", to: "handoff", verb: "handoff" },
 			{ from: "verdict", to: "handoff", verb: "handoff" },
 		],
-		verbs: [
-			...stateVerbs(),
-			...positionalVerbs(["intake", "handoff-choice"]),
-			...plannedVerbs(PLANNED_ADMIN_VERBS),
-		],
+		verbs: [...stateVerbs(), ...positionalVerbs(["intake", "handoff-choice"]), ...plannedVerbs(PLANNED_ADMIN_VERBS)],
 		typedArgs: [
 			{ name: "spec", type: "string", required: true, appliesToVerbs: ["intake"] },
 			{

@@ -138,8 +138,11 @@ export async function readEmbeddedTranscriptTail(
 	const file = manager.getSessionFile();
 	const sessionId = manager.getSessionId();
 	const generation = manager.getSessionIdentityGeneration();
-	const current = () => session.sessionManager === manager && manager.getSessionIdentityGeneration() === generation &&
-		manager.getSessionId() === sessionId && manager.getSessionFile() === file;
+	const current = () =>
+		session.sessionManager === manager &&
+		manager.getSessionIdentityGeneration() === generation &&
+		manager.getSessionId() === sessionId &&
+		manager.getSessionFile() === file;
 	const before = file ? await stampTranscript(file, sessionId) : undefined;
 	if (!current()) return undefined;
 	if (before && before.size > BigInt(RESUME_TRANSCRIPT_MAX_BYTES)) {

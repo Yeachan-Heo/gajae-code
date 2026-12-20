@@ -23423,14 +23423,19 @@ export class SessionManager {
 		for (let i = held + 1; i < ids.length; i++) positions.set(ids[i]!, i);
 		if (!this.#coldIndexDigestValid() || !runtime.validatedIndexDescriptor) return ids[held] ?? null;
 		let latest = held;
-		const failure = scanTranscriptLinesBounded(this.#storage, runtime.indexPath, runtime.validatedIndexDescriptor.size, (_offset, bytes) => {
-			try {
-				const entry = JSON.parse(decodeBoundedJsonLine(bytes)) as { id?: unknown };
-				if (typeof entry.id === "string") latest = Math.max(latest, positions.get(entry.id) ?? -1);
-			} catch {
-				return false;
-			}
-		});
+		const failure = scanTranscriptLinesBounded(
+			this.#storage,
+			runtime.indexPath,
+			runtime.validatedIndexDescriptor.size,
+			(_offset, bytes) => {
+				try {
+					const entry = JSON.parse(decodeBoundedJsonLine(bytes)) as { id?: unknown };
+					if (typeof entry.id === "string") latest = Math.max(latest, positions.get(entry.id) ?? -1);
+				} catch {
+					return false;
+				}
+			},
+		);
 		return ids[failure === undefined ? latest : held] ?? null;
 	}
 

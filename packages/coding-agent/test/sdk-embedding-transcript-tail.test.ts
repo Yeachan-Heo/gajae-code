@@ -51,7 +51,10 @@ test("does not return the old transcript after the session swaps managers during
 	const { cwd, destination } = await store();
 	const first = SessionManager.create(cwd, destination);
 	const second = SessionManager.create(cwd, destination);
-	cleanups.push(() => first.close(), () => second.close());
+	cleanups.push(
+		() => first.close(),
+		() => second.close(),
+	);
 	first.appendMessage(user("first"));
 	await first.ensureOnDisk();
 	await first.flush();
@@ -62,46 +65,49 @@ test("does not return the old transcript after the session swaps managers during
 });
 
 // Managed sessions on Windows cannot activate cold sidecars.
-test.skipIf(process.platform === "win32")("a cold session keeps its held tail after another process appends", async () => {
-	const { cwd, destination } = await store();
-	const app = SessionManager.create(cwd, destination);
-	cleanups.push(() => app.close().catch(() => {}));
-	const older = app.appendMessage(user("older app turn"));
-	const kept = app.appendMessage(user("kept app turn"));
-	app.appendCompaction("summary", undefined, kept, 1);
-	const own = app.appendMessage(user("app turn"));
-	await app.ensureOnDisk();
-	await app.flush();
-	const file = app.getSessionFile()!;
-	await app.close();
+test.skipIf(process.platform === "win32")(
+	"a cold session keeps its held tail after another process appends",
+	async () => {
+		const { cwd, destination } = await store();
+		const app = SessionManager.create(cwd, destination);
+		cleanups.push(() => app.close().catch(() => {}));
+		const older = app.appendMessage(user("older app turn"));
+		const kept = app.appendMessage(user("kept app turn"));
+		app.appendCompaction("summary", undefined, kept, 1);
+		const own = app.appendMessage(user("app turn"));
+		await app.ensureOnDisk();
+		await app.flush();
+		const file = app.getSessionFile()!;
+		await app.close();
 
-	const previousEagerMax = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
-	SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
-	cleanups.push(async () => {
-		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEagerMax;
-	});
-	const cold = await SessionManager.open(file, destination, undefined, "copy-retain", "enabled");
-	cleanups.push(() => cold.close().catch(() => {}));
-	expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
-	expect(cold.getLeafId()).toBe(own);
+		const previousEagerMax = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		cleanups.push(async () => {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEagerMax;
+		});
+		const cold = await SessionManager.open(file, destination, undefined, "copy-retain", "enabled");
+		cleanups.push(() => cold.close().catch(() => {}));
+		expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		expect(cold.getLeafId()).toBe(own);
 
-	// Another surface resumes the same transcript and continues it while this session stays cold.
-	const terminal = await SessionManager.open(file, destination);
-	const foreign = terminal.appendMessage(user("terminal turn"));
-	await terminal.flush();
-	expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
+		// Another surface resumes the same transcript and continues it while this session stays cold.
+		const terminal = await SessionManager.open(file, destination);
+		const foreign = terminal.appendMessage(user("terminal turn"));
+		await terminal.flush();
+		expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
 
-	const before = cold.getSessionMemoryStats();
-	expect(cold.lastHeldEntryId([kept, older, foreign])).toBe(older);
-	expect(cold.lastHeldEntryId([foreign])).toBeNull();
-	expect(await readEmbeddedTranscriptTail({ sessionManager: cold })).toEqual({ committed: foreign, held: own });
-	// The cold session still holds its own tail and was not hydrated or advanced by the read.
-	expect(cold.getLeafId()).toBe(own);
-	expect(cold.getSessionMemoryStats()).toMatchObject({
-		coldRetirementActive: true,
-		coldEntriesReloaded: before.coldEntriesReloaded,
-	});
-});
+		const before = cold.getSessionMemoryStats();
+		expect(cold.lastHeldEntryId([kept, older, foreign])).toBe(older);
+		expect(cold.lastHeldEntryId([foreign])).toBeNull();
+		expect(await readEmbeddedTranscriptTail({ sessionManager: cold })).toEqual({ committed: foreign, held: own });
+		// The cold session still holds its own tail and was not hydrated or advanced by the read.
+		expect(cold.getLeafId()).toBe(own);
+		expect(cold.getSessionMemoryStats()).toMatchObject({
+			coldRetirementActive: true,
+			coldEntriesReloaded: before.coldEntriesReloaded,
+		});
+	},
+);
 
 /** The transcript's message entries as `[id, parentId]`, in file order. */
 async function messageGraph(file: string) {
