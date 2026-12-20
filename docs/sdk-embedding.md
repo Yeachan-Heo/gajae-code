@@ -820,11 +820,24 @@ input; it does not execute a local command handler.
 
 Both methods accept `onPreflightAcceptCommit?: () => void | Promise<void>`.
 The SDK awaits this callback before admitting the input. A rejected callback
-prevents admission and releases only that invocation's image reservation.
-Cancellation and controller ownership are rechecked after an awaited callback.
-Use this fence to persist an embedder-owned delivery record before execution
-can begin, not as proof that execution or transcript persistence has happened:
-subsequent cancellation or ingress checks can still prevent a run.
+prevents admission, skips `onRunAccepted` and provider work, and releases only
+that invocation's image reservation. Cancellation and controller ownership are
+rechecked after an awaited callback. Use this fence to persist an
+embedder-owned delivery record before execution can begin, not as proof that
+execution or transcript persistence has happened: subsequent cancellation or
+ingress checks can still prevent a run.
+
+Direct `prompt` also accepts `onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>`.
+It fires only after a run is accepted — after `onPreflightAcceptCommit` resolves
+and before `agent_start` and provider work — and may fire again for replacement
+handles of that same logical run. Errors from `onRunAccepted` are contained by
+`AgentSession` and do not fail the prompt.
+
+For a prompt edit, `reviseSession(session, input, runtime)` forwards these two
+callbacks from the host-owned `runtime`, never from request input. If a competing
+turn lands while the commit callback is pending, the revision refuses the edit
+without rolling back that turn. Selecting an existing answer starts no run and
+invokes neither callback.
 
 Retain the original text and attachment payload independently of redacted
 presentation DTOs until a correlated outcome is known. `removed` and its

@@ -664,6 +664,86 @@ describe("SDK same-session native prompt revision", () => {
 		expect(userTexts(model, 1)).toEqual(["original", "pending independent turn"]);
 	});
 
+	it("invokes runtime preflight-commit and run-accepted callbacks in order before provider work", async () => {
+		const original = await prompt("original");
+		const events: string[] = [];
+		const handles: unknown[] = [];
+		const result = await reviseSession(session, input(original.id), {
+			onPreflightAcceptCommit: async () => {
+				events.push("preflight-commit");
+				expect(model.calls).toHaveLength(1);
+			},
+			onRunAccepted: handle => {
+				events.push("run-accepted");
+				handles.push(handle);
+				expect(model.calls).toHaveLength(1);
+			},
+		});
+		expect(events).toEqual(["preflight-commit", "run-accepted"]);
+		expect(handles).toHaveLength(1);
+		expect(handles[0]).toBeDefined();
+		expect(result.status).toBe("completed");
+		expect(model.calls).toHaveLength(2);
+	});
+
+	it("restores the prior leaf and skips provider work when preflight commit rejects", async () => {
+		const original = await prompt("original");
+		const manager = session.sessionManager;
+		const previousLeaf = manager.getLeafId()!;
+		const entries = manager.getEntries();
+		let runAcceptedCalls = 0;
+		await expect(
+			reviseSession(session, input(original.id), {
+				onPreflightAcceptCommit: async () => {
+					throw new Error("durable acceptance refused");
+				},
+				onRunAccepted: () => {
+					runAcceptedCalls += 1;
+				},
+			}),
+		).rejects.toMatchObject({ code: "revision_failed" });
+		expect(runAcceptedCalls).toBe(0);
+		expect(manager.getLeafId()).toBe(previousLeaf);
+		expect(manager.getEntries()).toEqual(entries);
+		expect(model.calls).toHaveLength(1);
+	});
+
+	it("rejects busy without provider work or rollback when a competing turn runs during async preflight commit", async () => {
+		const original = await prompt("original");
+		const manager = session.sessionManager;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let runAcceptedCalls = 0;
+		const revision = reviseSession(session, input(original.id), {
+			onPreflightAcceptCommit: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+			onRunAccepted: () => {
+				runAcceptedCalls += 1;
+			},
+		});
+		let competingLeaf: string | null | undefined;
+		let competingBranch: string[] = [];
+		await entered.promise;
+		try {
+			expect(model.calls).toHaveLength(1);
+			// A competing turn outside this prompt's admission must not be overwritten.
+			await session.agent.prompt("competing turn");
+			competingLeaf = manager.getLeafId();
+			competingBranch = manager.getBranch().map(entry => entry.id);
+		} finally {
+			release.resolve();
+		}
+		await expect(revision).rejects.toMatchObject({ code: "busy" });
+		expect(runAcceptedCalls).toBe(0);
+		expect(model.calls).toHaveLength(2);
+		expect(userTexts(model, 0)).toEqual(["original"]);
+		expect(userTexts(model, 1)).toEqual(["competing turn"]);
+		expect(manager.getLeafId()).toBe(competingLeaf);
+		expect(manager.getBranch().map(entry => entry.id)).toEqual(competingBranch);
+	});
+
 	it("rejects an independent prompt completing during revision settlement instead of returning its assistant ID", async () => {
 		const original = await prompt("original");
 		const settle = session.awaitSessionSettlement.bind(session);
