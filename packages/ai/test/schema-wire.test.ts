@@ -244,9 +244,9 @@ describe("flattenToolRootCombinators over toolWireSchema output", () => {
 		expect(wire).not.toHaveProperty("oneOf");
 	});
 
-	it("flattens a raw JSON-Schema anyOf root carrying an injected intent (_i) field", () => {
-		// Mirrors the real intent-injected wire shape: agent-loop injects `_i` onto a
-		// union root, producing { anyOf, properties:{_i}, required:[_i] } with no root type.
+	it("flattens a raw JSON-Schema anyOf root carrying an injected intent (intent) field", () => {
+		// Mirrors the real intent-injected wire shape: agent-loop injects `intent` onto a
+		// union root, producing { anyOf, properties:{intent}, required:[intent] } with no root type.
 		const wire = wireOf(
 			mkJson({
 				anyOf: [
@@ -263,14 +263,14 @@ describe("flattenToolRootCombinators over toolWireSchema output", () => {
 						additionalProperties: false,
 					},
 				],
-				properties: { _i: { type: "string" } },
-				required: ["_i"],
+				properties: { intent: { type: "string" } },
+				required: ["intent"],
 			}),
 		);
 		expect(wire.type).toBe("object");
 		expect(wire).not.toHaveProperty("anyOf");
 		const properties = wire.properties as Record<string, unknown>;
-		expect(properties._i).toEqual({ type: "string" });
+		expect(properties.intent).toEqual({ type: "string" });
 		expect(properties.action).toBeDefined();
 		expect(properties.x).toBeDefined();
 	});

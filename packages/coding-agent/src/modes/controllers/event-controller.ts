@@ -3,6 +3,7 @@ import { INTENT_FIELD } from "@gajae-code/agent-core";
 import { calculatePromptTokens } from "@gajae-code/agent-core/compaction/compaction";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { parseRateLimitReason } from "@gajae-code/ai/core";
+import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { type Component, Loader, TERMINAL, Text } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
@@ -405,7 +406,7 @@ export class EventController {
 		return true;
 	}
 	#updateWorkingMessageFromIntent(intent: unknown): void {
-		// Streamed JSON can deliver non-string `_i` (object, number, boolean) before
+		// Streamed JSON can deliver non-string `intent` (object, number, boolean) before
 		// schema validation; `?.` only guards null/undefined, so guard the type too.
 		if (typeof intent !== "string") return;
 		const trimmed = intent.trim();
@@ -797,16 +798,17 @@ export class EventController {
 				const args = content.arguments;
 				if (!args || typeof args !== "object") continue;
 				let intent: string | undefined;
-				if (INTENT_FIELD in args) {
+				const intentTool = this.ctx.session.getToolByName(content.name);
+				const ownsIntent = intentTool !== undefined && toolParametersOwnIntentField(intentTool.parameters);
+				if (!ownsIntent && INTENT_FIELD in args) {
 					intent = String(args[INTENT_FIELD]);
 				} else {
 					const cached = this.#toolIntentCache.get(content.id);
 					if (cached?.args === args) intent = cached.intent;
 					else {
-						const tool = this.ctx.session.getToolByName(content.name);
-						if (typeof tool?.intent === "function") {
+						if (typeof intentTool?.intent === "function") {
 							try {
-								intent = tool.intent(args as never)?.trim();
+								intent = intentTool.intent(args as never)?.trim();
 							} catch {
 								// intent function must never break the UI
 							}

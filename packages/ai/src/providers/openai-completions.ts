@@ -81,6 +81,7 @@ import {
 	iterateWithIdleTimeout,
 	resolveOpenAISdkRequestTimeoutMs,
 } from "../utils/idle-iterator";
+import { INTENT_FIELD } from "../utils/intent-field";
 import {
 	attachUnicodeEscapeEvidence,
 	captureUnicodeEscapeEvidence,
@@ -1200,8 +1201,8 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			// Venice can emit an argument label as a wrapperless invocation. This
 			// is not a tool name and must never enter the DSML recovery parser.
 			const malformedVeniceTags = [
-				'<｜DSML｜ invoke name="_i" string="true">',
-				'<|DSML| invoke name="_i" string="true">',
+				`<｜DSML｜ invoke name="${INTENT_FIELD}" string="true">`,
+				`<|DSML| invoke name="${INTENT_FIELD}" string="true">`,
 			];
 			const checkMalformedVenice =
 				model.provider === "venice" &&
@@ -1242,7 +1243,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 						continue;
 					}
 					const candidate = remaining.slice(marker.index + marker.tag.length);
-					// A standalone _i example is ambiguous. The observed broken payload
+					// A standalone intent example is ambiguous. The observed broken payload
 					// continues with a separate named parameter (command, path, code,
 					// input, ...) after the mismatched close.
 					const closer = marker.tag.startsWith("<｜") ? "</｜DSML｜ parameter>" : "</|DSML| parameter>";

@@ -1112,6 +1112,42 @@ describe("agentLoop with AgentMessage", () => {
 		expect(executedParams).toEqual([{ value: "hello" }]);
 	});
 
+	it("derives function-valued tool intent for models without intent-field support", async () => {
+		const executedParams: Record<string, unknown>[] = [];
+		const tool: AgentTool = {
+			name: "derived",
+			label: "Derived",
+			description: "Tool with derived intent",
+			parameters: z.object({ value: z.string() }),
+			intent: () => "Derived intent",
+			async execute(_toolCallId, params) {
+				executedParams.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "done" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "deepseek",
+			id: "deepseek-chat",
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-deepseek", name: "derived", arguments: { value: "hello" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const intents: (string | undefined)[] = [];
+		for await (const event of agentLoop(
+			[createUserMessage("run")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, intentTracing: true },
+			undefined,
+			mock.stream,
+		)) {
+			if (event.type === "tool_execution_start") intents.push(event.intent);
+		}
+		expect(executedParams).toEqual([{ value: "hello" }]);
+		expect(intents).toEqual(["Derived intent"]);
+	});
+
 	it("normalizes intent schemas according to per-tool mode and PI_NO_INTENT", () => {
 		const previousNoIntent = Bun.env.PI_NO_INTENT;
 		try {
@@ -1162,12 +1198,12 @@ describe("agentLoop with AgentMessage", () => {
 			};
 
 			expect(defaultParams.properties?.[INTENT_FIELD]).toEqual({ type: "string" });
-			expect(Object.keys(defaultParams.properties ?? {})[0]).toBe(INTENT_FIELD);
+			expect(Object.keys(defaultParams.properties ?? {})).toEqual(["value", INTENT_FIELD]);
 			expect(defaultParams.required ?? []).not.toContain(INTENT_FIELD);
 			expect(requiredPathParams.properties?.[INTENT_FIELD]).toEqual({ type: "string" });
 			expect(requiredPathParams.required ?? []).toEqual(["path"]);
 			expect(requireParams.properties?.[INTENT_FIELD]).toEqual({ type: "string" });
-			expect(Object.keys(requireParams.properties ?? {})[0]).toBe(INTENT_FIELD);
+			expect(Object.keys(requireParams.properties ?? {})).toEqual(["value", INTENT_FIELD]);
 			expect(requireParams.required ?? []).toContain(INTENT_FIELD);
 			expect(omitParams.properties?.[INTENT_FIELD]).toBeUndefined();
 			expect(omitParams.required ?? []).not.toContain(INTENT_FIELD);
@@ -1195,6 +1231,303 @@ describe("agentLoop with AgentMessage", () => {
 				Bun.env.PI_NO_INTENT = previousNoIntent;
 			}
 		}
+	});
+
+	it("leaves union-root tool schemas untouched instead of adding intent beside anyOf", () => {
+		const unionParameters = {
+			anyOf: [
+				{
+					type: "object",
+					properties: { action: { type: "string", const: "screenshot" } },
+					required: ["action"],
+					additionalProperties: false,
+				},
+			],
+		};
+		const tool: AgentTool = {
+			name: "computer-like",
+			label: "Computer-like",
+			description: "Union-root tool",
+			parameters: unionParameters,
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		};
+		const normalized = normalizeTools([tool], true)?.[0];
+		expect(normalized?.parameters).toEqual(unionParameters);
+		expect((normalized?.parameters as { properties?: unknown }).properties).toBeUndefined();
+	});
+
+	it("preserves a tool-owned intent argument instead of stripping it", async () => {
+		const executed: Record<string, unknown>[] = [];
+		const tool: AgentTool = {
+			name: "own-intent",
+			label: "Own intent",
+			description: "Tool with its own intent argument",
+			parameters: z.object({ intent: z.string(), value: z.string() }),
+			execute: async (_toolCallId, params) => {
+				executed.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		const normalized = normalizeTools([tool], true)?.[0];
+		const properties = (normalized?.parameters as { properties?: Record<string, unknown> }).properties ?? {};
+		expect(properties.intent).toBeDefined();
+		expect(Object.keys(properties)).toEqual(["intent", "value"]);
+
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-own",
+							name: "own-intent",
+							arguments: { intent: "tool-owned", value: "x" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		expect(executed).toEqual([{ intent: "tool-owned", value: "x" }]);
+	});
+
+	it("preserves an intent argument declared in a union branch through validation and execution", async () => {
+		const executed: Record<string, unknown>[] = [];
+		const parameters = {
+			anyOf: [
+				{
+					type: "object",
+					properties: { action: { type: "string", const: "screenshot" }, intent: { type: "string" } },
+					required: ["action", "intent"],
+					additionalProperties: false,
+				},
+				{
+					type: "object",
+					properties: { action: { type: "string", const: "click" }, intent: { type: "integer" } },
+					required: ["action", "intent"],
+					additionalProperties: false,
+				},
+			],
+		};
+		const tool: AgentTool = {
+			name: "union-owned",
+			label: "Union-owned intent",
+			description: "Union tool whose branch owns intent",
+			parameters,
+			execute: async (_toolCallId, params) => {
+				executed.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		const normalized = normalizeTools([tool], true)?.[0];
+		expect(normalized?.parameters).toEqual(parameters);
+
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-union-own",
+							name: "union-owned",
+							arguments: { action: "screenshot", intent: "User asked for a screenshot" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		expect(executed).toEqual([{ action: "screenshot", intent: "User asked for a screenshot" }]);
+	});
+
+	it("preserves an intent argument declared in a referenced union branch through validation and execution", async () => {
+		const executed: Record<string, unknown>[] = [];
+		const parameters = {
+			$defs: {
+				Screenshot: {
+					type: "object",
+					properties: { action: { type: "string", const: "screenshot" }, intent: { type: "string" } },
+					required: ["action", "intent"],
+					additionalProperties: false,
+				},
+				Click: {
+					type: "object",
+					properties: { action: { type: "string", const: "click" } },
+					required: ["action"],
+					additionalProperties: false,
+				},
+			},
+			anyOf: [{ $ref: "#/$defs/Screenshot" }, { $ref: "#/$defs/Click" }],
+		};
+		const tool: AgentTool = {
+			name: "referenced-union-owned",
+			label: "Referenced union-owned intent",
+			description: "Union tool whose referenced branch owns intent",
+			parameters,
+			execute: async (_toolCallId, params) => {
+				executed.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		const normalized = normalizeTools([tool], true)?.[0];
+		expect(normalized?.parameters).toEqual(parameters);
+
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-referenced-union-own",
+							name: "referenced-union-owned",
+							arguments: { action: "screenshot", intent: "User asked for a screenshot" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		expect(executed).toEqual([{ action: "screenshot", intent: "User asked for a screenshot" }]);
+	});
+
+	it("preserves a required intent declared only in one union branch", async () => {
+		const executed: Record<string, unknown>[] = [];
+		const parameters = {
+			oneOf: [
+				{ type: "object", properties: { action: { const: "screenshot" } }, required: ["action", "intent"] },
+				{ type: "object", properties: { action: { const: "click" } }, required: ["action"] },
+			],
+		};
+		const tool: AgentTool = {
+			name: "union-required-intent",
+			label: "Union required intent",
+			description: "Union tool requiring intent in one branch",
+			parameters,
+			execute: async (_toolCallId, params) => {
+				executed.push(params as Record<string, unknown>);
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		expect(normalizeTools([tool], true)?.[0]?.parameters).toEqual(parameters);
+
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-union-required-intent",
+							name: "union-required-intent",
+							arguments: { action: "screenshot", intent: "capture the chart" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		expect(executed).toEqual([{ action: "screenshot", intent: "capture the chart" }]);
+	});
+
+	it("uses the shared PI_NO_INTENT predicate for schema injection and dispatch extraction", async () => {
+		const previousNoIntent = Bun.env.PI_NO_INTENT;
+		try {
+			for (const value of ["1", "true", "yes", "on"]) {
+				delete Bun.env.PI_NO_INTENT;
+				const parameters = {
+					type: "object",
+					properties: { value: { type: "string" } },
+					additionalProperties: true,
+				};
+				const tool: AgentTool = {
+					name: "echo",
+					label: "Echo",
+					description: "Echo a value",
+					parameters,
+					execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+				};
+				const enabled = normalizeTools([tool], true)?.[0]?.parameters as {
+					properties?: Record<string, unknown>;
+				};
+				expect(enabled.properties?.[INTENT_FIELD]).toBeDefined();
+
+				Bun.env.PI_NO_INTENT = value;
+				const disabled = normalizeTools([tool], true)?.[0]?.parameters as {
+					properties?: Record<string, unknown>;
+				};
+				expect(disabled.properties?.[INTENT_FIELD], value).toBeUndefined();
+
+				const intents: Array<string | undefined> = [];
+				const mock = createMockModel({
+					responses: [
+						{
+							content: [
+								{
+									type: "toolCall",
+									id: "tc-no-intent",
+									name: "echo",
+									arguments: { value: "x", intent: "Stray narration" },
+								},
+							],
+						},
+						{ content: ["done"] },
+					],
+				});
+				const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+				const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+				for await (const event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+					if (event.type === "tool_execution_start") intents.push(event.intent);
+				}
+				expect(intents, value).toEqual([undefined]);
+			}
+		} finally {
+			if (previousNoIntent === undefined) delete Bun.env.PI_NO_INTENT;
+			else Bun.env.PI_NO_INTENT = previousNoIntent;
+		}
+	});
+
+	it("suppresses intent schema injection for DeepSeek models", async () => {
+		const tool: AgentTool = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo a value",
+			parameters: { type: "object", properties: { value: { type: "string" } } },
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		};
+		const mock = createMockModel({
+			provider: "deepseek",
+			id: "deepseek-v4.1-flash",
+			responses: [{ content: ["ok"] }],
+		});
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter, intentTracing: true };
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		const parameters = mock.calls[0]?.context.tools?.[0]?.parameters as {
+			properties?: Record<string, unknown>;
+		};
+		expect(parameters?.properties).toEqual({ value: { type: "string" } });
+		expect(parameters?.properties?.[INTENT_FIELD]).toBeUndefined();
 	});
 
 	it("runs shared tools in parallel and emits completion-ordered results", async () => {
