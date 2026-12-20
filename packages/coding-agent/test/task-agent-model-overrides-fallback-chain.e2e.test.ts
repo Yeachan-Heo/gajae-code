@@ -73,6 +73,7 @@ function configuredDiscoveryProvenance(authEvidence: string, endpoint: string): 
 		api: "openai-completions",
 		apiByModelPrefix: [],
 		modelsDevProvider: "",
+		metadataParserPolicy: "advertised-metadata-v1",
 	});
 	return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 }
