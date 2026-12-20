@@ -471,7 +471,26 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(native.steps.some(step => step.uses?.includes("dtolnay/rust-toolchain"))).toBe(true);
 		const restore = namedStep(native, "Restore validated native addon cache");
 		expect(restore.uses).toContain("actions/cache/restore");
-		expect(String(restore.with?.key)).toContain("native-addon-v1-${{ matrix.target }}-${{ hashFiles('crates/**'");
+		const restoreKey = String(restore.with?.key);
+		expect(restoreKey).toContain("native-addon-v1-${{ matrix.target }}-${{ hashFiles(");
+		const cacheInputs = restoreKey.match(/hashFiles\(([^)]*)\)/)?.[1] ?? "";
+		for (const input of [
+			"package.json",
+			"bun.lock",
+			"bunfig.toml",
+			".github/darwin-arm64/.bun-version",
+			"crates/**",
+			"Cargo.toml",
+			"Cargo.lock",
+			"rust-toolchain.toml",
+			".cargo/**",
+			"packages/natives/package.json",
+			"packages/natives/scripts/**",
+			"packages/natives/native/index.d.ts",
+			"scripts/ci-build-native.ts",
+		]) {
+			expect(cacheInputs).toContain(`'${input}'`);
+		}
 		const build = namedStep(native, "Build required native addon variant");
 		expect(build.run).toBe("bun run ci:build:native");
 		expect(requiredEnvValue(build, "TARGET_PLATFORM")).toBe("${{ matrix.platform }}");
@@ -483,6 +502,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(verify.run).toContain("--verify packages/natives/native");
 		const save = namedStep(native, "Save validated native addon cache");
 		expect(String(save.if)).toContain("github.ref == 'refs/heads/dev'");
+		expect(String(save.with?.key)).toBe(restoreKey);
 		const upload = namedStep(native, "Upload native addon");
 		expect(upload.with?.name).toBe("dev-native-${{ github.run_id }}-${{ matrix.target }}");
 		expect(matrix.needs).toEqual(["gjc-state-gates-relevance", "native-build", "resolve-effective-base"]);

@@ -605,9 +605,9 @@ function isNativeProducerTask(task: Task): boolean {
 // Static conservative classification for changed test files. A test is only
 // moved to the fast non-native lane when its complete static import closure is
 // resolvable and never reaches the native addon (`@gajae-code/natives` or
-// `packages/natives`). Unresolvable imports, package-wide suites and non-literal
-// require/import calls stay on the native lane so a missing addon can never fail
-// a shard that actually loads it.
+// `packages/natives`). Unresolvable imports, package-wide suites, non-literal
+// require/import calls, and subprocess launchers stay on the native lane so a
+// missing addon can never fail a shard that actually loads it.
 const nativeTestScanCache = new Map<string, boolean>();
 
 function sourceHasNonLiteralNativeLoader(source: string): boolean {
@@ -615,6 +615,17 @@ function sourceHasNonLiteralNativeLoader(source: string): boolean {
 	// Non-literal require/import calls can hide a native dependency. Literal calls
 	// are resolved through scanImports; only the dynamic form forces the native lane.
 	return /(?:^|[^\w.$])(?:require|import)\s*\(\s*[^"'`\s)]/.test(source);
+}
+
+// A child process is not part of the static import closure, and its entrypoint can
+// load native bindings the parent test never imports. Keep every subprocess
+// launcher on the native lane rather than assume its child is native-free.
+function sourceLaunchesSubprocess(source: string): boolean {
+	if (/\bBun\s*\??\.\s*(?:spawn|spawnSync)\b/.test(source)) return true;
+	if (/["'](?:node:)?child_process["']/.test(source)) return true;
+	// Bun shell (`import { $ } from "bun"`) launches shell subprocesses.
+	const bunImport = source.match(/\bimport\s*\{([^}]*)\}\s*from\s*["']bun["']/);
+	return bunImport !== null && /(?:^|[\s,])\$(?:[\s,]|$)/.test(bunImport[1]!);
 }
 
 function resolveLocalImport(specifier: string, fromFile: string): string | null {
@@ -699,7 +710,7 @@ function testFileTransitivelyNeedsNative(target: string): boolean {
 			}
 			if (!/\.(?:ts|tsx|js|jsx|mts|mjs|cjs)$/.test(modulePath)) continue;
 			const source = fsSync.readFileSync(modulePath, "utf8");
-			if (sourceHasNonLiteralNativeLoader(source)) {
+			if (sourceHasNonLiteralNativeLoader(source) || sourceLaunchesSubprocess(source)) {
 				needsNative = true;
 				break;
 			}

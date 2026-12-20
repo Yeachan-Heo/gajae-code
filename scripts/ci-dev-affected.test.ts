@@ -227,7 +227,8 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain("has_darwin_arm64_tab_worker_smoke: ${{ steps.plan.outputs.has_darwin_arm64_tab_worker_smoke }}");
 		expect(workflow).toContain("affected-darwin-arm64-tab-worker-smoke:");
 		expect(workflow).toContain("runs-on: macos-15");
-		expect(workflow).toContain("pattern: dev-native-${{ github.run_id }}-darwin-arm64-*");
+		expect(workflow).toContain("pattern: dev-native-${{ github.run_id }}-darwin-arm64");
+		expect(workflow).not.toContain("pattern: dev-native-${{ github.run_id }}-darwin-arm64-*");
 		expect(workflow).toContain("TARGET_PLATFORM: ${{ matrix.platform }}");
 		expect(workflow).toContain("TARGET_ARCH: ${{ matrix.arch }}");
 		expect(workflow).toContain("process.platform");
@@ -2228,6 +2229,15 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		const entries = describeTasks(tasks);
 		const cliShard = entries.find(entry => entry.key === "test:packages/coding-agent/test/cli.test.ts");
 		expect(cliShard?.native).toBe(true);
+	});
+
+	test("subprocess-launching tests stay on the native lane even when their import closure is native-free", () => {
+		const testFile = "packages/coding-agent/test/session-state-lock-debris-subprocess.test.ts";
+		const tasks = planTargetedTasks([testFile], targetingPackages, [testFile]);
+		const keys = tasks.map(task => task.key);
+		expect(keys).toContain(`test:${testFile}`);
+		expect(keys.filter(key => key === "native-linux-x64" || key === "native-build")).toEqual(["native-linux-x64"]);
+		expect(describeTasks(tasks).find(entry => entry.key === `test:${testFile}`)?.native).toBe(true);
 	});
 });
 

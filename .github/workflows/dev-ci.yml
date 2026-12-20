@@ -338,7 +338,7 @@ jobs:
             packages/natives/native/${{ matrix.addon }}
             packages/natives/native/${{ matrix.addon }}.provenance.json
             packages/natives/native/${{ matrix.addon }}.build.json
-          key: native-addon-v1-${{ matrix.target }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**', 'packages/natives/native/index.d.ts', 'scripts/ci-build-native.ts') }}
+          key: native-addon-v1-${{ matrix.target }}-${{ hashFiles('package.json', 'bun.lock', 'bunfig.toml', '.github/darwin-arm64/.bun-version', 'crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**', 'packages/natives/native/index.d.ts', 'scripts/ci-build-native.ts') }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         if: ${{ steps.native_cache.outputs.cache-hit != 'true' }}
         with:
@@ -394,7 +394,7 @@ jobs:
             packages/natives/native/${{ matrix.addon }}
             packages/natives/native/${{ matrix.addon }}.provenance.json
             packages/natives/native/${{ matrix.addon }}.build.json
-          key: native-addon-v1-${{ matrix.target }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**', 'packages/natives/native/index.d.ts', 'scripts/ci-build-native.ts') }}
+          key: native-addon-v1-${{ matrix.target }}-${{ hashFiles('package.json', 'bun.lock', 'bunfig.toml', '.github/darwin-arm64/.bun-version', 'crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**', 'packages/natives/native/index.d.ts', 'scripts/ci-build-native.ts') }}
       - name: Upload native addon
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
@@ -953,7 +953,7 @@ jobs:
       - name: Download native addon (darwin-arm64)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
-          pattern: dev-native-${{ github.run_id }}-darwin-arm64-*
+          pattern: dev-native-${{ github.run_id }}-darwin-arm64
           path: packages/natives/native
           merge-multiple: true
       - name: Verify downloaded native provenance
