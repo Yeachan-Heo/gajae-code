@@ -176,7 +176,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain(
 			"    name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.head_sha != '') || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null)) && 'Not code evidence - affected validation skipped' || 'Affected path validation' }}",
 		);
-		expect(workflow).toContain("needs: [affected-evidence-producer, affected-plan, affected-native, affected-shards, ci-meta-tests, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]");
+		expect(workflow).toContain("needs: [affected-evidence-producer, affected-plan, native-build, affected-shards, affected-fast-shards, ci-meta-tests, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]");
 		expect(workflow).toContain("artifact_id: ${{ steps.upload-evidence.outputs.artifact-id }}");
 		expect(workflow).toContain("artifact_digest: ${{ steps.upload-evidence.outputs.artifact-digest }}");
 		expect(workflow).toContain("artifact-ids: ${{ needs.affected-evidence-producer.outputs.artifact_id }}");
@@ -227,8 +227,9 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain("has_darwin_arm64_tab_worker_smoke: ${{ steps.plan.outputs.has_darwin_arm64_tab_worker_smoke }}");
 		expect(workflow).toContain("affected-darwin-arm64-tab-worker-smoke:");
 		expect(workflow).toContain("runs-on: macos-15");
-		expect(workflow).toContain("TARGET_PLATFORM: darwin");
-		expect(workflow).toContain("TARGET_ARCH: arm64");
+		expect(workflow).toContain("pattern: dev-native-${{ github.run_id }}-darwin-arm64-*");
+		expect(workflow).toContain("TARGET_PLATFORM: ${{ matrix.platform }}");
+		expect(workflow).toContain("TARGET_ARCH: ${{ matrix.arch }}");
 		expect(workflow).toContain("process.platform");
 		expect(workflow).toContain("process.arch");
 		expect(workflow).toContain(
@@ -253,7 +254,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 	test("routes the Windows session-path regression suite onto windows-latest and requires it", async () => {
 		const workflow = await Bun.file(path.join(import.meta.dir, "..", ".github", "workflows", "dev-ci.yml")).text();
 		expect(workflow).toContain("has_windows_session_path: ${{ steps.plan.outputs.has_windows_session_path }}");
-		const windowsJob = workflow.slice(workflow.indexOf("  windows-dev-doctor:"), workflow.indexOf("\n  affected-native:"));
+		const windowsJob = workflow.slice(workflow.indexOf("  windows-dev-doctor:"), workflow.indexOf("\n  windows-native-build-toolchain:"));
 		expect(windowsJob).toContain("runs-on: windows-latest");
 		expect(windowsJob).toContain("needs.affected-plan.outputs.has_windows_session_path == 'true'");
 		expect(windowsJob).toContain("Windows session-path canonicalization regression\n        shell: pwsh\n        run: |");
@@ -269,8 +270,10 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/sdk-session-index-lock-contention.test.ts");
 		const authorityRegressionCommand = "bun test ./packages/coding-agent/test/sdk-secure-local-authority.windows.test.ts";
 		expect(windowsJob).toContain(`${authorityRegressionCommand}\n          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`);
-		expect(windowsJob).toContain("run: bun run ci:build:native");
-		expect(windowsJob.indexOf(authorityRegressionCommand)).toBeGreaterThan(windowsJob.indexOf("run: bun run ci:build:native"));
+		expect(windowsJob).toContain("pattern: dev-native-${{ github.run_id }}-win32-x64-*");
+		const nativeVerifyCommand = "bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native";
+		expect(windowsJob).toContain(nativeVerifyCommand);
+		expect(windowsJob.indexOf(authorityRegressionCommand)).toBeGreaterThan(windowsJob.indexOf(nativeVerifyCommand));
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/file-lock-empty-dir.test.ts");
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/doctor-plugin-restore.test.ts");
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/file-lock-signed-identity.test.ts");
@@ -820,6 +823,33 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		expect(matrix.include.every((shard: { key: string }) => shard.key !== "native-linux-x64")).toBe(true);
 	});
 
+	test("--matrix-json emits split fast/native shard and native build matrices", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-native-matrix-"));
+		tempDirs.push(tempDir);
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const { stdout, exitCode } = await runScript(["--matrix-json"], "crates/pi-natives/src/lib.rs", {
+			GITHUB_OUTPUT: outputFile,
+		});
+		expect(exitCode).toBe(0);
+		const entries = JSON.parse(stdout.trim()) as Array<{ key: string; native: boolean; nativeBuild: boolean }>;
+		expect(entries.some(entry => entry.key === "rust-check" && entry.native === false)).toBe(true);
+		const output = await Bun.file(outputFile).text();
+		const line = (name: string) => output.split("\n").find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
+		expect(line("has_native_build")).toBe("true");
+		expect(line("has_fast_tasks")).toBe("true");
+		expect(line("has_native_tasks")).toBe("true");
+		const fast = JSON.parse(line("matrix_fast") ?? "{}") as { include: Array<{ key: string; slot: number }> };
+		const native = JSON.parse(line("matrix_native_shards") ?? "{}") as { include: Array<{ key: string; slot: number }> };
+		expect(fast.include.some(shard => shard.key === "rust-check")).toBe(true);
+		expect(native.include.every(shard => typeof shard.slot === "number")).toBe(true);
+		const build = JSON.parse(line("native_build_matrix") ?? "{}") as { include: Array<{ target: string; addon: string }> };
+		expect(build.include.map(entry => entry.target)).toEqual(["linux-x64-baseline", "linux-x64-modern"]);
+		expect(build.include.map(entry => entry.addon)).toEqual([
+			"pi_natives.linux-x64-baseline.node",
+			"pi_natives.linux-x64-modern.node",
+		]);
+	});
+
 	test("--matrix-json excludes the legacy native producer from docs-only shards", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-docs-matrix-"));
 		tempDirs.push(tempDir);
@@ -1341,7 +1371,7 @@ describe("planTargetedTasks PR-mode targeting", () => {
 		expect(keys).not.toContain("test:packages/coding-agent/test/sdk/index.test.ts");
 		expect(keys).not.toContain("test:packages/coding-agent/test/other/index.test.ts");
 		expect(describeTasks(tasks).find(entry => entry.key === "check:@gajae-code/coding-agent")).toMatchObject({
-			native: true,
+			native: false,
 			nativeBuild: false,
 		});
 	});

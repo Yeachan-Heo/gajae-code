@@ -204,7 +204,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 				const implicitSuccess = job.if?.includes("always()") || (job.needs ?? []).every(dependency => needs[dependency].result === "success");
 				const enabled = implicitSuccess && Boolean(evaluate(job.if ?? "true"));
 				if (enabled) scheduled.push(name);
-				needs[name] = { result: enabled ? "success" : "skipped", outputs: enabled ? { relevant: "true", has_native: "true", has_tasks: "true" } : {} };
+				needs[name] = { result: enabled ? "success" : "skipped", outputs: enabled ? { relevant: "true", has_native: "true", has_tasks: "true", has_fast_tasks: "true", has_native_tasks: "true", has_native_build: "true", native_build_matrix: JSON.stringify({ include: [] }) } : {} };
 			}
 			// Metadata-only edits skip the DAG entirely (no code changes).
 			if (scenario.skip) expect({ scenario: scenario.name, scheduled }).toEqual({ scenario: scenario.name, scheduled: [] });
@@ -212,6 +212,8 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			else {
 				expect(scheduled).toContain("affected-plan");
 				expect(scheduled).toContain("affected-shards");
+				expect(scheduled).toContain("affected-fast-shards");
+				expect(scheduled).toContain("native-build");
 				expect(scheduled).toContain("gjc-state-gates-matrix");
 			}
 		}
@@ -372,7 +374,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 	test("binds stable virtual integration admission to an authoritative terminal-green base", async () => {
 		const d = await workflow();
 		const virtual = requiredJob(d, "virtual-integration");
-		expect(virtual.needs).toEqual(["affected-plan", "affected"]);
+		expect(virtual.needs).toEqual(["affected-plan", "affected", "native-build"]);
 		expect(virtual.if).toBe("${{ always() && ((github.event_name == 'pull_request' && needs.affected.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.head_sha != '')) }}");
 		expect(requiredEnvValue(virtual, "CI_VI_HEAD_SHA")).toBe("${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.head_sha }}");
 		expect(requiredEnvValue(virtual, "CI_VI_REQUIRED")).toBe("${{ github.event_name == 'workflow_dispatch' && 'true' || needs.affected-plan.outputs.has_risk_canaries }}");
@@ -459,24 +461,33 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 	});
 	test("builds and restores Linux native addons before GJC state-gate shards", async () => {
 		const d = await workflow();
-		const native = requiredJob(d, "gjc-state-gates-native");
+		const native = requiredJob(d, "native-build");
 		const matrix = requiredJob(d, "gjc-state-gates-matrix");
+		expect(native.needs).toEqual(["affected-plan"]);
+		expect(native.if).toBe("${{ needs.affected-plan.outputs.has_native_build == 'true' }}");
+		const nativeStrategy = (d.jobs["native-build"] as unknown as { strategy?: { matrix?: string } }).strategy;
+		expect(nativeStrategy?.matrix).toContain("needs.affected-plan.outputs.native_build_matrix");
 		expect(native.steps.some(step => step.uses?.includes("actions/checkout"))).toBe(true);
 		expect(native.steps.some(step => step.uses?.includes("dtolnay/rust-toolchain"))).toBe(true);
-		const build = namedStep(native, "Build required Linux native addon variants");
+		const restore = namedStep(native, "Restore validated native addon cache");
+		expect(restore.uses).toContain("actions/cache/restore");
+		expect(String(restore.with?.key)).toContain("native-addon-v1-${{ matrix.target }}-${{ hashFiles('crates/**'");
+		const build = namedStep(native, "Build required native addon variant");
 		expect(build.run).toBe("bun run ci:build:native");
-		expect(requiredEnvValue(build, "TARGET_PLATFORM")).toBe("linux");
-		expect(requiredEnvValue(build, "TARGET_ARCH")).toBe("x64");
-		expect(requiredEnvValue(build, "TARGET_VARIANTS")).toBe("baseline modern");
-		const verify = namedStep(native, "Verify required native addon variants");
-		expect(verify.run).toContain("pi_natives.linux-x64-baseline.node");
-		expect(verify.run).toContain("pi_natives.linux-x64-modern.node");
-		const upload = namedStep(native, "Upload state-gate native addon(s)");
-		expect(upload.with?.name).toBe("dev-state-gates-native-${{ github.run_id }}");
-		expect(native.needs).toEqual(["gjc-state-gates-relevance"]);
-		expect(matrix.needs).toEqual(["gjc-state-gates-relevance", "gjc-state-gates-native", "resolve-effective-base"]);
+		expect(requiredEnvValue(build, "TARGET_PLATFORM")).toBe("${{ matrix.platform }}");
+		expect(requiredEnvValue(build, "TARGET_ARCH")).toBe("${{ matrix.arch }}");
+		expect(requiredEnvValue(build, "TARGET_VARIANTS")).toBe("${{ matrix.variant }}");
+		const verify = namedStep(native, "Verify required native addon variant");
+		expect(verify.run).toContain("matrix.addon");
+		expect(verify.run).toContain("--rebuild-from-sidecars packages/natives/native");
+		expect(verify.run).toContain("--verify packages/natives/native");
+		const save = namedStep(native, "Save validated native addon cache");
+		expect(String(save.if)).toContain("github.ref == 'refs/heads/dev'");
+		const upload = namedStep(native, "Upload native addon");
+		expect(upload.with?.name).toBe("dev-native-${{ github.run_id }}-${{ matrix.target }}");
+		expect(matrix.needs).toEqual(["gjc-state-gates-relevance", "native-build", "resolve-effective-base"]);
 		const download = namedStep(matrix, "Download state-gate native addon(s)");
-		expect(download.with?.name).toBe("dev-state-gates-native-${{ github.run_id }}");
+		expect(download.with?.pattern).toBe("dev-native-${{ github.run_id }}-linux-x64-*");
 		expect(download.with?.path).toBe("packages/natives/native");
 		const matrixVerify = namedStep(matrix, "Verify state-gate native addon variants");
 		expect(matrixVerify.run).toContain("pi_natives.linux-x64-baseline.node");

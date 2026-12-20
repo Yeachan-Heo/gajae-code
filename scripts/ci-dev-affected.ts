@@ -602,25 +602,171 @@ function isNativeProducerTask(task: Task): boolean {
 	return task.capabilities?.nativeProducer ?? isNativeBuildKey(task.key);
 }
 
+// Static conservative classification for changed test files. A test is only
+// moved to the fast non-native lane when its complete static import closure is
+// resolvable and never reaches the native addon (`@gajae-code/natives` or
+// `packages/natives`). Unresolvable imports, package-wide suites and non-literal
+// require/import calls stay on the native lane so a missing addon can never fail
+// a shard that actually loads it.
+const nativeTestScanCache = new Map<string, boolean>();
+
+function sourceHasNonLiteralNativeLoader(source: string): boolean {
+	if (source.includes("@gajae-code/natives") || source.includes("pi_natives")) return true;
+	// Non-literal require/import calls can hide a native dependency. Literal calls
+	// are resolved through scanImports; only the dynamic form forces the native lane.
+	return /(?:^|[^\w.$])(?:require|import)\s*\(\s*[^"'`\s)]/.test(source);
+}
+
+function resolveLocalImport(specifier: string, fromFile: string): string | null {
+	const base = specifier.startsWith(".") ? path.resolve(path.dirname(fromFile), specifier) : null;
+	if (!base) return null;
+	const candidates = [
+		base,
+		`${base}.ts`,
+		`${base}.tsx`,
+		`${base}.js`,
+		`${base}.jsx`,
+		`${base}.mts`,
+		`${base}.mjs`,
+		path.join(base, "index.ts"),
+		path.join(base, "index.tsx"),
+		path.join(base, "index.js"),
+	];
+	for (const candidate of candidates) {
+		try {
+			if (fsSync.statSync(candidate).isFile()) return candidate;
+		} catch {
+			// try next candidate
+		}
+	}
+	return null;
+}
+
+function resolveWorkspacePackageImport(specifier: string): string | null {
+	const remainder = specifier.slice("@gajae-code/".length);
+	const [packageName, ...subpath] = remainder.split("/");
+	if (!packageName) return null;
+	const packageDir = path.join(repoRoot, "packages", packageName);
+	if (subpath.length === 0) {
+		for (const candidate of [
+			path.join(packageDir, "src", "index.ts"),
+			path.join(packageDir, "src", "index.tsx"),
+			path.join(packageDir, "index.ts"),
+		]) {
+			try {
+				if (fsSync.statSync(candidate).isFile()) return candidate;
+			} catch {
+				// try next candidate
+			}
+		}
+		return null;
+	}
+	const subpathBase = path.join(packageDir, "src", ...subpath);
+	for (const candidate of [
+		subpathBase,
+		`${subpathBase}.ts`,
+		`${subpathBase}.tsx`,
+		`${subpathBase}.js`,
+		path.join(subpathBase, "index.ts"),
+		path.join(subpathBase, "index.tsx"),
+	]) {
+		try {
+			if (fsSync.statSync(candidate).isFile()) return candidate;
+		} catch {
+			// try next candidate
+		}
+	}
+	return null;
+}
+
+function testFileTransitivelyNeedsNative(target: string): boolean {
+	const cached = nativeTestScanCache.get(target);
+	if (cached !== undefined) return cached;
+	const entry = path.join(repoRoot, target);
+	let needsNative = true;
+	try {
+		if (!fsSync.statSync(entry).isFile()) throw new Error("missing test file");
+		const seen = new Set<string>();
+		const queue = [entry];
+		needsNative = false;
+		while (queue.length > 0 && !needsNative) {
+			const modulePath = queue.pop()!;
+			if (seen.has(modulePath)) continue;
+			seen.add(modulePath);
+			if (seen.size > 500) {
+				needsNative = true;
+				break;
+			}
+			if (!/\.(?:ts|tsx|js|jsx|mts|mjs|cjs)$/.test(modulePath)) continue;
+			const source = fsSync.readFileSync(modulePath, "utf8");
+			if (sourceHasNonLiteralNativeLoader(source)) {
+				needsNative = true;
+				break;
+			}
+			const loader = modulePath.endsWith(".tsx") ? "tsx" : modulePath.endsWith(".jsx") ? "jsx" : modulePath.endsWith(".js") || modulePath.endsWith(".mjs") || modulePath.endsWith(".cjs") ? "js" : "ts";
+			const imports = new Bun.Transpiler({ loader }).scanImports(source) as Array<{ kind: string; path: string }>;
+			for (const entryImport of imports) {
+				const specifier = entryImport.path;
+				if (specifier.startsWith("@gajae-code/natives")) {
+					needsNative = true;
+					break;
+				}
+				if (specifier.startsWith("node:") || specifier.startsWith("bun:")) continue;
+				if (specifier.startsWith(".")) {
+					const resolved = resolveLocalImport(specifier, modulePath);
+					if (resolved === null) {
+						// Generated or conditional relative imports are not provably native-free.
+						needsNative = true;
+						break;
+					}
+					queue.push(resolved);
+					continue;
+				}
+				if (specifier.startsWith("@gajae-code/")) {
+					const resolved = resolveWorkspacePackageImport(specifier);
+					if (resolved === null) {
+						needsNative = true;
+						break;
+					}
+					queue.push(resolved);
+					continue;
+				}
+				// External npm packages do not load the repository native addon.
+			}
+		}
+	} catch {
+		needsNative = true;
+	}
+	nativeTestScanCache.set(target, needsNative);
+	return needsNative;
+}
+
+function testTaskNeedsNative(key: string): boolean {
+	const target = key.slice("test:".length);
+	// Package-wide suites include runtime tests; only a single changed test file
+	// can be proven native-free by its import closure.
+	if (target.startsWith("@gajae-code/") || !/\.test\.tsx?$/.test(target)) return true;
+	return testFileTransitivelyNeedsNative(target);
+}
+
 // Tasks that load the @gajae-code/natives addon at runtime and therefore need a
 // prebuilt `.node` present in `packages/natives/native/`. By construction (see
 // planTasks) every such task only appears in a plan that also includes a native
 // build task, so the shard can always download the artifact built once upstream.
 function taskNeedsNative(key: string): boolean {
+	if (key.startsWith("test:")) return testTaskNeedsNative(key);
 	return (
 		key === "python-test" ||
 		key === "root-test" ||
 		key === "root-test:release" ||
 		key === "release-publish-contract" ||
 		key === "root-check" ||
-		key === "check:@gajae-code/coding-agent" ||
 		key === "cli-smoke" ||
 		key === "runtime-check" ||
 		key === "wrapper-version" ||
 		key === "deep-interview-definitions" ||
 		key === "deep-interview-runtime" ||
-		key === "sdk-package-smoke" ||
-		key.startsWith("test:")
+		key === "sdk-package-smoke"
 	);
 }
 
@@ -787,6 +933,78 @@ export function needsWindowsSessionPathRegression(paths: readonly string[]): boo
 	return paths.some(isWindowsSessionPathRegressionPath);
 }
 
+function containsAnyPathFragment(paths: readonly string[], fragments: readonly string[]): boolean {
+	return fragments.some(fragment => paths.some(changedPath => changedPath.includes(fragment)));
+}
+
+// Keep these predicates aligned with the job-level windows-* `if:` expressions in
+// dev-ci.yml: the native build matrix must include the win32 variant exactly when
+// one of those jobs will download it.
+export function needsWindowsDevDoctor(paths: readonly string[]): boolean {
+	return (
+		needsWindowsSessionPathRegression(paths) ||
+		containsAnyPathFragment(paths, [
+			"packages/coding-agent/src/cli/install-activation.ts",
+			"packages/coding-agent/test/acl-diagnostic.test.ts",
+			"scripts/dev-link",
+			"packages/coding-agent/src/session/blob-store.ts",
+			"packages/coding-agent/src/session/session-manager.ts",
+			"packages/coding-agent/src/capability/fs.ts",
+			"packages/coding-agent/test/pr-4834-home-isolation.test.ts",
+			"packages/coding-agent/test/session/resident-cache-win32-gate.windows.test.ts",
+			"packages/coding-agent/src/cli/doctor",
+			"packages/coding-agent/test/doctor-windows-repair-gate.test.ts",
+			"packages/coding-agent/src/config/file-lock.ts",
+			"packages/coding-agent/test/file-lock-empty-dir.test.ts",
+			"crates/pi-natives/src/path_identity.rs",
+		])
+	);
+}
+
+export function needsWindowsNativeToolchain(paths: readonly string[]): boolean {
+	return containsAnyPathFragment(paths, [
+		"packages/natives/scripts/build-native.ts",
+		"packages/natives/scripts/rust-toolchain-path.ts",
+		"packages/natives/test/build-native-profile.test.ts",
+		"scripts/ci-build-native.ts",
+	]);
+}
+
+export function needsWindowsTelegramSafety(paths: readonly string[]): boolean {
+	return containsAnyPathFragment(paths, [
+		"telegram-daemon",
+		"chat-daemon-control.ts",
+		"packages/coding-agent/src/sdk/broker/process-incarnation.ts",
+		"daemon-control.test.ts",
+		"notifications-telegram-daemon.test.ts",
+		"chat-daemon",
+		"crates/pi-natives/src/path_identity.rs",
+		"crates/pi-natives/src/ps.rs",
+		"crates/pi-shell/src/process.rs",
+		"packages/natives/native/index.d.ts",
+		"packages/natives/native/index.js",
+		"packages/natives/test/path-identity-windows.test.ts",
+	]);
+}
+
+export function needsRssCheckpoint(paths: readonly string[]): boolean {
+	return containsAnyPathFragment(paths, [
+		"packages/coding-agent/scripts/build-binary.ts",
+		"packages/coding-agent/scripts/compile-args.ts",
+		"packages/coding-agent/src/cli.ts",
+		"packages/coding-agent/src/cli-main.ts",
+		"packages/coding-agent/src/cli-ordinary.ts",
+		"packages/coding-agent/src/cli-commands.ts",
+		"scripts/verify-rss-checkpoints.ts",
+		"scripts/ci-build-native.ts",
+		"packages/natives/native",
+		"packages/natives/scripts",
+		"crates/pi-natives/src",
+		"packages/coding-agent/src/session/session-manager.ts",
+		"packages/coding-agent/src/session/blob-store.ts",
+	]);
+}
+
 // Main CI full mode: emit a lean matrix from the deterministic full plan. It
 // deliberately skips the dev source-sha/checkout asserts, the canonical plan
 // artifact, plan digest, and the Darwin smoke flag — Main CI re-derives the same
@@ -847,14 +1065,81 @@ async function emitMatrix(): Promise<void> {
 	const hasRiskCanaries = selectCanaryTests(paths).length > 0;
 	const hasDarwinArm64TabWorkerSmoke = needsDarwinArm64TabWorkerSmoke(paths);
 	const hasWindowsSessionPath = needsWindowsSessionPathRegression(paths);
+	const windowsDevDoctor = needsWindowsDevDoctor(paths);
+	const windowsNativeToolchain = needsWindowsNativeToolchain(paths);
+	const windowsTelegramSafety = needsWindowsTelegramSafety(paths);
+	const rssCheckpoint = needsRssCheckpoint(paths);
+	const stateGateRelevant = relevantStateGatePaths(paths, await getWorkspacePackages()).length > 0;
+	const fastShards: typeof shards = [];
+	const nativeShards: typeof shards = [];
+	shards.forEach((shard, index) => {
+		const entry = { ...shard, slot: index };
+		if (shard.native) nativeShards.push(entry);
+		else fastShards.push(entry);
+	});
+	const nativeBuildEntries: Array<Record<string, string>> = [];
+	if (hasNative || stateGateRelevant || rssCheckpoint || hasRiskCanaries) {
+		nativeBuildEntries.push(
+			{
+				target: "linux-x64-baseline",
+				os: "ubuntu-22.04",
+				platform: "linux",
+				arch: "x64",
+				variant: "baseline",
+				addon: "pi_natives.linux-x64-baseline.node",
+				bun_version_file: "package.json",
+			},
+			{
+				target: "linux-x64-modern",
+				os: "ubuntu-22.04",
+				platform: "linux",
+				arch: "x64",
+				variant: "modern",
+				addon: "pi_natives.linux-x64-modern.node",
+				bun_version_file: "package.json",
+			},
+		);
+	}
+	if (windowsDevDoctor || windowsNativeToolchain || windowsTelegramSafety) {
+		nativeBuildEntries.push({
+			target: "win32-x64-baseline",
+			os: "windows-latest",
+			platform: "win32",
+			arch: "x64",
+			variant: "baseline",
+			addon: "pi_natives.win32-x64-baseline.node",
+			bun_version_file: "package.json",
+		});
+	}
+	if (hasDarwinArm64TabWorkerSmoke) {
+		nativeBuildEntries.push({
+			target: "darwin-arm64",
+			os: "macos-15",
+			platform: "darwin",
+			arch: "arm64",
+			variant: "",
+			addon: "pi_natives.darwin-arm64.node",
+			bun_version_file: ".github/darwin-arm64/.bun-version",
+		});
+	}
 	const lines = [
 		`matrix=${JSON.stringify({ include: shards })}`,
+		`matrix_fast=${JSON.stringify({ include: fastShards })}`,
+		`matrix_native_shards=${JSON.stringify({ include: nativeShards })}`,
 		`has_tasks=${shards.length > 0}`,
+		`has_fast_tasks=${fastShards.length > 0}`,
+		`has_native_tasks=${nativeShards.length > 0}`,
+		`native_build_matrix=${JSON.stringify({ include: nativeBuildEntries })}`,
+		`has_native_build=${nativeBuildEntries.length > 0}`,
 		`has_native=${hasNative}`,
 		`has_python=${hasPython}`,
 		`has_risk_canaries=${hasRiskCanaries}`,
 		`has_darwin_arm64_tab_worker_smoke=${hasDarwinArm64TabWorkerSmoke}`,
 		`has_windows_session_path=${hasWindowsSessionPath}`,
+		`has_windows_dev_doctor=${windowsDevDoctor}`,
+		`has_windows_native_toolchain=${windowsNativeToolchain}`,
+		`has_windows_telegram_safety=${windowsTelegramSafety}`,
+		`has_rss_checkpoint=${rssCheckpoint}`,
 		`has_protected_daemon_decl=${needsTelegramDaemonGenerationGuard(paths)}`,
 		`plan_digest=${digest}`,
 		`plan_source_sha=${sourceSha}`,
@@ -1636,6 +1921,45 @@ export function isFullWorkspacePath(changedPath: string): boolean {
 		"tsconfig.base.json",
 		"tsconfig.tools.json",
 	].includes(changedPath);
+}
+
+// Shared state-gate relevance predicate. The lightweight relevance job and the
+// dev-ci planner both use it so the native build matrix and the state-gate shard
+// decide relevance from the exact same changed paths.
+const runtimeMarkdownPrefixes = [
+	"packages/coding-agent/src/",
+	"packages/agent/src/",
+	"packages/ai/src/",
+] as const;
+
+export function relevantStateGatePaths(files: readonly string[] | null, packages: readonly WorkspacePackage[]): string[] {
+	if (files === null) throw new Error("gjc-state-gates: changed paths are unresolved");
+	const names = new Set(packages.map(pkg => pkg.name));
+	if (!packages.some(pkg => pkg.dir === "packages/coding-agent") || names.size !== packages.length) {
+		throw new Error("gjc-state-gates: coding-agent workspace graph is unresolved");
+	}
+	for (const pkg of packages) {
+		for (const scope of PACKAGE_SCOPES) {
+			for (const [name, version] of Object.entries(pkg.manifest[scope] ?? {})) {
+				if (version.startsWith("workspace:") && !names.has(name)) {
+					throw new Error(`gjc-state-gates: unresolved workspace dependency ${name}`);
+				}
+			}
+		}
+	}
+	return files.filter(file => {
+		if (!file || path.posix.isAbsolute(file) || file.split("/").includes("..")) {
+			throw new Error("gjc-state-gates: invalid changed path");
+		}
+		// Markdown under runtime package source is bundled input, not documentation-only.
+		if (isDocOrChangelogPath(file) && !runtimeMarkdownPrefixes.some(prefix => file.startsWith(prefix))) return false;
+		if (isFullWorkspacePath(file) || isRustPath(file)) return true;
+		const touched = packages.filter(pkg => file === pkg.dir || file.startsWith(`${pkg.dir}/`));
+		// Unknown paths include lockfiles, CI harnesses and deleted packages. They
+		// cannot establish irrelevance; only known unrelated packages may skip.
+		if (touched.length === 0) return true;
+		return expandWithDependents(touched, packages).some(pkg => pkg.dir === "packages/coding-agent");
+	});
 }
 
 // `schemas/*.json` is generated from the settings schema by
