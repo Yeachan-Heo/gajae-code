@@ -4904,6 +4904,7 @@ async function runLoopBody(
 					offeredNames: admission.repairOfferedNames,
 					shouldMergeIntentIntoArguments: tool =>
 						shouldMergeIntentIntoArgumentsForTool(tool, !!config.intentTracing),
+					isCallMutable: call => !isProviderResolvedToolCall(call as object),
 				});
 				// Detect Harmony leaks after repair so content indices reflect the
 				// message that recovery and dispatch will actually use.
@@ -5697,6 +5698,7 @@ interface AttemptToolAdmission {
 	rejectAll: boolean;
 	allowedTargetGroups: string[][];
 	admittedCallNames?: Set<string>;
+	acceptedToolNames?: WeakMap<object, readonly string[]>;
 	repairTools: AgentContext["tools"];
 	repairOfferedNames: Set<string>;
 }
@@ -5814,6 +5816,17 @@ function parseWireToolChoiceAdmission(toolChoice: unknown): {
 	return { rejectAll: false };
 }
 
+function submittedToolAcceptedCallNames(
+	tool: { name: string; customWireName?: string },
+	submittedNames: ReadonlySet<string>,
+): readonly string[] {
+	if (submittedNames.has(tool.name)) return [tool.name];
+	if (tool.customWireName !== undefined && submittedNames.has(tool.customWireName)) {
+		return tool.customWireName === tool.name ? [tool.name] : [tool.name, tool.customWireName];
+	}
+	return [];
+}
+
 function resolveAttemptToolAdmission(options: {
 	tools: AgentContext["tools"];
 	logicalChoice: ToolChoice | undefined;
@@ -5832,12 +5845,15 @@ function resolveAttemptToolAdmission(options: {
 	}
 	const submittedNames = options.submittedToolNames;
 	let admittedCallNames: Set<string> | undefined;
+	let acceptedToolNames: WeakMap<object, readonly string[]> | undefined;
 	if (submittedNames) {
 		admittedCallNames = new Set<string>();
+		acceptedToolNames = new WeakMap<object, readonly string[]>();
 		for (const tool of tools) {
-			const identities = toolCallNames(tool);
-			if (!identities.some(name => submittedNames.has(name))) continue;
-			for (const identity of identities) admittedCallNames.add(identity);
+			const accepted = submittedToolAcceptedCallNames(tool, submittedNames);
+			if (accepted.length === 0) continue;
+			acceptedToolNames.set(tool, accepted);
+			for (const identity of accepted) admittedCallNames.add(identity);
 		}
 	}
 	const repairTools =
@@ -5845,8 +5861,8 @@ function resolveAttemptToolAdmission(options: {
 			? []
 			: tools.filter(tool => {
 					if (rejectAll) return false;
-					const identities = toolCallNames(tool);
-					if (!identities.some(name => submittedNames.has(name))) return false;
+					const identities = submittedToolAcceptedCallNames(tool, submittedNames);
+					if (identities.length === 0) return false;
 					if (
 						allowedTargetGroups.length > 0 &&
 						!allowedTargetGroups.every(group => group.some(target => identities.includes(target)))
@@ -5855,12 +5871,19 @@ function resolveAttemptToolAdmission(options: {
 					}
 					return true;
 				});
+	const repairOfferedNames = new Set<string>();
+	for (const tool of repairTools) {
+		for (const identity of acceptedToolNames?.get(tool) ?? toolCallNames(tool)) {
+			repairOfferedNames.add(identity);
+		}
+	}
 	return {
 		rejectAll,
 		allowedTargetGroups,
 		admittedCallNames,
+		...(acceptedToolNames ? { acceptedToolNames } : {}),
 		repairTools,
-		repairOfferedNames: offeredToolIdentityNames(repairTools),
+		repairOfferedNames,
 	};
 }
 
@@ -5870,14 +5893,19 @@ function toolCallAdmissionError(
 	tools: AgentContext["tools"],
 ): string | undefined {
 	if (isMissingToolName(callName, INTENT_FIELD, offeredToolIdentityNames(tools))) return undefined;
-	if (admission.admittedCallNames && !admission.admittedCallNames.has(callName)) {
+	if (
+		admission.admittedCallNames &&
+		!admission.admittedCallNames.has(callName) &&
+		findActiveTool(tools, callName) !== undefined
+	) {
 		return `Tool call "${callName}" was not admitted by the submitted tool list.`;
 	}
 	if (admission.allowedTargetGroups.length > 0) {
 		const tool = findActiveTool(tools, callName);
+		const admittedToolNames =
+			tool !== undefined ? (admission.acceptedToolNames?.get(tool) ?? toolCallNames(tool)) : [];
 		const failedGroup = admission.allowedTargetGroups.find(
-			group =>
-				!group.some(target => callName === target || (tool !== undefined && toolCallNames(tool).includes(target))),
+			group => !group.some(target => callName === target || admittedToolNames.includes(target)),
 		);
 		if (failedGroup) {
 			const targets = failedGroup.map(target => `"${target}"`).join(", ");
@@ -6359,7 +6387,7 @@ async function streamAssistantResponse(
 					offeredNames: repairOfferedNames,
 					shouldMergeIntentIntoArguments: tool =>
 						shouldMergeIntentIntoArgumentsForTool(tool, !!config.intentTracing),
-					isCallMutable: call => !publishedBlocks.has(call),
+					isCallMutable: call => !publishedBlocks.has(call) && !isProviderResolvedToolCall(call as object),
 				});
 				const retained = new Set(finished.content);
 				const removedOriginalIndices = new Set<number>();

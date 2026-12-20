@@ -797,7 +797,7 @@ function providerCallId(toolCallId: string | undefined): string | undefined {
  * inferred name, and a merged or dropped pseudo-call must not resurrect a
  * contradictory function_call item on the next request.
  */
-function syncOpenAIResponsesHistoryPayload(message: AssistantMessage): void {
+function syncOpenAIResponsesHistoryPayload(message: AssistantMessage, tools: readonly Tool[] | undefined): void {
 	const payload = message.providerPayload;
 	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return;
 	const callByWireId = new Map<string, ToolCall>();
@@ -821,7 +821,11 @@ function syncOpenAIResponsesHistoryPayload(message: AssistantMessage): void {
 		const callId = typeof item.call_id === "string" ? item.call_id : undefined;
 		const call = callId ? callByWireId.get(callId) : undefined;
 		if (!call) continue;
-		const next: Record<string, unknown> = { ...item, name: call.name };
+		const requestedTool =
+			tools?.find(tool => tool.name === call.name) ??
+			tools?.find(tool => tool.customWireName !== undefined && tool.customWireName === call.name);
+		const historyName = item.type === "custom_tool_call" ? (requestedTool?.customWireName ?? call.name) : call.name;
+		const next: Record<string, unknown> = { ...item, name: historyName };
 		if (item.type === "function_call") {
 			if (!call.incompleteArguments) next.arguments = JSON.stringify(call.arguments ?? {});
 		} else {
@@ -866,6 +870,12 @@ export function repairAssistantMessageIntentPseudoToolCalls(
 			message.content.splice(i, 1);
 		}
 	}
-	syncOpenAIResponsesHistoryPayload(message);
+	for (const call of repaired.calls) {
+		const mutableCall = call as ToolCall & { partialArgs?: string };
+		if (mutableCall.partialArgs !== undefined && mutableCall.incompleteArguments !== true) {
+			mutableCall.partialArgs = JSON.stringify(call.arguments ?? {});
+		}
+	}
+	syncOpenAIResponsesHistoryPayload(message, tools);
 	return repaired.stats;
 }

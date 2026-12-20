@@ -910,12 +910,14 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			const submittedExactToolIdentities = (): Set<string> => {
 				const identities = new Set(submittedToolNames);
 				for (const tool of context.tools ?? []) {
-					const submitted =
-						submittedToolNames.has(tool.name) ||
-						(tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName));
-					if (!submitted) continue;
+					const emitted = submittedToolNames.has(tool.name)
+						? tool.name
+						: tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName)
+							? tool.customWireName
+							: undefined;
+					if (!emitted) continue;
 					if (tool.name) identities.add(tool.name);
-					if (tool.customWireName) identities.add(tool.customWireName);
+					identities.add(emitted);
 				}
 				return identities;
 			};
@@ -1820,13 +1822,15 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			);
 			const rejectAll = wireChoice.requestLevel === "none" || logicalChoice.requestedLevel === "none";
 			const repairTools = (context.tools ?? []).filter(tool => {
-				if (submittedToolNames.size === 0) return false;
-				const submitted =
-					submittedToolNames.has(tool.name) ||
-					(tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName));
-				if (!submitted || rejectAll) return false;
+				if (submittedToolNames.size === 0 || rejectAll) return false;
+				const emitted = submittedToolNames.has(tool.name)
+					? tool.name
+					: tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName)
+						? tool.customWireName
+						: undefined;
+				if (!emitted) return false;
 				if (allowedNames.length > 0) {
-					return allowedNames.every(name => name === tool.name || name === tool.customWireName);
+					return allowedNames.every(name => name === emitted || name === tool.name);
 				}
 				return true;
 			});
