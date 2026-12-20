@@ -16,6 +16,7 @@ import type {
 } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import { wrapUntrustedContent } from "../tools/fetch";
+import { type IntentArgumentVisibility, intentArgumentVisibilityForParameters } from "../tools/json-tree";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { DEFAULT_IMAGE_RESIZE_MAX_BYTES, formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { callTool } from "./client";
@@ -417,6 +418,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly gjcPluginBundle: boolean;
 
 	private connection: MCPServerConnection;
+	#intentArgVisibility: IntentArgumentVisibility;
 	#noReplay = false;
 	#inputHandlerResolver: (() => MCPInputRequestHandler | undefined) | undefined;
 	#isAvailable: (() => boolean) | undefined;
@@ -457,17 +459,18 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		this.label = `${resolvedConnection.name}/${tool.name}`;
 		this.description = mcpModelDescription(tool.description, resolvedConnection.name);
 		this.parameters = mcpModelParameters(tool.inputSchema);
+		this.#intentArgVisibility = intentArgumentVisibilityForParameters(this.parameters);
 		this.mcpToolName = tool.name;
 		this.mcpServerName = resolvedConnection.name;
 		this.gjcPluginBundle = resolvedConnection._source?.provider === GJC_PLUGIN_MCP_PROVIDER;
 	}
 
 	renderCall(args: unknown, _options: RenderResultOptions, theme: Theme) {
-		return renderMCPCall(normalizeToolArgs(args), theme, this.label);
+		return renderMCPCall(normalizeToolArgs(args), theme, this.label, this.#intentArgVisibility);
 	}
 
 	renderResult(result: CustomToolResult<MCPToolDetails>, options: RenderResultOptions, theme: Theme, args?: unknown) {
-		return renderMCPResult(result, options, theme, normalizeToolArgs(args));
+		return renderMCPResult(result, options, theme, normalizeToolArgs(args), this.#intentArgVisibility);
 	}
 
 	async execute(
@@ -567,6 +570,7 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly mcpServerName: string;
 	/** True when this tool came from a repository GJC plugin bundle. */
 	readonly gjcPluginBundle: boolean;
+	#intentArgVisibility: IntentArgumentVisibility;
 	readonly #fallbackProvider: string | undefined;
 	readonly #fallbackProviderName: string | undefined;
 	#noReplay = false;
@@ -609,6 +613,7 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		this.label = `${serverName}/${tool.name}`;
 		this.description = mcpModelDescription(tool.description, serverName);
 		this.parameters = mcpModelParameters(tool.inputSchema);
+		this.#intentArgVisibility = intentArgumentVisibilityForParameters(this.parameters);
 		this.mcpToolName = tool.name;
 		this.mcpServerName = serverName;
 		this.gjcPluginBundle = source?.provider === GJC_PLUGIN_MCP_PROVIDER;
@@ -620,11 +625,11 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	}
 
 	renderCall(args: unknown, _options: RenderResultOptions, theme: Theme) {
-		return renderMCPCall(normalizeToolArgs(args), theme, this.label);
+		return renderMCPCall(normalizeToolArgs(args), theme, this.label, this.#intentArgVisibility);
 	}
 
 	renderResult(result: CustomToolResult<MCPToolDetails>, options: RenderResultOptions, theme: Theme, args?: unknown) {
-		return renderMCPResult(result, options, theme, normalizeToolArgs(args));
+		return renderMCPResult(result, options, theme, normalizeToolArgs(args), this.#intentArgVisibility);
 	}
 
 	async execute(
