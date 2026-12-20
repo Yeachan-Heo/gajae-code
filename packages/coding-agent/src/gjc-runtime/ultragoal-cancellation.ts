@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { sessionUltragoalDir } from "./session-layout";
 
@@ -24,11 +25,11 @@ export function inlineGoalCancellationMarker(publicationPending: boolean): { hel
  * pending marker remains, so a failed generation write cannot let a stale
  * creator publish past an interrupted stop.
  */
-export function hasPendingInlineGoalCancellation(cwd: string, sessionId: string): boolean {
+export async function hasPendingInlineGoalCancellation(cwd: string, sessionId: string): Promise<boolean> {
 	const dir = sessionUltragoalDir(cwd, sessionId);
-	let entries: fsSync.Dirent[];
+	let entries: { name: string; isFile(): boolean }[];
 	try {
-		entries = fsSync.readdirSync(dir, { withFileTypes: true });
+		entries = await fs.readdir(dir, { withFileTypes: true });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		// Unreadable state cannot establish that a partial stop is safe to admit.
@@ -38,7 +39,7 @@ export function hasPendingInlineGoalCancellation(cwd: string, sessionId: string)
 		if (!entry.name.startsWith(INLINE_CANCELLATION_PREFIX) || !entry.name.endsWith(".json")) continue;
 		if (!entry.isFile()) return true;
 		try {
-			const parsed = JSON.parse(fsSync.readFileSync(path.join(dir, entry.name), "utf8")) as unknown;
+			const parsed = (await Bun.file(path.join(dir, entry.name)).json()) as unknown;
 			if (
 				typeof parsed === "object" &&
 				parsed !== null &&

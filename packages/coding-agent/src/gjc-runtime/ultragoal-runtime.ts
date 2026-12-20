@@ -797,7 +797,7 @@ export async function writePlan(
 	}
 	if (
 		planHasCancellationEvidence(cwd, resolvedSessionId, plan) ||
-		hasPendingInlineGoalCancellation(cwd, resolvedSessionId)
+		(await hasPendingInlineGoalCancellation(cwd, resolvedSessionId))
 	) {
 		throw new Error("Ultragoal is held. Confirm /goal drop --force interactively to abandon the run.");
 	}
