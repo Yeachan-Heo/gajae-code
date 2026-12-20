@@ -25,7 +25,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import type { AgentMessage } from "@gajae-code/agent-core/types";
-import { Effort, type Model } from "@gajae-code/ai";
+import { type AssistantMessage, Effort, type Model } from "@gajae-code/ai";
 import { isThinkingPrefixInvalidated } from "@gajae-code/ai/core";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -223,6 +223,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		thinkingLevel: Effort | "off" = Effort.Medium,
 		mcpInstructions?: Map<string, string>,
 		trustedPromptOnly = false,
+		sessionManager = SessionManager.inMemory(),
 	): Promise<AgentSession> {
 		const model = getBundledModel("anthropic", "claude-sonnet-5-5") as Model<"anthropic-messages">;
 		let mcpManager: MCPManager | undefined;
@@ -236,7 +237,7 @@ describe("native compaction request equals the ordinary turn of the same session
 			agentDir: dir,
 			authStorage,
 			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			model,
 			thinkingLevel,
 			settings: Settings.isolated({
@@ -1225,6 +1226,65 @@ describe("native compaction request equals the ordinary turn of the same session
 			const result = await session.compact();
 			expect(calls.filter(call => call.kind === "compaction")).toHaveLength(2);
 			expect(result.summary).toContain("native summary");
+		});
+
+		it("proves the prefix for a later native compaction when legacy signed ancestors precede the prior compaction boundary", async () => {
+			const manager = SessionManager.inMemory();
+			manager.appendMessage({ role: "user", content: "Legacy question", timestamp: 1 });
+			manager.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "legacy reasoning", thinkingSignature: "sig-legacy" },
+					{ type: "text", text: "Legacy answer" },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-5-5",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 2,
+			} satisfies AssistantMessage);
+			const kept = manager.appendMessage({ role: "user", content: "Kept question", timestamp: 3 });
+			manager.appendCompaction("Legacy summary", undefined, kept, 50);
+
+			const session = await openSession([], 1, Effort.Medium, undefined, true, manager);
+			queue.push(() => answerTurn("sig-new", "New answer."));
+			await session.prompt("Continue.");
+			await session.waitForIdle();
+			const newTurn = session.sessionManager
+				.getEntries()
+				.filter(
+					(entry): entry is Extract<typeof entry, { type: "message" }> =>
+						entry.type === "message" && entry.message.role === "assistant",
+				)
+				.at(-1);
+			expect(newTurn?.thinkingPrefixProvenance).toBe("durable-v1");
+
+			queue.push(compactionReply);
+			const result = await session.compact();
+			expect(result.summary).toContain("native summary");
+			const latestCompaction = session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "compaction")
+				.at(-1);
+			expect(latestCompaction?.preserveData?.anthropicNativeCompaction).toMatchObject({ prefixComplete: true });
+			const nativeRequest = calls.filter(call => call.kind === "compaction").at(-1)!;
+			expect(JSON.stringify(nativeRequest.body.messages)).not.toContain("sig-legacy");
+
+			const reopened = session.sessionManager.buildSessionContext().messages;
+			const keptSigned = reopened.filter(
+				(message): message is AssistantMessage =>
+					message.role === "assistant" && JSON.stringify(message.content).includes("sig-new"),
+			);
+			expect(keptSigned.length).toBeGreaterThan(0);
+			expect(keptSigned.every(message => !isThinkingPrefixInvalidated(message))).toBe(true);
 		});
 
 		it("uses a local summary when reopening invalidates a retained thinking signature", async () => {

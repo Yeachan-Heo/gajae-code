@@ -79,6 +79,7 @@ import {
 	estimateTextTokensHeuristic,
 	generateBranchSummary,
 	generateHandoff,
+	getAnthropicNativeCompactionProviderPayload,
 	getRemoteCompactionToReExpand,
 	IMAGE_TOKEN_ESTIMATE,
 	isDefaultAutoThresholdCeilingApplied,
@@ -246,6 +247,7 @@ import {
 	hasFsCode,
 	isEacces,
 	isEnoent,
+	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
@@ -32303,7 +32305,28 @@ export class AgentSession {
 	}
 
 	#persistedSignedThinkingPrefixDurable(): boolean {
-		for (const entry of this.sessionManager.getBranch()) {
+		const branch = this.sessionManager.getBranch();
+		// Only entries in the effective history count: a prior compaction replaces
+		// everything before its first kept entry (or its whole prior path when a
+		// remote replacement history took over), and legacy entries there say nothing
+		// about the prefix a later native compaction sends.
+		let startIndex = 0;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type !== "compaction") continue;
+			const remote = entry.preserveData?.openaiRemoteCompaction;
+			const hasRemoteReplacement =
+				getAnthropicNativeCompactionProviderPayload(entry.preserveData) === undefined &&
+				isRecord(remote) &&
+				typeof remote.provider === "string" &&
+				remote.provider.length > 0 &&
+				Array.isArray(remote.replacementHistory);
+			const firstKeptIndex = branch.findIndex(candidate => candidate.id === entry.firstKeptEntryId);
+			startIndex = hasRemoteReplacement || firstKeptIndex < 0 || firstKeptIndex >= i ? i + 1 : firstKeptIndex;
+			break;
+		}
+		for (let i = startIndex; i < branch.length; i++) {
+			const entry = branch[i];
 			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 			if (!hasSignedThinking(entry.message)) continue;
 			if (entry.thinkingPrefixProvenance !== "durable-v1") return false;
