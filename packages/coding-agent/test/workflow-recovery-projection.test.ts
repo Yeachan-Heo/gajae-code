@@ -187,7 +187,7 @@ describe("workflow recovery projection (#4560)", () => {
 	it("routes Critic recovery only with the verdict bound to the latest stage", async () => {
 		const runId = "critic-stage-binding";
 		const runDir = ralplanRunDir(tempDir.path(), runId);
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-02-architect.md"), architectArtifact);
 		await Bun.write(
@@ -242,7 +242,7 @@ describe("workflow recovery projection (#4560)", () => {
 		const runId = "same-stage-indexed-receipts";
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
@@ -288,7 +288,7 @@ describe("workflow recovery projection (#4560)", () => {
 		const runId = "architect-latest-replay-join";
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
@@ -330,11 +330,60 @@ describe("workflow recovery projection (#4560)", () => {
 		expect(projection?.nextAction.actionClass).toBe("reconcile-intent");
 	});
 
+	it.each([
+		"COMMENT",
+		"REQUEST CHANGES",
+	])("routes a CLEAR Architect receipt with %s recommendation to planner revision", async recommendation => {
+		const runId = `architect-non-approve-${recommendation.replaceAll(" ", "-")}`;
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const architectArtifact = `## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**${recommendation}**\n`;
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
+		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{
+					stage: "critic",
+					stage_n: 1,
+					path: "stage-01-critic.md",
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+				},
+				{
+					stage: "architect",
+					stage_n: 1,
+					path: "stage-01-architect.md",
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+				},
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "CLEAR",
+				last_review_verdict_lane: "architect",
+				last_review_verdict_stage_n: 1,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("revise-plan");
+	});
+
 	it("fails closed when an Architect-latest same-pass receipt no longer matches its index digest", async () => {
 		const runId = "architect-latest-tampered";
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), "## Architectural Status\n**BLOCK**\n");
@@ -379,7 +428,7 @@ describe("workflow recovery projection (#4560)", () => {
 		const runId = "superseded-pass-architect";
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
 		await Bun.write(path.join(runDir, "stage-02-revision.md"), FINAL_PLAN);
@@ -457,7 +506,7 @@ describe("workflow recovery projection (#4560)", () => {
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
 		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
 		await Bun.write(
 			path.join(runDir, "index.jsonl"),
@@ -731,7 +780,7 @@ describe("workflow recovery projection (#4560)", () => {
 		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-02-critic.md"), "## Verdict\n**OKAY**\n");
-		const architectContent = "## Architectural Status\n**CLEAR**\n";
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		const architectPath = path.join(runDir, "stage-02-architect.md");
 		await Bun.write(architectPath, architectContent);
 		await Bun.write(
@@ -776,6 +825,8 @@ describe("workflow recovery projection (#4560)", () => {
 		["invalid-token", "## Architectural Status\n**OKAY**\n"],
 		["duplicate-status", "## Architectural Status\n**CLEAR**\n## Architectural Status\n**BLOCK**\n"],
 		["lowercase-token", "## Architectural Status\n**clear**\n"],
+		["missing-recommendation", "## Architectural Status\n**CLEAR**\n"],
+		["invalid-recommendation", "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**OKAY**\n"],
 	])("keeps the Critic OKAY join blocker when the Architect artifact is %s", async (_label, content) => {
 		const runId = `critic-okay-invalid-architect-${_label}`;
 		const runDir = ralplanRunDir(tempDir.path(), runId);
@@ -815,7 +866,10 @@ describe("workflow recovery projection (#4560)", () => {
 		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-02-critic.md"), "## Verdict\n**OKAY**\n");
-		await Bun.write(path.join(runDir, "stage-03-architect.md"), "## Architectural Status\n**CLEAR**\n");
+		await Bun.write(
+			path.join(runDir, "stage-03-architect.md"),
+			"## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n",
+		);
 		await Bun.write(
 			path.join(runDir, "index.jsonl"),
 			[

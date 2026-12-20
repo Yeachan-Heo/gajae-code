@@ -350,18 +350,26 @@ const REVIEW_LANE_VERDICTS = {
 	architect: ["CLEAR", "WATCH", "BLOCK"],
 } as const;
 
+const ARCHITECT_RECOMMENDATIONS = ["APPROVE", "COMMENT", "REQUEST CHANGES"] as const;
+
 type ReviewLane = keyof typeof REVIEW_LANE_VERDICT_HEADING;
 
-function extractReviewLaneVerdict(markdown: string, lane: ReviewLane): string | undefined {
-	const heading = REVIEW_LANE_VERDICT_HEADING[lane];
+function extractBoundedSectionToken(markdown: string, heading: string, allowed: readonly string[]): string | undefined {
 	const sections = [...markdown.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
 		match => match[1].trim() === heading,
 	);
-	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
-	const verdict = token?.[1] ?? token?.[2] ?? token?.[3];
-	const allowed: readonly string[] = REVIEW_LANE_VERDICTS[lane];
-	if (sections.length !== 1 || !verdict || !allowed.includes(verdict)) return undefined;
-	return verdict;
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z][A-Z ]*?)\*\*|`([A-Z][A-Z ]*?)`|([A-Z][A-Z ]*?))\.?$/);
+	const value = (token?.[1] ?? token?.[2] ?? token?.[3])?.trim();
+	if (sections.length !== 1 || !value || !allowed.includes(value)) return undefined;
+	return value;
+}
+
+function extractReviewLaneVerdict(markdown: string, lane: ReviewLane): string | undefined {
+	return extractBoundedSectionToken(markdown, REVIEW_LANE_VERDICT_HEADING[lane], REVIEW_LANE_VERDICTS[lane]);
+}
+
+function extractArchitectRecommendation(markdown: string): string | undefined {
+	return extractBoundedSectionToken(markdown, "Code Review Recommendation", ARCHITECT_RECOMMENDATIONS);
 }
 
 function validReviewStageN(value: unknown): value is number {
@@ -403,7 +411,7 @@ async function verifiedReviewReceipt(
 	plansRoot: string,
 	row: RalplanProjectionRow,
 	lane: ReviewLane,
-): Promise<{ verdict: string } | undefined> {
+): Promise<{ verdict: string; recommendation?: string } | undefined> {
 	if (typeof row.path !== "string" || row.path.trim().length === 0) return undefined;
 	if (typeof row.sha256 !== "string" || row.sha256.trim().length === 0) return undefined;
 	const artifactPath = await resolveRalplanArtifactPath(runDir, row.path, plansRoot);
@@ -414,6 +422,11 @@ async function verifiedReviewReceipt(
 	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== artifact.sha256) return undefined;
 	const verdict = extractReviewLaneVerdict(artifact.text, lane);
 	if (!verdict) return undefined;
+	if (lane === "architect") {
+		const recommendation = extractArchitectRecommendation(artifact.text);
+		if (!recommendation) return undefined;
+		return { verdict, recommendation };
+	}
 	return { verdict };
 }
 
@@ -518,7 +531,8 @@ async function orphanArchitectRecovery(
 	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
 	if (!artifact || !artifactPath) return undefined;
 	const verdict = extractReviewLaneVerdict(artifact.text, "architect");
-	if (!verdict) return undefined;
+	const recommendation = extractArchitectRecommendation(artifact.text);
+	if (!verdict || !recommendation) return undefined;
 	return {
 		actionClass: "run-plan-review",
 		detail: prompt
@@ -643,7 +657,7 @@ async function projectRalplanRunInternal(
 							actionClass: "awaiting-approval",
 							detail: prompt.render(reviewJoinBlockerPrompt).trim(),
 						}
-					: architectReceipt.verdict === "CLEAR"
+					: architectReceipt.verdict === "CLEAR" && architectReceipt.recommendation === "APPROVE"
 						? { actionClass: "reconcile-intent" }
 						: { actionClass: "revise-plan" };
 			} else {
@@ -680,7 +694,11 @@ async function projectRalplanRunInternal(
 					actionClass: "awaiting-approval",
 					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
 				};
-			} else if (criticReceipt.verdict === "OKAY" && architectReceipt.verdict === "CLEAR") {
+			} else if (
+				criticReceipt.verdict === "OKAY" &&
+				architectReceipt.verdict === "CLEAR" &&
+				architectReceipt.recommendation === "APPROVE"
+			) {
 				nextAction = { actionClass: "reconcile-intent" };
 			} else {
 				nextAction = { actionClass: "revise-plan" };
