@@ -342,7 +342,7 @@ describe("bare resume startup gating", () => {
 			return writeTranscript(dir, name, [
 				{ type: "session", id: name, version: 5, cwd: "/worktree", timestamp: "2026-11-24T00:00:00.000Z" },
 				{ type: "model_change", id: "e1", parentId: null, model: "test/model", role: "default" },
-				{ type: "thinking_level_change", id: "e2", parentId: "e1", thinkingLevel: "low" },
+				{ type: "thinking_level_change", id: "e2", parentId: "e1", thinkingLevel: "low", operatorIntent: false },
 			]);
 		}
 
