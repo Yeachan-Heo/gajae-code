@@ -50,9 +50,9 @@ test("loadSlashCommands applies the scoped settings provider policy", async () =
 	await writeCommand(path.join(cwd, ".opencode", "commands"), "opencode-command", "opencode body");
 	const disabledSettings = Settings.isolated({ disabledProviders: ["opencode"] });
 
-	const disabled = (
-		await loadSlashCommands({ cwd, agentDir: customAgentDir, settings: disabledSettings })
-	).map(command => command.name);
+	const disabled = (await loadSlashCommands({ cwd, agentDir: customAgentDir, settings: disabledSettings })).map(
+		command => command.name,
+	);
 	expect(disabled).not.toContain("opencode-command");
 
 	const enabled = (await loadSlashCommands({ cwd, agentDir: customAgentDir })).map(command => command.name);
