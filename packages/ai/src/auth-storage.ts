@@ -206,6 +206,28 @@ export function credentialMatchesOrigin(credential: AuthCredential, baseUrl?: st
 	return typeof baseUrl === "string" && credential.origin === resolveCanonicalHttpUrl(baseUrl)?.origin;
 }
 
+function officialKiroOrigin(origin: string | undefined): { kind: "api" | "oauth"; region: string } | undefined {
+	if (!origin) return undefined;
+	try {
+		const url = new URL(origin);
+		if (
+			url.protocol !== "https:" ||
+			url.username !== "" ||
+			url.password !== "" ||
+			url.port !== "" ||
+			(url.pathname !== "" && url.pathname !== "/") ||
+			url.search !== "" ||
+			url.hash !== ""
+		)
+			return undefined;
+		const match = /^(q|codewhisperer)\.([a-z0-9-]+)\.amazonaws\.com$/.exec(url.hostname);
+		if (!match) return undefined;
+		return { kind: match[1] === "q" ? "api" : "oauth", region: match[2] };
+	} catch {
+		return undefined;
+	}
+}
+
 export type UsageLimitMarkResult =
 	| {
 			state: "marked";
@@ -4458,10 +4480,19 @@ export class AuthStorage {
 	 * closed at credential resolution instead of assuming they belong to the current endpoint.
 	 */
 	reconcileAmbiguousLegacyCredentialOrigins(configuredProviders: Iterable<string>): void {
+		// Pull authoritative persisted rows into the in-memory cache before deciding quarantine, so a
+		// concurrent bind in another process cannot leave a stale originless row usable at a moved endpoint.
+		this.#reloadCredentialRowsFromStore();
 		for (const provider of configuredProviders) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
 			this.#configuredProviders.add(storageProvider);
-			if (this.#store.listAuthCredentials(storageProvider).some(row => row.credential.origin === undefined)) {
+			const persistedOriginless = this.#store
+				.listAuthCredentials(storageProvider)
+				.some(row => row.credential.origin === undefined);
+			const cachedOriginless = this.#getStoredCredentials(storageProvider).some(
+				entry => entry.credential.origin === undefined,
+			);
+			if (persistedOriginless || cachedOriginless) {
 				this.#originBoundProviders.add(storageProvider);
 			}
 		}
@@ -4479,10 +4510,22 @@ export class AuthStorage {
 
 	/** Whether `credential` may serve `provider` at `baseUrl`; ambiguous originless rows fail closed. */
 	credentialMatchesProviderOrigin(provider: string, credential: AuthCredential, baseUrl?: string): boolean {
-		if (credential.origin === undefined && this.#originBoundProviders.has(resolveOAuthStorageProvider(provider))) {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		if (credential.origin === undefined && this.#originBoundProviders.has(storageProvider)) {
 			return false;
 		}
-		return credentialMatchesOrigin(credential, baseUrl);
+		if (credentialMatchesOrigin(credential, baseUrl)) return true;
+		// Kiro OAuth discovery and transport use the CodeWhisperer host while the static API
+		// catalog carries the q API host; accept only that official same-region pair.
+		if (storageProvider !== "kiro" || credential.type !== "oauth" || typeof baseUrl !== "string") return false;
+		const credentialEndpoint = officialKiroOrigin(credential.origin);
+		const targetEndpoint = officialKiroOrigin(resolveCanonicalHttpUrl(baseUrl)?.origin);
+		return (
+			credentialEndpoint !== undefined &&
+			targetEndpoint !== undefined &&
+			credentialEndpoint.region === targetEndpoint.region &&
+			credentialEndpoint.kind !== targetEndpoint.kind
+		);
 	}
 
 	/** Quarantine originless imports that arrive after startup reconciliation for configured providers. */

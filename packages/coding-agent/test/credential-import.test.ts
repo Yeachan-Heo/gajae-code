@@ -105,6 +105,17 @@ describe("discoverExternalCredentials", () => {
 		expect(result.skipped).toHaveLength(0);
 	});
 
+	test("Claude OAuth binds to a trusted custom Anthropic gateway origin", async () => {
+		await writeClaude(validClaude);
+		const result = await discoverExternalCredentials({
+			homeDir,
+			env: { ANTHROPIC_BASE_URL: "https://gateway.example/anthropic/v1" },
+			platform: "linux",
+		});
+		expect(result.importable).toHaveLength(1);
+		expect(result.importable[0]?.credential.origin).toBe("https://gateway.example");
+	});
+
 	test("Codex present / Claude absent (OAuth tokens)", async () => {
 		await writeCodex(validCodexOAuth);
 		const result = await discover();

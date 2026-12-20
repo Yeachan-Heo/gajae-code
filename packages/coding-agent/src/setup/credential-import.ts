@@ -232,10 +232,27 @@ function unreadableReason(err: unknown): string {
 
 // ─── Claude Code discovery ───────────────────────────────────────────────────
 
+const DEFAULT_CLAUDE_CREDENTIAL_BASE_URL = "https://api.anthropic.com";
+
+function resolveClaudeCredentialBaseUrl(env: Record<string, string | undefined> | undefined): string {
+	const configured = (env ? env.ANTHROPIC_BASE_URL : $credentialEnv("ANTHROPIC_BASE_URL"))?.trim();
+	if (!configured) return DEFAULT_CLAUDE_CREDENTIAL_BASE_URL;
+	try {
+		const url = new URL(configured);
+		if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.hash) {
+			return DEFAULT_CLAUDE_CREDENTIAL_BASE_URL;
+		}
+		return url.toString();
+	} catch {
+		return DEFAULT_CLAUDE_CREDENTIAL_BASE_URL;
+	}
+}
+
 function parseClaudeCredentials(
 	raw: string,
 	origin: CredentialOrigin,
 	source: string,
+	credentialBaseUrl: string,
 ): ImportableCredential | SkippedCredential {
 	let parsed: unknown;
 	try {
@@ -265,7 +282,7 @@ function parseClaudeCredentials(
 			refresh,
 			expires: expiresAt ?? Date.now(),
 		},
-		"https://api.anthropic.com",
+		credentialBaseUrl,
 	);
 	return {
 		provider: "anthropic",
@@ -291,7 +308,10 @@ interface ResolvedExternalDir {
 
 async function discoverClaudeCode(
 	opts: Required<Pick<DiscoveryOptions, "platform">> &
-		Pick<DiscoveryOptions, "readClaudeKeychain" | "signal"> & { configDir: ResolvedExternalDir },
+		Pick<DiscoveryOptions, "readClaudeKeychain" | "signal"> & {
+			configDir: ResolvedExternalDir;
+			credentialBaseUrl: string;
+		},
 	result: CredentialDiscoveryResult,
 ): Promise<void> {
 	const filePath = path.join(opts.configDir.dir, ".credentials.json");
@@ -310,7 +330,12 @@ async function discoverClaudeCode(
 		}
 	}
 	if (fileRaw !== null) {
-		const outcome = parseClaudeCredentials(fileRaw, "claude-code-file", `Claude Code (${displayPath})`);
+		const outcome = parseClaudeCredentials(
+			fileRaw,
+			"claude-code-file",
+			`Claude Code (${displayPath})`,
+			opts.credentialBaseUrl,
+		);
 		pushOutcome(result, outcome);
 	} else if (opts.platform === "darwin") {
 		const reader = opts.readClaudeKeychain ?? defaultClaudeKeychainReader;
@@ -326,7 +351,12 @@ async function discoverClaudeCode(
 			});
 		}
 		if (keychainRaw !== null && keychainRaw.trim().length > 0) {
-			const outcome = parseClaudeCredentials(keychainRaw, "claude-code-keychain", "Claude Code (macOS Keychain)");
+			const outcome = parseClaudeCredentials(
+				keychainRaw,
+				"claude-code-keychain",
+				"Claude Code (macOS Keychain)",
+				opts.credentialBaseUrl,
+			);
 			pushOutcome(result, outcome);
 		}
 	}
@@ -687,7 +717,13 @@ export async function discoverExternalCredentials(options: DiscoveryOptions = {}
 	const signal = options.signal;
 	signal?.throwIfAborted();
 	await discoverClaudeCode(
-		{ configDir: claudeConfigDir, platform, readClaudeKeychain: options.readClaudeKeychain, signal },
+		{
+			configDir: claudeConfigDir,
+			platform,
+			readClaudeKeychain: options.readClaudeKeychain,
+			credentialBaseUrl: resolveClaudeCredentialBaseUrl(options.env),
+			signal,
+		},
 		result,
 	);
 	signal?.throwIfAborted();

@@ -341,6 +341,45 @@ describe("stored credentials respect the saved destination", () => {
 		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
 	});
 
+	test("reconciliation refreshes a stale originless cache after another process binds the row", async () => {
+		const reader = new AuthStorage(store);
+		await reader.set(provider, key);
+		expect(await reader.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+		// A concurrent process binds the persisted row to the previous origin without touching reader's cache.
+		store.bindUnboundCredentialsToOrigin(provider, baseUrl);
+		reader.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(await reader.peekApiKey(provider, { baseUrl: other })).toBeUndefined();
+		expect(await reader.getApiKey(provider, undefined, { baseUrl: other })).toBeUndefined();
+		expect(await reader.getApiKey(provider, undefined, { baseUrl })).toBe(key.key);
+	});
+
+	test("Kiro OAuth accepts the official same-region CodeWhisperer and q hosts only", async () => {
+		const auth = new AuthStorage(store);
+		const oauth = bindCredentialToOrigin(
+			{
+				type: "oauth",
+				access: "kiro-access",
+				refresh: "kiro-refresh",
+				expires: Date.now() + 3600_000,
+			},
+			"https://codewhisperer.us-east-1.amazonaws.com/",
+		);
+		await auth.set("kiro", oauth);
+		expect(auth.credentialMatchesProviderOrigin("kiro", oauth, "https://q.us-east-1.amazonaws.com/")).toBe(true);
+		expect(auth.credentialMatchesProviderOrigin("kiro", oauth, "https://q.eu-west-1.amazonaws.com/")).toBe(false);
+		expect(auth.credentialMatchesProviderOrigin("kiro", oauth, other)).toBe(false);
+		expect(
+			auth.credentialMatchesProviderOrigin(
+				"kiro",
+				{ ...oauth, origin: "https://q.us-east-1.amazonaws.com" },
+				"https://codewhisperer.us-east-1.amazonaws.com/",
+			),
+		).toBe(true);
+		expect(
+			await auth.getOAuthAccess("kiro", undefined, { baseUrl: "https://q.us-east-1.amazonaws.com/" }),
+		).toMatchObject({ accessToken: "kiro-access" });
+	});
+
 	test("quarantine snapshot and restore support staged reload rollback", async () => {
 		const auth = new AuthStorage(store);
 		await auth.set(provider, key);
