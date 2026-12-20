@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.23.4] - 2026-12-20
+
+### Fixed
+
+- A fully stranded contraction after long streaming output no longer leaves the live TUI viewport blank above the pinned editor. The viewport repaints the transcript tail instead of padding to the old frontier, while keeping native scrollback and pre-TUI shell history intact.
+
 ## [0.23.3] - 2026-12-19
 
 ## [0.23.2] - 2026-12-19
