@@ -3383,6 +3383,8 @@ export interface AgentSessionProfileInstalledOverrideState {
 	activationRoleWrites?: Readonly<Record<string, number>>;
 	activationDurableModelRoles?: Readonly<Record<string, ModelSelectorValue>>;
 	activationDurableAgentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
+	activationDurableConfigFingerprint?: string;
+	activationDurableConfigWriteEpoch?: number;
 }
 
 export interface PreparedProfileModelSelection {
@@ -3742,6 +3744,8 @@ export class AgentSession {
 		| {
 				modelRoles: Record<string, ModelSelectorValue>;
 				agentModelOverrides: Record<string, ModelSelectorValue>;
+				configFingerprint: string | undefined;
+				configWriteEpoch: number | undefined;
 		  }
 		| undefined;
 	#activeProfileManualModelRoles = new Set<string>();
@@ -27180,6 +27184,8 @@ export class AgentSession {
 			this.#activeProfileActivationDurableRoles = {
 				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
 				agentModelOverrides: structuredClone(this.settings.getGlobal("task.agentModelOverrides") ?? {}),
+				configFingerprint: readSettingsConfigFingerprint(this.settings),
+				configWriteEpoch: readSettingsDurableWriteEpoch(this.settings),
 			};
 			this.#activeProfileActivationRoleWrites = readDurableModelProfileRoleWrites(
 				this.settings.getGlobal("modelProfile.roleWrites"),
@@ -27218,6 +27224,18 @@ export class AgentSession {
 						activationDurableAgentModelOverrides: structuredClone(
 							this.#activeProfileActivationDurableRoles.agentModelOverrides,
 						),
+						...(this.#activeProfileActivationDurableRoles.configFingerprint !== undefined
+							? {
+									activationDurableConfigFingerprint:
+										this.#activeProfileActivationDurableRoles.configFingerprint,
+								}
+							: {}),
+						...(this.#activeProfileActivationDurableRoles.configWriteEpoch !== undefined
+							? {
+									activationDurableConfigWriteEpoch:
+										this.#activeProfileActivationDurableRoles.configWriteEpoch,
+								}
+							: {}),
 					}
 				: {}),
 		};
@@ -27239,10 +27257,15 @@ export class AgentSession {
 			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
 		this.#activeProfileActivationRoleWrites = state.activationRoleWrites ? { ...state.activationRoleWrites } : {};
 		this.#activeProfileActivationDurableRoles =
-			state.activationDurableModelRoles !== undefined || state.activationDurableAgentModelOverrides !== undefined
+			state.activationDurableModelRoles !== undefined ||
+			state.activationDurableAgentModelOverrides !== undefined ||
+			state.activationDurableConfigFingerprint !== undefined ||
+			state.activationDurableConfigWriteEpoch !== undefined
 				? {
 						modelRoles: structuredClone(state.activationDurableModelRoles ?? {}),
 						agentModelOverrides: structuredClone(state.activationDurableAgentModelOverrides ?? {}),
+						configFingerprint: state.activationDurableConfigFingerprint,
+						configWriteEpoch: state.activationDurableConfigWriteEpoch,
 					}
 				: undefined;
 	}

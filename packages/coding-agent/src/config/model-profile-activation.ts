@@ -524,6 +524,7 @@ function mergeProfileOwnedMaterializedRoles(
 	activationRoleWrites: Readonly<Record<string, number>> | undefined,
 	activationDurableRoles: Readonly<Record<string, ModelSelectorValue>> | undefined,
 	untrackedDurableWrite: boolean,
+	activationUntrackedDurableWrite: boolean,
 	ownedRoles: Readonly<Record<string, ModelSelectorValue>>,
 	concretizeRoles: Set<string>,
 ): Record<string, ModelSelectorValue> {
@@ -554,6 +555,14 @@ function mergeProfileOwnedMaterializedRoles(
 		// unchanged, so a changed config file with an unchanged marker conservatively
 		// preserves roles that already had a durable value at staging.
 		if (untrackedDurableWrite && Object.hasOwn(stagingBaseline, role)) continue;
+		// The staging baseline may already include an untracked rewrite made between
+		// profile activation and selection staging, so also compare against the
+		// config identity captured at activation.
+		if (
+			activationUntrackedDurableWrite &&
+			(Object.hasOwn(stagingBaseline, role) || Object.hasOwn(activationDurableRoles ?? {}, role))
+		)
+			continue;
 		merged[role] = value;
 		concretizeRoles.add(role);
 	}
@@ -589,6 +598,8 @@ function materializationRoleBases(
 	const activationRoleWrites = installedState?.activationRoleWrites;
 	const activationDurableModelRoles = installedState?.activationDurableModelRoles;
 	const activationDurableAgentModelOverrides = installedState?.activationDurableAgentModelOverrides;
+	const activationConfigFingerprint = installedState?.activationDurableConfigFingerprint;
+	const activationConfigWriteEpoch = installedState?.activationDurableConfigWriteEpoch;
 	const currentConfigFingerprint = readSettingsConfigFingerprint(options.settings);
 	const currentConfigWriteEpoch = readSettingsDurableWriteEpoch(options.settings);
 	const untrackedDurableWrite =
@@ -597,6 +608,11 @@ function materializationRoleBases(
 		(durableBaseline.configWriteEpoch === undefined ||
 			currentConfigWriteEpoch === durableBaseline.configWriteEpoch) &&
 		util.isDeepStrictEqual(baselineRoleWrites, currentRoleWrites);
+	const activationUntrackedDurableWrite =
+		activationConfigFingerprint !== undefined &&
+		currentConfigFingerprint !== activationConfigFingerprint &&
+		(activationConfigWriteEpoch === undefined || currentConfigWriteEpoch === activationConfigWriteEpoch) &&
+		(activationRoleWrites === undefined || util.isDeepStrictEqual(activationRoleWrites, currentRoleWrites));
 	const owned = profileOwnedRuntimeRoles(options);
 	const concretizeModelRoles = new Set<string>();
 	const concretizeAgentModelOverrides = new Set<string>();
@@ -609,6 +625,7 @@ function materializationRoleBases(
 		activationRoleWrites,
 		activationDurableModelRoles,
 		untrackedDurableWrite,
+		activationUntrackedDurableWrite,
 		owned.modelRoles,
 		concretizeModelRoles,
 	);
@@ -621,6 +638,7 @@ function materializationRoleBases(
 		activationRoleWrites,
 		activationDurableAgentModelOverrides,
 		untrackedDurableWrite,
+		activationUntrackedDurableWrite,
 		owned.agentModelOverrides,
 		concretizeAgentModelOverrides,
 	);
