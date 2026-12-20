@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { findSessionOwnershipError, isTranscriptBusy, SessionOwnershipError } from "../src/sdk";
-import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
+import { ManagedCommittedMutationError, ManagedReplaceError } from "../src/session/internal/managed-session-storage";
+import { SessionStorageExactReplacementBusyError } from "../src/session/session-storage";
 
 test("isTranscriptBusy finds a busy refusal itself or purely re-raised, never behind a failure of its own", () => {
 	const busy = new Error("transcript_busy");
@@ -16,6 +17,49 @@ test("isTranscriptBusy finds a busy refusal itself or purely re-raised, never be
 	// A write that may have landed is not a refusal to retry.
 	expect(isTranscriptBusy(new ManagedCommittedMutationError("append", busy))).toBe(false);
 	expect(isTranscriptBusy(new Error("managed_append_identity_mismatch"))).toBe(false);
+	// A busy message does not turn an aggregate or an uncertain write it wraps into a refusal.
+	expect(isTranscriptBusy(new Error("transcript_busy", { cause: new AggregateError([busy]) }))).toBe(false);
+	expect(
+		isTranscriptBusy(
+			new Error("transcript_busy", {
+				cause: new AggregateError([busy, new Error("rollback failed")], "transcript_busy"),
+			}),
+		),
+	).toBe(false);
+	expect(
+		isTranscriptBusy(new Error("transcript_busy", { cause: new ManagedCommittedMutationError("append", busy) })),
+	).toBe(false);
+	expect(
+		isTranscriptBusy(
+			new Error("managed_replace_failed:destination_busy", {
+				cause: new ManagedCommittedMutationError("replace", busy),
+			}),
+		),
+	).toBe(false);
+});
+
+test("isTranscriptBusy reuses the session manager's busy types without widening them", () => {
+	expect(isTranscriptBusy(new SessionStorageExactReplacementBusyError("/tmp/session.jsonl"))).toBe(true);
+	expect(
+		isTranscriptBusy(new ManagedReplaceError({ ok: false, code: "destination_busy" }, "receipt", "replacement")),
+	).toBe(true);
+	expect(
+		isTranscriptBusy(new ManagedReplaceError({ ok: false, code: "sharing_violation" }, "receipt", "replacement")),
+	).toBe(true);
+	// A sharing violation with a retained path, or a receipt-cleanup failure, may have published.
+	expect(
+		isTranscriptBusy(
+			new ManagedReplaceError(
+				{ ok: false, code: "sharing_violation", detachedPath: "/tmp/detached" },
+				"receipt",
+				"replacement",
+			),
+		),
+	).toBe(false);
+	expect(
+		isTranscriptBusy(new ManagedReplaceError({ ok: false, code: "destination_busy" }, "receipt", "receipt_cleanup")),
+	).toBe(false);
+	expect(isTranscriptBusy(new Error("managed_replace_identity_mismatch"))).toBe(false);
 });
 
 test("findSessionOwnershipError finds a failed ownership check itself or purely re-raised", () => {

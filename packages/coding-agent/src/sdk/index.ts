@@ -33,7 +33,6 @@ export type {
 	SessionAgentModelRole,
 	TrackedSendUserMessageOptions,
 } from "../session/agent-session";
-export { operatorErrorMessage } from "../session/operator-error-message";
 export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
 export { getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
