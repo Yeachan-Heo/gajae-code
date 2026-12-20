@@ -3365,6 +3365,17 @@ export interface AgentSessionProfileInstalledOverrideState {
 	preProfileModel: Model | undefined;
 }
 
+interface RestoredProfileRuntimeBindingPublication {
+	profileName: string;
+	modelRolesRevision: symbol;
+	agentModelOverridesRevision: symbol;
+	previousModelRolesOverride: Record<string, ModelSelectorValue> | undefined;
+	previousAgentModelOverridesOverride: Record<string, ModelSelectorValue> | undefined;
+	previousActiveModelProfile: string | undefined;
+	previousActivatedModelProfile: string | undefined;
+	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState;
+}
+
 export interface PreparedProfileModelSelection {
 	readonly sessionId: string;
 	readonly model: Model;
@@ -25434,6 +25445,182 @@ export class AgentSession {
 		this.#syncAgentSessionId();
 	}
 
+	#profileSessionIdentityIsCurrent(prepared: PreparedModelProfileActivation): boolean {
+		const previous = prepared.previousSessionAgentModelOverrides;
+		const current = this.getSessionAgentModelOverrideState();
+		if (previous === undefined || current === undefined) return previous === current;
+		return (
+			previous.manager === current.manager &&
+			previous.identityGeneration === current.identityGeneration &&
+			previous.managerId === current.managerId &&
+			previous.file === current.file
+		);
+	}
+
+	#restorePreparedProfileCanonicalVariant(prepared: PreparedModelProfileActivation): void {
+		if (prepared.previousCanonicalVariant !== undefined) {
+			const restored =
+				prepared.modelRegistry.restoreSessionCanonicalVariant?.(
+					prepared.session.sessionId,
+					prepared.previousCanonicalVariant,
+				) === true;
+			if (!restored) prepared.modelRegistry.clearCanonicalVariant?.(prepared.session.sessionId);
+		} else {
+			prepared.modelRegistry.clearCanonicalVariant?.(prepared.session.sessionId);
+		}
+	}
+
+	#restorePreparedProfileCanonicalVariantAfterPreparation(prepared: PreparedModelProfileActivation): void {
+		if (
+			this.sessionId !== prepared.binding.sessionId ||
+			this.sessionLifecycle?.generation !== prepared.binding.generation ||
+			!this.#profileSessionIdentityIsCurrent(prepared)
+		)
+			return;
+		const currentUserSelection = this.getUserCanonicalVariantSelection();
+		const userSelectionChanged =
+			prepared.previousUserCanonicalVariantSelection !== undefined &&
+			currentUserSelection.revision !== prepared.previousUserCanonicalVariantSelection.revision;
+		const canonicalVariant = userSelectionChanged
+			? currentUserSelection.canonicalVariant
+			: prepared.previousCanonicalVariant;
+		if (canonicalVariant !== undefined) {
+			const restored =
+				prepared.modelRegistry.restoreSessionCanonicalVariant?.(this.sessionId, canonicalVariant) === true;
+			if (!restored) prepared.modelRegistry.clearCanonicalVariant?.(this.sessionId);
+		} else {
+			prepared.modelRegistry.clearCanonicalVariant?.(this.sessionId);
+		}
+	}
+
+	#releaseSessionModelProfileCache(): void {
+		this.setActiveModelProfile(undefined);
+		this.clearProfileInstalledOverrides();
+	}
+
+	#releaseRestoredProfileRuntimeBindings(publication: RestoredProfileRuntimeBindingPublication): void {
+		const {
+			profileName,
+			modelRolesRevision,
+			agentModelOverridesRevision,
+			previousModelRolesOverride,
+			previousAgentModelOverridesOverride,
+			previousActiveModelProfile,
+			previousActivatedModelProfile,
+			previousProfileInstalledOverrideState,
+		} = publication;
+		// A sibling that published a same-valued override still owns the newer revision;
+		// restore only the paths this restore wrote and nobody has replaced since.
+		if (this.settings.getOverrideRevision("modelRoles") === modelRolesRevision) {
+			if (previousModelRolesOverride === undefined) this.settings.clearOverride("modelRoles");
+			else this.settings.override("modelRoles", previousModelRolesOverride);
+		}
+		if (this.settings.getOverrideRevision("task.agentModelOverrides") === agentModelOverridesRevision) {
+			if (previousAgentModelOverridesOverride === undefined) this.settings.clearOverride("task.agentModelOverrides");
+			else this.settings.override("task.agentModelOverrides", previousAgentModelOverridesOverride);
+		}
+		if (this.getActiveModelProfile() === profileName) {
+			this.setActiveModelProfile(
+				previousActiveModelProfile,
+				previousActivatedModelProfile === previousActiveModelProfile,
+			);
+		}
+		this.restoreProfileInstalledOverrideState(previousProfileInstalledOverrideState);
+	}
+
+	async #applyRestoredProfileRuntimeBindings(
+		profileName: string,
+		isCurrent: () => boolean,
+	): Promise<{ status: "cancelled" } | { status: "applied"; publication: RestoredProfileRuntimeBindingPublication }> {
+		if (!isCurrent()) return { status: "cancelled" };
+		const prepared = await prepareModelProfileActivation({
+			session: this,
+			modelRegistry: this.#modelRegistry,
+			settings: this.settings,
+			profileName,
+			preserveCanonicalVariant: true,
+		});
+		const previousModelRolesOverride = this.settings.getOverride("modelRoles");
+		const previousAgentModelOverridesOverride = this.settings.getOverride("task.agentModelOverrides");
+		const previousActiveModelProfile = this.getActiveModelProfile();
+		const previousActivatedModelProfile = this.getActivatedModelProfile();
+		const previousProfileInstalledOverrideState = this.getProfileInstalledOverrideState();
+		const modelRolesRevision = Symbol("restored-profile-model-roles");
+		const agentModelOverridesRevision = Symbol("restored-profile-agent-overrides");
+		const publication: RestoredProfileRuntimeBindingPublication = {
+			profileName: prepared.profileName,
+			modelRolesRevision,
+			agentModelOverridesRevision,
+			previousModelRolesOverride,
+			previousAgentModelOverridesOverride,
+			previousActiveModelProfile,
+			previousActivatedModelProfile,
+			previousProfileInstalledOverrideState,
+		};
+		let published = false;
+		try {
+			if (!isCurrent()) return { status: "cancelled" };
+			if (!this.#profileSessionIdentityIsCurrent(prepared))
+				throw new Error("Session identity changed while preparing profile activation");
+			this.settings.override(
+				"modelRoles",
+				{ ...prepared.baseModelRoles, ...prepared.modelRoles },
+				modelRolesRevision,
+			);
+			published = true;
+			this.settings.override(
+				"task.agentModelOverrides",
+				{ ...prepared.baseAgentModelOverrides, ...prepared.agentModelOverrides },
+				agentModelOverridesRevision,
+			);
+			this.setActiveModelProfile(prepared.profileName, true);
+			try {
+				await this.syncEagerDelegation();
+			} catch (error) {
+				logger.warn("Failed to sync eager delegation after recovered profile runtime bindings", {
+					profile: prepared.profileName,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			if (!this.#profileSessionIdentityIsCurrent(prepared))
+				throw new Error("Session identity changed while preparing profile activation");
+			if (!isCurrent()) {
+				this.#releaseRestoredProfileRuntimeBindings(publication);
+				published = false;
+				try {
+					await this.syncEagerDelegation();
+				} catch (error) {
+					logger.warn("Failed to sync eager delegation after canceled recovered profile runtime bindings", {
+						profile: prepared.profileName,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				return { status: "cancelled" };
+			}
+			this.noteProfileInstalledOverrides(
+				Object.keys(prepared.modelRoles),
+				Object.keys(prepared.agentModelOverrides),
+				prepared.previousModel,
+				{ modelRoles: prepared.baseModelRoles, agentModelOverrides: prepared.baseAgentModelOverrides },
+				{ modelRoles: prepared.modelRoles, agentModelOverrides: prepared.agentModelOverrides },
+				{
+					modelRoles: [...prepared.manualModelRoleOverrides],
+					agentModelOverrides: [...prepared.manualAgentModelOverrides],
+				},
+				prepared.defaultChain,
+			);
+			return { status: "applied", publication };
+		} catch (error) {
+			if (published) this.#releaseRestoredProfileRuntimeBindings(publication);
+			throw error;
+		} finally {
+			if (this.#profileSessionIdentityIsCurrent(prepared)) {
+				if (!isCurrent()) this.#restorePreparedProfileCanonicalVariantAfterPreparation(prepared);
+				else this.#restorePreparedProfileCanonicalVariant(prepared);
+			}
+		}
+	}
+
 	async #initializeNewSessionState(
 		nextDiscoverySessionNonMCPToolNames: string[] | undefined,
 		previousSessionFile: string | undefined,
@@ -25450,68 +25637,113 @@ export class AgentSession {
 			!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile);
 		const preProfileModel = this.#preProfileModel;
 		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
-		const configuredDefaultProfile = this.settings.get("modelProfile.default");
-		const configuredDefaultProfileIdentity = configuredDefaultProfile
-			? resolveModelProfileName(configuredDefaultProfile, profileDefinitions)
-			: undefined;
 		this.#resetSessionScopedModelProfileState();
-		// Restore the durable global profile's runtime role layer when this session
-		// did not activate it (for example a bare SDK reopen of a preserved pick).
-		if (
-			restoreSessionLocalModel &&
-			configuredDefaultProfileIdentity &&
-			profileDefinitions.has(configuredDefaultProfileIdentity) &&
-			!(
-				this.#modelProfileNamesMatch(activeProfile, configuredDefaultProfileIdentity) &&
-				this.getActivatedModelProfile() === configuredDefaultProfileIdentity
-			)
-		) {
-			const restoreSessionId = this.sessionId;
-			const observedProfileOwnership = readDurableModelProfileOwnership(this.settings);
-			const profileRestoreIsCurrent = (): boolean => {
-				if (
-					this.sessionId !== restoreSessionId ||
-					this.settings.get("modelProfile.default") !== configuredDefaultProfile
-				)
-					return false;
-				try {
-					return util.isDeepStrictEqual(readDurableModelProfileOwnership(this.settings), observedProfileOwnership);
-				} catch {
-					return false;
-				}
-			};
-			const preservedPreProfileModel = this.#preProfileModel;
-			try {
-				await applyModelProfileRuntimeBindings(
-					{
-						session: this,
-						modelRegistry: this.#modelRegistry,
-						settings: this.settings,
-						profileName: configuredDefaultProfileIdentity,
-						preserveCanonicalVariant: true,
-					},
-					profileRestoreIsCurrent,
-				);
-			} catch (error) {
-				logger.warn("Failed to restore preserved global model profile bindings", {
-					profile: configuredDefaultProfileIdentity,
-					error: safeErrorDescription(error),
-				});
-			} finally {
-				this.#preProfileModel = preservedPreProfileModel;
-			}
-		}
 		// A dropped session-only profile or a preserved global-profile selection must
 		// not leak its concrete model into the successor: restore the configured
 		// global default model before it is recorded as the new session's model.
 		let restoredDefault: Model | undefined;
+		let restoreOwnershipChanged = false;
 		if (restoreSessionLocalModel) {
-			const preserved = await this.#resolvePreservedGlobalDefaultRestore();
-			if (preserved && preserved.entries.length > 0) {
-				this.setConfiguredModelChain("default", preserved.entries, "profile-activation", preserved.identity, true);
-				if (preserved.model) this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
+			const restoreSessionId = this.sessionId;
+			const maxRestoreAttempts = 4;
+			let restoreResolved = false;
+			for (let attempt = 0; attempt < maxRestoreAttempts; attempt++) {
+				const observedProfileName = this.settings.get("modelProfile.default");
+				const observedProfileOwnership = readDurableModelProfileOwnership(this.settings);
+				const profileRestoreIsCurrent = (): boolean => {
+					if (this.sessionId !== restoreSessionId) return false;
+					try {
+						return (
+							this.settings.get("modelProfile.default") === observedProfileName &&
+							util.isDeepStrictEqual(readDurableModelProfileOwnership(this.settings), observedProfileOwnership)
+						);
+					} catch {
+						return false;
+					}
+				};
+				const configuredProfileIdentity = observedProfileName
+					? resolveModelProfileName(observedProfileName, profileDefinitions)
+					: undefined;
+				const alreadyActive =
+					configuredProfileIdentity !== undefined &&
+					this.#modelProfileNamesMatch(this.getActiveModelProfile(), configuredProfileIdentity) &&
+					this.getActivatedModelProfile() === configuredProfileIdentity;
+				let publication: RestoredProfileRuntimeBindingPublication | undefined;
+				if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity) && !alreadyActive) {
+					const preservedPreProfileModel = this.#preProfileModel;
+					try {
+						const outcome = await this.#applyRestoredProfileRuntimeBindings(
+							configuredProfileIdentity,
+							profileRestoreIsCurrent,
+						);
+						if (outcome.status === "applied") publication = outcome.publication;
+						else if (this.sessionId !== restoreSessionId) break;
+						else {
+							this.#releaseSessionModelProfileCache();
+							restoreOwnershipChanged = true;
+							continue;
+						}
+					} catch (error) {
+						logger.warn("Failed to restore preserved global model profile bindings", {
+							profile: configuredProfileIdentity,
+							error: safeErrorDescription(error),
+						});
+					} finally {
+						this.#preProfileModel = preservedPreProfileModel;
+					}
+				}
+				if (!profileRestoreIsCurrent()) {
+					if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
+					if (this.sessionId !== restoreSessionId) break;
+					this.#releaseSessionModelProfileCache();
+					restoreOwnershipChanged = true;
+					continue;
+				}
+				const preserved = await this.#resolvePreservedGlobalDefaultRestore();
+				if (!profileRestoreIsCurrent()) {
+					if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
+					if (this.sessionId !== restoreSessionId) break;
+					this.#releaseSessionModelProfileCache();
+					restoreOwnershipChanged = true;
+					continue;
+				}
+				if (preserved && preserved.entries.length > 0) {
+					this.setConfiguredModelChain(
+						"default",
+						preserved.entries,
+						"profile-activation",
+						preserved.identity,
+						true,
+					);
+					if (preserved.model) {
+						if (preserved.settingsFallbackEntries) {
+							this.#installPreservedProfileSettingsFallback(
+								preserved.entries,
+								preserved.settingsFallbackEntries,
+								preserved.identity,
+								preserved.skips,
+							);
+						} else {
+							this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
+						}
+					} else if (preProfileModel) {
+						this.#installPreservedProfileSettingsFallback(
+							preserved.entries,
+							[formatModelString(preProfileModel)],
+							preserved.identity,
+							preserved.skips,
+						);
+					}
+				}
+				restoredDefault = preserved?.model ?? preProfileModel;
+				restoreResolved = true;
+				break;
 			}
-			restoredDefault = preserved?.model ?? preProfileModel;
+			if (!restoreResolved && this.sessionId === restoreSessionId) {
+				throw new Error(
+					"Model profile ownership changed repeatedly while restoring the preserved global default.",
+				);
+			}
 		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
@@ -25524,10 +25756,16 @@ export class AgentSession {
 		const nextDiscoverySessionToolNames = nextDiscoverySessionNonMCPToolNames
 			? [...nextDiscoverySessionNonMCPToolNames, ...this.#getConfiguredDefaultSelectedMCPToolNames()]
 			: undefined;
-		if (this.#activeModelProfile && this.#activeModelProfile !== configuredDefaultProfileIdentity) {
-			this.settings.clearOverride("modelRoles");
-			this.settings.clearOverride("task.agentModelOverrides");
-			this.setActiveModelProfile(undefined);
+		const currentConfiguredProfileName = this.settings.get("modelProfile.default");
+		const currentConfiguredProfileIdentity = currentConfiguredProfileName
+			? resolveModelProfileName(currentConfiguredProfileName, profileDefinitions)
+			: undefined;
+		if (this.#activeModelProfile && this.#activeModelProfile !== currentConfiguredProfileIdentity) {
+			if (!restoreOwnershipChanged) {
+				this.settings.clearOverride("modelRoles");
+				this.settings.clearOverride("task.agentModelOverrides");
+			}
+			this.#releaseSessionModelProfileCache();
 		}
 		const inheritedThinkingLevel = resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
 		this.#thinkingLevelMutationRevision++;
@@ -27093,7 +27331,10 @@ export class AgentSession {
 			!options?.preserveDefaultConfiguredChain &&
 			defaultChain &&
 			defaultChain.identity !== undefined &&
-			defaultChain.identity !== SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY
+			!(
+				defaultChain.origin === "model_selection" &&
+				defaultChain.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY
+			)
 		) {
 			this.setConfiguredModelChain("default", [], "user-selection");
 		}
@@ -27643,6 +27884,33 @@ export class AgentSession {
 		);
 	}
 
+	/**
+	 * Install a runtime fallback whose active position is the Settings default after
+	 * preserved profile candidates. The persisted profile chain remains authoritative
+	 * intent, while the appended Settings entries make the first request executable.
+	 */
+	#installPreservedProfileSettingsFallback(
+		profileEntries: readonly string[],
+		settingsEntries: readonly string[],
+		identity: string | undefined,
+		skips: Array<{ selector: string; reason: string }>,
+	): void {
+		this.#defaultFallbackController = new FallbackChainController(
+			{
+				role: "default",
+				entries: [...profileEntries, ...settingsEntries],
+				origin: "runtime",
+				identity,
+				explicitHead: true,
+			},
+			this.settings.get("fallback.maxAttempts"),
+		);
+		this.#providerRetryMaxAttempts = undefined;
+		this.#managedFallbackProviderAttemptCount = 0;
+		this.#defaultFallbackExhaustedLastTurn = false;
+		this.seedDefaultFallbackResolution(profileEntries.length, skips);
+	}
+
 	markStartupRecoveryBindingsRequired(): void {
 		this.#startupRecoveryBindingsRequired = true;
 	}
@@ -27727,6 +27995,7 @@ export class AgentSession {
 				identity?: string;
 				activeIndex: number;
 				skips: Array<{ selector: string; reason: string }>;
+				settingsFallbackEntries?: readonly string[];
 		  }
 		| undefined
 	> {
@@ -27741,6 +28010,8 @@ export class AgentSession {
 			this.#modelProfileNamesMatch(configuredProfileIdentity, activeProfile);
 		let patterns: readonly string[] = [];
 		let identity: string | undefined;
+		let activeIndex = 0;
+		let skips: Array<{ selector: string; reason: string }> = [];
 		const configuredPatterns = (name: string | undefined): readonly string[] => {
 			const profile = name ? this.#modelRegistry.getModelProfile?.(name) : undefined;
 			return profile ? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector) : [];
@@ -27749,8 +28020,6 @@ export class AgentSession {
 			patterns = this.#activeProfileConfiguredDefaultChain;
 			identity = configuredProfileIdentity;
 		} else if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity)) {
-			identity = configuredProfileIdentity;
-			patterns = configuredPatterns(configuredProfileIdentity);
 			try {
 				const resolved = await resolveModelProfileDefaultChain({
 					modelRegistry: this.#modelRegistry,
@@ -27758,6 +28027,7 @@ export class AgentSession {
 					profileName: configuredProfileIdentity,
 					credentialSessionId: this.credentialSessionId,
 				});
+				identity = resolved.profileName;
 				if (resolved.model) {
 					return {
 						model: resolved.model,
@@ -27767,21 +28037,23 @@ export class AgentSession {
 						skips: resolved.skips,
 					};
 				}
-				if (resolved.entries.length > 0) patterns = resolved.entries;
+				patterns = resolved.entries;
+				activeIndex = resolved.activeIndex;
+				skips = resolved.skips;
 			} catch (error) {
 				logger.warn("Failed to resolve preserved global model profile default", {
 					profile: configuredProfileIdentity,
 					error: safeErrorDescription(error),
 				});
+				// A failed profile validation (for example a required proxy) must not
+				// fall through to resolving the profile's raw selectors directly.
 			}
-		} else if (activeProfile) {
+		} else if (activeProfile && activeMatchesConfigured) {
 			identity = activeProfile;
 			patterns = this.#activeProfileConfiguredDefaultChain?.length
 				? this.#activeProfileConfiguredDefaultChain
 				: configuredPatterns(activeProfile);
 		}
-		let activeIndex = 0;
-		let skips: Array<{ selector: string; reason: string }> = [];
 		if (patterns.length > 0) {
 			try {
 				const resolved = await resolveModelChainWithAuth(
@@ -27810,7 +28082,18 @@ export class AgentSession {
 		}
 		const fallback = this.resolveConfiguredDefaultModel();
 		if (!fallback && patterns.length === 0) return undefined;
-		return { model: fallback, entries: patterns, identity, activeIndex, skips };
+		const settingsFallbackEntries =
+			fallback && patterns.length > 0
+				? normalizeModelSelectorValue(this.settings.getModelRole("default"))
+				: undefined;
+		return {
+			model: fallback,
+			entries: patterns,
+			identity,
+			activeIndex,
+			skips,
+			...(settingsFallbackEntries && settingsFallbackEntries.length > 0 ? { settingsFallbackEntries } : {}),
+		};
 	}
 
 	/**
@@ -33857,10 +34140,33 @@ export class AgentSession {
 		return explicitThinkingLevel ? resolvedThinkingLevel : this.thinkingLevel;
 	}
 
+	/**
+	 * Number of preserved profile candidates ahead of appended Settings default
+	 * entries in a restored runtime fallback chain, or zero for any other chain.
+	 */
+	#preservedProfileFallbackCandidateCount(controller: FallbackChainController): number {
+		if (controller.chain.origin !== "runtime") return 0;
+		const configured = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
+		if (configured?.origin !== "profile-activation" || configured.entries.length === 0) return 0;
+		if (configured.identity !== controller.chain.identity) return 0;
+		if (controller.chain.entries.length <= configured.entries.length) return 0;
+		for (let index = 0; index < configured.entries.length; index += 1) {
+			if (controller.chain.entries[index] !== configured.entries[index]) return 0;
+		}
+		// Once a preserved candidate fails at runtime, managed fallback policy owns
+		// its suppression and cooldown; only reconsider candidates that were never tried.
+		if (controller.tried.some(failure => configured.entries.includes(failure.selector))) return 0;
+		return configured.entries.length;
+	}
+
 	async #ensureDefaultFallbackResolution(): Promise<void> {
 		const controller = this.#defaultFallbackChain();
 		if (controller.chain.entries.length < 2) return;
-		const resolutionStart = controller.activeIndex;
+		const preservedCandidateCount = this.#preservedProfileFallbackCandidateCount(controller);
+		// Reconsider preserved profile candidates on each new turn while the
+		// runtime chain is positioned on the appended Settings default.
+		const resolutionStart =
+			preservedCandidateCount > 0 && controller.activeIndex >= preservedCandidateCount ? 0 : controller.activeIndex;
 		const resolution = await resolveModelChainWithAuth(
 			controller.chain.entries.slice(resolutionStart),
 			this.#modelRegistry,
@@ -33879,10 +34185,14 @@ export class AgentSession {
 			resolution.explicitThinkingLevel,
 			resolution.thinkingLevel,
 		);
+		const skips =
+			preservedCandidateCount > 0 && resolutionStart === 0
+				? resolution.skips
+				: [...controller.skips, ...resolution.skips];
 		if (activeIndex > resolutionStart) {
-			this.seedDefaultFallbackResolution(activeIndex, [...controller.skips, ...resolution.skips]);
+			this.seedDefaultFallbackResolution(activeIndex, skips);
 		} else {
-			controller.seedResolution(activeIndex, [...controller.skips, ...resolution.skips]);
+			controller.seedResolution(activeIndex, skips);
 		}
 		if (!resolution.model) throw new Error(this.#fallbackExhaustionError(controller));
 		const model = resolution.model;

@@ -389,12 +389,23 @@ interrupted append keeps both. Starting a new session in that `AgentSession`,
 including after such a reopen, restores the configured global default profile,
 its effective default selection (including any configured proxy routing) and its
 roles; if profile default candidates cannot resolve, the configured profile
-chain is retained for later managed fallback while the Settings default model is
-used. If a concurrent global profile change occurs while that restore is in
-progress, the stale restore does not publish its roles and the current global
-default is used. If that global profile has not yet been activated in the
-process, the new-session boundary activates its runtime role bindings before
-restoring the default.
+chain is retained for later managed fallback while the Settings default model
+executes the first and subsequent requests. The runtime fallback places the
+Settings default after those candidates, does not persist it into the profile
+chain, and reconsiders recovered candidates on later turns; a profile
+validation failure such as an unavailable required proxy does not fall back to
+the profile's raw selectors. If a concurrent global profile change occurs
+while that restore is in progress, ownership is verified before and after role
+preparation and again before the default model and chain are published. Roles
+restored by an in-flight restore are temporarily visible in shared `Settings`
+until that verification completes; a stale restore then rolls back the override
+paths it still owns and publishes neither its model nor its chain, and the
+current global default is re-resolved and used. A rollback restores only
+override paths still owned by its own revision, preserving a sibling's
+same-valued or newer write, and releases the stale session-local profile cache
+without clearing shared overrides. If that global profile has not yet been
+activated in the process, the new-session boundary activates its runtime role
+bindings before restoring the default.
 `preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
 the existing behavior where a concrete session selection supersedes and
 materializes a durable profile.
