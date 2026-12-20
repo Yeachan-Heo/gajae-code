@@ -4520,7 +4520,17 @@ export function normalizeTools(tools: AgentContext["tools"], injectIntent: boole
 			parameters = injectIntentIntoSchema(parameters, intentMode) as TSchema;
 		}
 		const description = t.description ?? "";
-		return { ...t, parameters, description };
+		// `customFormat` and `customWireName` are prototype getters on real tools
+		// (e.g. EditTool), so spread alone drops the provider wire contract.
+		const customFormat = t.customFormat;
+		const customWireName = t.customWireName;
+		return {
+			...t,
+			...(customFormat !== undefined ? { customFormat } : {}),
+			...(customWireName !== undefined ? { customWireName } : {}),
+			parameters,
+			description,
+		};
 	});
 }
 
