@@ -1523,6 +1523,102 @@ describe("SDK preference controls", () => {
 		});
 	});
 
+	it("restores a multi-candidate profile default chain by skipping an open-circuit head after a preserved pick", async () => {
+		for (const mode of ["live", "reopen"] as const) {
+			const f = await fixture(true);
+			const third: Model = { ...first, id: "nested/third", name: "Third" };
+			const chainProfile: ModelProfileDefinition = {
+				name: "fixture/chain-default-profile",
+				source: "user",
+				requiredProviders: ["fixture"],
+				modelMapping: {
+					default: ["fixture/first", "fixture/nested/second"],
+					executor: "fixture/first:low",
+					planner: "fixture/nested/second:high",
+				},
+			};
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+			vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(
+				new Map([
+					[profile.name, profile],
+					[chainProfile.name, chainProfile],
+				]),
+			);
+			vi.spyOn(f.registry, "getModelProfile").mockImplementation(name =>
+				name === chainProfile.name ? chainProfile : name === profile.name ? profile : undefined,
+			);
+			f.registry.openSelectorCircuit("fixture/first", 600_000, 600_000);
+			const profilePick = await f.controls.selectProfile({ name: chainProfile.name, scope: "global" });
+			expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+			expect(f.session.model).toBe(second);
+			expect(f.session.getDefaultFallbackRuntimeState().controller.activeIndex).toBe(1);
+			const result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/third",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			expect(result).toMatchObject({ scope: "session", durability: "session", applied: true });
+			expect(f.session.model).toBe(third);
+
+			let session = f.session;
+			let reopenedSession: AgentSession | undefined;
+			let reopenedManager: SessionManager | undefined;
+			let reopenedSettings: Settings | undefined;
+			try {
+				if (mode === "reopen") {
+					const sessionFile = f.session.sessionFile;
+					if (!sessionFile) throw new Error("Expected durable session file");
+					await f.session.sessionManager.flush();
+					reopenedSettings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+					openedSettings.push(reopenedSettings);
+					reopenedManager = await SessionManager.open(sessionFile);
+					const created = await createAgentSession({
+						cwd: f.cwd,
+						agentDir: f.agentDir,
+						authStorage: f.auth,
+						modelRegistry: f.registry,
+						settings: reopenedSettings,
+						sessionManager: reopenedManager,
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						toolNames: [],
+						rules: [],
+						workspaceTree: { rootPath: f.cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						deferOptionalModelRefresh: true,
+						sdkHostModeSupported: false,
+					});
+					reopenedSession = created.session;
+					session = created.session;
+					expect(session.model).toBe(third);
+				}
+
+				await session.newSession();
+				expect(session.model).toBe(second);
+				expect(session.getActiveModelProfile()).toBe(chainProfile.name);
+				expect(session.getConfiguredModelChainState("default")).toMatchObject({
+					entries: ["fixture/first", "fixture/nested/second"],
+					origin: "profile-activation",
+					identity: chainProfile.name,
+				});
+				expect(session.getDefaultFallbackRuntimeState().controller.activeIndex).toBe(1);
+				expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+			} finally {
+				await reopenedSession?.dispose();
+				await reopenedManager?.close();
+				await reopenedSettings?.close();
+			}
+		}
+	});
+
 	it("activates exact profile identities session-locally, then persists through native ownership", async () => {
 		const f = await fixture(true);
 		const activate = vi.spyOn(f.session, "setDefaultModelProfileForControl");

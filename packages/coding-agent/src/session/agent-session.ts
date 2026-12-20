@@ -25487,15 +25487,27 @@ export class AgentSession {
 		// A dropped session-only profile or a preserved global-profile selection must
 		// not leak its concrete model into the successor: restore the configured
 		// global default model before it is recorded as the new session's model.
-		if (droppingSessionOnlyProfile || restoreSessionLocalModel) {
+		let restoredDefault: Model | undefined;
+		if (restoreSessionLocalModel) {
+			const preserved = await this.#resolvePreservedGlobalDefaultRestore();
+			if (preserved?.model && preserved.entries.length > 0) {
+				this.setConfiguredModelChain(
+					"default",
+					preserved.entries,
+					"profile-activation",
+					preserved.identity,
+					true,
+				);
+				this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
+			}
+			restoredDefault = preserved?.model ?? preProfileModel;
+		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
-			const restoredDefault = restoreSessionLocalModel
-				? ((await this.#resolvePreservedGlobalDefaultModel()) ?? preProfileModel)
-				: (this.resolveConfiguredDefaultModel() ?? preProfileModel);
-			if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
-				this.#setModelAuthoritatively(restoredDefault, "restore");
-			}
+			restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
+		}
+		if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
+			this.#setModelAuthoritatively(restoredDefault, "restore");
 		}
 		this.#clearConstructorToolSelectionAuthority();
 		const nextDiscoverySessionToolNames = nextDiscoverySessionNonMCPToolNames
@@ -27693,11 +27705,20 @@ export class AgentSession {
 	}
 
 	/**
-	 * Restore target for a preserved global profile: use the effective global
-	 * default selection (activated chain or the durable profile's resolved chain)
-	 * rather than re-interpreting the raw profile definition.
+	 * Restore target for a preserved global profile: resolve the effective global
+	 * default chain with the same auth/circuit-aware resolution used by profile
+	 * activation, and return the chain plus its active fallback position.
 	 */
-	async #resolvePreservedGlobalDefaultModel(): Promise<Model | undefined> {
+	async #resolvePreservedGlobalDefaultRestore(): Promise<
+		| {
+				model: Model;
+				entries: readonly string[];
+				identity?: string;
+				activeIndex: number;
+				skips: Array<{ selector: string; reason: string }>;
+		  }
+		| undefined
+	> {
 		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
 		const configuredProfileName = this.settings.get("modelProfile.default");
 		const configuredProfileIdentity = configuredProfileName
@@ -27708,8 +27729,10 @@ export class AgentSession {
 			configuredProfileIdentity !== undefined &&
 			this.#modelProfileNamesMatch(configuredProfileIdentity, activeProfile);
 		let patterns: readonly string[] = [];
+		let identity: string | undefined;
 		if (activeMatchesConfigured && this.#activeProfileConfiguredDefaultChain?.length) {
 			patterns = this.#activeProfileConfiguredDefaultChain;
+			identity = configuredProfileIdentity;
 		} else if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity)) {
 			try {
 				const resolved = await resolveModelProfileDefaultChain({
@@ -27718,8 +27741,15 @@ export class AgentSession {
 					profileName: configuredProfileIdentity,
 					credentialSessionId: this.credentialSessionId,
 				});
-				if (resolved.model) return resolved.model;
-				patterns = resolved.entries;
+				if (resolved.model) {
+					return {
+						model: resolved.model,
+						entries: resolved.entries,
+						identity: resolved.profileName,
+						activeIndex: resolved.activeIndex,
+						skips: resolved.skips,
+					};
+				}
 			} catch (error) {
 				logger.warn("Failed to resolve preserved global model profile default", {
 					profile: configuredProfileIdentity,
@@ -27727,6 +27757,7 @@ export class AgentSession {
 				});
 			}
 		} else if (activeProfile) {
+			identity = activeProfile;
 			if (this.#activeProfileConfiguredDefaultChain?.length) {
 				patterns = this.#activeProfileConfiguredDefaultChain;
 			} else {
@@ -27737,19 +27768,37 @@ export class AgentSession {
 			}
 		}
 		if (patterns.length > 0) {
-			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
-			for (const pattern of patterns) {
-				const resolved = resolveModelRoleValue(pattern, availableModels, {
-					settings: this.settings,
-					matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
-					modelRegistry: this.#modelRegistry,
-					credentialSessionId: this.credentialSessionId,
-					aliasIntent: "preset-equivalent",
-				}).model;
-				if (resolved) return resolved;
+			try {
+				const resolved = await resolveModelChainWithAuth(
+					patterns,
+					this.#modelRegistry,
+					this.settings,
+					this.credentialSessionId,
+					{
+						managedFallback: true,
+						aliasIntent: "preset-equivalent",
+						canonicalSessionId: this.sessionId,
+						circuitProbeOwner: this.sessionId,
+						chatRoleFilter: "chat",
+					},
+				);
+				if (resolved.model) {
+					return {
+						model: resolved.model,
+						entries: patterns,
+						identity,
+						activeIndex: resolved.activeIndex,
+						skips: resolved.skips,
+					};
+				}
+			} catch (error) {
+				logger.warn("Failed to resolve preserved global model profile default chain", {
+					error: safeErrorDescription(error),
+				});
 			}
 		}
-		return this.resolveConfiguredDefaultModel();
+		const fallback = this.resolveConfiguredDefaultModel();
+		return fallback ? { model: fallback, entries: [], activeIndex: 0, skips: [] } : undefined;
 	}
 
 	/**
