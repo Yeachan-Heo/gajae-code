@@ -1866,4 +1866,50 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		expect(calls(result)[0].name).toBe("_i");
 		expect(calls(result)[0].arguments).toEqual({ _i: "Keep me", value: "x" });
 	});
+
+	it("pairs multiple intent-only pseudo-calls one-to-one with adjacent real calls", () => {
+		const echoTool: Tool = {
+			name: "echo",
+			description: "Echo",
+			parameters: {
+				type: "object",
+				properties: { value: { type: "string" } },
+				required: ["value"],
+			},
+		};
+		const pairedCalls: Array<{ id: string; name: string; arguments: Record<string, unknown>; intent?: string }> = [
+			{ id: "pA", name: "_i", arguments: { _i: "Intent A" } },
+			{ id: "rA", name: "echo", arguments: { value: "a" } },
+			{ id: "pB", name: "_i", arguments: { _i: "Intent B" } },
+			{ id: "rB", name: "echo", arguments: { value: "b" } },
+		];
+		const repaired = repairIntentPseudoToolCallList(pairedCalls, [echoTool], {
+			offeredNames: new Set(["echo"]),
+		});
+		const realA = repaired.calls.find(call => call.id === "rA");
+		const realB = repaired.calls.find(call => call.id === "rB");
+		expect(repaired.calls).toHaveLength(2);
+		expect(realA?.intent).toBe("Intent A");
+		expect(realB?.intent).toBe("Intent B");
+	});
+
+	it("preserves a schema-owned intent argument during inference with tracing disabled", () => {
+		const ownedTool: Tool = {
+			name: "record",
+			description: "Record",
+			parameters: {
+				type: "object",
+				properties: { intent: { type: "string" }, value: { type: "string" } },
+				required: ["intent", "value"],
+			},
+		};
+		const repaired = repairIntentPseudoToolCallList(
+			[{ name: "_i", arguments: { intent: "Owned intent", value: "hello" } }],
+			[ownedTool],
+			{ offeredNames: new Set(["record"]), intentTracing: false },
+		);
+		expect(repaired.calls).toHaveLength(1);
+		expect(repaired.calls[0].name).toBe("record");
+		expect(repaired.calls[0].arguments).toEqual({ intent: "Owned intent", value: "hello" });
+	});
 });

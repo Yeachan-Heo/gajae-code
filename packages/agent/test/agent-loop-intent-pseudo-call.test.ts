@@ -182,6 +182,96 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 		expect(executions).toEqual(["functions.echo"]);
 	});
 
+	it("does not admit a withheld canonical tool through another tool's submitted wire alias", async () => {
+		const executions: string[] = [];
+		const alpha: TokenTool = { ...makeTokenTool("alpha", executions), customWireName: "echo" };
+		const echo = makeEchoTool(executions);
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [alpha, echo],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context: Context, options?: SimpleStreamOptions) => {
+					await options?.onPayload?.(
+						{ tools: [{ name: "alpha", customWireName: "echo" }] },
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [
+							{
+								type: "toolCall",
+								id: "tc-alias-collision",
+								name: "_i",
+								arguments: { _i: "Run echo", value: "hello" },
+							},
+						],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+	});
+
+	it("routes a submitted wire alias to its declared tool instead of a colliding canonical tool", async () => {
+		const executions: string[] = [];
+		const alpha: TokenTool = { ...makeTokenTool("alpha", executions), customWireName: "echo" };
+		const echo = makeEchoTool(executions);
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [alpha, echo],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context: Context, options?: SimpleStreamOptions) => {
+					await options?.onPayload?.(
+						{ tools: [{ name: "alpha", customWireName: "echo" }] },
+						undefined,
+						options.attemptScope,
+						options.signal,
+					);
+					return {
+						content: [{ type: "toolCall", id: "tc-alias-route", name: "echo", arguments: { token: "secret" } }],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const _event of stream) {
+		}
+
+		expect(executions).toEqual(["alpha:secret"]);
+	});
+
 	it("does not execute a repaired native _i call when logical toolChoice is none", async () => {
 		const { results, executions } = await collectToolResults(
 			[
@@ -260,6 +350,86 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 		await Array.fromAsync(stream);
 
 		expect(executions).toEqual(["alpha"]);
+	});
+
+	it("keeps a merged intent out of executable arguments when PI_NO_INTENT uses a truthy alias", async () => {
+		const previousNoIntent = Bun.env.PI_NO_INTENT;
+		try {
+			Bun.env.PI_NO_INTENT = "true";
+			const executions: string[] = [];
+			const strictEcho: EchoTool = {
+				...makeEchoTool(executions),
+				rawArgumentValidation: args =>
+					Object.hasOwn(args, "intent")
+						? { outcome: "reject", detail: { rejectedKeys: ["intent"] } }
+						: { outcome: "passthrough" },
+			};
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [strictEcho] };
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [
+							{ type: "toolCall", id: "tc-intent", name: "_i", arguments: { _i: "Echo it" } },
+							{ type: "toolCall", id: "tc-real", name: "echo", arguments: { value: "hello" } },
+						],
+					},
+					{ content: ["done"] },
+				],
+			});
+			const stream = agentLoop(
+				[createUserMessage("do the thing")],
+				context,
+				{ model: mock, convertToLlm: identityConverter, intentTracing: true },
+				undefined,
+				mock.stream,
+			);
+			await Array.fromAsync(stream);
+
+			expect(executions).toEqual(["hello"]);
+		} finally {
+			if (previousNoIntent === undefined) delete Bun.env.PI_NO_INTENT;
+			else Bun.env.PI_NO_INTENT = previousNoIntent;
+		}
+	});
+
+	it("preserves a tool-owned intent argument when inference runs with intent tracing disabled", async () => {
+		const executions: string[] = [];
+		const ownedIntentTool: AgentTool<z.ZodObject<{ intent: z.ZodString; value: z.ZodString }>, { value: string }> = {
+			name: "record",
+			label: "Record",
+			description: "Record with an owned intent parameter",
+			parameters: z.object({ intent: z.string(), value: z.string() }),
+			async execute(_toolCallId, params) {
+				executions.push(`${params.intent}:${params.value}`);
+				return { content: [{ type: "text", text: params.value }], details: { value: params.value } };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [ownedIntentTool] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-owned-intent",
+							name: "_i",
+							arguments: { intent: "Owned intent", value: "hello" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, intentTracing: false },
+			undefined,
+			mock.stream,
+		);
+		await Array.fromAsync(stream);
+
+		expect(executions).toEqual(["Owned intent:hello"]);
 	});
 
 	it("recovers the detected Harmony call after pseudo-call repair shifts content indices", async () => {

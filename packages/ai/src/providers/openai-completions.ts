@@ -89,6 +89,8 @@ import {
 	offeredToolIdentityNames,
 	repairAssistantMessageIntentPseudoToolCalls,
 	repairIntentPseudoToolCallList,
+	resolveSubmittedToolDeclarations,
+	type SubmittedToolDeclaration,
 	stripToolNamespace,
 } from "../utils/intent-pseudo-call";
 import {
@@ -704,6 +706,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			let effectiveServiceTier: ServiceTier | undefined;
 			let effectiveToolChoice: unknown; // Captured from buildParams for use in DSML recovery filtering
 			let submittedToolNames = new Set<string>();
+			let submittedToolDeclarations: SubmittedToolDeclaration[] = [];
 			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				clearCapturedErrorResponse();
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
@@ -725,11 +728,33 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				}
 				options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 				effectiveToolChoice = (params as Record<string, unknown>).tool_choice ?? builtEffectiveToolChoice;
-				submittedToolNames = new Set(
-					(Array.isArray(params.tools) ? params.tools : []).flatMap(tool =>
-						tool?.type === "function" && typeof tool.function?.name === "string" ? [tool.function.name] : [],
-					),
-				);
+				const rawSubmittedTools: unknown[] = Array.isArray(params.tools) ? params.tools : [];
+				submittedToolNames = new Set<string>();
+				submittedToolDeclarations = [];
+				for (const entry of rawSubmittedTools) {
+					if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+					const toolRecord = entry as Record<string, unknown>;
+					if (toolRecord.type === "custom") {
+						if (typeof toolRecord.name === "string" && toolRecord.name.length > 0) {
+							submittedToolNames.add(toolRecord.name);
+							submittedToolDeclarations.push({ kind: "custom", names: [toolRecord.name] });
+						}
+						continue;
+					}
+					const fnRecord =
+						toolRecord.function && typeof toolRecord.function === "object" && !Array.isArray(toolRecord.function)
+							? (toolRecord.function as Record<string, unknown>)
+							: undefined;
+					const fnName =
+						typeof fnRecord?.name === "string" && fnRecord.name.length > 0 ? fnRecord.name : undefined;
+					if (fnName) {
+						submittedToolNames.add(fnName);
+						submittedToolDeclarations.push({ kind: "function", names: [fnName] });
+					} else if (typeof toolRecord.name === "string" && toolRecord.name.length > 0) {
+						submittedToolNames.add(toolRecord.name);
+						submittedToolDeclarations.push({ kind: "function", names: [toolRecord.name] });
+					}
+				}
 				// Capture the service tier for use in cost calculations
 				effectiveServiceTier = (params as Record<string, unknown>).service_tier as ServiceTier | undefined;
 				output.serviceTier = parseResolvedServiceTier(effectiveServiceTier);
@@ -1604,7 +1629,8 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 									}
 									if (!block && !resumedFinalizedBlock && toolIndex === undefined && !toolId) {
 										if (currentBlock?.type === "toolCall") selectBlock(currentBlock);
-										else if (lastToolBlock && Object.hasOwn(lastToolBlock, "partialArgs")) block = lastToolBlock;
+										else if (lastToolBlock && Object.hasOwn(lastToolBlock, "partialArgs"))
+											block = lastToolBlock;
 									}
 									if (resumedFinalizedBlock) {
 										resumedFinalizedBlock.incompleteArguments = true;
@@ -1837,16 +1863,19 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				(name): name is string => name !== undefined,
 			);
 			const rejectAll = wireChoice.requestLevel === "none" || logicalChoice.requestedLevel === "none";
+			const resolvedSubmittedTools = resolveSubmittedToolDeclarations(
+				submittedToolDeclarations,
+				context.tools ?? [],
+			);
+			const submittedAcceptedByTool = new Map(
+				resolvedSubmittedTools.matched.map(match => [match.tool, match.acceptedNames] as const),
+			);
 			const repairTools = (context.tools ?? []).filter(tool => {
-				if (submittedToolNames.size === 0 || rejectAll) return false;
-				const emitted = submittedToolNames.has(tool.name)
-					? tool.name
-					: tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName)
-						? tool.customWireName
-						: undefined;
-				if (!emitted) return false;
+				if (resolvedSubmittedTools.matched.length === 0 || rejectAll) return false;
+				const acceptedNames = submittedAcceptedByTool.get(tool);
+				if (!acceptedNames) return false;
 				if (allowedNames.length > 0) {
-					return allowedNames.every(name => name === emitted || name === tool.name);
+					return allowedNames.every(name => acceptedNames.includes(name));
 				}
 				return true;
 			});

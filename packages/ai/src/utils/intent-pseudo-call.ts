@@ -401,6 +401,96 @@ export function offeredToolIdentityNames(tools: readonly Tool[] | undefined): Se
 	return names;
 }
 
+/** A submitted provider tool declaration, preserving how its wire name was spelled. */
+export interface SubmittedToolDeclaration {
+	kind: "exact" | "custom" | "function" | "generic";
+	names: readonly string[];
+	canonicalName?: string;
+	customWireName?: string;
+}
+
+export interface ResolvedSubmittedTool<T extends { name: string; customWireName?: string }> {
+	tool: T;
+	acceptedNames: readonly string[];
+}
+export interface ResolvedSubmittedTools<T extends { name: string; customWireName?: string }> {
+	matched: readonly ResolvedSubmittedTool<T>[];
+	toolByCallName: ReadonlyMap<string, T>;
+}
+
+function declaredCandidates<T extends { name: string; customWireName?: string }>(
+	declaration: SubmittedToolDeclaration,
+	tools: readonly T[],
+): T[] {
+	if (declaration.kind === "exact") {
+		return tools.filter(
+			tool =>
+				(declaration.canonicalName === undefined || tool.name === declaration.canonicalName) &&
+				(declaration.customWireName === undefined || tool.customWireName === declaration.customWireName),
+		);
+	}
+	const candidates = new Set<T>();
+	for (const name of declaration.names) {
+		if (declaration.kind === "custom") {
+			const customMatches = tools.filter(tool => tool.customWireName === name);
+			for (const tool of customMatches.length > 0 ? customMatches : tools.filter(tool => tool.name === name)) {
+				candidates.add(tool);
+			}
+			continue;
+		}
+		for (const tool of tools) {
+			if (tool.name === name || tool.customWireName === name) candidates.add(tool);
+		}
+	}
+	return [...candidates];
+}
+
+/**
+ * Map submitted wire declarations to configured tools without letting a wire
+ * alias stand in for a different tool's colliding canonical name. Ambiguous
+ * declarations admit nothing rather than guessing which tool was submitted.
+ */
+export function resolveSubmittedToolDeclarations<T extends { name: string; customWireName?: string }>(
+	declarations: readonly SubmittedToolDeclaration[],
+	tools: readonly T[],
+): ResolvedSubmittedTools<T> {
+	const acceptedByTool = new Map<T, Set<string>>();
+	const toolByCallName = new Map<string, T>();
+	const ambiguousCallNames = new Set<string>();
+	for (const declaration of declarations) {
+		if (declaration.names.length === 0) continue;
+		const candidates = declaredCandidates(declaration, tools);
+		if (candidates.length !== 1) continue;
+		const tool = candidates[0];
+		let accepted = acceptedByTool.get(tool);
+		if (!accepted) {
+			accepted = new Set<string>();
+			acceptedByTool.set(tool, accepted);
+		}
+		for (const name of declaration.names) {
+			accepted.add(name);
+			if (ambiguousCallNames.has(name)) continue;
+			const existing = toolByCallName.get(name);
+			if (existing !== undefined && existing !== tool) {
+				toolByCallName.delete(name);
+				ambiguousCallNames.add(name);
+			} else {
+				toolByCallName.set(name, tool);
+			}
+		}
+		if (!accepted.has(tool.name)) accepted.add(tool.name);
+	}
+	const toolByCallNameResolved = new Map<string, T>();
+	for (const [name, tool] of toolByCallName) {
+		if (!ambiguousCallNames.has(name)) toolByCallNameResolved.set(name, tool);
+	}
+	const matched: ResolvedSubmittedTool<T>[] = [];
+	for (const [tool, accepted] of acceptedByTool) {
+		matched.push({ tool, acceptedNames: [...accepted] });
+	}
+	return { matched, toolByCallName: toolByCallNameResolved };
+}
+
 function normalizeCallNameForRepair(
 	call: ToolCallLike,
 	offeredNames: ReadonlySet<string> | undefined,
@@ -491,6 +581,9 @@ function mergeIntentIntoArgumentsFor(
 	intentField: string,
 ): boolean {
 	const tool = findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField);
+	// A schema-owned intent parameter is the tool's own executable argument, not
+	// harness trace metadata. Never strip it when tracing is disabled.
+	if (tool && toolSchemaDeclaresIntentField(tool, intentField)) return true;
 	if (options.shouldMergeIntentIntoArguments) return options.shouldMergeIntentIntoArguments(tool);
 	if (options.intentTracing !== undefined) return options.intentTracing;
 	return tool ? toolSchemaDeclaresIntentField(tool, intentField) : true;
@@ -691,6 +784,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 	};
 	const unresolved: T[] = [];
 	const removed = new Set<number>();
+	const pairedTargets = new Set<number>();
 	const exactIdentities = new Set<string>(options.offeredNames ?? []);
 	for (const name of offeredToolIdentityNames(tools)) exactIdentities.add(name);
 
@@ -715,14 +809,14 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 
 		let previousReal = -1;
 		for (let j = i - 1; j >= 0; j--) {
-			if (!isMissingName(items[j].name)) {
+			if (!pairedTargets.has(j) && !isMissingName(items[j].name)) {
 				previousReal = j;
 				break;
 			}
 		}
 		let nextReal = -1;
 		for (let j = i + 1; j < items.length; j++) {
-			if (!isMissingName(items[j].name)) {
+			if (!pairedTargets.has(j) && !isMissingName(items[j].name)) {
 				nextReal = j;
 				break;
 			}
@@ -782,6 +876,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 				} else {
 					preservePseudoIntentAsMetadata(call, target, intentField);
 				}
+				pairedTargets.add(duplicateTarget);
 				removed.add(i);
 				stats.merged += 1;
 				stats.changed = true;
@@ -830,6 +925,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 					targetIntentFieldFor(target),
 					mergeIntentIntoArgumentsFor(target, tools, options, intentField),
 				);
+				pairedTargets.add(mergeTargets[0]);
 				removed.add(i);
 				stats.merged += 1;
 				stats.changed = true;
@@ -851,6 +947,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 				} else {
 					preservePseudoIntentAsMetadata(call, target, intentField);
 				}
+				pairedTargets.add(adjacentIndex);
 				removed.add(i);
 				stats.merged += 1;
 				stats.changed = true;

@@ -49,6 +49,8 @@ import {
 	isMissingToolName,
 	offeredToolIdentityNames,
 	repairAssistantMessageIntentPseudoToolCalls,
+	resolveSubmittedToolDeclarations,
+	type SubmittedToolDeclaration,
 	stripToolNamespace,
 } from "@gajae-code/ai/utils/intent-pseudo-call";
 import {
@@ -4535,8 +4537,9 @@ function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" 
  * call metadata lets dispatch honor the tool's own intent derivation.
  */
 function shouldMergeIntentIntoArgumentsForTool(tool: unknown, intentTracing: boolean): boolean {
+	if (tool && typeof tool === "object" && toolOwnsIntentField(tool as AgentTool)) return true;
 	if (!intentTracing) return false;
-	if (Bun.env.PI_NO_INTENT === "1") return false;
+	if (isIntentFieldDisabled()) return false;
 	if (!tool || typeof tool !== "object") return true;
 	const intent = (tool as { intent?: AgentTool["intent"] }).intent;
 	return resolveIntentMode(intent) !== "omit";
@@ -4814,13 +4817,10 @@ async function runLoopBody(
 			let message: AssistantMessage;
 			let attemptLogicalToolChoice: ToolChoice | undefined;
 			let attemptAdmission: AttemptToolAdmission | undefined;
-			let submittedPayloadToolNames: Set<string> | undefined;
-			let submittedPayloadExplicitAliases: Map<string, Set<string>> | undefined;
+			let submittedPayloadTools: SubmittedPayloadTools | undefined;
 			let submittedPayloadToolChoice: unknown;
 			const captureSubmittedPayload = (payload: unknown): void => {
-				const observedTools = extractSubmittedPayloadTools(payload);
-				submittedPayloadToolNames = observedTools?.names;
-				submittedPayloadExplicitAliases = observedTools?.explicitAliases;
+				submittedPayloadTools = extractSubmittedPayloadTools(payload);
 				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
 			};
 			const attemptTransaction = managedTransaction;
@@ -4878,8 +4878,7 @@ async function runLoopBody(
 					resolveAttemptToolAdmission({
 						tools: currentContext.tools,
 						logicalChoice: attemptLogicalToolChoice,
-						submittedToolNames: submittedPayloadToolNames,
-						submittedExplicitAliases: submittedPayloadExplicitAliases,
+						submittedTools: submittedPayloadTools,
 						submittedWireChoice: submittedPayloadToolChoice,
 					});
 				if (recoveryAttempt && !recoveryAttempt.inserted) {
@@ -4931,8 +4930,7 @@ async function runLoopBody(
 				const admission = resolveAttemptToolAdmission({
 					tools: currentContext.tools,
 					logicalChoice: attemptLogicalToolChoice,
-					submittedToolNames: submittedPayloadToolNames,
-					submittedExplicitAliases: submittedPayloadExplicitAliases,
+					submittedTools: submittedPayloadTools,
 					submittedWireChoice: submittedPayloadToolChoice,
 				});
 				attemptAdmission = admission;
@@ -5484,6 +5482,7 @@ async function runLoopBody(
 							telemetry,
 							invokeAgentSpan,
 							attemptScope,
+							attemptAdmission?.submittedToolByCallName,
 						);
 
 						const executedToolResults = executionResult.toolResults;
@@ -5735,50 +5734,67 @@ async function emitHarmonyAudit(
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
  */
+type AgentContextTool = NonNullable<AgentContext["tools"]>[number];
+
 interface AttemptToolAdmission {
 	rejectAll: boolean;
 	allowedTargetGroups: string[][];
 	admittedCallNames?: Set<string>;
 	acceptedToolNames?: WeakMap<object, readonly string[]>;
+	submittedToolByCallName?: ReadonlyMap<string, AgentContextTool>;
 	repairTools: AgentContext["tools"];
 	repairOfferedNames: Set<string>;
+}
+
+interface SubmittedPayloadTools {
+	names: Set<string>;
+	declarations: SubmittedToolDeclaration[];
 }
 
 function payloadRecord(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-function collectPayloadToolNames(entry: unknown, names: Set<string>, explicitAliases: Map<string, Set<string>>): void {
+function payloadToolName(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function collectPayloadToolDeclarations(entry: unknown, declarations: SubmittedToolDeclaration[]): void {
 	const record = payloadRecord(entry);
 	if (!record) return;
-	const recordName = typeof record.name === "string" && record.name.length > 0 ? record.name : undefined;
-	if (recordName) names.add(recordName);
-	const customWireName =
-		typeof record.customWireName === "string" && record.customWireName.length > 0 ? record.customWireName : undefined;
-	if (customWireName) {
-		names.add(customWireName);
-		if (recordName) {
-			let aliases = explicitAliases.get(recordName);
-			if (!aliases) {
-				aliases = new Set<string>();
-				explicitAliases.set(recordName, aliases);
-			}
-			aliases.add(customWireName);
-		}
-	}
+	const recordName = payloadToolName(record.name);
+	const customWireName = payloadToolName(record.customWireName);
 	const fn = payloadRecord(record.function);
-	if (fn && typeof fn.name === "string" && fn.name.length > 0) names.add(fn.name);
+	const fnName = payloadToolName(fn?.name);
 	const spec = payloadRecord(record.toolSpec) ?? payloadRecord(record.toolSpecification);
-	if (spec && typeof spec.name === "string" && spec.name.length > 0) names.add(spec.name);
-	const declarations = record.functionDeclarations ?? record.function_declarations;
-	if (Array.isArray(declarations)) {
-		for (const declaration of declarations) collectPayloadToolNames(declaration, names, explicitAliases);
+	const specName = payloadToolName(spec?.name);
+	if (recordName && customWireName) {
+		declarations.push({
+			kind: "exact",
+			names: recordName === customWireName ? [recordName] : [recordName, customWireName],
+			canonicalName: recordName,
+			customWireName,
+		});
+	} else if (record.type === "custom" && recordName) {
+		declarations.push({ kind: "custom", names: [recordName] });
+	} else if (fnName) {
+		declarations.push({ kind: "function", names: [fnName] });
+		if (recordName && recordName !== fnName) declarations.push({ kind: "function", names: [recordName] });
+	} else if (specName) {
+		declarations.push({ kind: "function", names: [specName] });
+		if (recordName && recordName !== specName) declarations.push({ kind: "function", names: [recordName] });
+	} else if (recordName) {
+		declarations.push({ kind: record.type === "custom" ? "custom" : "function", names: [recordName] });
+	} else if (customWireName) {
+		declarations.push({ kind: "exact", names: [customWireName], customWireName });
+	}
+	const nested = record.functionDeclarations ?? record.function_declarations;
+	if (Array.isArray(nested)) {
+		for (const declaration of nested) collectPayloadToolDeclarations(declaration, declarations);
 	}
 }
 
-function extractSubmittedPayloadTools(
-	payload: unknown,
-): { names: Set<string>; explicitAliases: Map<string, Set<string>> } | undefined {
+function extractSubmittedPayloadTools(payload: unknown): SubmittedPayloadTools | undefined {
 	const record = payloadRecord(payload);
 	if (!record) return undefined;
 	const toolConfig = payloadRecord(record.toolConfig);
@@ -5808,12 +5824,15 @@ function extractSubmittedPayloadTools(
 	}
 	// An unknown request shape cannot prove no tools were submitted; leave admission open.
 	if (!recognized) return undefined;
+	const declarations: SubmittedToolDeclaration[] = [];
 	const names = new Set<string>();
-	const explicitAliases = new Map<string, Set<string>>();
 	if (Array.isArray(rawTools)) {
-		for (const tool of rawTools) collectPayloadToolNames(tool, names, explicitAliases);
+		for (const tool of rawTools) collectPayloadToolDeclarations(tool, declarations);
 	}
-	return { names, explicitAliases };
+	for (const declaration of declarations) {
+		for (const name of declaration.names) names.add(name);
+	}
+	return { names, declarations };
 }
 
 function extractSubmittedPayloadToolChoice(payload: unknown): unknown {
@@ -5871,27 +5890,10 @@ function parseWireToolChoiceAdmission(toolChoice: unknown): {
 	return { rejectAll: false };
 }
 
-function submittedToolAcceptedCallNames(
-	tool: { name: string; customWireName?: string },
-	submittedNames: ReadonlySet<string>,
-	explicitAliases?: ReadonlyMap<string, ReadonlySet<string>>,
-): readonly string[] {
-	const canonicalSubmitted = submittedNames.has(tool.name);
-	const alias = tool.customWireName;
-	const aliasSubmitted = alias !== undefined && alias !== tool.name && submittedNames.has(alias);
-	if (aliasSubmitted && alias !== undefined && explicitAliases?.get(tool.name)?.has(alias)) {
-		return [tool.name, alias];
-	}
-	if (canonicalSubmitted) return [tool.name];
-	if (aliasSubmitted && alias !== undefined) return [tool.name, alias];
-	return [];
-}
-
 function resolveAttemptToolAdmission(options: {
 	tools: AgentContext["tools"];
 	logicalChoice: ToolChoice | undefined;
-	submittedToolNames: Set<string> | undefined;
-	submittedExplicitAliases?: ReadonlyMap<string, ReadonlySet<string>>;
+	submittedTools: SubmittedPayloadTools | undefined;
 	submittedWireChoice: unknown;
 }): AttemptToolAdmission {
 	const tools = options.tools ?? [];
@@ -5904,40 +5906,39 @@ function resolveAttemptToolAdmission(options: {
 	if (wireChoice.allowedTargets && wireChoice.allowedTargets.length > 0) {
 		allowedTargetGroups.push(wireChoice.allowedTargets);
 	}
-	const submittedNames = options.submittedToolNames;
+	const submittedTools = options.submittedTools;
 	let admittedCallNames: Set<string> | undefined;
 	let acceptedToolNames: WeakMap<object, readonly string[]> | undefined;
-	if (submittedNames) {
+	let submittedToolByCallName: ReadonlyMap<string, AgentContextTool> | undefined;
+	const resolvedSubmitted = submittedTools
+		? resolveSubmittedToolDeclarations(submittedTools.declarations, tools)
+		: undefined;
+	if (resolvedSubmitted) {
 		admittedCallNames = new Set<string>();
 		acceptedToolNames = new WeakMap<object, readonly string[]>();
-		for (const tool of tools) {
-			const accepted = submittedToolAcceptedCallNames(tool, submittedNames, options.submittedExplicitAliases);
-			if (accepted.length === 0) continue;
-			acceptedToolNames.set(tool, accepted);
-			for (const identity of accepted) admittedCallNames.add(identity);
+		submittedToolByCallName = resolvedSubmitted.toolByCallName;
+		for (const { tool, acceptedNames } of resolvedSubmitted.matched) {
+			acceptedToolNames.set(tool, acceptedNames);
+			for (const identity of acceptedNames) admittedCallNames.add(identity);
 		}
 	}
 	const repairTools =
-		submittedNames === undefined
+		submittedTools === undefined || !resolvedSubmitted
 			? []
-			: tools.filter(tool => {
-					if (rejectAll) return false;
-					const identities = submittedToolAcceptedCallNames(
-						tool,
-						submittedNames,
-						options.submittedExplicitAliases,
-					);
-					if (identities.length === 0) return false;
-					if (
-						allowedTargetGroups.length > 0 &&
-						!allowedTargetGroups.every(group => group.some(target => identities.includes(target)))
-					) {
-						return false;
-					}
-					return true;
-				});
+			: resolvedSubmitted.matched
+					.filter(({ acceptedNames }) => {
+						if (rejectAll) return false;
+						if (
+							allowedTargetGroups.length > 0 &&
+							!allowedTargetGroups.every(group => group.some(target => acceptedNames.includes(target)))
+						) {
+							return false;
+						}
+						return true;
+					})
+					.map(({ tool }) => tool);
 	const repairOfferedNames = new Set<string>();
-	if (submittedNames === undefined) {
+	if (submittedTools === undefined) {
 		// An opaque custom stream may never report its submitted tools. Preserve
 		// active tool identities so a real tool named `_i` is not classified as a
 		// pseudo-call, while keeping `repairTools` empty to disable inference.
@@ -5954,9 +5955,18 @@ function resolveAttemptToolAdmission(options: {
 		allowedTargetGroups,
 		admittedCallNames,
 		...(acceptedToolNames ? { acceptedToolNames } : {}),
+		...(submittedToolByCallName ? { submittedToolByCallName } : {}),
 		repairTools,
 		repairOfferedNames,
 	};
+}
+
+function resolveAdmittedTool(
+	callName: string,
+	admission: AttemptToolAdmission,
+	tools: AgentContext["tools"],
+): AgentContextTool | undefined {
+	return admission.submittedToolByCallName?.get(callName) ?? findActiveTool(tools, callName);
 }
 
 function toolCallAdmissionError(
@@ -5965,15 +5975,12 @@ function toolCallAdmissionError(
 	tools: AgentContext["tools"],
 ): string | undefined {
 	if (isMissingToolName(callName, INTENT_FIELD, offeredToolIdentityNames(tools))) return undefined;
-	if (
-		admission.admittedCallNames &&
-		!admission.admittedCallNames.has(callName) &&
-		findActiveTool(tools, callName) !== undefined
-	) {
+	const resolvedTool = resolveAdmittedTool(callName, admission, tools);
+	if (admission.admittedCallNames && !admission.admittedCallNames.has(callName) && resolvedTool !== undefined) {
 		return `Tool call "${callName}" was not admitted by the submitted tool list.`;
 	}
 	if (admission.allowedTargetGroups.length > 0) {
-		const tool = findActiveTool(tools, callName);
+		const tool = resolvedTool;
 		const admittedToolNames =
 			tool !== undefined ? (admission.acceptedToolNames?.get(tool) ?? toolCallNames(tool)) : [];
 		const failedGroup = admission.allowedTargetGroups.find(
@@ -6834,6 +6841,7 @@ async function executeToolCalls(
 	telemetry: AgentTelemetry | undefined,
 	invokeAgentSpan: Span | undefined,
 	scope?: AttemptScope,
+	submittedToolByCallName?: ReadonlyMap<string, AgentContextTool>,
 ): Promise<{
 	toolResults: ToolResultMessage[];
 	steeringMessages?: AgentMessage[];
@@ -6871,7 +6879,7 @@ async function executeToolCalls(
 		return {
 			toolCall: stripToolCallEvidence(toolCall),
 			metadata,
-			tool: findActiveTool(tools, toolCall.name),
+			tool: submittedToolByCallName?.get(toolCall.name) ?? findActiveTool(tools, toolCall.name),
 			args: toolCall.arguments as Record<string, unknown>,
 			eventFields: undefined as { toolCallId: string; toolName: string; intent: string | undefined } | undefined,
 			started: false,
