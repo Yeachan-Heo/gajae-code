@@ -2396,6 +2396,27 @@ interface ProviderActivityEvidence {
 	endpoint: string;
 }
 
+interface PreservedProviderDiscovery {
+	models: Model<Api>[];
+	discoveryState: ProviderDiscoveryState | undefined;
+	configuredEvidence: { authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> } | undefined;
+	descriptorEvidence:
+		| {
+				fresh: boolean;
+				modelIds: ReadonlySet<string>;
+				authGeneration: string;
+				endpoint: string;
+				projectId?: string;
+		  }
+		| undefined;
+	descriptorGeneration: number | undefined;
+	descriptorFetchResult: { endpoint: string; modelIds: readonly string[] } | undefined;
+	providerEvidenceApiKey: string | undefined;
+	credentiallessFallback: string | undefined;
+	optionalAuthPreflightGeneration: number | undefined;
+	activity: ProviderActivityEvidence | undefined;
+}
+
 interface ModelManagerDiscoveryOptions {
 	options: ModelManagerOptions<Api>;
 	authGeneration: string;
@@ -3656,8 +3677,12 @@ export class ModelRegistry {
 
 	/**
 	 * Reload models from disk (embedded + accepted registry + custom from models.yml).
+	 * `force` reloads even when the file's mtime still matches the last load, for callers
+	 * that must observe a same-tick replacement before committing a credential.
+	 * `preserveLiveDiscovery` retains live discovery results and retry cooldowns for
+	 * providers whose configuration did not change, so a credential write cannot drop them.
 	 */
-	async refreshStatic(): Promise<void> {
+	async refreshStatic(options: { force?: boolean; preserveLiveDiscovery?: boolean } = {}): Promise<void> {
 		for (
 			let wait = this.#foreignSavedModelRestore(undefined);
 			wait;
@@ -3671,14 +3696,143 @@ export class ModelRegistry {
 			this.#catalogRefreshGeneration++;
 			this.#suspendRebuild();
 			try {
+				const preserve = options.preserveLiveDiscovery === true;
+				const previousConfig = preserve ? this.#acceptedConfigValue : undefined;
+				const previousDisabledProviderKey = this.#lastDisabledProviderKey;
+				const previousEnvironmentFingerprint = this.#lastStaticLoadEnvironmentFingerprint;
+				const previousPresetFingerprint = this.#lastModelPresetRegistryFingerprint;
+				const snapshots = preserve ? this.#snapshotProviderDiscovery() : undefined;
+				if (options.force) this.#staticModelsLoaded = false;
 				this.#reloadStaticModels();
-				this.#suppressedSelectors.clear();
-				this.#selectorCircuits.clear();
+				if (preserve && snapshots) {
+					const staticContextChanged =
+						previousDisabledProviderKey !== this.#lastDisabledProviderKey ||
+						previousEnvironmentFingerprint !== this.#lastStaticLoadEnvironmentFingerprint ||
+						previousPresetFingerprint !== this.#lastModelPresetRegistryFingerprint;
+					if (staticContextChanged) {
+						this.#suppressedSelectors.clear();
+						this.#selectorCircuits.clear();
+					} else {
+						const changedProviders = this.#changedProviders(previousConfig);
+						this.#restoreUnchangedProviderDiscovery(snapshots, changedProviders);
+						this.#clearSelectorStateForProviders(changedProviders);
+					}
+				} else {
+					this.#suppressedSelectors.clear();
+					this.#selectorCircuits.clear();
+				}
 				this.#modelBindingsApplier.apply();
 			} finally {
 				this.#resumeRebuild();
 			}
 		});
+	}
+
+	#changedProviders(previousConfig: ModelsConfig | undefined): Set<string> {
+		const changed = new Set<string>();
+		const previousProviders = previousConfig?.providers ?? {};
+		const nextProviders = this.#acceptedConfigValue?.providers ?? {};
+		for (const provider of new Set([...Object.keys(previousProviders), ...Object.keys(nextProviders)])) {
+			if (!isDeepStrictEqual(previousProviders[provider], nextProviders[provider])) changed.add(provider);
+		}
+		return changed;
+	}
+
+	#snapshotProviderDiscovery(): Map<string, PreservedProviderDiscovery> {
+		const modelsByProvider = new Map<string, Model<Api>[]>();
+		for (const model of this.#models) {
+			const models = modelsByProvider.get(model.provider) ?? [];
+			models.push(model);
+			modelsByProvider.set(model.provider, models);
+		}
+		const providers = new Set<string>([
+			...modelsByProvider.keys(),
+			...this.#discoveryManager.providerIds(),
+			...this.#configuredDiscoveryEvidence.keys(),
+			...this.#descriptorDiscoveryEvidence.keys(),
+			...this.#descriptorDiscoveryGenerations.keys(),
+			...this.#descriptorFetchResults.keys(),
+			...this.#providerEvidenceApiKeys.keys(),
+			...this.#credentiallessAuthFallbackProviders.keys(),
+			...this.#optionalAuthPreflightGenerations.keys(),
+			...this.#providerActivity.keys(),
+		]);
+		const snapshots = new Map<string, PreservedProviderDiscovery>();
+		for (const provider of providers) {
+			snapshots.set(provider, {
+				models: [...(modelsByProvider.get(provider) ?? [])],
+				discoveryState: this.#discoveryManager.getState(provider),
+				configuredEvidence: this.#configuredDiscoveryEvidence.get(provider),
+				descriptorEvidence: this.#descriptorDiscoveryEvidence.get(provider),
+				descriptorGeneration: this.#descriptorDiscoveryGenerations.get(provider),
+				descriptorFetchResult: this.#descriptorFetchResults.get(provider),
+				providerEvidenceApiKey: this.#providerEvidenceApiKeys.get(provider),
+				credentiallessFallback: this.#credentiallessAuthFallbackProviders.get(provider),
+				optionalAuthPreflightGeneration: this.#optionalAuthPreflightGenerations.get(provider),
+				activity: this.#providerActivity.get(provider),
+			});
+		}
+		return snapshots;
+	}
+
+	#restoreUnchangedProviderDiscovery(
+		snapshots: ReadonlyMap<string, PreservedProviderDiscovery>,
+		changedProviders: ReadonlySet<string>,
+	): void {
+		const restoredProviders = new Set<string>();
+		for (const provider of snapshots.keys()) {
+			if (!changedProviders.has(provider)) restoredProviders.add(provider);
+		}
+		if (restoredProviders.size === 0) return;
+		const setEntry = <T>(target: Map<string, T>, provider: string, value: T | undefined) => {
+			if (value === undefined) target.delete(provider);
+			else target.set(provider, value);
+		};
+		const providerActivity = new Map(this.#providerActivity);
+		this.#models = this.#models.filter(model => !restoredProviders.has(model.provider));
+		for (const provider of restoredProviders) {
+			const snapshot = snapshots.get(provider)!;
+			this.#models.push(...snapshot.models);
+			this.#discoveryManager.restoreState(provider, snapshot.discoveryState);
+			setEntry(this.#configuredDiscoveryEvidence, provider, snapshot.configuredEvidence);
+			setEntry(this.#descriptorDiscoveryEvidence, provider, snapshot.descriptorEvidence);
+			setEntry(this.#descriptorDiscoveryGenerations, provider, snapshot.descriptorGeneration);
+			setEntry(this.#descriptorFetchResults, provider, snapshot.descriptorFetchResult);
+			setEntry(this.#providerEvidenceApiKeys, provider, snapshot.providerEvidenceApiKey);
+			setEntry(this.#credentiallessAuthFallbackProviders, provider, snapshot.credentiallessFallback);
+			setEntry(this.#optionalAuthPreflightGenerations, provider, snapshot.optionalAuthPreflightGeneration);
+			if (snapshot.activity === undefined) providerActivity.delete(provider);
+			else providerActivity.set(provider, snapshot.activity);
+		}
+		this.#providerActivity = providerActivity;
+		this.#invalidateCanonicalIndex();
+	}
+
+	#clearSelectorStateForProviders(providers: ReadonlySet<string>): void {
+		if (providers.size === 0) return;
+		for (const selectors of [this.#suppressedSelectors, this.#selectorCircuits]) {
+			for (const selector of [...selectors.keys()]) {
+				const parsed = parseModelString(selector);
+				if (parsed && providers.has(parsed.provider)) selectors.delete(selector);
+			}
+		}
+	}
+
+	/** @internal Mtime of the models.yml content the current static load published; undefined when unverified. */
+	getLoadedModelsConfigMtime(): number | null | undefined {
+		if (!this.#staticModelsLoaded || this.#lastStaticLoadMtimeUnverified) return undefined;
+		return this.#lastStaticLoadMtime;
+	}
+
+	/** @internal Whether models.yml on disk still matches the published static config and its mtime. */
+	isModelsConfigUnchanged(mtime: number | null | undefined): boolean {
+		if (mtime === undefined || !this.#staticModelsLoaded || this.#lastStaticLoadMtimeUnverified) return false;
+		if (this.#lastStaticLoadMtime !== mtime || this.#modelsConfigFile.getMtimeMs() !== mtime) return false;
+		if (this.#modelsConfigSource) return true;
+		this.#modelsConfigFile.invalidate();
+		const content = this.#modelsConfigContentKey();
+		this.#modelsConfigFile.invalidate();
+		return sameModelsConfigContent(content, this.#lastStaticLoadContent);
 	}
 
 	/** Refresh the signed profile catalog online, then publish its accepted snapshot. */
