@@ -430,6 +430,78 @@ function ensureInvalidate(component: unknown, sixel = false): Component {
 
 const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
 
+function getSixelLineBlocks(lines: string[]): Array<{ start: number; end: number }> {
+	const mask = getSixelLineMask(lines);
+	const blocks: Array<{ start: number; end: number }> = [];
+	let start = -1;
+	for (let index = 0; index < mask.length; index++) {
+		if (mask[index]) {
+			if (start === -1) start = index;
+		} else if (start !== -1) {
+			blocks.push({ start, end: index - 1 });
+			start = -1;
+		}
+	}
+	if (start !== -1) blocks.push({ start, end: mask.length - 1 });
+	return blocks;
+}
+
+function clipPartialToolLines(lines: string[], budget: number, ellipsisLine: string): string[] {
+	if (budget <= 0) return [];
+	if (lines.length <= budget) return lines.slice(0, budget);
+
+	const blockByLine = new Map<number, { start: number; end: number }>();
+	for (const block of getSixelLineBlocks(lines)) {
+		for (let index = block.start; index <= block.end; index++) blockByLine.set(index, block);
+	}
+
+	const showEllipsis = budget >= 2;
+	const available = budget - (showEllipsis ? 1 : 0);
+	const headLimit = Math.min(3, Math.max(0, available));
+	let headEnd = 0;
+	let headLines = 0;
+	while (headEnd < lines.length && headLines < headLimit) {
+		const block = blockByLine.get(headEnd);
+		if (block) {
+			const blockLines = block.end - block.start + 1;
+			if (headLines + blockLines <= available) {
+				headLines += blockLines;
+				headEnd = block.end + 1;
+				continue;
+			}
+			break;
+		}
+		headEnd += 1;
+		headLines += 1;
+	}
+
+	let tailStart = lines.length;
+	let tailLines = 0;
+	const tailLimit = available - headLines;
+	while (tailStart > headEnd && tailLines < tailLimit) {
+		const index = tailStart - 1;
+		const block = blockByLine.get(index);
+		if (block) {
+			if (block.start < headEnd) break;
+			const blockLines = block.end - block.start + 1;
+			if (tailLines + blockLines <= tailLimit) {
+				tailLines += blockLines;
+				tailStart = block.start;
+				continue;
+			}
+			break;
+		}
+		tailStart -= 1;
+		tailLines += 1;
+	}
+
+	const clipped: string[] = [];
+	for (let index = 0; index < headEnd; index++) clipped.push(lines[index]!);
+	if (showEllipsis) clipped.push(ellipsisLine);
+	for (let index = tailStart; index < lines.length; index++) clipped.push(lines[index]!);
+	return clipped.length > 0 ? clipped : [ellipsisLine];
+}
+
 function replaceSixelOutputForGraphicsFallback(text: string): string {
 	const lines = text.split("\n");
 	const sixelLineMask = getSixelLineMask(lines);
@@ -1011,12 +1083,7 @@ export class ToolExecutionComponent extends Container {
 		// its own rows across the native scrollback frontier.
 		const budget = this.#liveTranscriptRowBudget();
 		if (budget === undefined || lines.length <= budget) return lines;
-		const head = Math.min(3, Math.max(1, budget - 1));
-		const tail = Math.max(0, budget - head - 1);
-		const clipped = lines.slice(0, head);
-		if (tail > 0 || budget - head >= 1) clipped.push(theme.fg("dim", " … "));
-		if (tail > 0) clipped.push(...lines.slice(-tail));
-		return clipped.slice(0, budget);
+		return clipPartialToolLines(lines, budget, theme.fg("dim", " … "));
 	}
 
 	#liveTranscriptRowBudget(): number | undefined {
