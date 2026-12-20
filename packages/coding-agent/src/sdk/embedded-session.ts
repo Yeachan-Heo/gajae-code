@@ -63,12 +63,7 @@ function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | un
 export async function createEmbeddedAgentSession(
 	options: EmbeddedAgentSessionOptions,
 ): Promise<EmbeddedAgentSessionResult> {
-	const {
-		storage,
-		createSession = createAgentSession,
-		primaryControlSurface,
-		...sessionOptions
-	} = options;
+	const { storage, createSession = createAgentSession, primaryControlSurface, ...sessionOptions } = options;
 	const destination =
 		"manager" in storage
 			? undefined
@@ -140,10 +135,7 @@ export async function createEmbeddedAgentSession(
 				if (!created.session.canReleaseDependenciesAfterDisposeFailure(error)) throw error;
 			}
 		}
-		const outcomes = await Promise.allSettled([
-			Promise.resolve().then(() => registry?.dispose()),
-			closeSettings(),
-		]);
+		const outcomes = await Promise.allSettled([Promise.resolve().then(() => registry?.dispose()), closeSettings()]);
 		const failures = outcomes.flatMap(outcome => (outcome.status === "rejected" ? [outcome.reason] : []));
 		if (failures.length) throw new AggregateError(failures, "Session dependencies failed to release");
 	};
@@ -182,8 +174,7 @@ export async function createEmbeddedAgentSession(
 		// Mirror the factory's restore inputs before it runs: a reopened transcript with a saved
 		// default model/chain keeps it (and any persisted profile) unless resume asks for the current default.
 		const savedContext =
-			settings.get("modelProfile.default") &&
-			settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
+			settings.get("modelProfile.default") && settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
 				? manager.buildSessionContext()
 				: undefined;
 		const restoresSavedDefault = Boolean(

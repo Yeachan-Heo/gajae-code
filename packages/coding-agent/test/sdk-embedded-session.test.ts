@@ -3,9 +3,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	createEmbeddedAgentSession,
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
+	createEmbeddedAgentSession,
 	type EmbeddedSessionInitializationError,
 } from "../src/sdk";
 import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
@@ -150,9 +150,9 @@ test("persist:false constructs an in-memory session manager", async () => {
 		manager = options.sessionManager;
 		throw stopped;
 	};
-	await expect(
-		createEmbeddedAgentSession({ cwd, agentDir, storage: { persist: false }, createSession }),
-	).rejects.toBe(stopped);
+	await expect(createEmbeddedAgentSession({ cwd, agentDir, storage: { persist: false }, createSession })).rejects.toBe(
+		stopped,
+	);
 	expect(manager?.getSessionFile()).toBeUndefined();
 	expect(manager?.getCwd()).toBe(cwd);
 });
@@ -188,9 +188,7 @@ test("a failed construction closes the manager and releases settings even when t
 		settingsCloseCalls = trackSettingsClose(options);
 		throw initError;
 	};
-	const error = await failureOf(
-		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
-	);
+	const error = await failureOf(createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }));
 	expect(error).toBeInstanceOf(AggregateError);
 	expect((error as AggregateError).errors).toEqual([initError, closeError]);
 	expect(closeCalls()).toBe(1);
@@ -208,9 +206,7 @@ test("an initialization failure disposes the constructed session and releases sc
 		stub = stubResult({ manager, setSlashCommandsError: initError });
 		return stub.result;
 	};
-	const error = await failureOf(
-		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
-	);
+	const error = await failureOf(createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }));
 	expect(error).toBe(initError);
 	expect(stub?.calls.dispose).toBe(1);
 	expect(stub?.calls.awaitDispose).toBe(1);
@@ -237,9 +233,7 @@ test("independent dispose failures are preserved and the same failure is aggrega
 			});
 			return stub.result;
 		};
-		const error = await failureOf(
-			createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
-		);
+		const error = await failureOf(createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }));
 		expect((error as AggregateError).errors).toEqual(
 			same ? [initError, disposeError] : [initError, disposeError, requestError],
 		);
@@ -270,9 +264,7 @@ test("deferred cleanup exposes releaseResources for distinct, repeated, and unde
 					(mode === "distinct" ? error === disposeError : mode === "repeated" ? error === initError : true),
 			}).result;
 		};
-		const error = await failureOf(
-			createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
-		);
+		const error = await failureOf(createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }));
 		expect(error).toBeInstanceOf(AggregateError);
 		expect((error as AggregateError).errors).toEqual(
 			mode === "distinct" ? [initError, disposeError] : mode === "repeated" ? [initError] : [initError, undefined],
