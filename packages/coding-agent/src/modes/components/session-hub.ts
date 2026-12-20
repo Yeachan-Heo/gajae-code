@@ -54,7 +54,7 @@ export class SessionHub extends Container {
 		this.sessions.invalidate();
 		this.#jobs?.invalidate();
 	}
-	override handleMouse(event: MouseEvent): void {
+	handleMouse(event: MouseEvent): void {
 		if (event.kind !== "click" || this.#tab !== "Sessions" || this.sessions.onRoster) return;
 		const headerRows = 1 + (this.#missing ? 1 : 0) + (this.#help ? 1 : 0);
 		const localY = (event.localY ?? event.y) - headerRows;
