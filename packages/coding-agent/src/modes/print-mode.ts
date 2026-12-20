@@ -12,6 +12,7 @@ import { loadSlashCommands } from "../extensibility/slash-commands";
 import type { AgentSession } from "../session/agent-session";
 import { isSessionDisposalIncompleteError } from "../session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-session-storage";
+import { PromptPreflightCancelledError } from "../session/internal/prompt-ingress-refusal";
 import { isSilentAbort } from "../session/messages";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-hint";
@@ -481,6 +482,16 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		if (error instanceof ManagedAppendIdentityMismatchError) {
 			process.exitCode = 1;
 			await writeStderrAndQuiesce(`${operatorErrorMessage(error)}\n`);
+		} else if (error instanceof PromptPreflightCancelledError) {
+			if (!options.suppressProcessExit) process.exitCode = 1;
+			const message = sanitizeText(operatorErrorMessage(error));
+			if (mode === "json") {
+				if (!jsonFailureObserved) {
+					stdout.write(`${JSON.stringify({ type: "agent_failed", error: { code: "cancelled", message } })}\n`);
+				}
+			} else {
+				await writeStderrAndQuiesce(`${message}\n`);
+			}
 		} else failures.push(error);
 	} finally {
 		// The JSON subscriber remains live while disposal emits its final events.
