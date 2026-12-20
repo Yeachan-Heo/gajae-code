@@ -161,6 +161,86 @@ describe("IRC rebuild projection", () => {
 		expect(chatContainer.children).toHaveLength(2);
 	});
 
+	it("does not replay expired transcript-only IRC rows on rebuild", () => {
+		vi.useFakeTimers({ now: 0 });
+		const { ledger, helpers, chatContainer } = makeContext();
+		const messages = Array.from({ length: 3 }, (_, index) => {
+			const observationId = `transcript-only-expired-${index}`;
+			const text = `expired ${index}`;
+			ledger.observe({ observationId, kind: "incoming", from: "peer", to: "you", text, timestamp: index }, true);
+			return {
+				role: "custom",
+				customType: "irc:incoming",
+				content: text,
+				display: true,
+				attribution: "agent",
+				timestamp: index,
+				details: { observationId, from: "peer", message: text, excludeFromContext: true },
+			};
+		});
+		vi.advanceTimersByTime(10_000);
+
+		helpers.renderSessionContext({ messages } as unknown as SessionContext);
+
+		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("[IRC]");
+		expect(helpers.getRenderedIrcInlineComponents().size).toBe(0);
+		expect(ledger.getSidebarRecords()).toHaveLength(3);
+	});
+
+	it("re-arms expiry for an alive transcript-only IRC row on rebuild", () => {
+		vi.useFakeTimers({ now: 0 });
+		const { ctx, ledger, helpers, chatContainer } = makeContext();
+		const observationId = "transcript-only-live";
+		ledger.observe({ observationId, kind: "incoming", from: "peer", to: "you", text: "live", timestamp: 0 }, true);
+		vi.advanceTimersByTime(4_000);
+		helpers.renderSessionContext({
+			messages: [
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "live",
+					display: true,
+					attribution: "agent",
+					timestamp: 0,
+					details: { observationId, from: "peer", message: "live", excludeFromContext: true },
+				},
+			],
+		} as unknown as SessionContext);
+		expect(chatContainer.children).toHaveLength(2);
+
+		new EventController(ctx).reconcileIrcExpiryTimers(helpers.getRenderedIrcInlineComponents());
+		vi.advanceTimersByTime(5_999);
+		expect(chatContainer.children).toHaveLength(2);
+		vi.advanceTimersByTime(1);
+		expect(chatContainer.children).toHaveLength(0);
+		expect(ledger.getRecord(observationId)).toBeDefined();
+	});
+
+	it("renders cold-resumed transcript-only IRC rows without a runtime ledger record", () => {
+		const { helpers, chatContainer } = makeContext();
+		helpers.renderSessionContext({
+			messages: [
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "archived",
+					display: true,
+					attribution: "agent",
+					timestamp: 0,
+					details: {
+						observationId: "archived",
+						from: "peer",
+						message: "archived",
+						excludeFromContext: true,
+					},
+				},
+			],
+		} as unknown as SessionContext);
+
+		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("archived");
+		expect(helpers.getRenderedIrcInlineComponents().size).toBe(0);
+	});
+
 	it("removes inline components that expire between rendering and reconciliation", () => {
 		vi.useFakeTimers({ now: 0 });
 		const { ctx, ledger, helpers, chatContainer } = makeContext();

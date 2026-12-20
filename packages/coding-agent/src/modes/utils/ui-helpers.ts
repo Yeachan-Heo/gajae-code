@@ -782,12 +782,28 @@ export class UiHelpers {
 				const parsed = parseIrcMessage(message);
 				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
+					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (message.display && isTranscriptOnlyIrcMessage(message)) {
-						this.addRebuiltIrcObservationToChat(parsed);
+						if (record) {
+							// Transcript-only rows still obey the runtime inline lifetime. The
+							// sidebar keeps expired observations, but rebuilds must not replay
+							// them into the transcript.
+							if (
+								(record.mode === "persistent" || now < record.expiresAt!) &&
+								!this.#renderedIrcInlineComponents.has(record.observationId)
+							) {
+								this.#renderedIrcInlineComponents.set(
+									record.observationId,
+									this.addRebuiltIrcObservationToChat(record),
+								);
+							}
+						} else {
+							// Cold-resumed transcript-only rows have no runtime lifetime record.
+							this.addRebuiltIrcObservationToChat(parsed);
+						}
 						transcriptOnlyIrcObservationIds.add(parsed.observationId);
 						continue;
 					}
-					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (
 						record &&
 						(record.mode === "persistent" || now < record.expiresAt!) &&
