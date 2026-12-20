@@ -441,6 +441,17 @@ function isOpenAIFamilyApi(api: Api): boolean {
 	return OPENAI_FAMILY_APIS.has(api);
 }
 
+/** Apis whose adapter posts to `/responses` rather than `/chat/completions`. */
+const OPENAI_RESPONSES_APIS: ReadonlySet<Api> = new Set<Api>([
+	"openai-responses",
+	"openai-codex-responses",
+	"azure-openai-responses",
+]);
+
+function isOpenAIResponsesApi(api: Api): boolean {
+	return OPENAI_RESPONSES_APIS.has(api);
+}
+
 /**
  * The most frequent OpenAI-family api among statically-configured models, used
  * as the default api for auto-enabled `/v1/models` discovery on a custom
@@ -7516,7 +7527,7 @@ export class ModelRegistry {
 		// endpoint capability. The registry retires these previously discovered
 		// rows even when the refresh still publishes other chat models.
 		const withheldModelIds: string[] = [];
-		let recognizedAigrowImageOnlyRows = 0;
+		let recognizedAigrowExcludedRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7537,12 +7548,21 @@ export class ModelRegistry {
 				recognizedKunavoRows++;
 				if (endpoint !== "chat") continue;
 			}
+			const id = item.id.trim();
+			// A row advertising only `openai-response`/`openai-responses` is selectable
+			// only when discovery routes it to a Responses API. A completions-routed
+			// provider would post it to `/chat/completions`, contradicting the catalog.
+			const api = this.#resolveDiscoveredModelApi(providerConfig, id, item);
 			if (
-				!admitsDiscoveredEndpointTypes(item) ||
+				!admitsDiscoveredEndpointTypes(item, { responsesRoutable: isOpenAIResponsesApi(api) }) ||
 				!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)
 			) {
 				capabilityFilteredRows++;
-				withheldModelIds.push(item.id.trim());
+				// AIGROW rows withheld by advertised capability are still recognized
+				// catalog rows: an endpoint-only catalog must stay authoritative so a
+				// previously discovered chat row is retired instead of served from cache.
+				if (aigrow) recognizedAigrowExcludedRows++;
+				withheldModelIds.push(id);
 				continue;
 			}
 			// vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same
@@ -7557,14 +7577,13 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
-			const id = item.id.trim();
 			const referenceModel = resolveCustomModelReference(id);
 			// AIGROW advertises no modality fields and uses Chat Completions only, so
 			// reference metadata is the only signal that a row is image-only. Such
 			// rows cannot be selected as chat models or generated through the
 			// hosted image path.
 			if (aigrow && referenceModel?.output !== undefined && !referenceModel.output.includes("text")) {
-				recognizedAigrowImageOnlyRows++;
+				recognizedAigrowExcludedRows++;
 				continue;
 			}
 			validCatalogRows++;
@@ -7586,7 +7605,6 @@ export class ModelRegistry {
 				catalog?.max_output_tokens,
 				catalog?.max_completion_tokens,
 			);
-			const api = this.#resolveDiscoveredModelApi(providerConfig, id, item);
 			// Try to extract reasoning effort from endpoint-advertised metadata
 			const endpointReasoningConfig = this.#extractEndpointReasoningEffort(
 				item,
@@ -7708,15 +7726,16 @@ export class ModelRegistry {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
 			withheldModelIds,
 			// Count safe, recognized Kunavo rows before modality filters and safe,
-			// recognized AIGROW image-only rows before image filtering. A fully
-			// filtered list retires old chats, but media or malformed rows cannot mask
-			// a malformed/unknown catalog as authoritative.
+			// recognized AIGROW rows (image-only or withheld by advertised endpoint
+			// capability) before chat filtering. A fully filtered list retires old
+			// chats, but media or malformed rows cannot mask a malformed/unknown
+			// catalog as authoritative.
 			authoritativeEmpty:
 				discovered.length === 0 &&
 				(kunavo
 					? recognizedKunavoRows === models.length
 					: aigrow
-						? recognizedAigrowImageOnlyRows === models.length
+						? recognizedAigrowExcludedRows === models.length
 						: allRowsExcludedByPolicy ||
 							(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
 		};

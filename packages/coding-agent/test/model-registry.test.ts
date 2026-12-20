@@ -8749,6 +8749,127 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("response-only supported_endpoint_types rows are withheld from a Chat Completions provider", async () => {
+			const provider = "xindu";
+			const endpoint = "https://xindu.xyz/v1";
+			const responseOnlyId = "gpt-6-response-only";
+			const chatId = "gpt-6-chat";
+			const anthropicId = "claude-sonnet-5";
+			authStorage.setRuntimeApiKey(provider, "endpoint-admission-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				return Response.json({
+					data: [
+						{ id: responseOnlyId, supported_endpoint_types: ["openai-responses"] },
+						{ id: chatId, supported_endpoint_types: ["openai"] },
+						{ id: anthropicId, supported_endpoint_types: ["anthropic"] },
+					],
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+
+				// The Chat Completions adapter posts to /chat/completions, which the row did
+				// not advertise, so it must not become selectable.
+				expect(registry.find(provider, responseOnlyId)).toBeUndefined();
+				expect(registry.find(provider, chatId)?.api).toBe("openai-completions");
+				expect(registry.find(provider, anthropicId)?.api).toBe("anthropic-messages");
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("response-only supported_endpoint_types rows are admitted when the provider routes Responses", async () => {
+			const provider = "xindu";
+			const endpoint = "https://xindu.xyz/v1";
+			const responseOnlyId = "gpt-6-response-only";
+			authStorage.setRuntimeApiKey(provider, "endpoint-admission-responses-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-responses",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				return Response.json({ data: [{ id: responseOnlyId, supported_endpoint_types: ["openai-responses"] }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+
+				expect(registry.find(provider, responseOnlyId)?.api).toBe("openai-responses");
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW endpoint-only catalog retires previously discovered chat models", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const chatId = "claude-haiku-5.5";
+			authStorage.setRuntimeApiKey(provider, "endpoint-only-aigrow-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				requests++;
+				const data =
+					requests === 1 ? [{ id: chatId }] : [{ id: "embed-only-row", supported_endpoint_types: ["embeddings"] }];
+				return Response.json({ data });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, chatId)).toBeDefined();
+
+				await registry.refreshProvider(provider, "online");
+
+				// A safely recognized AIGROW catalog that withholds every row by advertised
+				// endpoint capability is authoritative: the stale chat row is retired
+				// instead of being served from the discovery cache.
+				expect(registry.find(provider, chatId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === chatId)).toBe(
+					false,
+				);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
 		test("Impact Relay refresh removes models omitted from the admitted priced catalog while preserving configured models", async () => {
 			const provider = "impact-relay";
 			const endpoint = "https://impact-relay.example.com/v1";

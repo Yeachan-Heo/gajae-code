@@ -3,19 +3,25 @@ import { fetchDiscovery } from "@gajae-code/ai/utils/loopback-transport";
 const DISCOVERY_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 const MAX_DISCOVERY_REDIRECTS = 10;
 
-const OPENAI_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
+const OPENAI_CHAT_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
 	"openai",
 	"chat",
 	"chat-completions",
 	"openai-completions",
-	"openai-response",
-	"openai-responses",
+]);
+
+/** Rows that advertise only these endpoints are served by `/responses`, not `/chat/completions`. */
+const OPENAI_RESPONSES_ENDPOINT_TYPES: ReadonlySet<string> = new Set(["openai-response", "openai-responses"]);
+
+const OPENAI_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
+	...OPENAI_CHAT_ENDPOINT_TYPES,
+	...OPENAI_RESPONSES_ENDPOINT_TYPES,
 ]);
 
 const ANTHROPIC_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set(["anthropic", "anthropic-messages"]);
 
 const CHAT_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
-	...OPENAI_COMPATIBLE_ENDPOINT_TYPES,
+	...OPENAI_CHAT_ENDPOINT_TYPES,
 	// Anthropic Messages is a chat route too: mixed gateways can advertise a
 	// route-specific Claude row with only the Anthropic endpoint enabled, and
 	// discovery routing resolves that row to anthropic-messages downstream.
@@ -35,11 +41,23 @@ function cancelDiscoveryResponseBody(response: Response): void {
  * so standard OpenAI-compatible catalogs keep existing behavior unchanged.
  * Non-empty arrays must include at least one chat-compatible endpoint token,
  * excluding media, rerank, and embedding-only rows.
+ *
+ * A row advertising only `openai-response`/`openai-responses` is admitted only
+ * when discovery routes that row to a Responses API. The Chat Completions
+ * adapter posts to `/chat/completions`, so admitting a response-only row into a
+ * completions-configured provider would send it to an endpoint the catalog did
+ * not advertise. Callers that write an OpenAI Responses provider (the setup
+ * probe's default) keep `responsesRoutable` at its default.
  */
-export function admitsDiscoveredEndpointTypes(item: Record<string, unknown>): boolean {
+export function admitsDiscoveredEndpointTypes(
+	item: Record<string, unknown>,
+	options: { responsesRoutable?: boolean } = {},
+): boolean {
 	const types = advertisedEndpointTypes(item);
 	if (types === undefined) return true;
-	return types.some(entry => CHAT_COMPATIBLE_ENDPOINT_TYPES.has(entry));
+	if (types.some(entry => CHAT_COMPATIBLE_ENDPOINT_TYPES.has(entry))) return true;
+	if (options.responsesRoutable === false) return false;
+	return types.some(entry => OPENAI_RESPONSES_ENDPOINT_TYPES.has(entry));
 }
 
 function advertisedEndpointTypes(item: { supported_endpoint_types?: unknown }): string[] | undefined {
