@@ -2464,6 +2464,7 @@ interface ConfiguredDiscoveryResult {
 	endpoint: string;
 	fetched: boolean;
 	clearPublishedModelIds?: readonly string[];
+	withheldDiscoveredModelIds?: readonly string[];
 }
 
 type ProviderRefreshFence = { providerId: string; generation: number } | { generations: ReadonlyMap<string, number> };
@@ -5941,28 +5942,46 @@ export class ModelRegistry {
 			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
 			if (providerConfig === undefined) continue;
 			const state = this.#discoveryManager.getState(result.provider);
+			let retireAllDiscovered = false;
+			let withheldIds: readonly string[] = [];
 			try {
 				const effective = this.#effectiveDiscoveryProviderConfig(providerConfig);
-				const authoritativeEmptyModelsList =
-					effective.discovery.type === "openai-models-list" && state?.status === "empty";
-				if (
-					!usesImpactRelayCatalog(effective) &&
-					effective.discovery.catalogFormat !== "kunavo" &&
-					!authoritativeEmptyModelsList
-				) {
-					continue;
+				const authoritativeRefresh =
+					result.fetched && state !== undefined && state.error === undefined && !state.stale;
+				// The shared /models parser filters rows by advertised endpoint
+				// capability. An authoritative refresh that publishes no chat rows at
+				// all must retire previously discovered dynamic IDs for every provider
+				// sharing that parser, not only openai-models-list.
+				const authoritativeEmptyCatalog =
+					(effective.discovery.type === "openai-models-list" && state?.status === "empty") ||
+					(authoritativeRefresh && usesModelsListDiscovery(effective) && state?.status === "empty");
+				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				}
+				retireAllDiscovered =
+					usesImpactRelayCatalog(effective) ||
+					effective.discovery.catalogFormat === "kunavo" ||
+					authoritativeEmptyCatalog;
 			} catch {
 				continue;
 			}
+			if (!retireAllDiscovered && withheldIds.length === 0) continue;
 			const admittedIds = new Set(result.models.map(model => model.id));
 			const staticModelIds = this.#providerActivity.get(result.provider)?.staticModelIds;
 			const clearIds = new Set(clearPublishedModelIds.get(result.provider) ?? []);
-			for (const model of this.#models) {
-				if (model.provider !== result.provider || admittedIds.has(model.id) || staticModelIds?.has(model.id)) {
-					continue;
+			// Rows the refresh explicitly excluded by capability are retired even
+			// while other chat rows remain selectable. Static overrides survive.
+			for (const withheldId of withheldIds) {
+				if (staticModelIds?.has(withheldId)) continue;
+				clearIds.add(withheldId);
+			}
+			if (retireAllDiscovered) {
+				for (const model of this.#models) {
+					if (model.provider !== result.provider || admittedIds.has(model.id) || staticModelIds?.has(model.id)) {
+						continue;
+					}
+					clearIds.add(model.id);
 				}
-				clearIds.add(model.id);
 			}
 			if (clearIds.size > 0) clearPublishedModelIds.set(result.provider, clearIds);
 		}
@@ -6326,6 +6345,7 @@ export class ModelRegistry {
 				? "online"
 				: strategy;
 		let discoveryFailureEvidence: unknown;
+		let withheldModelIds: string[] = [];
 
 		const mergeInput = await this.#discoveryManager.discover(effectiveProviderConfig, refreshStrategy, {
 			cacheDbPath: this.#cacheDbPath,
@@ -6342,10 +6362,9 @@ export class ModelRegistry {
 			isAuthenticated,
 			fetchModels: async (provider, apiKey) => {
 				try {
-					return this.#sanitizeDiscoverableModelsForCache(
-						provider,
-						await this.#discoverModelsByProviderType(provider, apiKey),
-					);
+					const discovery = await this.#discoverModelsByProviderType(provider, apiKey);
+					withheldModelIds = discovery.withheldModelIds;
+					return this.#sanitizeDiscoverableModelsForCache(provider, discovery.models);
 				} catch (error) {
 					// ONE credential-safe discovery error boundary: transport
 					// layers may echo request details (including the bearer)
@@ -6401,6 +6420,7 @@ export class ModelRegistry {
 			configurationGeneration: preflightAuthConfigurationGeneration,
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
+			withheldDiscoveredModelIds: withheldModelIds,
 			models: this.#applyProviderModelOverrides(
 				effectiveProviderConfig.provider,
 				this.#normalizeDiscoverableModels(
@@ -6432,8 +6452,9 @@ export class ModelRegistry {
 	async #discoverModelsByProviderType(
 		providerConfig: DiscoveryProviderConfig,
 		apiKey: string | undefined,
-	): Promise<Model<Api>[]> {
+	): Promise<{ models: Model<Api>[]; withheldModelIds: string[] }> {
 		let models: Model<Api>[];
+		let withheldModelIds: string[] = [];
 		let authoritativeEmpty = false;
 		switch (providerConfig.discovery.type) {
 			case "ollama":
@@ -6450,6 +6471,7 @@ export class ModelRegistry {
 			case "openai-models-list": {
 				const result = await this.#discoverOpenAIModelsList(providerConfig, apiKey);
 				models = result.models;
+				withheldModelIds = result.withheldModelIds;
 				authoritativeEmpty = result.authoritativeEmpty;
 				break;
 			}
@@ -6467,7 +6489,7 @@ export class ModelRegistry {
 				`Model discovery for ${redactDiscoveryUrl(providerConfig.baseUrl ?? "")} returned no models; add --model <id> or fix the endpoint catalog.`,
 			);
 		}
-		return models;
+		return { models, withheldModelIds };
 	}
 
 	async #discoverBuiltInProviderModels(
@@ -7399,7 +7421,7 @@ export class ModelRegistry {
 	async #discoverOpenAIModelsList(
 		providerConfig: DiscoveryProviderConfig,
 		discoveryApiKey?: string,
-	): Promise<{ models: Model<Api>[]; authoritativeEmpty: boolean }> {
+	): Promise<{ models: Model<Api>[]; authoritativeEmpty: boolean; withheldModelIds: string[] }> {
 		const baseUrl = this.#normalizeOpenAIModelsListBaseUrl(providerConfig.baseUrl);
 		const modelsUrl = new URL(baseUrl);
 		const requestBaseUrl = baseUrl;
@@ -7480,6 +7502,10 @@ export class ModelRegistry {
 		let recognizedKunavoRows = 0;
 		let safeCatalogRows = 0;
 		let capabilityFilteredRows = 0;
+		// Safe row IDs an authoritative catalog explicitly excluded by advertised
+		// endpoint capability. The registry retires these previously discovered
+		// rows even when the refresh still publishes other chat models.
+		const withheldModelIds: string[] = [];
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7505,6 +7531,7 @@ export class ModelRegistry {
 				!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)
 			) {
 				capabilityFilteredRows++;
+				withheldModelIds.push(item.id.trim());
 				continue;
 			}
 			// vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same
@@ -7660,6 +7687,7 @@ export class ModelRegistry {
 			capabilityFilteredRows + (impactRelay ? pricingRejectedRows : 0) === safeCatalogRows;
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
+			withheldModelIds,
 			// Count safe, recognized Kunavo rows before modality filters. A fully
 			// filtered list retires old chats, but media cannot mask a malformed row.
 			authoritativeEmpty:

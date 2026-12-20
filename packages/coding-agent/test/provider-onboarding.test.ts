@@ -1567,6 +1567,48 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
+	it("retires a dynamic chat row downgraded to embedding-only while other chat rows remain", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "xindu";
+		await addApiCompatibleProvider({ preset: "xindu", providerId, modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey(providerId, "sk-xindu-test");
+		let catalogData: unknown[] = [
+			{ id: "gpt-5.4", object: "model", supported_endpoint_types: ["openai"] },
+			{ id: "deepseek-v3.2", object: "model" },
+		];
+		using _hook = hookFetch(input => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url !== "https://xindu.xyz/v1/models") throw new Error(`Unexpected URL: ${url}`);
+			return Response.json({ object: "list", data: catalogData });
+		});
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const discoveredIds = () =>
+				registry
+					.getAll()
+					.filter(model => model.provider === providerId)
+					.map(model => model.id)
+					.sort();
+			await registry.refreshProvider(providerId, "online");
+			expect(discoveredIds()).toEqual(["deepseek-v3.2", "gpt-5.4"]);
+
+			// The refresh still publishes gpt-5.4 but explicitly advertises only an
+			// embeddings endpoint for deepseek-v3.2. The previously discovered chat
+			// row must be retired even though the catalog is not empty.
+			catalogData = [
+				{ id: "gpt-5.4", object: "model", supported_endpoint_types: ["openai"] },
+				{ id: "deepseek-v3.2", object: "model", supported_endpoint_types: ["embeddings"] },
+			];
+			await registry.refreshProvider(providerId, "online");
+			expect(discoveredIds()).toEqual(["gpt-5.4"]);
+			expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({ status: "ok", stale: false });
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("filters non-chat supported_endpoint_types and blocks cross-origin redirects in probeOpenAIModelsList", async () => {
 		const seenRequests: Array<{ url: string; redirect?: RequestInit["redirect"]; auth: string | null }> = [];
 		let redirectTarget: string | null = "/v1/models";
