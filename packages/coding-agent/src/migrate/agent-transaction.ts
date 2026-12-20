@@ -87,6 +87,7 @@ const MAX_AGENT_TRANSACTION_MARKER_BYTES = 4096;
 const AGENT_STAGED_PREFIX = ".gjc-migrate-agent-stage-";
 const STAGED_NAME_PATTERN = /^\.gjc-migrate-agent-stage-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const AGENT_TRANSACTION_LOCK_OPTIONS = { staleMs: 60_000, retries: 600, retryDelayMs: 50 } as const;
+const AGENT_STAGING_LOCK_NAME = ".gjc-migrate-agent-staging";
 
 function isEnoent(error: unknown): boolean {
 	return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -106,8 +107,7 @@ export async function withAgentTransactionLock<T>(destination: string, fn: () =>
 	return withFileLock(path.resolve(destination), fn, AGENT_TRANSACTION_LOCK_OPTIONS);
 }
 
-async function assertSafeAgentTransactionDirectory(destination: string): Promise<void> {
-	const directory = path.dirname(destination);
+async function assertSafeAgentTransactionDirectoryPath(directory: string): Promise<void> {
 	const stat = await fs.lstat(directory, { bigint: true });
 	if (!stat.isDirectory() || stat.isSymbolicLink()) {
 		throw new Error("agent transaction directory is not a real directory");
@@ -122,12 +122,20 @@ async function assertSafeAgentTransactionDirectory(destination: string): Promise
 	}
 }
 
+export async function assertSafeAgentTransactionDirectory(destination: string): Promise<void> {
+	await assertSafeAgentTransactionDirectoryPath(path.dirname(destination));
+}
+
 function isAgentStagedName(stagedName: string): boolean {
 	return STAGED_NAME_PATTERN.test(stagedName);
 }
 
 export function agentStagedFilePath(destination: string): string {
 	return path.join(path.dirname(destination), `${AGENT_STAGED_PREFIX}${nodeCrypto.randomUUID()}`);
+}
+
+export async function withAgentStagingDirectoryLock<T>(directory: string, fn: () => Promise<T>): Promise<T> {
+	return withFileLock(path.join(path.resolve(directory), AGENT_STAGING_LOCK_NAME), fn, AGENT_TRANSACTION_LOCK_OPTIONS);
 }
 
 async function stagedRegularFile(filePath: string): Promise<boolean> {
@@ -666,6 +674,58 @@ async function cleanupNativePidRetainedResidue(
 	for (const candidate of candidates) {
 		if (candidate.identity) await removeVerifiedRetainedFileMatching(candidate.path, [candidate.identity]);
 	}
+}
+
+function isAgentTransactionMarkerName(name: string): boolean {
+	return (
+		name.startsWith(MARKER_PREFIX) &&
+		name.length === MARKER_PREFIX.length + 24 &&
+		/^[0-9a-f]{24}$/.test(name.slice(MARKER_PREFIX.length))
+	);
+}
+
+async function cleanupUnmarkedAgentStagesLocked(directory: string): Promise<boolean> {
+	const entries = await fs.readdir(directory, { withFileTypes: true });
+	const referencedStages = new Set<string>();
+	for (const entry of entries) {
+		if (!isAgentTransactionMarkerName(entry.name)) continue;
+		let marker: AgentTransactionMarker | undefined;
+		try {
+			marker = await readAgentTransactionMarker(path.join(directory, entry.name));
+		} catch {
+			// Leave unmarked stages untouched while any transaction marker in this
+			// directory cannot be interpreted safely.
+			return false;
+		}
+		if (marker) referencedStages.add(marker.stagedName);
+	}
+	let removed = false;
+	for (const entry of entries) {
+		if (!isAgentStagedName(entry.name) || referencedStages.has(entry.name)) continue;
+		if (!entry.isFile() || entry.isSymbolicLink()) continue;
+		const filePath = path.join(directory, entry.name);
+		const stat = await lstatOptional(filePath);
+		if (!stat?.isFile() || stat.isSymbolicLink()) continue;
+		await fs.rm(filePath, { force: true });
+		removed = true;
+	}
+	if (removed) await flushAgentTransactionDirectory(directory);
+	return removed;
+}
+
+/**
+ * Remove agent stage files left behind by an interrupted process. Callers must
+ * hold the staging directory lock across stage creation and cleanup so a live
+ * stage is never mistaken for residue.
+ */
+export async function cleanupUnmarkedAgentStages(directory: string): Promise<boolean> {
+	const resolvedDirectory = path.resolve(directory);
+	try {
+		await assertSafeAgentTransactionDirectoryPath(resolvedDirectory);
+	} catch {
+		return false;
+	}
+	return withAgentStagingDirectoryLock(resolvedDirectory, () => cleanupUnmarkedAgentStagesLocked(resolvedDirectory));
 }
 
 async function cleanupMarkerResidue(destination: string, marker: AgentTransactionMarker): Promise<void> {

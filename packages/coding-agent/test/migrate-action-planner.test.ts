@@ -21,6 +21,7 @@ import {
 	copyWindowsNamedDataStreams,
 	copyWindowsSecurityDescriptor,
 	FsMetadataTestHooks,
+	preflightWindowsEncryption,
 	preflightWindowsSecurityDescriptor,
 	type WindowsAclOps,
 	type WindowsStreamOps,
@@ -1514,10 +1515,15 @@ describe("legacy agent repair regressions", () => {
 		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 		const originalAclOps = FsMetadataTestHooks.windowsAclOps;
 		const originalStreamOps = FsMetadataTestHooks.windowsStreamOps;
+		const originalFileOps = FsMetadataTestHooks.windowsFileOps;
 		const originalFlush = AgentTransactionTestHooks.flushWindowsDirectory;
 		const setSecurityInfo: number[] = [];
 		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 		AgentTransactionTestHooks.flushWindowsDirectory = () => {};
+		FsMetadataTestHooks.windowsFileOps = {
+			getFileAttributesW: () => 0x80,
+			lastError: () => 0,
+		};
 		FsMetadataTestHooks.windowsAclOps = {
 			getNamedSecurityInfoW(_path, _objectType, securityInfo, owner, group, dacl, _sacl, descriptor) {
 				if ((securityInfo & 0x8) !== 0) return 1314;
@@ -1547,6 +1553,7 @@ describe("legacy agent repair regressions", () => {
 		} finally {
 			FsMetadataTestHooks.windowsAclOps = originalAclOps;
 			FsMetadataTestHooks.windowsStreamOps = originalStreamOps;
+			FsMetadataTestHooks.windowsFileOps = originalFileOps;
 			AgentTransactionTestHooks.flushWindowsDirectory = originalFlush;
 			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 		}
@@ -2873,6 +2880,110 @@ describe("legacy agent repair regressions", () => {
 			}
 		},
 	);
+
+	test.skipIf(process.platform === "win32")(
+		"legacy repair rejects a shared sticky directory before publishing",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+			await fs.chmod(dest.agentsDir, 0o1777);
+			try {
+				const [executed] = await executeActions(planned.actions, { project: true });
+				expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(executed.reason).toContain("shared writable");
+				expect(await fs.readFile(destination, "utf-8")).toBe(content);
+				expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+				expect(
+					await fs.access(agentTransactionMarkerPath(destination)).then(
+						() => true,
+						() => false,
+					),
+				).toBe(false);
+			} finally {
+				await fs.chmod(dest.agentsDir, 0o700);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"legacy repair rejects an EFS-encrypted Windows destination before staging",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+			const originalHook = FsMetadataTestHooks.windowsFileOps;
+			let platform = process.platform;
+			let destinationReads = 0;
+			const readFile = fs.readFile;
+			const injected = spyOn(fs, "readFile").mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
+				const result = await readFile(...args);
+				if (String(args[0]) === destination && ++destinationReads === 2) platform = "win32";
+				return result;
+			}) as typeof fs.readFile);
+			Object.defineProperty(process, "platform", { get: () => platform, configurable: true });
+			FsMetadataTestHooks.windowsFileOps = {
+				getFileAttributesW: () => 0x4000 | 0x80,
+				lastError: () => 0,
+			};
+			try {
+				const [executed] = await executeActions(planned.actions, { project: true });
+				expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(executed.reason).toContain("EFS-encrypted");
+			} finally {
+				injected.mockRestore();
+				FsMetadataTestHooks.windowsFileOps = originalHook;
+				if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+			}
+			expect(await fs.readFile(destination, "utf-8")).toBe(content);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		},
+	);
+
+	test("interrupted staging residue is cleaned before retrying an agent create", async () => {
+		await fs.mkdir(dest.agentsDir, { recursive: true });
+		const staleStage = path.join(dest.agentsDir, `.gjc-migrate-agent-stage-${nodeCrypto.randomUUID()}`);
+		await fs.writeFile(staleStage, "partial", "utf-8");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("custom-agent")] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "create", status: "imported" });
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("imported");
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+	});
+
+	test("post-publication agent stage hard link is cleaned while preserving the destination", async () => {
+		const candidate = agent("custom-agent");
+		await writeDestAgentContent("custom-agent", candidate.content);
+		const destination = path.join(dest.agentsDir, "custom-agent.md");
+		const staleStage = path.join(dest.agentsDir, `.gjc-migrate-agent-stage-${nodeCrypto.randomUUID()}`);
+		await fs.link(destination, staleStage);
+		expect((await fs.lstat(staleStage, { bigint: true })).nlink).toBe(2n);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+		const [executed] = await executeActions(planned.actions, { project: true });
+		expect(executed.status).toBe("skipped_exists");
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+		expect(await fs.readFile(destination, "utf-8")).toBe(candidate.content);
+	});
 });
 
 describe("copyExtendedAttributes", () => {
@@ -3038,6 +3149,31 @@ describe("copyExtendedAttributes", () => {
 			);
 		} finally {
 			FsMetadataTestHooks.windowsStreamOps = original;
+		}
+	});
+
+	test("preflightWindowsEncryption refuses EFS-encrypted destinations and attribute read failures", () => {
+		const original = FsMetadataTestHooks.windowsFileOps;
+		try {
+			FsMetadataTestHooks.windowsFileOps = {
+				getFileAttributesW: () => 0x4000 | 0x80,
+				lastError: () => 0,
+			};
+			expect(() => preflightWindowsEncryption("C:\\source.md")).toThrow(/EFS-encrypted/);
+			FsMetadataTestHooks.windowsFileOps = {
+				getFileAttributesW: () => 0x80,
+				lastError: () => 0,
+			};
+			expect(() => preflightWindowsEncryption("C:\\source.md")).not.toThrow();
+			FsMetadataTestHooks.windowsFileOps = {
+				getFileAttributesW: () => 0xffffffff,
+				lastError: () => 5,
+			};
+			expect(() => preflightWindowsEncryption("C:\\source.md")).toThrow(
+				/failed to read destination file attributes: Windows error 5/,
+			);
+		} finally {
+			FsMetadataTestHooks.windowsFileOps = original;
 		}
 	});
 

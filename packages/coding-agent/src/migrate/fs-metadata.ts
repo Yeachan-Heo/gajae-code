@@ -13,6 +13,7 @@ export const FsMetadataTestHooks: {
 	xattrOps?: XattrOps;
 	windowsAclOps?: WindowsAclOps;
 	windowsStreamOps?: WindowsStreamOps;
+	windowsFileOps?: WindowsFileOps;
 } = {};
 
 type ErrnoPointer = Parameters<typeof read.i32>[0];
@@ -55,6 +56,11 @@ export interface WindowsAclOps {
 	): number;
 	getSecurityDescriptorControl(descriptor: number, control: Uint16Array, revision: Uint32Array): number;
 	localFree(pointer: number): number | bigint;
+	lastError(): number;
+}
+
+export interface WindowsFileOps {
+	getFileAttributesW(path: string): number;
 	lastError(): number;
 }
 
@@ -117,6 +123,7 @@ let xattrOpsCache: XattrOps | undefined;
 let darwinAclOpsCache: DarwinAclOps | undefined;
 let windowsAclOpsCache: WindowsAclOps | undefined;
 let windowsStreamOpsCache: WindowsStreamOps | undefined;
+let windowsFileOpsCache: WindowsFileOps | undefined;
 
 const WIN32_FIND_STREAM_DATA_CHARS = 260 + 36;
 const ERROR_HANDLE_EOF = 38;
@@ -130,6 +137,8 @@ const FILE_SHARE_DELETE = 0x00000004;
 const OPEN_EXISTING = 3;
 const CREATE_ALWAYS = 2;
 const FILE_ATTRIBUTE_NORMAL = 0x00000080;
+const FILE_ATTRIBUTE_ENCRYPTED = 0x00004000;
+const INVALID_FILE_ATTRIBUTES = 0xffffffff;
 
 function darwinAclOps(): DarwinAclOps {
 	if (darwinAclOpsCache) return darwinAclOpsCache;
@@ -308,6 +317,25 @@ function windowsAclOps(): WindowsAclOps {
 		lastError: () => kernelSymbols.GetLastError(),
 	};
 	return windowsAclOpsCache;
+}
+
+function windowsFileOps(): WindowsFileOps {
+	const hook = FsMetadataTestHooks.windowsFileOps;
+	if (hook) return hook;
+	if (windowsFileOpsCache) return windowsFileOpsCache;
+	const kernel32 = dlopen("kernel32.dll", {
+		GetFileAttributesW: { args: [FFIType.ptr], returns: FFIType.u32 },
+		GetLastError: { args: [], returns: FFIType.u32 },
+	});
+	const symbols = kernel32.symbols as unknown as {
+		GetFileAttributesW: (path: ReturnType<typeof ptr>) => number;
+		GetLastError: () => number;
+	};
+	windowsFileOpsCache = {
+		getFileAttributesW: path => symbols.GetFileAttributesW(ptr(widePath(path))),
+		lastError: () => symbols.GetLastError(),
+	};
+	return windowsFileOpsCache;
 }
 
 function windowsStreamOps(): WindowsStreamOps {
@@ -581,6 +609,25 @@ export function preflightWindowsSecurityDescriptor(source: string): void {
 }
 
 /**
+ * Refuse to replace an individually EFS-encrypted destination through a new
+ * unencrypted staging inode. Metadata copying preserves the security descriptor
+ * and named streams but cannot recreate EFS keying, so fail closed before any
+ * staging file is created or published.
+ */
+export function preflightWindowsEncryption(source: string): void {
+	const ops = windowsFileOps();
+	const attributes = ops.getFileAttributesW(source) >>> 0;
+	if (attributes === INVALID_FILE_ATTRIBUTES) {
+		throw new Error(`failed to read destination file attributes: Windows error ${ops.lastError()}`);
+	}
+	if ((attributes & FILE_ATTRIBUTE_ENCRYPTED) !== 0) {
+		throw new Error(
+			"destination file is EFS-encrypted; refusing a staged replacement that would remove per-file encryption; decrypt the destination or restore the existing document before migrating",
+		);
+	}
+}
+
+/**
  * Preserve the destination's security descriptor (owner, group, DACL, and SACL
  * when the token can read it, including protected states) onto the staged
  * replacement. Fails closed before publication when any component cannot be
@@ -742,6 +789,7 @@ function xattrOps(): XattrOps {
  */
 export function copyExtendedAttributes(source: string, target: string): void {
 	if (process.platform === "win32") {
+		preflightWindowsEncryption(source);
 		copyWindowsSecurityDescriptor(source, target);
 		copyWindowsNamedDataStreams(source, target);
 		return;

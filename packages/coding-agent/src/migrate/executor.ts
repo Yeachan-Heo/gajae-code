@@ -16,15 +16,18 @@ import { upsertMCPServer } from "../runtime-mcp/config-writer";
 import {
 	type AgentTransactionMarker,
 	agentStagedFilePath,
+	assertSafeAgentTransactionDirectory,
 	cleanupRetainedAgentTransaction,
+	cleanupUnmarkedAgentStages,
 	flushAgentTransactionDirectory,
 	publishStagedFileNoReplace,
 	removeAgentTransactionMarker,
 	restoreRetainedAgentPredecessor,
+	withAgentStagingDirectoryLock,
 	withAgentTransactionLock,
 	writeAgentTransactionMarker,
 } from "./agent-transaction";
-import { copyExtendedAttributes, preflightWindowsSecurityDescriptor } from "./fs-metadata";
+import { copyExtendedAttributes, preflightWindowsEncryption, preflightWindowsSecurityDescriptor } from "./fs-metadata";
 import type { MigrateAction } from "./types";
 
 function trustedSkillDestinationBase(destination: string): string {
@@ -68,154 +71,172 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 	if (destinationSnapshot && destinationSnapshot.sha256 !== expectedHash) {
 		throw new Error("agent destination changed after planning; rerun migration");
 	}
-	// Establish Windows descriptor/SACL access before creating any staging file.
-	if (process.platform === "win32") preflightWindowsSecurityDescriptor(destination);
-	// Acquire the durability handle before publication, so access failures leave the original intact.
-	const directory =
-		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
-	const tempFile = agentStagedFilePath(destination);
-	let preserveTemp = false;
-	try {
-		const handle = await fs.open(
-			tempFile,
-			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
-			original.mode & 0o777,
-		);
-		try {
-			await handle.writeFile(content, "utf-8");
-			if (process.platform !== "win32") {
-				const staged = await handle.stat();
-				if (staged.uid !== original.uid || staged.gid !== original.gid) {
-					try {
-						await handle.chown(original.uid, original.gid);
-					} catch (error) {
-						throw new Error(`failed to preserve destination ownership: ${(error as Error).message}`);
-					}
-					const preserved = await handle.stat();
-					if (preserved.uid !== original.uid || preserved.gid !== original.gid) {
-						throw new Error(
-							"failed to preserve destination ownership: staged inode ownership does not match destination",
-						);
-					}
-				}
-			}
-			copyExtendedAttributes(destination, tempFile);
-			await handle.chmod(original.mode & 0o777);
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-		if (expectedContent !== undefined && expectedHash !== undefined && destinationSnapshot) {
-			await cleanupRetainedAgentTransaction(destination);
-			const sourceIdentity = await captureExactFileIdentity(tempFile, "staged agent replacement");
-			const destinationIdentity = destinationSnapshot;
-			const marker: AgentTransactionMarker = {
-				version: 1,
-				destination: path.basename(destination),
-				destinationDev: destinationIdentity.dev.toString(),
-				destinationIno: destinationIdentity.ino.toString(),
-				destinationSha256: expectedHash,
-				sourceDev: sourceIdentity.dev.toString(),
-				sourceIno: sourceIdentity.ino.toString(),
-				sourceSha256: nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex"),
-				stagedName: path.basename(tempFile),
-			};
-			let markerWritten = false;
-			let keepMarker = false;
-			let markerPath: string | undefined;
-			try {
-				markerPath = await writeAgentTransactionMarker(destination, marker);
-				markerWritten = true;
-				// Make the recovery marker durable before the replacement can strand a
-				// retained predecessor without a marker after a Windows interruption.
-				await flushAgentTransactionDirectory(path.dirname(destination), directory);
-				// Identity-checked atomic exchange: an edit after the snapshot above makes
-				// the native exchange reject instead of overwriting the newer document.
-				const replaced = exactReplacePath(tempFile, destination, sourceIdentity, destinationIdentity);
-				if (!replaced.ok) {
-					if (
-						replaced.detachedPath ||
-						replaced.retainedSuccessorPath ||
-						replaced.retainedPlaceholderPath ||
-						replaced.retainedUnknownPath
-					) {
-						preserveTemp = true;
-						keepMarker = true;
-					}
-					if (replaced.code === "identity_mismatch") {
-						throw new Error("agent destination changed during repair; rerun migration");
-					}
-					if (replaced.code === "atomic_unavailable") {
-						throw new Error(
-							"conditional agent replacement is unavailable; restore the existing document or use --force",
-						);
-					}
-					throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
-				}
-				// Make the destination publication durable before cleanup retires the
-				// retained predecessor and transaction recovery state.
-				keepMarker = true;
-				await flushAgentTransactionDirectory(path.dirname(destination), directory);
-				// Reconcile the scrubbed predecessor quarantine and other native residue
-				// before retiring the marker. A cleanup failure keeps the marker so a retry
-				// can finish reconciliation instead of orphaning the residue.
-				await cleanupRetainedAgentTransaction(destination);
-				keepMarker = false;
-			} finally {
-				if (markerWritten && !keepMarker && markerPath) await removeAgentTransactionMarker(markerPath);
-			}
-			return;
-		}
-		const current = await fs.lstat(destination);
-		if (
-			!current.isFile() ||
-			current.isSymbolicLink() ||
-			current.ino !== original.ino ||
-			current.dev !== original.dev ||
-			current.mtimeMs !== original.mtimeMs ||
-			current.ctimeMs !== original.ctimeMs
-		) {
-			throw new Error("agent destination changed during repair");
-		}
-		await fs.rename(tempFile, destination);
-		await flushAgentTransactionDirectory(path.dirname(destination), directory);
-	} finally {
-		try {
-			if (!preserveTemp) await fs.rm(tempFile, { force: true });
-		} finally {
-			await directory?.close();
-		}
+	if (expectedContent !== undefined) {
+		// Transaction markers drive recovery cleanup; reject unsafe directories before
+		// creating a marker or publishing a replacement.
+		await assertSafeAgentTransactionDirectory(destination);
 	}
+	// Establish Windows EFS and descriptor/SACL access before creating any staging file.
+	if (process.platform === "win32") {
+		preflightWindowsEncryption(destination);
+		preflightWindowsSecurityDescriptor(destination);
+	}
+	return withAgentStagingDirectoryLock(path.dirname(destination), async () => {
+		// Acquire the durability handle before publication, so access failures leave the original intact.
+		const directory =
+			process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
+		const tempFile = agentStagedFilePath(destination);
+		let preserveTemp = false;
+		try {
+			const handle = await fs.open(
+				tempFile,
+				fsSync.constants.O_WRONLY |
+					fsSync.constants.O_CREAT |
+					fsSync.constants.O_EXCL |
+					fsSync.constants.O_NOFOLLOW,
+				original.mode & 0o777,
+			);
+			try {
+				await handle.writeFile(content, "utf-8");
+				if (process.platform !== "win32") {
+					const staged = await handle.stat();
+					if (staged.uid !== original.uid || staged.gid !== original.gid) {
+						try {
+							await handle.chown(original.uid, original.gid);
+						} catch (error) {
+							throw new Error(`failed to preserve destination ownership: ${(error as Error).message}`);
+						}
+						const preserved = await handle.stat();
+						if (preserved.uid !== original.uid || preserved.gid !== original.gid) {
+							throw new Error(
+								"failed to preserve destination ownership: staged inode ownership does not match destination",
+							);
+						}
+					}
+				}
+				copyExtendedAttributes(destination, tempFile);
+				await handle.chmod(original.mode & 0o777);
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			if (expectedContent !== undefined && expectedHash !== undefined && destinationSnapshot) {
+				await cleanupRetainedAgentTransaction(destination);
+				const sourceIdentity = await captureExactFileIdentity(tempFile, "staged agent replacement");
+				const destinationIdentity = destinationSnapshot;
+				const marker: AgentTransactionMarker = {
+					version: 1,
+					destination: path.basename(destination),
+					destinationDev: destinationIdentity.dev.toString(),
+					destinationIno: destinationIdentity.ino.toString(),
+					destinationSha256: expectedHash,
+					sourceDev: sourceIdentity.dev.toString(),
+					sourceIno: sourceIdentity.ino.toString(),
+					sourceSha256: nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex"),
+					stagedName: path.basename(tempFile),
+				};
+				let markerWritten = false;
+				let keepMarker = false;
+				let markerPath: string | undefined;
+				try {
+					markerPath = await writeAgentTransactionMarker(destination, marker);
+					markerWritten = true;
+					// Make the recovery marker durable before the replacement can strand a
+					// retained predecessor without a marker after a Windows interruption.
+					await flushAgentTransactionDirectory(path.dirname(destination), directory);
+					// Identity-checked atomic exchange: an edit after the snapshot above makes
+					// the native exchange reject instead of overwriting the newer document.
+					const replaced = exactReplacePath(tempFile, destination, sourceIdentity, destinationIdentity);
+					if (!replaced.ok) {
+						if (
+							replaced.detachedPath ||
+							replaced.retainedSuccessorPath ||
+							replaced.retainedPlaceholderPath ||
+							replaced.retainedUnknownPath
+						) {
+							preserveTemp = true;
+							keepMarker = true;
+						}
+						if (replaced.code === "identity_mismatch") {
+							throw new Error("agent destination changed during repair; rerun migration");
+						}
+						if (replaced.code === "atomic_unavailable") {
+							throw new Error(
+								"conditional agent replacement is unavailable; restore the existing document or use --force",
+							);
+						}
+						throw new Error(`conditional agent replacement failed: ${replaced.code ?? "unknown"}`);
+					}
+					// Make the destination publication durable before cleanup retires the
+					// retained predecessor and transaction recovery state.
+					keepMarker = true;
+					await flushAgentTransactionDirectory(path.dirname(destination), directory);
+					// Reconcile the scrubbed predecessor quarantine and other native residue
+					// before retiring the marker. A cleanup failure keeps the marker so a retry
+					// can finish reconciliation instead of orphaning the residue.
+					await cleanupRetainedAgentTransaction(destination);
+					keepMarker = false;
+				} finally {
+					if (markerWritten && !keepMarker && markerPath) await removeAgentTransactionMarker(markerPath);
+				}
+				return;
+			}
+			const current = await fs.lstat(destination);
+			if (
+				!current.isFile() ||
+				current.isSymbolicLink() ||
+				current.ino !== original.ino ||
+				current.dev !== original.dev ||
+				current.mtimeMs !== original.mtimeMs ||
+				current.ctimeMs !== original.ctimeMs
+			) {
+				throw new Error("agent destination changed during repair");
+			}
+			await fs.rename(tempFile, destination);
+			await flushAgentTransactionDirectory(path.dirname(destination), directory);
+		} finally {
+			try {
+				if (!preserveTemp) await fs.rm(tempFile, { force: true });
+			} finally {
+				await directory?.close();
+			}
+		}
+	});
 }
 
 /** Publish a new agent file atomically without overwriting a destination that appeared first. */
 async function atomicCreateFileNoFollow(destination: string, content: string): Promise<void> {
-	// Acquire the durability handle before publication, so access failures leave no destination behind.
-	const directory =
-		process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
-	const tempFile = agentStagedFilePath(destination);
-	try {
-		const handle = await fs.open(
-			tempFile,
-			fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW,
-			0o666,
-		);
+	return withAgentStagingDirectoryLock(path.dirname(destination), async () => {
+		// Acquire the durability handle before publication, so access failures leave no destination behind.
+		const directory =
+			process.platform === "win32" ? undefined : await fs.open(path.dirname(destination), fsSync.constants.O_RDONLY);
+		const tempFile = agentStagedFilePath(destination);
 		try {
-			await handle.writeFile(content, "utf-8");
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-		await publishStagedFileNoReplace(tempFile, destination);
-		await fs.rm(tempFile, { force: true });
-		await flushAgentTransactionDirectory(path.dirname(destination), directory);
-	} finally {
-		try {
+			const handle = await fs.open(
+				tempFile,
+				fsSync.constants.O_WRONLY |
+					fsSync.constants.O_CREAT |
+					fsSync.constants.O_EXCL |
+					fsSync.constants.O_NOFOLLOW,
+				0o666,
+			);
+			try {
+				await handle.writeFile(content, "utf-8");
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			await publishStagedFileNoReplace(tempFile, destination);
 			await fs.rm(tempFile, { force: true });
+			await flushAgentTransactionDirectory(path.dirname(destination), directory);
 		} finally {
-			await directory?.close();
+			try {
+				await fs.rm(tempFile, { force: true });
+			} finally {
+				await directory?.close();
+			}
 		}
-	}
+	});
 }
 
 async function ensureRealDirectoryPathNoFollow(
@@ -425,6 +446,14 @@ export async function executeActions(
 	actions: MigrateAction[],
 	options?: { project?: boolean },
 ): Promise<MigrateAction[]> {
+	const agentDirectories = new Set<string>();
+	for (const action of actions) {
+		if (action.type !== "agent" || !action.destination) continue;
+		agentDirectories.add(path.dirname(path.resolve(action.destination)));
+	}
+	for (const directory of agentDirectories) {
+		await cleanupUnmarkedAgentStages(directory);
+	}
 	const out: MigrateAction[] = [];
 	for (const action of actions) {
 		const reconcileDirectory =
