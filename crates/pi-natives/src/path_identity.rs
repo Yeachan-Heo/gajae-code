@@ -7409,13 +7409,15 @@ pub(crate) mod platform {
 		acl:      Option<Vec<u8>>,
 	}
 
+	type XattrSnapshot = Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str>;
+
 	#[cfg(any(target_os = "linux", target_os = "android"))]
-	fn is_absent_xattr_errno(errno: i32) -> bool {
+	const fn is_absent_xattr_errno(errno: i32) -> bool {
 		errno == libc::ENODATA || errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP
 	}
 
 	#[cfg(target_os = "macos")]
-	fn is_absent_xattr_errno(errno: i32) -> bool {
+	const fn is_absent_xattr_errno(errno: i32) -> bool {
 		errno == libc::ENOATTR
 			|| errno == libc::ENODATA
 			|| errno == libc::ENOTSUP
@@ -7423,7 +7425,7 @@ pub(crate) mod platform {
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-	fn is_unsupported_xattr_errno(errno: i32) -> bool {
+	const fn is_unsupported_xattr_errno(errno: i32) -> bool {
 		errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP || errno == libc::ENOSYS
 	}
 
@@ -7457,7 +7459,7 @@ pub(crate) mod platform {
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "android"))]
-	fn snapshot_fd_xattrs(fd: libc::c_int) -> Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str> {
+	fn snapshot_fd_xattrs(fd: libc::c_int) -> XattrSnapshot {
 		use std::collections::BTreeMap;
 
 		let mut attributes = BTreeMap::new();
@@ -7502,7 +7504,7 @@ pub(crate) mod platform {
 	}
 
 	#[cfg(target_os = "macos")]
-	fn snapshot_fd_xattrs(fd: libc::c_int) -> Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str> {
+	fn snapshot_fd_xattrs(fd: libc::c_int) -> XattrSnapshot {
 		let mut attributes = Vec::new();
 		// SAFETY: fd is live and a null zero-length buffer is a size query.
 		let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
@@ -7568,7 +7570,7 @@ pub(crate) mod platform {
 	}
 
 	#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-	fn snapshot_fd_xattrs(_fd: libc::c_int) -> Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str> {
+	fn snapshot_fd_xattrs(_fd: libc::c_int) -> XattrSnapshot {
 		Ok(Vec::new())
 	}
 

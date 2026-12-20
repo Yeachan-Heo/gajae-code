@@ -227,10 +227,7 @@ function clearDarwinAcl(targetFd: number): void {
 
 function copyDarwinAcl(source: string, target: string, targetFd?: number): void {
 	const ops = darwinAclOps();
-	const sourceFd = fsSync.openSync(
-		source,
-		fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
-	);
+	const sourceFd = fsSync.openSync(source, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW);
 	const ownedTargetFd =
 		targetFd === undefined
 			? fsSync.openSync(target, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW)
