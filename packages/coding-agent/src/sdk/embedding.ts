@@ -96,7 +96,7 @@ export async function readEmbeddedTranscriptTail(
 		before &&
 		sameStamp(cached.stamp, before) &&
 		cached.tail.committed === cached.tail.held &&
-		(cached.tail.held === null || manager.hasHeldEntryId(cached.tail.held))
+		(cached.tail.held === null || manager.lastHeldEntryId([cached.tail.held]) !== null)
 	)
 		return { ...cached.tail };
 	transcriptTails.delete(manager);
@@ -104,9 +104,7 @@ export async function readEmbeddedTranscriptTail(
 	const read = await manager.captureCommittedSnapshot();
 	if (read.kind !== "snapshot" || read.snapshot.sessionId !== manager.getSessionId()) return undefined;
 	const { entryIds } = read.snapshot;
-	let held: string | null = null;
-	for (let index = entryIds.length - 1; index >= 0 && held === null; index--)
-		if (manager.hasHeldEntryId(entryIds[index]!)) held = entryIds[index]!;
+	const held = manager.lastHeldEntryId(entryIds);
 	const tail: EmbeddedTranscriptTail = { committed: entryIds.at(-1) ?? null, held };
 	// Remember the read only when nothing changed the file while it ran.
 	const after =

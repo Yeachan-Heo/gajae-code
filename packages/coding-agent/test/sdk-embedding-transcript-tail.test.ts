@@ -78,8 +78,8 @@ test.skipIf(process.platform === "win32")("a cold session keeps its held tail af
 	expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
 
 	const before = cold.getSessionMemoryStats();
-	expect(cold.hasHeldEntryId(older)).toBe(true);
-	expect(cold.hasHeldEntryId(foreign)).toBe(false);
+	expect(cold.lastHeldEntryId([kept, older, foreign])).toBe(older);
+	expect(cold.lastHeldEntryId([foreign])).toBeNull();
 	expect(await readEmbeddedTranscriptTail({ sessionManager: cold })).toEqual({ committed: foreign, held: own });
 	// The cold session still holds its own tail and was not hydrated or advanced by the read.
 	expect(cold.getLeafId()).toBe(own);
