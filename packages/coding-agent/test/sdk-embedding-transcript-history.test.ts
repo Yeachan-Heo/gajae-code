@@ -82,12 +82,12 @@ test("has nothing to show for a v1 transcript whose entry ids are not stable", a
 	expect(await readEmbeddedTranscriptHistory(legacy)).toBeUndefined();
 });
 
-test("has nothing to show for a malformed message entry", async () => {
+test.each(["message", "ttsr_injection"])("has nothing to show for a malformed %s entry", async type => {
 	const { directory } = await transcript();
 	const malformed = path.join(directory, "malformed-message.jsonl");
 	await Bun.write(
 		malformed,
-		`${JSON.stringify({ type: "session", version: 5, id: "malformed", timestamp: "0", cwd: directory })}\n${JSON.stringify({ type: "message", id: "broken", parentId: null, timestamp: "0" })}\n`,
+		`${JSON.stringify({ type: "session", version: 5, id: "malformed", timestamp: "0", cwd: directory })}\n${JSON.stringify({ type, id: "broken", parentId: null, timestamp: "0" })}\n`,
 	);
 	expect(await readEmbeddedTranscriptHistory(malformed)).toBeUndefined();
 });

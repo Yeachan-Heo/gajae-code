@@ -151,14 +151,20 @@ export async function readEmbeddedTranscriptHistory(
 	file: string,
 	leaf?: { entryId: string | null; whenTail?: string | null },
 ): Promise<EmbeddedTranscriptHistory | undefined> {
-	let entries: FileEntry[];
 	try {
 		const stat = await fs.stat(file);
 		if (!stat.isFile() || stat.size > RESUME_TRANSCRIPT_MAX_BYTES) return undefined;
-		entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(await Bun.file(file).bytes()));
+		const entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(await Bun.file(file).bytes()));
+		return projectHistory(entries, leaf);
 	} catch {
 		return undefined;
 	}
+}
+
+function projectHistory(
+	entries: FileEntry[],
+	leaf?: { entryId: string | null; whenTail?: string | null },
+): EmbeddedTranscriptHistory | undefined {
 	const header = entries[0];
 	if (header?.type !== "session" || typeof header.id !== "string") return undefined;
 	// v1 transcripts have no stable entry ids: migration would mint fresh ids on every read.

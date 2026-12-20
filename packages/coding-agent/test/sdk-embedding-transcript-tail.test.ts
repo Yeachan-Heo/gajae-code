@@ -47,7 +47,8 @@ test("reports the committed tail and the tail this session holds once another pr
 	expect(isEmbeddedAppendRefused({ sessionManager: app })).toBe(true);
 });
 
-test("a cold session keeps its held tail after another process appends", async () => {
+// Managed sessions on Windows cannot activate cold sidecars.
+test.skipIf(process.platform === "win32")("a cold session keeps its held tail after another process appends", async () => {
 	const { cwd, destination } = await store();
 	const app = SessionManager.create(cwd, destination);
 	cleanups.push(() => app.close().catch(() => {}));
