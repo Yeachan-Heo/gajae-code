@@ -3694,6 +3694,8 @@ export class AgentSession {
 	#activeModelProfile: string | undefined;
 	#activatedModelProfile: string | undefined;
 	#unavailableModelProfile: string | undefined;
+	/** Session-only model pick kept the shared global profile and roles intact. */
+	#sessionLocalModelSelection = false;
 	#sessionAgentModelSelections: Record<string, string> = {};
 	#sessionAgentModelSelectionOwner:
 		| {
@@ -25433,18 +25435,21 @@ export class AgentSession {
 		// or its runtime role overrides; a durable `modelProfile.default` is
 		// reapplied by the startup policy on a fresh launch instead.
 		const activeProfile = this.getActiveModelProfile();
+		const restoreSessionLocalModel = this.#sessionLocalModelSelection;
 		const droppingSessionOnlyProfile =
 			activeProfile !== undefined &&
 			!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile);
 		const preProfileModel = this.#preProfileModel;
 		this.#resetSessionScopedModelProfileState();
-		// A dropped session-only profile must not leak its concrete model into
-		// the successor: restore the configured global default model before it is
-		// recorded as the new session's model.
-		if (droppingSessionOnlyProfile) {
+		// A dropped session-only profile or a preserved global-profile selection must
+		// not leak its concrete model into the successor: restore the configured
+		// global default model before it is recorded as the new session's model.
+		if (droppingSessionOnlyProfile || restoreSessionLocalModel) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
-			const restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
+			const restoredDefault = restoreSessionLocalModel
+				? (this.#resolvePreservedGlobalDefaultModel() ?? preProfileModel)
+				: (this.resolveConfiguredDefaultModel() ?? preProfileModel);
 			if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
 				this.#setModelAuthoritatively(restoredDefault, "restore");
 			}
@@ -26174,6 +26179,7 @@ export class AgentSession {
 		if (name !== this.#activeModelProfile) {
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
+			if (name !== undefined) this.#sessionLocalModelSelection = false;
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
@@ -26973,6 +26979,7 @@ export class AgentSession {
 	}
 
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
+		this.#sessionLocalModelSelection = false;
 		const persistedProfile = this.settings.get("modelProfile.default");
 		if (
 			!options?.force &&
@@ -27640,6 +27647,32 @@ export class AgentSession {
 	}
 
 	/**
+	 * Restore target for a preserved global profile: its configured default role
+	 * lives in the profile definition/activated chain rather than modelRoles.
+	 */
+	#resolvePreservedGlobalDefaultModel(): Model | undefined {
+		const profileName = this.getActiveModelProfile();
+		const profile = profileName ? this.#modelRegistry.getModelProfile?.(profileName) : undefined;
+		const patterns = profile
+			? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector)
+			: (this.#activeProfileConfiguredDefaultChain ?? []);
+		if (patterns.length > 0) {
+			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
+			for (const pattern of patterns) {
+				const resolved = resolveModelRoleValue(pattern, availableModels, {
+					settings: this.settings,
+					matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+					modelRegistry: this.#modelRegistry,
+					credentialSessionId: this.credentialSessionId,
+					aliasIntent: "preset-equivalent",
+				}).model;
+				if (resolved) return resolved;
+			}
+		}
+		return this.resolveConfiguredDefaultModel();
+	}
+
+	/**
 	 * Record or clear the session resume default ("provider/id") without touching
 	 * the live runtime model. An undefined selector appends an explicit clear
 	 * marker so rollback preserves the absence of a prior default during replay.
@@ -27673,7 +27706,7 @@ export class AgentSession {
 		thinkingLevel?: ThinkingLevel,
 		options?: {
 			persistAsSessionDefault?: boolean;
-			/** Keep durable global profile ownership and roles; separate only this session runtime. */
+			/** Keep the shared Settings/registry profile and roles; change only this session's model. */
 			preserveGlobalProfile?: boolean;
 			cause?: ModelChangeCause;
 			reason?: TemporaryModelReason;
@@ -27809,8 +27842,9 @@ export class AgentSession {
 			this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
 			if (options?.persistAsSessionDefault === true && options.cause !== "profile-activation") {
 				if (preserveGlobalProfile) {
-					this.settings.clearOverride("modelProfile.default");
-					this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
+					// Shared Settings and registry bindings keep their profile and roles; only
+					// this session's live model and resume default change.
+					this.#sessionLocalModelSelection = true;
 				} else if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
 				else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
 				const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";

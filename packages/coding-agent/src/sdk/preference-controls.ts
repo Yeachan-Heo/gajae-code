@@ -117,7 +117,7 @@ export interface SdkSelectModelInput {
 	provider: string;
 	modelId: string;
 	scope: SdkPreferenceSelectionScope;
-	/** Keep durable global profile ownership and roles while recording a session-local default. */
+	/** Keep durable global profile ownership and shared Settings/registry roles while recording a session-local default. */
 	preserveGlobalProfile?: boolean;
 }
 export interface SdkSelectProfileInput {

@@ -14,6 +14,7 @@ import { Settings } from "../src/config/settings";
 import { validateSettingPatch } from "../src/config/settings-schema";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
 import { createSdkSurfaceFactory } from "../src/sdk/host/session-runtime";
+import { createAgentSession } from "../src/sdk/session";
 import {
 	createSdkPreferenceControls,
 	isSdkPreferenceControlOperation,
@@ -1143,40 +1144,71 @@ describe("SDK preference controls", () => {
 		expect(f.session.model).toBe(first);
 	});
 
-	it("keeps the durable global profile and sibling sessions while resuming a session-local model", async () => {
+	it("keeps the shared global profile and roles while resuming a different session-local model", async () => {
 		const f = await fixture(true);
-		await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.High } });
-		const profilePick = await f.controls.selectProfile({ name: profile.name, scope: "global" });
-		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
-		expect(f.session.getActiveModelProfile()).toBe(profile.name);
-		const siblingSettings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
-		openedSettings.push(siblingSettings);
-		const sibling = createSession(
-			siblingSettings,
-			f.registry,
-			SessionManager.create(f.cwd, path.join(f.root, "sibling-sessions")),
-			false,
+		const firstProfile: ModelProfileDefinition = {
+			name: "fixture/first-default-profile",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: "fixture/first:high",
+				executor: "fixture/first:low",
+				planner: "fixture/nested/second:high",
+			},
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(
+			new Map([
+				[profile.name, profile],
+				[firstProfile.name, firstProfile],
+			]),
 		);
+		vi.spyOn(f.registry, "getModelProfile").mockImplementation(name =>
+			name === firstProfile.name ? firstProfile : name === profile.name ? profile : undefined,
+		);
+		await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.High } });
+		const profilePick = await f.controls.selectProfile({ name: firstProfile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(f.session.getActiveModelProfile()).toBe(firstProfile.name);
+		expect(f.session.model).toBe(first);
+		const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
 		f.sessions.push(sibling);
-		const siblingBefore = {
+		sibling.setActiveModelProfile(firstProfile.name, true);
+		const readSibling = () => ({
 			model: sibling.model,
 			profile: sibling.getActiveModelProfile(),
-			roles: siblingSettings.get("modelRoles"),
-			overrides: siblingSettings.get("task.agentModelOverrides"),
-			thinking: siblingSettings.get("defaultThinkingLevel"),
+			overrides: sibling.getAgentModelOverrides(),
+			executor: sibling.resolveRoleModelWithThinking("executor"),
+			planner: sibling.resolveRoleModelWithThinking("planner"),
+			default: sibling.resolveRoleModelWithThinking("default"),
 			defaultSelector: sibling.getSessionDefaultModelSelector(),
-		};
+		});
+		const siblingBefore = readSibling();
+		expect(siblingBefore.executor).toMatchObject({ model: first, thinkingLevel: Effort.Low });
+		expect(siblingBefore.planner).toMatchObject({ model: second, thinkingLevel: Effort.High });
+		expect(siblingBefore.overrides).toMatchObject({
+			executor: "fixture/first:low",
+			planner: "fixture/nested/second:high",
+		});
 		await f.session.sessionManager.flush();
 		const configPath = path.join(f.agentDir, "config.yml");
 		const configText = await Bun.file(configPath).text();
 		const ownership = readDurableModelProfileOwnership(f.settings);
 		const globalBefore = await globalConfig(f);
-		const globalState = {
-			modelRoles: f.settings.getGlobal("modelRoles"),
-			agentModelOverrides: f.settings.getGlobal("task.agentModelOverrides"),
-			defaultThinkingLevel: f.settings.getGlobal("defaultThinkingLevel"),
+		const runtimeBefore = {
+			profile: f.settings.get("modelProfile.default"),
+			modelRoles: f.settings.getOverride("modelRoles"),
+			agentModelOverrides: f.settings.getOverride("task.agentModelOverrides"),
+			thinking: f.settings.getOverride("defaultThinkingLevel"),
+			globalModelRoles: f.settings.getGlobal("modelRoles"),
+			globalAgentOverrides: f.settings.getGlobal("task.agentModelOverrides"),
+			globalThinking: f.settings.getGlobal("defaultThinkingLevel"),
 		};
-		expect(globalState.defaultThinkingLevel).toBe(Effort.High);
+		expect(runtimeBefore.profile).toBe(firstProfile.name);
+		expect(runtimeBefore.agentModelOverrides).toMatchObject({
+			executor: "fixture/first:low",
+			planner: "fixture/nested/second:high",
+		});
+		expect(runtimeBefore.globalThinking).toBe(Effort.High);
 		const temporary = vi.spyOn(f.session, "setModelTemporary");
 		const canonicalRevision = f.session.getUserCanonicalVariantSelection().revision;
 		const result = await f.controls.selectModel({
@@ -1197,7 +1229,7 @@ describe("SDK preference controls", () => {
 			}),
 		);
 		expect(f.session.model).toBe(second);
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.session.getActiveModelProfile()).toBe(firstProfile.name);
 		expect(f.session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
 		expect(f.session.getConfiguredModelChainState("default")).toMatchObject({
 			entries: [expect.stringContaining("fixture/nested/second")],
@@ -1208,28 +1240,89 @@ describe("SDK preference controls", () => {
 		expect(await Bun.file(configPath).text()).toBe(configText);
 		expect(await globalConfig(f)).toEqual(globalBefore);
 		expect(readDurableModelProfileOwnership(f.settings)).toEqual(ownership);
-		expect(f.settings.getGlobal("modelRoles")).toEqual(globalState.modelRoles);
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual(globalState.agentModelOverrides);
-		expect(f.settings.getGlobal("defaultThinkingLevel")).toBe(globalState.defaultThinkingLevel);
 		expect({
-			model: sibling.model,
-			profile: sibling.getActiveModelProfile(),
-			roles: siblingSettings.get("modelRoles"),
-			overrides: siblingSettings.get("task.agentModelOverrides"),
-			thinking: siblingSettings.get("defaultThinkingLevel"),
-			defaultSelector: sibling.getSessionDefaultModelSelector(),
-		}).toEqual(siblingBefore);
+			profile: f.settings.get("modelProfile.default"),
+			modelRoles: f.settings.getOverride("modelRoles"),
+			agentModelOverrides: f.settings.getOverride("task.agentModelOverrides"),
+			thinking: f.settings.getOverride("defaultThinkingLevel"),
+			globalModelRoles: f.settings.getGlobal("modelRoles"),
+			globalAgentOverrides: f.settings.getGlobal("task.agentModelOverrides"),
+			globalThinking: f.settings.getGlobal("defaultThinkingLevel"),
+		}).toEqual(runtimeBefore);
+		expect(readSibling()).toEqual(siblingBefore);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
-		const reopened = await SessionManager.open(sessionFile);
-		expect(reopened.buildSessionContext().models.default).toBe("fixture/nested/second");
-		const reloaded = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
-		openedSettings.push(reloaded);
-		expect(reloaded.get("modelProfile.default")).toBe(profile.name);
-		expect(readDurableModelProfileOwnership(reloaded)).toEqual(ownership);
-		expect(reloaded.getGlobal("modelRoles")).toEqual(globalState.modelRoles);
-		expect(reloaded.getGlobal("task.agentModelOverrides")).toEqual(globalState.agentModelOverrides);
-		expect(reloaded.getGlobal("defaultThinkingLevel")).toBe(globalState.defaultThinkingLevel);
+		await f.session.newSession();
+		expect(f.session.model).toBe(first);
+		expect(f.session.getActiveModelProfile()).toBe(firstProfile.name);
+		expect(f.session.getSessionDefaultModelSelector()).toContain("fixture/first");
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: first,
+			thinkingLevel: Effort.Low,
+		});
+		expect(f.session.resolveRoleModelWithThinking("planner")).toMatchObject({
+			model: second,
+			thinkingLevel: Effort.High,
+		});
+		expect({
+			profile: f.settings.get("modelProfile.default"),
+			modelRoles: f.settings.getOverride("modelRoles"),
+			agentModelOverrides: f.settings.getOverride("task.agentModelOverrides"),
+			thinking: f.settings.getOverride("defaultThinkingLevel"),
+			globalModelRoles: f.settings.getGlobal("modelRoles"),
+			globalAgentOverrides: f.settings.getGlobal("task.agentModelOverrides"),
+			globalThinking: f.settings.getGlobal("defaultThinkingLevel"),
+		}).toEqual(runtimeBefore);
+		expect(readSibling()).toEqual(siblingBefore);
+		expect(await Bun.file(configPath).text()).toBe(configText);
+		expect(await globalConfig(f)).toEqual(globalBefore);
+		expect(readDurableModelProfileOwnership(f.settings)).toEqual(ownership);
+		const reopenedSettings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+		const reopenedManager = await SessionManager.open(sessionFile);
+		let reopenedSession: AgentSession | undefined;
+		try {
+			const { session } = await createAgentSession({
+				cwd: f.cwd,
+				agentDir: f.agentDir,
+				authStorage: f.auth,
+				modelRegistry: f.registry,
+				settings: reopenedSettings,
+				sessionManager: reopenedManager,
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				toolNames: [],
+				rules: [],
+				workspaceTree: { rootPath: f.cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+				sdkHostModeSupported: false,
+			});
+			reopenedSession = session;
+			expect(session.model).toBe(second);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+			expect(session.getConfiguredModelChainState("default")).toMatchObject({
+				entries: [expect.stringContaining("fixture/nested/second")],
+				origin: "model_selection",
+			});
+			expect(reopenedSettings.get("modelProfile.default")).toBe(firstProfile.name);
+			expect(readDurableModelProfileOwnership(reopenedSettings)).toEqual(ownership);
+			expect(reopenedSettings.getGlobal("modelRoles")).toEqual(runtimeBefore.globalModelRoles);
+			expect(reopenedSettings.getGlobal("task.agentModelOverrides")).toEqual(
+				runtimeBefore.globalAgentOverrides,
+			);
+			expect(reopenedSettings.getGlobal("defaultThinkingLevel")).toBe(runtimeBefore.globalThinking);
+			expect(await Bun.file(configPath).text()).toBe(configText);
+		} finally {
+			await reopenedSession?.dispose();
+			await reopenedManager.close();
+			await reopenedSettings.close();
+		}
 	});
 
 	it("activates exact profile identities session-locally, then persists through native ownership", async () => {
