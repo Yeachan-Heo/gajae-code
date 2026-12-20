@@ -111,7 +111,6 @@ import {
 	logCredentialAutoImportFailures,
 	runExternalCredentialAutoImport,
 } from "../../setup/credential-auto-import";
-import { calculateTokensPerSecond } from "../components/status-line/token-rate";
 
 function credentialStoreOperationError(action: "Login" | "Logout", error: unknown): string {
 	const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
@@ -2034,20 +2033,10 @@ export class SelectorController {
 				},
 				{
 					...options,
+					rolesFirst: true,
 					// The selector replaces the composer, outside the anchored transcript.
 					renderScope: "layout",
 					sessionId: this.ctx.session.credentialSessionId,
-					roleRate: model => {
-						const last = this.ctx.session.messages.findLast(
-							message =>
-								message.role === "assistant" &&
-								message.provider === model.provider &&
-								message.model === model.id &&
-								message.stopReason !== "error" &&
-								message.stopReason !== "aborted",
-						);
-						return last?.role === "assistant" ? calculateTokensPerSecond([last], false) : null;
-					},
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
 					activeModelProfile:
 						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),

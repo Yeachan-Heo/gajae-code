@@ -87,6 +87,7 @@ function createSelector(
 	onSelect: (selection: ModelSelectorSelection) => void,
 	options: {
 		temporaryOnly?: boolean;
+		rolesFirst?: boolean;
 		initialSearchInput?: string;
 		settings?: Settings;
 		currentModel?: Model;
@@ -110,15 +111,15 @@ function createSelector(
 	);
 }
 
-test("R opens global roles from presets and Escape returns without a session assignment", async () => {
+test("rolesFirst opens on Roles and Escape cancels without a session assignment", async () => {
 	setThemeInstance(testTheme);
 	const select = vi.fn();
-	const picker = createSelector(select);
-	picker.handleInput("R");
+	const picker = createSelector(select, { rolesFirst: true });
 	await Bun.sleep(0);
-	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Auto: provider-a/default");
+	const rendered = normalizeRenderedText(picker.render(80).join("\n"));
+	expect(rendered).toContain("Roles");
+	expect(rendered).toContain("default");
 	picker.handleInput("\x1b");
-	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Model presets");
 	expect(select).not.toHaveBeenCalled();
 	picker.dispose();
 });

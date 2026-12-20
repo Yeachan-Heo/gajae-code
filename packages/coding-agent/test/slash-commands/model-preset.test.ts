@@ -4,7 +4,11 @@ import { Settings } from "../../src/config/settings";
 import type { AgentSession } from "../../src/session/agent-session";
 import type { SessionManager } from "../../src/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../src/slash-commands/acp-builtins";
-import { resolvePresetSelector } from "../../src/slash-commands/builtin-registry";
+import {
+	type BuiltinSlashCommandRuntime,
+	executeBuiltinSlashCommand,
+	resolvePresetSelector,
+} from "../../src/slash-commands/builtin-registry";
 
 interface StubRegistry {
 	getModelProfile: (name: string) => unknown;
@@ -153,6 +157,30 @@ function createRuntime() {
 	};
 }
 
+function pickerFixture(choice?: string, saved = ["grok", "deepseek", "gpt"]) {
+	const { runtime, session, settings, knownProfiles } = createRuntime();
+	const profiles = new Map([
+		["builtin", { source: "builtin", name: "builtin" }],
+		["remote", { source: "registry", name: "remote" }],
+	]);
+	for (const name of saved) {
+		knownProfiles.add(name);
+		profiles.set(name, { source: "user", name });
+	}
+	const ctx = {
+		...runtime,
+		session: { ...session, modelRegistry: { ...session.modelRegistry, getModelProfiles: () => profiles } },
+		editor: { setText: vi.fn() },
+		showHookSelector: vi.fn(async () => choice),
+		showStatus: vi.fn(),
+		statusLine: { invalidate: vi.fn() },
+		updateEditorBorderColor: vi.fn(),
+		ui: { requestRender: vi.fn() },
+	};
+	const run = () => executeBuiltinSlashCommand("/modelpreset", { ctx } as unknown as BuiltinSlashCommandRuntime);
+	return { ctx, settings, run };
+}
+
 describe("/model <preset> activation", () => {
 	const activateSpy = spyOn(modelProfileActivation, "activateModelProfile").mockResolvedValue(undefined);
 
@@ -161,6 +189,33 @@ describe("/model <preset> activation", () => {
 	});
 	afterAll(() => {
 		activateSpy.mockRestore();
+	});
+
+	test("/modelpreset lists only saved names and cancels without selection or default mutation", async () => {
+		const { ctx, settings, run } = pickerFixture();
+		const before = settings.get("modelProfile.default");
+		expect(await run()).toBe(true);
+		expect(ctx.showHookSelector).toHaveBeenCalledWith("Switch to model preset", ["deepseek", "gpt", "grok"]);
+		expect(ctx.session.markUserModelSelection).not.toHaveBeenCalled();
+		expect(activateSpy).not.toHaveBeenCalled();
+		expect(settings.get("modelProfile.default")).toBe(before);
+	});
+
+	test("/modelpreset switches exactly once without saving a default", async () => {
+		const { ctx, run } = pickerFixture("gpt");
+		await run();
+		expect(activateSpy).toHaveBeenCalledTimes(1);
+		expect(activateSpy.mock.calls[0]![0].profileName).toBe("gpt");
+		expect(activateSpy.mock.calls[0]![1]).toEqual({ persistDefault: false });
+		expect(ctx.showStatus).toHaveBeenCalledWith("Model profile: gpt");
+	});
+
+	test("/modelpreset guides creation when only catalog profiles exist", async () => {
+		const { ctx, run } = pickerFixture(undefined, []);
+		await run();
+		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("/model and press F2"));
+		expect(ctx.showHookSelector).not.toHaveBeenCalled();
+		expect(activateSpy).not.toHaveBeenCalled();
 	});
 
 	test("/model <preset> activates the named profile for the session", async () => {

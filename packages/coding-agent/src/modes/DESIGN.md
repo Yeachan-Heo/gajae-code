@@ -1,14 +1,19 @@
 # Modes TUI design system
 
-## Model role editor — existing design system
+## Model browser
 
-Extend the preset landing with a keyboard-only Roles panel. Accent and `>`
-mark focus, indentation and retry numbers convey order without color. Keep
-effort aligned right and collapse the sidebar into a heading at narrow widths.
-Use cell truncation, a scrolling window and explicit Auto, empty, saving and
-error text. Enter moves focus into the searchable provider catalog; Escape
-returns one level without writing. Comparison stays inline, without motion.
-Exercise these states in the role editor and picker test harnesses.
+Existing design system: keep the composer borders, preset landing, shared Input
+and GJC role badges. `/model` starts on Roles with a separate role cursor.
+Enter drills into search for that role, Esc restores the cursor, and F2
+opens presets. `/modelpreset` uses the compact hook selector for saved
+names only, without the F2 catalog or preview. Tab opens the browser from F2. At 90 cells the
+assignment browser pairs a windowed provider rail with search, results and
+selected model details. Below that width and for session switches, show the
+current scope above search instead. Use accent and a cursor for selection,
+a separate current marker, muted context metadata and explicit no-results
+copy. Truncate long rows by cell width. No animation or new theme tokens.
+Keep preset confirmation, billing notices and thinking menus in their existing
+flows; browsing never saves an assignment.
 
 ## Live subagent session focus
 

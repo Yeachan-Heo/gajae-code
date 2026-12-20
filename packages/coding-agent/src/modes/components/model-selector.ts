@@ -20,6 +20,7 @@ import {
 	Text,
 	type TUI,
 	truncateToWidth,
+	visibleWidth,
 } from "@gajae-code/tui";
 import { sanitizeText } from "@gajae-code/utils";
 import {
@@ -57,7 +58,6 @@ import {
 	requiresExplicitThinkingChoice,
 } from "../../config/model-registry";
 import {
-	findInitialModel,
 	formatModelSelectorValue,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
@@ -80,7 +80,6 @@ import {
 } from "../../thinking";
 import { getTabBarTheme } from "../shared";
 import { DynamicBorder } from "./dynamic-border";
-import { ModelRoleEditor } from "./model-role-editor";
 import type { SmartRoutingIntent } from "./smart-routing-panel";
 import { SmartRoutingPanelComponent } from "./smart-routing-panel";
 
@@ -128,6 +127,11 @@ function fuzzyTokensScore(query: string, text: string): number | undefined {
 	return total;
 }
 
+function modelSearchText(item: ModelItem, qualified: boolean): string {
+	const key = qualified ? item.selector : `${item.id} ${item.provider}`;
+	return item.model.name === item.id ? key : `${key} ${item.model.name}`;
+}
+
 export function assignFuzzyScoresToModels(items: ModelItem[], query: string): void {
 	if (!query.trim()) {
 		for (const item of items) item.fuzzyScore = undefined;
@@ -135,7 +139,7 @@ export function assignFuzzyScoresToModels(items: ModelItem[], query: string): vo
 	}
 	for (const item of items) {
 		// Overwrite every item so a raw-query miss cannot retain an earlier score.
-		item.fuzzyScore = fuzzyTokensScore(query, `${item.id} ${item.provider}`);
+		item.fuzzyScore = fuzzyTokensScore(query, modelSearchText(item, query.includes("/")));
 	}
 }
 
@@ -356,6 +360,9 @@ interface ProviderTabState {
 }
 const ALL_TAB = "ALL";
 const CANONICAL_TAB = "CANONICAL";
+const RECENT_TAB = "RECENT";
+const ROLES_TAB = "ROLES";
+const MODEL_PAGE_SIZE = 10;
 
 const STATIC_PROVIDER_TABS: ProviderTabState[] = [
 	{ id: ALL_TAB, label: ALL_TAB },
@@ -590,8 +597,6 @@ export class ModelSelectorComponent extends Container {
 	// Preset landing state
 	#viewMode: ModelSelectorViewMode = "presets";
 	#presetCursor: number = 0;
-	#roleEditor?: ModelRoleEditor;
-	#roleRate: (model: Model) => number | null;
 	#expandedPresetProviderId?: string;
 	#previewProfileName?: string;
 	#presetScopeMenuOpen: boolean = false;
@@ -618,6 +623,9 @@ export class ModelSelectorComponent extends Container {
 	// Tab state
 	#providers: ProviderTabState[] = STATIC_PROVIDER_TABS;
 	#activeTabIndex: number = 0;
+	#pickerEffort?: ThinkingLevel;
+	#roleIndex = 0;
+	#assigningRole?: GjcModelAssignmentTargetId;
 
 	constructor(
 		tui: TUI,
@@ -631,7 +639,7 @@ export class ModelSelectorComponent extends Container {
 			/** Use layout only when mounted outside the viewport-anchor transcript subtree. */
 			renderScope?: "full" | "layout";
 			temporaryOnly?: boolean;
-			roleRate?: (model: Model) => number | null;
+			rolesFirst?: boolean;
 			initialSearchInput?: string;
 			sessionId?: string;
 			isFastForProvider?: (provider?: string, supportsServiceTier?: boolean) => boolean;
@@ -664,7 +672,6 @@ export class ModelSelectorComponent extends Container {
 		this.#onSelectCallback = onSelect;
 		this.#onCancelCallback = onCancel;
 		this.#temporaryOnly = options?.temporaryOnly ?? false;
-		this.#roleRate = options?.roleRate ?? (() => null);
 		this.#authSessionId = options?.sessionId;
 		this.#smartRoutingPreviewBuilder = options?.smartRoutingPreview;
 		this.#smartRoutingDiscardPreview = options?.smartRoutingDiscardPreview;
@@ -698,10 +705,13 @@ export class ModelSelectorComponent extends Container {
 					? this.#isFastForProvider(this.#currentModel.provider, modelSupportsServiceTier(this.#currentModel))
 					: false);
 		const initialSearchInput = options?.initialSearchInput;
+		if (options?.rolesFirst && !options.smartRoutingOnly && !this.#temporaryOnly && !initialSearchInput) {
+			this.#providers = [{ id: ROLES_TAB, label: "Roles" }, ...STATIC_PROVIDER_TABS];
+		}
 		this.#smartRoutingOnly = options?.smartRoutingOnly === true;
 		this.#viewMode = this.#smartRoutingOnly
 			? "smart-routing"
-			: this.#temporaryOnly || initialSearchInput || scopedModels.length > 0
+			: options?.rolesFirst || this.#temporaryOnly || initialSearchInput || scopedModels.length > 0
 				? "models"
 				: "presets";
 
@@ -1101,16 +1111,21 @@ export class ModelSelectorComponent extends Container {
 		this.#tabBar = snapshot.tabBar;
 	}
 
+	#replaceCatalog(catalog: MaterializedCatalog): void {
+		const selected = this.#getSelectedItem();
+		this.#buildProviderTabs(catalog.models);
+		this.#commitMaterializedCatalog(catalog);
+		this.#updateTabBar();
+		this.#filterModels(this.#searchInput.getValue(), selected);
+	}
+
 	#refreshCatalogView(): boolean {
 		const previousView = this.#captureViewSnapshot();
 		try {
 			const models =
 				this.#scopedModels.length > 0 ? this.#buildScopedModelItems() : this.#buildAvailableModelItems();
 			const catalog = this.#materializeModels(models);
-			this.#buildProviderTabs(catalog.models);
-			this.#commitMaterializedCatalog(catalog);
-			this.#updateTabBar();
-			this.#applyTabFilter();
+			this.#replaceCatalog(catalog);
 			return true;
 		} catch (error) {
 			this.#errorMessage = error instanceof Error ? error.message : String(error);
@@ -1153,6 +1168,11 @@ export class ModelSelectorComponent extends Container {
 			),
 		);
 		this.#providers = [...STATIC_PROVIDER_TABS, ...sortedProviderIds.map(createProviderTab)];
+		if (!this.#temporaryOnly) {
+			this.#providers[0] = { id: ALL_TAB, label: "All models" };
+			this.#providers.unshift({ id: ROLES_TAB, label: "Roles" });
+			this.#providers.push({ id: RECENT_TAB, label: "Recent" });
+		}
 		const activeIndex = this.#providers.findIndex(tab => tab.id === activeTabId);
 		this.#activeTabIndex =
 			activeIndex >= 0 ? activeIndex : Math.min(this.#activeTabIndex, this.#providers.length - 1);
@@ -1195,10 +1215,7 @@ export class ModelSelectorComponent extends Container {
 
 		const previousView = this.#captureViewSnapshot();
 		try {
-			this.#buildProviderTabs(catalog.models);
-			this.#commitMaterializedCatalog(catalog);
-			this.#updateTabBar();
-			this.#applyTabFilter();
+			this.#replaceCatalog(catalog);
 			this.#requestRender();
 		} catch (presentationError) {
 			const finalError =
@@ -1226,7 +1243,12 @@ export class ModelSelectorComponent extends Container {
 		const tabs: Tab[] = this.#providers.map(provider => ({ id: provider.id, label: provider.label }));
 		const tabBar = new TabBar("Models", tabs, getTabBarTheme(), this.#activeTabIndex);
 		tabBar.onTabChange = (_tab, index) => {
+			this.#pickerEffort = undefined;
 			this.#activeTabIndex = index;
+			if (this.#getActiveTabId() === ROLES_TAB && this.#assigningRole) {
+				this.#returnToRoles();
+				return;
+			}
 			this.#selectedIndex = 0;
 			this.#applyTabFilter();
 			void this.#refreshSelectedProvider().catch(error => {
@@ -1236,7 +1258,121 @@ export class ModelSelectorComponent extends Container {
 			});
 		};
 		this.#tabBar = tabBar;
-		this.#headerContainer.addChild(tabBar);
+		this.#headerContainer.addChild({
+			invalidate() {},
+			render: width => {
+				const title = this.#assigningRole
+					? `Assign ${this.#assigningRole}`
+					: this.#temporaryOnly
+						? "Session model"
+						: "Models";
+				const profile = this.#activeModelProfile;
+				const definition = profile ? this.#getProfileByName(profile) : undefined;
+				const preset = profile
+					? ` · Preset: ${definition ? getModelProfilePresentation(definition).displayName : profile}`
+					: "";
+				return [
+					truncateToWidth(
+						`${theme.fg("accent", title)} · ${this.#getActiveTab().label} · Tab scope${theme.fg("dim", preset)}`,
+						width,
+					),
+				];
+			},
+		});
+	}
+
+	#renderBrowser(width: number): string[] {
+		const rail = !this.#temporaryOnly && width >= 90 ? 21 : 0;
+		const bodyWidth = width - rail;
+		const border = new DynamicBorder().render(width);
+		const roles = this.#getActiveTabId() === ROLES_TAB;
+		const body = [
+			...this.#headerContainer.render(bodyWidth),
+			...(roles
+				? this.#renderRoles(bodyWidth)
+				: [...this.#searchInput.render(bodyWidth), ...this.#listContainer.render(bodyWidth)]),
+		];
+		if (!roles && !this.#pendingActionItem && !this.#pendingThinkingChoice) {
+			const hint = this.#temporaryOnly ? "Enter switch · Alt+←/→ effort" : "Enter assign";
+			body.push(
+				theme.fg(
+					"dim",
+					truncateToWidth(
+						`${hint} · Esc ${this.#assigningRole ? "back" : "cancel"} · ↑↓ move · PgUp/PgDn page · @role filter`,
+						bodyWidth,
+					),
+				),
+			);
+		}
+		if (this.#scopedModels.length)
+			body.push(theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth)));
+		if (rail) {
+			const count = Math.max(6, body.length - 1);
+			const start = Math.max(
+				0,
+				Math.min(this.#activeTabIndex - Math.floor(count / 2), this.#providers.length - count),
+			);
+			const labels = [
+				theme.fg("muted", "Scopes"),
+				...this.#providers
+					.slice(start, start + count)
+					.map((tab, i) =>
+						i + start === this.#activeTabIndex
+							? theme.fg("accent", `› ${tab.label}`)
+							: theme.fg("dim", `  ${tab.label}`),
+					),
+			];
+			for (let i = 0; i < Math.max(labels.length, body.length); i++) {
+				const label = truncateToWidth(labels[i] ?? "", rail - 3);
+				body[i] = `${label}${" ".repeat(rail - 2 - visibleWidth(label))}${theme.fg("dim", "│ ")}${body[i] ?? ""}`;
+			}
+		}
+		return [...border, ...body, ...border];
+	}
+
+	#renderRoles(width: number): string[] {
+		const rows = GJC_MODEL_ASSIGNMENT_TARGET_IDS.map((role, index) => {
+			const selected = index === this.#roleIndex;
+			const binding = this.#formatRoleBinding(role);
+			const label =
+				binding === "unset" ? "Unassigned" : binding.startsWith("inherits") ? `Auto · ${binding}` : binding;
+			return theme.fg(
+				selected ? "accent" : "text",
+				truncateToWidth(`${selected ? "›" : " "} ${role.padEnd(11)}${label}`, width),
+			);
+		});
+		return [
+			theme.fg("muted", truncateToWidth("  Role       Model / thinking", width)),
+			...rows,
+			theme.fg("dim", truncateToWidth("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all", width)),
+		];
+	}
+
+	#returnToRoles(): void {
+		this.#assigningRole = undefined;
+		this.#imageRoleFilter = false;
+		this.#activeTabIndex = 0;
+		this.#setSearchInputValue("");
+		this.#updateTabBar();
+		this.#applyTabFilter();
+	}
+
+	#openAllModels(role?: GjcModelAssignmentTargetId): void {
+		this.#assigningRole = role;
+		this.#imageRoleFilter = role === "image";
+		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+		this.#selectedIndex = 0;
+		this.#setSearchInputValue("");
+		this.#updateTabBar();
+		this.#applyTabFilter();
+		const model = role && this.#roles[role]?.model;
+		if (model) {
+			const index = this.#filteredModels.findIndex(item => modelsAreEqual(item.model, model));
+			if (index >= 0) {
+				this.#selectedIndex = index;
+				this.#updateList();
+			}
+		}
 	}
 
 	#getActiveTab(): ProviderTabState {
@@ -1255,7 +1391,7 @@ export class ModelSelectorComponent extends Container {
 		return this.#getActiveTabId() === CANONICAL_TAB;
 	}
 
-	#filterModels(query: string): void {
+	#filterModels(query: string, previous?: ModelItem | CanonicalModelItem): void {
 		const activeTabId = this.#getActiveTabId();
 		const activeProviderId = this.#getActiveProviderId();
 		const isCanonicalTab = activeTabId === CANONICAL_TAB;
@@ -1277,21 +1413,27 @@ export class ModelSelectorComponent extends Container {
 			baseModels = baseModels.filter(m => m.provider === activeProviderId);
 		}
 
-		// Apply fuzzy filter if query is present
-		if (query.trim()) {
-			// If user is searching from a provider tab, auto-switch to ALL to show global provider results.
-			if (activeProviderId && !isCanonicalTab) {
-				this.#activeTabIndex = 0;
-				if (this.#tabBar && this.#tabBar.getActiveIndex() !== 0) {
-					this.#tabBar.setActiveIndex(0);
-					return;
-				}
-				this.#updateTabBar();
-				baseModels = this.#imageRoleFilter
-					? this.#allModels.filter(m => m.model.output?.includes("image") ?? false)
-					: this.#allModels.filter(m => !m.model.output || m.model.output.includes("text"));
-			}
+		if (activeTabId === RECENT_TAB) {
+			const { mruIndex } = this.#buildSortContext();
+			baseModels = baseModels
+				.filter(item => mruIndex.has(item.selector))
+				.sort((a, b) => mruIndex.get(a.selector)! - mruIndex.get(b.selector)!);
+		}
+		if (query.startsWith("@")) {
+			const roleQuery = query.slice(1).trim().toLowerCase();
+			const roles = GJC_MODEL_ASSIGNMENT_TARGET_IDS.filter(role => role.includes(roleQuery));
+			const assigned = (item: ModelItem | CanonicalModelItem) =>
+				roles.some(role => {
+					const assignment = this.#roles[role];
+					return assignment && modelsAreEqual(assignment.model, item.model);
+				});
+			baseModels = baseModels.filter(assigned);
+			baseCanonicalModels = baseCanonicalModels.filter(assigned);
+			query = "";
+		}
 
+		// Apply fuzzy filter within the selected scope.
+		if (query.trim()) {
 			if (isCanonicalTab) {
 				const alphaTokens = getAlphaSearchTokens(query);
 				const alphaFiltered =
@@ -1316,7 +1458,7 @@ export class ModelSelectorComponent extends Container {
 				this.#sortCanonicalModels(fuzzyMatches);
 				this.#filteredCanonicalModels = fuzzyMatches;
 			} else {
-				const fuzzyMatches = fuzzyFilter(baseModels, query, ({ id, provider }) => `${id} ${provider}`);
+				const fuzzyMatches = fuzzyFilter(baseModels, query, item => modelSearchText(item, query.includes("/")));
 				assignFuzzyScoresToModels(fuzzyMatches, query);
 				this.#sortModels(fuzzyMatches);
 				this.#filteredModels = fuzzyMatches;
@@ -1326,8 +1468,20 @@ export class ModelSelectorComponent extends Container {
 			this.#filteredCanonicalModels = baseCanonicalModels;
 		}
 
-		const visibleCount = isCanonicalTab ? this.#filteredCanonicalModels.length : this.#filteredModels.length;
-		this.#selectedIndex = Math.min(this.#selectedIndex, Math.max(0, visibleCount - 1));
+		const visible = isCanonicalTab ? this.#filteredCanonicalModels : this.#filteredModels;
+		if (previous) {
+			const index = visible.findIndex(
+				item => item.selector === previous.selector && modelsAreEqual(item.model, previous.model),
+			);
+			if (index >= 0) this.#selectedIndex = index;
+			if (
+				index < 0 ||
+				(this.#pickerEffort && !getSelectableThinkingLevels(visible[index].model).includes(this.#pickerEffort))
+			) {
+				this.#pickerEffort = undefined;
+			}
+		}
+		this.#selectedIndex = Math.min(this.#selectedIndex, Math.max(0, visible.length - 1));
 		this.#updateList();
 	}
 
@@ -1897,7 +2051,7 @@ export class ModelSelectorComponent extends Container {
 		this.#presetScopeMenuOpen = false;
 		this.#presetScopeIndex = 0;
 		this.#presetLoginHint = undefined;
-		this.#activeTabIndex = 0;
+		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
 		this.#selectedIndex = 0;
 		this.#imageRoleFilter = options?.imageRoleFilter ?? false;
 		this.#setSearchInputValue(seed ?? this.#searchInput.getValue());
@@ -1946,6 +2100,14 @@ export class ModelSelectorComponent extends Container {
 		this.#updateTabBar();
 		// Apply the latest query: input remains responsive while the catalog loads.
 		this.#filterModels(this.#searchInput.getValue());
+		const current = this.#currentModel;
+		if (this.#temporaryOnly && !this.#searchInput.getValue() && current) {
+			const index = this.#filteredModels.findIndex(item => modelsAreEqual(item.model, current));
+			if (index >= 0) {
+				this.#selectedIndex = index;
+				this.#updateList();
+			}
+		}
 		this.#requestRender();
 	}
 
@@ -2181,7 +2343,9 @@ export class ModelSelectorComponent extends Container {
 		this.#headerContainer.clear();
 		this.#tabBar = null;
 		this.#listContainer.clear();
-		this.#headerContainer.addChild(new Text(theme.fg("accent", "Model presets · R Roles & retries"), 0, 0));
+		this.#headerContainer.addChild(
+			new Text(theme.fg("accent", "Model presets") + theme.fg("dim", " · Tab browse · Type to search"), 0, 0),
+		);
 		for (const line of this.#formatCurrentSessionLines()) {
 			this.#headerContainer.addChild(new Text(line, 0, 0));
 		}
@@ -2379,18 +2543,19 @@ export class ModelSelectorComponent extends Container {
 
 	#updateList(): void {
 		this.#listContainer.clear();
+		if (this.#getActiveTabId() === ROLES_TAB) return;
 		const isCanonicalTab = this.#isCanonicalTab();
 		const modelSelectedIndex = this.#selectedIndex;
 		const visibleItems = isCanonicalTab ? this.#filteredCanonicalModels : this.#filteredModels;
 
-		const maxVisible = 10;
+		const maxVisible = MODEL_PAGE_SIZE;
 		const startIndex = Math.max(
 			0,
 			Math.min(modelSelectedIndex - Math.floor(maxVisible / 2), visibleItems.length - maxVisible),
 		);
 		const endIndex = Math.min(startIndex + maxVisible, visibleItems.length);
 
-		const showProvider = this.#getActiveTabId() === ALL_TAB;
+		const showProvider = !this.#getActiveProviderId();
 
 		// Show visible slice of filtered models
 		for (let i = startIndex; i < endIndex; i++) {
@@ -2487,7 +2652,9 @@ export class ModelSelectorComponent extends Container {
 				}
 			}
 
-			this.#listContainer.addChild(new Text(line, 0, 0));
+			if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model))
+				line += theme.fg("success", " · current");
+			this.#listContainer.addChild({ invalidate() {}, render: width => [truncateToWidth(line, width)] });
 		}
 
 		// Add scroll indicator if needed
@@ -2520,8 +2687,22 @@ export class ModelSelectorComponent extends Container {
 			const suffix = isCanonicalTab
 				? ` (${selected.model.provider}/${selected.model.id}, ${(selected as CanonicalModelItem).variantCount} variants)`
 				: "";
+			const detail = `  Model Name: ${sanitizeText(selected.model.name)}${suffix}`;
+			this.#listContainer.addChild({
+				invalidate() {},
+				render: width => [theme.fg("muted", truncateToWidth(detail, width))],
+			});
+			const levels = this.#temporaryOnly ? getSelectableThinkingLevels(selected.model) : [];
+			const effort = levels.map(level => (level === this.#pickerEffort ? `[${level}]` : level)).join(" ");
 			this.#listContainer.addChild(
-				new Text(theme.fg("muted", `  Model Name: ${selected.model.name}${suffix}`), 0, 0),
+				new Text(
+					theme.fg(
+						"dim",
+						`  Context ${selected.model.contextWindow} · Output ${selected.model.maxTokens}${effort ? ` · ${effort}` : ""}`,
+					),
+					0,
+					0,
+				),
 			);
 			if (this.#pendingThinkingChoice) {
 				this.#renderThinkingMenu(this.#pendingThinkingChoice);
@@ -2634,7 +2815,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	render(width: number): string[] {
-		if (this.#roleEditor) return this.#roleEditor.render(width);
+		if (this.#viewMode === "models" && this.#tabBar) return this.#renderBrowser(width);
 		// The service does not notify the TUI: observe shared invalidation on the next render.
 		if (this.#viewMode === "presets" && this.#smartRoutingUnknown() && !this.#smartRoutingStateUnknown) {
 			this.#smartRoutingStateUnknown = true;
@@ -2644,11 +2825,6 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	handleInput(keyData: string): void {
-		if (this.#roleEditor) {
-			this.#roleEditor.handleInput(keyData);
-			this.#requestRender();
-			return;
-		}
 		if (this.#viewMode === "smart-routing") {
 			if (this.#smartRoutingPanel) {
 				this.#smartRoutingPanel.handleInput(keyData);
@@ -2677,32 +2853,68 @@ export class ModelSelectorComponent extends Container {
 			return;
 		}
 
+		if (this.#temporaryOnly && (matchesKey(keyData, "alt+left") || matchesKey(keyData, "alt+right"))) {
+			const item = this.#getSelectedItem();
+			if (!item) return;
+			const levels = getSelectableThinkingLevels(item.model);
+			if (!levels.length) return;
+			const index =
+				this.#pickerEffort === undefined
+					? this.#getInitialThinkingChoiceIndex(item, levels)
+					: levels.indexOf(this.#pickerEffort);
+			this.#pickerEffort =
+				levels[Math.max(0, Math.min(levels.length - 1, index + (matchesKey(keyData, "alt+left") ? -1 : 1)))];
+			this.#updateList();
+			return;
+		}
+
 		// Tab bar navigation
 		if (this.#tabBar?.handleInput(keyData)) {
 			return;
 		}
 
-		// Up arrow - navigate list (wrap to bottom when at top)
-		if (matchesKey(keyData, "up")) {
-			const itemCount = this.#isCanonicalTab() ? this.#filteredCanonicalModels.length : this.#filteredModels.length;
-			if (itemCount === 0) return;
-			this.#selectedIndex = this.#selectedIndex === 0 ? itemCount - 1 : this.#selectedIndex - 1;
-			this.#updateList();
+		const bindings = getKeybindings();
+		const up = bindings.matches(keyData, "tui.select.up");
+		const down = bindings.matches(keyData, "tui.select.down");
+		const pageUp = bindings.matches(keyData, "tui.select.pageUp");
+		const pageDown = bindings.matches(keyData, "tui.select.pageDown");
+		if (this.#getActiveTabId() === ROLES_TAB) {
+			const count = GJC_MODEL_ASSIGNMENT_TARGET_IDS.length;
+			if (up || down) this.#roleIndex = (this.#roleIndex + (up ? -1 : 1) + count) % count;
+			else if (pageUp || pageDown) this.#roleIndex = pageUp ? 0 : count - 1;
+			else if (bindings.matches(keyData, "tui.select.cancel")) this.#onCancelCallback();
+			else if (matchesKey(keyData, "f2")) {
+				this.#viewMode = "presets";
+				this.#renderPresetLanding();
+				void this.#initializePresetLanding();
+			} else if (!this.#tabBar) return;
+			else if (bindings.matches(keyData, "tui.select.confirm") || keyData === "\n")
+				this.#openAllModels(GJC_MODEL_ASSIGNMENT_TARGET_IDS[this.#roleIndex]);
+			else if (isPrintableCharacter(keyData)) {
+				this.#openAllModels();
+				this.#searchInput.handleInput(keyData);
+				this.#filterModels(this.#searchInput.getValue());
+			}
 			return;
 		}
-
-		// Down arrow - navigate list (wrap to top when at bottom)
-		if (matchesKey(keyData, "down")) {
+		if (up || down || pageUp || pageDown) {
 			const itemCount = this.#isCanonicalTab() ? this.#filteredCanonicalModels.length : this.#filteredModels.length;
 			if (itemCount === 0) return;
-			this.#selectedIndex = this.#selectedIndex === itemCount - 1 ? 0 : this.#selectedIndex + 1;
+			this.#selectedIndex =
+				pageUp || pageDown
+					? Math.min(
+							itemCount - 1,
+							Math.max(0, this.#selectedIndex + (pageUp ? -MODEL_PAGE_SIZE : MODEL_PAGE_SIZE)),
+						)
+					: (this.#selectedIndex + (up ? -1 : 1) + itemCount) % itemCount;
+			this.#pickerEffort = undefined;
 			this.#updateList();
 			return;
 		}
 
 		// Enter opens the persistent assignment menu. Temporary-only mode keeps the
 		// existing non-persistent quick-switch behavior.
-		if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
+		if (bindings.matches(keyData, "tui.select.confirm") || keyData === "\n") {
 			const selectedItem = this.#getSelectedItem();
 			if (selectedItem) this.#beginActionMenuOrSelect(selectedItem);
 			return;
@@ -2710,6 +2922,10 @@ export class ModelSelectorComponent extends Container {
 
 		// Escape or Ctrl+C - close selector
 		if (getKeybindings().matches(keyData, "tui.select.cancel")) {
+			if (this.#assigningRole) {
+				this.#returnToRoles();
+				return;
+			}
 			this.#onCancelCallback();
 			return;
 		}
@@ -2725,57 +2941,17 @@ export class ModelSelectorComponent extends Container {
 			}
 		}
 		// Pass everything else to search input
+		const previous = this.#searchInput.getValue();
 		this.#searchInput.handleInput(keyData);
+		if (previous === this.#searchInput.getValue()) return;
+		this.#selectedIndex = 0;
+		this.#pickerEffort = undefined;
 		this.#filterModels(this.#searchInput.getValue());
 	}
 
-	#openRoles(): void {
-		const available = () => {
-			try {
-				const models = this.#modelRegistry.getAvailable(this.#authSessionId);
-				return this.#scopedModels.length
-					? this.#scopedModels
-							.map(item => item.model)
-							.filter(model => models.some(candidate => modelsAreEqual(candidate, model)))
-					: models;
-			} catch {
-				return [];
-			}
-		};
-		const editor = new ModelRoleEditor(
-			this.#settings,
-			available,
-			undefined,
-			getSelectableThinkingLevels,
-			this.#roleRate,
-			saved => {
-				if (this.#disposed) return;
-				this.#roleEditor = undefined;
-				if (saved) this.#rebuildRoleModels();
-				this.#renderPresetLanding();
-				this.#requestRender();
-			},
-			() => this.#requestRender(),
-		);
-		this.#roleEditor = editor;
-		this.#requestRender();
-		const textModels = available().filter(model => !model.output || model.output.includes("text"));
-		void findInitialModel({
-			modelRegistry: { getAvailable: () => textModels },
-			scopedModels: this.#scopedModels.length
-				? textModels.map(model => ({ model, explicitThinkingLevel: false }))
-				: [],
-			isContinuing: false,
-		}).then(result => {
-			if (this.#roleEditor !== editor || this.#disposed) return;
-			editor.setAuto(result.model);
-			this.#requestRender();
-		});
-	}
-
 	#handlePresetLandingInput(keyData: string): void {
-		if (keyData === "R" && !this.#previewProfileName && !this.#temporaryOnly) {
-			this.#openRoles();
+		if (matchesKey(keyData, "tab") && !this.#presetScopeMenuOpen) {
+			this.#switchToModelMode();
 			return;
 		}
 		if (keyData === "d" || keyData === "D") {
@@ -3006,8 +3182,12 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#beginActionMenuOrSelect(item: ModelItem | CanonicalModelItem): void {
+		if (this.#assigningRole) {
+			this.#handleSelect(item, this.#assigningRole);
+			return;
+		}
 		if (this.#temporaryOnly) {
-			this.#handleSelect(item, null);
+			this.#handleSelect(item, null, this.#pickerEffort);
 			return;
 		}
 		this.#pendingActionItem = item;
@@ -3072,7 +3252,7 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (getKeybindings().matches(keyData, "tui.select.cancel")) {
 			this.#pendingThinkingChoice = undefined;
-			if (choice.role !== null) {
+			if (choice.role !== null && !this.#assigningRole) {
 				this.#pendingActionItem = choice.item;
 				this.#selectedActionIndex = choice.roles
 					? GJC_MODEL_ASSIGNMENT_TARGET_IDS.length + (choice.roles.includes("default") ? 1 : 0)
