@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEmbeddedAppendRefused, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -47,6 +47,47 @@ test("reports the committed tail and the tail this session holds once another pr
 	expect(isEmbeddedAppendRefused({ sessionManager: app })).toBe(true);
 });
 
+test("a cold session keeps its held tail after another process appends", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	const older = app.appendMessage(user("older app turn"));
+	const kept = app.appendMessage(user("kept app turn"));
+	app.appendCompaction("summary", undefined, kept, 1);
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	await app.close();
+
+	const previousEagerMax = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+	SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+	cleanups.push(async () => {
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEagerMax;
+	});
+	const cold = await SessionManager.open(file, destination, undefined, "copy-retain", "enabled");
+	cleanups.push(() => cold.close().catch(() => {}));
+	expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+	expect(cold.getLeafId()).toBe(own);
+
+	// Another surface resumes the same transcript and continues it while this session stays cold.
+	const terminal = await SessionManager.open(file, destination);
+	const foreign = terminal.appendMessage(user("terminal turn"));
+	await terminal.flush();
+	expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
+
+	const before = cold.getSessionMemoryStats();
+	expect(cold.hasHeldEntryId(older)).toBe(true);
+	expect(cold.hasHeldEntryId(foreign)).toBe(false);
+	expect(await readEmbeddedTranscriptTail({ sessionManager: cold })).toEqual({ committed: foreign, held: own });
+	// The cold session still holds its own tail and was not hydrated or advanced by the read.
+	expect(cold.getLeafId()).toBe(own);
+	expect(cold.getSessionMemoryStats()).toMatchObject({
+		coldRetirementActive: true,
+		coldEntriesReloaded: before.coldEntriesReloaded,
+	});
+});
+
 /** The transcript's message entries as `[id, parentId]`, in file order. */
 async function messageGraph(file: string) {
 	return (await Bun.file(file).text())
@@ -83,8 +124,19 @@ test("has no tail to report before the transcript is published", async () => {
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
 });
 
-/** Past the window in which a same-tick write could leave every stat field unchanged. */
-const settle = () => Bun.sleep(40);
+/**
+ * Read with this process's wall clock clearly ahead of the filesystem's timestamps, so the
+ * answer is cacheable on both fine and whole-millisecond file clocks.
+ */
+async function settledTail(session: Parameters<typeof readEmbeddedTranscriptTail>[0]) {
+	const realNow = Date.now.bind(Date);
+	const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+	try {
+		return await readEmbeddedTranscriptTail(session);
+	} finally {
+		clock.mockRestore();
+	}
+}
 
 test("an unchanged transcript is read once; later checks only stat it", async () => {
 	const { cwd, destination } = await store();
@@ -93,17 +145,16 @@ test("an unchanged transcript is read once; later checks only stat it", async ()
 	const own = app.appendMessage(user("app turn"));
 	await app.ensureOnDisk();
 	await app.flush();
-	await settle();
 	const reads = vi.spyOn(SessionManager.prototype, "captureCommittedSnapshot");
 	cleanups.push(async () => reads.mockRestore());
 	for (let index = 0; index < 3; index++)
-		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+		expect(await settledTail({ sessionManager: app })).toEqual({ committed: own, held: own });
 	expect(reads).toHaveBeenCalledTimes(1);
 
 	// The session's own write changes the file, so the next check reads it again.
 	const next = app.appendMessage(user("second app turn"));
 	await app.flush();
-	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: next, held: next });
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: next, held: next });
 	expect(reads).toHaveBeenCalledTimes(2);
 });
 
@@ -114,13 +165,12 @@ test("a cached tail still sees another process's append", async () => {
 	const own = app.appendMessage(user("app turn"));
 	await app.ensureOnDisk();
 	await app.flush();
-	await settle();
-	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: own, held: own });
 	const terminal = await SessionManager.open(app.getSessionFile()!, destination);
 	const foreign = terminal.appendMessage(user("terminal turn"));
 	await terminal.flush();
 	expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
-	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: foreign, held: own });
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: foreign, held: own });
 });
 
 test("a same-size rewrite is seen even when the rewriter restores the modification time", async () => {
@@ -134,8 +184,7 @@ test("a same-size rewrite is seen even when the rewriter restores the modificati
 	// A whole-second mtime can be restored exactly after the rewrite.
 	const mtime = 1_700_000_000;
 	await fs.utimes(file, mtime, mtime);
-	await settle();
-	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: own, held: own });
 	// Rewrite in place: same inode, same size, a different newest entry id, original mtime.
 	const before = await fs.stat(file, { bigint: true });
 	const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
@@ -147,10 +196,18 @@ test("a same-size rewrite is seen even when the rewriter restores the modificati
 		await handle.close();
 	}
 	await fs.utimes(file, mtime, mtime);
-	const after = await fs.stat(file, { bigint: true });
+	let after = await fs.stat(file, { bigint: true });
+	// Some filesystems share a timestamp tick between the cached read and this rewrite;
+	// touch only metadata until the change time moves.
+	for (let attempts = 0; after.ctimeNs === before.ctimeNs && attempts < 250; attempts++) {
+		await Bun.sleep(10);
+		await fs.utimes(file, mtime, mtime);
+		after = await fs.stat(file, { bigint: true });
+	}
+	expect(after.ctimeNs).not.toBe(before.ctimeNs);
 	// Only the change time, which no writer can set, tells the two files apart.
 	expect([after.ino, after.size, after.mtimeNs]).toEqual([before.ino, before.size, before.mtimeNs]);
-	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: replacement, held: null });
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: replacement, held: null });
 });
 
 test("a read that cannot be told apart from a write in the same tick is not reused", async () => {
@@ -178,7 +235,6 @@ test("a read during which another process appended is not reused, even when file
 	const own = app.appendMessage(user("app turn"));
 	await app.ensureOnDisk();
 	await app.flush();
-	await settle();
 	// A filesystem whose clock lags this process (a network share, say) makes every change look settled.
 	const now = Date.now();
 	const lagging = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
@@ -212,7 +268,6 @@ test("a read during which another process rewrote the file in place is not reuse
 	const own = app.appendMessage(user("app turn"));
 	await app.ensureOnDisk();
 	await app.flush();
-	await settle();
 	const file = app.getSessionFile()!;
 	// A lagging filesystem clock makes the rewrite look settled, and its size is unchanged.
 	const now = Date.now();

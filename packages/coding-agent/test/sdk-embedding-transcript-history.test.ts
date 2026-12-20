@@ -72,6 +72,26 @@ test("has nothing to show for a missing or unreadable transcript", async () => {
 	expect(await readEmbeddedTranscriptHistory(garbage)).toBeUndefined();
 });
 
+test("has nothing to show for a v1 transcript whose entry ids are not stable", async () => {
+	const { directory } = await transcript();
+	const legacy = path.join(directory, "legacy-v1.jsonl");
+	await Bun.write(
+		legacy,
+		`${JSON.stringify({ type: "session", id: "legacy-v1", timestamp: "0", cwd: directory })}\n${JSON.stringify({ type: "message", timestamp: "0", message: user("old") })}\n`,
+	);
+	expect(await readEmbeddedTranscriptHistory(legacy)).toBeUndefined();
+});
+
+test("has nothing to show for a malformed message entry", async () => {
+	const { directory } = await transcript();
+	const malformed = path.join(directory, "malformed-message.jsonl");
+	await Bun.write(
+		malformed,
+		`${JSON.stringify({ type: "session", version: 5, id: "malformed", timestamp: "0", cwd: directory })}\n${JSON.stringify({ type: "message", id: "broken", parentId: null, timestamp: "0" })}\n`,
+	);
+	expect(await readEmbeddedTranscriptHistory(malformed)).toBeUndefined();
+});
+
 test("a view saved before tails were recorded lands on what was appended after it, but keeps another branch", async () => {
 	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-history-legacy-")));
 	const cwd = path.join(directory, "project");

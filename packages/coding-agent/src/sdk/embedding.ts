@@ -62,6 +62,8 @@ function sameStamp(left: TranscriptStamp, right: TranscriptStamp): boolean {
  * A write in the same timestamp tick as a read can leave every stat field unchanged. A read
  * only vouches for later stamps once it began clearly after the file last changed: 10 ms on
  * filesystems with sub-millisecond timestamps, 2 s on coarse ones (whole-millisecond values).
+ * This compares the filesystem's timestamps with this process's wall clock, so a lagging
+ * filesystem clock makes the cache best-effort rather than a strict freshness guarantee.
  */
 function readAfterSettled(stamp: TranscriptStamp, readStartedNs: bigint): boolean {
 	const fine = stamp.ctimeNs % 1_000_000n !== 0n || stamp.mtimeNs % 1_000_000n !== 0n;
@@ -76,9 +78,11 @@ function readAfterSettled(stamp: TranscriptStamp, readStartedNs: bigint): boolea
  *
  * A repeat check stats the file first and reuses the previous answer while the file's device,
  * inode, size, modification and change times are all unchanged and that answer held the tail.
- * Any write changes at least one of them, so the session's own writes and another process's
- * appends or rewrites (including a same-size rewrite that restores the modification time) are
- * read in full again.
+ * This is a best-effort optimization: a write in the same filesystem timestamp tick as the
+ * read, or a filesystem clock that lags this process, can leave every stat field equal, so a
+ * repeat check may keep the previous tail until a later stat change. Normal appends and
+ * rewrites, including a same-size rewrite that restores the modification time, change the
+ * change time and are read in full again.
  */
 export async function readEmbeddedTranscriptTail(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
@@ -92,7 +96,7 @@ export async function readEmbeddedTranscriptTail(
 		before &&
 		sameStamp(cached.stamp, before) &&
 		cached.tail.committed === cached.tail.held &&
-		(cached.tail.held === null || manager.getEntry(cached.tail.held) !== undefined)
+		(cached.tail.held === null || manager.hasHeldEntryId(cached.tail.held))
 	)
 		return { ...cached.tail };
 	transcriptTails.delete(manager);
@@ -102,7 +106,7 @@ export async function readEmbeddedTranscriptTail(
 	const { entryIds } = read.snapshot;
 	let held: string | null = null;
 	for (let index = entryIds.length - 1; index >= 0 && held === null; index--)
-		if (manager.getEntry(entryIds[index]!)) held = entryIds[index]!;
+		if (manager.hasHeldEntryId(entryIds[index]!)) held = entryIds[index]!;
 	const tail: EmbeddedTranscriptTail = { committed: entryIds.at(-1) ?? null, held };
 	// Remember the read only when nothing changed the file while it ran.
 	const after =
@@ -139,7 +143,9 @@ export interface EmbeddedTranscriptHistory {
  * surface appended would land. Without a recorded `whenTail` the position is shown unless it is a
  * strict ancestor of the newest entry (`isEmbeddedAncestor`), which means something was appended
  * after it. An unknown target also falls back to the newest entry. Undefined when the file is
- * absent, larger than a resumable transcript, or not a readable transcript.
+ * absent, larger than a resumable transcript, a v1 transcript (its entry ids are not stable),
+ * malformed (such as a message entry without a message), or not a readable transcript.
+ * Message bodies are returned as stored, without hydrating blob references.
  */
 export async function readEmbeddedTranscriptHistory(
 	file: string,
@@ -155,6 +161,14 @@ export async function readEmbeddedTranscriptHistory(
 	}
 	const header = entries[0];
 	if (header?.type !== "session" || typeof header.id !== "string") return undefined;
+	// v1 transcripts have no stable entry ids: migration would mint fresh ids on every read.
+	if (header.version === undefined || header.version < 2) return undefined;
+	for (const entry of entries) {
+		if (entry.type !== "message") continue;
+		const message: unknown = entry.message;
+		if (typeof message !== "object" || message === null || typeof (message as { role?: unknown }).role !== "string")
+			return undefined;
+	}
 	// Migration only shapes this in-memory copy; the file is never rewritten here.
 	migrateSessionEntries(entries);
 	const sessionEntries = entries.filter(

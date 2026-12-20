@@ -23410,6 +23410,15 @@ export class SessionManager {
 			: undefined;
 	}
 
+	/**
+	 * Whether this session holds `id`, checked without hydrating a cold entry or rereading the
+	 * transcript. Retired entries are matched against the sidecar id index only.
+	 */
+	hasHeldEntryId(id: string): boolean {
+		if (this.#byId.has(id)) return true;
+		return this.#coldSidecarActive() && this.#findColdEntryIndex(id, false) !== undefined;
+	}
+
 	#readColdChildren(parentId: string): SessionEntry[] | undefined {
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled || !runtime.indexPath || typeof this.#storage.readRangeSync !== "function")
