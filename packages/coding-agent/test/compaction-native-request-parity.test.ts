@@ -164,7 +164,8 @@ function requestShape(body: WireBody) {
 		fields: Object.keys(body).sort(),
 		tools: body.tools.map(tool => ({
 			name: tool.name,
-			hasIntentField: "intent" in ((tool.input_schema as { properties?: Record<string, unknown> })?.properties ?? {}),
+			hasIntentField:
+				"intent" in ((tool.input_schema as { properties?: Record<string, unknown> })?.properties ?? {}),
 		})),
 		blocks: body.messages.map(message =>
 			typeof message.content === "string"
@@ -353,7 +354,8 @@ describe("native compaction request equals the ordinary turn of the same session
 		const blocks = sent.flatMap(message => (Array.isArray(message.content) ? message.content : []));
 		expect(
 			blocks.some(
-				block => block.type === "tool_use" && (block.input as { intent?: string } | undefined)?.intent !== undefined,
+				block =>
+					block.type === "tool_use" && (block.input as { intent?: string } | undefined)?.intent !== undefined,
 			),
 		).toBe(true);
 
@@ -474,7 +476,8 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(blocks.some(block => block.type === "thinking" && block.signature === "sig-1")).toBe(true);
 		expect(
 			blocks.some(
-				block => block.type === "tool_use" && (block.input as { intent?: string } | undefined)?.intent !== undefined,
+				block =>
+					block.type === "tool_use" && (block.input as { intent?: string } | undefined)?.intent !== undefined,
 			),
 		).toBe(true);
 	});
@@ -576,7 +579,10 @@ describe("native compaction request equals the ordinary turn of the same session
 				{
 					type: "content_block_delta",
 					index: 1,
-					delta: { type: "input_json_delta", partial_json: JSON.stringify({ intent: "Reading", path: "notes.txt" }) },
+					delta: {
+						type: "input_json_delta",
+						partial_json: JSON.stringify({ intent: "Reading", path: "notes.txt" }),
+					},
 				},
 				{ type: "content_block_stop", index: 1 },
 				...stop("tool_use"),
@@ -608,7 +614,10 @@ describe("native compaction request equals the ordinary turn of the same session
 				{
 					type: "content_block_delta",
 					index: 1,
-					delta: { type: "input_json_delta", partial_json: JSON.stringify({ intent: "Reading", path: "notes.txt" }) },
+					delta: {
+						type: "input_json_delta",
+						partial_json: JSON.stringify({ intent: "Reading", path: "notes.txt" }),
+					},
 				},
 				{ type: "content_block_stop", index: 1 },
 				...stop("tool_use"),
