@@ -1,7 +1,7 @@
 /**
  * JSON tree rendering utilities shared across tool renderers.
  */
-import { INTENT_FIELD } from "@gajae-code/agent-core";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD, toolParametersOwnIntentField } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
 import type { Theme } from "../modes/theme/theme";
 import { truncateToWidth } from "./render-utils";
@@ -14,7 +14,28 @@ export const JSON_TREE_MAX_LINES_EXPANDED = 200;
 export const JSON_TREE_SCALAR_LEN_COLLAPSED = 60;
 export const JSON_TREE_SCALAR_LEN_EXPANDED = 2000;
 
-const HIDDEN_ARG_KEYS = { [INTENT_FIELD]: 1, __partialJson: 1 };
+const HIDDEN_ARG_KEYS = { __partialJson: 1 };
+
+/** Which tracing-named argument keys a tool's own schema exposes as domain data. */
+export interface IntentArgumentVisibility {
+	ownsIntentField?: boolean;
+	ownsLegacyIntentField?: boolean;
+}
+
+/** Derive root-argument visibility from a tool's parameters schema. */
+export function intentArgumentVisibilityForParameters(parameters: unknown): IntentArgumentVisibility {
+	return {
+		ownsIntentField: toolParametersOwnIntentField(parameters, INTENT_FIELD),
+		ownsLegacyIntentField: toolParametersOwnIntentField(parameters, LEGACY_INTENT_FIELD),
+	};
+}
+
+function isHiddenRootArgKey(key: string, visibility?: IntentArgumentVisibility): boolean {
+	if (Object.hasOwn(HIDDEN_ARG_KEYS, key)) return true;
+	if (key === INTENT_FIELD) return visibility?.ownsIntentField !== true;
+	if (key === LEGACY_INTENT_FIELD) return visibility?.ownsLegacyIntentField !== true;
+	return false;
+}
 
 const ARGS_INLINE_PAIR_SEP = ", ";
 const ARGS_INLINE_PAIR_SEP_WIDTH = Bun.stringWidth(ARGS_INLINE_PAIR_SEP);
@@ -45,11 +66,15 @@ export function formatScalar(value: unknown, maxLen: number): string {
 /**
  * Format args inline for collapsed view.
  */
-export function formatArgsInline(args: Record<string, unknown>, maxWidth: number): string {
+export function formatArgsInline(
+	args: Record<string, unknown>,
+	maxWidth: number,
+	visibility?: IntentArgumentVisibility,
+): string {
 	let result = "";
 	let width = 0;
 	for (const key in args) {
-		if (Object.hasOwn(HIDDEN_ARG_KEYS, key)) continue;
+		if (isHiddenRootArgKey(key, visibility)) continue;
 		const value = args[key];
 		const sep = width > 0 ? ARGS_INLINE_PAIR_SEP : "";
 		const sepW = width > 0 ? ARGS_INLINE_PAIR_SEP_WIDTH : 0;
@@ -106,6 +131,7 @@ export function renderJsonTreeLines(
 	maxDepth: number,
 	maxLines: number,
 	maxScalarLen: number,
+	visibility?: IntentArgumentVisibility,
 ): { lines: string[]; truncated: boolean } {
 	const lines: string[] = [];
 	let truncated = false;
@@ -230,7 +256,7 @@ export function renderJsonTreeLines(
 	// Render root level
 	if (isRecord(value)) {
 		for (const key in value) {
-			if (Object.hasOwn(HIDDEN_ARG_KEYS, key)) continue;
+			if (isHiddenRootArgKey(key, visibility)) continue;
 			renderNode(value[key], key, [], true, 1);
 			if (lines.length >= maxLines) {
 				truncated = true;
