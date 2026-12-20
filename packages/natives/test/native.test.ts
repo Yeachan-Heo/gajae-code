@@ -179,53 +179,50 @@ describe("pi-natives", () => {
 			}
 		});
 
-		it.skipIf(process.platform !== "win32")("rejectHardLinks astEdit preserves an explicit Windows DACL", async () => {
-			const root = await fs.mkdtemp(path.join(testDir, "ast-dacl-"));
-			try {
-				const user = process.env.USERNAME;
-				if (!user) throw new Error("Missing Windows username");
-				const source = path.join(root, "source.ts");
-				const original = "const value = legacyWrap(kept, token655);\n";
-				await fs.writeFile(source, original);
-				const run = async (command: string, args: string[]) => {
-					const proc = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
-					const [exitCode, stdout, stderr] = await Promise.all([
-						proc.exited,
-						new Response(proc.stdout).text(),
-						new Response(proc.stderr).text(),
-					]);
-					if (exitCode !== 0) throw new Error(`${command} failed (${exitCode}): ${stderr}`);
-					return stdout.trim();
-				};
-				await run("icacls", [
-					source,
-					"/inheritance:r",
-					"/grant:r",
-					`${user}:F`,
-					"*S-1-5-32-545:RX",
-				]);
-				const sddl = () =>
-					run("powershell.exe", [
-						"-NoProfile",
-						"-NonInteractive",
-						"-Command",
-						`(Get-Acl -LiteralPath '${source.replaceAll("'", "''")}').Sddl`,
-					]);
-				const before = await sddl();
-				expect(before).toContain("S-1-5-32-545");
+		it.skipIf(process.platform !== "win32")(
+			"rejectHardLinks astEdit preserves an explicit Windows DACL",
+			async () => {
+				const root = await fs.mkdtemp(path.join(testDir, "ast-dacl-"));
+				try {
+					const user = process.env.USERNAME;
+					if (!user) throw new Error("Missing Windows username");
+					const source = path.join(root, "source.ts");
+					const original = "const value = legacyWrap(kept, token655);\n";
+					await fs.writeFile(source, original);
+					const run = async (command: string, args: string[]) => {
+						const proc = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
+						const [exitCode, stdout, stderr] = await Promise.all([
+							proc.exited,
+							new Response(proc.stdout).text(),
+							new Response(proc.stderr).text(),
+						]);
+						if (exitCode !== 0) throw new Error(`${command} failed (${exitCode}): ${stderr}`);
+						return stdout.trim();
+					};
+					await run("icacls", [source, "/inheritance:r", "/grant:r", `${user}:F`, "*S-1-5-32-545:RX"]);
+					const sddl = () =>
+						run("powershell.exe", [
+							"-NoProfile",
+							"-NonInteractive",
+							"-Command",
+							`(Get-Acl -LiteralPath '${source.replaceAll("'", "''")}').Sddl`,
+						]);
+					const before = await sddl();
+					expect(before).toContain("S-1-5-32-545");
 
-				const edited = await astEdit({
-					rewrites: { "legacyWrap($A, $B)": "modernWrap($A, $B)" },
-					path: source,
-					rejectHardLinks: true,
-				});
-				expect(edited.totalReplacements).toBe(1);
-				expect(await fs.readFile(source, "utf8")).toContain("modernWrap");
-				expect(await sddl()).toBe(before);
-			} finally {
-				await fs.rm(root, { recursive: true, force: true });
-			}
-		});
+					const edited = await astEdit({
+						rewrites: { "legacyWrap($A, $B)": "modernWrap($A, $B)" },
+						path: source,
+						rejectHardLinks: true,
+					});
+					expect(edited.totalReplacements).toBe(1);
+					expect(await fs.readFile(source, "utf8")).toContain("modernWrap");
+					expect(await sddl()).toBe(before);
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			},
+		);
 	});
 
 	describe("summarize", () => {
