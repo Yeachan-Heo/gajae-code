@@ -292,7 +292,7 @@ describe("IRC rebuild projection", () => {
 
 	it("keeps an evicted persistent transcript-only IRC row across rebuild", () => {
 		vi.useFakeTimers({ now: 0 });
-		const { ledger, helpers, chatContainer } = makeContext();
+		const { ctx, ledger, helpers, chatContainer } = makeContext();
 		const evictedObservationId = "evicted-persistent";
 		ledger.observe(
 			{
@@ -340,6 +340,11 @@ describe("IRC rebuild projection", () => {
 				},
 			],
 		} as unknown as SessionContext);
+
+		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("relay 0");
+		expect(helpers.getRenderedIrcInlineComponents().has(evictedObservationId)).toBe(true);
+
+		new EventController(ctx).reconcileIrcExpiryTimers(helpers.getRenderedIrcInlineComponents());
 
 		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("relay 0");
 		expect(helpers.getRenderedIrcInlineComponents().has(evictedObservationId)).toBe(true);
