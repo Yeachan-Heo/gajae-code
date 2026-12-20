@@ -9025,6 +9025,30 @@ export class ModelRegistry {
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
+	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
+	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
+		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
+		this.#refreshRotatingConfigApiKey(provider);
+		const baseUrl = this.getCredentialBaseUrl(provider);
+		const destinations = new Set<string | undefined>();
+		if (!baseUrl) {
+			const storageProvider = resolveOAuthStorageProvider(provider);
+			for (const model of this.#models) {
+				if (model.provider === storageProvider) destinations.add(modelCredentialBaseUrl(model));
+			}
+		}
+		if (!destinations.size) destinations.add(baseUrl);
+		const rows = new Set<number>();
+		for (const destination of destinations) {
+			const id = this.authStorage.getProspectiveCredentialRowId(provider, sessionId, {
+				owner: this.getAuthStorageOwner(),
+				baseUrl: destination,
+			});
+			if (id !== undefined) rows.add(id);
+		}
+		return rows;
+	}
+
 	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
 	getCredentialBaseUrl(provider: string): string | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);

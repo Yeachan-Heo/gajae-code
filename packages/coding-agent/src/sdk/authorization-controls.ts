@@ -515,9 +515,16 @@ export class AuthorizationControls {
 				case "auth.apiKey.store":
 					requireFields(input, ["provider", "key"]);
 					return await this.#storeKey(this.#provider(input), requireText(input, "key", 32_000));
-				case "auth.accounts.list":
+				case "auth.accounts.list": {
 					requireFields(input, ["provider"]);
-					return listAccounts(this.#session.modelRegistry.authStorage, this.#provider(input, true));
+					const provider = this.#provider(input, true);
+					const registry = this.#session.modelRegistry;
+					return listAccounts(
+						registry.authStorage,
+						provider,
+						registry.getProspectiveCredentialRowIds(provider, this.#session.credentialSessionId),
+					);
+				}
 				case "auth.accounts.remove":
 					requireFields(input, ["provider", "accountId"]);
 					return await this.#removeAccount(this.#provider(input, true), requireText(input, "accountId", 32));
